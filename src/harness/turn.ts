@@ -42,7 +42,7 @@ import type { AgentReach } from "../tools/search";
 import type { GuidesGiven } from "../tools/search/tools";
 import type { JobsWork } from "../jobs/tool";
 import type { External } from "../external";
-import { noticeLines, noticeWords, type PromptView, promptSlice, promptTurn, promptViews, type SceneMap, type TurnPrompt, type ViewWrites, writeViews } from "../prompt";
+import { frontTexts, noticeLines, noticeWords, type PromptView, promptSlice, promptTurn, promptViews, type SceneMap, type TurnPrompt, type ViewWrites, writeViews } from "../prompt";
 import { AgentRuns } from "./agent-run";
 import { Judges } from "./judge";
 import { agentJson, hookSettings, Hooks, scopeJson } from "../external/hooks";
@@ -204,6 +204,9 @@ export class Turn {
   /** The lead's last message that ended whole with any text outside every mark, that text, trimmed: what a run with no reply hands the host. */
   #lastText: string | undefined;
   #notices = 0;
+  /** What the turn knows that the model layer places the cache's marks by (plan 3.2 §5.1): whether the chat is in play, and the texts a mark at the end of the prompt's shared front goes by. */
+  #inPlay = false;
+  #front: string[] = [];
   #stopped = false;
   #timer: unknown;
   /** The turn's own time ran out, at this limit: nothing of the turn starts after it (§10.11). */
@@ -399,6 +402,10 @@ export class Turn {
     if (definition === undefined) return this.#outcome({ status: "failed", error: { code: "no-definition", agent: req.lead } });
 
     const session = this.#c.sessions.of(scope);
+    // When the session's turn before this one began: the chat is in play where this one began within the cache's long lifetime of it, judged once the lead's model is known.
+    const turnBefore = session.turnAt;
+    const turnAt = env.clock.now();
+    session.turnAt = turnAt;
     const facts = createFacts(env.facts, (_scope, agent) => this.#ownFacts(agent));
     this.#facts = facts;
     // The rules go on from what they remembered where this run starts in the session file, or at the turn it follows in the scene before, so a swipe starts where the attempt it replaces did, and a continue where its turn left off.
@@ -471,6 +478,7 @@ export class Turn {
       runnerOf: (agent) => (agent.id === this.#lead.id ? this.#leadRunner : undefined),
       receiptTokens: () => this.#settings.taskReceiptTokens,
       reader: () => this.#settings.reader ?? undefined,
+      cache: () => ({ inPlay: this.#inPlay }),
     });
     this.#team = team;
     const registry = new Registry(this.#ownTools(texts, team, guidance), await env.tools.all(scope), await this.#c.external.tools(guidance, settings, this.#words));
@@ -517,6 +525,7 @@ export class Turn {
       return this.#outcome({ status: "failed", error: { code: "failed", detail: errorWords(error) } });
     }
     this.#c.usage.gauge(scope, this.run, this.#lead.id, model.limits.contextWindow?.tokens ?? 0, model.limits.maxTokens?.tokens ?? 0);
+    this.#inPlay = turnBefore !== undefined && model.cacheLong !== undefined && turnAt - turnBefore <= model.cacheLong;
     // The tools as the session declared them when it opened, each as it was declared then: a tool's file changed since waits for the next session, and one the host has withdrawn since stays declared and answers that it is gone (§6.8).
     this.#unheld("unregistered", req.lead, opening.tools.filter((name) => !Object.hasOwn(opening.declared, name)), "Tools the lead's definition lists are registered by nobody; it holds the rest.");
     const held = registry.opened(opening.tools, opening.declared, async (tool) => answer(this.#words("withdrawn", { tool }), true));
@@ -535,6 +544,7 @@ export class Turn {
       const { prompt, located } = await promptTurn({ env, scope, messages: req.prompt, parent: req.parent, by: this.#lead, sceneMap: this.#sceneMap() });
       this.#prompt = prompt;
       this.#notices = located.notices.length;
+      this.#front = frontTexts(prompt, located.front);
       if (located.notices.length > 0) this.#trace.event(this.#lead, undefined, { kind: "prompt_notices", notices: located.notices });
       // The views are written alongside the lead's run, not before its first call; a read of one waits for its write, and the turn's end for them all.
       if (places.turn !== undefined) {
@@ -755,6 +765,7 @@ export class Turn {
       atRunEnd: () => hooks.atRunEnd(scope, { agent: this.#lead }),
       operation: "lead",
       reader: (ctx, question, sources) => team.reader(question, sources, ctx),
+      cache: () => ({ inPlay: this.#inPlay, ...(this.#front.length > 0 ? { front: this.#front } : {}) }),
       // Its requests by part: the prompt by the kinds of its slices, the briefing by the host's blocks, each item given by name; a message its window changed by what it still holds.
       describe: windowed(leadWindow, partsOf({ prompt: { at: promptAt, turn: this.#prompt }, briefing: req.briefing, given: givenFound })),
     };

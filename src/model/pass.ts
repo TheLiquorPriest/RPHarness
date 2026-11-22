@@ -39,7 +39,7 @@ import { createAssistantMessageEventStream, normalizeContext } from "@earendil-w
 import type { JsonObject, PassError, PassRequest, PassResult, PassSink } from "../contract";
 import type { ModelSettings } from "../harness/settings";
 import type { CallAsk, CallDeps, CallShape } from "./call";
-import { makeCall, shapeOf, signingOf, termsOf } from "./call";
+import { cacheOf, makeCall, shapeOf, signingOf, termsOf } from "./call";
 import { isRecord } from "../contract/json";
 import type { Sampling } from "./kinds";
 import type { ModelEffort } from "./source";
@@ -475,7 +475,8 @@ function whole(body: JsonObject, shape: CallShape, settings: ModelSettings): { c
       ...(maxTokens !== undefined ? { maxTokens } : {}),
       sampling: {},
       serialTools: false,
-      cacheRetention: settings.cacheRetention,
+      // A request passed through belongs to no session and no turn: under `auto` it asks the short lifetime, and takes no mark of the layer's and no warm read.
+      cacheRetention: cacheOf(undefined, undefined, shape.connection, settings).cacheRetention,
       toolsAs: "native",
       carried: {
         onPayload: (payload) => {
@@ -508,8 +509,8 @@ function carried(body: JsonObject, shape: CallShape, settings: ModelSettings): {
       sampling: samplingOf(body),
       ...(toolChoice !== undefined ? { toolChoice } : {}),
       serialTools: body.parallel_tool_calls === false || shape.connection.serialTools === true,
-      // A request passed through belongs to no session; it keeps a prompt as `calls.cacheRetention` says.
-      cacheRetention: settings.cacheRetention,
+      // A request passed through belongs to no session and no turn; it keeps a prompt as its connection's setting, else `calls.cacheRetention`, says, the short lifetime under `auto`.
+      cacheRetention: cacheOf(undefined, undefined, shape.connection, settings).cacheRetention,
       // A request passed through goes as it came: its tools natively, whatever its provider says of them.
       toolsAs: "native",
       carried: {},

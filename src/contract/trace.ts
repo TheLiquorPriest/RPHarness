@@ -264,6 +264,14 @@ export type TraceEvent =
    * at the last) on that connection's model.
    */
   | { kind: "effort_lowered"; connection: string; model: string; asked: Effort; sent: Effort }
+  /**
+   * A warm read of an agent's request cannot be made (plan 3.2 §5.1): replayed with the one-token
+   * cap a warm read has, it would not read the provider's cache as the request did (`unreplayable`:
+   * a model that thinks to a budget, which its provider derives from the cap). Told once for an
+   * agent's session, as its first request goes out. A warm read that is made is traced as work of
+   * its own, under the handle `<agent>-warm` with the operation `warm`: one call for each read.
+   */
+  | { kind: "warm_unmade"; why: "unreplayable" }
   /** A tool call began; `via` when it was reached through `tool_use`. */
   | { kind: "tool_started"; callId: string; tool: string; args: JsonValue; via?: "tool_use" }
   /** Part of a tool's answer, while it runs. */

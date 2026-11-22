@@ -68,8 +68,10 @@ export interface Connection {
  * (`connectionNamed`): `default` (or none) is his default connection; any other name is a
  * connection's name or id. The choice carries the run's scope, so its calls read the model layer's
  * settings at its chat's levels. The effort is the one the settings and its header give an agent of
- * the definition (`agentEffort`); where they give none, the connection's own. A judging call is no
- * agent's (`settings` undefined): the definition's effort alone.
+ * the definition (`agentEffort`); where they give none, the connection's own. How long its prompts
+ * are kept is the definition's own setting where it has one (`agents.<definition>.cacheRetention`);
+ * else the model layer reads its connection's, then every call's. A judging call is no agent's
+ * (`settings` undefined): the definition's effort alone.
  */
 export async function connectionOf(connections: ModelsApi, scope: RunScope, definition: Pick<AgentDefinition, "model" | "effort" | "toolsAs"> & { name?: string }, log: Log, settings: Pick<Settings, "agents" | "efforts"> | undefined): Promise<Connection> {
   const named = definition.model === undefined || definition.model === "default" ? null : definition.model;
@@ -81,8 +83,9 @@ export async function connectionOf(connections: ModelsApi, scope: RunScope, defi
   const id = view?.id ?? named;
   const name = view?.name ?? named;
   const effort = settings === undefined ? definition.effort : agentEffort(settings, definition, { id: id ?? null, name });
+  const kept = settings !== undefined && definition.name !== undefined && Object.hasOwn(settings.agents, definition.name) ? settings.agents[definition.name]?.cacheRetention : undefined;
   return {
-    choice: { user: scope.user, scope, connectionId: named === null ? null : id, model: null, ...(effort !== undefined ? { effort } : {}), ...(definition.toolsAs !== undefined ? { toolsAs: definition.toolsAs } : {}) },
+    choice: { user: scope.user, scope, connectionId: named === null ? null : id, model: null, ...(effort !== undefined ? { effort } : {}), ...(definition.toolsAs !== undefined ? { toolsAs: definition.toolsAs } : {}), ...(kept !== undefined && kept !== null ? { cacheRetention: kept } : {}) },
     id: id ?? null,
     name,
     label: name ?? "default",

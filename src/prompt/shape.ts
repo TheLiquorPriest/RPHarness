@@ -144,6 +144,30 @@ function frontOf(prompt: TurnPrompt, before: PromptRecord | undefined): LocatedS
   return { length: offset };
 }
 
+/** How many of the texts a cache mark at the front goes by are handed on: the last whole shared message, and the two before it should the request not hold that one as it is. */
+const FRONT_TEXTS = 3;
+
+/**
+ * The texts of the last whole messages of a prompt's shared front (`front.length` characters of
+ * its messages one after another, `frontOf`), the last first, those with no words left out: what
+ * the model layer places a cache mark at the front's end by (plan 3.2 §5.1). A front that ends
+ * inside a message ends, for the mark, with the whole message before it. None where no whole
+ * message is shared.
+ */
+export function frontTexts(prompt: TurnPrompt, front: LocatedSlices["front"]): string[] {
+  const whole: string[] = [];
+  let offset = 0;
+  for (const text of prompt.texts) {
+    if (offset + text.length > front.length) break;
+    offset += text.length;
+    whole.push(text);
+  }
+  return whole
+    .reverse()
+    .filter((text) => text.trim() !== "")
+    .slice(0, FRONT_TEXTS);
+}
+
 /** Where RPH found each slice in this turn's prompt, the notices and the front, for the host's Turn and Prompt pages. */
 export function locatedOf(prompt: TurnPrompt, before: PromptRecord | undefined): LocatedSlices {
   const named = (slice: Slice) => slice.from !== "unclaimed";

@@ -1,0 +1,66 @@
+// What a turn tells the model layer for the provider's cache (series 1.2's plan, its section 5.1):
+// the lead's requests carry the texts of the last whole messages its prompt shares with the prompt
+// the session's previous turn sent, the last first, which the layer places its mark at the shared
+// front by; and whether the chat is in play, which is when this turn began within the cache's long
+// lifetime of the turn before it. A session's first turn shares nothing and is not in play; a
+// sub-agent is told whether the chat is in play and no front. Everything here is invented.
+import { afterEach, expect, test } from "bun:test";
+import type { PromptMessage } from "../../src/contract";
+import { PROMPT, request, type Stage, stage } from "./support";
+
+let open: Stage | undefined;
+afterEach(async () => {
+  await open?.close();
+  open = undefined;
+});
+
+const LEAD = "---\nname: lead\ndescription: Fixture lead.\nmodel: default\ntools: [delegate]\ngiven: [prompt:*, briefing]\n---\nFixture lead: you run the turn.\n";
+const GM = "---\nname: gm\ndescription: Fixture GM.\nmodel: default\ntools: []\n---\nFixture GM: rule on what you are asked.\n";
+const REPLY = { pieces: [{ text: "<reply>Wren shakes her head.</reply>" }] };
+const HOUR = 3_600_000;
+
+/** The prompt a turn later: the exchange since added before the note at depth, which moves with it, and the player's newest message. */
+const LATER: PromptMessage[] = [
+  ...PROMPT.slice(0, 5),
+  { role: "user", content: "I ask Wren whether the supply boat came." },
+  { role: "assistant", content: "Wren shakes her head." },
+  { role: "system", content: "Fixture note at depth: the storm breaks within the hour." },
+  { role: "user", content: "I ask how long the oil will last." },
+];
+
+test("a session's second turn tells the layer the last whole messages its prompt shares with the first's, the last first, and that the chat is in play when it began within the long lifetime of the first", async () => {
+  const s = (open = await stage({ files: { ".agents/lead.md": LEAD }, answers: [REPLY, REPLY, REPLY], cacheLong: HOUR }));
+  expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
+  // Its first turn shares nothing with a turn before, and no turn came before it.
+  expect(s.model.requests[0]?.options.cache).toEqual({ inPlay: false });
+
+  s.clock.advance(HOUR - 1);
+  expect((await s.turn(request("t2", { lead: "lead", parent: "t1", prompt: LATER }))).outcome.status).toBe("released");
+  // The prompts are the same up to the note at depth, which the new exchange moved: the mark goes by the message before it, then the ones before that.
+  expect(s.model.requests[1]?.options.cache).toEqual({
+    inPlay: true,
+    front: ["Wren is already up there, polishing the brass.", "I climb the stairs to the lamp room.", "The lamp turns above you; the sea is loud tonight."],
+  });
+
+  // Past the long lifetime of the turn before, the chat is not in play; what its prompt shares is told all the same.
+  s.clock.advance(HOUR + 1);
+  expect((await s.turn(request("t3", { lead: "lead", parent: "t2", prompt: LATER }))).outcome.status).toBe("released");
+  const third = s.model.requests[2]?.options.cache;
+  expect(third?.inPlay).toBe(false);
+  expect(third?.front?.[0]).toBe("I ask how long the oil will last.");
+});
+
+test("a model whose long lifetime nobody knows is never in play, and a sub-agent is told whether the chat is in play and no front", async () => {
+  const unknown = (open = await stage({ files: { ".agents/lead.md": LEAD }, answers: [REPLY, REPLY] }));
+  await unknown.turn(request("t1", { lead: "lead" }));
+  await unknown.turn(request("t2", { lead: "lead", parent: "t1" }));
+  expect(unknown.model.requests[1]?.options.cache?.inPlay).toBe(false);
+  await unknown.close();
+
+  const delegated = [{ pieces: [{ call: "delegate", args: { agent: "gm", brief: "Rule on the climb." }, id: "d-1" }] }, { pieces: [{ text: "She makes it." }] }, REPLY];
+  const s = (open = await stage({ files: { ".agents/lead.md": LEAD, ".agents/gm.md": GM }, answers: [REPLY, ...delegated], cacheLong: HOUR }));
+  await s.turn(request("t1", { lead: "lead" }));
+  await s.turn(request("t2", { lead: "lead", parent: "t1" }));
+  const gm = s.model.requests.find((made) => made.tools.length === 0);
+  expect(gm?.options.cache).toEqual({ inPlay: true });
+});

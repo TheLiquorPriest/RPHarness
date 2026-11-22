@@ -52,6 +52,8 @@ export interface SessionState {
   unregistered: Map<string, Set<string>>;
   /** How many agents of each definition the session's turns have started, for their handles: a handle names an agent of one turn alone (§13.4). */
   handles: Map<string, number>;
+  /** When the session's latest turn began, by the host's clock: the chat is in play where the next begins within the cache's long lifetime of it (plan 3.2 §5.1). None before its first turn, and after a restart. */
+  turnAt?: number;
 }
 
 /** Of the tools a definition lists that nobody registered, those the log has not been told of in this session: each is said once, when it is first found. */

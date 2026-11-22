@@ -62,12 +62,12 @@ import { MODELS } from "../harness/settings/models";
 import type { Book, Connection } from "./book";
 import { isRecord } from "../contract/json";
 import { isTokenCount, own } from "./json";
-import { cacheAsked } from "./cache";
+import { cacheAsked, fitMarks, type MarkFit } from "./cache";
 import type { ProviderKind, Sampling, SamplingName } from "./kinds";
 import { SAMPLING_NAMES, kindOf, unlistedModel } from "./kinds";
 import { limitsOf } from "./limits";
 import type { Refusals } from "./refusals";
-import type { AgentChoice, LayerEvent, LayerOptions, ModelEffort, UserChoice } from "./source";
+import type { AgentChoice, CacheSetting, LayerEvent, LayerOptions, ModelEffort, UserChoice } from "./source";
 import type { Hold, Throttle, Throttles } from "./throttle";
 import { askedWait, type FailureFacts, failureOf, retried, retryTermsOf, retryWait } from "./failure";
 import { promptTokens } from "./tokens";
@@ -76,6 +76,7 @@ import { asText, refusesTools, withWrittenCalls } from "./tools-text";
 import { levelBelow, refusesEffort } from "./effort";
 import { addressed, answered, compatSays, holdsAddress, inPlace, keepsSystemInPlace } from "./transcript";
 import { REDIRECT_REFUSED, REDIRECT_WORDS, durationWords, errorWords, failureWords, networkWords, redact, settingWords } from "./words";
+import type { Warmer } from "./warm";
 
 export interface CallDeps {
   pi: MutableModels;
@@ -97,6 +98,8 @@ export interface CallDeps {
   refusals: Refusals;
   /** The user's connections' throttles: their last minute and their calls at once. */
   throttles: Throttles;
+  /** The user's warm reads (warm.ts), set as each request of an agent goes out; absent: none is made. */
+  warmer?: Warmer;
 }
 
 /** What a call is made under, read at its scope's levels as it is made: the layer's settings and its texts. */
@@ -144,7 +147,12 @@ export interface CallAsk {
   toolChoice?: ToolChoice;
   /** One tool call per answer at most. */
   serialTools: boolean;
+  /** What pi-ai is asked: one lifetime of every mark it places, or none. Under the user's `auto` it is the long one while the chat is in play, the short one otherwise, and `marks` fits the rest. */
   cacheRetention: CacheRetention;
+  /** How the marks pi-ai places are fitted as the request goes out (cache.ts): a mark at the shared front, and under `auto` the short lifetime for the mark that moves. Absent: they stand as placed. */
+  marks?: MarkFit;
+  /** A warm read of the request is set as it goes out: whether the agent's work is still under way when it is due, and the user's margin where he names one, in milliseconds. Absent: none is made. */
+  warm?: { working(): boolean; margin?: number };
   /** The agent session the call belongs to: its calls share the provider's prompt cache. */
   sessionId?: string;
   /** How the agent's tools are offered; absent: `auto`. */
@@ -165,6 +173,22 @@ export function throttleOf(settings: ModelSettings, connection: Connection): Thr
   const tokensPerMinute = own.find((t) => t?.tokensPerMinute !== undefined)?.tokensPerMinute;
   const atOnce = own.find((t) => t?.atOnce !== undefined)?.atOnce ?? settings.throttles.atOnce;
   return { ...(requestsPerMinute !== undefined ? { requestsPerMinute } : {}), ...(tokensPerMinute !== undefined ? { tokensPerMinute } : {}), ...(atOnce !== undefined ? { atOnce } : {}) };
+}
+
+/**
+ * How long a call's prompts are kept, as the user's settings say it: its agent's definition's own
+ * (`agents.<definition>.cacheRetention`, which the agent's choice carries), else its connection's,
+ * by the connection's id or its name (`connections.<connection>.cacheRetention`), else every call's
+ * (`calls.cacheRetention`).
+ */
+export function retentionOf(settings: ModelSettings, connection: Connection, own: CacheSetting | undefined): CacheSetting {
+  if (own !== undefined) return own;
+  const set = settings.cacheRetentions;
+  for (const key of [connection.id, connection.name]) {
+    const named = Object.hasOwn(set, key) ? set[key] : undefined;
+    if (named !== undefined && named !== null) return named;
+  }
+  return settings.cacheRetention;
 }
 
 /** What a keyless call carries as its key: pi-ai's OpenAI and Anthropic clients need one, and a server that asks for none ignores it. */
@@ -576,6 +600,13 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     watch = watching;
     const ended = signal === undefined ? quiet.signal : AbortSignal.any([signal, quiet.signal]);
     const theirs = ask.carried.onPayload;
+    /** The request as it goes out: pi-ai's, changed as the call needs, replaced where the caller's own hook replaces it, and its cache marks fitted. */
+    const shaped = async (payload: unknown, sent: Model<Api>, how: PayloadChanges): Promise<unknown> => {
+      const changed = changePayload(model.api, payload, how) ?? payload;
+      const going = (await theirs?.(changed, sent)) ?? changed;
+      if (ask.marks !== undefined) fitMarks(model.api, going, ask.marks);
+      return going;
+    };
     const options: SimpleStreamOptions = {
       ...ask.carried,
       signal: ended,
@@ -591,13 +622,47 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       cacheRetention: ask.cacheRetention,
       ...(ask.sessionId !== undefined ? { sessionId: sessionKey(deps.user, ask.sessionId) } : {}),
       maxRetries: 0,
-      // The caller sees the request as it is sent, after the changes, and may replace it. What it asks of the provider's cache is told to the agent's run as it goes.
+      // The caller sees the request as it is sent, after the changes, and may replace it; the cache's marks are fitted last. What it asks of the provider's cache is told to the agent's run as it goes, and a warm read of it is set.
       onPayload: async (payload, sent) => {
-        const changed = changePayload(model.api, payload, changes) ?? payload;
-        const going = (await theirs?.(changed, sent)) ?? changed;
-        ask.heard?.(cacheAsked(ask.cacheRetention, going, sentTo, options));
+        const going = await shaped(payload, sent, changes);
+        const { soonest, ...asks } = cacheAsked(ask.cacheRetention, going, sentTo, options);
+        ask.heard?.(asks);
+        if (soonest !== undefined) warmed(soonest);
         return going;
       },
+    };
+    /**
+     * Sets the warm read of the request that just went out (warm.ts): the same request, asked for one token, shaped as this one
+     * was, with a place of its own in the connection's throttle and a fetch of its own, so that nothing of it touches the call.
+     */
+    const warmed = (soonest: number): void => {
+      const { warm, heard, sessionId } = ask;
+      if (deps.warmer === undefined || warm === undefined || heard === undefined || sessionId === undefined) return;
+      deps.warmer.sent({
+        session: sessionKey(deps.user, sessionId),
+        soonest,
+        ...(warm.margin !== undefined ? { margin: warm.margin } : {}),
+        model: sentTo,
+        options,
+        working: warm.working,
+        heard,
+        read: async (reading) => {
+          const taken = await deps.throttles.take(connection.id, throttleOf(settings, connection), promptTokens(messages, settings.charsPerToken) + 1, reading.signal ?? new AbortController().signal, () => () => undefined);
+          if (taken === undefined || "tooBig" in taken) return emptyAnswer(model, "aborted", `The warm read was not made: the connection "${connection.name}" had no room for it.`, deps.now());
+          let used: number | undefined;
+          try {
+            // The one-token cap stands even where the call itself asked for no room and its cap was taken out.
+            const answer = await deps.pi
+              .streamSimple(sentTo, { messages }, { ...reading, ...(model.api === "google-generative-ai" ? {} : { fetch: callFetch(deps.fetch, {}, () => undefined, deps.now) }), onPayload: (payload, sent) => shaped(payload, sent, { ...changes, uncapped: false }) })
+              .result();
+            const { input, cacheRead, cacheWrite, output } = answer.usage;
+            if (input + cacheRead + cacheWrite + output > 0) used = input + cacheRead + cacheWrite + output;
+            return answer.stopReason === "error" ? { ...answer, errorMessage: redact(failedWith(answer, kind), await secrets(), settings) } : answer;
+          } finally {
+            taken.hold.settle(used);
+          }
+        },
+      });
     };
     // The call goes at a lower level than it asked, where its provider refused that one: its budget with it, and the agent's run is told.
     const lowered = (to: ModelThinkingLevel): void => {
@@ -772,7 +837,29 @@ function samplingOf(options: SimpleStreamOptions): Sampling {
   return out;
 }
 
-/** What pi's loop asks of a call, from the options it hands its stream function and the agent's choice; the prompt cache is kept as `calls.cacheRetention` says. */
+/**
+ * What pi-ai is asked to keep a call's prompts for, how its marks are fitted and whether a warm
+ * read of it is set (series 1.2's plan, its section 5.1), from the user's settings and what the
+ * agent's run knows (`LayerOptions.cache`). The setting is the definition's own, else the
+ * connection's, else every call's (`retentionOf`). Under `auto` pi-ai is asked the long lifetime
+ * while the chat is in play and the mark that moves with every call is given the short one, and
+ * the short one of everything otherwise. With a lifetime asked and `calls.cacheFront` on, the
+ * request takes a mark at its shared front; with `calls.cacheWarm` on and a run that says whether
+ * its agent still works, a warm read is set as it goes out.
+ */
+export function cacheOf(cache: LayerOptions["cache"], own: CacheSetting | undefined, connection: Connection, settings: ModelSettings): Pick<CallAsk, "cacheRetention" | "marks" | "warm"> {
+  const set = retentionOf(settings, connection, own);
+  const long = set === "auto" && cache?.inPlay === true;
+  const cacheRetention: CacheRetention = set === "auto" ? (long ? "long" : "short") : set;
+  if (cacheRetention === "none") return { cacheRetention };
+  const front = settings.cacheFront ? cache?.front : undefined;
+  const marks: MarkFit = { ...(front !== undefined && front.length > 0 ? { front } : {}), ...(long ? { tailShort: true } : {}) };
+  const working = settings.cacheWarm ? cache?.working : undefined;
+  const margin = settings.cacheWarmMargin;
+  return { cacheRetention, ...(Object.keys(marks).length > 0 ? { marks } : {}), ...(working !== undefined ? { warm: { working, ...(margin !== undefined && margin !== null ? { margin } : {}) } } : {}) };
+}
+
+/** What pi's loop asks of a call, from the options it hands its stream function and the agent's choice; the prompt cache is kept as the user's settings say (`cacheOf`). */
 function askOf(options: SimpleStreamOptions & LayerOptions, choice: UserChoice, shape: CallShape, settings: ModelSettings): CallAsk {
   const { identity, transport, maxRetryDelayMs, timeoutMs, metadata, onResponse, onProviderStreamEvent, onPayload } = options;
   const carried = Object.fromEntries(Object.entries({ identity, transport, maxRetryDelayMs, timeoutMs, metadata, onResponse, onProviderStreamEvent, onPayload }).filter(([, v]) => v !== undefined)) as CallAsk["carried"];
@@ -783,7 +870,7 @@ function askOf(options: SimpleStreamOptions & LayerOptions, choice: UserChoice, 
     sampling: samplingOf(options),
     ...(options.toolChoice !== undefined ? { toolChoice: options.toolChoice } : {}),
     serialTools: shape.connection.serialTools === true,
-    cacheRetention: settings.cacheRetention,
+    ...cacheOf(options.cache, choice.cacheRetention, shape.connection, settings),
     ...(options.sessionId !== undefined ? { sessionId: options.sessionId } : {}),
     ...(choice.toolsAs !== undefined ? { toolsAs: choice.toolsAs } : {}),
     ...(options.heard !== undefined ? { heard: options.heard } : {}),

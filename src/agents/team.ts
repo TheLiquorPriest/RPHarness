@@ -126,6 +126,8 @@ export interface TeamDeps {
   receiptTokens?(): number | undefined;
   /** The definition whose agent answers a question a tool is asked with (`tools.reader`); undefined: none, and a question is answered with why not. */
   reader?(): string | undefined;
+  /** What the run knows that the model layer places the cache's marks by for an agent the team makes (plan 3.2 §5.1): whether the chat is in play. None: its requests take pi-ai's marks as placed. */
+  cache?(): { inPlay?: boolean } | undefined;
 }
 
 interface Member {
@@ -712,6 +714,7 @@ export class Team implements TeamWork {
       operation: origin.operation,
       ...(origin.purpose !== undefined ? { purpose: origin.purpose } : {}),
       reader: (ctx, question, read) => this.reader(question, read, ctx),
+      ...(d.cache !== undefined ? { cache: () => d.cache?.() } : {}),
       describe: agentWindow !== undefined ? windowed(agentWindow, partsOf({ given: found })) : partsOf({ given: found }),
     };
     // Compacted at any call that would not fit, as the lead is (§11, §13.3): its own older calls, after the moment before compaction where a rule names its definition.

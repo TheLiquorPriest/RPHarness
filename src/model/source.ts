@@ -15,12 +15,20 @@ import type { FailureFacts } from "./failure";
  */
 export type ModelEffort = "inherit" | "auto" | ModelThinkingLevel;
 
-/** What an agent runs on, among one user's connections: a connection (null: his default), a model on it (null: the connection's own), how hard it reasons (absent: `inherit`), and how its tools are offered (absent: `auto`). */
+/**
+ * How long a provider is asked to keep a prompt, as the user's settings say it (series 1.2's plan,
+ * its section 5.1): one lifetime of everything (`short`, `long`), none, or `auto`: the long one of
+ * what turns share while the chat is in play, the short one of the rest and of everything otherwise.
+ */
+export type CacheSetting = "none" | "short" | "long" | "auto";
+
+/** What an agent runs on, among one user's connections: a connection (null: his default), a model on it (null: the connection's own), how hard it reasons (absent: `inherit`), how its tools are offered (absent: `auto`), and how long its prompts are kept where its definition has a setting of its own for that (absent: its connection's, else `calls.cacheRetention`). */
 export interface AgentChoice {
   connectionId: string | null;
   model: string | null;
   effort?: ModelEffort;
   toolsAs?: ToolsAs;
+  cacheRetention?: CacheSetting;
 }
 
 /**
@@ -44,6 +52,8 @@ export interface AgentModel {
   /** The agent's `streamFn`. */
   streamFn: StreamFn;
   limits: ModelLimits;
+  /** How long its provider keeps a prompt it is asked to keep for the long lifetime, in milliseconds, where the layer knows it: what a chat is judged to be in play by (series 1.2's plan, its section 5.1). */
+  cacheLong?: number;
 }
 
 /**
@@ -57,15 +67,37 @@ export interface AgentModel {
  * it was no call: the run gives back the call it counted as it began. As each request goes out, what
  * it asked of its provider's cache (`cache`): the lifetime asked, the marks it placed, and how long
  * the provider keeps what it was asked to keep, in milliseconds, where the layer knows it
- * (`lifetime`), which the run judges a lapse of the cache by.
+ * (`lifetime`), which the run judges a lapse of the cache by. And, between an agent's calls, a warm
+ * read of its last request (`warm`: what it used and how long it took, or the words it failed with),
+ * or, once a session, that none can be made because its request cannot be replayed (`warm_unmade`).
  */
-export type LayerEvent = Extract<TraceEvent, { kind: "connection_wait" | "connection_stand_in" | "effort_lowered" | "limit" }> | { kind: "call_facts"; facts: FailureFacts } | { kind: "call_unmade" } | { kind: "cache"; asked: CacheLifetime; marks: CacheMark[]; lifetime?: number };
+export type LayerEvent =
+  | Extract<TraceEvent, { kind: "connection_wait" | "connection_stand_in" | "effort_lowered" | "limit" }>
+  | { kind: "call_facts"; facts: FailureFacts }
+  | { kind: "call_unmade" }
+  | { kind: "cache"; asked: CacheLifetime; marks: CacheMark[]; lifetime?: number }
+  | { kind: "warm"; model: string; usage: { input: number; cacheRead: number; cacheWrite: number; output: number }; ms: number; after: number; error?: string }
+  | { kind: "warm_unmade"; why: "unreplayable" };
 
-/** What the runner hands an agent's stream function besides pi-ai's options: where the layer tells the agent's run of each such event (absent: nobody is told), and how many times the layer makes a call that failed before any of its answer came again. */
+/**
+ * What a run knows of its agent's requests that the layer places its cache marks and its warm read
+ * by (series 1.2's plan, its section 5.1): the layer holds no session's history itself.
+ */
+export interface CacheShape {
+  /** The chat is in play: the session's last two turns began within the long lifetime of each other. Under `auto`, what turns share is then asked the long lifetime. Absent: it is not. */
+  inPlay?: boolean;
+  /** The texts of the last whole messages of what this request shares with the request the session's previous turn sent, the last first: a mark goes at the end of the first of them the request holds. Absent: no such mark. */
+  front?: readonly string[];
+  /** Whether the agent's work is still under way, asked when a warm read falls due: an agent whose work has ended is read no more. Absent: no warm read is made. */
+  working?(): boolean;
+}
+
+/** What the runner hands an agent's stream function besides pi-ai's options: where the layer tells the agent's run of each such event (absent: nobody is told), how many times the layer makes a call that failed before any of its answer came again, and what the run knows that the cache's marks and warm read go by. */
 export interface LayerOptions {
   heard?(event: LayerEvent): void;
   /** Absent: its connection's own count, else `calls.retries`. A run that makes its failed calls again itself, each a call of its own, says 0. */
   retries?: number;
+  cache?: CacheShape;
 }
 
 export interface ModelSource {

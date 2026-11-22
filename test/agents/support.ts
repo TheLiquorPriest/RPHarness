@@ -300,7 +300,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
       const text = toolText(await guidance.tool(name));
       if (text !== undefined) own.set(name, text);
     }
-    const fileDeps: FileToolsDeps = { files: env.files, words, texts: own, most: settings.perCall };
+    const fileDeps: FileToolsDeps = { files: env.files, words, texts: own, most: settings.perCall, sizes: { partTokens: settings.partTokens, charsPerToken: settings.tokens.charsPerToken } };
     registry = new Registry([fileRead(fileDeps), fileFind(fileDeps), fileWrite(fileDeps), delegate(team, own.get("delegate")), askAuthor(team, own.get("ask_author")), agentMessage(team, own.get("agent_message"))], await env.tools.all(scope));
 
     const leadDefinition = await guidance.definition("lead");

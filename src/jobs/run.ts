@@ -275,10 +275,12 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     for (const { runner } of working) if (runner.agent.id === ctx.agent.id) return runner.runAs(tool, args, ctx);
     return Promise.resolve({ content: [], error: true });
   };
+  // How much a part of a text holds, and the ratio the reading tools tell a size at.
+  const sizes = { partTokens: settings.partTokens, charsPerToken: settings.tokens.charsPerToken };
   const tools: OwnTool[] = [
-    fileRead({ files: env.files, words, texts: own, most: settings.perCall }),
-    fileFind({ files: env.files, words, texts: own, most: settings.perCall }),
-    fileWrite({ files: env.files, words, texts: own, most: settings.perCall }),
+    fileRead({ files: env.files, words, texts: own, most: settings.perCall, sizes }),
+    fileFind({ files: env.files, words, texts: own, most: settings.perCall, sizes }),
+    fileWrite({ files: env.files, words, texts: own, most: settings.perCall, sizes }),
     todo({ lists: todos, words, text: own.get("todo"), changed: (agent, items) => trace.event(agent, undefined, { kind: "todo", items: [...items] }) }),
     delegate(team, own.get("delegate")),
     askAuthor(team, own.get("ask_author")),
@@ -288,7 +290,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     ...jobTools(core.jobs, own, settings.perCall),
     promptTool({ prompt, guidance, texts: own, env }),
     promptMapWrite({ prompt, guidance, texts: own, env, signatureHead: settings.signatureHead }),
-    ...baseTools({ env, guidance, texts: own, ids: () => core.ids(), gapHits: settings.gapHits, perCall: settings.perCall, ...(env.web !== undefined ? { web: env.web } : {}) }),
+    ...baseTools({ env, guidance, texts: own, ids: () => core.ids(), gapHits: settings.gapHits, perCall: settings.perCall, sizes, ...(env.web !== undefined ? { web: env.web } : {}) }),
     ...searchTools({
       reach: {
         of: async (agent) => {

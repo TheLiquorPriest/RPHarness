@@ -16,7 +16,7 @@ with no chat application. It is also what RPH's own tests run on.
 <dir>/host/chats/<chat>/chat.json     the chat: { "character": "<folder>", "preset": null, "user": "<name>", "lore": ["<source>"] }
 <dir>/host/chats/<chat>/system.md     what a turn's prompt opens with (the preset, the card); optional
 <dir>/host/chats/<chat>/messages.jsonl  the chat's path, one message a line: { "id", "role", "name", "text", "hidden"?, "turn"? }
-<dir>/host/lore/*.json                lore entries, one a file: { "id", "source", "title", "keys", "text" }
+<dir>/host/lore/*.json                lore entries, one a file: { "id", "source", "title", "keys", "text", "gist"? }
 <dir>/host/facts.json                 the facts the host declares and their values by chat: { "defs": [], "values": {} }
 <dir>/host/tools.json                 the tools manifest, unless --manifest names another
 <dir>/host/config.json                the host's own limits and its web search's address

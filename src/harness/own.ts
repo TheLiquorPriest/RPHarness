@@ -57,7 +57,9 @@ export interface OwnToolsDeps {
 
 export function ownTools(d: OwnToolsDeps): OwnTool[] {
   const { env, guidance, texts, settings } = d;
-  const fileDeps: FileToolsDeps = { files: env.files, words: d.words, texts, most: settings.perCall, written: d.written };
+  // How much a part of a text holds, and the ratio the reading tools tell a size at.
+  const sizes = { partTokens: settings.partTokens, charsPerToken: settings.tokens.charsPerToken };
+  const fileDeps: FileToolsDeps = { files: env.files, words: d.words, texts, most: settings.perCall, sizes, written: d.written };
   return [
     fileRead(fileDeps),
     fileFind(fileDeps),
@@ -71,7 +73,7 @@ export function ownTools(d: OwnToolsDeps): OwnTool[] {
     agentDrop(d.team, texts.get("agent_drop")),
     jobStart(d.jobs, texts.get(JOB_START), settings.jobs.perRun, d.team),
     ...jobTools(d.jobs, texts, settings.perCall),
-    ...baseTools({ env, guidance, texts, ids: () => d.ids(), gapHits: settings.gapHits, perCall: settings.perCall, ...(env.web !== undefined ? { web: env.web } : {}), ...(d.keepLore !== undefined ? { keepLore: d.keepLore } : {}) }),
+    ...baseTools({ env, guidance, texts, ids: () => d.ids(), gapHits: settings.gapHits, perCall: settings.perCall, sizes, ...(env.web !== undefined ? { web: env.web } : {}), ...(d.keepLore !== undefined ? { keepLore: d.keepLore } : {}) }),
     promptTool({ prompt: () => d.prompt(), guidance, texts, env }),
     promptMapWrite({ prompt: () => d.prompt(), guidance, texts, env, signatureHead: settings.signatureHead, ...(d.sceneMap !== undefined ? { sceneMap: d.sceneMap } : {}) }),
     ...searchTools({

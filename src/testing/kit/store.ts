@@ -74,7 +74,8 @@ export function storeCases(ctx: KitContext<"store">): void {
   const ids = (jobs: JobView[]): string[] => jobs.map((j) => j.id);
 
   test("a job record is kept whole and read by its id, and the same id under two users is two records", async () => {
-    const mine = job("kit-chat-whole", "kit-job-a", 1_000, { report: "Mine.", wrote: [{ tool: "kit_stamp", lane: "engine", line: "stamped" }], attach: ["notes/a.md"], missing: ["notes/gone.md"] });
+    // Every member RPH writes, the purpose a job was started for and the names it left out of its definition's list among them: a store that keeps a record keeps all of it.
+    const mine = job("kit-chat-whole", "kit-job-a", 1_000, { report: "Mine.", wrote: [{ tool: "kit_stamp", lane: "engine", line: "stamped" }], attach: ["notes/a.md"], missing: ["notes/gone.md"], for: "kit-purpose", leave: ["notes/left.md"] });
     await ctx.env.store.jobs.set(ctx.scope, mine);
     expect(await ctx.env.store.jobs.get(ctx.scope, "kit-job-a")).toEqual(mine);
     expect(await ctx.env.store.jobs.get(ctx.scope, "kit-job-none")).toBeUndefined();
@@ -169,7 +170,7 @@ function everyKind(agent: AgentRef): { [K in TraceKind]: Extract<TraceEvent, { k
     released: { kind: "released", release: { by: agent, form: "tags", length: 10 } },
     progress_missing: { kind: "progress_missing", time: 540_000 },
     compacted: { kind: "compacted", session: "kit-session", reason: "fold", of: "turns", before: 90_000, after: 12_000, keptTurns: 3 },
-    window: { kind: "window", action: "let_go", items: [{ id: "result:kit-call-1", tokens: 1 }], sparedTokens: 1, costTokens: 0 },
+    window: { kind: "window", action: "let_go", items: [{ id: "call:kit-call-1", tokens: 1 }], sparedTokens: 1, costTokens: 0 },
     session: { kind: "session", session: "kit-session", change: "opened" },
     tool_unheld: { kind: "tool_unheld", tool: "kit_missing", definition: agent.definition, reason: "unregistered" },
     job: { kind: "job", job: { id: "kit-job-1", agent: "indexer", brief: "Index the lore.", state: "running", scope: { user: "kit-user", chat: "kit-chat", session: "kit-job-session", turn: "kit-turn-1" }, startedBy: agent, started: 0, usage: NO_USAGE } },

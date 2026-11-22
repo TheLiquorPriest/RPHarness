@@ -628,11 +628,16 @@ export class Window {
   /**
    * Whether a thing stands whole in the agent's requests from its next one on, what it asked since
    * its last request counted, the last change standing: carried with nothing it stands inside let
-   * go, or kept by a handoff it asked. Undefined where the window holds no such thing.
+   * go, or kept by a handoff it asked. Undefined where the window holds no such thing; but an entry
+   * of the lore (`lore:<id>`) the window found no place for stands somewhere in the prompt, so it is
+   * not whole there where nothing of the prompt the agent was given is: false then.
    */
   keeps(name: string): boolean | undefined {
     const thing = this.#things.get(name.trim());
-    if (thing === undefined) return undefined;
+    if (thing === undefined) {
+      const slices = [...this.#things.values()].filter((other) => other.kind === "prompt");
+      return name.trim().startsWith("lore:") && slices.length > 0 && slices.every((slice) => this.keeps(slice.name) === false) ? false : undefined;
+    }
     const asked = (at: Thing): boolean | undefined => {
       let whole: boolean | undefined;
       for (const change of this.#queued) if (change.op !== "handoff" && change.name === at.name) whole = change.op === "bring_back";

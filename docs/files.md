@@ -118,9 +118,11 @@ Names `given:`, `purposes:` and `opening:` take: `prompt:<name>` (`prompt:*` the
 `chat:history[scene]`, `chat:history[-30:]`, `chat:history[#120..#179]`, `lore:<id>`. Any other
 name is a view the host offers. `prompt:kind(lore)`, handed to an agent of a turn, holds the entries
 the lead keeps whole in its window and, for each it let go, its line (`.prompts/prompt-map.md`,
-`entry_line`: its size and the `lore_read` call that reads it whole); `prompt:lore[<id>]` is the entry
-whole whatever the lead did. The `prompt` tool reads names the same way, and its map gives each part
-its size in tokens and says of each activated entry whether the lead keeps it whole or let it go.
+`entry_line`: its size and the `lore_read` call that reads it whole). An entry the lead's window found
+no place for in the prompt is whole while the lead holds any of the prompt, and its line once it holds
+none of it. `prompt:lore[<id>]` is the entry whole whatever the lead did. The `prompt` tool reads names
+the same way, and its map gives each part its size in tokens and says of each activated entry whether
+the lead keeps it whole or let it go.
 
 A start names its purpose with `for` (`delegate`, a piece of `task`, `job_start`, and `agent_message`
 for the agent it goes on with) and is handed its definition's list for that purpose in place of

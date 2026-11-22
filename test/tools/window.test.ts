@@ -350,3 +350,54 @@ test("what a change spares is what the trace's record says where a thing holds a
   expect(all(requests[3]!)).not.toContain(LORE);
   expect(all(requests[3]!)).toContain("Fixture lore:\n");
 });
+
+test("an entry of the lore the lead's window found no place for is handed to a sub-agent under prompt:kind(lore) as its line where the lead holds none of the prompt, and whole while it holds the prompt", async () => {
+  // The entry as the lore keeps it, a macro in it; the prompt carries it with the macro resolved, and the host says nothing of that.
+  const kept = "The drowned bell lies under {{user}}'s harbour; it rings in storms.";
+  const carried = "The drowned bell lies under Marlow's harbour; it rings in storms.";
+  const prompt: PromptMessage[] = [...PROMPT.slice(0, 2), { role: "system", content: `Fixture lore:\n${carried}` }, ...PROMPT.slice(2)];
+  const scout = "---\nname: scout\ndescription: Fixture scout.\nmodel: default\ntools: []\ngiven: [prompt:kind(lore)]\n---\nFixture scout: you count what you are given.\n";
+  const handed = async (id: string, first: ReturnType<typeof call>[]): Promise<{ lead: string; scout: string }> => {
+    const s = (open = await stage({
+      files: { ".agents/chief.md": chief("window, delegate", "prompt:*"), ".agents/scout.md": scout },
+      answers: [...first, call("delegate", "d1", { agent: "scout", brief: "Count the bells." }), { pieces: [{ text: "One bell." }] }, reply],
+    }));
+    const req = request(id, { lead: "chief", prompt });
+    await mkdir(join(s.dir, "host", "lore"), { recursive: true });
+    await writeFile(join(s.dir, "host", "lore", "bell.json"), JSON.stringify({ id: "bell", source: "harbour-book", title: "The drowned bell", keys: ["bell"], text: kept }));
+    await s.host.givePrompt(req.scope, { messages: req.prompt, activated: [{ id: "bell", source: "harbour-book", title: "The drowned bell" }] });
+    expect((await s.harness.answer(req, new WatchedSink(s.clock), new AbortController().signal)).status).toBe("released");
+    const requests = s.model.requests;
+    const texts = { lead: all(requests[0]!), scout: all(requests[first.length + 1]!) };
+    await s.close();
+    open = undefined;
+    return texts;
+  };
+  const line = /\[bell\] The drowned bell \(harbour-book\), \d+ tokens, let go by the lead\. lore_read \{"ids": \["bell"\]\} reads it whole\./;
+
+  // The lead holds the prompt: the entry is somewhere in it, and is handed whole.
+  const holding = await handed("t1", []);
+  expect(holding.lead).toContain(carried);
+  expect(holding.lead).not.toContain(kept);
+  expect(holding.scout).toContain(kept);
+  expect(holding.scout).not.toMatch(line);
+
+  // The lead handed off keeping none of the prompt: wherever the entry stood, the lead holds it no more.
+  const handedOff = await handed("t2", [call("window", "w1", { handoff: { note: "Fixture note: the bell is in the lore.", keep: [] } })]);
+  expect(handedOff.scout).not.toContain(kept);
+  expect(handedOff.scout).toMatch(line);
+});
+
+test("an entry the prompt does not carry as the host says it does is found by its text as read", async () => {
+  const s = (open = await stage({ files: { ".agents/chief.md": chief("window") }, answers: [reply] }));
+  const req = request("t1", { lead: "chief", prompt: LORE_PROMPT, letGo: ["lore:bell"] });
+  await mkdir(join(s.dir, "host", "lore"), { recursive: true });
+  await writeFile(join(s.dir, "host", "lore", "bell.json"), JSON.stringify({ id: "bell", source: "harbour-book", title: "The drowned bell", keys: ["bell"], text: LORE }));
+  await s.host.givePrompt(req.scope, { messages: req.prompt, activated: [{ id: "bell", source: "harbour-book", title: "The drowned bell", carried: "Fixture: a rendering the prompt does not hold." }] });
+
+  expect((await s.harness.answer(req, new WatchedSink(s.clock), new AbortController().signal)).status).toBe("released");
+
+  const sent = all(s.model.requests[0]!);
+  expect(sent).not.toContain(LORE);
+  expect(sent).toMatch(/\[Let go: lore:bell, \d+ tokens, The drowned bell\. /);
+});

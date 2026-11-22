@@ -124,6 +124,8 @@ export interface TeamDeps {
   runnerOf?(agent: AgentRef): AgentRunner | undefined;
   /** How many tokens of a piece's answer its receipt holds (`tools.taskReceiptTokens`); undefined: the whole. */
   receiptTokens?(): number | undefined;
+  /** The definition whose agent answers a question a tool is asked with (`tools.reader`); undefined: none, and a question is answered with why not. */
+  reader?(): string | undefined;
 }
 
 interface Member {
@@ -197,15 +199,17 @@ interface Origin {
   parent?: ParentCall;
   /** Its own session with its model, where it has one already (a job's, which goes on in it). */
   session?: string;
-  /** What its calls are for: a sub-agent's work, a piece of a task, or a job's; and the purpose it was started for, where one is known (the start's `for`; for a job that names none, its kind: the definition it runs as). */
-  operation: "sub" | "task" | "job";
+  /** What its calls are for: a sub-agent's work, a piece of a task, a job's, or a reader's answer; and the purpose it was started for, where one is known (the start's `for`; for a job that names none, its kind: the definition it runs as). */
+  operation: "sub" | "task" | "job" | "reader";
   purpose?: string;
 }
 
-/** A start as the team makes it: a `delegate` call, or a piece of a `task` call with what every piece is told and the notes file they share. */
+/** A start as the team makes it: a `delegate` call, or a piece of a `task` call with what every piece is told and the notes file they share, or a reader's, with the texts it is handed as they are. */
 interface Start extends DelegateCall {
   shared?: string;
   notes?: string;
+  /** Texts handed over as they are, each under its name, after what is handed by name: what a tool read for a reader. */
+  sources?: readonly NamedText[];
 }
 
 /** The first agent of a run of its own, made and ready to start (`Team.first`), its brief its runner's fixed context. */
@@ -486,6 +490,67 @@ export class Team implements TeamWork {
   }
 
   /**
+   * A reader for a tool's caller (series 1.2's plan, its section 7.4): an agent of the definition
+   * the user's `tools.reader` names, handed `sources` whole under `question`, which answers once
+   * and leaves no handle. It reads as its caller reads (the character it plays, it plays), stands
+   * one deeper than its caller, and counts among the agents the run starts and those at work at
+   * once; while its caller waits, the caller's place is another's. A definition's `starts:` and the
+   * limit on how deep do not bear on it: a tool starts it, on the user's setting, and whatever it
+   * would start itself is held to both. Gives the reader's answer under the line that says who
+   * answered, or the line that says why nobody did.
+   */
+  async reader(question: string, sources: readonly NamedText[], ctx: ToolCtx): Promise<LoopToolResult> {
+    const d = this.#d;
+    const loaded = await this.#load();
+    const { words } = loaded;
+    const name = d.reader?.();
+    if (name === undefined || (await d.guidance.definition(name)) === undefined) return answer(words("no_reader", name !== undefined ? { agent: name } : {}), true);
+    const { agents } = d.settings();
+    const per = d.job !== undefined ? "job" : "turn";
+    if (agents !== undefined && this.#started >= agents) return this.#limited(ctx, { limit: "agents", per, max: agents, value: this.#started }, words("agents", { agent: name, max: agents, value: this.#started }));
+    // Its place is taken before anything is awaited, as a delegate's is; a call that starts nobody gives it back.
+    this.#started += 1;
+    const parent: ParentCall = { agent: ctx.agent.id, run: ctx.run, call: ctx.callId };
+    let made: Made | LoopToolResult;
+    try {
+      made = await this.#make({ agent: name, brief: question, attach: [], sources, ...(ctx.agent.plays !== undefined ? { plays: ctx.agent.plays } : {}) }, { agent: ctx.agent.id, parent, operation: "reader" }, loaded);
+    } catch (error) {
+      this.#started -= 1;
+      throw error;
+    }
+    if (!("runner" in made)) {
+      this.#started -= 1;
+      return made;
+    }
+    const back = this.#away(ctx, "reader");
+    const free = await this.#place(ctx, "reader");
+    if (free === undefined || ctx.signal.aborted) {
+      free?.();
+      this.#started -= 1;
+      await back();
+      return said("");
+    }
+    const level = (this.#members.get(ctx.agent.id)?.level ?? 0) + 1;
+    const member = this.#member(made, level, parent, question, false, undefined);
+    this.#working(1);
+    const work = this.#begin(member, { messages: [] }, { parent, given: made.given, sent: made.sent }, ctx.signal, free);
+    const { reports } = made;
+    return this.#hold(
+      this.#ended(member, work, ctx.signal)
+        .then((outcome) => {
+          // It answers once: however its work came back, it has ended, and it leaves no handle for a message to reach.
+          this.#finish(member);
+          this.#members.delete(member.ref.id);
+          if (outcome.status === "done") return said(joined([words("read", { ...fieldsOf(member.ref), sources: sources.length }) ?? "", outcome.text]), { details: { agent: member.ref.id, status: outcome.status }, ...(reports.length > 0 ? { reports: [...reports] } : {}) });
+          // A question of its own has nobody to wait for its answer: it comes back as what it wrote, unmarked.
+          const { marks: _marks, ...rest } = this.#result(member.ref, outcome, reports, loaded);
+          return rest;
+        })
+        .finally(back),
+    );
+  }
+
+  /**
    * Why a piece of a `task` is not started, in the file's words: its caller's definition does not
    * allow its profile (`starts:`), it is a fork of another profile, it names whom it plays where its
    * caller plays someone else, or the run has started as many agents as the user allows (the trace
@@ -598,12 +663,14 @@ export class Team implements TeamWork {
     // A name of the caller's own window (`call:<id>`, `briefing:<section>`, …) is handed over as the caller's window holds it.
     const callers = origin.agent === undefined ? undefined : d.windows?.of({ id: origin.agent });
     const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: momentOf(call), ...(slice !== undefined ? { slice } : {}), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}) }, ref, wanted.list);
-    const attachments = given.blocks.map((block) => ({ name: block.name, text: block.text }));
+    // After them, the texts a tool hands a reader as they are.
+    const sources = (call.sources ?? []).map(({ name, text }) => ({ name, text }));
+    const attachments = [...given.blocks.map((block) => ({ name: block.name, text: block.text })), ...sources];
     // What its requests' parts find in them by name: what it is handed now, and what it is given again as it is continued.
     const found: NamedText[] = [...attachments];
     // A job the user started has nobody above its agent: its brief has a frame of its own. Without the frame, what every piece is told, the brief and what it is given go as they are, one after another.
     const frame = origin.agent === undefined ? loaded.jobBrief : loaded.brief;
-    const brief = frame?.render({ ...fields, task: call.brief, attachments, ...briefFields(call) }).text ?? joined([call.shared ?? "", call.brief, ...given.blocks.map((block) => block.text)]);
+    const brief = frame?.render({ ...fields, task: call.brief, attachments, ...briefFields(call) }).text ?? joined([call.shared ?? "", call.brief, ...attachments.map((block) => block.text)]);
     const rules = d.rules();
     const keep = d.keep?.(ref);
     const questions = d.questions?.();
@@ -644,6 +711,7 @@ export class Team implements TeamWork {
       },
       operation: origin.operation,
       ...(origin.purpose !== undefined ? { purpose: origin.purpose } : {}),
+      reader: (ctx, question, read) => this.reader(question, read, ctx),
       describe: agentWindow !== undefined ? windowed(agentWindow, partsOf({ given: found })) : partsOf({ given: found }),
     };
     // Compacted at any call that would not fit, as the lead is (§11, §13.3): its own older calls, after the moment before compaction where a rule names its definition.
@@ -656,7 +724,7 @@ export class Team implements TeamWork {
       const room = window - (compaction?.reserveTokens ?? 0);
       if (size > room) {
         d.env.log.info("A sub-agent was not started: what it starts with would not fit its model.", { agent: ref.id, size, room });
-        return answer(loaded.words("too_large", { agent: definition.name, size, room, attachments: given.blocks.map((block) => ({ name: block.name, tokens: tokensOf(block.text, ratio) })) }), true);
+        return answer(loaded.words("too_large", { agent: definition.name, size, room, attachments: attachments.map((block) => ({ name: block.name, tokens: tokensOf(block.text, ratio) })) }), true);
       }
     }
     // What it asks of its window first at the point before each request, then compaction where it asks nothing.
@@ -669,7 +737,9 @@ export class Team implements TeamWork {
     const unknown = wanted.unknown && call.for !== undefined ? [loaded.words("no_purpose", { ...fields, ...purposeFields(definition, call.for) })] : [];
     const reports = [...unknown, ...given.missing.map((name) => loaded.words("missing", { ...fields, ref: name }))].filter((line): line is string => line !== undefined);
     // Its start record names only what it was handed, each with its size and who chose it.
-    return { ref, runner, given: given.blocks.map((block) => block.name), missing: given.missing, reports, sent: sentOf(attachments, wanted.list, options.terms.charsPerToken), found, limits: model.limits, again, session, model: model.model, ...(limits?.messages !== undefined ? { most: limits.messages } : {}) };
+    // A text handed as it is was chosen by the caller's call, as an item it names is.
+    const chosen: Wanted[] = [...wanted.list, ...sources.map((source): Wanted => ({ ref: source.name, from: "delegate" }))];
+    return { ref, runner, given: attachments.map((block) => block.name), missing: given.missing, reports, sent: sentOf(attachments, chosen, options.terms.charsPerToken), found, limits: model.limits, again, session, model: model.model, ...(limits?.messages !== undefined ? { most: limits.messages } : {}) };
   }
 
   /** An agent's compaction at any call that would not fit, as the lead's is (§11, §13.3): its own older calls, after the moment before compaction where a rule names its definition. None where the run compacts nothing. */

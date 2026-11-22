@@ -32,7 +32,7 @@
 // files. A text the file does not have leaves the answer empty.
 import { Agent, runToolCall, type AfterToolCallContext, type AfterToolCallResult, type AgentEvent, type AgentMessage, type AgentRequestUpdate, type AgentTool, type AgentToolResult, type AgentTurnContext, type AgentTurnDecision, type BeforeToolCallContext, type BeforeToolCallResult, type StreamFn, type ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { contentText, createAssistantMessageEventStream, createInitialSystemMessage, getCurrentTools, isContextOverflow, toToolDeclaration, type Api, type AssistantMessage, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type SystemMessage, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
-import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonSchema, JsonValue, LimitHit, RequestPart, RuleAction, SentItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
+import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonSchema, JsonValue, LimitHit, ReaderSource, RequestPart, RuleAction, SentItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
 import { failureOf, retried, retryWait, type FailureFacts } from "../model/failure";
 import type { LayerOptions } from "../model/source";
 import { estimateOf, promptTokens, type ProviderCount, requestTokens, tokensOf } from "../model/tokens";
@@ -158,6 +158,12 @@ export interface RunnerOptions {
   operation?: AgentOperation;
   /** The purpose it was started for, where one is known, which its start record names (`agent_started.for`). */
   purpose?: string;
+  /**
+   * Hands a reader a question of this agent's with what a tool of its read (plan 3.2 §7.4), which
+   * each of its tool calls is given as `ToolCtx.reader`. None: its tools are given no reader; and a
+   * reader's own calls are given none, since a reader hands no question on.
+   */
+  reader?(ctx: ToolCtx, question: string, sources: readonly ReaderSource[]): Promise<ToolResult>;
   /**
    * Tells apart the messages the harness placed in its requests (`harness/parts.ts`), for each call's
    * parts (`call_started.parts`). None: each message is told apart by its role and by what the runner
@@ -1592,6 +1598,9 @@ export class AgentRunner {
             this.#emit(stint, { kind: "tool_update", callId, tool: tool.name, partial });
           },
         };
+        // A question a tool is asked with is a reader's to answer; a reader's own calls hand none on.
+        const reader = this.#o.operation === "reader" ? undefined : this.#o.reader;
+        if (reader !== undefined) ctx.reader = (question, sources) => reader(ctx, question, sources);
         // One past the agent's tool calls at once waits for a place, in line; a found tool runs in its carrier's place.
         const free = own ? await this.#place(stint, callId, tool.name, signal) : () => {};
         if (free === undefined) return { content: [], details: undefined };

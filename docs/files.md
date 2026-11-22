@@ -121,6 +121,23 @@ While an agent waits for the agents it started, by `task`, `delegate` or `agent_
 among the agents at once (`limits.turn.agentsAtOnce`) is another's; it takes one again, in line, as the
 wait ends.
 
+### Readers
+
+`lore_read`, `chat_read` and `file_read` take a `question`. Asked with one, the tool reads what it
+would have given, whole, and hands it with the question to a reader: an agent of the definition
+`tools.reader` names (shipped `reader`; a host ships the definition, RPH ships none). The reader
+starts from the question and the texts, each under its name (an entry's id, `chat:<from>-<to>`, a
+file's path), laid out by `.prompts/delegate-brief.md`; it reads as its caller reads (the character
+its caller plays, it plays), answers once, and leaves no handle. The caller is given the reader's
+answer under the line `read` of `.prompts/delegation.md`, and none of the text: an entry read this
+way is not kept in the session's lore cache. A reader's own call with a `question` is answered with
+why not (`question_none` in `.prompts/tool-notices.md`); where the setting names no definition, or
+none by that name is in force, the call is answered with `no_reader` and reads nothing. A reader
+counts among the agents a run starts and those at work at once; a definition's `starts:` and the
+limit on how deep do not bear on it, since a tool starts it and whatever it would start itself is
+held to both. The trace marks its calls `operation: reader`. A host's own tool does the same through
+`ToolCtx.reader(question, sources)` ([hosts.md](hosts.md)).
+
 ### The window
 
 An agent whose definition lists the tool `window` sees and changes what its requests carry after its

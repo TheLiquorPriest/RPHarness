@@ -41,6 +41,12 @@ export interface ToolResult {
   kept?: string;
 }
 
+/** A text a reader is handed, by the name it is told it under (an entry's id, a stretch of the chat, a file's path, a record's name). */
+export interface ReaderSource {
+  name: string;
+  text: string;
+}
+
 /** What a tool's call runs with. */
 export interface ToolCtx {
   /** Where the call happens: a chat's, or a job's of no chat (C-23), where a tool that needs a chat says it has none. */
@@ -55,6 +61,17 @@ export interface ToolCtx {
   signal: AbortSignal;
   /** Shows part of the answer while the call runs, in the live view. Calls after the tool has answered are ignored. */
   onUpdate(partial: ToolResult): void;
+  /**
+   * Hands a reader the caller's question with what the tool read (plan 3.2 §7.4). The sources, each
+   * whole under its name, are read by an agent of the definition the user's `tools.reader` names,
+   * which answers once, leaves no handle, and reads as the caller reads (the character it plays, it
+   * plays). A tool that takes a question reads what it would have answered with, hands that here,
+   * and returns what comes back: the reader's answer under a line that says who answered, or the
+   * line that says why nobody did (no such definition in force, more than its model has room for,
+   * a limit, a stop), marked `error`. Nothing of the sources reaches the caller's window. Absent
+   * where the caller can ask no reader: it is one itself, or the run makes no agents.
+   */
+  reader?(question: string, sources: readonly ReaderSource[]): Promise<ToolResult>;
 }
 
 /**

@@ -1,13 +1,14 @@
 // `lore_read` and `lore_search` (§6.8, §9.4), over the host's lore: entries by id, in full or as
-// much of each as the call asks for (its gist, a part of its text by lines; plan 3.2 §7.1), and a
-// search of every source attached to the chat, both as the calling agent may read them. The host
+// much of each as the call asks for (its gist, a part of its text by lines; plan 3.2 §7.1), or read
+// by a reader that answers the call's question about them (§7.4), and a search of every source
+// attached to the chat, both as the calling agent may read them. The host
 // decides what a reader may know (an agent that plays a character is given only what that character
 // may know) and renders an entry's secrets in its text (§9.6); these tools mark who may know each
 // entry, which is how the lead and the GM see every one. One call takes at most the user's
 // `tools.perCall` entries or hits.
 import type { LoreEntry } from "../../contract";
 import { answer, argumentsOf, fieldsOf, type OwnTool, text, whole, type Words } from "../kit";
-import { firstLine, gistLine, lineCount, partLine, partOf, type Pull, PULL_PROPERTIES, pullOf, type PullSizes } from "../pull";
+import { firstLine, gistLine, lineCount, partLine, partOf, type Pull, PULL_PROPERTIES, pullOf, type PullSizes, QUESTION_PROPERTY, questionOf, readerAnswer } from "../pull";
 import { type BaseToolsDeps, heldLimit, inChat, linesAnswer, noticesOf, shown, textsOf, wordsOf } from "./deps";
 
 /**
@@ -43,7 +44,7 @@ export function loreRead(deps: BaseToolsDeps): OwnTool {
     family: "lore",
     tier: "read",
     description: own?.description ?? "",
-    parameters: argumentsOf({ ids: { type: "array", items: { type: "string" } }, ...PULL_PROPERTIES }, ["ids"], own),
+    parameters: argumentsOf({ ids: { type: "array", items: { type: "string" } }, ...PULL_PROPERTIES, ...QUESTION_PROPERTY }, ["ids"], own),
     async run(args, ctx) {
       const at = await inChat(deps.guidance, ctx, "lore_read");
       if ("answer" in at) return at.answer;
@@ -56,9 +57,18 @@ export function loreRead(deps: BaseToolsDeps): OwnTool {
       const [words, notices, entries] = await Promise.all([wordsOf(deps.guidance), noticesOf(deps.guidance), ids.length === 0 ? [] : deps.env.lore.read(at.scope, ids, ctx.agent)]);
       const left = unread.length > 0 ? words("lore_unread", { most: deps.perCall, ids: unread }) : undefined;
       if (entries.length === 0) return ids.length === 0 ? answer(words("none_found"), true) : linesAnswer([...ids.map((id) => words("no_entry", { id })), left], "\n", true);
+      const byId = new Map(entries.map((entry) => [entry.id, entry]));
+      // Asked a question, a reader reads the entries whole, each under its id, and answers it: nothing of them is the caller's to keep.
+      const question = questionOf(given);
+      if (question !== undefined) {
+        const sources = ids.flatMap((id) => {
+          const entry = byId.get(id);
+          return entry === undefined ? [] : [{ name: entry.id, text: laid(words, notices, entry, {}, deps.sizes) }];
+        });
+        return readerAnswer(ctx, notices, "lore_read", question, sources, [...ids.filter((id) => !byId.has(id)).map((id) => words("no_entry", { id })), left]);
+      }
       // Each entry read in full is kept in the session's cache, where the turn keeps it (§11, R-111); a gist or a part is not the entry.
       if (pull.how === undefined || pull.how === "whole") for (const entry of entries) deps.keepLore?.(ctx, entry);
-      const byId = new Map(entries.map((entry) => [entry.id, entry]));
       // In the order asked: an entry the reader may not know is left out by the host, and said here as one it does not have.
       return linesAnswer(
         [

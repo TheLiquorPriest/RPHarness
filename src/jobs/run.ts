@@ -281,6 +281,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     // A fork of the job's own agent starts from its work; a sub-agent's, the team keeps.
     runnerOf: (agent) => [...working].find((entry) => entry.runner.agent.id === agent.id)?.runner,
     receiptTokens: () => settings.taskReceiptTokens,
+    reader: () => settings.reader ?? undefined,
   });
   const own = new Map<string, ToolText>();
   for (const [name, part] of await Promise.all(JOB_TOOLS.map(async (name) => [name, await guidance.tool(name)] as const))) {

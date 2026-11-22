@@ -83,7 +83,9 @@ You are the lead of this roleplay ...
 | `writer` | The definition `write_reply` hands the prose to. |
 
 The body is a template ([Templates](#templates)); a sub-agent's may name `{{agent}}`, `{{definition}}`
-and `{{plays}}`.
+and `{{plays}}`. A body that names `{{plays}}` or `{{agent}}` gives each instance an opening of its
+own, which no two of them share in a provider's cache; the brief's frame says whom an agent plays, so
+a body need not.
 
 Names `given:` and `opening:` take: `prompt:<name>` (`prompt:*` the whole prompt; `prompt:history[-30:]`;
 `prompt:lore[e-112]`; `prompt:message[3]`; a slice by its marker), `session:carry` (what the session

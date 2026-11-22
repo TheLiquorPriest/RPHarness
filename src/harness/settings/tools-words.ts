@@ -4,6 +4,7 @@ export const TOOLS_WORDS = {
   "tools.gap.hits": { name: "Hits a gap check takes", about: "Hits gap_check takes from each place it searches when the agent asks for no number." },
   "tools.perCall": { name: "The most one tool call takes", about: "Messages chat_read gives, entries lore_read reads, hits a search asks each place for, and messages a stretch of the chat an agent is given holds." },
   "tools.partTokens": { name: "A part of a text", about: "Tokens a part of a lore entry, a message or a file holds when a reading tool is asked for a part (how part) and names no last line." },
+  "tools.taskReceiptTokens": { name: "A piece's receipt", about: "Tokens of each piece's answer the task tool's answer holds; the whole is kept in a file the receipt names. Without it, each answer is given whole." },
   "tools.schemaShownChars": { name: "Schema shown with a call that does not fit", about: "Characters of a tool's schema shown whole in the answer to a call that does not fit it; a longer schema is left out of that answer." },
   "tools.fixedTokens": { name: "Size of an agent's tool list", about: "Tokens an agent's fixed list of tools, as its requests carry it, should stay under; a list over it is marked in the live view and on the Turn page, and still runs." },
   "tools.commandTimeoutSeconds": { name: "Time a command tool may take", about: "Seconds one of your command tools may run when its manifest names no timeout; past them it is stopped and the agent is told." },

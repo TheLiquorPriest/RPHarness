@@ -24,7 +24,7 @@ const TOOLS_AS: readonly ToolsAs[] = ["auto", "native", "text"];
 const LIMITS = ["calls", "tokensIn", "tokensOut", "time", "callTokensIn", "callTokensOut", "callTime", "toolRounds", "toolsPerAnswer", "toolsAtOnce", "messages"] as const;
 
 /** The header's fields that hold lists of names. */
-const LISTS = ["tools", "out_of_reach", "reads", "given", "opening"] as const;
+const LISTS = ["tools", "out_of_reach", "reads", "given", "opening", "starts"] as const;
 
 /** Limits as the header and the settings write them, `time` and `callTime` in seconds, from the milliseconds the harness holds them in. */
 export function limitsWritten(limits: DefinitionLimits): DefinitionLimitsView {
@@ -268,6 +268,9 @@ export function parseDefinition(file: FileText, name: string, replaces: Replaced
   const reads = list("reads", "instruction files by name, with `rules` for the always-on rules");
   const given = list("given", "what the agent is handed by name");
   const opening = list("opening", "what the agent is given once, when its session opens, by name");
+  // The profiles its agent may start: absent, any; each one named that no definition has is said, and kept, so a definition made later is allowed.
+  const starts = h.starts === undefined || h.starts === null ? undefined : list("starts", "the profiles its agent may start, by their definitions' names");
+  for (const profile of starts ?? []) if (!definitions.has(profile)) problems.push(problemAt(at, line("starts"), `\`starts:\` names ${JSON.stringify(profile)}, and no agent definition has that name. It names the profiles this agent may start, by their files' names (\`gm\` for \`gm.md\`).`));
 
   // What a start that names a purpose is handed in place of `given:`, each purpose's list read as `given:` is.
   let purposes: Record<string, string[]> | undefined;
@@ -335,6 +338,7 @@ export function parseDefinition(file: FileText, name: string, replaces: Replaced
       given,
       ...(purposes !== undefined ? { purposes } : {}),
       opening,
+      ...(starts !== undefined ? { starts } : {}),
       limits,
       ...(writer !== undefined ? { writer } : {}),
       instructions: body.template,

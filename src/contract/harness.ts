@@ -612,6 +612,8 @@ export interface DefinitionView {
    * start that names none, or one not here, is handed `given`. Absent where its header has none.
    */
   purposes?: Record<string, string[]>;
+  /** The profiles its agent may start (`starts:`, series 1.2's plan, its section 7.3), each by its definition's name. Absent where its header has no such line: it may start any. */
+  starts?: string[];
   /** The definition its `write_reply` hands the prose to, as its header names it (§10.6, C8). Absent when it names none: code names no writer of its own. */
   writer?: string;
 }

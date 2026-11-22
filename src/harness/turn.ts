@@ -467,6 +467,9 @@ export class Turn {
       numbers: session.handles,
       end: (agent) => this.#agentRuns().end(agent),
       windows,
+      // A fork of the lead starts from the lead's own work; a sub-agent's, the team keeps.
+      runnerOf: (agent) => (agent.id === this.#lead.id ? this.#leadRunner : undefined),
+      receiptTokens: () => this.#settings.taskReceiptTokens,
     });
     this.#team = team;
     const registry = new Registry(this.#ownTools(texts, team, guidance), await env.tools.all(scope), await this.#c.external.tools(guidance, settings, this.#words));

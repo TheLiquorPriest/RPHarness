@@ -13,7 +13,7 @@ import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { AgentRef, ApprovalsPort, AttachMoment, AttachmentRef, ConsentGrant, Environment, JsonValue, Log, Scope, StorePort, ToolResult, TurnEvents } from "../../src/contract";
-import { agentMessage, AGENT_TOOLS, askAuthor, delegate, Team, type TeamDeps } from "../../src/agents";
+import { agentMessage, AGENT_TOOLS, askAuthor, delegate, task, Team, type TeamDeps } from "../../src/agents";
 import { createFacts, loadGuidance } from "../../src/files";
 import type { AgentDefinition, PromptPart } from "../../src/files/api";
 import { TurnGate } from "../../src/harness/gate";
@@ -266,6 +266,8 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
     const gateFor = (agent: AgentRef, parent: ParentCall | undefined, tools: readonly HeldTool[]): TurnGate =>
       new TurnGate({ scope, agent, ...(parent !== undefined ? { parent } : {}), trace: run, clock, files: env.files, log: env.log, ...(env.approvals !== undefined ? { approvals: env.approvals } : {}), places, rules, words, tools: new Map(tools.map((tool) => [tool.name, tool])), clipChars: 12_000 });
     let registry: Registry | undefined;
+    // The lead's runner, made after the team: a fork of the lead starts from it.
+    let leadRunner: AgentRunner | undefined;
     const team = new Team({
       env,
       trace: run,
@@ -294,6 +296,8 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
         if (line !== undefined) progress.push(line);
       },
       ...(options.compaction !== undefined ? { compaction: options.compaction } : {}),
+      runnerOf: (agent) => (leadRunner?.agent.id === agent.id ? leadRunner : undefined),
+      receiptTokens: () => settings.taskReceiptTokens,
     });
     const own = new Map<string, ToolText>();
     for (const name of ["file_read", "file_find", "file_write", ...AGENT_TOOLS]) {
@@ -301,7 +305,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
       if (text !== undefined) own.set(name, text);
     }
     const fileDeps: FileToolsDeps = { files: env.files, words, texts: own, most: settings.perCall, sizes: { partTokens: settings.partTokens, charsPerToken: settings.tokens.charsPerToken } };
-    registry = new Registry([fileRead(fileDeps), fileFind(fileDeps), fileWrite(fileDeps), delegate(team, own.get("delegate")), askAuthor(team, own.get("ask_author")), agentMessage(team, own.get("agent_message"))], await env.tools.all(scope));
+    registry = new Registry([fileRead(fileDeps), fileFind(fileDeps), fileWrite(fileDeps), delegate(team, own.get("delegate")), task(team, own.get("task")), askAuthor(team, own.get("ask_author")), agentMessage(team, own.get("agent_message"))], await env.tools.all(scope));
 
     const leadDefinition = await guidance.definition("lead");
     if (leadDefinition === undefined) throw new Error("The stage has no lead definition.");
@@ -327,6 +331,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
       gate: gateFor(lead, undefined, held.tools),
       operation: "lead",
     });
+    leadRunner = runner;
     const work = runner.start({ messages: [userMessage(message, clock.now())] });
     const entry = { runner, work };
     working.add(entry);

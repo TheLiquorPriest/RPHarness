@@ -6,7 +6,7 @@
 // the prompt RPH kept for that turn, so a mapper run as a job maps it. A job of a chat that no turn
 // started (the owner's own, as his "Map again") holds the chat's newest kept prompt instead.
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { AGENT_TOOLS, agentDrop, agentMessage, askAuthor, delegate, Team } from "../agents";
+import { AGENT_TOOLS, agentDrop, agentMessage, askAuthor, delegate, task, Team } from "../agents";
 import type { DelegateCall } from "../agents/tools";
 import type { AgentRef, Environment, JobLimits, JobWrite, JsonValue, LimitHit, ModelsApi, RunScope, ToolCtx, Usage } from "../contract";
 import { createFacts, loadGuidance, type PartFields } from "../files";
@@ -278,6 +278,9 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     atRunEnd: (agent, parent) => hooks.atRunEnd(scope, { agent, ...(parent !== undefined ? { parent } : {}) }),
     hooks,
     windows,
+    // A fork of the job's own agent starts from its work; a sub-agent's, the team keeps.
+    runnerOf: (agent) => [...working].find((entry) => entry.runner.agent.id === agent.id)?.runner,
+    receiptTokens: () => settings.taskReceiptTokens,
   });
   const own = new Map<string, ToolText>();
   for (const [name, part] of await Promise.all(JOB_TOOLS.map(async (name) => [name, await guidance.tool(name)] as const))) {
@@ -296,6 +299,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     fileWrite({ files: env.files, words, texts: own, most: settings.perCall, sizes }),
     todo({ lists: todos, words, text: own.get("todo"), changed: (agent, items) => trace.event(agent, undefined, { kind: "todo", items: [...items] }) }),
     delegate(team, own.get("delegate")),
+    task(team, own.get("task")),
     askAuthor(team, own.get("ask_author")),
     agentMessage(team, own.get("agent_message")),
     agentDrop(team, own.get("agent_drop")),

@@ -9,7 +9,7 @@ import { join } from "node:path";
 import type { TurnOutcome } from "../../src/contract";
 import { SHIPPED_GUIDANCE } from "../../src/helpers";
 import type { Answer } from "../../src/testing/rig";
-import { type RecordedRequest, type Stage, stage, textOf } from "../harness/support";
+import { type RecordedRequest, type Stage, stage, textOf, USER } from "../harness/support";
 import { play, played, S1, SAVE, SAVE_RULE, SAVE_TEXT, said, TIDE, turn } from "./support";
 
 let open: Stage | undefined;
@@ -133,4 +133,28 @@ test("with the compaction part emptied, no summary can follow, and the moment be
 
 test("with nothing carried from the turns a compaction would summarize, the moment before compaction never comes", async () => {
   await noCallBeforeCompaction({}, (n) => said(`<reply>Reply ${n}.</reply>`));
+});
+
+test("a call before compaction in the middle of the lead's work counts as the save's alone: the lead's own calls count once in the day and in the lead's operation", async () => {
+  const s = (open = await stage({
+    config: TIGHT,
+    files: { [SAVE_RULE]: SAVE, [TIDE]: "Fixture tide: high water at six." },
+    answers: [
+      { ...READ_TIDE, usage: { input: 1_000, output: 10 } },
+      { pieces: [{ text: "Saved." }], usage: { input: 200, output: 5 } },
+      { pieces: [{ text: "Fixture summary: the tide was read." }], usage: { input: 300, output: 20 } },
+      { pieces: [{ text: "<reply>High water at six.</reply>" }], usage: { input: 400, output: 30 } },
+    ],
+  }));
+
+  const { outcome } = await s.turn(turn("t1"));
+
+  expect(outcome).toMatchObject({ status: "released", reply: "High water at six." });
+  // The save ran in the middle of the lead's work, under the lead's own handle.
+  const lead = s.trace.of("agent_started").filter((record) => record.event.operation === "lead")[0]!.agent!.id;
+  expect(s.trace.records.filter((record) => record.agent?.id === lead && (record.event.kind === "agent_started" || record.event.kind === "agent_ended")).map((record) => (record.event.kind === "agent_started" ? `started:${record.event.operation}` : "ended"))).toEqual(["started:lead", "started:save", "ended", "ended"]);
+  const used = (input: number, output: number, calls = 1) => ({ calls, input, cacheRead: 0, cacheWrite: 0, output });
+  const run = await s.harness.usage.run(USER, s.trace.of("run_started")[0]!.run);
+  expect(Object.fromEntries((run?.operations ?? []).map(({ operation, usage }) => [operation, usage]))).toEqual({ lead: used(1_400, 40, 2), save: used(200, 5), compaction: used(300, 20) });
+  expect(await s.harness.usage.day(USER)).toEqual(used(1_900, 65, 4));
 });

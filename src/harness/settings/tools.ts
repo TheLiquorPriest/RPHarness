@@ -19,6 +19,8 @@ export const TOOLS = worded(
     perCall: { key: "tools.perCall", takes: { type: "whole", least: 1 }, default: 100, perConnection: false, at: "perCall" },
     // About the size of a long lore entry or a scene of the chat: a part read with no end named is one such stretch.
     partTokens: { key: "tools.partTokens", takes: { type: "whole", least: 1 }, default: 2_000, perConnection: false, at: "partTokens" },
+    // Series 1.2 (its plan's section 7.3): what an agent reads of each piece's answer to its task, the whole kept in a file; `~` gives each whole.
+    taskReceipt: { key: "tools.taskReceiptTokens", takes: { type: "whole", least: 1 }, default: 1_500, orNone: true, none: "whole", perConnection: false, at: "taskReceiptTokens" },
     // About 190 tokens: the schema of a tool of two or three arguments with their descriptions, as RPH's
     // own file tools are; a tool of many arguments, whose schema costs more to read than the call cost
     // to write, is answered with what did not fit alone.

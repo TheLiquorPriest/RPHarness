@@ -21,12 +21,13 @@ export const LIMITS = worded(
     // Today's build's own (LumiAH's `turn.toolTurns`, none): the answers that call tools, across all the turn's agents.
     toolRounds: { key: "limits.turn.toolRounds", takes: { type: "whole", least: 0 }, advise: { below: 1 }, default: null, orNone: true, none: NO_LIMIT, perConnection: false, at: "turn.toolRounds" },
     // Today's build's own (LumiAH's `delegation.depth` and `delegation.perRun`), kept as §10.11 says;
-    // the count of sub-agents a turn starts has no default (§2.1 point 4).
+    // the count of sub-agents a turn starts has no default (§2.1 point 4). Series 1.2 (its plan's
+    // section 7.3) ships three levels: a lead's pieces, theirs, and theirs again.
     // `depth: 0` and `agents: 0` start no sub-agent at all.
-    depth: { key: "limits.turn.depth", takes: { type: "whole", least: 0 }, default: 2, perConnection: false, at: "subAgents.depth" },
+    depth: { key: "limits.turn.depth", takes: { type: "whole", least: 0 }, default: 3, perConnection: false, at: "subAgents.depth" },
     agents: { key: "limits.turn.agents", takes: { type: "whole", least: 0 }, default: null, orNone: true, none: NO_LIMIT, perConnection: false, at: "subAgents.agents" },
-    // Today's build's own (LumiAH's `delegation.atOnce`, 3): one more waits for a place; at 0 none would ever start.
-    agentsAtOnce: { key: "limits.turn.agentsAtOnce", takes: { type: "whole", least: 1 }, default: 3, perConnection: false, at: "subAgents.agentsAtOnce" },
+    // Series 1.2 (its plan's section 7.3) ships six where the build before had three (LumiAH's `delegation.atOnce`): a task's pieces run side by side, and an agent waiting for its own holds none. One more waits for a place; at 0 none would ever start.
+    agentsAtOnce: { key: "limits.turn.agentsAtOnce", takes: { type: "whole", least: 1 }, default: 6, perConnection: false, at: "subAgents.agentsAtOnce" },
     // Today's build's own (LumiAH's `concurrency`, 4): an answer's tools that run at once, for an agent whose definition sets none; one more waits for a place; at 0 none would ever run.
     toolsAtOnce: { key: "limits.toolsAtOnce", takes: { type: "whole", least: 1 }, default: 4, perConnection: false, at: "toolsAtOnce" },
     // The same call with the same arguments this many times in a row, nothing written between, ends the agent's run: the one guard against a run that loops, at 10 so it does not end a run that was working (§2.1, 17 Nov).

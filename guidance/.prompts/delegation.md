@@ -1,5 +1,5 @@
 ---
-description: The words an agent is told about the agents it starts with delegate and talks to with agent_message - the line before a sub-agent's answer, why one ended without answering, what it could not be given, a purpose its definition does not have, a call that started nobody (too many deep, too many at once, or more given than its model has room for), a message to an agent that ended with the turn's reply, what came of dropping an agent's writes with agent_drop, and what a start would hand over when delegate or job_start asks for a preview (a line before, then a line for each name with its size and who named it, for each name nobody could find, and for each name left out) - and how a message of the chat, the head of a lore entry, who may know the entry, and a folder named as a file (by what is in it) are laid out in what an agent is given by name, a sub-agent or the lead. One line per name, a name, a colon, then its text. Change the words freely. Delete a line and that answer is given with no words; on some connections the model is then shown its provider's own note that the tool gave nothing, such as "(no tool output)". A question a sub-agent asks is laid out by question.md.
+description: The words an agent is told about the agents it starts with delegate and task and talks to with agent_message - the line before a sub-agent's answer, why one ended without answering, what it could not be given, a purpose its definition does not have, a call that started nobody (too many deep, too many at once, a profile its definition does not let it start, or more given than its model has room for), a message to an agent that ended with the turn's reply, what came of dropping an agent's writes with agent_drop, and what a start would hand over when delegate or job_start asks for a preview (a line before, then a line for each name with its size and who named it, for each name nobody could find, and for each name left out); what task answers (a line of how many pieces started, then for each piece a line of what it used and which lines of which file hold its whole answer before its answer cut to a receipt, or why it was not started; the heading each piece's whole answer has in that file; and why a piece cannot be a fork or play whom it was asked to); the answer a fork finds to the call that started it and to the other calls of the same message - and how a message of the chat, the head of a lore entry, who may know the entry, and a folder named as a file (by what is in it) are laid out in what an agent is given by name, a sub-agent or the lead. One line per name, a name, a colon, then its text. Change the words freely. Delete a line and that answer is given with no words; on some connections the model is then shown its provider's own note that the tool gave nothing, such as "(no tool output)". A question a sub-agent asks is laid out by question.md.
 format: lines
 ---
 answered: {{agent}} answered:
@@ -31,3 +31,15 @@ lore_gate: Known only to whoever passes its gate, {{gate}}, which {{#open}}holds
 folder: {{path}} is a folder.{{#empty}} It holds no files.{{/empty}}{{^empty}} Its files, each by its path and size:{{/empty}}
 folder_file: {{path}}{{#bytes}} ({{bytes}} bytes){{/bytes}}
 folder_more: These are the first {{max}} of its files; it holds more.
+task_none: No piece was given, so nobody was started.
+task: {{started}} of {{count}} pieces were started; each came back as follows.
+piece: {{agent}}{{#name}} ({{name}}){{/name}} made {{calls}} model calls, sent {{sent}} tokens and wrote {{written}}.{{#file}} Its whole answer is lines {{from}} to {{to}} of {{file}}, {{tokens}} tokens{{#cut}}; its first {{shown}} follow{{/cut}}.{{/file}}
+piece_heading: ## {{agent}}{{#name}} ({{name}}){{/name}}
+piece_not_started: {{#name}}{{name}}: {{/name}}{{why}}
+piece_stopped: {{#name}}{{name}}: {{/name}}{{agent}} was stopped before it started.
+not_allowed: {{agent}} was not started: you may start {{#listed}}{{starts}}{{/listed}}{{^listed}}no agent{{/listed}}.
+fork_other: {{agent}} was not started: a fork is of your own definition, {{definition}}.
+fork_none: {{agent}} was not started as a fork: there is no work of yours for it to start from.
+plays_held: {{agent}} was not started: you play {{plays}}, so what you start plays {{plays}} too, not {{asked}}.
+fork_here: This is the call that started you, a fork of the agent that made it. What follows is your own task.
+fork_elsewhere: This call's answer went to the agent that made it, not to you.

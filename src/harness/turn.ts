@@ -925,7 +925,7 @@ export class Turn {
     });
   }
 
-  /** Whether the lead keeps an activated lore entry whole in its window (series 1.2's plan, its section 6.2): undefined where its window holds no such entry, or it has none yet. */
+  /** Whether the lead keeps an activated lore entry whole in its window (series 1.2's plan, its section 6.2): `Window.keeps` of `lore:<id>`, so false also where its window found no place for the entry and it holds none of the prompt; undefined where its window holds no such entry otherwise, or it has none yet. */
   #loreKept(id: string): boolean | undefined {
     return this.#windows?.of(this.#lead)?.keeps(`lore:${id}`);
   }

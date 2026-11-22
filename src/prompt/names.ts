@@ -23,7 +23,7 @@ import type { Slice, TurnPrompt } from "./prompt";
  * read whole.
  */
 export interface Reading {
-  /** Whether the lead keeps an entry whole: false where it let it go, undefined where its window holds no such entry. Absent: no lead's window is followed. */
+  /** Whether the lead keeps an entry whole: false where it let it go, or where its window found no place for the entry and the lead holds none of the prompt it was given; undefined where its window holds no such entry otherwise. Absent: no lead's window is followed. */
   kept?(id: string): boolean | undefined;
   /** The ratio a size is told at (`tokens.charsPerToken`). */
   sizes: PullSizes;

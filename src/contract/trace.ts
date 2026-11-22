@@ -197,10 +197,11 @@ export type TraceEvent =
    * it is over where `tokens` passes `most`, and nothing is refused for that (a lead's). `judges`: the
    * call is a judging model's (§5.4), answering the question rule `rule` about a message of the agent
    * `agent` (its handle), so the live view shows a judge, not another author. `operation`: what its
-   * calls are for; `for`: the purpose it was started for, where one is known; `sent`: each item it was
-   * handed, with its size and who chose it (`given` names them as it always did); `api`: the model
-   * layer's name for the API its connection's provider speaks. A record made before RPH gave these has
-   * none of them.
+   * calls are for; `for`: the purpose it works for, where one is known: the one its start named, or
+   * since a message to it named one, that one (a job's agent whose start named none: the definition
+   * it runs as); `sent`: each item it was handed, with its size and who chose it (`given` names them
+   * as it always did); `api`: the model layer's name for the API its connection's provider speaks. A
+   * record made before RPH gave these has none of them.
    */
   | { kind: "agent_started"; definition: string; connection: string; model: string; effort?: Effort; set?: Effort; session: string; given: string[]; tools?: { tokens: number; most: number }; judges?: { rule: string; agent: string }; operation?: AgentOperation; for?: string; sent?: SentItem[]; api?: string }
   /**

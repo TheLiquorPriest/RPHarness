@@ -56,6 +56,9 @@ export interface JobView {
   stoppedBy?: JobStopper;
   /** The attachments its start named, by name, kept with the rest of its start (agent, brief, limits, the turn in `scope`) so a job that waited can wait again after a restart. */
   attach?: string[];
+  /** The purpose its start named (`for`), and the names of its definition's list for it that its start left out (`leave`), kept with the rest of its start. */
+  for?: string;
+  leave?: string[];
   /** The character its agent plays, by name, as its start named it (`plays`); kept so a job started again, or waiting again after a restart, plays it too. */
   plays?: string;
   /** The limits of its own its start gave. */
@@ -601,6 +604,11 @@ export interface DefinitionView {
   tools: string[];
   reads: string[];
   given: string[];
+  /**
+   * What it is handed for each purpose a start may name (`purposes:`), each by name as written; a
+   * start that names none, or one not here, is handed `given`. Absent where its header has none.
+   */
+  purposes?: Record<string, string[]>;
   /** The definition its `write_reply` hands the prose to, as its header names it (§10.6, C8). Absent when it names none: code names no writer of its own. */
   writer?: string;
 }

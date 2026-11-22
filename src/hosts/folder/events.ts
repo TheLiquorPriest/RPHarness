@@ -1,6 +1,7 @@
 // What RPH tells the folder host (Appendix A `TurnEvents`), kept as lines of
 // `host/chats/<chat>/events.jsonl` (a job of no chat's in its user's own records). The folder host has no views of its own to attach, so it
-// resolves no attachment and only keeps the list. Dropping an agent's writes puts back each file
+// resolves no attachment and only keeps the list, with the purpose named for it; a preview's list
+// it does not keep, since nobody was given it. Dropping an agent's writes puts back each file
 // that agent wrote this turn, as it was before the agent's first write, unless someone changed the
 // file after the agent's last write; such a file is kept, and the record says so.
 
@@ -31,8 +32,9 @@ export function folderEvents(site: Site, clock: Clock, fileSerial: Serial): Turn
   return {
     intent: (scope, text) => keep(scope, "intent", { text }),
 
-    async attachments(scope, agent, refs) {
-      await keep(scope, "attachments", { agent, refs: refs.map((r) => ({ ref: r.ref, from: r.from, own: r.own })) });
+    async attachments(scope, agent, refs, moment) {
+      if (moment.preview === true) return [];
+      await keep(scope, "attachments", { agent, refs: refs.map((r) => ({ ref: r.ref, from: r.from, own: r.own })), ...(moment.purpose !== undefined ? { purpose: moment.purpose } : {}) });
       return [];
     },
 

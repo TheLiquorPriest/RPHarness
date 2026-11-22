@@ -305,8 +305,9 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     agentDrop(team, own.get("agent_drop")),
     jobStart(core.jobs, own.get(JOB_START), settings.jobs.perRun, team),
     ...jobTools(core.jobs, own, settings.perCall),
-    promptTool({ prompt, guidance, texts: own, env }),
-    promptMapWrite({ prompt, guidance, texts: own, env, signatureHead: settings.signatureHead }),
+    // A job's run follows no lead's window: every activated entry is read whole.
+    promptTool({ prompt, guidance, texts: own, env, reading: { sizes } }),
+    promptMapWrite({ prompt, guidance, texts: own, env, reading: { sizes }, signatureHead: settings.signatureHead }),
     ...baseTools({ env, guidance, texts: own, ids: () => core.ids(), gapHits: settings.gapHits, perCall: settings.perCall, sizes, ...(env.web !== undefined ? { web: env.web } : {}) }),
     ...searchTools({
       reach: {

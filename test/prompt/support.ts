@@ -12,6 +12,7 @@ import { DEFAULT_SETTINGS } from "../../src/harness/settings";
 import { promptMapWrite } from "../../src/prompt/tools";
 import { memoryJobs } from "../../src/testing/rig";
 import type { ToolText } from "../../src/tools/kit";
+import type { PullSizes } from "../../src/tools/pull";
 
 export const SCOPE: Scope = { user: "u-1", chat: "c-1", session: "s-1", turn: "t-1" };
 export const LEAD: AgentRef = { id: "lead", definition: "lead" };
@@ -380,9 +381,12 @@ export async function turnOf(host: MemoryHost, built: BuiltPrompt, lore: string[
   return TurnPrompt.read({ env: host.env, scope: SCOPE, messages: built.messages });
 }
 
+/** How much a part of a text holds and the ratio a size is told at, as the settings ship them. */
+export const SIZES: PullSizes = { partTokens: DEFAULT_SETTINGS.partTokens, charsPerToken: DEFAULT_SETTINGS.tokens.charsPerToken };
+
 /** A mapper's `prompt_map_write` call on `prompt`, its signatures keeping `head` characters (the setting's default when not given): the answer's text, and whether it is an error. */
 export async function write(host: MemoryHost, prompt: TurnPrompt, slices: JsonValue, head = DEFAULT_SETTINGS.signatureHead): Promise<{ text: string; error: boolean }> {
-  const tool = promptMapWrite({ prompt: async () => prompt, guidance: shippedParts(), texts: new Map([["prompt_map_write", await shippedTool("prompt_map_write")]]), env: host.env, signatureHead: head });
+  const tool = promptMapWrite({ prompt: async () => prompt, guidance: shippedParts(), texts: new Map([["prompt_map_write", await shippedTool("prompt_map_write")]]), env: host.env, reading: { sizes: SIZES }, signatureHead: head });
   const result = await tool.run({ slices }, ctxOf(MAPPER));
   return { text: result.content.map((part) => (part.type === "text" ? part.text : "")).join(""), error: result.error === true };
 }

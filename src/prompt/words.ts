@@ -2,11 +2,19 @@
 // `.prompts/prompt-map.md`, filled in with the facts; code adds only the line breaks between them.
 // The notices about the prompt's shape are lines of the host's `.prompts/notices.md`, the one file
 // for notices (App. E), which the briefing and the Prompt page take too. A line the file does not
-// have is left out.
+// have is left out, but for an entry the lead let go: without `entry_line` it is given whole.
+import type { LoreEntry } from "../contract";
 import type { Guidance } from "../files/api";
 import type { Words } from "../tools/kit";
+import { type PullSizes, tokensOf } from "../tools/pull";
 import type { Item } from "./names";
 import type { Slice, TurnPrompt } from "./prompt";
+
+/** An activated entry the listing names, as its reader may read it, and whether the lead keeps it whole (undefined where no lead's window holds it). */
+export interface ListedEntry {
+  entry: LoreEntry;
+  kept?: boolean;
+}
 
 /** The prompt part that holds every line of the prompt map's words. */
 export const PROMPT_PART = "prompt-map";
@@ -81,16 +89,16 @@ export function laid(items: readonly Item[], words: Words): string {
       case "entry": {
         const { entry } = item;
         const knowing = entry.knowing;
-        text = lines([
-          words("entry_head", {
-            id: entry.id,
-            title: entry.title,
-            source: entry.source,
-            ...(knowing?.by === "characters" ? { known_by: knowing.names } : {}),
-            ...(knowing?.by === "gate" ? { gate: { name: knowing.gate, ...(knowing.open ? { open: true } : {}) } } : {}),
-          }),
-          entry.text,
-        ]);
+        const marks = {
+          id: entry.id,
+          title: entry.title,
+          source: entry.source,
+          ...(knowing?.by === "characters" ? { known_by: knowing.names } : {}),
+          ...(knowing?.by === "gate" ? { gate: { name: knowing.gate, ...(knowing.open ? { open: true } : {}) } } : {}),
+        };
+        // An entry the lead let go is its line, with its size and the call that reads it whole; a file with no such line gives it whole.
+        const line = item.letGo === undefined ? undefined : words("entry_line", { ...marks, tokens: item.letGo.tokens, ...(entry.gist !== undefined ? { gist: entry.gist } : {}) });
+        text = line !== undefined && line !== "" ? line : lines([words("entry_head", marks), entry.text]);
         break;
       }
     }
@@ -143,8 +151,13 @@ function preset(ref: { id: string; name?: string; revision?: string }): { id: st
   return { id: ref.id, name: ref.name ?? ref.id, ...(ref.revision !== undefined ? { revision: ref.revision } : {}) };
 }
 
-/** The map, as `prompt` with no names gives it: each slice in order with its kind, behaviour, size and line; each run of chat history as one line; the lore that activated; then the notices, in the notices' own words. */
-export function listing(prompt: TurnPrompt, words: Words, notices: Words): string {
+/**
+ * The map, as `prompt` with no names gives it: each slice in order with its kind, behaviour, size in
+ * tokens and line; each run of chat history as one line; the lore that activated, each entry the
+ * reader may read with its size and whether the lead keeps it whole or let it go; then the notices,
+ * in the notices' own words.
+ */
+export function listing(prompt: TurnPrompt, words: Words, notices: Words, sizes: PullSizes, lore: readonly ListedEntry[]): string {
   const rows: (string | undefined)[] = [];
   const name = prompt.preset?.name ?? prompt.preset?.id;
   rows.push(prompt.mapped ? words("map_learned", { ...(name !== undefined ? { preset: name } : {}) }) : words("map_raw"));
@@ -152,7 +165,8 @@ export function listing(prompt: TurnPrompt, words: Words, notices: Words): strin
   const flush = () => {
     const first = run[0]?.source;
     const last = run.at(-1)?.source;
-    if (first !== undefined && last !== undefined) rows.push(words("map_history", { count: run.length, first: first.index, last: last.index, length: run.reduce((sum, slice) => sum + prompt.text(slice).length, 0) }));
+    const length = run.reduce((sum, slice) => sum + prompt.text(slice).length, 0);
+    if (first !== undefined && last !== undefined) rows.push(words("map_history", { count: run.length, first: first.index, last: last.index, length, tokens: tokensOf(length, sizes) }));
     run = [];
   };
   for (const slice of prompt.slices) {
@@ -162,11 +176,13 @@ export function listing(prompt: TurnPrompt, words: Words, notices: Words): strin
     }
     flush();
     const key = slice.from === "unclaimed" ? "map_unclaimed" : "map_slice";
+    const length = prompt.text(slice).length;
     rows.push(
       words(key, {
         marker: slice.marker,
         kind: slice.kind,
-        length: prompt.text(slice).length,
+        length,
+        tokens: tokensOf(length, sizes),
         ...(slice.behaviour !== undefined ? { behaviour: slice.behaviour } : {}),
         ...(slice.line !== undefined && slice.line !== "" ? { line: slice.line } : {}),
         ...(slice.block !== undefined ? { block: slice.block } : {}),
@@ -176,5 +192,6 @@ export function listing(prompt: TurnPrompt, words: Words, notices: Words): strin
   flush();
   const ids = prompt.facts.activated.map((entry) => entry.id);
   if (ids.length > 0) rows.push(words("map_lore", { ids }));
+  for (const { entry, kept } of lore) rows.push(words("map_entry", { id: entry.id, title: entry.title, source: entry.source, tokens: tokensOf(entry.text.length, sizes), ...(kept === true ? { kept: true } : {}), ...(kept === false ? { let_go: true } : {}) }));
   return lines([lines(rows), ...noticeLines(prompt, notices)]);
 }

@@ -1,15 +1,17 @@
 // The prompt map's tools (§4.8 "Tools and names"): `prompt`, which gives the map or the text of any
 // part of the prompt by name, and `prompt_map_write`, by which a mapper saves the map it learned.
 // Each one's description and its arguments' are its file in `.tools/`, read by the harness with its
-// other tools' files (`PROMPT_TOOLS`); every answer is a line of `.prompts/prompt-map.md`.
+// other tools' files (`PROMPT_TOOLS`); every answer is a line of `.prompts/prompt-map.md`. A name is
+// read as the lead's window has the lore (series 1.2's plan, its section 6.2): `kind(lore)` gives an
+// entry the lead let go as its line, and the map says of each entry which.
 import type { AgentRef, Environment, JsonValue, SliceBehaviour, SliceKind, ToolCtx } from "../contract";
 import type { Guidance } from "../files/api";
-import { answer, argumentsOf, fieldsOf, type OwnTool, text, type ToolText } from "../tools/kit";
+import { answer, argumentsOf, fieldsOf, type OwnTool, text, type ToolText, type Words } from "../tools/kit";
 import { BEHAVIOURS, learn, type WrittenSlice } from "./learn";
-import { findName, promptName, SLICE_KINDS } from "./names";
+import { activatedEntries, findName, promptName, type Reading, SLICE_KINDS } from "./names";
 import { keepSceneMap, type SceneMap } from "./memory";
 import type { TurnPrompt } from "./prompt";
-import { laid, listing, noticeWords, promptWords } from "./words";
+import { laid, type ListedEntry, listing, noticeWords, promptWords } from "./words";
 
 /** The names of these tools, whose files the harness reads with its other tools' (`.tools/<name>.md`). */
 export const PROMPT_TOOLS = ["prompt", "prompt_map_write"] as const;
@@ -23,8 +25,24 @@ export interface PromptToolsDeps {
   /** Each tool's file, by tool name. */
   texts: ReadonlyMap<string, ToolText>;
   env: Pick<Environment, "prompt">;
+  /** How a name is read: what the turn's lead keeps whole of the lore (none in a job's run), and the ratio sizes are told at. */
+  reading: Reading;
   /** The scene's copy of the map, which a saved map replaces from this turn on; absent: the host's map alone is kept. */
   sceneMap?: SceneMap;
+}
+
+/** The map as `prompt` lays it out for `reader`: with each activated entry it may read, which the host is asked for; where it cannot give them, the map names their ids alone. */
+async function mapFor(deps: PromptToolsDeps, prompt: TurnPrompt, words: Words, notices: Words, reader: AgentRef): Promise<string> {
+  const ids = prompt.facts.activated.map((entry) => entry.id);
+  const entries = await activatedEntries(prompt, ids, reader).catch((error: unknown) => {
+    prompt.sources.env.log.warn("The lore that activated could not be read for the prompt map; it names their ids alone.", { error: error instanceof Error ? error.message : String(error) });
+    return [];
+  });
+  const lore: ListedEntry[] = entries.map((entry) => {
+    const kept = deps.reading.kept?.(entry.id);
+    return { entry, ...(kept !== undefined ? { kept } : {}) };
+  });
+  return listing(prompt, words, notices, deps.reading.sizes, lore);
 }
 
 export function promptTool(deps: PromptToolsDeps): OwnTool {
@@ -40,8 +58,8 @@ export function promptTool(deps: PromptToolsDeps): OwnTool {
       if (prompt === undefined) return answer(words("no_prompt"), true);
       const given = fieldsOf(args)["names"];
       const names = [...new Set(Array.isArray(given) ? given.filter((name): name is string => typeof name === "string" && name.trim() !== "") : [])];
-      if (names.length === 0) return answer(listing(prompt, words, notices));
-      const found = await Promise.all(names.map(async (name) => ({ name, items: await findName(prompt, name, ctx.agent) })));
+      if (names.length === 0) return answer(await mapFor(deps, prompt, words, notices, ctx.agent));
+      const found = await Promise.all(names.map(async (name) => ({ name, items: await findName(prompt, name, ctx.agent, deps.reading) })));
       const texts = found.map(({ name, items }) => (items === undefined ? words("no_part", { name }) : laid(items, words)));
       const shown = texts.filter((text): text is string => text !== undefined && text !== "");
       return answer(shown.length === 0 ? undefined : shown.join("\n\n"), found.every(({ items }) => items === undefined));
@@ -105,7 +123,7 @@ export function promptMapWrite(deps: PromptToolsDeps & { signatureHead: number }
       const said = [
         words("write_saved", { preset: name, count: learned.map.slices.length }),
         learned.kept.length > 0 ? words("write_kept", { markers: learned.kept }) : undefined,
-        listing(prompt, words, notices),
+        await mapFor(deps, prompt, words, notices, ctx.agent),
       ].filter((line): line is string => line !== undefined && line !== "");
       return answer(said.length === 0 ? undefined : said.join("\n"));
     },
@@ -114,16 +132,17 @@ export function promptMapWrite(deps: PromptToolsDeps & { signatureHead: number }
 
 /**
  * A part of the prompt by its name as `delegate` attaches it and a definition's `given:` names it
- * (`prompt:persona`, `prompt:kind(style)`): its text as `prompt` gives it, or undefined when the
- * prompt has nothing of that name, which the attachment then lists as not found. This is the
- * `slice` a team and its attachments are made with.
+ * (`prompt:persona`, `prompt:kind(style)`): its text as `prompt` gives it, read as `reading` says
+ * (`prompt:kind(lore)` holds the entries the lead keeps whole and the lines of the rest), or
+ * undefined when the prompt has nothing of that name, which the attachment then lists as not found.
+ * This is the `slice` a team and its attachments are made with.
  */
-export function promptSlice(prompt: () => Promise<TurnPrompt | undefined>, guidance: Pick<Guidance, "part">): (ref: string, reader: AgentRef) => Promise<string | undefined> {
+export function promptSlice(prompt: () => Promise<TurnPrompt | undefined>, guidance: Pick<Guidance, "part">, reading?: Reading): (ref: string, reader: AgentRef) => Promise<string | undefined> {
   return async (ref, reader) => {
     const name = promptName(ref);
     if (name === undefined) return undefined;
     const [turn, words] = await Promise.all([prompt(), promptWords(guidance)]);
-    const items = turn === undefined ? undefined : await findName(turn, name, reader);
+    const items = turn === undefined ? undefined : await findName(turn, name, reader, reading);
     return items === undefined ? undefined : laid(items, words);
   };
 }

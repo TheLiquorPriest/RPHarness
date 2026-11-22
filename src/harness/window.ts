@@ -29,11 +29,12 @@ const LINES_PART = "window";
 /** How kept things are laid out (`.prompts/window-kept.md`). */
 const KEPT_PART = "window-kept";
 
-/** An activated lore entry, as the lead may read it: what finds it in the prompt. */
+/** An activated lore entry, as the lead may read it: what finds it in the prompt, and what its line says of it (its title, and the host's index line where it keeps one). */
 export interface LoreText {
   id: string;
   title: string;
   text: string;
+  gist?: string;
 }
 
 /** What a lead's builder placed: the prompt's messages and slices, what the session carries, the briefing and the items given by name. */
@@ -124,7 +125,7 @@ export function leadPlaced(of: LeadPlaced): Placed {
       for (const message of messages.values()) {
         const at = textOf(message).indexOf(sought);
         if (at < 0) continue;
-        things.push({ name: `lore:${entry.id}`, kind: "lore", what: { title: entry.title }, places: [{ message, ranges: [[at, at + sought.length]] }], piece: { part: "prompt", name: "lore" } });
+        things.push({ name: `lore:${entry.id}`, kind: "lore", what: { title: entry.title, id: entry.id, ...(entry.gist !== undefined ? { gist: entry.gist } : {}) }, places: [{ message, ranges: [[at, at + sought.length]] }], piece: { part: "prompt", name: "lore" } });
         break;
       }
     }

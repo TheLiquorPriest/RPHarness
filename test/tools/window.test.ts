@@ -63,7 +63,7 @@ test("a lead lets go of a lore entry, a section of the briefing and a result in 
   for (const text of [LORE, WORLD, TIDES]) expect(all(second!)).toContain(text);
   const sent = all(third!);
   for (const text of [LORE, WORLD, TIDES]) expect(sent).not.toContain(text);
-  expect(sent).toMatch(/\[Let go: lore:bell, \d+ tokens, The drowned bell\. window \{"bring_back": \["lore:bell"\]\} brings it back whole\.\]/);
+  expect(sent).toMatch(/\[Let go: lore:bell, \d+ tokens, The drowned bell\. window \{"bring_back": \["lore:bell"\]\} brings it back whole, and lore_read \{"ids": \["bell"\]\} reads it\.\]/);
   expect(sent).toMatch(/\[Let go: briefing:world, \d+ tokens\. window \{"bring_back": \["briefing:world"\]\} brings it back whole\.\]/);
   expect(answerTo(third!, "c1")).toMatch(/^\[Let go: call:c1, \d+ tokens, the result of tide_table\. window \{"bring_back": \["call:c1"\]\} brings it back whole\.\]$/);
   // The opening block is what it was, byte for byte.

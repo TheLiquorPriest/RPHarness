@@ -535,6 +535,31 @@ export class Window {
   }
 
   /**
+   * Whether a thing stands whole in the agent's requests from its next one on, what it asked since
+   * its last request counted, the last change standing: carried with nothing it stands inside let
+   * go, or kept by a handoff it asked. Undefined where the window holds no such thing.
+   */
+  keeps(name: string): boolean | undefined {
+    const thing = this.#things.get(name.trim());
+    if (thing === undefined) return undefined;
+    const asked = (at: Thing): boolean | undefined => {
+      let whole: boolean | undefined;
+      for (const change of this.#queued) if (change.op !== "handoff" && change.name === at.name) whole = change.op === "bring_back";
+      return whole;
+    };
+    // A handoff asked keeps whole what it names, each as its later changes leave it; nothing stands inside another after it.
+    const handoff = this.#queued.findLastIndex((change) => change.op === "handoff");
+    if (handoff >= 0) {
+      let whole = (this.#queued[handoff] as Extract<Change, { op: "handoff" }>).keep.includes(thing.name);
+      for (const change of this.#queued.slice(handoff + 1)) if (change.op !== "handoff" && change.name === thing.name) whole = change.op === "bring_back";
+      return whole;
+    }
+    if (this.#within().has(thing)) return false;
+    for (let at: Thing | undefined = thing; at !== undefined; at = at.outer) if (!(asked(at) ?? at.state === "carried")) return false;
+    return true;
+  }
+
+  /**
    * What a message the window put in place of one its builder placed holds, by part: each thing
    * still carried whole in it by its own part, its line and the rest by the message's own.
    */

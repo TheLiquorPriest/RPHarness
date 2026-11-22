@@ -29,6 +29,9 @@
 //   renders, for a host that words many lines by one text.
 // - `SHIPPED_GUIDANCE`: where RPH's shipped files are, fixed where the package is installed, for a
 //   host to serve through its own file port as the lowest level.
+// - `keptLoreFile`: the name of the file in a session's cache folder that holds a lore entry's text
+//   as RPH keeps it (series 1.2's plan, its section 6.2), so a host that lists the scene's lore names
+//   the file of each entry's text without reading RPH's session file.
 
 export { mergedConfig, SETTINGS } from "./harness/settings";
 export { checkSettingValue } from "./harness/settings/check";
@@ -39,3 +42,4 @@ export { placeOf } from "./model/place";
 export { runPattern, type PatternRun } from "./files/pattern";
 export { renderTemplate, templateOf, type TemplateRender } from "./files/template";
 export { SHIPPED_GUIDANCE } from "./harness/shipped";
+export { keptLoreFile } from "./sessions/cache";

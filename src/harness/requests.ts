@@ -48,6 +48,11 @@ export function placed<M extends object>(message: M, block: string): M {
   return message;
 }
 
+/** The block a message RPH placed in a request is part of (`placed`); undefined for a message it did not place. */
+export function placedAs(message: object): string | undefined {
+  return blocks.get(message);
+}
+
 /** A call's messages, in order, as role and text, each RPH placed with its block; `opening` is the agent's opening block as the runner made it. */
 export function sentMessages(messages: readonly Message[], opening?: Message): KeptMessage[] {
   return messages.map((message) => {

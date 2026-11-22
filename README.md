@@ -12,7 +12,7 @@ Working, and young. One host embeds it today: [LumiRPEngine](https://github.com/
 
 What it has:
 
-- **A turn for a lead agent** on pi's loop: limits, stop codes, a trace of every call, and each connection's throttle (its requests and tokens a minute and its calls at once, across every agent, turn and job, each wait in the trace).
+- **A turn for a lead agent** on pi's loop: limits, stop codes, a trace of every call (its request by part, what the agent's calls are for, and what it asked of the provider's cache), and each connection's throttle (its requests and tokens a minute and its calls at once, across every agent, turn and job, each wait in the trace).
 - **The reply in three forms,** set per connection: tagged in the lead's message, written in two steps, or the whole message. One reply per turn, released once.
 - **Guidance from files:** definitions, the instruction stack by level (shipped, the user's, a character's, a chat's), skills, prompt parts, and rules that fire on events, on facts the host gives, at a run's end, or on a yes-or-no question judged by a model.
 - **Sub-agents** (`delegate`, `ask_author`, `agent_message`, `agent_drop`) that own what they wrote.

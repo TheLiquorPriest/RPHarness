@@ -148,6 +148,7 @@ export class Judges implements QuestionRules {
       ...(keep !== undefined ? { keep } : {}),
       // Its start record says it is a judge, of which rule, about whose message.
       judges: { rule: question.rule, agent: question.agent.id },
+      operation: "judge",
     });
     const work = runner.start({ messages: [userMessage(text, d.env.clock.now())] });
     const untrack = d.track({ runner, work });

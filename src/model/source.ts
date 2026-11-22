@@ -5,7 +5,7 @@
 
 import type { StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
-import type { ModelLimits, RunScope, ToolsAs, TraceEvent } from "../contract";
+import type { CacheLifetime, CacheMark, ModelLimits, RunScope, ToolsAs, TraceEvent } from "../contract";
 import type { FailureFacts } from "./failure";
 
 /**
@@ -54,9 +54,12 @@ export interface AgentModel {
  * knew of it (`call_facts`), by which the run sorts it and decides whether to make it again: the run
  * traces that as `call_failed`; and, as a call ends, failed or stopped, before its request ever went
  * out (`call_unmade`: stopped while it waited for its connection, no key, too big for the minute), that
- * it was no call: the run gives back the call it counted as it began.
+ * it was no call: the run gives back the call it counted as it began. As each request goes out, what
+ * it asked of its provider's cache (`cache`): the lifetime asked, the marks it placed, and how long
+ * the provider keeps what it was asked to keep, in milliseconds, where the layer knows it
+ * (`lifetime`), which the run judges a lapse of the cache by.
  */
-export type LayerEvent = Extract<TraceEvent, { kind: "connection_wait" | "connection_stand_in" | "effort_lowered" | "limit" }> | { kind: "call_facts"; facts: FailureFacts } | { kind: "call_unmade" };
+export type LayerEvent = Extract<TraceEvent, { kind: "connection_wait" | "connection_stand_in" | "effort_lowered" | "limit" }> | { kind: "call_facts"; facts: FailureFacts } | { kind: "call_unmade" } | { kind: "cache"; asked: CacheLifetime; marks: CacheMark[]; lifetime?: number };
 
 /** What the runner hands an agent's stream function besides pi-ai's options: where the layer tells the agent's run of each such event (absent: nobody is told), and how many times the layer makes a call that failed before any of its answer came again. */
 export interface LayerOptions {

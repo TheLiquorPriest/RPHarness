@@ -401,7 +401,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
         }
         if (ask.goOn.line !== undefined) messages.push(userMessage(ask.goOn.line.trimEnd(), env.clock.now()));
       }
-      const work = runner.start({ messages }, { ...(ask.parent !== undefined ? { parent: ask.parent } : {}), given: made.given });
+      const work = runner.start({ messages }, { ...(ask.parent !== undefined ? { parent: ask.parent } : {}), given: made.given, sent: made.sent });
       const entry = { runner, work };
       working.add(entry);
       signal.addEventListener("abort", stop, { once: true });

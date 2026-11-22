@@ -1,0 +1,219 @@
+// The `window` tool in whole turns (series 1.2's plan, its section 7.2), in RPH's shipped words: a
+// lead lets go of a lore entry, a section of the briefing and a result in one call, and its next
+// request holds their lines; it lists its window, brings a thing back whole and hands off; a
+// sub-agent lets go of an item it was given; a lead hands a thing of its window to a sub-agent by
+// its name; a host asks a turn to start with things let go; and the session's compaction still
+// works after a thing was let go. Every text is invented.
+import { afterEach, expect, test } from "bun:test";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import type { Message } from "@earendil-works/pi-ai";
+import type { PromptMessage, TurnOutcome, TurnRequest } from "../../src/contract";
+import { type HostToolFixture, PROMPT, request, said, type Stage, stage, textOf, WatchedSink } from "../harness/support";
+
+let open: Stage | undefined;
+afterEach(async () => {
+  await open?.close();
+  open = undefined;
+});
+
+const LORE = "The drowned bell lies under the harbour; it rings in storms.";
+const WORLD = "Fixture world: the storm is an hour off, and the boat is two days late.";
+const TIDES = `Fixture tide table: ${"high water at six, low water at noon; ".repeat(12)}`.trim();
+const NOTE = "Fixture note: the supply boat is two days late, held at the mainland by the gale.";
+const NOTES = "chats/wren-hale/lighthouse/persistent-workspace/notes.md";
+const chief = (tools: string, given = "prompt:*, briefing") => `---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [${tools}]\ngiven: [${given}]\n---\nFixture chief: you run the turn.\n`;
+const SCOUT = "---\nname: scout\ndescription: Fixture scout.\nmodel: default\ntools: [window]\n---\nFixture scout: you read what you are given.\n";
+const TOOLS: Record<string, HostToolFixture> = { tide_table: { tier: "read", description: "Fixture: gives the tide table.", run: async () => said(TIDES) } };
+/** The fixture prompt with an entry of the lore in it, after the card. */
+const LORE_PROMPT: PromptMessage[] = [...PROMPT.slice(0, 2), { role: "system", content: `Fixture lore:\n${LORE}` }, ...PROMPT.slice(2)];
+const BRIEFING = [{ name: "world", text: WORLD }];
+
+/** Plays a turn whose prompt activated the bell's entry of the lore. */
+async function played(s: Stage, req: TurnRequest): Promise<TurnOutcome> {
+  await mkdir(join(s.dir, "host", "lore"), { recursive: true });
+  await writeFile(join(s.dir, "host", "lore", "bell.json"), JSON.stringify({ id: "bell", source: "harbour-book", title: "The drowned bell", keys: ["bell"], text: LORE }));
+  await s.host.givePrompt(req.scope, { messages: req.prompt, activated: [{ id: "bell", source: "harbour-book", title: "The drowned bell" }] });
+  return s.harness.answer(req, new WatchedSink(s.clock), new AbortController().signal);
+}
+
+const call = (name: string, id: string, args: Record<string, unknown> = {}) => ({ pieces: [{ call: name, args: args as never, id }] });
+const reply = { pieces: [{ text: "<reply>No boat tonight.</reply>" }] };
+
+function all(request: { messages: readonly Message[] }): string {
+  return request.messages.map((message) => textOf(message)).join("\n");
+}
+
+function answerTo(request: { messages: readonly Message[] }, id: string): string {
+  const found = request.messages.find((message) => message.role === "toolResult" && message.toolCallId === id);
+  return found === undefined ? "" : textOf(found);
+}
+
+test("a lead lets go of a lore entry, a section of the briefing and a result in one call: its next request holds their lines and not their text, the answer says what it spares and costs, and the trace holds a record of each", async () => {
+  const s = (open = await stage({
+    files: { ".agents/chief.md": chief("tide_table, window") },
+    tools: TOOLS,
+    answers: [call("tide_table", "c1"), call("window", "w1", { let_go: [{ name: "lore:bell" }, { name: "briefing:world" }, { name: "call:c1" }] }), reply],
+  }));
+
+  const outcome = await played(s, request("t1", { lead: "chief", prompt: LORE_PROMPT, briefing: BRIEFING }));
+
+  expect(outcome.status).toBe("released");
+  const [first, second, third] = s.model.requests;
+  for (const text of [LORE, WORLD, TIDES]) expect(all(second!)).toContain(text);
+  const sent = all(third!);
+  for (const text of [LORE, WORLD, TIDES]) expect(sent).not.toContain(text);
+  expect(sent).toMatch(/\[Let go: lore:bell, \d+ tokens, The drowned bell\. window \{"bring_back": \["lore:bell"\]\} brings it back whole\.\]/);
+  expect(sent).toMatch(/\[Let go: briefing:world, \d+ tokens\. window \{"bring_back": \["briefing:world"\]\} brings it back whole\.\]/);
+  expect(answerTo(third!, "c1")).toMatch(/^\[Let go: call:c1, \d+ tokens, the result of tide_table\. window \{"bring_back": \["call:c1"\]\} brings it back whole\.\]$/);
+  // The opening block is what it was, byte for byte.
+  expect(third!.messages[0]).toEqual(first!.messages[0]!);
+
+  const answer = answerTo(third!, "w1");
+  for (const name of ["lore:bell", "briefing:world", "call:c1"]) expect(answer).toMatch(new RegExp(`${name} is let go from your next call: its \\d+ tokens become a line of \\d+\\.`));
+  expect(answer).toMatch(/From your next call each call is spared \d+ tokens \(\d+ at the cached weight of [\d.]+\), and that call writes \d+ tokens to the cache again, once \(\d+ at the write weight of 1\.25\)\./);
+
+  const records = s.trace.of("window");
+  expect(records.map((record) => [record.agent?.definition, record.event.action, record.event.items.map((item) => item.id)])).toEqual([
+    ["chief", "let_go", ["lore:bell"]],
+    ["chief", "let_go", ["briefing:world"]],
+    ["chief", "let_go", ["call:c1"]],
+  ]);
+  expect(records[0]!.event.costTokens).toBeGreaterThan(0);
+  expect(records.slice(1).map((record) => record.event.costTokens)).toEqual([0, 0]);
+});
+
+test("the ledger lists what the window holds, each with its size and where it stands; bring_back makes one thing whole again", async () => {
+  const s = (open = await stage({
+    files: { ".agents/chief.md": chief("tide_table, window") },
+    tools: TOOLS,
+    answers: [call("tide_table", "c1"), call("window", "w0"), call("window", "w1", { let_go: [{ name: "lore:bell", note: "The bell rings in storms." }, { name: "briefing:world" }] }), call("window", "w2"), call("window", "w3", { bring_back: ["briefing:world"] }), reply],
+  }));
+
+  await played(s, request("t1", { lead: "chief", prompt: LORE_PROMPT, briefing: BRIEFING }));
+
+  const requests = s.model.requests;
+  const listed = answerTo(requests[2]!, "w0");
+  expect(listed).toMatch(/^Your window as of your last request, \d+ tokens with your opening instructions and tools, holds \d+ things:/);
+  expect(listed).toMatch(/\nlore:bell: a lore entry, The drowned bell, \d+ tokens, age 2, carried\./);
+  expect(listed).toMatch(/\nbriefing:world: a section of the briefing, \d+ tokens, age 2, carried\./);
+  expect(listed).toMatch(/\nbriefing:rest: a section of the briefing, \d+ tokens/);
+  expect(listed).toMatch(/\nprompt:[^:]+: a slice of the prompt \(\w+\), \d+ tokens/);
+  expect(listed).toMatch(/\ncall:c1: the result of tide_table, \d+ tokens, age 1, carried\./);
+  const after = answerTo(requests[4]!, "w2");
+  expect(after).toMatch(/\nlore:bell: a lore entry, The drowned bell, \d+ tokens, age 4, let go with your note\./);
+  expect(after).toMatch(/\nbriefing:world: a section of the briefing, \d+ tokens, age 4, let go\./);
+  expect(all(requests[4]!)).toContain("Your note: The bell rings in storms.");
+
+  const back = requests[5]!;
+  expect(answerTo(back, "w3")).toMatch(/^briefing:world comes back whole at your next call: its line of \d+ tokens becomes its \d+\.\nFrom your next call each call (is spared|carries) \d+ tokens/);
+  expect(all(back)).toContain(WORLD);
+  expect(all(back)).not.toContain(LORE);
+  expect(s.trace.of("window").map((record) => record.event.action)).toEqual(["note", "let_go", "restore"]);
+});
+
+test("after a handoff the next request holds the opening block, the note and the things kept whole, and nothing else of the run", async () => {
+  const note = "The boat is late; the tide table is all that matters now.";
+  const s = (open = await stage({
+    files: { ".agents/chief.md": chief("tide_table, window") },
+    tools: TOOLS,
+    answers: [call("tide_table", "c1"), call("window", "w1", { handoff: { note, keep: ["call:c1", "nothing-of-mine"] } }), reply],
+  }));
+
+  const outcome = await played(s, request("t1", { lead: "chief", prompt: LORE_PROMPT, briefing: BRIEFING }));
+
+  expect(outcome.status).toBe("released");
+  const [first, , third] = s.model.requests;
+  expect(third!.messages).toHaveLength(2);
+  expect(third!.messages[0]).toEqual(first!.messages[0]!);
+  expect(textOf(third!.messages[1]!)).toBe(`# Your handoff note\n\n${note}\n\n## call:c1\n\n${TIDES}`);
+  expect(s.trace.of("window").map((record) => [record.event.action, record.event.items.map((item) => item.id)])).toEqual([["handoff", ["call:c1"]]]);
+  // The handoff's own call and its answer went with the rest; the answer is in the trace.
+  const told = JSON.stringify(s.trace.of("tool_ended").find((record) => record.event.callId === "w1")?.event.result);
+  expect(told).toContain("From your next call you go on in a fresh window: your opening instructions, your tools and your note, with call:c1 whole.");
+  expect(told).toContain("nothing-of-mine is not in your window, so it is not kept.");
+});
+
+test("a sub-agent lets go of an item it was given, its note in its place", async () => {
+  const s = (open = await stage({
+    files: { ".agents/chief.md": chief("delegate", "prompt:*"), ".agents/scout.md": SCOUT, [NOTES]: NOTE },
+    answers: [
+      call("delegate", "d-1", { agent: "scout", brief: "Fixture: say when the boat comes.", attach: ["file:persistent-workspace/notes.md"] }),
+      call("window", "w-1", { let_go: [{ name: "given:file:persistent-workspace/notes.md", note: "Two days late." }] }),
+      { pieces: [{ text: "The boat is two days late." }] },
+      reply,
+    ],
+  }));
+
+  const { outcome } = await s.turn(request("t1", { lead: "chief" }));
+
+  expect(outcome.status).toBe("released");
+  const [, scoutFirst, scoutSecond] = s.model.requests;
+  expect(all(scoutFirst!)).toContain(NOTE);
+  const brief = textOf(scoutSecond!.messages[1]!);
+  expect(brief).not.toContain(NOTE);
+  expect(brief).toContain("Fixture: say when the boat comes.");
+  expect(brief).toMatch(/\[Let go: given:file:persistent-workspace\/notes\.md, \d+ tokens\. window \{"bring_back": \["given:file:persistent-workspace\/notes\.md"\]\} brings it back whole\. Your note: Two days late\.\]/);
+  const records = s.trace.of("window");
+  expect(records.map((record) => [record.agent?.definition, record.parent?.call, record.event.action])).toEqual([["scout", "d-1", "note"]]);
+});
+
+test("a lead hands a thing of its window to a sub-agent by its name, whole, though it let it go itself", async () => {
+  const s = (open = await stage({
+    files: { ".agents/chief.md": chief("tide_table, delegate, window"), ".agents/scout.md": SCOUT },
+    tools: TOOLS,
+    answers: [call("tide_table", "c1"), call("window", "w1", { let_go: [{ name: "call:c1" }] }), call("delegate", "d-1", { agent: "scout", brief: "Fixture: read the tides.", attach: ["call:c1"] }), { pieces: [{ text: "High water at six." }] }, reply],
+  }));
+
+  const outcome = await played(s, request("t1", { lead: "chief", prompt: LORE_PROMPT }));
+
+  expect(outcome.status).toBe("released");
+  const [, , leadThird, scout] = s.model.requests;
+  expect(all(leadThird!)).not.toContain(TIDES);
+  expect(textOf(scout!.messages[1]!)).toContain(TIDES);
+  const told = s.told.filter((entry) => entry.kind === "attachments").map((entry) => entry.payload as { ref: string; own: boolean }[]);
+  expect(told.flat().find((ref) => ref.ref === "call:c1")).toMatchObject({ own: true });
+});
+
+test("a host asks a turn to start with things let go: the lead's first request holds their lines, and a name its window does not hold is passed over", async () => {
+  const s = (open = await stage({ files: { ".agents/chief.md": chief("window") }, answers: [reply] }));
+
+  const outcome = await played(s, request("t1", { lead: "chief", prompt: LORE_PROMPT, briefing: BRIEFING, letGo: ["lore:bell", "briefing:world", "lore:no-such-entry"] }));
+
+  expect(outcome.status).toBe("released");
+  const sent = all(s.model.requests[0]!);
+  for (const text of [LORE, WORLD]) expect(sent).not.toContain(text);
+  expect(sent).toContain("[Let go: lore:bell, ");
+  expect(sent).toContain("[Let go: briefing:world, ");
+  const records = s.trace.of("window");
+  expect(records.map((record) => [record.event.action, record.event.items.map((item) => item.id), record.event.costTokens])).toEqual([
+    ["let_go", ["lore:bell"], 0],
+    ["let_go", ["briefing:world"], 0],
+  ]);
+});
+
+test("the session's compaction still works after a thing was let go: the earlier turns are summarized in what the session carries, and the section stays let go", async () => {
+  const turned = (id: string, extra: Partial<TurnRequest> = {}) => request(id, { lead: "lead", carry: "continuing", ...extra });
+  const intent = (n: number) => ({ pieces: [{ text: `<intent>Intent ${n}.</intent><reply>Reply ${n}.</reply>` }] });
+  const s = (open = await stage({
+    config: "compaction:\n  reserveTokens: 63999\n  keepTurns: 2\n",
+    answers: [intent(1), intent(2), intent(3), { pieces: [{ text: "Fixture summary one: the tide was checked." }] }, intent(4)],
+  }));
+  let parent: string | undefined;
+  for (const id of ["t1", "t2", "t3"]) {
+    expect((await s.turn(turned(id, parent !== undefined ? { parent } : {}))).outcome.status).toBe("released");
+    parent = id;
+  }
+
+  const { outcome } = await s.turn(turned("t4", { parent: "t3", briefing: BRIEFING, letGo: ["briefing:world"] }));
+
+  expect(outcome.status).toBe("released");
+  const fourth = s.model.requests[4]!;
+  const sent = all(fourth);
+  expect(sent).toContain("Fixture summary one: the tide was checked.");
+  expect(sent).not.toContain("Intent 1.");
+  expect(sent).not.toContain(WORLD);
+  expect(sent).toContain("[Let go: briefing:world, ");
+  expect(s.trace.of("compacted").map((record) => record.event.of)).toEqual(["turns"]);
+  expect(s.trace.of("window").map((record) => record.event.items.map((item) => item.id))).toEqual([["briefing:world"]]);
+});

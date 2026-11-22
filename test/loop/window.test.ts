@@ -1,0 +1,331 @@
+// An agent's window (series 1.2's plan, its section 7.2), on the scripted rig: what an agent asks of
+// it in one call is put in place at its next request, in one step, through the run's point; a thing
+// let go is a line where its text was, a result's call stays with its line, a stretch of work is one
+// line, and what is brought back is whole again; a handoff leaves the opening block and one message;
+// where nothing is asked the run's own point (compaction) is asked, and what it summarized is gone
+// from the window; and what was let go is kept whole, so a window made again puts it back in place.
+// The opening block is never touched. Every text is invented; the words are fixtures.
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { Message } from "@earendil-works/pi-ai";
+import { expect, test } from "bun:test";
+import type { JsonObject } from "../../src/contract";
+import { type LoopTool, RunTrace } from "../../src/loop";
+import type { RequestPoint } from "../../src/loop/types";
+import { type Asked, type KeptWindow, type LedgerRow, type PlacedThing, Window, type WindowAsk, type WindowWords } from "../../src/loop/window";
+import { type Answer, FakeClock, rigAgent, said, scope, terms, textOf, TraceRecorder, user } from "./support";
+
+const agent = { id: "scout-1", definition: "scout" };
+const OPENING = "Fixture opening: you read the harbour's records.";
+const LORE = "The drowned bell lies under the harbour; it rings in storms.";
+const MAP = "Fixture map: the quay, the lamp room and the stairs.";
+const BRIEF = `Fixture brief: find out whether the supply boat came.\n\n${LORE}\n\n${MAP}`;
+const TIDES = `Fixture tide table: ${"high water at six, low water at noon; ".repeat(12)}`;
+const WEATHER = `Fixture weather: ${"a gale from the west, rain by night; ".repeat(12)}`;
+
+/** The fixture's words: a thing let go is one bracketed line, a kept thing a heading over its text. */
+const WORDS: WindowWords = {
+  line: (name, fields) => (name === "line" ? `[let go: ${String(fields["name"])}, ${String(fields["tokens"])} tokens]` : name === "note_line" ? `[let go: ${String(fields["name"])}; note: ${String(fields["note"])}]` : undefined),
+  kept: (fields) => {
+    const things = Array.isArray(fields["things"]) ? (fields["things"] as JsonObject[]) : [];
+    const note = typeof fields["note"] === "string" ? [`Note: ${fields["note"]}`] : [];
+    return [...note, ...things.map((thing) => `## ${String(thing["name"])}\n\n${String(thing["text"])}`)].join("\n\n");
+  },
+};
+
+/** Where `text` stands in the brief. */
+function at(text: string): [number, number] {
+  const start = BRIEF.indexOf(text);
+  return [start, start + text.length];
+}
+
+interface Rig {
+  run: Promise<unknown>;
+  requests: readonly { messages: Message[] }[];
+  recorder: TraceRecorder;
+  window: Window;
+  brief: AgentMessage;
+  /** What each `window` call was answered, in order. */
+  answers: Asked[];
+  /** The ledger as each `window` call found it, before it asked anything. */
+  ledgers: LedgerRow[][];
+  /** What the window gave to keep, latest last. */
+  kept: KeptWindow[];
+}
+
+/**
+ * The agent over its brief, with `look` and `weather` (each a long result), and `window`, which asks
+ * the window what the call's arguments say; `inner` stands for compaction, `kept` for what a window
+ * made before kept.
+ */
+function rig(answers: readonly Answer[], options: { inner?: RequestPoint; kept?: KeptWindow; start?: AgentMessage[]; things?: (brief: AgentMessage) => PlacedThing[] } = {}): Rig {
+  const clock = new FakeClock();
+  const recorder = new TraceRecorder();
+  const trace = new RunTrace(recorder, scope, "run-1", clock);
+  const brief = { role: "user", content: BRIEF, timestamp: 0 } as AgentMessage;
+  const kept: KeptWindow[] = [];
+  const things: PlacedThing[] = options.things?.(brief) ?? [
+    { name: "lore:bell", kind: "lore", what: { title: "The drowned bell" }, places: [{ message: brief, ranges: [at(LORE)] }] },
+    { name: "given:map", kind: "given", places: [{ message: brief, ranges: [at(MAP)] }], piece: { part: "given", name: "map" } },
+  ];
+  const window = new Window({ agent, trace, ratio: terms.charsPerToken, weights: () => ({ cached: 0.1, write: 1.25 }), words: async () => WORDS, keep: (state) => kept.push(state) }, [{ message: brief, part: "brief" }], things, options.kept);
+  const asked: Asked[] = [];
+  const ledgers: LedgerRow[][] = [];
+  const windowTool: LoopTool = {
+    name: "window",
+    description: "Fixture window.",
+    parameters: { type: "object", properties: { letGo: { type: "array" }, bringBack: { type: "array" }, handoff: { type: "object" } } },
+    run: async (args, ctx) => {
+      ledgers.push(window.ledger().rows);
+      const given = args as Partial<WindowAsk>;
+      const outcome = await window.ask({ letGo: given.letGo ?? [], bringBack: given.bringBack ?? [], ...(given.handoff !== undefined ? { handoff: given.handoff } : {}) }, ctx.callId);
+      asked.push(outcome);
+      return said(JSON.stringify(outcome));
+    },
+  };
+  const look: LoopTool = { name: "look", description: "Fixture look.", parameters: { type: "object", properties: {} }, run: async () => said(TIDES) };
+  const weather: LoopTool = { name: "weather", description: "Fixture weather.", parameters: { type: "object", properties: {} }, run: async () => said(WEATHER) };
+  const rigged = rigAgent(agent, answers, { clock, recorder, trace, instructions: OPENING, context: [brief], tools: [look, weather, windowTool], point: window.point(options.inner) });
+  const run = clock.settle(rigged.runner.start({ messages: options.start ?? [user("Go.")] }).done);
+  return { run, requests: rigged.scripted.requests, recorder, window, brief, answers: asked, ledgers, kept };
+}
+
+const call = (name: string, id: string, args: JsonObject = {}): Answer => ({ pieces: [{ call: name, args, id }] });
+const done: Answer = { pieces: [{ text: "Done." }] };
+
+/** Every message's text in a request, joined. */
+function all(request: { messages: Message[] }): string {
+  return request.messages.map((message) => textOf(message)).join("\n");
+}
+
+function result(request: { messages: Message[] }, id: string): Message | undefined {
+  return request.messages.find((message) => message.role === "toolResult" && message.toolCallId === id);
+}
+
+test("what one call lets go is put in place together at the next request: a line where each thing's text was, a result's call kept with its line; the opening block stays byte for byte", async () => {
+  const r = rig([call("look", "c1"), call("window", "w1", { letGo: [{ name: "lore:bell" }, { name: "call:c1", note: "High water at six." }] }), done]);
+  await r.run;
+  const [first, second, third] = r.requests;
+  expect(r.requests).toHaveLength(3);
+
+  // The call that asked changed nothing of its own request; the next request holds the lines.
+  expect(all(second!)).toContain(LORE);
+  expect(textOf(result(second!, "c1")!)).toBe(TIDES);
+  const brief = textOf(third!.messages[1]!);
+  expect(brief).not.toContain(LORE);
+  expect(brief).toContain("[let go: lore:bell, ");
+  expect(brief).toContain(MAP);
+  expect(textOf(result(third!, "c1")!)).toBe("[let go: call:c1; note: High water at six.]");
+  expect(third!.messages.some((message) => message.role === "assistant" && message.content.some((part) => part.type === "toolCall" && part.id === "c1"))).toBe(true);
+  expect(all(third!)).not.toContain(TIDES);
+  // The opening block is the one every request began with.
+  expect(third!.messages[0]).toEqual(first!.messages[0]!);
+  expect(textOf(third!.messages[0]!)).toBe(textOf(first!.messages[0]!));
+
+  // The answer said what each later call is spared and what the change costs once, at the weights.
+  const [answer] = r.answers;
+  expect(answer!.changes.map((change) => [change.op, change.name, change.ok])).toEqual([
+    ["let_go", "lore:bell", true],
+    ["let_go", "call:c1", true],
+  ]);
+  expect(answer!.spared).toBeGreaterThan(0);
+  expect(answer!.saved).toBe(Math.round(answer!.spared * 0.1));
+  expect(answer!.following).toBeGreaterThan(0);
+  expect(answer!.cost).toBe(Math.round(answer!.following * 1.25));
+
+  // The trace holds a record for each change; the cost is the step's, once.
+  const records = r.recorder.of("window");
+  expect(records.map((record) => [record.agent?.id, record.event.action, record.event.items.map((item) => item.id)])).toEqual([
+    ["scout-1", "let_go", ["lore:bell"]],
+    ["scout-1", "note", ["call:c1"]],
+  ]);
+  expect(records.every((record) => record.event.sparedTokens > 0)).toBe(true);
+  expect(records[0]!.event.costTokens).toBeGreaterThan(0);
+  expect(records[1]!.event.costTokens).toBe(0);
+});
+
+test("brought back, a thing is whole again where its line stood, as it came into the window", async () => {
+  const r = rig([call("window", "w1", { letGo: [{ name: "lore:bell" }, { name: "given:map" }] }), call("window", "w2", { bringBack: ["lore:bell"] }), done]);
+  await r.run;
+  const [, second, third] = r.requests;
+  expect(textOf(second!.messages[1]!)).not.toContain(LORE);
+  expect(textOf(second!.messages[1]!)).not.toContain(MAP);
+  const brief = textOf(third!.messages[1]!);
+  expect(brief).toContain(LORE);
+  expect(brief).not.toContain(MAP);
+  expect(brief).toContain("[let go: given:map, ");
+  expect(r.recorder.of("window").map((record) => record.event.action)).toEqual(["let_go", "let_go", "restore"]);
+  expect(r.recorder.of("window").at(-1)!.event.sparedTokens).toBeLessThan(0);
+});
+
+test("a thing inside another goes with it, and comes back with it; a change the window cannot make says why and changes nothing", async () => {
+  const r = rig(
+    [
+      call("window", "w1", { letGo: [{ name: "given:brief" }, { name: "no-such-thing" }], bringBack: ["lore:bell"] }),
+      call("window", "w2", { letGo: [{ name: "lore:bell" }], bringBack: ["given:brief"] }),
+      call("window", "w3", { letGo: [{ name: "lore:bell" }, { name: "lore:bell" }] }),
+      call("window", "w4", { letGo: [{ name: "work:w1..c9" }, { name: "work:w3..w1" }] }),
+      done,
+    ],
+    {
+      // The whole brief, and the entry that stands inside it.
+      things: (brief) => [
+        { name: "given:brief", kind: "given", places: [{ message: brief, ranges: [[0, BRIEF.length]] }] },
+        { name: "lore:bell", kind: "lore", what: { title: "The drowned bell" }, places: [{ message: brief, ranges: [at(LORE)] }] },
+      ],
+    },
+  );
+  await r.run;
+  const outcomes = r.answers.map((answer) => answer.changes.map((change) => [change.op, change.name, change.ok ? "ok" : change.why]));
+  expect(outcomes).toEqual([
+    [
+      ["let_go", "given:brief", "ok"],
+      ["let_go", "no-such-thing", "unknown"],
+      ["bring_back", "lore:bell", "not_let_go"],
+    ],
+    [
+      ["let_go", "lore:bell", "inside"],
+      ["bring_back", "given:brief", "ok"],
+    ],
+    [
+      ["let_go", "lore:bell", "ok"],
+      ["let_go", "lore:bell", "twice"],
+    ],
+    [
+      ["let_go", "work:w1..c9", "unknown"],
+      ["let_go", "work:w3..w1", "reversed"],
+    ],
+  ]);
+  expect(r.answers[1]!.changes[0]).toMatchObject({ within: "given:brief" });
+  expect(r.answers.map((answer) => answer.queued)).toEqual([true, true, true, false]);
+  // The brief is one line while it is let go, the entry inside it with it; brought back, it is whole.
+  const briefs = r.requests.map((request) => textOf(request.messages[1]!));
+  expect(briefs[1]).toMatch(/^\[let go: given:brief, \d+ tokens\]$/);
+  expect(briefs[2]).toBe(BRIEF);
+  expect(briefs[3]).toContain("[let go: lore:bell, ");
+  expect(briefs[3]).not.toContain(LORE);
+  expect(briefs[4]).toBe(briefs[3]);
+  expect(r.recorder.of("window").map((record) => [record.event.action, record.event.items.map((item) => item.id)])).toEqual([
+    ["let_go", ["given:brief"]],
+    ["restore", ["given:brief"]],
+    ["let_go", ["lore:bell"]],
+  ]);
+});
+
+test("a stretch of work let go is one line in place of its calls and their results; what stood in it is inside it, and brought back it is as its things now stand", async () => {
+  const r = rig([
+    call("look", "c1"),
+    call("weather", "c2"),
+    call("window", "w1", { letGo: [{ name: "call:c1" }] }),
+    call("window", "w2", { letGo: [{ name: "work:c1..c2", note: "The tides and the weather, read." }] }),
+    call("window", "w3", { bringBack: ["work:c1..c2"] }),
+    done,
+  ]);
+  await r.run;
+  const [, , , , fifth, sixth] = r.requests;
+  // One line in place of both calls and their results; the calls after it as they were.
+  const work = fifth!.messages.slice(2);
+  expect(work.map((message) => message.role)).toEqual(["user", "user", "assistant", "toolResult", "assistant", "toolResult"]);
+  expect(textOf(work[1]!)).toBe("[let go: work:c1..c2; note: The tides and the weather, read.]");
+  expect(all(fifth!)).not.toContain(WEATHER);
+  // The ledger then: the two results inside the stretch, the stretch let go with its note.
+  const ledger = r.ledgers[2]!;
+  expect(ledger.filter((row) => row.name.startsWith("call:c")).map((row) => [row.name, row.state, row.within])).toEqual([
+    ["call:c1", "inside", "work:c1..c2"],
+    ["call:c2", "inside", "work:c1..c2"],
+  ]);
+  expect(ledger.find((row) => row.name === "work:c1..c2")).toMatchObject({ kind: "work", state: "let_go", note: "The tides and the weather, read." });
+  // Brought back: the first result is still let go, the second whole.
+  expect(textOf(result(sixth!, "c1")!)).toMatch(/^\[let go: call:c1, \d+ tokens\]$/);
+  expect(textOf(result(sixth!, "c2")!)).toBe(WEATHER);
+  expect(sixth!.messages.filter((message) => message.role === "assistant")).toHaveLength(5);
+  expect(r.recorder.of("window").map((record) => [record.event.action, record.event.items.map((item) => item.id)])).toEqual([
+    ["let_go", ["call:c1"]],
+    ["note", ["work:c1..c2"]],
+    ["restore", ["work:c1..c2"]],
+  ]);
+});
+
+test("a handoff leaves the opening block and one message, its note and the things it keeps whole; a thing it left comes back after it", async () => {
+  const note = "The boat is late; read the weather next.";
+  const r = rig([call("look", "c1"), call("weather", "c2"), call("window", "w1", { handoff: { note, keep: ["call:c1", "lore:bell"] } }), call("window", "w2", { bringBack: ["call:c2"] }), done]);
+  await r.run;
+  const [first, , , fourth, fifth] = r.requests;
+  expect(fourth!.messages).toHaveLength(2);
+  expect(fourth!.messages[0]).toEqual(first!.messages[0]!);
+  expect(textOf(fourth!.messages[1]!)).toBe([`Note: ${note}`, `## call:c1\n\n${TIDES}`, `## lore:bell\n\n${LORE}`].join("\n\n"));
+  expect(r.answers[0]!.handoff).toEqual({ keep: ["call:c1", "lore:bell"], unknown: [] });
+  // Everything else left the window, and comes back after the work since.
+  expect(r.ledgers[1]!.find((row) => row.name === "call:c2")).toMatchObject({ state: "gone", left: "handoff" });
+  expect(fifth!.messages.map((message) => message.role)).toEqual(["system", "user", "assistant", "toolResult", "user"]);
+  expect(textOf(fifth!.messages.at(-1)!)).toBe(`## call:c2\n\n${WEATHER}`);
+  expect(r.answers[1]!.changes).toEqual([{ op: "bring_back", name: "call:c2", ok: true, tokens: expect.any(Number), spared: expect.any(Number), after: true }]);
+  expect(r.recorder.of("window").map((record) => [record.event.action, record.event.items.map((item) => item.id)])).toEqual([
+    ["handoff", ["call:c1", "lore:bell"]],
+    ["restore", ["call:c2"]],
+  ]);
+});
+
+test("where nothing is asked the run's own point is asked; what it summarizes is gone from the window, and comes back after the work", async () => {
+  const summary = { role: "user", content: "Fixture summary: the tides were read.", timestamp: 0 } as AgentMessage;
+  // At the fourth request, the first call and its result (let go) become a summary, as compaction makes one.
+  const inner: RequestPoint = {
+    reserve: 0,
+    resend: 0,
+    check: (request) => (request.call === 4 ? [{ from: request.context.to + 1, to: request.context.to + 3, messages: [summary] }] : undefined),
+  };
+  const r = rig([call("look", "c1"), call("window", "w1", { letGo: [{ name: "call:c1" }] }), call("weather", "c2"), call("window", "w2", { bringBack: ["call:c1"] }), done], { inner });
+  await r.run;
+  const [, , third, fourth, fifth] = r.requests;
+  expect(textOf(result(third!, "c1")!)).toMatch(/^\[let go: call:c1, \d+ tokens\]$/);
+  expect(all(fourth!)).toContain("Fixture summary: the tides were read.");
+  expect(fourth!.messages.some((message) => message.role === "toolResult" && message.toolCallId === "c1")).toBe(false);
+  expect(r.ledgers[1]!.find((row) => row.name === "call:c1")).toMatchObject({ state: "gone", left: "summary" });
+  expect(r.answers[1]!.changes[0]).toMatchObject({ op: "bring_back", name: "call:c1", ok: true, after: true });
+  expect(textOf(fifth!.messages.at(-1)!)).toBe(`## call:c1\n\n${TIDES}`);
+  expect(all(fifth!)).toContain("Fixture summary: the tides were read.");
+});
+
+test("what was let go is kept whole: a window made again from it puts the same changes in place at its first request, and the trace is not told again", async () => {
+  const before = rig([call("look", "c1"), call("window", "w1", { letGo: [{ name: "lore:bell" }, { name: "call:c1", note: "High water at six." }] }), done]);
+  await before.run;
+  const kept = before.kept.at(-1)!;
+  expect(kept.things.map((thing) => [thing.name, thing.state, thing.note])).toEqual([
+    ["lore:bell", "let_go", undefined],
+    ["call:c1", "let_go", "High water at six."],
+  ]);
+  expect(kept.things.find((thing) => thing.name === "call:c1")?.text).toBe(TIDES);
+  // The work as a session's file keeps it: every message as it came.
+  const work = [...before.requests[1]!.messages.slice(2), ...before.requests[2]!.messages.slice(-2)] as AgentMessage[];
+  expect(textOf(result({ messages: work as Message[] }, "c1")!)).toBe(TIDES);
+
+  const after = rig([done], { kept, start: work });
+  await after.run;
+  const [first] = after.requests;
+  expect(textOf(first!.messages[1]!)).toContain("[let go: lore:bell, ");
+  expect(textOf(first!.messages[1]!)).not.toContain(LORE);
+  expect(textOf(result(first!, "c1")!)).toBe("[let go: call:c1; note: High water at six.]");
+  expect(after.recorder.of("window")).toEqual([]);
+});
+
+test("a change and a compaction at one request go in one step: the run's own point is asked of the request as the change leaves it", async () => {
+  const summary = { role: "user", content: "Fixture summary: the tides were read.", timestamp: 0 } as AgentMessage;
+  let seen: string | undefined;
+  const inner: RequestPoint = {
+    reserve: 0,
+    resend: 0,
+    check: (request) => {
+      if (request.call !== 4) return undefined;
+      seen = textOf(request.messages[request.context.from]!);
+      return [{ from: request.context.to + 1, to: request.context.to + 3, messages: [summary] }];
+    },
+  };
+  const r = rig([call("look", "c1"), call("weather", "c2"), call("window", "w1", { letGo: [{ name: "given:map" }] }), done], { inner });
+  await r.run;
+  const fourth = r.requests[3]!;
+  expect(seen).toContain("[let go: given:map, ");
+  expect(textOf(fourth.messages[1]!)).toContain("[let go: given:map, ");
+  expect(all(fourth)).toContain("Fixture summary: the tides were read.");
+  expect(all(fourth)).not.toContain(TIDES);
+  expect(textOf(result(fourth, "c2")!)).toBe(WEATHER);
+  expect(r.recorder.of("window").map((record) => record.event.action)).toEqual(["let_go"]);
+});

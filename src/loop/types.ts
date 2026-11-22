@@ -4,6 +4,7 @@ import type { Api, Message, Model } from "@earendil-works/pi-ai";
 import type { AgentRef, AgentStatus, CallFailureKind, CallPermission, CallRefusal, Clock, JsonSchema, JsonValue, LimitHit, RequestPartKind, Sampling, ToolContent, ToolCtx, ToolResult, Usage } from "../contract";
 import type { RetryTerms } from "../model/failure";
 import type { Fired } from "./rules";
+import type { ParentCall } from "./trace";
 
 /** What the loop needs of the host's clock: the time, and timers. */
 export type LoopClock = Pick<Clock, "now" | "setTimeout" | "clearTimeout">;
@@ -240,6 +241,8 @@ export interface PendingRequest {
   refused?: string;
   /** Aborts when the work stops or reaches a limit: a call of the point's own ends with it. */
   signal: AbortSignal;
+  /** The call the agent's work under way hangs under, for a sub-agent: what the point's own records name. */
+  parent?: ParentCall;
 }
 
 /**

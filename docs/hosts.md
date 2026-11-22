@@ -47,7 +47,9 @@ the user and its session.
 - `harness.answer(request, sink, signal)`: one turn. The request names the scope with its turn, the
   turn it follows (`parent`), its kind (`new`, `swipe`, `regenerate`, `continue`, `impersonate`), the
   lead's definition, the assembled prompt, the host's briefing blocks, what the session carries
-  (`carry`), and what happened since the last turn. The reply streams to the sink (`content`, with
+  (`carry`), what happened since the last turn, and the names of the lead's window the turn starts
+  with already let go (`letGo`: `lore:<id>`, `briefing:<block>` and the rest, each one line from the
+  lead's first request until it brings it back). The reply streams to the sink (`content`, with
   `progress` lines apart) and ends with `finish` or `error`. Give the prompt to the prompt port first.
 - `harness.turnLeft(scope)` when a turn leaves the path (a swipe, a delete, or a turn you dropped
   because it kept nothing); `harness.turnShown(scope)` when an earlier attempt is shown again.

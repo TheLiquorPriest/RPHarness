@@ -16,6 +16,7 @@ import type { LiveHub } from "../harness/live";
 import { connectionOf, lines, runnerTexts, template, toolTextOf } from "../harness/means";
 import { agentLimits, callTerms, interruptFor, readSettings, type Settings } from "../harness/settings";
 import type { DaySpend, UsageBook } from "../harness/usage";
+import { Windows } from "../harness/window";
 import type { External } from "../external";
 import { agentJson, hookSettings, Hooks, scopeJson } from "../external/hooks";
 import { joined } from "../agents/attachments";
@@ -27,12 +28,13 @@ import type { ModelSource } from "../model/source";
 import { fileFind, fileRead, fileWrite, type OwnTool, Registry, todo, TodoLists, type ToolText, type Words } from "../tools";
 import { BASE_TOOLS, baseTools } from "../tools/base";
 import { SEARCH_TOOLS, searchTools } from "../tools/search";
+import { WINDOW, windowTool } from "../tools/window";
 import { JOB_START, jobStart, type JobsWork } from "./tool";
 import { JOB_SEARCHED, jobTools } from "./tools";
 import { keptPrompt, PROMPT_TOOLS, promptMapWrite, promptSlice, promptTool, type TurnPrompt } from "../prompt";
 
 /** RPH's own tools a job's agents may hold, each described by its file in `.tools/`. */
-const JOB_TOOLS = ["file_read", "file_find", "file_write", "todo", ...AGENT_TOOLS, ...BASE_TOOLS, ...SEARCH_TOOLS, JOB_START, ...JOB_SEARCHED, ...PROMPT_TOOLS] as const;
+const JOB_TOOLS = ["file_read", "file_find", "file_write", "todo", ...AGENT_TOOLS, ...BASE_TOOLS, ...SEARCH_TOOLS, JOB_START, ...JOB_SEARCHED, ...PROMPT_TOOLS, WINDOW] as const;
 
 /** What every job's run shares: the harness's. */
 export interface JobCore {
@@ -126,8 +128,15 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
   const rules = await guidance.ruleRun({
     facts: createFacts(env.facts, (_scope, agent) => {
       const open = todos.get(agent.id).filter((item) => !item.done);
-      const left = leftFact([...working].find((entry) => entry.runner.agent.id === agent.id)?.runner.left() ?? {}, budget.left());
-      return { "todo.open": { count: open.length, names: open.map((item) => item.text) }, ...(left !== undefined ? { "limits.left": left } : {}) };
+      const runner = [...working].find((entry) => entry.runner.agent.id === agent.id)?.runner;
+      const left = leftFact(runner?.left() ?? {}, budget.left());
+      // How large the agent's window is, and how much of it the results of its own calls, as its next request would carry it.
+      const size = runner?.windowSize();
+      return {
+        "todo.open": { count: open.length, names: open.map((item) => item.text) },
+        ...(size !== undefined ? { "window.tokens": { count: size.tokens }, "window.resultTokens": { count: size.results } } : {}),
+        ...(left !== undefined ? { "limits.left": left } : {}),
+      };
     }),
     ...(settings.ruleWindow !== undefined ? { window: settings.ruleWindow } : {}),
     patternTime: settings.patternTime,
@@ -182,6 +191,13 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
   let heard: JobHearing | undefined;
   /** Every write of the run still under way (a kept request, a transcript line): the run's end waits for them. */
   const pending = new Set<Promise<unknown>>();
+  const tell = (written: Promise<unknown>): void => {
+    const settled = written.catch(() => undefined);
+    pending.add(settled);
+    void settled.finally(() => pending.delete(settled));
+  };
+  // Each of its agents' windows (series 1.2's plan, its section 7.2): what one lets go is kept whole in the job's `cache/window/`, so the job's agent that goes on after a restart finds it let go still.
+  const windows = new Windows({ files: env.files, scope, places: async () => places, guidance, trace, weights: () => ({ cached: settings.cachedWeight, write: settings.cacheWriteWeight }), track: tell, log: env.log });
   // His hooks for the job's run (§5.4 "Hooks"): around each tool of its agents, and at each one's run's end.
   const hooks = new Hooks({ hooks: () => guidance.hooks(), switches: env.switches, user: scope.user, settings: hookSettings(settings), trace, log: env.log });
   const runs = new AgentRuns({
@@ -196,11 +212,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     rules: () => rules,
     words,
     tools: () => registry?.all() ?? [],
-    tell: (written) => {
-      const settled = written.catch(() => undefined);
-      pending.add(settled);
-      void settled.finally(() => pending.delete(settled));
-    },
+    tell,
     ran: (_call, result, tool) => {
       if (tool?.tier !== "write" || result.error === true) return;
       const first = result.content.find((part) => part.type === "text");
@@ -265,6 +277,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     compacted: (agent, summary, facts) => runs.compacted(agent, summary, facts),
     atRunEnd: (agent, parent) => hooks.atRunEnd(scope, { agent, ...(parent !== undefined ? { parent } : {}) }),
     hooks,
+    windows,
   });
   const own = new Map<string, ToolText>();
   for (const [name, part] of await Promise.all(JOB_TOOLS.map(async (name) => [name, await guidance.tool(name)] as const))) {
@@ -307,6 +320,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
       perCall: settings.perCall,
       schemaShown: settings.schemaShown,
     }),
+    windowTool({ of: (agent) => windows.of(agent), words: async () => (await windows.words()).lines, text: own.get(WINDOW), weights: () => ({ cached: settings.cachedWeight, write: settings.cacheWriteWeight }) }),
   ];
   // His own tools from the manifests are the registry's third source, after RPH's own and the host's.
   registry = new Registry(tools, await env.tools.all(scope), await core.external.tools(guidance, settings, words));

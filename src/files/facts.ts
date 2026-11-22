@@ -11,6 +11,8 @@ export const OWN_FACTS: readonly (FactDef & { name: OwnFactName })[] = [
   { name: "reply.owed", counts: "Whether this run still owes the player a reply: 1 while the request asks for one and none has been released, 0 once one is, and for a run that asks for none." },
   { name: "prompt.notices", counts: "Notices this turn about the prompt's shape." },
   { name: "session.turns", counts: "Turns the open session holds, the one being played among them." },
+  { name: "window.tokens", counts: "The tokens the agent's next request carries, by RPH's own estimate: its opening instructions, its tools and everything its window holds." },
+  { name: "window.resultTokens", counts: "The tokens of the results of the agent's own tool calls its window holds, by RPH's own estimate." },
   {
     name: "limits.left",
     counts: "What is left to the agent under its limits and its run's: the fewest left of any limit set. Each group is the fewest left of that limit, the agent's own or the run's, where either is set; a group of a limit set on neither counts 0, so pick only limits that are set.",

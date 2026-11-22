@@ -9,6 +9,7 @@ import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { SimpleStreamOptions } from "@earendil-works/pi-ai";
 import type { AgentRef } from "../../src/contract";
 import { AgentRunner, RunTrace } from "../../src/loop";
+import type { AgentLimits } from "../../src/loop/types";
 import type { CacheShape, LayerEvent, LayerOptions } from "../../src/model/source";
 import { FakeClock, scriptedModel } from "../../src/testing/rig";
 import { scope, terms, texts, TraceRecorder, user } from "./support";
@@ -16,7 +17,7 @@ import { scope, terms, texts, TraceRecorder, user } from "./support";
 const gm: AgentRef = { id: "gm-1", definition: "gm", parent: "lead" };
 
 /** An agent on a scripted model whose stream function, as the model layer does, keeps what each request said for the cache and tells its run `told` as its first request goes out. */
-function rigged(told: readonly LayerEvent[], cache?: () => Pick<CacheShape, "inPlay" | "front">): { runner: AgentRunner; recorder: TraceRecorder; shapes: CacheShape[] } {
+function rigged(told: readonly LayerEvent[], cache?: () => Pick<CacheShape, "inPlay" | "front">, limits?: AgentLimits): { runner: AgentRunner; recorder: TraceRecorder; shapes: CacheShape[] } {
   const recorder = new TraceRecorder();
   const clock = new FakeClock(5_000);
   const scripted = scriptedModel([{ pieces: [{ text: "Ruled." }], usage: { input: 100, output: 5 } }], { clock });
@@ -27,7 +28,7 @@ function rigged(told: readonly LayerEvent[], cache?: () => Pick<CacheShape, "inP
     for (const event of told) layered?.heard?.(event);
     return scripted.streamFn(model, context, options);
   };
-  const runner = new AgentRunner({ agent: gm, trace: new RunTrace(recorder, scope, "run-1", clock), model: scripted.model, streamFn, connection: "connection-a", session: "session-a", texts, terms, ...(cache !== undefined ? { cache } : {}) });
+  const runner = new AgentRunner({ agent: gm, trace: new RunTrace(recorder, scope, "run-1", clock), model: scripted.model, streamFn, connection: "connection-a", session: "session-a", texts, terms, ...(cache !== undefined ? { cache } : {}), ...(limits !== undefined ? { limits } : {}) });
   return { runner, recorder, shapes };
 }
 
@@ -59,12 +60,24 @@ test("a warm read is traced as work of its own under the agent's warm handle, on
   expect(warm.map((record) => record.event.kind)).toEqual(["agent_started", "call_started", "call_ended", "agent_ended"]);
   expect(warm[0]).toMatchObject({ agent: { id: "gm-1-warm", definition: "gm", parent: "gm-1" }, event: { operation: "warm", model: "scripted", connection: "connection-a", session: "session-a", given: [] } });
   expect(warm[1]?.event).toMatchObject({ call: 1, sinceLast: 270_000 });
-  const read = { calls: 1, input: 3, cacheRead: 900, cacheWrite: 0, output: 1 };
+  // Kept as a call's usage is: what was sent holds what the cache answered of it.
+  const read = { calls: 1, input: 903, cacheRead: 900, cacheWrite: 0, output: 1 };
   expect(warm[2]?.event).toMatchObject({ call: 1, stop: "stop", usage: read, ms: 40 });
   expect(warm[3]?.event).toMatchObject({ status: "done", usage: read });
   // The agent's own work: one call, its own usage, nothing of the read in it.
   expect(outcome.usage).toMatchObject({ calls: 1, input: 100, cacheRead: 0, output: 5 });
   expect(recorder.of("call_ended").filter((record) => record.agent?.id === "gm-1")).toHaveLength(1);
+});
+
+test("a warm read's tokens count against a limit on tokens sent as a call's do, the cache's at its weight, and a limit on the agent's calls is not spent on it", async () => {
+  const { runner } = rigged([{ kind: "warm", model: "scripted", usage: { input: 3, cacheRead: 50_000, cacheWrite: 0, output: 1 }, ms: 40, after: 270_000 }], undefined, { calls: 3, tokensIn: 100_000 });
+  await runner.start({ messages: [user("Rule on the jump.")] }).done;
+  const left = runner.left();
+  // One call was the agent's own; the read is none of its calls.
+  expect(left.calls).toBe(2);
+  // Sent: the agent's own 100, and the read's 3 with its 50,000 from the cache at the cached weight. Never more left than before the read.
+  expect(left.tokensIn).toBeLessThan(100_000 - 100 - 3);
+  expect(left.tokensIn).toBeGreaterThan(100_000 - 100 - 50_003);
 });
 
 test("a warm read that failed is traced as failed with the layer's words, and a request that cannot be replayed is traced as told", async () => {

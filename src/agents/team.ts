@@ -943,7 +943,8 @@ export class Team implements TeamWork {
         agent: one.made.ref.id,
         ...name,
         calls: used.calls,
-        sent: used.input + used.cacheRead + used.cacheWrite,
+        // What it sent holds what the provider's cache answered and kept of it (`Usage.input`): counted once.
+        sent: used.input,
         written: used.output,
         ...(kept !== undefined ? { file: kept, from: whole.from, to: whole.to, tokens: tokensOf(whole.text, ratio) } : {}),
         ...(shown.length < whole.text.length ? { cut: true, shown: tokensOf(shown, ratio) } : {}),
@@ -980,7 +981,9 @@ export class Team implements TeamWork {
     const wanted = await this.#wanted(definition, call);
     const slice = d.slice?.bind(d);
     const hands = await this.#hands(ctx.agent);
-    const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: { ...momentOf(call), preview: true }, ...(slice !== undefined ? { slice } : {}), ...(hands !== undefined ? { hands } : {}) }, ref, wanted.list);
+    // A name of the caller's own window is measured as a start hands it over: as the caller's window holds it.
+    const callers = d.windows?.of({ id: ctx.agent.id });
+    const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: { ...momentOf(call), preview: true }, ...(slice !== undefined ? { slice } : {}), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(hands !== undefined ? { hands } : {}) }, ref, wanted.list);
     const ratio = d.terms(definition.name).charsPerToken;
     // Each name once, as a start hands it: one named twice, under whoever named it first.
     const seen = new Set<string>();

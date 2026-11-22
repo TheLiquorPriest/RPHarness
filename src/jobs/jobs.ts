@@ -308,7 +308,15 @@ export class Jobs implements JobsApi, JobsWork {
   async start(scope: Scope | UserScope, start: JobStart): Promise<JobView | JobRefusal> {
     const bad = badLimit(start.limits);
     if (bad !== undefined) return bad;
-    const begun = await this.#begin({ scope: this.#ownScope(scope.user, "chat" in scope ? scope.chat : undefined), call: { agent: start.agent, brief: start.brief, attach: start.attach ?? [], ...(start.plays !== undefined ? { plays: start.plays } : {}) }, ...(start.limits !== undefined ? { limits: start.limits } : {}) });
+    const call = {
+      agent: start.agent,
+      brief: start.brief,
+      attach: start.attach ?? [],
+      ...(start.for !== undefined ? { for: start.for } : {}),
+      ...(start.leave !== undefined && start.leave.length > 0 ? { leave: [...start.leave] } : {}),
+      ...(start.plays !== undefined ? { plays: start.plays } : {}),
+    };
+    const begun = await this.#begin({ scope: this.#ownScope(scope.user, "chat" in scope ? scope.chat : undefined), call, ...(start.limits !== undefined ? { limits: start.limits } : {}) });
     return this.#started(begun, start.agent);
   }
 

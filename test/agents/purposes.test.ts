@@ -13,6 +13,7 @@ import type { JobView } from "../../src/contract";
 import { tokensOf } from "../../src/model/tokens";
 import type { Answer, Reply } from "../../src/testing/rig";
 import { request, stage as harnessStage } from "../harness/support";
+import { jobOf } from "../jobs/support";
 import { definition, type Stage, stage, textOf } from "./support";
 
 let open: Stage | undefined;
@@ -268,4 +269,28 @@ test("job_start takes a purpose and what to leave out, keeps them with the job, 
   // A purpose its definition lacks is said after the answer.
   const second = [...jobs.values()].find((job) => job.brief === count);
   expect(answer("s-2")).toBe(`Job ${second?.id} was started: keeper works on it in the background.keeper has no purpose count: its purposes are tally. It was handed what its definition gives a start that names no purpose.`);
+});
+
+test("a job the user starts names a purpose and what to leave out as `job_start` does, and keeps them with the job", async () => {
+  const keeper = "---\nname: keeper\ndescription: Fixture keeper of the tower's records.\nmodel: default\ntools: []\ngiven: [file:notes/a.md, file:notes/b.md, file:notes/c.md]\npurposes: {tally: [file:notes/a.md, file:notes/b.md]}\n---\nFixture keeper: you count what you are asked to count.\n";
+  const chat = "chats/wren-hale/lighthouse/notes";
+  const s = await harnessStage({
+    files: { ".agents/keeper.md": keeper, [`${chat}/a.md`]: "Fixture note a: seven bells hang in the tower.\n", [`${chat}/b.md`]: "Fixture note b: two of them are cracked.\n", [`${chat}/c.md`]: "Fixture note c: the rope is new.\n" },
+    answers: [{ pieces: [{ text: "Seven." }] }, { pieces: [{ text: "Seven still." }] }],
+  });
+  try {
+    const done = (count: number) => s.trace.seen(() => s.trace.of("job").filter((record) => record.event.job.state === "done").length >= count);
+    const first = jobOf(await s.harness.jobs.start(request("t1").scope, { agent: "keeper", brief: "Count the bells in the tower.", for: "tally", leave: ["file:notes/b.md"] }));
+    await done(1);
+    expect(first).toMatchObject({ agent: "keeper", for: "tally", leave: ["file:notes/b.md"] });
+    // One that names none is handed `given:`, as before.
+    const second = jobOf(await s.harness.jobs.start(request("t1").scope, { agent: "keeper", brief: "Count them again." }));
+    await done(2);
+    expect({ for: second.for, leave: second.leave }).toEqual({ for: undefined, leave: undefined });
+    const started = s.trace.of("agent_started").filter((record) => record.agent?.definition === "keeper");
+    expect(started.map((record) => record.event.given)).toEqual([["file:notes/a.md"], ["file:notes/a.md", "file:notes/b.md", "file:notes/c.md"]]);
+    expect(started[0]?.event.for).toBe("tally");
+  } finally {
+    await s.close();
+  }
 });

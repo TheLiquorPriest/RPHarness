@@ -389,3 +389,37 @@ test("a stretch let go inside a stretch let go is followed through a compaction:
   expect(r.answers[3]!.changes).toEqual([{ op: "bring_back", name: "call:c1", ok: true, tokens: expect.any(Number), spared: expect.any(Number), after: true }]);
   expect(textOf(ninth!.messages.at(-1)!)).toBe(`## call:c1\n\n${WEATHER}`);
 });
+
+test("the ledger lists a thing inside a text thing let go as inside it, not as carried: the request holds neither it nor its line", async () => {
+  // A thing inside another, in one message: the outer let go, the inner is inside it.
+  const nested = rig([call("window", "w1", { letGo: [{ name: "given:brief" }] }), call("window", "w2"), done], {
+    things: (brief) => [
+      { name: "given:brief", kind: "given", places: [{ message: brief, ranges: [[0, BRIEF.length]] }] },
+      { name: "lore:bell", kind: "lore", what: { title: "The drowned bell" }, places: [{ message: brief, ranges: [at(LORE)] }] },
+    ],
+  });
+  await nested.run;
+  expect(all(nested.requests[2]!)).not.toContain(LORE);
+  expect(nested.ledgers[1]!.map((row) => [row.name, row.state, row.within])).toEqual([
+    ["given:brief", "let_go", undefined],
+    ["lore:bell", "inside", "given:brief"],
+    ["call:w1", "carried", undefined],
+  ]);
+});
+
+test("the ledger lists a stretch of work the window holds as text: one kept by a handoff, and one brought back after its line was summarized", async () => {
+  // A stretch kept by a handoff is a thing of the fresh window, whole in its message.
+  const kept = rig([call("look", "c1"), call("weather", "c2"), call("window", "w1", { handoff: { note: "Both read.", keep: ["work:c1..c2"] } }), call("window", "w2"), done]);
+  await kept.run;
+  expect(all(kept.requests[3]!)).toContain(TIDES.trim());
+  expect(kept.ledgers[1]!.filter((row) => row.state === "carried").map((row) => [row.name, row.kind])).toEqual([["work:c1..c2", "work"]]);
+
+  // A stretch whose line a compaction summarized, brought back, stands after the work as itself.
+  const summary = { role: "user", content: "Fixture summary: the tides were read.", timestamp: 0 } as AgentMessage;
+  const inner: RequestPoint = { reserve: 0, resend: 0, check: (request) => (request.call === 4 ? [{ from: request.context.to, to: request.context.to + 2, messages: [summary] }] : undefined) };
+  const back = rig([call("look", "c1"), call("window", "w1", { letGo: [{ name: "work:c1..c1" }] }), call("weather", "c2"), call("window", "w2", { bringBack: ["work:c1..c1"] }), call("window", "w3"), done], { inner });
+  await back.run;
+  expect(back.ledgers[1]!.find((row) => row.name === "work:c1..c1")).toMatchObject({ state: "gone", left: "summary" });
+  expect(all(back.requests[5]!)).toContain(TIDES.trim());
+  expect(back.ledgers[2]!.find((row) => row.name === "work:c1..c1")).toMatchObject({ kind: "work", state: "carried" });
+});

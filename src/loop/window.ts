@@ -109,7 +109,7 @@ export interface LedgerRow {
   note?: string;
   /** For a thing gone: a handoff left it, or a compaction summarized the work that held it. */
   left?: "handoff" | "summary";
-  /** For a thing inside a stretch of work let go: that stretch. */
+  /** For a thing inside a thing let go, so that the request holds neither it nor its line: that thing, a stretch of work or the text that holds its own. */
   within?: string;
 }
 
@@ -532,15 +532,19 @@ export class Window {
     }
   }
 
-  /** The ledger as of the agent's last request: every thing in the order it came into the window (what its builder placed, then each result as it came), with the request's size. */
+  /**
+   * The ledger as of the agent's last request: every thing in the order it came into the window
+   * (what its builder placed, then each result as it came, a stretch of work from when it is let go
+   * or held as text), with the request's size.
+   */
   ledger(): { rows: LedgerRow[]; tokens: number } {
     const last = this.#last;
     const calls = last?.call ?? 0;
     const within = this.#within();
     const rows: LedgerRow[] = [];
     for (const thing of this.#things.values()) {
-      if (thing.kind === "work" && thing.state === "carried") continue;
-      const inside = within.get(thing);
+      // What stands inside a thing let go, a stretch of work or the text that holds its own, is not in the request, whatever its own state.
+      const inside = within.get(thing) ?? this.#letGoAround(thing);
       rows.push({
         name: thing.name,
         kind: thing.kind,

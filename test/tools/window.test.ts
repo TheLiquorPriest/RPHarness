@@ -299,3 +299,23 @@ test("a fork's own window holds its brief and its own calls only: it neither lis
     [s.trace.of("agent_started").find((record) => record.event.operation === "lead")!.agent!.id, "let_go", ["call:f3"]],
   ]);
 });
+
+test("the ledger says of an entry inside a slice of the prompt that is let go that it is inside it, not carried: the request holds the slice's line alone", async () => {
+  const s = (open = await stage({
+    files: { ".agents/chief.md": chief("window") },
+    answers: [call("window", "w1", { let_go: [{ name: "prompt:message[2]" }] }), call("window", "w2"), reply],
+  }));
+
+  const outcome = await played(s, request("t1", { lead: "chief", prompt: LORE_PROMPT }));
+
+  expect(outcome.status).toBe("released");
+  const [, second, third] = s.model.requests;
+  // The slice is one line, and the entry's text went with it.
+  expect(all(second!)).toContain("[Let go: prompt:message[2], ");
+  expect(all(second!)).not.toContain(LORE);
+  expect(all(second!)).not.toContain("[Let go: lore:bell, ");
+  const listed = answerTo(third!, "w2");
+  expect(listed).toMatch(/\nprompt:message\[2\]: a slice of the prompt \(other\), \d+ tokens, age 2, let go\./);
+  expect(listed).toMatch(/\nlore:bell: a lore entry, The drowned bell, \d+ tokens, age 2, inside prompt:message\[2\], which is let go\./);
+  expect(listed).not.toMatch(/\nlore:bell: [^\n]*carried/);
+});

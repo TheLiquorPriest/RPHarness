@@ -183,6 +183,10 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       keepTurns: async (scope) => (await readSettings(loadGuidance(env.files, scope), env, scope)).compaction.keepTurns,
       pageSize: async (scope) => (await readSettings(loadGuidance(env.files, scope), env, scope)).sessions.page,
       carriedPart: async (scope) => template(await loadGuidance(env.files, scope).part("carried")),
+      carriedResults: async (scope) => {
+        const settings = await readSettings(loadGuidance(env.files, scope), env, scope);
+        return { charsPerToken: settings.tokens.charsPerToken, ...(settings.sessions.carriedResult !== null ? { resultTokens: settings.sessions.carriedResult } : {}) };
+      },
       listing,
       closed: sessionClosed,
       log: env.log,

@@ -31,6 +31,14 @@ export interface ToolResult {
   marks?: string[];
   /** Data for the live view and the Turn page, never sent to the model. */
   details?: JsonValue;
+  /**
+   * The path, as agents see the files, of the file that holds this answer whole (plan 3.2 §5.3). RPH
+   * sets it for the answers it keeps itself: a read's, saved in the turn's `queries/`, and one cut to
+   * fit, kept in `cache/results/`. A host's tool may set it for an answer it kept in a file of its
+   * own: RPH then keeps no second copy, and names that file wherever it says where the whole is.
+   * What a session carries of the answer into later turns names it too. Never sent to the model.
+   */
+  kept?: string;
 }
 
 /** What a tool's call runs with. */

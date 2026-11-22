@@ -92,7 +92,7 @@ export interface CallEntry extends EntryBase {
   via?: "tool_use";
 }
 
-/** What came back to a call, as the lead read it: its text, the reports after it, and whether it failed. Pictures are not kept. */
+/** What came back to a call, as the lead read it: its text, the reports after it, whether it failed, and the file that holds it whole where one does (`ToolResult.kept`). Pictures are not kept. */
 export interface ResultEntry extends EntryBase {
   type: "result";
   turn: string;
@@ -101,6 +101,8 @@ export interface ResultEntry extends EntryBase {
   text: string;
   reports?: string[];
   error?: true;
+  /** The path, as agents see the files, of the file that holds the whole answer. */
+  file?: string;
 }
 
 /**
@@ -266,7 +268,7 @@ function isEntry(v: Record<string, unknown>): boolean {
     case "call":
       return str(v["turn"]) && str(v["callId"]) && str(v["tool"]) && v["args"] !== undefined;
     case "result":
-      return str(v["turn"]) && str(v["callId"]) && str(v["tool"]) && str(v["text"]) && optional(v["reports"], (r) => Array.isArray(r) && r.every(str));
+      return str(v["turn"]) && str(v["callId"]) && str(v["tool"]) && str(v["text"]) && optional(v["reports"], (r) => Array.isArray(r) && r.every(str)) && optional(v["file"], str);
     case "cached":
       return str(v["turn"]) && str(v["key"]) && str(v["file"]) && optional(v["meta"], isMapping);
     case "closed":

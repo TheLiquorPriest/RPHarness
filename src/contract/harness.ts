@@ -143,6 +143,9 @@ export interface JobStart {
   attach?: string[];
   /** The character its agent plays, by name, as `delegate`'s `plays` names one: an agent of the character definition acts for that character. */
   plays?: string;
+  /** The purpose the start names (`for`), which hands its agent the definition's list for it in place of `given:`, and the names of that list it leaves out (`leave`), as `job_start` takes them; a purpose the definition does not have hands `given:`. */
+  for?: string;
+  leave?: string[];
   limits?: JobLimits;
 }
 

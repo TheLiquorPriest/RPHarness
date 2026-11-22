@@ -345,3 +345,47 @@ test("a result's parts of text stand on lines of their own in its thing: an answ
   expect(r.window.text("call:c1")).toBe(`${SOUNDING}\n${FRAYED}`);
   expect(textOf(third!.messages[1]!)).toBe([`Note: ${note}`, `## call:c1\n\n${SOUNDING}\n${FRAYED}`].join("\n\n"));
 });
+
+test("a stretch let go inside a stretch let go is followed through a compaction: what stood in the inner one is gone with the outer one's line, and comes back after the work", async () => {
+  const summary = { role: "user", content: "Fixture summary: the tides and the weather were read.", timestamp: 0 } as AgentMessage;
+  // At the seventh request the outer stretch's line, and the message before it, become a summary.
+  const inner: RequestPoint = {
+    reserve: 0,
+    resend: 0,
+    check: (request) => (request.call === 7 ? [{ from: request.context.to, to: request.context.to + 2, messages: [summary] }] : undefined),
+  };
+  const r = rig(
+    [
+      call("look", "c0"),
+      call("weather", "c1"),
+      call("look", "c2"),
+      call("window", "w1", { letGo: [{ name: "work:c1..c1" }] }),
+      call("window", "w2", { letGo: [{ name: "work:c0..c2" }] }),
+      call("sound", "c3"),
+      call("window", "w3", { letGo: [{ name: "call:c1" }] }),
+      call("window", "w4", { bringBack: ["call:c1"] }),
+      done,
+    ],
+    { inner },
+  );
+  await r.run;
+  const [, , , , , sixth, seventh, , ninth] = r.requests;
+  // Before the compaction: one line for the outer stretch, the inner one's line inside it.
+  expect(sixth!.messages.slice(2).map((message) => message.role)).toEqual(["user", "user", "assistant", "toolResult", "assistant", "toolResult"]);
+  expect(textOf(sixth!.messages[3]!)).toMatch(/^\[let go: work:c0\.\.c2, \d+ tokens\]$/);
+  expect(all(seventh!)).toContain("Fixture summary: the tides and the weather were read.");
+  expect(all(seventh!)).not.toContain("[let go: work:c0..c2, ");
+  // After it nothing of either stretch is in the window, the inner one's result among it.
+  const ledger = r.ledgers[2]!;
+  expect(ledger.filter((row) => /^(call:c[012]|work:)/.test(row.name)).map((row) => [row.name, row.state, row.left])).toEqual([
+    ["call:c0", "gone", "summary"],
+    ["call:c1", "gone", "summary"],
+    ["call:c2", "gone", "summary"],
+    ["work:c1..c1", "gone", "summary"],
+    ["work:c0..c2", "gone", "summary"],
+  ]);
+  // So it cannot be let go, and it comes back after the work.
+  expect(r.answers[2]!.changes).toEqual([{ op: "let_go", name: "call:c1", ok: false, why: "unknown" }]);
+  expect(r.answers[3]!.changes).toEqual([{ op: "bring_back", name: "call:c1", ok: true, tokens: expect.any(Number), spared: expect.any(Number), after: true }]);
+  expect(textOf(ninth!.messages.at(-1)!)).toBe(`## call:c1\n\n${WEATHER}`);
+});

@@ -478,7 +478,11 @@ export class Window {
     }
   }
 
-  /** What the run's own point put in place: what it made afresh in the fixed context is the thing in its new message; what it summarized is gone. */
+  /**
+   * What the run's own point put in place: what it made afresh in the fixed context is the thing in
+   * its new message; what it summarized is gone, with everything that stood inside a stretch let go
+   * whose line went, however deep (a stretch let go inside another).
+   */
   #followed(request: PendingRequest, spans: readonly RequestSpan[]): void {
     for (const span of spans) {
       const replaced = request.messages.slice(span.from, span.to);
@@ -497,7 +501,7 @@ export class Window {
         }
       }
       const gone = new Set(replaced);
-      // What stood inside a stretch let go goes with it.
+      // What stood inside a stretch let go goes with it, and so does what stood inside that.
       const within = this.#within();
       const lost = new Set<Thing>();
       for (const thing of this.#things.values()) {
@@ -505,12 +509,24 @@ export class Window {
         const where = thing.places?.some((place) => gone.has(place.home.current)) === true || (thing.call !== undefined && thing.places === undefined && [...gone].some((message) => message.role === "toolResult" && message.toolCallId === thing.call?.id)) || (thing.work?.line !== undefined && thing.places === undefined && gone.has(thing.work.line));
         if (where) lost.add(thing);
       }
-      for (const [thing, outer] of within) if (lost.has(this.#things.get(outer) as Thing)) lost.add(thing);
+      for (let more = true; more; ) {
+        more = false;
+        for (const [thing, outer] of within) {
+          const around = this.#things.get(outer);
+          if (around === undefined || !lost.has(around) || lost.has(thing)) continue;
+          lost.add(thing);
+          more = true;
+        }
+      }
+      // A thing gone is its text by its name, kept to come back after the work: no line stands for it, and a stretch is no stretch of the work any more.
       for (const thing of lost) {
         thing.state = "gone";
         thing.left = "summary";
+        delete thing.note;
         delete thing.places;
         delete thing.outer;
+        delete thing.work;
+        if (thing.call !== undefined) delete thing.call.line;
       }
       for (const home of this.#homes) if (gone.has(home.current)) home.things.length = 0;
     }
@@ -942,6 +958,8 @@ export class Window {
     for (const thing of this.#things.values()) {
       delete thing.places;
       delete thing.outer;
+      // A stretch that leaves the window is its text by its name, and no stretch of the work any more.
+      delete thing.work;
       if (thing.call !== undefined) delete thing.call.line;
       if (thing.state === "gone" && thing.left !== undefined) continue;
       thing.state = "gone";

@@ -4,9 +4,12 @@
 // turn's folder), or only the summary the session opened with (nothing). Where the session was
 // compacted, the newest summary on the path that still stands stands for the turns before the first
 // it kept, and only the turns from there are carried; the summary the session opened with is carried
-// beside it. The fields here are laid out by the carried part; every word the lead reads of them is
-// the part's, its own, a tool's, a summary's or the host's. The session file keeps no thinking, so
-// none is ever carried.
+// beside it. A call's answer is carried as far as the user's `sessions.carriedResultTokens` holds
+// (plan 3.2 §5.3): past it the answer's head is carried, with how much that is of how much and the
+// file that holds it whole; an answer that failed is carried whole, and so are a call's arguments
+// and its reports. The fields here are laid out by the carried part; every word the lead reads of
+// them is the part's, its own, a tool's, a summary's or the host's. The session file keeps no
+// thinking, so none is ever carried.
 import type { Carry, FilesPort, JsonObject, Log, Scope } from "../contract";
 import type { Fields } from "../files/api";
 import { isMapping } from "../files/header";
@@ -79,16 +82,41 @@ function unsummarized(log: SessionLog, turns: readonly PathTurn[], path: readonl
   return turns.filter((turn) => after.has(turn.entry.id));
 }
 
-/** A turn's intent records and calls, in order, each call with what came back on the path. */
-function itemsOf(turn: PathTurn): JsonObject[] {
+/** How much of a call's answer a session carries: the most characters, and nothing for the whole. */
+export interface CarriedResults {
+  /** The most tokens of one answer carried into later turns (`sessions.carriedResultTokens`); absent: each whole. */
+  resultTokens?: number;
+  /** Characters counted as one token (`tokens.charsPerToken`). */
+  charsPerToken: number;
+}
+
+/** The head of `text` within `most` characters, never ending inside a pair of surrogates. */
+function headOf(text: string, most: number): string {
+  if (text.length <= most) return text;
+  const last = text.charCodeAt(most - 1);
+  return text.slice(0, last >= 0xd800 && last <= 0xdbff ? most - 1 : most);
+}
+
+/**
+ * A turn's intent records and calls, in order, each call with what came back on the path: the
+ * answer whole, or its head where it is longer than a session carries (`cut`: how much is shown of
+ * how much, and the file that holds the whole where one does). A failed call's answer is whole.
+ */
+function itemsOf(turn: PathTurn, carried: CarriedResults | undefined): JsonObject[] {
   const results = new Map<string, ResultEntry>();
   for (const entry of turn.entries) if (entry.type === "result") results.set(entry.callId, entry);
+  const most = carried?.resultTokens === undefined ? undefined : Math.floor(carried.resultTokens * carried.charsPerToken);
   return turn.entries.flatMap((entry): JsonObject[] => {
     if (entry.type === "intent") return [{ intent: entry.text }];
     if (entry.type !== "call") return [];
     const call: JsonObject = { tool: entry.tool, args: JSON.stringify(entry.args) };
     const result = results.get(entry.callId);
-    if (result !== undefined) call["result"] = result.text.trimEnd();
+    if (result !== undefined) {
+      const text = result.text.trimEnd();
+      const shown = most === undefined || result.error === true ? text : headOf(text, most).trimEnd();
+      call["result"] = shown;
+      if (shown.length < text.length) call["cut"] = { shown: shown.length, length: text.length, ...(result.file !== undefined ? { file: result.file } : {}) };
+    }
     if (result?.error === true) call["error"] = true;
     if (result?.reports !== undefined) call["reports"] = result.reports;
     return [{ call }];
@@ -108,6 +136,8 @@ export interface CarriedInput {
   record?: string;
   /** A summary written for the turn being answered, which stands in place of the newest on the path it carries from. */
   compacted?: CompactedEntry;
+  /** How much of each call's answer the continuing mode carries; absent: each whole. */
+  results?: CarriedResults;
 }
 
 /** A summary that says something. */
@@ -141,7 +171,7 @@ export async function carriedFields(input: CarriedInput): Promise<Fields | undef
   if (carry === "nothing") return fieldsOf(carry, opened, undefined, []);
   const compacted = input.compacted ?? newestSummary(tree, path);
   const turns = unsummarized(tree, turnsOn(tree, path), path, compacted);
-  return fieldsOf(carry, opened, compacted?.summary, carry === "continuing" ? continuing(turns) : await records(input, turns));
+  return fieldsOf(carry, opened, compacted?.summary, carry === "continuing" ? continuing(turns, input.results) : await records(input, turns));
 }
 
 /** What the records a block of the records mode carries weigh, by the model layer's estimate: each record's text, and not the summary they follow. */
@@ -185,7 +215,8 @@ export interface Material {
 
 export async function compactionMaterial(input: CarriedInput, turns: readonly PathTurn[]): Promise<Material> {
   const summary = (input.compacted ?? newestSummary(input.tree, input.tree.path(input.from)))?.summary;
-  return { summary, turns: input.carry === "continuing" ? continuing(turns) : input.carry === "records" ? await records(input, turns) : [] };
+  // The turns as the session carries them, each answer cut as it is carried: a summary stands for what later turns were given.
+  return { summary, turns: input.carry === "continuing" ? continuing(turns, input.results) : input.carry === "records" ? await records(input, turns) : [] };
 }
 
 /** The carried part's fields for one piece of a compaction's material: the summary its turns follow, and the turns, marked as the summary call's (`compacting`) so the part can word them for it apart from the lead's block. */
@@ -227,9 +258,9 @@ export function nextPiece(turns: readonly JsonObject[], room: number, weigh: (tu
   return { piece: [...turns], rest: [] };
 }
 
-function continuing(turns: readonly PathTurn[]): JsonObject[] {
+function continuing(turns: readonly PathTurn[], results: CarriedResults | undefined): JsonObject[] {
   return turns.flatMap((turn) => {
-    const items = itemsOf(turn);
+    const items = itemsOf(turn, results);
     return items.length > 0 ? [{ n: turn.n, items }] : [];
   });
 }

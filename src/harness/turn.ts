@@ -559,7 +559,9 @@ export class Turn {
     // What the session carries, from where this run's work starts: fixed for the turn, after the prompt, so it never moves the cached front (§10.2).
     const layout = template(carried);
     const record = layout?.header["record"];
-    const carry: CarriedInput = { carry: req.carry, tree: file.log, from, scope, files: env.files, log: env.log, ...(typeof record === "string" ? { record } : {}) };
+    // How much of each call's answer is carried into later turns: the user's `sessions.carriedResultTokens`, none for the whole.
+    const results = { charsPerToken: settings.tokens.charsPerToken, ...(settings.sessions.carriedResult !== null ? { resultTokens: settings.sessions.carriedResult } : {}) };
+    const carry: CarriedInput = { carry: req.carry, tree: file.log, from, scope, files: env.files, log: env.log, results, ...(typeof record === "string" ? { record } : {}) };
     let carriedAt: number | undefined;
     let carriedNow: Fields | undefined;
     if (opening.given.includes("session:carry") && layout !== undefined) {

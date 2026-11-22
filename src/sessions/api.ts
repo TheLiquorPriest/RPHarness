@@ -10,7 +10,7 @@ import type { HookAnswer } from "../external/hooks";
 import type { TemplatePart } from "../files/api";
 import type { SessionBook, SessionFile } from "./book";
 import { copyCache } from "./cache";
-import { carriedFields, compactionAt, pathTurns, summaryStands } from "./carry";
+import { type CarriedResults, carriedFields, compactionAt, pathTurns, summaryStands } from "./carry";
 import type { ClosedEntry, CompactedEntry, SessionEntry, SessionLog } from "./file";
 import { pageOf, type SessionListing } from "./listing";
 
@@ -76,6 +76,8 @@ export interface SessionsDeps {
   pageSize(scope: Scope): Promise<number>;
   /** The carried part (§10.2 block 3's layout), as the files for the session's chat stand. */
   carriedPart(scope: Scope): Promise<TemplatePart | undefined>;
+  /** How much of each call's answer a session carries into later turns, as the user's settings for its chat say (`sessions.carriedResultTokens`). */
+  carriedResults(scope: Scope): Promise<CarriedResults>;
   /** Each chat's index of its sessions, which a listing reads. */
   listing: SessionListing;
   /** The session closed: what the harness and the model layer keep of it beside its file is let go. */
@@ -250,10 +252,10 @@ export function sessionsApi(book: SessionBook, d: SessionsDeps): SessionsApi {
     carried: (scope, carry) =>
       book.with(scope, async (file) => {
         // Block 3 as the session's next turn would have it, after its newest turn on the path.
-        const layout = await d.carriedPart(scope);
+        const [layout, results] = await Promise.all([d.carriedPart(scope), d.carriedResults(scope)]);
         if (layout === undefined) return "";
         const record = layout.header["record"];
-        const fields = await carriedFields({ carry, tree: file.log, from: file.log.leaf, scope, files: d.files, log: d.log, ...(typeof record === "string" ? { record } : {}) });
+        const fields = await carriedFields({ carry, tree: file.log, from: file.log.leaf, scope, files: d.files, log: d.log, results, ...(typeof record === "string" ? { record } : {}) });
         return fields === undefined ? "" : layout.render(fields).text.trimEnd();
       }),
 

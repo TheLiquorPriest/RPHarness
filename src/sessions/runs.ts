@@ -22,7 +22,17 @@ export function entryOf(event: TraceEvent, turn: string, parent: string | null):
     case "tool_ended": {
       const { result } = event;
       const text = result.content.map((part) => (part.type === "text" ? part.text : "")).join("");
-      return { type: "result", parent, turn, callId: event.callId, tool: event.tool, text, ...(result.reports !== undefined && result.reports.length > 0 ? { reports: result.reports } : {}), ...(result.error === true ? { error: true as const } : {}) };
+      return {
+        type: "result",
+        parent,
+        turn,
+        callId: event.callId,
+        tool: event.tool,
+        text,
+        ...(result.reports !== undefined && result.reports.length > 0 ? { reports: result.reports } : {}),
+        ...(result.error === true ? { error: true as const } : {}),
+        ...(result.kept !== undefined ? { file: result.kept } : {}),
+      };
     }
     default:
       return undefined;

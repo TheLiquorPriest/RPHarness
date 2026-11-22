@@ -122,7 +122,7 @@ export class TurnGate implements ToolGate {
   async after(call: GateCall, result: LoopToolResult, signal?: AbortSignal, added: readonly string[] = [], room?: number): Promise<GateAfter> {
     const d = this.#d;
     // Every search and read is saved whole beside the gap checks, so another agent, a query, the live view and he can see what was looked at (§5.3).
-    if (d.tools.get(call.tool)?.tier === "read") await this.#saveRead(call, result);
+    const saved = d.tools.get(call.tool)?.tier === "read" ? await this.#saveRead(call, result) : undefined;
     // The rules see the result whole; the model reads it held to the bound, with every rule's text after it.
     let remind: Fired[] = [];
     const beside: string[] = [];
@@ -143,16 +143,19 @@ export class TurnGate implements ToolGate {
       const hooked = await d.hooks.run("after-tool", { scope: scopeJson(d.scope), agent: agentJson(d.agent), tool: call.tool, callId: call.callId, args: call.args, result: { text, ...(result.error === true ? { error: true } : {}) } }, { agent: d.agent, ...(d.parent !== undefined ? { parent: d.parent } : {}), callId: call.callId }, signal);
       hookAdded.push(...hooked.added);
       if (hooked.blocked !== undefined) {
-        await this.#keep(call, text);
-        read = { content: [{ type: "text", text: hooked.blocked.reason }], ...(result.details !== undefined ? { details: result.details } : {}) };
+        // The whole is kept, unless its own tool kept it already (`ToolResult.kept`).
+        const whole = result.kept ?? (await this.#keep(call, text));
+        read = { content: [{ type: "text", text: hooked.blocked.reason }], ...(result.details !== undefined ? { details: result.details } : {}), ...(whole !== undefined ? { kept: whole } : {}) };
       }
     }
     const bounded = await this.#bound(call, read, [...added, ...hookAdded, ...remind.map((fired) => fired.text.trimEnd())], room, beside);
-    return { ...bounded, remind };
+    // Where the answer stands whole, kept with it: the file its own tool named or the one a cut kept (both on the answer already), else the read as saved.
+    if (bounded.result.kept !== undefined || saved === undefined) return { ...bounded, remind };
+    return { ...bounded, result: { ...bounded.result, kept: saved }, remind };
   }
 
-  /** A read or a search, saved whole in the turn's `queries/` (the session's, for a run with no turn), named by agent, call and tool; logged when it cannot be. */
-  async #saveRead(call: GateCall, result: LoopToolResult): Promise<void> {
+  /** A read or a search, saved whole in the turn's `queries/` (the session's, for a run with no turn), named by agent, call and tool: where it was saved, or undefined, logged, when it could not be. */
+  async #saveRead(call: GateCall, result: LoopToolResult): Promise<string | undefined> {
     const d = this.#d;
     const name = `${agentFileName(d.agent)}.${call.callId}.${call.tool}`.replace(/[^A-Za-z0-9._-]/g, "_");
     const folder = `${d.places.turn ?? d.places.session}${QUERIES}`;
@@ -161,11 +164,15 @@ export class TurnGate implements ToolGate {
     const failed = "A read's result could not be saved in queries/.";
     try {
       const written = await d.files.write(d.scope, at, { op: "write", text }, "harness");
-      if (written.status === "written") this.#failing.landed(folder, "Reads' results are saved in queries/ again; those that failed before are not there.", { agent: d.agent.id, folder });
-      else this.#failing.failed(folder, failed, { agent: d.agent.id, tool: call.tool, callId: call.callId, path: at, status: written.status, reason: written.reason });
+      if (written.status === "written") {
+        this.#failing.landed(folder, "Reads' results are saved in queries/ again; those that failed before are not there.", { agent: d.agent.id, folder });
+        return written.path;
+      }
+      this.#failing.failed(folder, failed, { agent: d.agent.id, tool: call.tool, callId: call.callId, path: at, status: written.status, reason: written.reason });
     } catch (error) {
       this.#failing.failed(folder, failed, { agent: d.agent.id, tool: call.tool, callId: call.callId, path: at, error: errorText(error) });
     }
+    return undefined;
   }
 
   /**
@@ -220,13 +227,16 @@ export class TurnGate implements ToolGate {
     });
     const shown = most - left;
     const reportsLeft = reports.length - shownReports.filter((kept, at) => kept.length === reports[at]?.length).length;
-    const path = await this.#keep(call, whole.join("\n"));
+    // An answer its own tool kept whole is not kept again: the line names that file.
+    const path = result.kept ?? (await this.#keep(call, whole.join("\n")));
     const line = d.words("clipped", { shown, length, left: length - shown, ...(reportsLeft > 0 ? { reports: reports.length, reports_left: reportsLeft } : {}), ...(path !== undefined ? { path } : {}) });
     const notKept = path === undefined ? d.words("not_kept", { tool: call.tool }) : undefined;
     const said = [line, notKept, ...beside].filter((text): text is string => text !== undefined);
     const read = [...content, ...lines([...shownReports, ...shownAdded, ...said])];
-    if (reports.length > 0) return { result: { ...result, content, reports: [...shownReports, ...said] }, read };
-    return { result: { ...result, content: [...content, ...lines(said)] }, read };
+    // The answer as it is kept names the file that holds it whole.
+    const kept = path === undefined ? {} : { kept: path };
+    if (reports.length > 0) return { result: { ...result, ...kept, content, reports: [...shownReports, ...said] }, read };
+    return { result: { ...result, ...kept, content: [...content, ...lines(said)] }, read };
   }
 
   /** Keeps a clipped answer's whole in the turn's `cache/results/`, or the session's for a run with no turn (§11); where it went, or undefined, logged, when it could not be kept. */

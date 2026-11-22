@@ -254,3 +254,26 @@ test("pieces that work together share one notes file, named in each brief, with 
   expect(notes[1]).toBe(notes[0]);
   for (const brief of briefs) expect(brief).toContain("## What every part of this work is told\n\nThe storm reaches the rock tonight.\n\n## Your task");
 });
+
+test("a fork asked to play someone, where its caller plays nobody, is answered with why and not started: a fork is its caller at work on a piece", async () => {
+  const s = (open = await stage({
+    files: { ".agents/lead.md": LEAD },
+    models: {
+      "lead-model": routed(3, (request) => {
+        if (first(request).includes("Read the harbour.")) return says("The harbour is empty.");
+        if (request.messages.some((message) => message.role === "toolResult")) return says("Heard.");
+        return call("task", { pieces: [{ brief: "Speak as Wren.", fork: true, plays: "Wren" }, { brief: "Read the harbour.", fork: true }] }, "t-1");
+      }),
+    },
+  }));
+
+  await (await s.play("Ask about the storm.")).done;
+
+  const answer = textOf(s.trace.of("tool_ended").find((record) => record.event.callId === "t-1")!.event.result);
+  expect(answer).toContain("1 of 2 pieces were started");
+  expect(answer).toContain("lead was not started as a fork: a fork is you at work on a piece, and you play nobody, so it cannot play Wren. Leave fork out to start an agent that plays Wren.");
+  // The one fork that was started plays nobody, as its caller.
+  const forks = s.trace.of("agent_started").filter((record) => record.event.operation === "task");
+  expect(forks).toHaveLength(1);
+  expect(forks[0]?.agent?.plays).toBeUndefined();
+});

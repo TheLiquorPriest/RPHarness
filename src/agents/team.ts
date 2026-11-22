@@ -576,13 +576,16 @@ export class Team implements TeamWork {
 
   /**
    * Why a piece of a `task` is not started, in the file's words: its caller's definition does not
-   * allow its profile (`starts:`), it is a fork of another profile, it names whom it plays where its
-   * caller plays someone else, or the run has started as many agents as the user allows (the trace
-   * says which limit). Undefined where it is started.
+   * allow its profile (`starts:`), it is a fork of another profile, it is a fork that names whom it
+   * plays where its caller plays nobody (a fork is its caller at work on a piece, and plays whom its
+   * caller plays), it names whom it plays where its caller plays someone else, or the run has
+   * started as many agents as the user allows (the trace says which limit). Undefined where it is
+   * started.
    */
   #refusal(ctx: ToolCtx, starts: readonly string[] | undefined, agent: string, piece: TaskPiece, agents: number | undefined, per: "job" | "turn", words: Words): string | undefined {
     if (starts !== undefined && !starts.includes(agent)) return words("not_allowed", { agent, starts: [...starts], ...(starts.length > 0 ? { listed: true } : {}) }) ?? "";
     if (piece.fork === true && agent !== ctx.agent.definition) return words("fork_other", { agent, definition: ctx.agent.definition }) ?? "";
+    if (piece.fork === true && piece.plays !== undefined && ctx.agent.plays === undefined) return words("fork_plays", { agent, asked: piece.plays }) ?? "";
     if (ctx.agent.plays !== undefined && piece.plays !== undefined && piece.plays !== ctx.agent.plays) return words("plays_held", { agent, plays: ctx.agent.plays, asked: piece.plays }) ?? "";
     if (agents !== undefined && this.#started >= agents) {
       this.#d.trace.event(ctx.agent, this.#members.get(ctx.agent.id)?.parent, { kind: "limit", hit: { limit: "agents", per, max: agents, value: this.#started } });
@@ -833,6 +836,9 @@ export class Team implements TeamWork {
     const number = (this.#numbers.get(definition.name) ?? 0) + 1;
     this.#numbers.set(definition.name, number);
     const ref: AgentRef = { id: `${definition.name}-${number}`, definition: definition.name, parent: ctx.agent.id, ...(d.job !== undefined ? { job: d.job } : {}), ...(ctx.agent.plays !== undefined ? { plays: ctx.agent.plays } : {}) };
+    this.#definitions.set(ref.id, definition.name);
+    // Its count of messages after its first answer is its definition's as the user's settings have it, as an instance's is.
+    const limits = d.limits(definition);
     const fields = fieldsOf(ref);
     // It holds everything its caller held; what the piece attaches is handed beside its brief.
     const wanted: Wanted[] = start.attach.map((name) => ({ ref: name, from: "delegate" as const }));
@@ -891,7 +897,7 @@ export class Team implements TeamWork {
       session,
       model: model.model,
       start: { messages: [...source.work, ...answered, briefMessage] },
-      ...(definition.limits.messages !== undefined ? { most: definition.limits.messages } : {}),
+      ...(limits?.messages !== undefined ? { most: limits.messages } : {}),
     };
   }
 

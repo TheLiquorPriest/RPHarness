@@ -427,6 +427,8 @@ export class Turn {
         const own = agent.id === this.#lead.id ? definition : await guidance.definition(agent.definition);
         return interruptFor(settings, own === undefined ? { id: null, name: null } : await this.#connection(own)) === "stop";
       },
+      // An agent started by one of its own definition (a fork, an instance handed a piece) is its caller's work: the rules of a moment speak to the caller.
+      instance: (agent) => agent.parent !== undefined && (agent.parent === this.#lead.id ? this.#lead.definition : this.#team?.definitionOf(agent.parent)) === agent.definition,
       command: this.#c.external.ruleCommands(scope.user, settings),
       commandFailed: (agent, rule, why) => {
         this.#trace.event(agent, this.#parents.get(agent.id), { kind: "rule_failed", rule: rule.rule, path: rule.path, why: "command", detail: why });

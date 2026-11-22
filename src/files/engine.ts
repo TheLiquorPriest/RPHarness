@@ -18,7 +18,7 @@ import { namesOf } from "./template";
 import { firedRule, type Rule, type RuleScope } from "./rules";
 import { runPattern } from "./pattern";
 
-export interface RuleRunInput extends Pick<RuleRunOptions, "command" | "commandFailed" | "commandWaiting"> {
+export interface RuleRunInput extends Pick<RuleRunOptions, "command" | "commandFailed" | "commandWaiting" | "instance"> {
   /** The run's scope: a chat's, or a job of no chat's, whose run is given no rules. */
   scope: RunScope;
   /** The triggered rules in force when the run begins, each loaded whole. */
@@ -206,6 +206,7 @@ class Run implements RuleRun {
   readonly #command: RuleRunInput["command"];
   readonly #commandFailed: RuleRunInput["commandFailed"];
   readonly #commandWaiting: RuleRunInput["commandWaiting"];
+  readonly #instance: RuleRunInput["instance"];
   /** The rules whose command was found waiting or off in this run: each is told once. */
   readonly #waitingTold = new Set<string>();
   /** Each agent's connection's word, as last asked at a model call's start: may a stream rule stop its call. */
@@ -232,6 +233,7 @@ class Run implements RuleRun {
     this.#command = input.command;
     this.#commandFailed = input.commandFailed;
     this.#commandWaiting = input.commandWaiting;
+    this.#instance = input.instance;
     this.#defs = new Map(input.facts.defs().map((d) => [d.name, d] as const));
     this.#factNames = new Set(this.#defs.keys());
     const memory: RuleMemory = input.memory === undefined ? { turns: 0, fired: {}, held: [] } : structuredClone(input.memory);
@@ -325,8 +327,13 @@ class Run implements RuleRun {
     return rule.text.render({ ...factFields(values), ...extra }).text;
   }
 
-  /** The rules for `agent` due at a moment (`momentOf` says which moment each is due at, if any), with the facts of the moment read once for all of them. */
+  /**
+   * The rules for `agent` due at a moment (`momentOf` says which moment each is due at, if any), with the facts of the moment read once
+   * for all of them. None for an agent started by one of its own definition (`instance`): its moments are its caller's work, and the
+   * rules of a moment speak to its caller.
+   */
   async #due(agent: AgentRef, momentOf: (rule: Rule) => RuleMoment | undefined): Promise<Fired[]> {
+    if (this.#instance?.(agent) === true) return [];
     const candidates = this.#for(agent).flatMap((rule) => {
       const moment = momentOf(rule);
       return moment !== undefined && this.#may(rule, agent) ? [{ rule, moment }] : [];

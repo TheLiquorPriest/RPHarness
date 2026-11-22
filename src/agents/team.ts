@@ -354,6 +354,8 @@ export class Team implements TeamWork {
   readonly #d: TeamDeps;
   /** Every sub-agent started this turn, by its handle. */
   readonly #members = new Map<string, Member>();
+  /** The definition of every agent this team made, by its handle: a job's first agent among them, and those whose work has ended. */
+  readonly #definitions = new Map<string, string>();
   /** How many of each definition were started, for their handles: the session's count where the turn gives it. */
   readonly #numbers: Map<string, number>;
   #started = 0;
@@ -673,6 +675,7 @@ export class Team implements TeamWork {
     const number = (this.#numbers.get(definition.name) ?? 0) + 1;
     this.#numbers.set(definition.name, number);
     const ref: AgentRef = { id: `${definition.name}-${number}`, definition: definition.name, ...(origin.agent !== undefined ? { parent: origin.agent } : {}), ...(d.job !== undefined ? { job: d.job } : {}), ...(call.plays !== undefined ? { plays: call.plays } : {}) };
+    this.#definitions.set(ref.id, definition.name);
     const fields = fieldsOf(ref);
     const held = d.hold(definition.tools);
     const limits = d.limits(definition);
@@ -1123,6 +1126,11 @@ export class Team implements TeamWork {
       if (member.runner.working || member.waiting) member.ending = true;
       else this.#finish(member);
     }
+  }
+
+  /** The definition of an agent this team made, by its handle; none for a handle it did not make (the turn's lead is the harness's own). */
+  definitionOf(id: string): string | undefined {
+    return this.#definitions.get(id);
   }
 
   /** The turn's work is over once every agent of it has ended (§13.4): waits for each member's work still going, then ends every member. */

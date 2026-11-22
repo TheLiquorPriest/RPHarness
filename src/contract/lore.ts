@@ -55,6 +55,13 @@ export interface ActivatedLore {
   title: string;
   /** How it activated, as the chat application said: always on, by a key, by meaning, or still in force from an earlier turn. Absent where the host was not told. */
   how?: "constant" | "keyword" | "vector" | "sticky";
+  /**
+   * Its text as this turn's prompt carries it, where the host knows it: the chat application's own
+   * rendering of the entry (its macros resolved, a secret worded as the prompt may say it), which
+   * can differ from the text an agent reads (`LoreEntry.text`). The lead's window finds the entry in
+   * the prompt by this; absent, by its text as read (series 1.2's plan, its section 6.2).
+   */
+  carried?: string;
 }
 
 /** What to look for in the lore. */

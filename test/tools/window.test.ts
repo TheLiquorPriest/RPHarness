@@ -192,6 +192,35 @@ test("a host asks a turn to start with things let go: the lead's first request h
   ]);
 });
 
+test("an entry the prompt carries otherwise than an agent reads it is found by what the host says the prompt carries, and not found without it", async () => {
+  // The entry as the lore keeps it, a macro in it; and as the chat application put it in the prompt, the macro resolved.
+  const kept = "The drowned bell lies under {{user}}'s harbour; it rings in storms.";
+  const carried = "The drowned bell lies under Marlow's harbour; it rings in storms.";
+  const prompt: PromptMessage[] = [...PROMPT.slice(0, 2), { role: "system", content: `Fixture lore:\n${carried}` }, ...PROMPT.slice(2)];
+  const play = async (id: string, said: { carried?: string }): Promise<string> => {
+    const s = (open = await stage({ files: { ".agents/chief.md": chief("window") }, answers: [reply] }));
+    const req = request(id, { lead: "chief", prompt, briefing: BRIEFING, letGo: ["lore:bell"] });
+    await mkdir(join(s.dir, "host", "lore"), { recursive: true });
+    await writeFile(join(s.dir, "host", "lore", "bell.json"), JSON.stringify({ id: "bell", source: "harbour-book", title: "The drowned bell", keys: ["bell"], text: kept }));
+    await s.host.givePrompt(req.scope, { messages: req.prompt, activated: [{ id: "bell", source: "harbour-book", title: "The drowned bell", ...said }] });
+    expect((await s.harness.answer(req, new WatchedSink(s.clock), new AbortController().signal)).status).toBe("released");
+    const sent = all(s.model.requests[0]!);
+    await s.close();
+    open = undefined;
+    return sent;
+  };
+
+  // The host says nothing of how the prompt carries it: its text as read is not in the prompt, so the window holds no such thing.
+  const unsaid = await play("t1", {});
+  expect(unsaid).toContain(carried);
+  expect(unsaid).not.toContain("[Let go: lore:bell, ");
+
+  // The host says it: the entry is a thing of the window, and starts the turn as its line.
+  const told = await play("t2", { carried });
+  expect(told).not.toContain(carried);
+  expect(told).toMatch(/\[Let go: lore:bell, \d+ tokens, The drowned bell\. /);
+});
+
 test("the session's compaction still works after a thing was let go: the earlier turns are summarized in what the session carries, and the section stays let go", async () => {
   const turned = (id: string, extra: Partial<TurnRequest> = {}) => request(id, { lead: "lead", carry: "continuing", ...extra });
   const intent = (n: number) => ({ pieces: [{ text: `<intent>Intent ${n}.</intent><reply>Reply ${n}.</reply>` }] });

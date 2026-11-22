@@ -75,6 +75,9 @@ test("a job's agent splits its list into three pieces: each piece's first reques
     expect(sent).toContain(SHARED);
     for (const other of ENTRIES.filter((entry) => !entries.includes(entry))) expect(sent).not.toContain(other);
     expect(sent).not.toContain(LIST);
+    // A piece of a job's work is told what it works on: a job, and no turn of the roleplay.
+    expect(briefOf(first).startsWith("You are working on a job, for the agent that started you.")).toBe(true);
+    expect(sent).not.toContain("one turn of a roleplay");
   }
   // The notes file is in the job's own session folder, and each piece wrote its line in it.
   const notes = `sessions/${session}/scratch/task-${CALL}-notes.md`;

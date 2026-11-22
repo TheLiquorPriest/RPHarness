@@ -564,3 +564,49 @@ test("a handoff keeps what it names whatever its layout: with none (window-kept.
   expect(textOf(named.requests[2]!.messages[1]!)).toBe(`Note: ${note}\nKept: call:c1\n\n${TIDES.trim()}`);
   expect(named.ledgers[1]!.find((row) => row.name === "call:c1")).toMatchObject({ state: "carried" });
 });
+
+test("after a restart a thing brought back after the work stands where it stood, carried: one whose place a handoff left, and one whose place a compaction summarized", async () => {
+  const note = "The tides are read.";
+  const handed = rig([call("look", "c1"), call("window", "w1", { handoff: { note, keep: [] } }), call("window", "w2", { bringBack: ["call:c1"] }), call("weather", "c2"), done]);
+  await handed.run;
+  const [, second, , fourth, fifth] = handed.requests;
+  expect(handed.kept.at(-1)!.things.find((thing) => thing.name === "call:c1")).toEqual({ name: "call:c1", kind: "call", what: { tool: "look" }, text: TIDES, tokens: expect.any(Number), since: 1, state: "carried", back: { after: "w2" } });
+  const [go, looked, tides] = second!.messages.slice(2) as AgentMessage[];
+  const handing = { ...looked!, content: [{ type: "toolCall", id: "w1", name: "window", arguments: { handoff: { note, keep: [] } } }] } as AgentMessage;
+  const answered = { ...tides!, toolCallId: "w1", toolName: "window", content: [{ type: "text", text: "Fixture answer: handed off." }] } as AgentMessage;
+  // The session's file keeps each message as it came, and none of the window's own.
+  const work = [go!, looked!, tides!, handing, answered, ...(fourth!.messages.slice(2, 4) as AgentMessage[]), ...(fifth!.messages.slice(-2) as AgentMessage[])];
+  const again = rig([call("window", "w3"), done], { kept: handed.kept.at(-1)!, start: work });
+  await again.run;
+  expect(again.requests[0]!.messages.map((message) => textOf(message))).toEqual(fifth!.messages.map((message) => textOf(message)));
+  expect(again.ledgers[0]!.find((row) => row.name === "call:c1")).toMatchObject({ state: "carried" });
+  expect(again.recorder.of("window")).toEqual([]);
+
+  // A compaction summarized its place; the session's file then keeps the work from the summary on.
+  const summary = { role: "user", content: "Fixture summary: the tides were read.", timestamp: 0 } as AgentMessage;
+  const inner: RequestPoint = { reserve: 0, resend: 0, check: (request) => (request.call === 3 ? [{ from: request.context.to, to: request.context.to + 3, messages: [summary] }] : undefined) };
+  const summarized = rig([call("look", "c1"), call("weather", "c2"), call("window", "w1", { bringBack: ["call:c1"] }), done], { inner });
+  await summarized.run;
+  const last = summarized.requests[3]!;
+  expect(textOf(last.messages.at(-1)!)).toBe(`## call:c1\n\n${TIDES}`);
+  const resumed = rig([call("window", "w2"), done], { kept: summarized.kept.at(-1)!, start: [summary, ...(last.messages.slice(3, -1) as AgentMessage[])] });
+  await resumed.run;
+  expect(resumed.requests[0]!.messages.map((message) => textOf(message))).toEqual(last.messages.map((message) => textOf(message)));
+  expect(resumed.ledgers[0]!.find((row) => row.name === "call:c1")).toMatchObject({ state: "carried" });
+});
+
+test("after a restart a handoff keeps what it kept though the work the restart goes on from no longer holds it: a result kept whole, its call summarized since", async () => {
+  const note = "The tides are read; the weather is next.";
+  const summary = { role: "user", content: "Fixture summary: the weather was read.", timestamp: 0 } as AgentMessage;
+  // At the fifth request the first call after the handoff, and its result, become a summary.
+  const inner: RequestPoint = { reserve: 0, resend: 0, check: (request) => (request.call === 5 ? [{ from: request.context.to, to: request.context.to + 2, messages: [summary] }] : undefined) };
+  const before = rig([call("look", "c1"), call("window", "w1", { handoff: { note, keep: ["call:c1"] } }), call("weather", "c2"), call("sound", "c3"), done], { inner });
+  await before.run;
+  const fifth = before.requests[4]!;
+  expect(fifth.messages.slice(1).map((message) => textOf(message))).toEqual([`Note: ${note}\n\n## call:c1\n\n${TIDES}`, "Fixture summary: the weather was read.", "", `${SOUNDING}${FRAYED}`]);
+  // The session's file keeps the work from the summary on: the call kept is no longer in it.
+  const after = rig([call("window", "w2"), done], { kept: before.kept.at(-1)!, start: [summary, ...(fifth.messages.slice(3) as AgentMessage[])] });
+  await after.run;
+  expect(after.requests[0]!.messages.map((message) => textOf(message))).toEqual(fifth.messages.map((message) => textOf(message)));
+  expect(after.ledgers[0]!.find((row) => row.name === "call:c1")).toMatchObject({ state: "carried" });
+});

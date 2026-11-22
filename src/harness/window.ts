@@ -5,10 +5,10 @@
 // stands there (`briefing:<name>`) and the rest of the briefing as one (`briefing:rest`), what the
 // session carries (`carry`) and each item given by name (`given:<ref>`); a sub-agent's or a job's
 // agent's, each item given by name in its brief. The results of every agent's calls are its window's
-// own to find. What is let go is kept whole in the turn's `cache/window/` (the session's for a run
-// with no turn), a file for each agent's session, so a run that goes on after a restart puts the same
-// changes in place again. Every word is a file's: the lines of `.prompts/window.md` and the layout of
-// `.prompts/window-kept.md`.
+// own to find. What is let go, and what a window holds in a message of its own making, is kept whole
+// in the turn's `cache/window/` (the session's for a run with no turn), a file for each agent's
+// session, so a run that goes on after a restart puts the same changes in place again. Every word is
+// a file's: the lines of `.prompts/window.md` and the layout of `.prompts/window-kept.md`.
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AgentRef, ContextBlock, FilesPort, JsonObject, Log, Places, RunScope } from "../contract";
 import type { Guidance } from "../files/api";

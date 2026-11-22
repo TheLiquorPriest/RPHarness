@@ -26,6 +26,8 @@ export interface Opening {
   /** The tools its definition listed, and what it was given: the front of the cached prompt, fixed for the session (§6.8). */
   tools: string[];
   given: string[];
+  /** What its definition's `opening:` named that was found as the session opened, each as the block holds it, by its characters: what each start record says the lead was handed of it. Absent in a block kept before RPH kept it, and where the definition names nothing. */
+  items?: { name: string; chars: number }[];
   /** The families of tools its definition kept out of a search's reach, which hold for the session as its tools do (§6.8). */
   outOfReach: string[];
   /**

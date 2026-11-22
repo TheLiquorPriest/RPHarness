@@ -105,6 +105,85 @@ export interface TodoItem {
   done: boolean;
 }
 
+/**
+ * What an agent's calls are for (`agent_started.operation`): a lead's turn (`lead`), a sub-agent's
+ * work (`sub`), an instance of a task (`task`), the reply's writer (`writer`), a job's agent (`job`),
+ * a compaction's summary (`compaction`) and the call before it in which the agent saves what it wants
+ * kept (`save`), a judging model's question (`judge`), a tag check's turn (`tag-check`), a reader's
+ * answer about what it read (`reader`), a read that keeps the provider's cache warm (`warm`).
+ */
+export type AgentOperation = "lead" | "sub" | "task" | "writer" | "job" | "compaction" | "save" | "judge" | "tag-check" | "reader" | "warm";
+
+/**
+ * One item an agent was handed as it started, by its name, with its size in tokens by RPH's own
+ * estimate and who chose it: its definition's `given:` (`definition`), the call that started it
+ * (`caller`), a file the user pinned for it (`pin`), its definition's `opening:`, resolved as its
+ * session opened and held in its opening block (`opening`), or an item given again as a message
+ * continues it, its text having changed (`again`).
+ */
+export interface SentItem {
+  name: string;
+  tokens: number;
+  from: "definition" | "caller" | "pin" | "opening" | "again";
+}
+
+/**
+ * A part of a model call's request: the agent's opening block, its tools as declared, the line that
+ * frames the chat's prompt, the chat's prompt, what the session carries, the briefing, an item given
+ * by name, the brief; and of the agent's own work: what it said, its thinking, its tool calls as it
+ * wrote them, their results, the texts its rules put before it, RPH's own reminders and notices, and
+ * a compaction's summary of its older work.
+ */
+export type RequestPartKind = "opening" | "tools" | "frame" | "prompt" | "carry" | "briefing" | "given" | "brief" | "rule" | "reminder" | "said" | "thinking" | "calls" | "results" | "summary";
+
+/**
+ * One part of a model call's request (`call_started.parts`), in characters and in tokens by RPH's own
+ * estimate. `name` says which: for `prompt`, the host's own kind of the slice its text is in (`lore`,
+ * `history`, and the rest by the kinds the prompt map gives; none for text no slice holds); for
+ * `briefing`, the host's block; for `given`, the item; for `calls` and `results`, the tool.
+ */
+export interface RequestPart {
+  part: RequestPartKind;
+  name?: string;
+  chars: number;
+  tokens: number;
+}
+
+/** The lifetime a request asked its provider to keep it in the cache for: none, the short one, the long one. */
+export type CacheLifetime = "none" | "short" | "long";
+
+/**
+ * A mark a request placed for its provider's cache, where its API takes marks: in the system text,
+ * the tools or the messages of the request as it went to the provider, by its place in that list,
+ * with the lifetime it asks.
+ */
+export interface CacheMark {
+  at: "system" | "tools" | "messages";
+  index: number;
+  lifetime: Exclude<CacheLifetime, "none">;
+}
+
+/**
+ * What a model call asked of its provider's cache, and what came of it (`call_ended.cache`): the
+ * lifetime asked, and where the request placed its marks. `cold`: the call read nothing from the
+ * cache though this agent had sent this front before (its opening block, its tools and the run's
+ * fixed context, to the same model, a lifetime asked); `cause`, why: more time passed since its last
+ * request went out than the lifetime that request asked (`lapsed`), or not, so something the
+ * provider keys its cache on changed (`changed`).
+ */
+export interface CallCache {
+  asked: CacheLifetime;
+  marks?: CacheMark[];
+  cold?: true;
+  cause?: "lapsed" | "changed";
+}
+
+/** One thing of an agent's window a change touched: its id in the window's ledger, and its size in tokens. */
+export interface WindowItem {
+  id: string;
+  tokens: number;
+}
+
 /** What RPH did. Each kind's fields are the facts of it; every record carries who did it (`TraceRecord`). */
 export type TraceEvent =
   /** A run began: a turn, a job's run, or a talk with an agent; `lead` is the definition it started with. */
@@ -117,9 +196,13 @@ export type TraceEvent =
    * declare, in tokens as the model layer counts a call's tools, and the user's `tools.fixedTokens`;
    * it is over where `tokens` passes `most`, and nothing is refused for that (a lead's). `judges`: the
    * call is a judging model's (§5.4), answering the question rule `rule` about a message of the agent
-   * `agent` (its handle), so the live view shows a judge, not another author.
+   * `agent` (its handle), so the live view shows a judge, not another author. `operation`: what its
+   * calls are for; `for`: the purpose it was started for, where one is known; `sent`: each item it was
+   * handed, with its size and who chose it (`given` names them as it always did); `api`: the model
+   * layer's name for the API its connection's provider speaks. A record made before RPH gave these has
+   * none of them.
    */
-  | { kind: "agent_started"; definition: string; connection: string; model: string; effort?: Effort; set?: Effort; session: string; given: string[]; tools?: { tokens: number; most: number }; judges?: { rule: string; agent: string } }
+  | { kind: "agent_started"; definition: string; connection: string; model: string; effort?: Effort; set?: Effort; session: string; given: string[]; tools?: { tokens: number; most: number }; judges?: { rule: string; agent: string }; operation?: AgentOperation; for?: string; sent?: SentItem[]; api?: string }
   /**
    * A tool an agent's list names is not held (§6.8), told once a session and definition: its
    * definition lists a name nobody registered (`unregistered`); a host's tool takes a name of RPH's
@@ -139,11 +222,17 @@ export type TraceEvent =
    * in the turn's folder that holds the call's messages, in order, as role and text, where the
    * user's setting keeps them (`trace.requests`). `toolTokens` and `openingTokens`: the tokens of the
    * tool list as sent and of the agent's opening block, by RPH's own estimate; RPH gives both on
-   * every call (absent only in records made before it did).
+   * every call (absent only in records made before it did). `parts`: the request by part, whose
+   * characters add up to the whole request the model layer was handed; `sinceLast`: milliseconds
+   * since this agent's last request ended, absent on its first.
    */
-  | { kind: "call_started"; call: number; connection: string; model: string; sampling?: Sampling; maxTokens?: number; messages: number; tools: number; request?: string; toolTokens?: number; openingTokens?: number }
-  /** A model call's answer, whole: its text, its thinking where the provider gave it, its tool calls, why it stopped, its tokens, its time; or its failure. */
-  | { kind: "call_ended"; call: number; model: string; text: string; thinking?: string; toolCalls: ToolCallView[]; stop: string; usage: Usage; ms: number; error?: string }
+  | { kind: "call_started"; call: number; connection: string; model: string; sampling?: Sampling; maxTokens?: number; messages: number; tools: number; request?: string; toolTokens?: number; openingTokens?: number; parts?: RequestPart[]; sinceLast?: number }
+  /**
+   * A model call's answer, whole: its text, its thinking where the provider gave it, its tool calls,
+   * why it stopped, its tokens, its time; or its failure. `cache`: what it asked of its provider's
+   * cache and what came of it, where the model layer said what it asked.
+   */
+  | { kind: "call_ended"; call: number; model: string; text: string; thinking?: string; toolCalls: ToolCallView[]; stop: string; usage: Usage; ms: number; error?: string; cache?: CallCache }
   /**
    * A model call failed (§13.2), told just after its end: what broke it (`failure`), the provider's
    * or the layer's words, where in the call it broke (`at`), and the HTTP status where there was one.
@@ -241,6 +330,13 @@ export type TraceEvent =
    * the request's size as counted before and after, in tokens.
    */
   | { kind: "compacted"; session: string; reason: "would-not-fit" | "refused" | "asked" | "fold"; of: "turns" | "run"; before: number; after: number; keptTurns?: number }
+  /**
+   * What an agent did to its own window: let things go (`let_go`), put its own note in their place
+   * (`note`), brought them back whole (`restore`), or went on in a fresh window with what it kept
+   * (`handoff`); each thing by its id in the window's ledger, with its size; what the change spares
+   * on each later call, and what it costs once, in tokens.
+   */
+  | { kind: "window"; action: "let_go" | "note" | "restore" | "handoff"; items: WindowItem[]; sparedTokens: number; costTokens: number }
   /**
    * A session opened, closed, forked from another (`from`, the session it was forked from), or opened
    * again: by the owner's undo of his own close (`by`), or because the turn that closed it left the

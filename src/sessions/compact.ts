@@ -13,10 +13,10 @@
 // answer's `summary` stands in place of the summary written, and what a hook adds goes after it.
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Message } from "@earendil-works/pi-ai";
-import type { AgentRef, JsonObject, Log, TraceEvent } from "../contract";
+import type { AgentRef, JsonObject, Log, SentItem, TraceEvent } from "../contract";
 import { agentJson, type Hooks, scopeJson } from "../external/hooks";
 import type { Fields, RuleRun, TemplatePart } from "../files/api";
-import { type AgentOutcome, AgentRunner, type Budget, type CallTerms, type KeepRequest, type RunnerOptions, type RunnerTexts, type RunTrace, type Work } from "../loop";
+import { type AgentOutcome, AgentRunner, type Budget, type CallTerms, type KeepRequest, madeAs, type RunnerOptions, type RunnerTexts, type RunTrace, type Work } from "../loop";
 import type { PendingRequest, RequestPoint, RequestSpan } from "../loop/types";
 import type { AgentModel } from "../model/source";
 import { messageText, promptTokens, tokensOf } from "../model/tokens";
@@ -95,8 +95,9 @@ export interface SaveDeps {
   keep?: KeepRequest;
   track(entry: { runner: AgentRunner; work: Work }): () => void;
   stopped(): boolean;
-  /** What its start record names it was handed. */
+  /** What its start record names it was handed, by name, and each with its size and who chose it. */
   given?: string[];
+  sent?: SentItem[];
 }
 
 /**
@@ -117,10 +118,12 @@ export async function saveBeforeCompaction(request: PendingRequest, d: SaveDeps)
     limits: { ...options.limits, calls: Math.min(d.saveCalls, options.limits?.calls ?? d.saveCalls) },
     stream: d.rules.stream(options.agent),
     ...(d.keep !== undefined ? { keep: d.keep } : {}),
+    // Its calls are the save before a compaction, whatever the agent's own are for.
+    operation: "save",
   });
   if (d.stopped()) return;
   const text = due.map((fired) => fired.text.trimEnd()).filter((line) => line.trim() !== "").join("\n\n");
-  const work = saver.start({ messages: [{ role: "user", content: text, timestamp: options.trace.clock.now() }] }, d.given !== undefined ? { given: d.given } : {});
+  const work = saver.start({ messages: [madeAs({ role: "user", content: text, timestamp: options.trace.clock.now() }, "rule")] }, { ...(d.given !== undefined ? { given: d.given } : {}), ...(d.sent !== undefined ? { sent: d.sent } : {}) });
   const untrack = d.track({ runner: saver, work });
   try {
     await work.done;
@@ -341,6 +344,7 @@ export class Compactor {
       texts: d.texts,
       ...(d.budget !== undefined ? { turn: d.budget } : {}),
       ...(keep !== undefined ? { keep } : {}),
+      operation: "compaction",
     });
     const work = runner.start({ messages: [{ role: "user", content: material, timestamp: d.trace.clock.now() }] });
     const untrack = d.track({ runner, work });

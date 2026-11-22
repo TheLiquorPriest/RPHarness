@@ -20,7 +20,10 @@
 // help, as the settings say: what the broken call produced leaves the transcript, and the next try
 // goes on from the end of what the player was shown. Every event goes to the
 // run's trace with the agent and the run it belongs to, and every time the runner writes is the
-// host's clock's; after a stop, nothing but the agent's end.
+// host's clock's; after a stop, nothing but the agent's end. Its start says what its calls are for
+// (`operation`) and what it was handed; each call's start, its request by part (each message
+// measured once, the harness telling apart what it placed); each call's end, what it asked of the
+// provider's cache, and whether it read nothing of a front the agent had sent before, and why.
 //
 // No text reaches a model that did not come from a file or from the request: where pi would answer a
 // call in its own words (a tool it does not know, arguments that do not fit or are not JSON,
@@ -28,8 +31,8 @@
 // the call is answered with the runner's texts or the gate's instead, which the harness reads from
 // files. A text the file does not have leaves the answer empty.
 import { Agent, runToolCall, type AfterToolCallContext, type AfterToolCallResult, type AgentEvent, type AgentMessage, type AgentRequestUpdate, type AgentTool, type AgentToolResult, type AgentTurnContext, type AgentTurnDecision, type BeforeToolCallContext, type BeforeToolCallResult, type StreamFn, type ThinkingLevel } from "@earendil-works/pi-agent-core";
-import { createAssistantMessageEventStream, createInitialSystemMessage, getCurrentTools, isContextOverflow, toToolDeclaration, type Api, type AssistantMessage, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type SystemMessage, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
-import type { AgentRef, CallBreakPoint, CallFailureKind, CallPermission, CallRefusal, Effort, JsonSchema, JsonValue, LimitHit, RuleAction, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
+import { contentText, createAssistantMessageEventStream, createInitialSystemMessage, getCurrentTools, isContextOverflow, toToolDeclaration, type Api, type AssistantMessage, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type SystemMessage, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
+import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonSchema, JsonValue, LimitHit, RequestPart, RuleAction, SentItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
 import { failureOf, retried, retryWait, type FailureFacts } from "../model/failure";
 import type { LayerOptions } from "../model/source";
 import { estimateOf, type ProviderCount, requestTokens, tokensOf } from "../model/tokens";
@@ -39,7 +42,7 @@ import type { ChannelMarks, TextChannel } from "./channel";
 import type { Fired, Judged, Judgment, QuestionRules, RunEndRules, StreamFired, StreamRules } from "./rules";
 import { fit, type Misfit } from "./fit";
 import type { ParentCall, RunTrace } from "./trace";
-import type { AgentLimits, AgentOutcome, Bounded, CallRequest, CallSettings, CallTerms, GateAfter, GateBefore, GateCall, KeepRequest, LoopClock, LoopTool, LoopToolResult, PendingRequest, RequestPoint, RequestSpan, RunHold, ToolGate } from "./types";
+import type { AgentLimits, AgentOutcome, Bounded, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, KeepRequest, LoopClock, LoopTool, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, ToolGate } from "./types";
 
 /** Texts the runner sends a model. Each comes from a file; one that gives undefined leaves its answer empty. */
 export interface RunnerTexts {
@@ -145,6 +148,16 @@ export interface RunnerOptions {
   changed?(): Promise<string>;
   /** A judging model's run (§5.4): the question rule it answers and the agent whose message it judges, which its start record names. */
   judges?: { rule: string; agent: string };
+  /** What its calls are for, which its start record names and its run's usage is split by (`agent_started.operation`); none in a runner made bare. */
+  operation?: AgentOperation;
+  /** The purpose it was started for, where one is known, which its start record names (`agent_started.for`). */
+  purpose?: string;
+  /**
+   * Tells apart the messages the harness placed in its requests (`harness/parts.ts`), for each call's
+   * parts (`call_started.parts`). None: each message is told apart by its role and by what the runner
+   * made it for.
+   */
+  describe?: DescribeMessage;
   /**
    * His hooks at the moment the work would end (§5.4 "Hooks", §13.3 l.1458), asked once a stretch:
    * a hook's block gives its reason, which goes in as a follow-up, and the agent gets one more call
@@ -164,6 +177,8 @@ export interface WorkOptions {
   parent?: ParentCall;
   /** What it was given by name, for the trace. */
   given?: string[];
+  /** Each item it was handed, with its size and who chose it, for the trace (`agent_started.sent`). */
+  sent?: SentItem[];
 }
 
 export interface Work {
@@ -173,6 +188,19 @@ export interface Work {
 }
 
 type Halt = { status: "stopped" } | { status: "limit"; hit: LimitHit };
+
+/**
+ * What the runner made each message it put in an agent's work for, by the message: the part of a
+ * request it is. Kept for the message, not for one runner, so that a run made over another's work
+ * (the save before a compaction) tells its messages apart as that runner would.
+ */
+const made = new WeakMap<object, MadePart>();
+
+/** Marks a message an agent's work starts from as made for `part` (the rules' text a save before a compaction starts from), as the runner marks its own; gives the message. */
+export function madeAs<M extends object>(message: M, part: MadePart): M {
+  made.set(message, part);
+  return message;
+}
 
 /** One stretch of an agent's work: from `start` until it stops, asks, or is done. */
 interface Stint {
@@ -196,6 +224,11 @@ interface Stint {
   readonly reading: Map<string, number>;
   /** The transcript's length when the call under way began: a message a rule stops is cut back to it. */
   callFrom: number;
+  /** The front the call under way sends (its model, and the run's fixed context as it stands), and whether a request of this agent sent it before, a lifetime asked of the cache. */
+  callFront: string;
+  callFrontSent: boolean;
+  /** What the call under way asked of its provider's cache, as the model layer told it, and when its request went out, by the host's clock. */
+  callCache?: { asked: CacheLifetime; marks: CacheMark[]; lifetime?: number; at: number };
   /**
    * A call this runner started is open. pi also ends every message it is given to start from (an
    * earlier reply in the prompt, a prefilled start), with the same event as a model's answer; only
@@ -301,6 +334,16 @@ export class AgentRunner {
   #stint: Stint | undefined;
   /** The call its last work ended on with a question, until a message answers it. */
   #asked: string | undefined;
+  /** Each message's sizes by part, measured the first time a request carries it (`#sizes`), so that a large prompt is not measured again on every call. */
+  readonly #sized = new WeakMap<object, readonly PartSize[]>();
+  /** How many times the run's point put something in place of part of the run's fixed context: the front its requests send is another after each. */
+  #fixed = 0;
+  /** The fronts its requests sent with a lifetime asked of the cache (`Stint.callFront`). */
+  readonly #fronts = new Set<string>();
+  /** Its last request that went out: when, by the host's clock, and how long its provider keeps what it asked to keep, where the model layer knew it. */
+  #lastSent: { at: number; lifetime?: number } | undefined;
+  /** When its last request ended, by the host's clock. */
+  #lastEnded: number | undefined;
 
   constructor(options: RunnerOptions) {
     this.agent = options.agent;
@@ -374,7 +417,7 @@ export class AgentRunner {
         this.#answer(asked, input.message);
         first = () => this.#pi.continue();
       } else {
-        const message = this.#message([input.message]);
+        const message = this.#message([input.message], "brief");
         first = () => this.#pi.prompt(message);
       }
     } else {
@@ -397,6 +440,8 @@ export class AgentRunner {
       callSent: [],
       reading: new Map(),
       callFrom: 0,
+      callFront: "",
+      callFrontSent: false,
       calling: false,
       writing: new Map(),
       permissions: new Map(),
@@ -426,7 +471,23 @@ export class AgentRunner {
     };
     this.#stint = stint;
     const effort = this.#pi.state.thinkingLevel;
-    this.#emit(stint, { kind: "agent_started", definition: this.agent.definition, connection: this.#o.connection, model: this.#pi.state.model.id, effort, ...(this.#o.effortSet !== undefined ? { set: this.#o.effortSet } : {}), session: this.#o.session, given: options.given ?? [], ...(this.#o.listSize !== undefined ? { tools: this.#o.listSize } : {}), ...(this.#o.judges !== undefined ? { judges: this.#o.judges } : {}) });
+    const model = this.#pi.state.model;
+    this.#emit(stint, {
+      kind: "agent_started",
+      definition: this.agent.definition,
+      connection: this.#o.connection,
+      model: model.id,
+      effort,
+      ...(this.#o.effortSet !== undefined ? { set: this.#o.effortSet } : {}),
+      session: this.#o.session,
+      given: options.given ?? [],
+      ...(this.#o.listSize !== undefined ? { tools: this.#o.listSize } : {}),
+      ...(this.#o.judges !== undefined ? { judges: this.#o.judges } : {}),
+      ...(this.#o.operation !== undefined ? { operation: this.#o.operation } : {}),
+      ...(this.#o.purpose !== undefined ? { for: this.#o.purpose } : {}),
+      ...(options.sent !== undefined ? { sent: options.sent } : {}),
+      api: model.api,
+    });
     const time = this.#o.limits?.time;
     if (time !== undefined) {
       stint.timer = this.#clock.setTimeout(() => {
@@ -446,7 +507,7 @@ export class AgentRunner {
   /** A message for the agent while it works, from a file or his own hooks: it goes in with its next call. False where it is not working. */
   tell(text: string): boolean {
     if (this.#stint === undefined || this.#stint.halt !== undefined) return false;
-    this.#pi.steer(this.#message([text]));
+    this.#pi.steer(this.#message([text], "reminder"));
     return true;
   }
 
@@ -484,7 +545,7 @@ export class AgentRunner {
       // The agent goes on under the rule's text and the line that says where the player's view ends (§5.4).
       const shown = this.#o.channel?.tail() ?? "";
       const goOn = this.#o.texts.continueAfterRule({ shown, ...this.#o.channel?.marks });
-      const message = this.#message(goOn === "" ? [cut.text] : [cut.text, goOn]);
+      const message = this.#message(goOn === "" ? [cut.text] : [cut.text, goOn], "rule");
       next = () => this.#pi.prompt(message);
     }
     this.#finish(stint, failure);
@@ -588,7 +649,7 @@ export class AgentRunner {
     }
     for (const words of hold.said(this.agent)) {
       this.#emit(stint, { kind: "said", call, text: words });
-      this.#pi.state.messages = [...this.#pi.state.messages, this.#message([this.#o.texts.said?.({ words }) ?? words])];
+      this.#pi.state.messages = [...this.#pi.state.messages, this.#message([this.#o.texts.said?.({ words }) ?? words], "brief")];
     }
   }
 
@@ -597,7 +658,7 @@ export class AgentRunner {
     const text = await changed();
     if (text === this.#told) return;
     this.#told = text;
-    if (text !== "") this.#pi.state.messages = [...this.#pi.state.messages, this.#message([text])];
+    if (text !== "") this.#pi.state.messages = [...this.#pi.state.messages, this.#message([text], "reminder")];
   }
 
   /** The request as it would go now: the opening block, the run's fixed context, then the agent's own work. */
@@ -635,10 +696,11 @@ export class AgentRunner {
   /**
    * Puts in place the spans the run's point gave, each over the request it was shown (`messages`,
    * whose fixed context runs from `from` up to `to`): one in the fixed context replaces messages of
-   * it; one in the agent's own work replaces messages of pi's transcript. What is put in place holds
-   * for every later request. A span that reaches the opening block (R-119) or past the request,
-   * crosses from the fixed context into the agent's own work, overlaps another, or parts a tool call
-   * from its result puts nothing in place: the work fails on it.
+   * it, and its requests send another front from then on; one in the agent's own work replaces
+   * messages of pi's transcript, what it puts there standing for its older work as a summary. What is
+   * put in place holds for every later request. A span that reaches the opening block (R-119) or past
+   * the request, crosses from the fixed context into the agent's own work, overlaps another, or parts
+   * a tool call from its result puts nothing in place: the work fails on it.
    */
   #apply(stint: Stint, spans: readonly RequestSpan[], messages: readonly AgentMessage[], from: number, to: number): void {
     const ordered = [...spans].sort((a, b) => b.from - a.from);
@@ -654,8 +716,10 @@ export class AgentRunner {
     for (const span of ordered) {
       if (span.to <= to) {
         this.#context.splice(span.from - from, span.to - span.from, ...span.messages);
+        this.#fixed += 1;
         continue;
       }
+      for (const message of span.messages) if (!made.has(message)) made.set(message, "summary");
       const at = span.from - to;
       const gone = span.to - span.from;
       work.splice(at, gone, ...span.messages);
@@ -707,7 +771,7 @@ export class AgentRunner {
     const shown = this.#o.channel?.tail() ?? "";
     const goOn = shown === "" ? "" : (this.#o.texts.continueAfterBreak?.({ shown, ...this.#o.channel?.marks }) ?? "");
     if (goOn !== "") {
-      const message = this.#message([goOn]);
+      const message = this.#message([goOn], "reminder");
       return () => this.#pi.prompt(message);
     }
     // A first call has nothing of the agent's own to go on from.
@@ -792,6 +856,10 @@ export class AgentRunner {
     stint.facts = undefined;
     stint.shownAt = this.#o.channel?.shown.length ?? 0;
     stint.unmade = false;
+    stint.callCache = undefined;
+    // The front this request sends: its model, and the run's fixed context as it stands (its opening block and its tools never change).
+    stint.callFront = `${model.id}\n${this.#fixed}`;
+    stint.callFrontSent = this.#fronts.has(stint.callFront);
     const callTime = this.#o.limits?.callTime;
     if (callTime !== undefined) stint.callTimer = this.#clock.setTimeout(() => this.#halt(stint, { status: "limit", hit: { limit: "callTime", per: "agent", max: callTime, value: this.#clock.now() - stint.callStartedAt, agent: this.agent } }), callTime);
     stint.callFrom = this.#pi.state.messages.length;
@@ -799,6 +867,8 @@ export class AgentRunner {
     stint.writing.clear();
     this.#o.channel?.begin();
     const request = this.#o.keep?.(this.#calls, context.messages, this.#opening, [...this.#tools.keys()]);
+    const tools = getCurrentTools(context.messages);
+    const declared = JSON.stringify(tools);
     this.#emit(stint, {
       kind: "call_started",
       call: this.#calls,
@@ -810,8 +880,10 @@ export class AgentRunner {
       tools: this.#tools.size,
       ...(request !== undefined ? { request } : {}),
       // The model layer's own estimate, so these weigh as its counts of a whole request do.
-      toolTokens: tokensOf(JSON.stringify(getCurrentTools(context.messages)), this.#o.terms.charsPerToken),
+      toolTokens: tokensOf(declared, this.#o.terms.charsPerToken),
       openingTokens: tokensOf(this.#o.instructions ?? "", this.#o.terms.charsPerToken),
+      parts: this.#parts(context.messages, tools.length > 0 ? declared.length : 0),
+      ...(this.#lastEnded !== undefined ? { sinceLast: now() - this.#lastEnded } : {}),
     });
     let source: Promise<AssistantMessageEventStream>;
     try {
@@ -822,6 +894,8 @@ export class AgentRunner {
           if (event.kind === "call_facts") stint.facts = event.facts;
           else if (event.kind === "call_unmade") stint.unmade = true;
           else if (event.kind === "limit") this.#halt(stint, { status: "limit", hit: event.hit });
+          // What its request asked of the provider's cache, as it went out: its call's end says it.
+          else if (event.kind === "cache") stint.callCache = { asked: event.asked, marks: event.marks, ...(event.lifetime !== undefined ? { lifetime: event.lifetime } : {}), at: now() };
           else this.#emit(stint, event);
         },
         // The run makes a failed call again itself, each try a call of its own (`#retry`).
@@ -833,6 +907,69 @@ export class AgentRunner {
     }
     void pump(source, out, signal, model, now);
     return out;
+  }
+
+  /**
+   * A request by part (`call_started.parts`): its opening block, its tools as declared (`declared`:
+   * their characters, as the call's `toolTokens` counts them), then each message by what it is
+   * (`#sizes`); each part's characters summed over the request, in the order each first comes, with
+   * its tokens at the user's ratio. Their characters add up to the whole request.
+   */
+  #parts(messages: readonly Message[], declared: number): RequestPart[] {
+    const sums = new Map<string, PartSize>();
+    const add = ({ part, name, chars }: PartSize): void => {
+      if (chars <= 0) return;
+      const key = JSON.stringify([part, name ?? null]);
+      const sum = sums.get(key);
+      if (sum !== undefined) sum.chars += chars;
+      else sums.set(key, { part, ...(name !== undefined ? { name } : {}), chars });
+    };
+    const opening = this.#opening;
+    // The opening block is its instructions and the tools it declares: it holds no sections.
+    if (opening !== undefined && messages[0] === opening) add({ part: "opening", chars: contentText(opening.content).length });
+    add({ part: "tools", chars: declared });
+    for (const message of messages) if (message !== opening) for (const size of this.#sizes(message)) add(size);
+    const ratio = this.#o.terms.charsPerToken;
+    return [...sums.values()].map((sum) => ({ ...sum, tokens: Math.ceil(sum.chars / ratio) }));
+  }
+
+  /** A message's characters by part (`sizesOf`), measured the first time a request carries it and kept for it. */
+  #sizes(message: Message): readonly PartSize[] {
+    let sizes = this.#sized.get(message);
+    if (sizes === undefined) {
+      sizes = sizesOf(message, made.get(message), this.#o.describe);
+      this.#sized.set(message, sizes);
+    }
+    return sizes;
+  }
+
+  /**
+   * What a call asked of its provider's cache and what came of it, where the model layer said what it
+   * asked (`CallCache`). Cold: its request went out and its provider counted it, it read nothing from
+   * the cache, and a request of this agent had sent the same front before with a lifetime asked; the
+   * cause lapsed where more time passed between the agent's last request going out and this one than
+   * the lifetime that request asked (this one's, where the layer did not know that one's), else
+   * changed.
+   */
+  #cacheOf(stint: Stint, message: AssistantMessage): CallCache | undefined {
+    const asked = stint.callCache;
+    if (asked === undefined) return undefined;
+    const cache: CallCache = { asked: asked.asked, ...(asked.marks.length > 0 ? { marks: asked.marks } : {}) };
+    const { usage } = message;
+    const counted = usage.input + usage.output + usage.cacheRead + usage.cacheWrite > 0;
+    const last = this.#lastSent;
+    if (stint.unmade || asked.asked === "none" || !stint.callFrontSent || !counted || usage.cacheRead > 0 || last === undefined) return cache;
+    const lifetime = last.lifetime ?? asked.lifetime;
+    return { ...cache, cold: true, cause: lifetime !== undefined && asked.at - last.at > lifetime ? "lapsed" : "changed" };
+  }
+
+  /** A call ended: unless its request never went out, it is the agent's last request sent, and its front, sent with a lifetime asked of the cache, one the cache may hold. */
+  #wentOut(stint: Stint): void {
+    if (stint.unmade) return;
+    const asked = stint.callCache;
+    if (asked !== undefined && asked.asked !== "none") this.#fronts.add(stint.callFront);
+    this.#lastSent = { at: asked?.at ?? stint.callStartedAt, ...(asked?.lifetime !== undefined ? { lifetime: asked.lifetime } : {}) };
+    this.#lastEnded = this.#clock.now();
   }
 
   #onEvent(event: AgentEvent): void {
@@ -874,6 +1011,9 @@ export class AgentRunner {
           this.#counted = { messages: stint.callSent, tokens: used.input };
           this.#cachedLast = message.usage.cacheRead + message.usage.cacheWrite;
         }
+        // What it asked of the provider's cache and what came of it, against the request this agent sent before it; then it is the last one sent.
+        const cache = this.#cacheOf(stint, message);
+        this.#wentOut(stint);
         if (stint.halt !== undefined) return;
         if (stint.cut === undefined) {
           stint.last = message;
@@ -903,6 +1043,7 @@ export class AgentRunner {
           usage: { ...used, calls: stint.unmade ? 0 : 1 },
           ms: this.#clock.now() - stint.callStartedAt,
           ...(message.errorMessage !== undefined ? { error: message.errorMessage } : {}),
+          ...(cache !== undefined ? { cache } : {}),
         });
         if (stint.cut === undefined && message.stopReason !== "error" && message.stopReason !== "aborted") this.#judge(stint, message);
         return;
@@ -1277,7 +1418,7 @@ export class AgentRunner {
       const due = (await this.#o.afterMessage?.due({ agent: this.agent, call: this.#calls })) ?? [];
       if (stint.halt !== undefined) return { action: "end" };
       for (const fired of reminders) this.#add(stint, fired, "remind", "steer");
-      for (const text of answers) this.#pi.steer(this.#message([text]));
+      for (const text of answers) this.#pi.steer(this.#message([text], "reminder"));
       for (const judged of stint.judged.splice(0)) this.#judged(stint, judged, "steer");
       for (const fired of due) this.#add(stint, fired, "remind", "steer");
       return undefined;
@@ -1295,10 +1436,10 @@ export class AgentRunner {
     stint.hooked = true;
     if (stint.halt !== undefined) return { action: "end" };
     for (const fired of reminders) this.#add(stint, fired, "remind", "follow-up");
-    for (const text of answers) this.#pi.followUp(this.#message([text]));
+    for (const text of answers) this.#pi.followUp(this.#message([text], "reminder"));
     for (const fired of due) this.#add(stint, fired, "follow-up", "follow-up");
     for (const judged of stint.judged.splice(0)) this.#judged(stint, judged, "follow-up");
-    if (kept !== undefined) this.#pi.followUp(this.#message([kept]));
+    if (kept !== undefined) this.#pi.followUp(this.#message([kept], "reminder"));
     return undefined;
   }
 
@@ -1330,7 +1471,7 @@ export class AgentRunner {
   }
 
   #add(stint: Stint, fired: Fired, action: "remind" | "follow-up", how: "steer" | "follow-up"): void {
-    const message = this.#message([fired.text]);
+    const message = this.#message([fired.text], "rule");
     if (how === "steer") this.#pi.steer(message);
     else this.#pi.followUp(message);
     this.#emit(stint, { kind: "rule_fired", firing: { ...fired.firing, agent: this.agent, action } });
@@ -1501,9 +1642,14 @@ export class AgentRunner {
     this.#o.trace.event(this.agent, stint.parent, event);
   }
 
-  /** A message to the agent of texts from files, each without the line break its file ends on, at the host's clock's time. */
-  #message(texts: string[]): UserMessage {
-    return { role: "user", content: texts.map((text) => ({ type: "text", text: text.trimEnd() })), timestamp: this.#clock.now() };
+  /**
+   * A message to the agent of texts from files, each without the line break its file ends on, at the
+   * host's clock's time, kept as made for `part` (what it is in a request's parts).
+   */
+  #message(texts: string[], part: MadePart): UserMessage {
+    const message: UserMessage = { role: "user", content: texts.map((text) => ({ type: "text", text: text.trimEnd() })), timestamp: this.#clock.now() };
+    made.set(message, part);
+    return message;
   }
 }
 
@@ -1536,6 +1682,47 @@ function textOf(message: AssistantMessage): string {
 
 function thinkingOf(message: AssistantMessage): string {
   return message.content.map((part) => (part.type === "thinking" ? part.thinking : "")).join("");
+}
+
+/**
+ * A message's characters by the part each is: as the harness that placed it tells it apart, its
+ * pieces first and what they leave its part's own; else as its role and what the runner made it for
+ * tell them (`ownSizes`).
+ */
+function sizesOf(message: Message, as: MadePart | undefined, describe: DescribeMessage | undefined): PartSize[] {
+  const own = ownSizes(message, as);
+  const described = describe?.(message, as);
+  if (described === undefined) return own;
+  let left = own.reduce((chars, size) => chars + size.chars, 0);
+  const sizes: PartSize[] = [];
+  for (const piece of described.pieces ?? []) {
+    const chars = Math.min(piece.chars, left);
+    if (chars <= 0) continue;
+    sizes.push({ part: piece.part, ...(piece.name !== undefined ? { name: piece.name } : {}), chars });
+    left -= chars;
+  }
+  if (left > 0) sizes.push({ part: described.part, ...(described.name !== undefined ? { name: described.name } : {}), chars: left });
+  return sizes;
+}
+
+/**
+ * A message's characters as a request's parts count them, by its role and what the runner made it
+ * for: what the agent said and thought, each call it made (the tool's name and its arguments as
+ * JSON) by its tool, each result by its tool, and any other message (a system message's sections
+ * with its text) as what the runner made it for, else as what the agent was given to start from, its
+ * brief. A picture counts none; the tools a system message declares are counted apart.
+ */
+function ownSizes(message: Message, as: MadePart | undefined): PartSize[] {
+  switch (message.role) {
+    case "assistant":
+      return message.content.map((block): PartSize => (block.type === "text" ? { part: "said", chars: block.text.length } : block.type === "thinking" ? { part: "thinking", chars: block.thinking.length } : { part: "calls", name: block.name, chars: block.name.length + JSON.stringify(block.arguments).length }));
+    case "toolResult":
+      return [{ part: "results", name: message.toolName, chars: contentText(message.content).length }];
+    case "system":
+      return [{ part: as ?? "brief", chars: contentText(message.content).length + Object.values(message.sections ?? {}).reduce((chars, text) => chars + (text?.length ?? 0), 0) }];
+    case "user":
+      return [{ part: as ?? "brief", chars: contentText(message.content).length }];
+  }
 }
 
 /** A call's tokens as the contract counts them: what was sent includes what the cache read and wrote. */

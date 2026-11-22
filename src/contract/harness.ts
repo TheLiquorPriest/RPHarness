@@ -7,7 +7,7 @@ import type { Environment } from "./environment";
 import type { RuleFiring } from "./events";
 import type { LayerLevel } from "./files";
 import type { ModelsApi, ToolsAs } from "./models";
-import type { TraceDelta, TraceRecord } from "./trace";
+import type { AgentOperation, TraceDelta, TraceRecord } from "./trace";
 import type { JobPage, JobQuery } from "./store";
 import type { Carry, LimitHit, ReplySink, TurnOutcome, TurnRequest } from "./turn";
 import type { ListedFact } from "./facts";
@@ -528,11 +528,17 @@ export interface LiveApi {
 
 // ---------------------------------------------------------------- usage
 
-/** What one run spent, in all and by agent. */
+/**
+ * What one run spent, in all and by agent; and `operations`, the same counts split by what the
+ * agents' calls were for (`agent_started.operation`), each in the order its first agent's work ended.
+ * An agent whose start named none counts in no operation. Absent for a run kept before RPH split
+ * them.
+ */
 export interface RunUsage {
   run: string;
   total: Usage;
   agents: { agent: AgentRef; usage: Usage }[];
+  operations?: { operation: AgentOperation; usage: Usage }[];
 }
 
 /** How full an agent's context is (the window gauge): tokens it holds, its model's window, and the room kept for its answer. */

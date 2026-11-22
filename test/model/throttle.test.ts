@@ -42,9 +42,14 @@ function answer(used?: number): Response {
   return eventStream(chatStream([chunk({ role: "assistant", content: "Yes." }), chunk({}, "stop"), ...usage]));
 }
 
-/** One call of an agent's on `text`, with what its run is told. */
+/** One call of an agent's on `text`, with what its run is told of its connection (what each request asked of the cache, told as it goes, is no throttle's). */
 function told(agent: AgentModel, text: string, heard: LayerEvent[], signal?: AbortSignal): Promise<AssistantMessage> {
-  const options: SimpleStreamOptions & LayerOptions = { heard: (event) => heard.push(event), ...(signal !== undefined ? { signal } : {}) };
+  const options: SimpleStreamOptions & LayerOptions = {
+    heard: (event) => {
+      if (event.kind !== "cache") heard.push(event);
+    },
+    ...(signal !== undefined ? { signal } : {}),
+  };
   return call(agent, [{ role: "user", content: text, timestamp: 1 }], options);
 }
 

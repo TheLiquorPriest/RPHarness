@@ -325,6 +325,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
       stream: rules.stream(lead),
       runEnd: rules.runEnd,
       gate: gateFor(lead, undefined, held.tools),
+      operation: "lead",
     });
     const work = runner.start({ messages: [userMessage(message, clock.now())] });
     const entry = { runner, work };

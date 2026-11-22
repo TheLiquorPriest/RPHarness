@@ -253,12 +253,15 @@ export async function leadOpening(o: LeadOpeningOf): Promise<Opening | "no-tags"
   if (items.missing.length > 0) env.log.warn("What the lead's definition gives as its session opens could not be found.", { agent: definition.name, missing: items.missing });
   // The skills in the block stand as the session opened it, and the briefing says when the list no longer does.
   const block = await openingOf({ guidance, agent: definition.name, definition, tools: held.tools, isTool: (name) => registry.has(name), ...(contract !== undefined ? { contract: { part: contract, form } } : {}), items: { given: items, layout: template(layout) }, log: env.log });
+  // What `opening:` named that was found, as the block holds it: what the lead is handed of it.
+  const opened = block.parts.flatMap((part) => (part.kind === "given" && part.where === "opening" && part.text !== undefined ? [{ name: part.part, chars: part.text.length }] : []));
   return {
     text: block.text,
     snapshot: block.snapshot,
     ...(block.skills !== "" ? { skills: block.skills } : {}),
     tools: [...definition.tools],
     given: [...definition.given],
+    ...(opened.length > 0 ? { items: opened } : {}),
     outOfReach: [...definition.outOfReach],
     declared: Object.fromEntries(held.tools.map((tool) => [tool.name, { description: tool.description, parameters: tool.parameters }])),
     form,

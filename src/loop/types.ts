@@ -1,7 +1,7 @@
 // What the agent runner takes and gives, beyond the contract's own types.
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, Message, Model } from "@earendil-works/pi-ai";
-import type { AgentRef, AgentStatus, CallFailureKind, CallPermission, CallRefusal, Clock, JsonSchema, JsonValue, LimitHit, Sampling, ToolContent, ToolCtx, ToolResult, Usage } from "../contract";
+import type { AgentRef, AgentStatus, CallFailureKind, CallPermission, CallRefusal, Clock, JsonSchema, JsonValue, LimitHit, RequestPartKind, Sampling, ToolContent, ToolCtx, ToolResult, Usage } from "../contract";
 import type { RetryTerms } from "../model/failure";
 import type { Fired } from "./rules";
 
@@ -161,6 +161,35 @@ export interface CallRequest {
  * call's `call_started` names; undefined when this call's are not kept.
  */
 export type KeepRequest = (call: number, messages: readonly Message[], opening: Message | undefined, tools: readonly string[]) => string | undefined;
+
+/** A stretch of a request by the part it is (`call_started.parts`), before its tokens: its part, which one, and its characters. */
+export interface PartSize {
+  part: RequestPartKind;
+  name?: string;
+  chars: number;
+}
+
+/** What the runner made a message it put in an agent's work for: what it was started or continued with, a rule's text, a reminder or notice of RPH's own, a summary of its older work. */
+export type MadePart = Extract<RequestPartKind, "brief" | "rule" | "reminder" | "summary">;
+
+/**
+ * What a message of a request is, as the harness that placed it tells it apart: its part (and which
+ * one), and the named pieces of other parts it holds, each with its characters, in order. What the
+ * pieces leave of the message is its part's own.
+ */
+export interface Described {
+  part: RequestPartKind;
+  name?: string;
+  pieces?: readonly PartSize[];
+}
+
+/**
+ * Tells apart a message of an agent's request (`harness/parts.ts`), given what the runner made it for
+ * where it made it; undefined for a message it does not know, which the runner then tells apart by its
+ * role and by what it made it for. Asked once a message: its answer holds for every request that
+ * carries the message.
+ */
+export type DescribeMessage = (message: AgentMessage, made: MadePart | undefined) => Described | undefined;
 
 /**
  * The run's point before each of an agent's requests (§11): it is shown the request as it would go,

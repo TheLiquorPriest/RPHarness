@@ -10,15 +10,16 @@
 // marked as a job's, so the jobs' own day cap reads the same record. Each job started is counted in
 // the same documents, with its time and its connection's own counts, for the jobs' counts a day.
 //
-// A run's usage is counted from the trace as each agent's work ends; once the run is over it is kept
-// in the store for as many of the user's runs as his setting says, the oldest going past it, so it
-// can be asked for after a restart.
+// A run's usage is counted from the trace as each agent's work ends, by agent and by what its calls
+// are for (its start record's `operation`); once the run is over it is kept in the store for as many
+// of the user's runs as his setting says, the oldest going past it, so it can be asked for after a
+// restart.
 //
 // Older day records (one per calendar day, kept before the hours were) count toward the 24 hours
 // they fall in, read once, the first time this process reads the user's spend: the day's usage of
 // every agent, and the day's job tokens and counts of jobs, in each of their older forms. Read, they
 // leave the store.
-import type { AgentRef, Clock, FilesPort, JsonObject, JsonValue, LimitHit, Log, RunScope, RunUsage, Scope, StorePort, TraceRecord, Usage, UsageApi, WindowGauge } from "../contract";
+import type { AgentOperation, AgentRef, Clock, FilesPort, JsonObject, JsonValue, LimitHit, Log, RunScope, RunUsage, Scope, StorePort, TraceRecord, Usage, UsageApi, WindowGauge } from "../contract";
 import { addUsage, emptyUsage } from "../loop/budget";
 import { readSettingsOf } from "./settings";
 import { USAGE } from "./settings/usage";
@@ -59,6 +60,8 @@ interface RunBook {
   /** The user whose run it is. */
   user?: string;
   agents: Map<string, { agent: AgentRef; usage: Usage }>;
+  /** The same counts by what the agents' calls were for, as their start records name it. */
+  operations: Map<AgentOperation, Usage>;
 }
 
 /** Jobs started, as the counts of jobs a day keep them: when, how many (one, or an older day record's count at its day's end), and how many of them on each connection's own count, by its settings key. */
@@ -177,7 +180,7 @@ function isAgentRef(value: JsonValue | undefined): value is JsonObject & { id: s
   return isObject(value) && typeof value["id"] === "string" && typeof value["definition"] === "string";
 }
 
-/** A run's usage as the store keeps it; none where it is not one. */
+/** A run's usage as the store keeps it; none where it is not one. Its split by operation where it was kept with one. */
 function runUsageOf(value: JsonValue | undefined, run: string): RunUsage | undefined {
   if (!isObject(value) || value["run"] !== run || !Array.isArray(value["agents"])) return undefined;
   const agents = value["agents"].flatMap((item) => {
@@ -186,11 +189,14 @@ function runUsageOf(value: JsonValue | undefined, run: string): RunUsage | undef
     const agent: AgentRef = { id, definition, ...(typeof parent === "string" ? { parent } : {}), ...(typeof job === "string" ? { job } : {}) };
     return [{ agent, usage: storedUsage(item["usage"]) }];
   });
-  return { run, total: storedUsage(value["total"]), agents };
+  const kept = value["operations"];
+  // What this book wrote: each operation's name is one a start record gave.
+  const operations = Array.isArray(kept) ? kept.flatMap((item) => (isObject(item) && typeof item["operation"] === "string" ? [{ operation: item["operation"] as AgentOperation, usage: storedUsage(item["usage"]) }] : [])) : undefined;
+  return { run, total: storedUsage(value["total"]), agents, ...(operations !== undefined ? { operations } : {}) };
 }
 
 function runUsage(book: RunBook): RunUsage {
-  return { run: book.run, total: { ...book.total }, agents: [...book.agents.values()].map(({ agent, usage }) => ({ agent, usage: { ...usage } })) };
+  return { run: book.run, total: { ...book.total }, agents: [...book.agents.values()].map(({ agent, usage }) => ({ agent, usage: { ...usage } })), operations: [...book.operations].map(([operation, usage]) => ({ operation, usage: { ...usage } })) };
 }
 
 function sum(spends: readonly Spent[], counted: readonly SpentIn[]): Usage {
@@ -226,6 +232,8 @@ export class UsageBook implements UsageApi {
   readonly #days = new Map<string, Promise<Day>>();
   /** What each working agent's calls that ended whole have counted, by run and agent: its work's end counts the rest. */
   readonly #ended = new Map<string, Usage>();
+  /** What each working agent's calls are for, by run and agent, as its start record names it: its work's end counts in it. */
+  readonly #operations = new Map<string, AgentOperation>();
   /** Writes not yet kept. */
   readonly #writing = new Set<Promise<unknown>>();
 
@@ -235,7 +243,7 @@ export class UsageBook implements UsageApi {
 
   /** A run begins. */
   begin(run: string): void {
-    this.#runs.set(run, { run, total: emptyUsage(), agents: new Map() });
+    this.#runs.set(run, { run, total: emptyUsage(), agents: new Map(), operations: new Map() });
   }
 
   /** An agent's model and the room it keeps for its answer, for its gauge while the run lasts. */
@@ -257,6 +265,8 @@ export class UsageBook implements UsageApi {
     const kind: SpentIn = agent.job !== undefined ? "job" : "turn";
     if (event.kind === "agent_started") {
       this.#ended.set(working, emptyUsage());
+      if (event.operation !== undefined) this.#operations.set(working, event.operation);
+      else this.#operations.delete(working);
       return;
     }
     if (event.kind === "call_ended") {
@@ -269,11 +279,18 @@ export class UsageBook implements UsageApi {
       return;
     }
     if (event.kind !== "agent_ended") return;
+    const operation = this.#operations.get(working);
+    this.#operations.delete(working);
     if (book !== undefined) {
       addUsage(book.total, event.usage);
       const entry = book.agents.get(agent.id) ?? { agent, usage: emptyUsage() };
       addUsage(entry.usage, event.usage);
       book.agents.set(agent.id, entry);
+      if (operation !== undefined) {
+        const counted = book.operations.get(operation) ?? emptyUsage();
+        addUsage(counted, event.usage);
+        book.operations.set(operation, counted);
+      }
     }
     // What its work spent beyond the calls that ended whole: a call a stop or a limit cut off.
     const ended = this.#ended.get(working) ?? emptyUsage();

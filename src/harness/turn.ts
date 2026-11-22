@@ -18,7 +18,7 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { attach, fieldsOf, Team, type TeamWork } from "../agents";
 import type { Wanted } from "../agents/attachments";
-import type { AgentRef, Environment, JsonObject, JsonValue, KeptMessage, LimitHit, LoreEntry, ModelsApi, Places, Release, ReleaseForm, ReplyError, ReplySink, RuleFiring, RuleThen, RunOutcome, ToolCtx, TurnOutcome, TurnRequest, Usage, Writer } from "../contract";
+import type { AgentRef, Environment, JsonObject, JsonValue, KeptMessage, LimitHit, LoreEntry, ModelsApi, Places, Release, ReleaseForm, ReplyError, ReplySink, RuleFiring, RuleThen, RunOutcome, SentItem, ToolCtx, TurnOutcome, TurnRequest, Usage, Writer } from "../contract";
 import { CACHE, type CacheDeps, GUIDES_KEY, hostCached, keepCached, loreKey, PROMPT_MAP_KEY, readCached, standing } from "../sessions/cache";
 import { createFacts, loadGuidance, partFields } from "../files";
 import type { AgentDefinition, Facts, Fields, Guidance, LinesPart, OwnFactValues, PromptPart, RuleRun, TemplatePart } from "../files/api";
@@ -48,6 +48,7 @@ import { Judges } from "./judge";
 import { agentJson, hookSettings, Hooks, scopeJson } from "../external/hooks";
 import type { LiveHub } from "./live";
 import { type Connection, connectionOf, lines, runnerTexts, template, toolTextOf } from "./means";
+import { type NamedText, partsOf, sentOf } from "./parts";
 import { assistantMessage, promptMessages, promptText, type RoleMark, roleMark, systemMessage, userMessage } from "./prompt";
 import { type PointedFile, placed, sentMessages } from "./requests";
 import { keepMemory, keptOpening, memoryAt, type Opening, type Sessions, unsaid } from "./sessions";
@@ -533,17 +534,25 @@ export class Turn {
     }
 
     const at = env.clock.now();
+    const ratio = settings.tokens.charsPerToken;
     const messages: AgentMessage[] = [];
-    // What the run is handed, by name, as its start record names it: only what its requests hold.
+    // What the run is handed, by name, as its start record names it: only what its requests hold; and each with its size and who chose it, its opening block's items first.
     const handed: string[] = [];
+    const sent: SentItem[] = (opening.items ?? []).map(({ name, chars }) => ({ name, tokens: Math.ceil(chars / ratio), from: "opening" }));
+    // The prompt's messages by their places in it, for each request's parts.
+    const promptAt = new Map<AgentMessage, number>();
     // A request that carries no prompt (a run that writes nothing into the chat) is given no frame introducing one.
     if (opening.given.some((ref) => ref.startsWith("prompt:*")) && req.prompt.length > 0) {
       const framing = joined([template(frame)?.render().text ?? ""]);
       if (framing !== "") messages.push(placed(systemMessage(framing, at), "frame"));
       const prompt = promptMessages(req.prompt, model.model, at, this.#roleMark);
       this.#picturesLeft(this.#lead, undefined, prompt.pictures);
+      prompt.messages.forEach((message, index) => promptAt.set(message, index));
       messages.push(...prompt.messages.map((message) => placed(message, "prompt")));
-      handed.push(...opening.given.filter((ref) => ref.startsWith("prompt:*")));
+      const refs = opening.given.filter((ref) => ref.startsWith("prompt:*"));
+      handed.push(...refs);
+      const tokens = promptTokens(prompt.messages, ratio);
+      sent.push(...refs.map((name) => ({ name, tokens, from: "definition" as const })));
     }
     // What the session carries, from where this run's work starts: fixed for the turn, after the prompt, so it never moves the cached front (§10.2).
     const layout = template(carried);
@@ -557,22 +566,28 @@ export class Turn {
       if (text !== "") {
         carriedAt = messages.push(placed(systemMessage(text, at), "session:carry")) - 1;
         handed.push("session:carry");
+        sent.push({ name: "session:carry", tokens: tokensOf(text, ratio), from: "definition" });
       }
     }
     if (opening.given.includes("briefing")) {
       const text = await this.#briefing(guidance, definition, template(contract), template(briefing), notices, opening, due.map((fired) => fired.text), places);
       if (text !== undefined) {
-        messages.push(placed(systemMessage(joined([text]), at), "briefing"));
+        const briefed = joined([text]);
+        messages.push(placed(systemMessage(briefed, at), "briefing"));
         handed.push("briefing");
+        sent.push({ name: "briefing", tokens: tokensOf(briefed, ratio), from: "definition" });
       }
     }
     // Every other name the lead is given, found as a sub-agent's is, and each file pinned for it, read
     // whole now, at each run's start (R-174): after the briefing, outside the cached front.
     const wanted: Wanted[] = [...opening.given.filter((ref) => !ref.startsWith("prompt:*") && ref !== "session:carry" && ref !== "briefing").map((ref) => ({ ref, from: "definition" as const })), ...(await pinsOf(guidance, req.lead, env.log))];
+    let givenFound: readonly NamedText[] = [];
     if (wanted.length > 0) {
       const given = await this.#given(guidance, this.#lead, wanted, slice);
       if (given.text !== "") messages.push(placed(systemMessage(given.text, at), wanted.map((item) => item.ref).join(", ")));
       handed.push(...given.handed);
+      givenFound = given.found;
+      sent.push(...sentOf(given.found, wanted, ratio));
     }
     // Compaction at the point before each of the lead's requests (§11): the session's earlier turns
     // first, then the run's own older calls. It is asked here first, before the first call, for the
@@ -597,7 +612,6 @@ export class Turn {
               const summary = await summarize((before, turns) => materialFields(carrying.carry, before, turns), material.summary, material.turns);
               if (summary === undefined || this.#ended()) return undefined;
               // What the turn carries from here, laid out first so the entry keeps the request's size after it: a second compaction in the turn starts after this one.
-              const ratio = settings.tokens.charsPerToken;
               const was = joined([layout.render(carriedNow ?? {}).text]);
               const entry = { type: "compacted" as const, parent: file.log.tip(scope.turn) ?? current.id, turn: scope.turn, summary, kept: plan.kept ?? current.id, turns: plan.turns.map((turn) => turn.entry.turn), reason: facts.reason, before: facts.before };
               const fields = (await carriedFields({ ...carrying, compacted: { ...entry, id: "", at: env.clock.now() } })) ?? {};
@@ -629,7 +643,7 @@ export class Turn {
       keep: (agent) => this.#keeper(agent).keep,
       track,
       stopped: () => this.#ended(),
-      before: (request) => saveBeforeCompaction(request, { options: leadOptions, rules, saveCalls: settings.compaction.saveCalls, ...this.#keeper(this.#lead, "save"), track, stopped: () => this.#ended(), given: handed }),
+      before: (request) => saveBeforeCompaction(request, { options: leadOptions, rules, saveCalls: settings.compaction.saveCalls, ...this.#keeper(this.#lead, "save"), track, stopped: () => this.#ended(), given: handed, sent }),
       ...(earlierTurns !== undefined ? { earlier: earlierTurns } : {}),
       // A summary of the lead's own older calls is the turn's compaction too; it stands for those entries, which the file keeps.
       written: (summary, facts) => void file.add({ type: "compacted", parent: file.log.tip(scope.turn) ?? begun.id, turn: scope.turn, summary, kept: begun.id, of: "run", ...facts }),
@@ -692,9 +706,11 @@ export class Turn {
       listSize,
       // His run-end hooks, once a stretch, at the moment its work would end.
       atRunEnd: () => hooks.atRunEnd(scope, { agent: this.#lead }),
+      operation: "lead",
+      // Its requests by part: the prompt by the kinds of its slices, the briefing by the host's blocks, each item given by name.
+      describe: partsOf({ prompt: { at: promptAt, turn: this.#prompt }, briefing: req.briefing, given: givenFound }),
     };
     if (earlierTurns?.left() === true) {
-      const ratio = settings.tokens.charsPerToken;
       const tokens = tokensOf(opening.text, ratio) + tokensOf(JSON.stringify(declared.map(({ name, description, parameters }) => ({ name, description, parameters }))), ratio) + promptTokens(messages, ratio);
       const window = model.limits.contextWindow?.tokens;
       const spans = await compactor.check({ agent: this.#lead, call: 1, messages, context: { from: 0, to: messages.length }, window, reserve: settings.compaction.reserveTokens, tokens, signal: new AbortController().signal });
@@ -707,7 +723,7 @@ export class Turn {
     this.#leadRunner = runner;
     let outcome: AgentOutcome | undefined;
     if (!this.#ended()) {
-      const work = runner.start({ messages: [] }, { given: handed });
+      const work = runner.start({ messages: [] }, { given: handed, sent });
       const entry = { runner, work };
       this.#working.add(entry);
       outcome = await work.done;
@@ -788,15 +804,16 @@ export class Turn {
    * and the files pinned for it: files, stretches of the chat, lore, parts of the prompt and the
    * host's views, found as a sub-agent's are and the whole list given to the host to keep; laid out by
    * the given part, with each name nobody could give. Without the part, what was found goes as it is,
-   * one after another. With it, the names of what was handed.
+   * one after another. With it, the names of what was handed, and each item found, as found.
    */
-  async #given(guidance: Guidance, reader: AgentRef, wanted: readonly Wanted[], slice: (ref: string, reader: AgentRef) => Promise<string | undefined>): Promise<{ text: string; handed: string[] }> {
+  async #given(guidance: Guidance, reader: AgentRef, wanted: readonly Wanted[], slice: (ref: string, reader: AgentRef) => Promise<string | undefined>): Promise<{ text: string; handed: string[]; found: NamedText[] }> {
     const [layout, delegation] = await Promise.all([guidance.part(GIVEN_PART), guidance.part(DELEGATION_PART)]);
     const given = await attach({ env: this.#env, scope: this.scope, lines: lines(delegation), most: this.#settings.perCall, moment: { task: "" }, slice }, reader, wanted);
     const handed = given.blocks.map((block) => block.name);
+    const found = given.blocks.map((block) => ({ name: block.name, text: block.text }));
     const part = template(layout);
-    if (part === undefined) return { text: joined(given.blocks.map((block) => block.text)), handed };
-    return { text: joined([part.render({ ...(given.blocks.length > 0 ? { attachments: given.blocks.map((block) => ({ name: block.name, text: block.text })) } : {}), ...(given.missing.length > 0 ? { missing: given.missing } : {}) }).text]), handed };
+    if (part === undefined) return { text: joined(given.blocks.map((block) => block.text)), handed, found };
+    return { text: joined([part.render({ ...(given.blocks.length > 0 ? { attachments: found } : {}), ...(given.missing.length > 0 ? { missing: given.missing } : {}) }).text]), handed, found };
   }
 
   /** The connection a definition names: `default` (or none) is the default connection; any other name is a connection's name or id. The effort is the one the settings and its header give an agent of it. */
@@ -1145,30 +1162,52 @@ export class Turn {
     this.#c.usage.gauge(this.scope, this.run, ref.id, model.limits.contextWindow?.tokens ?? 0, model.limits.maxTokens?.tokens ?? 0);
     const at = env.clock.now();
     const messages: AgentMessage[] = [];
-    // What it is handed, by name, as its start record names it: only what its request holds.
+    // What it is handed, by name, as its start record names it: only what its request holds; and each with its size and who chose it.
     const handed: string[] = [];
+    const sent: SentItem[] = [];
+    const ratio = this.#settings.tokens.charsPerToken;
+    // The prompt's messages by their places in it, for each request's parts.
+    const promptAt = new Map<AgentMessage, number>();
     const givesPrompt = definition.given.some((given) => given.startsWith("prompt:*"));
+    const prefilled = givesPrompt && req.prefill !== undefined && req.prefill !== "";
     if (givesPrompt) {
       // A prefilled start is the prompt's last message; it is kept for the very end, where the writer goes on from it.
       const last = req.prompt.at(-1);
       const prompt = req.prefill !== undefined && last?.role === "assistant" && promptText(last) === req.prefill ? req.prompt.slice(0, -1) : req.prompt;
       const converted = promptMessages(prompt, model.model, at, this.#roleMark);
       this.#picturesLeft(ref, parent, converted.pictures);
+      converted.messages.forEach((message, index) => promptAt.set(message, index));
       messages.push(...converted.messages.map((message) => placed(message, "prompt")));
-      if (req.prompt.length > 0) handed.push(...definition.given.filter((given) => given.startsWith("prompt:*")));
+      if (req.prompt.length > 0) {
+        const refs = definition.given.filter((given) => given.startsWith("prompt:*"));
+        handed.push(...refs);
+        const tokens = promptTokens(converted.messages, ratio) + (prefilled ? tokensOf(req.prefill ?? "", ratio) : 0);
+        sent.push(...refs.map((name) => ({ name, tokens, from: "definition" as const })));
+      }
     }
     if (block.text !== "") messages.push(placed(systemMessage(block.text, at), "opening"));
     // Everything else its definition's `given:` names but its own blocks (the prompt, the brief), and
     // each file pinned for it, read whole now, as a sub-agent's run is handed them (R-174).
     const wanted: Wanted[] = [...definition.given.filter((given) => !given.startsWith("prompt:*") && given !== WRITER_BRIEF).map((given) => ({ ref: given, from: "definition" as const })), ...(await pinsOf(guidance, writer, env.log))];
+    let givenFound: readonly NamedText[] = [];
     if (wanted.length > 0) {
       const given = await this.#given(guidance, ref, wanted, promptSlice(async () => this.#prompt, guidance));
       if (given.text !== "") messages.push(placed(systemMessage(given.text, at), wanted.map((item) => item.ref).join(", ")));
       handed.push(...given.handed);
+      givenFound = given.found;
+      sent.push(...sentOf(given.found, wanted, ratio));
     }
     messages.push(placed(userMessage(brief, at), WRITER_BRIEF));
-    if (definition.given.includes(WRITER_BRIEF)) handed.push(WRITER_BRIEF);
-    if (givesPrompt && req.prefill !== undefined && req.prefill !== "") messages.push(placed(assistantMessage(req.prefill, model.model, at), "prompt"));
+    if (definition.given.includes(WRITER_BRIEF)) {
+      handed.push(WRITER_BRIEF);
+      sent.push({ name: WRITER_BRIEF, tokens: tokensOf(brief, ratio), from: "definition" });
+    }
+    if (prefilled) {
+      const start = placed(assistantMessage(req.prefill ?? "", model.model, at), "prompt");
+      // In the prompt's place of its last message, where that message was the prefilled start.
+      if (promptAt.size < req.prompt.length) promptAt.set(start, req.prompt.length - 1);
+      messages.push(start);
+    }
     const rules = this.#rulesRun();
     const streamRules = rules.stream(ref);
     const check = live ? await this.#releaseCheck(ref, "narrator-live") : undefined;
@@ -1212,6 +1251,8 @@ export class Turn {
       channel,
       ...this.#keeper(ref),
       ...(this.#hooks !== undefined ? { atRunEnd: () => this.#hooks?.atRunEnd(this.scope, { agent: ref, parent }) ?? Promise.resolve(undefined) } : {}),
+      operation: "writer",
+      describe: partsOf({ prompt: { at: promptAt, turn: this.#prompt }, given: givenFound }),
     });
     // Each later stretch of the writer's work, which a message sets going, ends its run as well: its draft is kept, and its session let go.
     const stretchEnded = (ended: AgentOutcome): void => {
@@ -1225,7 +1266,7 @@ export class Turn {
     // A stop that came while the writer was being made fired before any listener was on it: from here
     // on nothing is awaited until the writer's work is tracked and listening, so this is the last look.
     if (ctx.signal.aborted || this.#stopped) return { content: [] };
-    const work = runner.start({ messages }, { parent, given: handed });
+    const work = runner.start({ messages }, { parent, given: handed, sent });
     const entry = { runner, work };
     this.#working.add(entry);
     const stop = (): void => work.stop();

@@ -14,7 +14,8 @@
 // an agent's run (the runner) does, counting each try as a call against its limits and going on
 // from what of the reply was shown, whenever in the call it broke. For it the layer makes the call
 // once and tells the run what it knew of the failure (`call_facts`: the status, that no server was
-// reached, that its answer went silent, that it was never sent). pi-ai's own retries stay off.
+// reached, that its answer went silent, that it was never sent). pi-ai's own retries stay off. As each
+// request goes out, the run is told what it asked of the provider's cache (cache.ts).
 //
 // Every request carries everything it is about, so that what an agent was sent can be read back
 // whole: Anthropic's message threads, where pi-ai sends a later request only what is new and the
@@ -61,6 +62,7 @@ import { MODELS } from "../harness/settings/models";
 import type { Book, Connection } from "./book";
 import { isRecord } from "../contract/json";
 import { isTokenCount, own } from "./json";
+import { cacheAsked } from "./cache";
 import type { ProviderKind, Sampling, SamplingName } from "./kinds";
 import { SAMPLING_NAMES, kindOf, unlistedModel } from "./kinds";
 import { limitsOf } from "./limits";
@@ -589,10 +591,12 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       cacheRetention: ask.cacheRetention,
       ...(ask.sessionId !== undefined ? { sessionId: sessionKey(deps.user, ask.sessionId) } : {}),
       maxRetries: 0,
-      // The caller sees the request as it is sent, after the changes, and may replace it.
+      // The caller sees the request as it is sent, after the changes, and may replace it. What it asks of the provider's cache is told to the agent's run as it goes.
       onPayload: async (payload, sent) => {
         const changed = changePayload(model.api, payload, changes) ?? payload;
-        return (await theirs?.(changed, sent)) ?? changed;
+        const going = (await theirs?.(changed, sent)) ?? changed;
+        ask.heard?.(cacheAsked(ask.cacheRetention, going, sentTo, options));
+        return going;
       },
     };
     // The call goes at a lower level than it asked, where its provider refused that one: its budget with it, and the agent's run is told.

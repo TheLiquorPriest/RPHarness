@@ -140,11 +140,11 @@ function everyKind(agent: AgentRef): { [K in TraceKind]: Extract<TraceEvent, { k
   const outcome = { status: "released" as const, released: true, usage: NO_USAGE };
   return {
     run_started: { kind: "run_started", run: "turn", turn: "new", lead: "author" },
-    agent_started: { kind: "agent_started", definition: agent.definition, connection: "kit-connection", model: "kit-model", effort: "low", session: "kit-session", given: ["prompt:persona"], tools: { tokens: 1_200, most: 8_000 } },
+    agent_started: { kind: "agent_started", definition: agent.definition, connection: "kit-connection", model: "kit-model", effort: "low", session: "kit-session", given: ["prompt:persona"], tools: { tokens: 1_200, most: 8_000 }, operation: "lead", sent: [{ name: "prompt:persona", tokens: 300, from: "definition" }], api: "kit-api" },
     intent_began: { kind: "intent_began" },
     intent: { kind: "intent", text: "Wants: a quiet answer." },
-    call_started: { kind: "call_started", call: 1, connection: "kit-connection", model: "kit-model", sampling: { temperature: 0.7 }, maxTokens: 512, messages: 6, tools: 3 },
-    call_ended: { kind: "call_ended", call: 1, model: "kit-model", text: "Wren nods.", toolCalls: [{ id: "kit-call-1", name: "kit_tally", args: { numbers: [1, 2] } }], stop: "tool_calls", usage: { ...NO_USAGE, calls: 1, input: 900, output: 40 }, ms: 812 },
+    call_started: { kind: "call_started", call: 1, connection: "kit-connection", model: "kit-model", sampling: { temperature: 0.7 }, maxTokens: 512, messages: 6, tools: 3, parts: [{ part: "opening", chars: 2_400, tokens: 600 }, { part: "prompt", name: "history", chars: 1_200, tokens: 300 }, { part: "results", name: "kit_tally", chars: 4, tokens: 1 }], sinceLast: 1_500 },
+    call_ended: { kind: "call_ended", call: 1, model: "kit-model", text: "Wren nods.", toolCalls: [{ id: "kit-call-1", name: "kit_tally", args: { numbers: [1, 2] } }], stop: "tool_calls", usage: { ...NO_USAGE, calls: 1, input: 900, output: 40 }, ms: 812, cache: { asked: "short", marks: [{ at: "system", index: 0, lifetime: "short" }], cold: true, cause: "lapsed" } },
     call_failed: { kind: "call_failed", call: 1, failure: "connection", words: "The connection was closed or reset.", at: "shown", tries: 1, retries: 2, retried: true, wait: 1_000 },
     connection_wait: { kind: "connection_wait", connection: "kit-connection", for: "minute", ms: 1_500 },
     waiting: { kind: "waiting", for: "tool", callId: "kit-call-1", tool: "kit_tally", ms: 20 },
@@ -168,6 +168,7 @@ function everyKind(agent: AgentRef): { [K in TraceKind]: Extract<TraceEvent, { k
     released: { kind: "released", release: { by: agent, form: "tags", length: 10 } },
     progress_missing: { kind: "progress_missing", time: 540_000 },
     compacted: { kind: "compacted", session: "kit-session", reason: "fold", of: "turns", before: 90_000, after: 12_000, keptTurns: 3 },
+    window: { kind: "window", action: "let_go", items: [{ id: "result:kit-call-1", tokens: 1 }], sparedTokens: 1, costTokens: 0 },
     session: { kind: "session", session: "kit-session", change: "opened" },
     tool_unheld: { kind: "tool_unheld", tool: "kit_missing", definition: agent.definition, reason: "unregistered" },
     job: { kind: "job", job: { id: "kit-job-1", agent: "indexer", brief: "Index the lore.", state: "running", scope: { user: "kit-user", chat: "kit-chat", session: "kit-job-session", turn: "kit-turn-1" }, startedBy: agent, started: 0, usage: NO_USAGE } },

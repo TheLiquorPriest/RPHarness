@@ -36,7 +36,7 @@ the user and its session.
 | `facts` (`FactsPort`) | `defs`, `read` | Named facts of the moment the rules test and the briefing shows, read as of the scope's turn and for the agent they are read for (a rule due for it, the lead's briefing), so a fact of what an agent can put right counts that agent's own. |
 | `models` (`ModelsPort`) | `loadConnections`, `saveConnections`, `loadSecrets`, `saveSecrets` | Storage for each user's connections document and secrets document, whole, never another user's. Keys are never in the connections, never in the file tree, a transcript or a page. |
 | `store` (`StorePort`) | `get`, `set`, `update`, `delete`, `list`, `jobs` | Small durable JSON per user under keys, and the job records (`jobs`: `get`, `set`, `list` a page at a time, `prune`). |
-| `trace` (`TracePort`) | `event`, `delta`, `flush` | Everything RPH does, as records in order; streamed text as deltas; `flush` waits for them to be written. |
+| `trace` (`TracePort`) | `event`, `delta`, `flush` | Everything RPH does, as records in order; streamed text as deltas; `flush` waits for them to be written. Each agent's start says what its calls are for (`operation`: a lead's turn, a sub-agent, the writer, a job, a compaction and the save before it, a judge, a tag check), the purpose it was started for (`for`), each item it was handed with its size and who chose it (`sent`) and its model's API (`api`); each call's start, its request by part (`parts`, which add up to the whole request: the opening block, the tools, the frame, the chat's prompt by the host's own kinds, what the session carries, the briefing by the host's blocks, each item given by name, the brief, and the agent's own work: what it said and thought, its calls and their results by tool, rules' texts, reminders, a compaction's summary) and how long since the agent's last request ended (`sinceLast`); each call's end, what it asked of the provider's cache and whether it read nothing of a front the agent had sent before, and why (`cache`); and a `window` record, what an agent did to its own window. A host keeps every member as it keeps the rest; one that reads none of them works as before. |
 | `events` (`TurnEvents`) | `intent`, `attachments`, `consent`, `gapCheck`, `dropStaged`, `ruleFired`, `suggestion`, `released`, `ended`, `job` | What RPH tells the host as a turn runs: the lead's intent record, what a sub-agent is given (the host gives its own views' text), a consent grant, a gap check's results, an agent's writes to drop, a rule that fired, a suggestion to file, the reply released, the lead's run over, a job's change. |
 | `approvals` (`ApprovalsPort`, optional) | `permission`, `ask` | The user's Auto, Confirm or Never per lane, and his answer to a Confirm. Without it every lane is Auto. A Confirm holds every call of the same model message until it is answered. |
 | `switches` (`SwitchesPort`, optional) | `state` | Whether each thing that runs a command or calls out (a hook, a rule's command, a command or HTTP tool, an MCP server, a connection whose key was given for another place) is `on`, `off` or `waiting` for the user, asked by kind, name and exactly what it runs. Only the server's operator switches; a thing just written or changed waits. Without it, all are off. |
@@ -51,9 +51,10 @@ the user and its session.
   `progress` lines apart) and ends with `finish` or `error`. Give the prompt to the prompt port first.
 - `harness.turnLeft(scope)` when a turn leaves the path (a swipe, a delete, or a turn you dropped
   because it kept nothing); `harness.turnShown(scope)` when an earlier attempt is shown again.
-- The pages' ways in: `jobs`, `sessions`, `rules`, `live`, `usage` (a day's spend of every agent, or
-  `day(user, "jobs")` of the jobs alone), `definitions`, `models`, `promptMap`, `external` (everything
-  that waits to be switched on), `parts`, `problems` (every problem RPH finds in the files it reads, a
+- The pages' ways in: `jobs`, `sessions`, `rules`, `live`, `usage` (a run's calls and tokens by agent
+  and by operation, a day's spend of every agent, or `day(user, "jobs")` of the jobs alone),
+  `definitions`, `models`, `promptMap`, `external` (everything that waits to be switched on),
+  `parts`, `problems` (every problem RPH finds in the files it reads, a
   hooks file that does not parse among them), `rebuildRequest` (a kept call's messages, each naming
   the file of the turn's folder it points into). The members on `OWNER_ONLY` (from
   `rp-harness/helpers`) are called only from the owner's own presses.

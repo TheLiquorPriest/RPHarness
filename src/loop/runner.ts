@@ -99,6 +99,12 @@ export interface RunnerOptions {
    * turns them on, let go when the model layer is told the session ended, `ModelLayer.ended`).
    */
   session: string;
+  /**
+   * The session its requests name to the provider's cache, where that is another agent's: a fork
+   * names its caller's, so the provider's cache serves it what the caller sent (series 1.2's plan,
+   * its section 7.3), while its own (`session`) is its trace's and its file's. Absent: its own.
+   */
+  cacheSession?: string;
   /** The effort each request is made with, where its settings give none. */
   thinkingLevel?: ThinkingLevel;
   /** The level its effort is set to (its definition's, a setting's or its connection's), which its model is sent, or the nearest it has (`thinkingLevel`) where it has none so high: for the record. */
@@ -164,6 +170,18 @@ export interface RunnerOptions {
    * under its limits. None: nothing is asked.
    */
   atRunEnd?(): Promise<string | undefined>;
+}
+
+/** What a fork of an agent starts from (series 1.2's plan, its section 7.3). */
+export interface ForkSource {
+  /** What the agent was made with: its model, its instructions, its tools and the rest, which make a fork's opening block the same. */
+  options: RunnerOptions;
+  /** Its run's fixed context, as the run's point last left it. */
+  context: AgentMessage[];
+  /** Its own work up to and with the answer that made the call. */
+  work: AgentMessage[];
+  /** Every call that answer made, by its id and tool, in order: a fork's request answers each, as a provider needs every call answered. */
+  calls: { id: string; tool: string }[];
 }
 
 export type WorkInput =
@@ -375,8 +393,8 @@ export class AgentRunner {
       },
       prepareRequest: () => this.#prepare(),
       streamFn: (model, context, streamOptions) => this.#call(model, context, streamOptions),
-      // The session goes with every request, so the provider's cache knows it (§13.3).
-      sessionId: options.session,
+      // The session goes with every request, so the provider's cache knows it (§13.3): a fork's, its caller's.
+      sessionId: options.cacheSession ?? options.session,
       beforeToolCall: (context, signal) => this.#beforeTool(context, signal),
       afterToolCall: (context, signal) => this.#afterTool(context, signal),
       finishTurn: (turn) => this.#finishTurn(turn),
@@ -418,6 +436,19 @@ export class AgentRunner {
   /** Its own work as it stands: pi's transcript, which holds neither the opening block nor the run's fixed context. */
   get transcript(): readonly AgentMessage[] {
     return this.#pi.state.messages;
+  }
+
+  /**
+   * What a fork started by its call `callId` starts from (series 1.2's plan, its section 7.3): what
+   * it was made with, its run's fixed context as the run's point last left it, and its own work up
+   * to and with the answer that made the call; undefined where no answer of its work made it.
+   */
+  forkOf(callId: string): ForkSource | undefined {
+    const work = this.#pi.state.messages;
+    const at = work.findIndex((message) => message.role === "assistant" && message.content.some((part) => part.type === "toolCall" && part.id === callId));
+    const answer = work[at];
+    if (answer?.role !== "assistant") return undefined;
+    return { options: this.#o, context: [...this.#context], work: work.slice(0, at + 1), calls: answer.content.flatMap((part) => (part.type === "toolCall" ? [{ id: part.id, tool: part.name }] : [])) };
   }
 
   /** Whether pi's loop has settled: nothing streaming, no tool running. */

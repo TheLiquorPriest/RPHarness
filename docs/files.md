@@ -80,6 +80,7 @@ You are the lead of this roleplay ...
 | `given` | What it is handed at the start of a run, by name (below): all of it where the start names no purpose. |
 | `purposes` | What it is handed for each purpose a start may name, by the same names: `purposes: { take-in: [a, b], check: [c] }`, or one `take-in: [a, b]` line each under it. |
 | `opening` | What it is handed once, when its session opens, by the same names. |
+| `starts` | The profiles its agent may start, by their definitions' names (`starts: [character]`): a start of another, by `delegate`, a piece of `task` or `job_start`, is answered with why. Left out, it may start any. |
 | `limits` | Its own limits: `calls`, `tokensIn`, `tokensOut`, `time` (s), `callTokensIn`, `callTokensOut`, `callTime` (s), `toolRounds`, `toolsPerAnswer`, `toolsAtOnce`, `messages`. Each setting `agents.<definition>.limits.<limit>` stands over the header's, `~` lifting it; the settings for `time` and `callTime` are `seconds` and `callSeconds` ([settings](settings.md)). |
 | `writer` | The definition `write_reply` hands the prose to. |
 
@@ -94,14 +95,31 @@ Names `given:`, `purposes:` and `opening:` take: `prompt:<name>` (`prompt:*` the
 `chat:history[scene]`, `chat:history[-30:]`, `chat:history[#120..#179]`, `lore:<id>`. Any other
 name is a view the host offers.
 
-A start names its purpose with `for` (`delegate`, `job_start`, and `agent_message` for the agent
-it goes on with) and is handed its definition's list for that purpose in place of `given:`, less
-the names its `leave` lists, with what its `attach` adds. A start that names no purpose is handed
-`given:`, and so is one that names a purpose the definition does not have, whose answer says so.
-With `preview: true` nobody is started: the answer lists what the start would hand over, each name
-with its size in tokens and who named it (its definition, the caller, or a pin). The Files page
-shows each definition's purposes. A `delegate` start's `attach` also takes a name of the caller's own
-window ([below](#the-window)), handed over whole even where the caller let it go.
+A start names its purpose with `for` (`delegate`, a piece of `task`, `job_start`, and `agent_message`
+for the agent it goes on with) and is handed its definition's list for that purpose in place of
+`given:`, less the names its `leave` lists, with what its `attach` adds. A start that names no purpose
+is handed `given:`, and so is one that names a purpose the definition does not have, whose answer says
+so. With `preview: true` nobody is started: the answer lists what the start would hand over, each name
+with its size in tokens and who named it (its definition, the caller, or a pin). The Files page shows
+each definition's purposes. The `attach` of a `delegate` start or a piece of `task` also takes a name
+of the caller's own window ([below](#the-window)), handed over whole even where the caller let it go.
+
+### Tasks
+
+`task` starts every piece of one call at once and answers once all have ended. Each piece is an
+instance of a profile, the caller's own unless the call or the piece names another, and reads as its
+caller reads: a piece started by an agent that plays a character plays that character. `shared` is
+told to every piece before its brief (`.prompts/delegate-brief.md` lays both out); with `together:
+true` the pieces share one notes file, `scratch/task-<call>-notes.md` of the turn's folder (the
+session's for a run with no turn), named in each brief. A piece with `fork: true` starts from the
+caller's own request as it stands: its first request is the caller's last, byte for byte, then the
+answer that made the call, each call of it answered (`fork_here`, `fork_elsewhere`), and its brief;
+the provider's cache knows it by its caller's session, and it keeps a session and a file of its own.
+The answer is a receipt for each piece: what it used, the lines of `cache/task/<call>.md` that hold
+its whole answer, and its answer cut to `tools.taskReceiptTokens` (the lines of `.prompts/delegation.md`).
+While an agent waits for the agents it started, by `task`, `delegate` or `agent_message`, its place
+among the agents at once (`limits.turn.agentsAtOnce`) is another's; it takes one again, in line, as the
+wait ends.
 
 ### The window
 

@@ -1,6 +1,6 @@
 // RPH's own tools (§6), each described by its file in `.tools/`: made for a turn's agents, and made
 // for a page that lists what an agent holds (its stack on the Files page), where none of them runs.
-import { AGENT_TOOLS, agentDrop, agentMessage, askAuthor, delegate, type TeamWork } from "../agents";
+import { AGENT_TOOLS, agentDrop, agentMessage, askAuthor, delegate, task, type TeamWork } from "../agents";
 import type { Environment } from "../contract";
 import type { Guidance } from "../files/api";
 import { JOB_START, jobStart, type JobsWork } from "../jobs/tool";
@@ -72,6 +72,7 @@ export function ownTools(d: OwnToolsDeps): OwnTool[] {
     writeReply(d.reply, texts.get("write_reply")),
     replyRelease(d.reply, texts.get("reply_release")),
     delegate(d.team, texts.get("delegate")),
+    task(d.team, texts.get("task")),
     askAuthor(d.team, texts.get("ask_author")),
     agentMessage(d.team, texts.get("agent_message")),
     agentDrop(d.team, texts.get("agent_drop")),
@@ -119,7 +120,7 @@ export function listedTools(env: Environment, guidance: Guidance, texts: Readonl
     todoChanged: () => undefined,
     written: async () => undefined,
     reply: { write: never, release: never },
-    team: { delegate: never, preview: never, ask: never, message: never, drop: never },
+    team: { delegate: never, task: never, preview: never, ask: never, message: never, drop: never },
     jobs,
     ids: never,
     prompt: async () => undefined,

@@ -141,6 +141,12 @@ export class Jobs implements JobsApi, JobsWork {
         run.started -= 1;
         return found;
       }
+      // A definition's `starts:` names the profiles its agent may start, a job's agent among them; without the line, any.
+      const starts = (await guidance.definition(ctx.agent.definition))?.starts;
+      if (starts !== undefined && !starts.includes(found.asked.agent)) {
+        run.started -= 1;
+        return answer(part?.line("not_allowed", { agent: found.asked.agent, starts: [...starts], ...(starts.length > 0 ? { listed: true } : {}) }), true);
+      }
       const { limits } = found;
       // A name of the starting turn's folder is kept by its whole path: the job runs in a session of its own, whose turn folder is another.
       const asked: DelegateCall = { ...found.asked, attach: await Promise.all(found.asked.attach.map((ref) => startedRef(this.#core.env.files, scope, ref))) };

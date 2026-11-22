@@ -1,15 +1,17 @@
 // RPH's own tools for sub-agents (§10.5, §13.3, §13.4): `delegate` starts an agent on a brief with
 // what it is given, for the purpose it names, or with `preview` says what a start would hand over and
-// starts nobody; `ask_author` ends a sub-agent's work with its question for the agent that set it
-// going; `agent_message` goes on with one where it stopped; `agent_drop` drops what one wrote, which
-// the host staged under the turn. Each is described by its file in `.tools/`; what they do is the
-// turn's team's (`TeamWork`).
+// starts nobody; `task` starts several pieces of work at once, each an instance of a profile or a
+// fork of the caller, and answers once they have all ended (series 1.2's plan, its section 7.3);
+// `ask_author` ends a sub-agent's work with its question for the agent that set it going;
+// `agent_message` goes on with one where it stopped; `agent_drop` drops what one wrote, which the
+// host staged under the turn. Each is described by its file in `.tools/`; what they do is the turn's
+// team's (`TeamWork`).
 import type { JsonValue, ToolCtx } from "../contract";
 import type { LoopToolResult } from "../loop/types";
 import { argumentsOf, fieldsOf, type OwnTool, text, type ToolText } from "../tools/kit";
 
 /** The names of these tools, whose files the harness reads with its other tools' (`.tools/<name>.md`). */
-export const AGENT_TOOLS = ["delegate", "ask_author", "agent_message", "agent_drop"] as const;
+export const AGENT_TOOLS = ["delegate", "task", "ask_author", "agent_message", "agent_drop"] as const;
 
 /**
  * A `delegate` call: which definition, the brief, what it is given by name, the purpose it is
@@ -27,6 +29,33 @@ export interface DelegateCall {
   plays?: string;
   returns?: string;
   keep?: boolean;
+}
+
+/**
+ * One piece of a `task` call: what to do; another profile for it, what it is handed by name, the
+ * purpose it is started for and the names left out, as `delegate` takes them; or a fork of the
+ * caller; whether it is kept past the turn's reply, a short name for it, whom it plays where the
+ * caller plays nobody, and what its answer should hold.
+ */
+export interface TaskPiece {
+  brief: string;
+  agent?: string;
+  attach: string[];
+  for?: string;
+  leave?: string[];
+  fork?: boolean;
+  keep?: boolean;
+  name?: string;
+  plays?: string;
+  returns?: string;
+}
+
+/** A `task` call: what every piece is told, said once; whether the pieces share a notes file; the profile of every piece; and the pieces. */
+export interface TaskCall {
+  shared?: string;
+  together?: boolean;
+  agent?: string;
+  pieces: TaskPiece[];
 }
 
 /** An `ask_author` call: the question, and what was looked for, and where, before asking. */
@@ -63,6 +92,8 @@ export interface DropCall {
 /** What the tools do, which is the turn's team's. */
 export interface TeamWork {
   delegate(call: DelegateCall, ctx: ToolCtx): Promise<LoopToolResult>;
+  /** Every piece started at once, and one answer once all have ended. */
+  task(call: TaskCall, ctx: ToolCtx): Promise<LoopToolResult>;
   /** What a start would hand over (`preview`), name by name with sizes, starting nobody: a sub-agent's start (`sub`), or a job's agent's (`job`). */
   preview(call: DelegateCall, ctx: ToolCtx, as: "sub" | "job"): Promise<LoopToolResult>;
   ask(call: AskCall, ctx: ToolCtx): Promise<LoopToolResult>;
@@ -129,6 +160,64 @@ export function delegate(work: TeamWork, own: ToolText | undefined): OwnTool {
         ...(keep !== undefined ? { keep } : {}),
       };
       return yesNo(given, "preview") === true ? work.preview(call, ctx, "sub") : work.delegate(call, ctx);
+    },
+  };
+}
+
+/** A piece of a `task` call as the model sent it; none where it is no object. */
+function pieceOf(value: JsonValue): TaskPiece[] {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return [];
+  const given = fieldsOf(value);
+  const agent = filled(given, "agent");
+  const purpose = filled(given, "for");
+  const leave = namesOf(given, "leave");
+  const fork = yesNo(given, "fork");
+  const keep = yesNo(given, "keep");
+  const name = filled(given, "name");
+  const plays = filled(given, "plays");
+  const returns = filled(given, "returns");
+  return [
+    {
+      brief: text(given, "brief") ?? "",
+      attach: namesOf(given, "attach"),
+      ...(agent !== undefined ? { agent: agent.trim() } : {}),
+      ...(purpose !== undefined ? { for: purpose.trim() } : {}),
+      ...(leave.length > 0 ? { leave } : {}),
+      ...(fork !== undefined ? { fork } : {}),
+      ...(keep !== undefined ? { keep } : {}),
+      ...(name !== undefined ? { name: name.trim() } : {}),
+      ...(plays !== undefined ? { plays } : {}),
+      ...(returns !== undefined ? { returns } : {}),
+    },
+  ];
+}
+
+export function task(work: TeamWork, own: ToolText | undefined): OwnTool {
+  const names = { type: "array", items: { type: "string" } };
+  const piece = {
+    type: "object",
+    properties: { brief: { type: "string" }, agent: { type: "string" }, attach: names, for: { type: "string" }, leave: names, fork: { type: "boolean" }, keep: { type: "boolean" }, name: { type: "string" }, plays: { type: "string" }, returns: { type: "string" } },
+    required: ["brief"],
+  };
+  return {
+    name: "task",
+    family: "agents",
+    tier: "read",
+    description: own?.description ?? "",
+    parameters: argumentsOf({ shared: { type: "string" }, together: { type: "boolean" }, agent: { type: "string" }, pieces: { type: "array", items: piece } }, ["pieces"], own),
+    run: (args, ctx) => {
+      const given = fieldsOf(args);
+      const pieces = given["pieces"];
+      const shared = filled(given, "shared");
+      const together = yesNo(given, "together");
+      const agent = filled(given, "agent");
+      const call: TaskCall = {
+        pieces: Array.isArray(pieces) ? pieces.flatMap(pieceOf) : [],
+        ...(shared !== undefined ? { shared } : {}),
+        ...(together !== undefined ? { together } : {}),
+        ...(agent !== undefined ? { agent: agent.trim() } : {}),
+      };
+      return work.task(call, ctx);
     },
   };
 }

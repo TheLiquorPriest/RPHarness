@@ -142,7 +142,7 @@ export interface Template {
 // ---------------------------------------------------------------- agent definitions
 
 /** The header fields of an agent definition. Anything else in its header is reported. Frozen: a host reads a definition by this same list (`rp-harness/helpers`). */
-export const DEFINITION_FIELDS = Object.freeze(["name", "description", "model", "effort", "tools_as", "tools", "out_of_reach", "reads", "given", "purposes", "opening", "limits", "writer"] as const);
+export const DEFINITION_FIELDS = Object.freeze(["name", "description", "model", "effort", "tools_as", "tools", "out_of_reach", "reads", "given", "purposes", "opening", "starts", "limits", "writer"] as const);
 
 /** The fields a definition's body may name, each a field of the contract's `BodyFields`. Anything else it names is reported. */
 export const BODY_FIELDS = ["agent", "definition", "plays"] as const satisfies readonly (keyof BodyFields)[];
@@ -198,6 +198,12 @@ export interface AgentDefinition {
    * each found as a `given:` name is, asked of the host again only when the block is made afresh.
    */
   opening: string[];
+  /**
+   * The profiles its agent may start (`starts:`, series 1.2's plan, its section 7.3), by their
+   * definitions' names: a start of any other, by `delegate` or a piece of `task`, is answered with
+   * why. Absent where its header has no such line: it may start any.
+   */
+  starts?: string[];
   limits: DefinitionLimits;
   /** The definition `write_reply` hands the prose to when this agent calls it (§10.6), by name as its header writes it. Absent when its header names none: code names no writer of its own. */
   writer?: string;

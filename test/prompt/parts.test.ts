@@ -219,6 +219,8 @@ test("each line of the job tools is there, in plain words that say what became o
     ["day_tokens", { value: 900, max: 800 }, "No job was started: what jobs sent and wrote in the last day counts as 900 tokens, and 800 is the most allowed."],
     ["off", { agent: "mapper" }, "No job was started: the player has switched jobs off."],
     ["no_task", {}, "No job was started: it needs an agent and a task, or the job to start again."],
+    ["not_allowed", { agent: "mapper", starts: ["keeper", "scribe"], listed: true }, "No job was started: you may start keeper, scribe, and mapper is not among them."],
+    ["not_allowed", { agent: "mapper", starts: [] }, "No job was started: you may start no agent, and mapper is not among them."],
     ["no_job", { id: "j-9" }, "There is no job j-9 in this chat."],
     ["not_again", { id: "j-2", state: "running" }, "Job j-2 is running: only a job that was interrupted, failed or cancelled can be started again."],
     ["none", {}, "No job has been started in this chat."],

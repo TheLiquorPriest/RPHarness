@@ -370,6 +370,7 @@ class TreeGuidance implements Guidance {
         reads: [...d.reads],
         given: [...d.given],
         ...(d.purposes !== undefined ? { purposes: Object.fromEntries(Object.entries(d.purposes).map(([purpose, names]) => [purpose, [...names]])) } : {}),
+        ...(d.starts !== undefined ? { starts: [...d.starts] } : {}),
         ...(d.writer !== undefined ? { writer: d.writer } : {}),
       });
     }

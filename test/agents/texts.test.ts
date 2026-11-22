@@ -82,7 +82,8 @@ const MESSAGES = [
 test("every text sent to the lead and its sub-agents is a file, the request, the host's data, or the model's own words", async () => {
   const s = (open = await stage({
     files: {
-      ".agents/lead.md": definition("lead", { model: "lead-model", tools: ["delegate", "agent_message"] }, "Fixture lead: you run the turn."),
+      ".agents/lead.md": definition("lead", { model: "lead-model", tools: ["delegate", "task", "agent_message"] }, "Fixture lead: you run the turn."),
+      ".agents/scribe.md": definition("scribe", { model: "scribe-model", tools: [] }, "Fixture scribe: count what you are asked."),
       ".agents/gm.md": definition("gm", { model: "gm-model", tools: ["file_read", "ask_author"], reads: ["rules"], given: ["world:scene"] }, "Fixture GM: rule on what you are asked."),
       ".agents/keeper.md": definition("keeper", { model: "keeper-model", tools: ["delegate", "file_write"], reads: ["rules"] }, "Fixture keeper: note what happened."),
       ".rules/fixture-measure.md": "---\ndescription: Fixture - a reminder on reading the scene.\nagents: [gm]\ncondition: twenty feet\nscope: [result:file_read]\n---\nFixture rule: measure twice.\n",
@@ -96,7 +97,15 @@ test("every text sent to the lead and its sub-agents is a file, the request, the
       "lead-model": [
         { pieces: [{ call: "delegate", args: { agent: "gm", brief: "Rule on the jump.", attach: ["chat:history[-2:]", "lore:e-112", "file:persistent-workspace/scene.md", "lore:e-999"], returns: "One line: does she make it?" }, id: "d-1" }] },
         { pieces: [{ call: "agent_message", args: { agent: "gm-1", message: "Twenty feet, as the file says.", consent: { topic: "the rail", bounds: "rotten or sound" } }, id: "m-1" }, { call: "agent_message", args: { agent: "gm-9", message: "Hello?" }, id: "m-2" }] },
-        { pieces: [{ call: "delegate", args: { agent: "nobody", brief: "Anything." }, id: "d-2" }, { call: "delegate", args: { agent: "keeper", brief: "Note the outcome." }, id: "d-3" }] },
+        {
+          pieces: [
+            { call: "delegate", args: { agent: "nobody", brief: "Anything." }, id: "d-2" },
+            { call: "delegate", args: { agent: "keeper", brief: "Note the outcome." }, id: "d-3" },
+            { call: "task", args: { shared: "Fixture shared: the storm is near.", together: true, pieces: [{ brief: "Count the stairs.", agent: "scribe", name: "stairs" }, { brief: "Look at the ledge again.", fork: true }] }, id: "t-1" },
+          ],
+        },
+        // The fork's own call, which comes before the lead's next.
+        { pieces: [{ text: "Looked again: still too far." }] },
         { pieces: [{ text: "Settled." }] },
       ],
       "gm-model": [
@@ -108,6 +117,7 @@ test("every text sent to the lead and its sub-agents is a file, the request, the
         { pieces: [{ call: "delegate", args: { agent: "gm", brief: "Check the rail." }, id: "d-4" }, { call: "file_write", args: { path: "persistent-workspace/outcome.md", op: "write", text: "The jump failed." }, id: "w-1" }] },
         { pieces: [{ text: "Noted." }] },
       ],
+      "scribe-model": [{ pieces: [{ text: "Ninety-nine stairs." }] }],
     },
   }));
 
@@ -115,7 +125,9 @@ test("every text sent to the lead and its sub-agents is a file, the request, the
   expect(outcome.status).toBe("done");
 
   const requests = Object.values(s.models).flatMap((model) => model.requests);
-  expect(requests).toHaveLength(9);
+  expect(requests).toHaveLength(11);
+  // The paths the harness makes and names to an agent: the task's answers, and the notes its pieces share.
+  const places = await s.env.files.places({ user: "reader", chat: CHAT, session: "s1", turn: "t1" });
   const known = [
     ...(await s.files()).flatMap(pieces),
     PLAYER,
@@ -130,6 +142,8 @@ test("every text sent to the lead and its sub-agents is a file, the request, the
     "Fixture book",
     LEDGE,
     VIEW,
+    `${places.turn}cache/task/t-1.md`,
+    `${places.turn}scratch/task-t-1-notes.md`,
   ].sort((a, b) => b.length - a.length);
 
   // Each path a sub-agent's work may take is in these requests.
@@ -149,6 +163,13 @@ test("every text sent to the lead and its sub-agents is a file, the request, the
     "gm was not started: it would stand 2 deep, and 1 is the most allowed.",
     "Wrote persistent-workspace/outcome.md",
     "keeper-1 answered:",
+    "2 of 2 pieces were started; each came back as follows.",
+    "scribe-1 (stairs) made 1 model calls",
+    "## What every part of this work is told",
+    "## Notes you share",
+    "You are a fork: everything above this message is your own work",
+    "This is the call that started you, a fork of the agent that made it.",
+    "This call's answer went to the agent that made it, not to you.",
     "# Do not fill gaps on your own",
   ]) {
     expect(all).toContain(expected);

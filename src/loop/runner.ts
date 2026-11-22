@@ -970,8 +970,8 @@ export class AgentRunner {
         },
         // The run makes a failed call again itself, each try a call of its own (`#retry`).
         ...(this.#o.terms.retry !== undefined ? { retries: 0 } : {}),
-        // A warm read of this request is made only while this stretch of the agent's work is still under way.
-        cache: { ...this.#o.cache?.(), working: () => this.#stint === stint && stint.halt === undefined },
+        // A warm read of this request is made only while this stretch of the agent's work is still under way; it is this agent's own, whoever else sends under its session.
+        cache: { ...this.#o.cache?.(), working: () => this.#stint === stint && stint.halt === undefined, by: this.agent.id },
       };
       source = Promise.resolve(this.#o.streamFn(model, context, layered));
     } catch (error) {

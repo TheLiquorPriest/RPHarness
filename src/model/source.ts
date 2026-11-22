@@ -90,6 +90,8 @@ export interface CacheShape {
   front?: readonly string[];
   /** Whether the agent's work is still under way, asked when a warm read falls due: an agent whose work has ended is read no more. Absent: no warm read is made. */
   working?(): boolean;
+  /** The agent whose request it is, by its handle. Agents that send under one session (a fork sends under its caller's) each have the warm read of their own last request: one's request does not let go of another's. Absent: the session's one. */
+  by?: string;
 }
 
 /** What the runner hands an agent's stream function besides pi-ai's options: where the layer tells the agent's run of each such event (absent: nobody is told), how many times the layer makes a call that failed before any of its answer came again, and what the run knows that the cache's marks and warm read go by. */

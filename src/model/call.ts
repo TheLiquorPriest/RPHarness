@@ -152,7 +152,7 @@ export interface CallAsk {
   /** How the marks pi-ai places are fitted as the request goes out (cache.ts): a mark at the shared front, and under `auto` the short lifetime for the mark that moves. Absent: they stand as placed. */
   marks?: MarkFit;
   /** A warm read of the request is set as it goes out: whether the agent's work is still under way when it is due, and the user's margin where he names one, in milliseconds. Absent: none is made. */
-  warm?: { working(): boolean; margin?: number };
+  warm?: { working(): boolean; margin?: number; by?: string };
   /** The agent session the call belongs to: its calls share the provider's prompt cache. */
   sessionId?: string;
   /** How the agent's tools are offered; absent: `auto`. */
@@ -640,6 +640,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       if (deps.warmer === undefined || warm === undefined || heard === undefined || sessionId === undefined) return;
       deps.warmer.sent({
         session: sessionKey(deps.user, sessionId),
+        ...(warm.by !== undefined ? { by: warm.by } : {}),
         soonest,
         ...(warm.margin !== undefined ? { margin: warm.margin } : {}),
         model: sentTo,
@@ -856,7 +857,7 @@ export function cacheOf(cache: LayerOptions["cache"], own: CacheSetting | undefi
   const marks: MarkFit = { ...(front !== undefined && front.length > 0 ? { front } : {}), ...(long ? { tailShort: true } : {}) };
   const working = settings.cacheWarm ? cache?.working : undefined;
   const margin = settings.cacheWarmMargin;
-  return { cacheRetention, ...(Object.keys(marks).length > 0 ? { marks } : {}), ...(working !== undefined ? { warm: { working, ...(margin !== undefined && margin !== null ? { margin } : {}) } } : {}) };
+  return { cacheRetention, ...(Object.keys(marks).length > 0 ? { marks } : {}), ...(working !== undefined ? { warm: { working, ...(margin !== undefined && margin !== null ? { margin } : {}), ...(cache?.by !== undefined ? { by: cache.by } : {}) } } : {}) };
 }
 
 /** What pi's loop asks of a call, from the options it hands its stream function and the agent's choice; the prompt cache is kept as the user's settings say (`cacheOf`). */

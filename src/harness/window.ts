@@ -1,0 +1,276 @@
+// The windows of one run's agents (series 1.2's plan, its section 7.2): what each agent's builder
+// placed, named as the `window` tool names it, and where what each lets go is kept whole. A lead's
+// things are the prompt slice by slice (`prompt:<marker>`), each lore entry that activated where its
+// text stands in the prompt (`lore:<id>`), each of the host's blocks of the briefing where its text
+// stands there (`briefing:<name>`) and the rest of the briefing as one (`briefing:rest`), what the
+// session carries (`carry`) and each item given by name (`given:<ref>`); a sub-agent's or a job's
+// agent's, each item given by name in its brief. The results of every agent's calls are its window's
+// own to find. What is let go is kept whole in the turn's `cache/window/` (the session's for a run
+// with no turn), a file for each agent's session, so a run that goes on after a restart puts the same
+// changes in place again. Every word is a file's: the lines of `.prompts/window.md` and the layout of
+// `.prompts/window-kept.md`.
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { AgentRef, ContextBlock, FilesPort, JsonObject, Log, Places, RunScope } from "../contract";
+import type { Guidance } from "../files/api";
+import type { DescribeMessage, RunTrace } from "../loop";
+import { type KeptWindow, type PlacedHome, type PlacedThing, textOf, Window, type WindowWords } from "../loop/window";
+import type { TurnPrompt } from "../prompt/prompt";
+import type { Words } from "../tools/kit";
+import { lines, template } from "./means";
+import type { NamedText } from "./parts";
+import { placed, placedAs } from "./requests";
+
+/** Where the windows' kept files are, under the turn's folder or the session's. */
+const KEPT = "cache/window/";
+
+/** The lines of the window's answers and the line in a thing's place (`.prompts/window.md`). */
+const LINES_PART = "window";
+
+/** How kept things are laid out (`.prompts/window-kept.md`). */
+const KEPT_PART = "window-kept";
+
+/** An activated lore entry, as the lead may read it: what finds it in the prompt. */
+export interface LoreText {
+  id: string;
+  title: string;
+  text: string;
+}
+
+/** What a lead's builder placed: the prompt's messages and slices, what the session carries, the briefing and the items given by name. */
+export interface LeadPlaced {
+  prompt?: { turn: TurnPrompt; at: ReadonlyMap<AgentMessage, number>; lore: readonly LoreText[] };
+  carry?: AgentMessage;
+  briefing?: { message: AgentMessage; blocks: readonly ContextBlock[] };
+  given?: { message: AgentMessage; found: readonly NamedText[] };
+}
+
+/** What a builder placed, as the window takes it. */
+export interface Placed {
+  homes: PlacedHome[];
+  things: PlacedThing[];
+}
+
+/** Where each of `named`'s texts stands in `text`, each found once, where it overlaps none found before it. */
+function foundIn(text: string, named: readonly NamedText[]): { name: string; start: number; end: number }[] {
+  const taken: [number, number][] = [];
+  const found: { name: string; start: number; end: number }[] = [];
+  for (const { name, text: whole } of named) {
+    const sought = whole.trim();
+    if (sought === "") continue;
+    for (let at = text.indexOf(sought); at >= 0; at = text.indexOf(sought, at + 1)) {
+      const end = at + sought.length;
+      if (taken.some(([from, to]) => at < to && end > from)) continue;
+      taken.push([at, end]);
+      found.push({ name, start: at, end });
+      break;
+    }
+  }
+  return found;
+}
+
+/** The stretches of `text` that hold something but blank, outside `taken`. */
+function rest(text: string, taken: readonly { start: number; end: number }[]): [number, number][] {
+  const ordered = [...taken].sort((a, b) => a.start - b.start);
+  const out: [number, number][] = [];
+  let at = 0;
+  for (const piece of [...ordered, { start: text.length, end: text.length }]) {
+    let start = at;
+    let end = piece.start;
+    while (start < end && /\s/.test(text.charAt(start))) start += 1;
+    while (end > start && /\s/.test(text.charAt(end - 1))) end -= 1;
+    if (end > start) out.push([start, end]);
+    at = Math.max(at, piece.end);
+  }
+  return out;
+}
+
+/** The things a lead's builder placed, named as the window names them. */
+export function leadPlaced(of: LeadPlaced): Placed {
+  const homes: PlacedHome[] = [];
+  const things: PlacedThing[] = [];
+  const prompt = of.prompt;
+  if (prompt !== undefined) {
+    const messages = new Map<number, AgentMessage>();
+    for (const [message, index] of prompt.at) messages.set(index, message);
+    // Where each host message's text starts in the message the request carries (a tool's is marked).
+    const base = new Map<number, number>();
+    for (const [index, message] of messages) {
+      homes.push({ message, part: "prompt" });
+      const host = prompt.turn.texts[index] ?? "";
+      const own = textOf(message);
+      const at = own === host ? 0 : own.indexOf(host);
+      if (at >= 0) base.set(index, at);
+    }
+    for (const slice of prompt.turn.slices) {
+      if (slice.marker === "") continue;
+      const byMessage = new Map<number, [number, number][]>();
+      for (const span of slice.spans) {
+        const at = base.get(span.message);
+        if (at === undefined || span.end <= span.start) continue;
+        const ranges = byMessage.get(span.message) ?? [];
+        ranges.push([at + span.start, at + span.end]);
+        byMessage.set(span.message, ranges);
+      }
+      const places = [...byMessage].flatMap(([index, ranges]) => {
+        const message = messages.get(index);
+        return message === undefined ? [] : [{ message, ranges }];
+      });
+      if (places.length > 0) things.push({ name: `prompt:${slice.marker}`, kind: "prompt", what: { slice: slice.kind }, places, piece: { part: "prompt", name: slice.kind } });
+    }
+    // Each entry that activated, where its text stands in a message of the prompt.
+    for (const entry of prompt.lore) {
+      const sought = entry.text.trim();
+      if (sought === "") continue;
+      for (const message of messages.values()) {
+        const at = textOf(message).indexOf(sought);
+        if (at < 0) continue;
+        things.push({ name: `lore:${entry.id}`, kind: "lore", what: { title: entry.title }, places: [{ message, ranges: [[at, at + sought.length]] }], piece: { part: "prompt", name: "lore" } });
+        break;
+      }
+    }
+  }
+  if (of.carry !== undefined) {
+    homes.push({ message: of.carry, part: "carry" });
+    things.push({ name: "carry", kind: "carry", places: [{ message: of.carry, ranges: [[0, textOf(of.carry).length]] }] });
+  }
+  if (of.briefing !== undefined) {
+    const { message, blocks } = of.briefing;
+    const text = textOf(message);
+    homes.push({ message, part: "briefing" });
+    const sections = foundIn(text, blocks.map((block) => ({ name: block.name, text: block.text })));
+    things.push(...sections.map((section) => ({ name: `briefing:${section.name}`, kind: "briefing" as const, places: [{ message, ranges: [[section.start, section.end] as const] }], piece: { part: "briefing" as const, name: section.name } })));
+    const left = rest(text, sections);
+    if (left.length > 0) things.push({ name: "briefing:rest", kind: "briefing", places: [{ message, ranges: left }] });
+  }
+  if (of.given !== undefined) things.push(...givenThings(of.given.message, of.given.found, homes, "given"));
+  return { homes, things };
+}
+
+/** The items given by name in a message that holds them (a lead's given part, a sub-agent's brief), each a thing of the window. */
+export function givenThings(message: AgentMessage, found: readonly NamedText[], homes: PlacedHome[], part: "given" | "brief"): PlacedThing[] {
+  homes.push({ message, part });
+  return foundIn(textOf(message), found).map((item) => ({ name: `given:${item.name}`, kind: "given" as const, places: [{ message, ranges: [[item.start, item.end]] }], piece: { part: "given" as const, name: item.name } }));
+}
+
+/** What a sub-agent's or a job's agent's builder placed: its brief, and the items given by name in it. */
+export function briefPlaced(brief: AgentMessage, found: readonly NamedText[]): Placed {
+  const homes: PlacedHome[] = [];
+  const things = givenThings(brief, found, homes, "brief");
+  return { homes, things };
+}
+
+/** A describer that tells a message an agent's window changed apart by what it still holds, and every other as `base` does. */
+export function windowed(window: Window, base: DescribeMessage): DescribeMessage {
+  return (message, made) => window.describe(message) ?? base(message, made);
+}
+
+/** A window's kept file's text read back, where it is one. */
+function keptFrom(text: string): KeptWindow | undefined {
+  try {
+    const value = JSON.parse(text) as unknown;
+    if (typeof value !== "object" || value === null || !Array.isArray((value as KeptWindow).things)) return undefined;
+    return value as KeptWindow;
+  } catch {
+    return undefined;
+  }
+}
+
+export interface WindowsDeps {
+  files: FilesPort;
+  /** Where the run works: its kept files are written there, by the harness. */
+  scope: RunScope;
+  places(): Promise<Places>;
+  guidance: Pick<Guidance, "part">;
+  trace: RunTrace;
+  /** `limits.cachedWeight` and `limits.cacheWriteWeight`. */
+  weights(): { cached: number; write: number };
+  /** Each write of a kept file, which the run's end waits for. */
+  track(write: Promise<unknown>): void;
+  log: Log;
+}
+
+/** The windows of one run's agents, by the agent's handle. */
+export class Windows {
+  readonly #d: WindowsDeps;
+  readonly #all = new Map<string, Window>();
+  /** Each kept file's latest write, so a file's writes land in the order its window changed. */
+  readonly #writes = new Map<string, Promise<void>>();
+  #words: Promise<{ lines: Words; window: WindowWords }> | undefined;
+
+  constructor(deps: WindowsDeps) {
+    this.#d = deps;
+  }
+
+  /** The lines of the window's answers, and the words a window lays out its lines and messages in, read once a run. */
+  words(): Promise<{ lines: Words; window: WindowWords }> {
+    this.#words ??= Promise.all([this.#d.guidance.part(LINES_PART), this.#d.guidance.part(KEPT_PART)]).then(([part, kept]) => {
+      const said = lines(part);
+      const layout = template(kept);
+      const line: Words = (name, fields) => said?.line(name, fields);
+      return { lines: line, window: { line: (name, fields) => said?.line(name, fields), kept: (fields: JsonObject) => layout?.render(fields).text.trim() } };
+    });
+    return this.#words;
+  }
+
+  /** An agent's window, where one was made for it this run. */
+  of(agent: Pick<AgentRef, "id">): Window | undefined {
+    return this.#all.get(agent.id);
+  }
+
+  /**
+   * Makes an agent's window over what its builder placed, its session's kept file read back where
+   * the run goes on in a session it worked in before (`again`: a job carried on or resumed).
+   */
+  async open(agent: AgentRef, made: { session: string; placed: Placed; ratio: number; again?: boolean }): Promise<Window> {
+    const path = await this.#path(made.session);
+    let kept: KeptWindow | undefined;
+    if (made.again === true && path !== undefined) {
+      const read = await this.#d.files.read(this.#d.scope, path).catch(() => undefined);
+      if (read?.status === "read") kept = keptFrom(read.text);
+    }
+    const window = new Window(
+      {
+        agent,
+        trace: this.#d.trace,
+        ratio: made.ratio,
+        weights: () => this.#d.weights(),
+        words: async () => (await this.words()).window,
+        ...(path !== undefined ? { keep: (state: KeptWindow) => this.#keep(path, state) } : {}),
+        copied: (from, to) => {
+          const block = placedAs(from);
+          if (block !== undefined) placed(to, block);
+        },
+      },
+      made.placed.homes,
+      made.placed.things,
+      kept,
+    );
+    this.#all.set(agent.id, window);
+    return window;
+  }
+
+  async #path(session: string): Promise<string | undefined> {
+    try {
+      const places = await this.#d.places();
+      return `${places.turn ?? places.session}${KEPT}${session.replace(/[^A-Za-z0-9._-]/g, "_")}.json`;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Writes what a window keeps whole, after its write before, the run's end waiting for it; a write that fails is logged, and the window goes on. */
+  #keep(path: string, state: KeptWindow): void {
+    const text = JSON.stringify(state);
+    const failed = "What an agent let go of could not be kept whole; it comes back only while the run lasts.";
+    const write = (this.#writes.get(path) ?? Promise.resolve()).then(() =>
+      this.#d.files.write(this.#d.scope, path, { op: "write", text }, "harness").then(
+        (written) => {
+          if (written.status !== "written") this.#d.log.warn(failed, { path, status: written.status });
+        },
+        (error: unknown) => this.#d.log.warn(failed, { path, error: error instanceof Error ? error.message : String(error) }),
+      ),
+    );
+    this.#writes.set(path, write);
+    this.#d.track(write);
+  }
+}

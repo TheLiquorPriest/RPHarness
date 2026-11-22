@@ -18,6 +18,7 @@ What it has:
 - **Sub-agents** (`delegate`, `ask_author`, `agent_message`, `agent_drop`) that own what they wrote, each handed what its definition names for the purpose it is started for, with a preview of what a start would hand over that starts nobody.
 - **Tools:** file tools held to where an agent may write, chat and lore reading, a gap check, a to-do list, skills, suggestions, and a search over every tool that is not in an agent's fixed list (`tool_search`, `tool_use`). Each tool's description is a file.
 - **Sessions** as files: what a turn carries from the turns before it, in three ways; compaction only when a call would not fit, with the turns it summarizes kept.
+- **The window:** an agent that holds `window` sees what its requests carry, thing by thing with each one's size, and lets things go (one line in each one's place, or its own note), brings them back whole, or hands off to a fresh window with its note and what it keeps; each change goes in at its next request, with what it spares and costs told. A host can start a turn with things let go (`letGo`).
 - **Jobs:** background runs that go on after the reply, within the user's limits.
 - **The prompt map:** any part of the assembled prompt read by name, from the first turn.
 - **Approvals at the gate,** switches for anything that runs a command or calls out, and every limit a setting.

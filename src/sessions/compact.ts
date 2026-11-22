@@ -45,8 +45,12 @@ export interface EarlierTurns {
   starting(): "asked" | "fold" | undefined;
   /** Whether earlier turns are left to summarize. */
   left(): boolean;
-  /** Summarizes them and writes the summary as the turn's: the carried block as it then stands, its place in the run's fixed context, and how many turns it keeps as they were. */
-  compact(summarize: Summarize, facts: { reason: CompactReason; before: number }): Promise<{ at: number; message: AgentMessage; keptTurns: number } | undefined>;
+  /**
+   * Summarizes them and writes the summary as the turn's: the carried block as it then stands, the
+   * message of the run's fixed context it stands in place of, and how many turns it keeps as they
+   * were.
+   */
+  compact(summarize: Summarize, facts: { reason: CompactReason; before: number }): Promise<{ replaces: AgentMessage; message: AgentMessage; keptTurns: number } | undefined>;
 }
 
 export interface CompactorDeps {
@@ -262,12 +266,15 @@ export class Compactor {
     if (earlier) {
       const done = await d.earlier!.compact(summarize, { reason, before: size });
       if (done !== undefined) {
-        const at = request.context.from + done.at;
-        const before = size;
-        size += weigh([done.message], ratio) - weigh([messages[at]!], ratio);
-        messages[at] = done.message;
-        spans.push({ from: at, to: at + 1, messages: [done.message] });
-        told("turns", before, done.keptTurns);
+        // Where the block it stands in place of is in the request: the agent's own window may have moved it.
+        const at = messages.indexOf(done.replaces);
+        if (at >= request.context.from && at < request.context.to) {
+          const before = size;
+          size += weigh([done.message], ratio) - weigh([messages[at]!], ratio);
+          messages[at] = done.message;
+          spans.push({ from: at, to: at + 1, messages: [done.message] });
+          told("turns", before, done.keptTurns);
+        }
       }
     }
     // The run's own older calls, when no earlier turn was left to summarize or the call still would not fit.

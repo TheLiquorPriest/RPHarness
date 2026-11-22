@@ -33,6 +33,8 @@ export const LIMITS = worded(
     repeats: { key: "limits.repeats", takes: { type: "whole", least: 1 }, advise: { below: 2 }, default: 10, orNone: true, none: NO_LIMIT, perConnection: false, at: "repeats" },
     // Today's build's own (LumiAH's `spend.cachedWeight`, a tenth): a share of a token; 1 counts it in full, and more counts it for more.
     cachedWeight: { key: "limits.cachedWeight", takes: { type: "number", least: 0 }, advise: { above: 1 }, default: 0.1, perConnection: false, at: "cachedWeight" },
+    // The terms of the provider the owner uses, where a token written to its cache costs a quarter more than one sent anew: what the window's answers weigh the write a change costs at (series 1.2's plan, its section 7.2).
+    cacheWriteWeight: { key: "limits.cacheWriteWeight", takes: { type: "number", least: 0 }, default: 1.25, perConnection: false, at: "cacheWriteWeight" },
   },
   LIMITS_WORDS,
 );

@@ -7,6 +7,9 @@
 //   chat:history[#120..#179]    messages 120 to 179, both included, counted from 0
 //   lore:<id>                   a lore entry, as the agent may read it, marked with who may know it
 //   prompt:<name>               a slice of the prompt, through the prompt map
+//   call:<id>, work:<id>..<id>, briefing:<section>, given:<name>, carry
+//                               a thing of the caller's own window, as it came into that window
+//                               (one its window does not hold is asked of the host, as a view)
 // Every other name is a view the host offers: the host gives its text. A `lore:` name the lore does
 // not give the agent stays RPH's own, with no text: the lore leaves out what a character may not
 // know as if there were no such entry (§9.4), so no other place is asked for it. The whole list goes
@@ -38,6 +41,8 @@ export interface AttachDeps {
   lines: LinesPart | undefined;
   /** A slice of the prompt by its name as written (`prompt:persona`), from the prompt map; none: such a name is not found. */
   slice?(ref: string, reader: AgentRef): Promise<string | undefined>;
+  /** A thing of the window of the agent whose call starts this one, by its name there (`call:<id>`, `briefing:<section>`…), its text whole; none: such a name is not found. */
+  window?(name: string): string | undefined;
   /** How many messages one read of the chat asks for (the user's `tools.perCall`): a stretch is read in pages of so many, all of them. */
   most: number;
   /** The moment the items are for (C-T13, R-144): the task the brief gave the agent, and on a continuation the message that continues it; told to the host with the list. */
@@ -48,7 +53,7 @@ export interface AttachDeps {
 type Stretch = { named: string } | { last: number } | { from: number; to: number };
 
 /** What RPH makes of a name. */
-type Kind = { kind: "file"; path: string } | { kind: "chat"; stretch: Stretch } | { kind: "lore"; id: string } | { kind: "prompt" } | { kind: "host" };
+type Kind = { kind: "file"; path: string } | { kind: "chat"; stretch: Stretch } | { kind: "lore"; id: string } | { kind: "prompt" } | { kind: "window" } | { kind: "host" };
 
 /** RPH's own answer for a name: its text, or none (not found); or the host is asked. */
 type Own = { own: true; text: string | undefined } | { own: false };
@@ -57,11 +62,14 @@ const HISTORY = /^chat:history\[(.+)\]$/;
 const LAST = /^-(\d+):$/;
 const BETWEEN = /^#(\d+)\.\.#(\d+)$/;
 const NAMED = /^[\w-]+$/;
+/** A name of a thing of an agent's own window that no other kind of name has (`window`). */
+const WINDOW = /^(?:call:.+|work:.+\.\..+|briefing:.+|given:.+|carry)$/;
 
 function kindOf(ref: string): Kind {
   if (ref.startsWith("file:") && ref.length > "file:".length) return { kind: "file", path: ref.slice("file:".length) };
   if (ref.startsWith("lore:") && ref.length > "lore:".length) return { kind: "lore", id: ref.slice("lore:".length) };
   if (ref.startsWith("prompt:")) return { kind: "prompt" };
+  if (WINDOW.test(ref)) return { kind: "window" };
   const inner = HISTORY.exec(ref)?.[1]?.trim();
   if (inner !== undefined) {
     const last = LAST.exec(inner);
@@ -196,6 +204,11 @@ export async function attach(deps: AttachDeps, reader: AgentRef, wanted: readonl
           return { own: true, text: scope.chat === undefined ? undefined : await loreText(scope, kind.id) };
         case "prompt":
           return { own: true, text: await deps.slice?.(ref, reader) };
+        case "window": {
+          // What the caller's window does not hold may be a view of the host's by that name.
+          const text = deps.window?.(ref);
+          return text !== undefined ? { own: true, text } : { own: false };
+        }
         case "host":
           return { own: false };
       }

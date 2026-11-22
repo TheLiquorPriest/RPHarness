@@ -35,6 +35,7 @@ import type { AgentModel, ModelSource, UserChoice } from "../model/source";
 import { answer, type Held, type HeldTool, type Words } from "../tools";
 import { changedText, openingOf, pinsOf } from "../harness/opening";
 import { attach, joined, type Wanted } from "./attachments";
+import { briefPlaced, windowed, type Windows } from "../harness/window";
 import type { AskCall, ConsentArgument, DelegateCall, DropCall, MessageCall, TeamWork } from "./tools";
 import type { Hooks } from "../external/hooks";
 
@@ -115,6 +116,8 @@ export interface TeamDeps {
   atRunEnd?(agent: AgentRef, parent: ParentCall | undefined): Promise<string | undefined>;
   /** His hooks, asked before each compaction of an agent the team made; none asks none. */
   hooks?: Hooks;
+  /** Each agent's window this run (series 1.2's plan, its section 7.2): every agent the team makes has one, over its brief; and a start may hand over a thing of its caller's by its name there. None: no agent has one. */
+  windows?: Windows;
 }
 
 interface Member {
@@ -373,7 +376,9 @@ export class Team implements TeamWork {
     // What its definition names for the purpose the call names, less what the call leaves out; what the call attaches; and each file pinned for it, read whole now (R-174).
     const wanted = await this.#wanted(definition, call);
     const slice = d.slice?.bind(d);
-    const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: momentOf(call), ...(slice !== undefined ? { slice } : {}) }, ref, wanted.list);
+    // A name of the caller's own window (`call:<id>`, `briefing:<section>`, …) is handed over as the caller's window holds it.
+    const callers = origin.agent === undefined ? undefined : d.windows?.of({ id: origin.agent });
+    const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: momentOf(call), ...(slice !== undefined ? { slice } : {}), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}) }, ref, wanted.list);
     const attachments = given.blocks.map((block) => ({ name: block.name, text: block.text }));
     // What its requests' parts find in them by name: what it is handed now, and what it is given again as it is continued.
     const found: NamedText[] = [...attachments];
@@ -384,6 +389,10 @@ export class Team implements TeamWork {
     const keep = d.keep?.(ref);
     const questions = d.questions?.();
     const session = origin.session ?? d.ids();
+    // Its brief and what it was given go with each of its requests from pi's request hook, after its opening block (§10.2).
+    const briefMessage = placed(userMessage(joined([brief]), d.trace.clock.now()), "brief");
+    // Its window, over its brief and each item given in it; a job's, which goes on in its own session, as that session's file kept it.
+    const agentWindow = await d.windows?.open(ref, { session, placed: briefPlaced(briefMessage, found), ratio: d.terms(definition.name).charsPerToken, again: origin.session !== undefined });
     const options: RunnerOptions = {
       agent: ref,
       trace: d.trace,
@@ -395,8 +404,7 @@ export class Team implements TeamWork {
       ...(model.asked !== undefined ? { effortSet: model.asked } : {}),
       terms: d.terms(definition.name),
       ...(instructions !== "" ? { instructions } : {}),
-      // Its brief and what it was given go with each of its requests from pi's request hook, after its opening block (§10.2).
-      context: [placed(userMessage(joined([brief]), d.trace.clock.now()), "brief")],
+      context: [briefMessage],
       tools: held.tools,
       texts: d.texts(),
       limits,
@@ -417,7 +425,7 @@ export class Team implements TeamWork {
       },
       operation: origin.operation,
       ...(origin.purpose !== undefined ? { purpose: origin.purpose } : {}),
-      describe: partsOf({ given: found }),
+      describe: agentWindow !== undefined ? windowed(agentWindow, partsOf({ given: found })) : partsOf({ given: found }),
     };
     // Compacted at any call that would not fit, as the lead is (§11, §13.3): its own older calls, after the moment before compaction where a rule names its definition.
     const compaction = d.compaction?.();
@@ -462,7 +470,10 @@ export class Team implements TeamWork {
               return saveBeforeCompaction(request, { options, rules, saveCalls: compaction.saveCalls, ...(saving !== undefined ? { keep: saving } : {}), track: (entry) => d.track(entry), stopped: () => request.signal.aborted });
             },
           });
-    const runner = new AgentRunner({ ...options, ...(compactor !== undefined ? { point: compactor.point(model.limits.contextWindow?.tokens) } : {}) });
+    // What it asks of its window first at the point before each request, then compaction where it asks nothing.
+    const inner = compactor?.point(model.limits.contextWindow?.tokens);
+    const point = agentWindow !== undefined ? agentWindow.point(inner) : inner;
+    const runner = new AgentRunner({ ...options, ...(point !== undefined ? { point } : {}) });
     // Its definition's items as given now: a message that continues it gives again only those that changed.
     const again = new Map<string, string | undefined>(wanted.named.map((name) => [name, given.blocks.find((block) => block.name === name)?.text]));
     // What its caller's answer ends with: a purpose its definition does not have, then each name nobody could give.

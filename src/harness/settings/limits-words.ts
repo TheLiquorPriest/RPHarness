@@ -10,4 +10,5 @@ export const LIMITS_WORDS = {
   "limits.toolsAtOnce": { name: "Tool calls at once for every agent", about: "An answer's tool calls that run at the same time, for an agent whose definition sets none of its own; one more waits for a place." },
   "limits.repeats": { name: "Same call in a row", about: "The same tool call with the same arguments this many times in a row, with nothing written by any agent between, ends that agent's work at this limit.", below: "At 1 an agent's work ends at its first tool call." },
   "limits.cachedWeight": { name: "Weight of a cached token", about: "What a token read again from a provider's cache counts for against every limit on tokens sent: an agent's, a turn's, a job's and a day's; 1 counts it in full.", above: "Above 1 a token read again from the cache counts for more than one sent anew." },
+  "limits.cacheWriteWeight": { name: "Weight of a token written to the cache", about: "What a token a provider writes to its cache counts for, beside one sent anew: the window tool weighs the write a change to an agent's window costs at it. 1 counts it as one sent anew." },
 };

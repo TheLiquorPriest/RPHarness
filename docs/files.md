@@ -100,7 +100,27 @@ the names its `leave` lists, with what its `attach` adds. A start that names no 
 `given:`, and so is one that names a purpose the definition does not have, whose answer says so.
 With `preview: true` nobody is started: the answer lists what the start would hand over, each name
 with its size in tokens and who named it (its definition, the caller, or a pin). The Files page
-shows each definition's purposes.
+shows each definition's purposes. A `delegate` start's `attach` also takes a name of the caller's own
+window ([below](#the-window)), handed over whole even where the caller let it go.
+
+### The window
+
+An agent whose definition lists the tool `window` sees and changes what its requests carry after its
+opening block and its tools, which always stay. Each thing in it has a name: `prompt:<marker>` a slice
+of the prompt, `lore:<id>` an entry that activated where its text stands in the prompt,
+`briefing:<block>` each of the host's blocks of the briefing (`briefing:rest` what is left of it),
+`given:<name>` an item given by name, `carry` what the session carries, `call:<id>` the result of one
+of its calls, and `work:<id>..<id>` a stretch of its own work from one call to the results of another.
+`window` with nothing asked lists them, each with its size in tokens, its age in calls and where it
+stands. A thing let go is one line in its place (`.prompts/window.md`, `line`; with the agent's note,
+`note_line`), a result's call staying with it; `bring_back` makes it whole again; `handoff` goes on in
+a fresh window, the agent's note and the things it keeps laid out by `.prompts/window-kept.md`. What
+one call asks is put in place at the agent's next request, all of it in one step, and the answer says
+what each later call is spared and what the change costs once (`limits.cachedWeight`,
+`limits.cacheWriteWeight`). A trace `window` record tells each change. What is let go is kept whole in
+`cache/window/<session>.json` in the turn's folder (the session's for a run with no turn), so a job
+that goes on after a restart finds it let go still. A rule reads the agent's window by the facts
+`window.tokens` (its whole next request) and `window.resultTokens` (the results of its calls in it).
 
 ## Instruction files (`<NAME>.md`)
 

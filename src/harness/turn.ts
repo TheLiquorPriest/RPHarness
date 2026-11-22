@@ -54,6 +54,7 @@ import { type PointedFile, placed, sentMessages } from "./requests";
 import { keepMemory, keptOpening, memoryAt, type Opening, type Sessions, unsaid } from "./sessions";
 import { agentLimits, callTerms, DEFAULT_SETTINGS, interruptFor, readSettings, type Settings } from "./settings";
 import type { UsageBook } from "./usage";
+import { leadPlaced, type LoreText, windowed, Windows } from "./window";
 
 /** Where the released reply is kept, inside the turn's `output/` folder (§5.3). */
 export const RELEASED_FILE = "output/reply.md";
@@ -198,6 +199,8 @@ export class Turn {
   /** The lead's runner, once made: what his after-release hooks add goes in with its next call. */
   #leadRunner: AgentRunner | undefined;
   #intentWritten = false;
+  /** Each agent's window this turn (series 1.2's plan, its section 7.2): what it holds, and what it let go of, kept whole in the turn's cache. */
+  #windows: Windows | undefined;
   /** The lead's last message that ended whole with any text outside every mark, that text, trimmed: what a run with no reply hands the host. */
   #lastText: string | undefined;
   #notices = 0;
@@ -325,6 +328,8 @@ export class Turn {
     this.#roleMark = roleMark(roleNote);
     this.#places = places;
     const hooks = new Hooks({ hooks: () => guidance.hooks(), switches: env.switches, user: scope.user, settings: hookSettings(settings), trace: this.#trace, log: env.log });
+    const windows = new Windows({ files: env.files, scope, places: async () => places, guidance, trace: this.#trace, weights: () => ({ cached: this.#settings.cachedWeight, write: this.#settings.cacheWriteWeight }), track: (write) => void this.#tell(write), log: env.log });
+    this.#windows = windows;
     this.#hooks = hooks;
     this.#runs = new AgentRuns({
       env,
@@ -461,6 +466,7 @@ export class Turn {
       slice,
       numbers: session.handles,
       end: (agent) => this.#agentRuns().end(agent),
+      windows,
     });
     this.#team = team;
     const registry = new Registry(this.#ownTools(texts, team, guidance), await env.tools.all(scope), await this.#c.external.tools(guidance, settings, this.#words));
@@ -560,22 +566,25 @@ export class Turn {
     const layout = template(carried);
     const record = layout?.header["record"];
     const carry: CarriedInput = { carry: req.carry, tree: file.log, from, scope, files: env.files, log: env.log, ...(typeof record === "string" ? { record } : {}) };
-    let carriedAt: number | undefined;
+    let carryMessage: AgentMessage | undefined;
     let carriedNow: Fields | undefined;
     if (opening.given.includes("session:carry") && layout !== undefined) {
       carriedNow = await carriedFields(carry);
       const text = carriedNow === undefined ? "" : joined([layout.render(carriedNow).text]);
       if (text !== "") {
-        carriedAt = messages.push(placed(systemMessage(text, at), "session:carry")) - 1;
+        carryMessage = placed(systemMessage(text, at), "session:carry");
+        messages.push(carryMessage);
         handed.push("session:carry");
         sent.push({ name: "session:carry", tokens: tokensOf(text, ratio), from: "definition" });
       }
     }
+    let briefingMessage: AgentMessage | undefined;
     if (opening.given.includes("briefing")) {
       const text = await this.#briefing(guidance, definition, template(contract), template(briefing), notices, opening, due.map((fired) => fired.text), places);
       if (text !== undefined) {
         const briefed = joined([text]);
-        messages.push(placed(systemMessage(briefed, at), "briefing"));
+        briefingMessage = placed(systemMessage(briefed, at), "briefing");
+        messages.push(briefingMessage);
         handed.push("briefing");
         sent.push({ name: "briefing", tokens: tokensOf(briefed, ratio), from: "definition" });
       }
@@ -584,13 +593,41 @@ export class Turn {
     // whole now, at each run's start (R-174): after the briefing, outside the cached front.
     const wanted: Wanted[] = [...opening.given.filter((ref) => !ref.startsWith("prompt:*") && ref !== "session:carry" && ref !== "briefing").map((ref) => ({ ref, from: "definition" as const })), ...(await pinsOf(guidance, req.lead, env.log))];
     let givenFound: readonly NamedText[] = [];
+    let givenMessage: AgentMessage | undefined;
     if (wanted.length > 0) {
       const given = await this.#given(guidance, this.#lead, wanted, slice);
-      if (given.text !== "") messages.push(placed(systemMessage(given.text, at), wanted.map((item) => item.ref).join(", ")));
+      if (given.text !== "") {
+        givenMessage = placed(systemMessage(given.text, at), wanted.map((item) => item.ref).join(", "));
+        messages.push(givenMessage);
+      }
       handed.push(...given.handed);
       givenFound = given.found;
       sent.push(...sentOf(given.found, wanted, ratio));
     }
+    // The lead's window (series 1.2's plan, its section 7.2): what it holds, by name, each lore entry
+    // that activated where the prompt holds its text as the lead may read it; and what the host asked
+    // the turn to start with let go (`letGo`), put in place before its first call.
+    const activated = promptAt.size > 0 ? (this.#prompt?.facts.activated ?? []) : [];
+    const lore: LoreText[] =
+      activated.length === 0
+        ? []
+        : (
+            await env.lore.read(scope, activated.map((entry) => entry.id), this.#lead).catch((error: unknown) => {
+              env.log.warn("The lore that activated could not be read; the lead's window names no lore entry of its own.", { turn: scope.turn, error: errorWords(error) });
+              return [];
+            })
+          ).map((entry) => ({ id: entry.id, title: entry.title, text: entry.text }));
+    const leadWindow = await windows.open(this.#lead, {
+      session: scope.session,
+      ratio,
+      placed: leadPlaced({
+        ...(this.#prompt !== undefined && promptAt.size > 0 ? { prompt: { turn: this.#prompt, at: promptAt, lore } } : {}),
+        ...(carryMessage !== undefined ? { carry: carryMessage } : {}),
+        ...(briefingMessage !== undefined ? { briefing: { message: briefingMessage, blocks: req.briefing } } : {}),
+        ...(givenMessage !== undefined ? { given: { message: givenMessage, found: givenFound } } : {}),
+      }),
+    });
+    if (req.letGo !== undefined && req.letGo.length > 0) messages.splice(0, messages.length, ...(await leadWindow.start(req.letGo, messages)));
     // Compaction at the point before each of the lead's requests (§11): the session's earlier turns
     // first, then the run's own older calls. It is asked here first, before the first call, for the
     // reasons only a run's start has too (the host asked, the records fold), so what the Author is told
@@ -601,15 +638,17 @@ export class Turn {
       return current === undefined || carrying.carry === "nothing" ? undefined : compactionAt(file.log, carrying.from, current, settings.compaction.keepTurns, carrying.compacted);
     };
     const earlierTurns: EarlierTurns | undefined =
-      carriedAt === undefined || carriedNow === undefined || layout === undefined
+      carryMessage === undefined || carriedNow === undefined || layout === undefined
         ? undefined
         : {
             starting: () => (file.log.asked !== undefined ? "asked" : recordsTokens(carriedNow, settings.tokens.charsPerToken) > settings.compaction.recordsTokens ? "fold" : undefined),
-            left: () => earlierPlan() !== undefined,
+            // Earlier turns are left to summarize while the lead carries what the session carries as itself: one it let go stays let go.
+            left: () => leadWindow.carried("carry") !== undefined && earlierPlan() !== undefined,
             compact: async (summarize, facts) => {
               const current = file.log.turn(scope.turn);
               const plan = earlierPlan();
-              if (current === undefined || plan === undefined) return undefined;
+              const replaces = leadWindow.carried("carry");
+              if (current === undefined || plan === undefined || replaces === undefined) return undefined;
               const material = await compactionMaterial(carrying, plan.turns);
               const summary = await summarize((before, turns) => materialFields(carrying.carry, before, turns), material.summary, material.turns);
               if (summary === undefined || this.#ended()) return undefined;
@@ -621,7 +660,7 @@ export class Turn {
               const compacted = file.add({ ...entry, after: facts.before - tokensOf(was, ratio) + tokensOf(now, ratio) });
               carrying = { ...carrying, compacted };
               carriedNow = fields;
-              return { at: carriedAt, message: placed(systemMessage(now, env.clock.now()), "session:carry"), keptTurns: plan.keptTurns };
+              return { replaces, message: placed(systemMessage(now, env.clock.now()), "session:carry"), keptTurns: plan.keptTurns };
             },
           };
     const track = (entry: { runner: AgentRunner; work: Work }): (() => void) => {
@@ -709,19 +748,21 @@ export class Turn {
       // His run-end hooks, once a stretch, at the moment its work would end.
       atRunEnd: () => hooks.atRunEnd(scope, { agent: this.#lead }),
       operation: "lead",
-      // Its requests by part: the prompt by the kinds of its slices, the briefing by the host's blocks, each item given by name.
-      describe: partsOf({ prompt: { at: promptAt, turn: this.#prompt }, briefing: req.briefing, given: givenFound }),
+      // Its requests by part: the prompt by the kinds of its slices, the briefing by the host's blocks, each item given by name; a message its window changed by what it still holds.
+      describe: windowed(leadWindow, partsOf({ prompt: { at: promptAt, turn: this.#prompt }, briefing: req.briefing, given: givenFound })),
     };
+    // What it asks of its window first at the point before each request, then compaction where it asks nothing.
+    const point = leadWindow.point(compactor.point(model.limits.contextWindow?.tokens));
     if (earlierTurns?.left() === true) {
       const tokens = tokensOf(opening.text, ratio) + tokensOf(JSON.stringify(declared.map(({ name, description, parameters }) => ({ name, description, parameters }))), ratio) + promptTokens(messages, ratio);
       const window = model.limits.contextWindow?.tokens;
-      const spans = await compactor.check({ agent: this.#lead, call: 1, messages, context: { from: 0, to: messages.length }, window, reserve: settings.compaction.reserveTokens, tokens, signal: new AbortController().signal });
+      const spans = await point.check({ agent: this.#lead, call: 1, messages, context: { from: 0, to: messages.length }, window, reserve: settings.compaction.reserveTokens, tokens, signal: new AbortController().signal });
       for (const span of spans ?? []) messages.splice(span.from, span.to - span.from, ...span.messages);
     }
     // What the Author was told, as sent: what the session carried into the turn and the briefing (§5.3 l.489).
     if (places.turn !== undefined) await this.#writeBriefing(places.turn, sentMessages(messages));
 
-    const runner = new AgentRunner({ ...leadOptions, point: compactor.point(model.limits.contextWindow?.tokens) });
+    const runner = new AgentRunner({ ...leadOptions, point });
     this.#leadRunner = runner;
     let outcome: AgentOutcome | undefined;
     if (!this.#ended()) {
@@ -843,6 +884,7 @@ export class Turn {
       keepLore: (ctx, entry) => this.#keepLore(ctx, entry),
       sceneMap: this.#sceneMap(),
       guidesGiven: this.#guidesGiven(),
+      ...(this.#windows !== undefined ? { windows: this.#windows } : {}),
     });
   }
 
@@ -905,6 +947,8 @@ export class Turn {
     // What is left to the agent at work under its own limits and the turn's.
     const runner = [...this.#working].find((entry) => entry.runner.agent.id === agent.id)?.runner;
     const left = leftFact(runner?.left() ?? {}, this.#budget.left());
+    // How large the agent's window is, and how much of it the results of its own calls, as its next request would carry it.
+    const size = runner?.windowSize();
     return {
       "reply.released": { count: this.#desk.released ? 1 : 0 },
       // What the request says (§10.7) less what was released: a fact for the rules, which changes nothing of how a run ends.
@@ -912,6 +956,7 @@ export class Turn {
       "todo.open": { count: open.length, names: open.map((item) => item.text) },
       "prompt.notices": { count: this.#notices },
       "session.turns": { count: this.#sessionTurns },
+      ...(size !== undefined ? { "window.tokens": { count: size.tokens }, "window.resultTokens": { count: size.results } } : {}),
       ...(left !== undefined ? { "limits.left": left } : {}),
     };
   }
@@ -1229,6 +1274,8 @@ export class Turn {
     const channel: TextChannel = shown ?? new SilentReply();
     if (!live) this.#say("writing");
     this.#unheld("unregistered", writer, held.missing, "Tools the writer's definition lists are registered by nobody; it holds the rest.");
+    // Its window holds what it is given as its own work, so its own calls' results are all it can let go of.
+    const window = await this.#windows?.open(ref, { session, placed: { homes: [], things: [] }, ratio });
     const runner = new AgentRunner({
       agent: ref,
       trace: this.#trace,
@@ -1255,6 +1302,7 @@ export class Turn {
       ...(this.#hooks !== undefined ? { atRunEnd: () => this.#hooks?.atRunEnd(this.scope, { agent: ref, parent }) ?? Promise.resolve(undefined) } : {}),
       operation: "writer",
       describe: partsOf({ prompt: { at: promptAt, turn: this.#prompt }, given: givenFound }),
+      ...(window !== undefined ? { point: window.point() } : {}),
     });
     // Each later stretch of the writer's work, which a message sets going, ends its run as well: its draft is kept, and its session let go.
     const stretchEnded = (ended: AgentOutcome): void => {

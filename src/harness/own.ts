@@ -11,11 +11,13 @@ import { BASE_TOOLS, baseTools } from "../tools/base";
 import type { BaseToolsDeps } from "../tools/base/deps";
 import { SEARCH_TOOLS, searchTools, type ToolReach } from "../tools/search";
 import type { GuidesGiven } from "../tools/search/tools";
+import { WINDOW, windowTool } from "../tools/window";
 import { toolTextOf } from "./means";
 import type { Settings } from "./settings";
+import type { Windows } from "./window";
 
-/** RPH's own tools a turn's agents may hold: the sub-agents', the base tools, tool search, `job_start`, the job tools behind the search and the prompt map's among them. */
-export const OWN_TOOLS = ["file_read", "file_find", "file_write", "todo", "write_reply", "reply_release", ...AGENT_TOOLS, ...BASE_TOOLS, ...SEARCH_TOOLS, JOB_START, ...JOB_SEARCHED, ...PROMPT_TOOLS] as const;
+/** RPH's own tools a turn's agents may hold: the sub-agents', the base tools, tool search, `job_start`, the job tools behind the search, the prompt map's and the window among them. */
+export const OWN_TOOLS = ["file_read", "file_find", "file_write", "todo", "write_reply", "reply_release", ...AGENT_TOOLS, ...BASE_TOOLS, ...SEARCH_TOOLS, JOB_START, ...JOB_SEARCHED, ...PROMPT_TOOLS, WINDOW] as const;
 
 /** Each own tool's file as it is in force, by the tool's name: a tool whose file is not there has none. */
 export async function ownTexts(guidance: Pick<Guidance, "tool">): Promise<Map<string, ToolText>> {
@@ -53,6 +55,8 @@ export interface OwnToolsDeps {
   sceneMap?: SceneMap;
   /** The families whose guide a tool search gave each agent, for as long as its session lasts; none keeps them for as long as the tools are. */
   guidesGiven?: GuidesGiven;
+  /** Each agent's window this run, which the window tool changes; none: the tool finds none. */
+  windows?: Windows;
 }
 
 export function ownTools(d: OwnToolsDeps): OwnTool[] {
@@ -84,6 +88,12 @@ export function ownTools(d: OwnToolsDeps): OwnTool[] {
       hits: settings.searchHits,
       perCall: settings.perCall,
       ...(d.guidesGiven !== undefined ? { guidesGiven: d.guidesGiven } : {}),
+    }),
+    windowTool({
+      of: (agent) => d.windows?.of(agent),
+      words: async () => (d.windows === undefined ? () => undefined : (await d.windows.words()).lines),
+      text: texts.get(WINDOW),
+      weights: () => ({ cached: settings.cachedWeight, write: settings.cacheWriteWeight }),
     }),
   ];
 }

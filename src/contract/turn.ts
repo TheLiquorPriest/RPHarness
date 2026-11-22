@@ -92,6 +92,14 @@ export interface TurnRequest {
   presetSampling?: Sampling;
   /** The preset's longest reply, in tokens. */
   replyMaxTokens?: number;
+  /**
+   * Names of the lead's window (`lore:<id>`, `prompt:<marker>`, `briefing:<section>`, `given:<ref>`,
+   * `carry`) the turn starts with already let go: each stands as its one line from the lead's first
+   * request, as if the lead had let it go itself (a trace `window` record says so), and `bring_back`
+   * returns it whole. A name the lead's window does not hold this turn (an entry that did not
+   * activate) is passed over.
+   */
+  letGo?: string[];
 }
 
 /** Which ways a reply was released (§10.6, §10.7): the lead's own text in the reply tag; the plain text of a message of its own (the two-step form); the narrator's draft, or the narrator live; a finished file. */

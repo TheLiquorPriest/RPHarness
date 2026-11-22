@@ -35,7 +35,7 @@ import { contentText, createAssistantMessageEventStream, createInitialSystemMess
 import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonSchema, JsonValue, LimitHit, RequestPart, RuleAction, SentItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
 import { failureOf, retried, retryWait, type FailureFacts } from "../model/failure";
 import type { LayerOptions } from "../model/source";
-import { estimateOf, type ProviderCount, requestTokens, tokensOf } from "../model/tokens";
+import { estimateOf, promptTokens, type ProviderCount, requestTokens, tokensOf } from "../model/tokens";
 import { addUsage, Budget, countLimit, emptyUsage, type Left, type Room } from "./budget";
 import { PlaceLine } from "./line";
 import type { ChannelMarks, TextChannel } from "./channel";
@@ -202,6 +202,11 @@ const made = new WeakMap<object, MadePart>();
 export function madeAs<M extends object>(message: M, part: MadePart): M {
   made.set(message, part);
   return message;
+}
+
+/** What the runner, or whoever marked it (`madeAs`), made a message for; undefined for a message nobody marked. */
+export function madeOf(message: object): MadePart | undefined {
+  return made.get(message);
 }
 
 /** One stretch of an agent's work: from `start` until it stops, asks, or is done. */
@@ -387,6 +392,17 @@ export class AgentRunner {
   /** What is left under its own limits on calls, tool rounds and tokens (the fact `limits.left`): none where it has none. */
   left(): Left {
     return this.#budget.left();
+  }
+
+  /**
+   * Its window as its next request would carry it (the facts `window.tokens` and
+   * `window.resultTokens`): the whole, in tokens by the model layer's own estimate, the tools its
+   * opening block declares included; and the results of its own tool calls in it.
+   */
+  windowSize(): { tokens: number; results: number } {
+    const ratio = this.#o.terms.charsPerToken;
+    const results = this.#pi.state.messages.filter((message) => message.role === "toolResult");
+    return { tokens: requestTokens(this.#request(), ratio, this.#counted), results: promptTokens(results, ratio) };
   }
 
   /** Whether it is working now. */
@@ -689,6 +705,7 @@ export class AgentRunner {
       tokens: requestTokens(messages, this.#o.terms.charsPerToken, this.#counted),
       ...(refused !== undefined ? { refused } : {}),
       signal: stint.stopped.signal,
+      ...(stint.parent !== undefined ? { parent: stint.parent } : {}),
     };
     const spans = await untilAborted(Promise.resolve(point.check(request)), stint.stopped.signal);
     if (spans === undefined || spans.length === 0 || stint.halt !== undefined) return false;
@@ -700,7 +717,8 @@ export class AgentRunner {
    * Puts in place the spans the run's point gave, each over the request it was shown (`messages`,
    * whose fixed context runs from `from` up to `to`): one in the fixed context replaces messages of
    * it, and its requests send another front from then on; one in the agent's own work replaces
-   * messages of pi's transcript, what it puts there standing for its older work as a summary. What is
+   * messages of pi's transcript, and what it puts there that the request did not hold stands for its
+   * older work as a summary, unless whoever made it marked it otherwise (`madeAs`). What is
    * put in place holds for every later request. A span that reaches the opening block (R-119) or past
    * the request, crosses from the fixed context into the agent's own work, overlaps another, or parts
    * a tool call from its result puts nothing in place: the work fails on it.
@@ -716,13 +734,15 @@ export class AgentRunner {
       end = span.from;
     }
     const work = this.#pi.state.messages.slice();
+    // What a span puts in place that the request did not hold stands for the agent's older work, unless whoever made it marked it otherwise.
+    const held = new Set<AgentMessage>(messages);
     for (const span of ordered) {
       if (span.to <= to) {
         this.#context.splice(span.from - from, span.to - span.from, ...span.messages);
         this.#fixed += 1;
         continue;
       }
-      for (const message of span.messages) if (!made.has(message)) made.set(message, "summary");
+      for (const message of span.messages) if (!held.has(message) && !made.has(message)) made.set(message, "summary");
       const at = span.from - to;
       const gone = span.to - span.from;
       work.splice(at, gone, ...span.messages);

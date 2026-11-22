@@ -676,8 +676,9 @@ export class Team implements TeamWork {
     // What its requests' parts find in them by name: what it is handed now, and what it is given again as it is continued.
     const found: NamedText[] = [...attachments];
     // A job the user started has nobody above its agent: its brief has a frame of its own. Without the frame, what every piece is told, the brief and what it is given go as they are, one after another.
+    // An agent started within a job's run is told so (`job`): its work is no turn of the roleplay, and the frame's words follow.
     const frame = origin.agent === undefined ? loaded.jobBrief : loaded.brief;
-    const brief = frame?.render({ ...fields, task: call.brief, attachments, ...briefFields(call) }).text ?? joined([call.shared ?? "", call.brief, ...attachments.map((block) => block.text)]);
+    const brief = frame?.render({ ...fields, ...(ref.job !== undefined ? { job: true } : {}), task: call.brief, attachments, ...briefFields(call) }).text ?? joined([call.shared ?? "", call.brief, ...attachments.map((block) => block.text)]);
     const rules = d.rules();
     const keep = d.keep?.(ref);
     const questions = d.questions?.();

@@ -13,4 +13,8 @@ task starts several pieces at once and answers once all have ended. Each piece i
 
     task {"shared": "The storm reaches Gannet Rock tonight.", "pieces": [{"brief": "Rule whether the supply boat can land.", "name": "boat"}, {"brief": "Say what Wren knows of the storm.", "fork": true, "name": "wren"}]}
 
+Work over a list goes in batches, one piece each: `shared` holds what every batch is told, each piece's `brief` names its own batch, and `together: true` gives them one running note to read and add to. Each piece starts with its own batch and nothing of the others', so what one batch read does not ride on the next.
+
+    task {"shared": "For each entry, write its subject, its places and its people.", "together": true, "pieces": [{"brief": "Entries 1 to 40.", "name": "batch 1"}, {"brief": "Entries 41 to 80.", "name": "batch 2"}, {"brief": "Entries 81 to 120.", "name": "batch 3"}]}
+
 agent_message goes on with an agent that stopped; if it asked a question, the message is the answer. Only to allow it to invent something, add `consent`: `topic`, and where you have them `bounds` and `gap_check` (the id of the gap check it rests on). agent_drop takes back everything the named agent wrote this turn. ask_author is for an agent that was given a task: `question` in full and, in `searched`, what it looked for and where; the answer comes back to the same call.

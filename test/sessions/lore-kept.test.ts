@@ -1,10 +1,10 @@
 // The lore that activated, kept across a session's turns (series 1.2's plan, its section 6.2). At a
 // turn's start RPH keeps each activated entry's text in the session's cache under its id, named by
 // its text's hash: an entry whose text stands is not written again, and a changed text writes one
-// file; the briefing lists what the cache keeps, each with its size. A lead that lets an entry go
-// keeps the rest: `prompt:kind(lore)` handed to a sub-agent holds the other entry whole and the one
-// let go as its line, `lore[id]` asked by name gives it whole all the same, and the prompt tool's map
-// says of each entry which, with its size. Every text is invented.
+// file; the briefing lists what the cache keeps that the turn's prompt does not hold, each with its
+// size. A lead that lets an entry go keeps the rest: `prompt:kind(lore)` handed to a sub-agent holds
+// the other entry whole and the one let go as its line, `lore[id]` asked by name gives it whole all
+// the same, and the prompt tool's map says of each entry which, with its size. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -29,19 +29,16 @@ const GULL_MOVED = "The gulls have left the north ledge since the storm; they ne
 const SIZES = { partTokens: DEFAULT_SETTINGS.partTokens, charsPerToken: DEFAULT_SETTINGS.tokens.charsPerToken };
 const CACHE = "sessions/s1/cache/";
 
-/** Plays a turn whose prompt activated the bell's entry and the gulls', the gulls' with `gull` as its text. */
-async function played(s: Stage, req: TurnRequest, gull = GULL): Promise<TurnOutcome> {
+/** Plays a turn whose prompt activated the bell's entry and the gulls', the gulls' with `gull` as its text; with `gull` null, the bell's alone. */
+async function played(s: Stage, req: TurnRequest, gull: string | null = GULL): Promise<TurnOutcome> {
   const folder = join(s.dir, "host", "lore");
   await mkdir(folder, { recursive: true });
   await writeFile(join(folder, "bell.json"), JSON.stringify({ id: "bell", source: "harbour-book", title: "The drowned bell", keys: ["bell"], text: BELL, gist: BELL_GIST }));
-  await writeFile(join(folder, "gull.json"), JSON.stringify({ id: "gull", source: "harbour-book", title: "The gulls' ledge", keys: ["gull"], text: gull }));
-  const prompt: PromptMessage[] = [...PROMPT.slice(0, 2), { role: "system", content: `Fixture lore:\n${BELL}\n\n${gull}` }, ...PROMPT.slice(2)];
+  if (gull !== null) await writeFile(join(folder, "gull.json"), JSON.stringify({ id: "gull", source: "harbour-book", title: "The gulls' ledge", keys: ["gull"], text: gull }));
+  const prompt: PromptMessage[] = [...PROMPT.slice(0, 2), { role: "system", content: `Fixture lore:\n${BELL}${gull !== null ? `\n\n${gull}` : ""}` }, ...PROMPT.slice(2)];
   await s.host.givePrompt(req.scope, {
     messages: prompt,
-    activated: [
-      { id: "bell", source: "harbour-book", title: "The drowned bell" },
-      { id: "gull", source: "harbour-book", title: "The gulls' ledge" },
-    ],
+    activated: [{ id: "bell", source: "harbour-book", title: "The drowned bell" }, ...(gull !== null ? [{ id: "gull", source: "harbour-book", title: "The gulls' ledge" }] : [])],
   });
   return s.harness.answer({ ...req, prompt }, new WatchedSink(s.clock), new AbortController().signal);
 }
@@ -55,10 +52,10 @@ function answerTo(request: { messages: readonly Message[] }, id: string): string
   return found === undefined ? "" : textOf(found);
 }
 
-test("two turns of one session with the same two entries: the first keeps each in the session's cache, the second writes nothing new and lists them with their sizes; a changed text writes one file", async () => {
+test("two turns of one session with the same two entries: the first keeps each in the session's cache, the second writes nothing new; a changed text writes one file; the briefing lists what the cache keeps that the turn's prompt does not hold, with its size", async () => {
   const writes: string[] = [];
   const s = (open = await stage({
-    answers: [answered(1), answered(2), answered(3)],
+    answers: [answered(1), answered(2), answered(3), answered(4)],
     filesPort: (inner) => ({
       layers: (scope) => inner.layers(scope),
       places: (scope) => inner.places(scope),
@@ -88,15 +85,22 @@ test("two turns of one session with the same two entries: the first keeps each i
   const second = all(s.model.requests[1]!);
   expect(second).toContain(BELL);
   expect(second).toContain(GULL);
-  // The briefing lists what the cache kept, each with its size and where it is.
-  expect(second).toContain(`- Lore entry [bell] The drowned bell, whole, ${tokensOf(BELL.length, SIZES)} tokens: ${CACHE}${bell}`);
-  expect(second).toContain(`- Lore entry [gull] The gulls' ledge, whole, ${tokensOf(GULL.length, SIZES)} tokens: ${CACHE}${gull}`);
+  // The briefing lists none of them: both stand in this turn's prompt, where the prompt map names them.
+  expect(second).not.toContain("- Lore entry [");
 
   expect((await played(s, turn("t3", { parent: "t2" }), GULL_MOVED)).status).toBe("released");
   // The changed text is one file more; the bell's stands.
   const moved = keptLoreFile("gull", GULL_MOVED);
   expect(writes.slice(2)).toEqual([`${CACHE}${moved}`]);
   expect((await lore()).slice(2)).toEqual([moved]);
+
+  // A turn whose prompt holds the bell alone: the briefing lists the gulls' entry as the session keeps it now, with its size and where it is, and not the bell's.
+  expect((await played(s, turn("t4", { parent: "t3" }), null)).status).toBe("released");
+  expect(writes).toHaveLength(3);
+  const fourth = all(s.model.requests[3]!);
+  expect(fourth).toContain(`- Lore entry [gull] The gulls' ledge, whole, ${tokensOf(GULL_MOVED.length, SIZES)} tokens: ${CACHE}${moved}`);
+  expect(fourth).not.toContain("- Lore entry [bell]");
+  expect(fourth).toContain("## What this session has kept that this turn's prompt does not hold");
 });
 
 const CHIEF = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [window, delegate, prompt]\ngiven: [prompt:*, briefing]\n---\nFixture chief: you run the turn.\n";

@@ -58,8 +58,10 @@ export interface Places {
   turn?: string;
   /**
    * Every folder an agent of this scope may write in, each ending in "/": the notes, and this turn's
-   * `queries/`, `scratch/`, `output/` and `cache/` (§5.1). A refusal names them (§5.1: "a plain
-   * refusal that says where notes go").
+   * `queries/`, `scratch/`, `output/` and `cache/` (§5.1). A scope that names no turn (a job's run)
+   * may also be given its session's `scratch/` (series 1.2's plan, its section 7.5), where the
+   * pieces of a task share their notes; a host that gives it lists it here, and RPH assumes no place
+   * it does not find here. A refusal names them (§5.1: "a plain refusal that says where notes go").
    */
   writable: string[];
 }

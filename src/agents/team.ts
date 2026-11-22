@@ -430,7 +430,12 @@ export class Team implements TeamWork {
     const [definition, places] = await Promise.all([d.guidance.definition(ctx.agent.definition), d.env.files.places(d.trace.scope)]);
     const folder = places.turn ?? places.session;
     const parent: ParentCall = { agent: ctx.agent.id, run: ctx.run, call: ctx.callId };
-    const notes = call.together === true ? `${folder}scratch/task-${fileName(ctx.callId)}-notes.md` : undefined;
+    // The notes file the pieces share (`together`): in the turn's `scratch/`, or where the run has no
+    // turn (a job's), in its session's, as far as the host lets its agents write there; where it gives
+    // no such place, the pieces work each alone, and the answer says so.
+    const scratch = [...(places.turn !== undefined ? [`${places.turn}scratch/`] : []), `${places.session}scratch/`].find((at) => places.writable.includes(at));
+    const notes = call.together === true && scratch !== undefined ? `${scratch}task-${fileName(ctx.callId)}-notes.md` : undefined;
+    const alone = call.together === true && scratch === undefined;
     // Why each piece is not started is decided before anything more is awaited, and each that is
     // takes its count at once, so the pieces of one step cannot pass the limit on how many together.
     const decided = call.pieces.map((piece) => {
@@ -488,7 +493,7 @@ export class Team implements TeamWork {
         }),
       ).finally(back),
     );
-    return this.#receipts(ended, ctx, folder, loaded);
+    return this.#receipts(ended, ctx, folder, loaded, alone);
   }
 
   /**
@@ -875,9 +880,10 @@ export class Team implements TeamWork {
    * answer is, then how it came back, cut to `tools.taskReceiptTokens`. Every whole answer is kept in
    * one file of the turn's `cache/task/` (the session's for a run with no turn), each under its
    * heading, which the answer names (`kept`) and each receipt by its lines. Where that file cannot be
-   * written, each receipt holds its piece's whole answer.
+   * written, each receipt holds its piece's whole answer. `alone`: the pieces were to share a notes
+   * file and no place was there for one, which the answer says after its count.
    */
-  async #receipts(pieces: readonly Piece[], ctx: ToolCtx, folder: string, loaded: Loaded): Promise<LoopToolResult> {
+  async #receipts(pieces: readonly Piece[], ctx: ToolCtx, folder: string, loaded: Loaded, alone: boolean): Promise<LoopToolResult> {
     const d = this.#d;
     const { words } = loaded;
     const ratio = d.terms(ctx.agent.definition).charsPerToken;
@@ -905,7 +911,7 @@ export class Team implements TeamWork {
     }
     const most = kept === undefined ? undefined : d.receiptTokens?.();
     const started = wholes.filter((whole) => whole !== undefined).length;
-    const said: string[] = [words("task", { count: pieces.length, started }) ?? ""];
+    const said: string[] = [words("task", { count: pieces.length, started }) ?? "", ...(alone ? [words("notes_none") ?? ""] : [])];
     pieces.forEach((one, at) => {
       const whole = wholes[at];
       const name = one.piece.name !== undefined ? { name: one.piece.name } : {};

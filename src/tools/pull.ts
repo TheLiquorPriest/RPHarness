@@ -4,8 +4,11 @@
 // how much that is of how much and the call that reads the rest, in the words of the tool answers'
 // file (`tool-notices`: `pull_part`, `pull_past`, `pull_gist`, `pull_no_gist`). Code summarizes
 // nothing: where the record holds no gist, the text's first line stands in and the line says so.
-import type { JsonObject, JsonValue } from "../contract";
-import { text, whole, type Words } from "./kit";
+// And a question asked of what a tool reads (plan 3.2 §7.4): the tool reads it whole and hands it,
+// with the question, to a reader, whose answer the caller is given in place of the text.
+import type { JsonObject, JsonValue, ReaderSource, ToolCtx } from "../contract";
+import type { LoopToolResult } from "../loop/types";
+import { answer, text, whole, type Words } from "./kit";
 
 /** How much is asked for. */
 export type How = "gist" | "part" | "whole";
@@ -16,6 +19,28 @@ export const PULL_PROPERTIES = {
   start: { type: "integer", minimum: 1 },
   end: { type: "integer", minimum: 1 },
 } as const satisfies Readonly<Record<string, JsonObject>>;
+
+/** The argument a reading tool takes for a question a reader answers about what it reads, declared beside its own. */
+export const QUESTION_PROPERTY = { question: { type: "string" } } as const satisfies Readonly<Record<string, JsonObject>>;
+
+/** The question a call asks of what it reads, where it asks one. */
+export function questionOf(given: Readonly<Record<string, JsonValue>>): string | undefined {
+  const question = text(given, "question");
+  return question !== undefined && question.trim() !== "" ? question : undefined;
+}
+
+/**
+ * A reading tool's answer to a call that asks a question: what it read, whole and each text under
+ * its name, goes to a reader with the question, and what the reader answers comes back in its
+ * place, ended by `lines` (what of the call the tool could not read). Where the caller can ask no
+ * reader (it is one itself), the line of the tool answers' file that says so (`question_none`).
+ */
+export async function readerAnswer(ctx: ToolCtx, words: Words, tool: string, question: string, sources: readonly ReaderSource[], lines: readonly (string | undefined)[] = []): Promise<LoopToolResult> {
+  if (ctx.reader === undefined) return answer(words("question_none", { tool }), true);
+  const answered = await ctx.reader(question, sources);
+  const reports = [...(answered.reports ?? []), ...lines.filter((line): line is string => line !== undefined && line !== "")];
+  return { ...answered, ...(reports.length > 0 ? { reports } : {}) };
+}
 
 /** What a call asks for: how much (absent: none named), and a part's lines, counted from 1, the last included. */
 export interface Pull {

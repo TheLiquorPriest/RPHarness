@@ -298,6 +298,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
       ...(options.compaction !== undefined ? { compaction: options.compaction } : {}),
       runnerOf: (agent) => (leadRunner?.agent.id === agent.id ? leadRunner : undefined),
       receiptTokens: () => settings.taskReceiptTokens,
+      reader: () => settings.reader ?? undefined,
     });
     const own = new Map<string, ToolText>();
     for (const name of ["file_read", "file_find", "file_write", ...AGENT_TOOLS]) {
@@ -330,6 +331,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
       runEnd: rules.runEnd,
       gate: gateFor(lead, undefined, held.tools),
       operation: "lead",
+      reader: (ctx, question, sources) => team.reader(question, sources, ctx),
     });
     leadRunner = runner;
     const work = runner.start({ messages: [userMessage(message, clock.now())] });

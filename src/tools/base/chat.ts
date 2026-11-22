@@ -8,7 +8,7 @@
 // tool's is.
 import type { ChatMessage, JsonValue } from "../../contract";
 import { answer, argumentsOf, fieldsOf, type OwnTool, text, whole, type Words } from "../kit";
-import { firstLine, gistLine, partLine, partOf, type Pull, PULL_PROPERTIES, pullOf, type PullSizes } from "../pull";
+import { firstLine, gistLine, partLine, partOf, type Pull, PULL_PROPERTIES, pullOf, type PullSizes, QUESTION_PROPERTY, questionOf, readerAnswer } from "../pull";
 import { type BaseToolsDeps, heldLimit, inChat, linesAnswer, noticesOf, shown as kept, wordsOf } from "./deps";
 
 /**
@@ -74,6 +74,7 @@ export function chatRead(deps: BaseToolsDeps): OwnTool {
         last: { type: "integer", minimum: 1 },
         story: { type: "boolean" },
         ...PULL_PROPERTIES,
+        ...QUESTION_PROPERTY,
       },
       [],
       own,
@@ -99,7 +100,11 @@ export function chatRead(deps: BaseToolsDeps): OwnTool {
       // The story alone: the stretch as read, less what the host's story choice leaves out.
       const shown = given["story"] === true ? messages.filter((message) => message.story !== false) : messages;
       const leftOut = messages.length - shown.length;
-      return linesAnswer([words("chat_range", { from: first.index, to: end.index, length, ...(asked.cut ? { most } : {}), ...(leftOut > 0 ? { left_out: leftOut } : {}) }), ...shown.map((message) => laid(words, notices, message, pull, deps.sizes))], "\n\n");
+      const range = words("chat_range", { from: first.index, to: end.index, length, ...(asked.cut ? { most } : {}), ...(leftOut > 0 ? { left_out: leftOut } : {}) });
+      // Asked a question, a reader reads the stretch whole and answers it; the line that says which stretch it was ends the answer.
+      const question = questionOf(given);
+      if (question !== undefined) return readerAnswer(ctx, notices, "chat_read", question, [{ name: `chat:${first.index}-${end.index}`, text: kept(shown.map((message) => laid(words, notices, message, {}, deps.sizes))).join("\n\n") }], [range]);
+      return linesAnswer([range, ...shown.map((message) => laid(words, notices, message, pull, deps.sizes))], "\n\n");
     },
   };
 }

@@ -470,6 +470,7 @@ export class Turn {
       // A fork of the lead starts from the lead's own work; a sub-agent's, the team keeps.
       runnerOf: (agent) => (agent.id === this.#lead.id ? this.#leadRunner : undefined),
       receiptTokens: () => this.#settings.taskReceiptTokens,
+      reader: () => this.#settings.reader ?? undefined,
     });
     this.#team = team;
     const registry = new Registry(this.#ownTools(texts, team, guidance), await env.tools.all(scope), await this.#c.external.tools(guidance, settings, this.#words));
@@ -753,6 +754,7 @@ export class Turn {
       // His run-end hooks, once a stretch, at the moment its work would end.
       atRunEnd: () => hooks.atRunEnd(scope, { agent: this.#lead }),
       operation: "lead",
+      reader: (ctx, question, sources) => team.reader(question, sources, ctx),
       // Its requests by part: the prompt by the kinds of its slices, the briefing by the host's blocks, each item given by name; a message its window changed by what it still holds.
       describe: windowed(leadWindow, partsOf({ prompt: { at: promptAt, turn: this.#prompt }, briefing: req.briefing, given: givenFound })),
     };
@@ -1306,6 +1308,7 @@ export class Turn {
       ...this.#keeper(ref),
       ...(this.#hooks !== undefined ? { atRunEnd: () => this.#hooks?.atRunEnd(this.scope, { agent: ref, parent }) ?? Promise.resolve(undefined) } : {}),
       operation: "writer",
+      reader: async (ctx, question, sources) => (await this.#team?.reader(question, sources, ctx)) ?? { content: [] },
       describe: partsOf({ prompt: { at: promptAt, turn: this.#prompt }, given: givenFound }),
       ...(window !== undefined ? { point: window.point() } : {}),
     });

@@ -4,7 +4,7 @@
 // agent may write when a write is refused.
 import type { FileOp, FileQuery, FileRead, FilesPort, FindStopped, Found, Refused, RunScope, Written } from "../contract";
 import { answer, argumentsOf, fieldsOf, type OwnTool, text, type ToolText, whole, type Words } from "./kit";
-import { firstLine, gistLine, partLine, partOf, PULL_PROPERTIES, pullOf, type PullSizes, tokensOf } from "./pull";
+import { firstLine, gistLine, partLine, partOf, PULL_PROPERTIES, pullOf, type PullSizes, QUESTION_PROPERTY, questionOf, readerAnswer, tokensOf } from "./pull";
 
 /** What the file tools are made with. */
 export interface FileToolsDeps {
@@ -31,18 +31,21 @@ export function fileRead(deps: FileToolsDeps): OwnTool {
     family: "files",
     tier: "read",
     description: own?.description ?? "",
-    parameters: argumentsOf({ path: { type: "string" }, start: { type: "integer", minimum: 1 }, end: { type: "integer", minimum: 1 }, how: PULL_PROPERTIES.how }, ["path"], own),
+    parameters: argumentsOf({ path: { type: "string" }, start: { type: "integer", minimum: 1 }, end: { type: "integer", minimum: 1 }, how: PULL_PROPERTIES.how, ...QUESTION_PROPERTY }, ["path"], own),
     async run(args, ctx) {
       const given = fieldsOf(args);
       const path = text(given, "path") ?? "";
       const { how, start, end } = pullOf(given);
-      // The whole and the gist are read from the first line; lines are asked of the port where the call names any.
-      const range = how === "whole" || how === "gist" || (start === undefined && end === undefined) ? undefined : { start: start ?? 1, ...(end !== undefined ? { end } : {}) };
+      const question = questionOf(given);
+      // The whole and the gist are read from the first line; lines are asked of the port where the call names any. Asked a question, what is read is the file, or the lines the call names.
+      const range = (question === undefined && (how === "whole" || how === "gist")) || (start === undefined && end === undefined) ? undefined : { start: start ?? 1, ...(end !== undefined ? { end } : {}) };
       const read = await deps.files.read(ctx.scope, path, range);
       if (read.status === "refused") return refusal(deps.words, read);
       if (read.status === "missing") return answer(deps.words(read.folder === true ? "folder" : "missing", { path: read.path }), true);
       // Nothing came back: the file is empty, or the lines asked for are past its end.
       if (read.text === "") return answer(read.lines === 0 ? deps.words("empty", { path: read.path }) : deps.words("past_end", { path: read.path, lines: read.lines }));
+      // Asked a question, a reader reads what was read, under the file's path, and answers it.
+      if (question !== undefined) return readerAnswer(ctx, deps.words, "file_read", question, [{ name: read.path, text: read.text }]);
       // Asked for no way of reading, it answers as it always did: the text, as it is in the file.
       let shown = read.text;
       let note: string | undefined;

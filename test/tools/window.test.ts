@@ -246,3 +246,56 @@ test("the session's compaction still works after a thing was let go: the earlier
   expect(s.trace.of("compacted").map((record) => record.event.of)).toEqual(["turns"]);
   expect(s.trace.of("window").map((record) => record.event.items.map((item) => item.id))).toEqual([["briefing:world"]]);
 });
+
+test("a fork's own window holds its brief and its own calls only: it neither lists nor lets go of its caller's results or work, and its caller's request stays as it was", async () => {
+  const given = "given:file:persistent-workspace/notes.md";
+  const s = (open = await stage({
+    files: { ".agents/chief.md": chief("tide_table, task, window"), [NOTES]: NOTE },
+    tools: TOOLS,
+    answers: [
+      call("tide_table", "c1"),
+      call("task", "t1", { pieces: [{ brief: "Fixture: read the tides once more.", fork: true, attach: ["file:persistent-workspace/notes.md"] }] }),
+      // The fork: it lists its window, asks to let its caller's result and work go, reads the tides itself, and lets go of its own result and of what its brief gave it.
+      call("window", "f1"),
+      call("window", "f2", { let_go: [{ name: "call:c1" }, { name: "work:c1..c1" }] }),
+      call("tide_table", "f3"),
+      call("window", "f4"),
+      call("window", "f5", { let_go: [{ name: given }, { name: "call:f3" }] }),
+      { pieces: [{ text: "High water at six." }] },
+      reply,
+    ],
+  }));
+
+  const outcome = await played(s, request("t1", { lead: "chief", prompt: LORE_PROMPT }));
+
+  expect(outcome.status).toBe("released");
+  const requests = s.model.requests;
+  expect(requests).toHaveLength(9);
+  // The caller's last request, the fork's six, and the caller's next.
+  const [, callers, , second, third, , fifth, sixth, after] = requests;
+  // Its window holds what its brief gave it and nothing of its caller's: not the result of the caller's call, nor the call that started it.
+  expect(answerTo(second!, "f1")).toMatch(/^Your window as of your last request, \d+ tokens with your opening instructions and tools, holds 1 things:\ngiven:file:persistent-workspace\/notes\.md: an item given by name, \d+ tokens, age 1, carried\.$/);
+  const asked = answerTo(third!, "f2");
+  expect(asked).toContain("call:c1 is not in your window as of your last request");
+  expect(asked).toContain("work:c1..c1 is not in your window as of your last request");
+  // Its own calls are its window's: listed, and let go, as what its brief gave it is.
+  const listed = answerTo(fifth!, "f4");
+  expect(listed).toMatch(/\ncall:f3: the result of tide_table, \d+ tokens, age 1, carried\./);
+  expect(listed).not.toContain("call:c1");
+  expect(listed).not.toContain("call:t1");
+  expect(answerTo(sixth!, "f5")).toMatch(/\ncall:f3 is let go from your next call: its \d+ tokens become a line of \d+\./);
+  expect(answerTo(sixth!, "f3")).toMatch(/^\[Let go: call:f3, \d+ tokens, the result of tide_table\. /);
+  expect(all(fifth!)).toContain(NOTE);
+  expect(all(sixth!)).not.toContain(NOTE);
+  expect(all(sixth!)).toContain(`[Let go: ${given}, `);
+  // What it started from stands in every request of its own as its caller last sent it, byte for byte.
+  for (const request of [second!, third!, fifth!, sixth!]) {
+    expect(JSON.stringify(request.messages.slice(0, callers!.messages.length))).toBe(JSON.stringify(callers!.messages));
+    expect(answerTo(request, "c1")).toBe(TIDES);
+  }
+  expect(answerTo(after!, "c1")).toBe(TIDES);
+  expect(s.trace.of("window").map((record) => [record.agent?.parent, record.event.action, record.event.items.map((item) => item.id)])).toEqual([
+    [s.trace.of("agent_started").find((record) => record.event.operation === "lead")!.agent!.id, "let_go", [given]],
+    [s.trace.of("agent_started").find((record) => record.event.operation === "lead")!.agent!.id, "let_go", ["call:f3"]],
+  ]);
+});

@@ -4,7 +4,8 @@
 // entry, a section of the briefing, an item given by name, what the session carries); the results
 // of its own calls are found in its work as they come (`call:<callId>`); a stretch of its own work is
 // named by the calls it runs between (`work:<callId>..<callId>`). Its opening block and its tools
-// are never among them.
+// are never among them, and neither is what it started from where that is another's work: a fork's
+// window holds its brief and its own calls, and nothing of its caller's that stands before them.
 //
 // A change is asked for in a tool call and put in place at the agent's next request, through the
 // run's point before it, every change asked since in one step, one after another on the request as
@@ -158,6 +159,8 @@ interface Home {
   part: RequestPartKind;
   partName?: string;
   things: Thing[];
+  /** A message of the window's own making: a handoff's fresh window, or what brings a thing back after the work. Its builder placed every other. */
+  made?: true;
 }
 
 interface Place {
@@ -372,6 +375,38 @@ export class Window {
     return (thing.places ?? []).filter((place) => place.home === home).flatMap((place) => place.ranges);
   }
 
+  /**
+   * Where the agent's own work begins in `work`: after the last message its builder placed that
+   * stands there. A fork starts from its caller's work with its own brief after it, so its caller's
+   * calls are none of its own; every other agent's brief stands in its run's fixed context, and all
+   * of its work is its own.
+   */
+  #ownFrom(work: readonly AgentMessage[]): number {
+    let from = 0;
+    for (const home of this.#homes) {
+      if (home.made === true) continue;
+      const at = work.indexOf(home.current);
+      if (at >= from) from = at + 1;
+    }
+    return from;
+  }
+
+  /**
+   * Where a stretch named by its two calls lies in `work`, whole groups of calls: from the message
+   * that makes its first call up to, and not with, what follows the last result of its last. It is
+   * looked for in the agent's own work alone. `reversed` where its last call comes before its
+   * first; undefined where the agent's own work holds no such calls.
+   */
+  #span(work: readonly AgentMessage[], first: string, last: string): [number, number] | "reversed" | undefined {
+    const own = this.#ownFrom(work);
+    const mine = own === 0 ? work : work.slice(own);
+    const from = groupOf(mine, first);
+    const to = groupOf(mine, last);
+    if (from === undefined || to === undefined) return undefined;
+    if (to[0] < from[0]) return "reversed";
+    return [own + from[0], own + Math.max(from[1], to[1]) + 1];
+  }
+
   /** The run's point before each request: the window's changes first, then the run's own point (`inner`, compaction) on the request as they leave it. */
   point(inner?: RequestPoint): RequestPoint {
     this.#inner = inner;
@@ -425,10 +460,16 @@ export class Window {
     return queued.flatMap((change) => this.#put(change, scene, words, calls));
   }
 
-  /** The results in the request that are not yet things of the window, each from the call before this request on; a result's text is its parts of text one under another (its answer, then each report), as its size is counted. */
+  /**
+   * The results in the agent's own work that are not yet things of the window, each from the call
+   * before this request on; a result's text is its parts of text one under another (its answer, then
+   * each report), as its size is counted. What the agent started from is not its own: a fork's
+   * window holds none of its caller's results.
+   */
   #seen(request: PendingRequest): void {
     this.#last = request;
-    for (const message of request.messages.slice(request.context.to)) {
+    const work = request.messages.slice(request.context.to);
+    for (const message of work.slice(this.#ownFrom(work))) {
       if (message.role !== "toolResult") continue;
       const name = `call:${message.toolCallId}`;
       if (this.#things.has(name)) continue;
@@ -521,10 +562,8 @@ export class Window {
     const stretch = stretchOf(name);
     const work = this.#last?.messages.slice(this.#last.context.to);
     if (stretch === undefined || work === undefined) return undefined;
-    const from = groupOf(work, stretch.first);
-    const to = groupOf(work, stretch.last);
-    if (from === undefined || to === undefined || to[0] < from[0]) return undefined;
-    return stretchText(work.slice(from[0], Math.max(from[1], to[1]) + 1));
+    const span = this.#span(work, stretch.first, stretch.last);
+    return span === undefined || span === "reversed" ? undefined : stretchText(work.slice(span[0], span[1]));
   }
 
   /** The message that holds a thing as itself, where it is carried whole and its builder placed it: what a compaction may make afresh. */
@@ -631,22 +670,17 @@ export class Window {
       const stretch = stretchOf(name);
       const thing = this.#things.get(name);
       if (thing === undefined && stretch !== undefined) {
-        const from = groupOf(work, stretch.first);
-        const to = groupOf(work, stretch.last);
-        if (from === undefined || to === undefined) {
-          changes.push({ op: "let_go", name, ok: false, why: "unknown" });
+        const span = this.#span(work, stretch.first, stretch.last);
+        if (span === undefined || span === "reversed") {
+          changes.push({ op: "let_go", name, ok: false, why: span ?? "unknown" });
           continue;
         }
-        if (to[0] < from[0]) {
-          changes.push({ op: "let_go", name, ok: false, why: "reversed" });
-          continue;
-        }
-        const held = work.slice(from[0], Math.max(from[1], to[1]) + 1);
+        const held = work.slice(span[0], span[1]);
         const tokens = promptTokens(held as Message[], this.#d.ratio);
         const spared = tokens - lineTokens({ name, kind: "work", what: { from: stretch.first, to: stretch.last }, tokens }, note);
         changes.push({ op: "let_go", name, ok: true, tokens, spared, ...(note !== undefined ? { note: true as const } : {}) });
         queued.push({ op: "let_go", name, ...(note !== undefined ? { note } : {}) });
-        if (last !== undefined) firsts.push(last.context.to + from[0]);
+        if (last !== undefined) firsts.push(last.context.to + span[0]);
         pending.add(name);
         continue;
       }
@@ -765,18 +799,17 @@ export class Window {
         return measure(change.note !== undefined ? "note" : "let_go");
       }
       if (thing.work !== undefined) {
-        const from = groupOf(scene.work, thing.work.first);
-        const to = groupOf(scene.work, thing.work.last);
-        if (from === undefined || to === undefined || to[0] < from[0]) {
+        const span = this.#span(scene.work, thing.work.first, thing.work.last);
+        if (span === undefined || span === "reversed") {
           this.#things.delete(thing.name);
           return [];
         }
-        const end = Math.max(from[1], to[1]) + 1;
+        const [start, end] = span;
         thing.state = "let_go";
         if (change.note !== undefined) thing.note = change.note;
-        thing.work.original = scene.work.slice(from[0], end);
+        thing.work.original = scene.work.slice(start, end);
         thing.work.line = madeAs({ role: "user", content: this.#line(words, thing, change.note), timestamp: this.#d.trace.clock.now() } as AgentMessage, "summary");
-        scene.work.splice(from[0], end - from[0], thing.work.line);
+        scene.work.splice(start, end - start, thing.work.line);
         return measure(change.note !== undefined ? "note" : "let_go");
       }
       return [];
@@ -785,7 +818,7 @@ export class Window {
     if (thing.state === "gone") {
       const text = words.kept({ things: [{ name: thing.name, text: thing.text }] }) ?? thing.text;
       const message = madeAs({ role: "user", content: text, timestamp: this.#d.trace.clock.now() } as AgentMessage, "brief");
-      const home: Home = { placed: message, current: message, part: "brief", things: [thing] };
+      const home: Home = { placed: message, current: message, part: "brief", things: [thing], made: true };
       const sought = thing.text.trim();
       const at = sought === "" ? -1 : text.indexOf(sought);
       this.#homes.push(home);
@@ -837,10 +870,9 @@ export class Window {
   #stretch(name: string, scene: Scene, calls: number): Thing | undefined {
     const stretch = stretchOf(name);
     if (stretch === undefined) return undefined;
-    const from = groupOf(scene.work, stretch.first);
-    const to = groupOf(scene.work, stretch.last);
-    if (from === undefined || to === undefined || to[0] < from[0]) return undefined;
-    const held = scene.work.slice(from[0], Math.max(from[1], to[1]) + 1);
+    const span = this.#span(scene.work, stretch.first, stretch.last);
+    if (span === undefined || span === "reversed") return undefined;
+    const held = scene.work.slice(span[0], span[1]);
     const text = stretchText(held);
     const since = this.#things.get(`call:${stretch.first}`)?.since ?? calls;
     const thing: Thing = { name: name.trim(), kind: "work", what: { from: stretch.first, to: stretch.last }, since, text, tokens: promptTokens(held as Message[], this.#d.ratio), state: "carried", work: { first: stretch.first, last: stretch.last, original: held } };
@@ -906,7 +938,7 @@ export class Window {
     const kept = change.keep.flatMap((name) => this.#keptOf(name));
     const text = this.#handoffText(words, change.note, kept);
     const message = madeAs({ role: "user", content: text, timestamp: this.#d.trace.clock.now() } as AgentMessage, "brief");
-    const home: Home = { placed: message, current: message, part: "brief", things: [] };
+    const home: Home = { placed: message, current: message, part: "brief", things: [], made: true };
     for (const thing of this.#things.values()) {
       delete thing.places;
       delete thing.outer;

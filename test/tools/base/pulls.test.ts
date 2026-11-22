@@ -174,6 +174,20 @@ describe("file_read and file_find", () => {
     expect(textOf(await tools().read.run({ path: `${notes}log.md`, how: "gist" }, ctx()))).toBe(`${LINES[0]}\n${worded("pull_no_gist", { tool: "file_read", lines: 30, tokens: tokens(bytes) })}`);
   });
 
+  test("a file's size is counted in characters, as the part shown is, whatever its script: a text of characters that take several bytes each is not counted larger than it is", async () => {
+    // Thirty lines of a script whose every letter takes three bytes: the file's bytes are about three times its characters.
+    const lines = Array.from({ length: 30 }, (_, i) => `${"燈台守は灯芯を整え、時刻を日誌に書く。".repeat(3)}${i + 1}`);
+    const text = `${lines.join("\n")}\n`;
+    expect(await b.host.files.write(SCOPE, `${notes}nisshi.md`, { op: "write", text }, LEAD)).toMatchObject({ status: "written" });
+    // The gist reads the whole: its size is the characters it has.
+    expect(textOf(await tools().read.run({ path: `${notes}nisshi.md`, how: "gist" }, ctx()))).toBe(`${lines[0]}\n${worded("pull_no_gist", { tool: "file_read", lines: 30, tokens: tokens(text.length) })}`);
+    // A part reads its lines alone: the whole's size is worked out from the file's bytes at those lines' rate, and comes to the same count within a token or two.
+    const part = textOf(await tools().read.run({ path: `${notes}nisshi.md`, how: "part", start: 10, end: 12 }, ctx()));
+    const said = /about (\d+) of (\d+) tokens/.exec(part);
+    expect(Number(said?.[1])).toBe(tokens(lines.slice(9, 12).join("\n").length + 1));
+    expect(Math.abs(Number(said?.[2]) - tokens(text.length))).toBeLessThanOrEqual(2);
+  });
+
   test("a listing gives each file with its size", async () => {
     const listed = textOf(await tools().find.run({ by: "list", path: notes }, ctx())).split("\n");
     expect(listed).toContain(worded("hit_file", { path: `${notes}log.md`, bytes, tokens: tokens(bytes) }));

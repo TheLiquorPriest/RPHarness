@@ -408,6 +408,14 @@ export interface RuleRunOptions {
   commandFailed?(agent: AgentRef, rule: { rule: string; path: string }, why: string): void;
   /** Told of a rule whose moment came and whose condition held, but whose command did not run: it waits to be switched on, or is off (`state`). Once in the run for each rule. */
   commandWaiting?(agent: AgentRef, rule: { rule: string; path: string; command: string }, state: "waiting" | "off"): void;
+  /**
+   * Whether `agent` was started by an agent of its own definition: a fork, or an instance it handed
+   * a piece of its work (`task`, `delegate`). Its moments are its caller's work, so no rule of a
+   * moment (`at:`, `every:`) speaks to it: a reminder of what the caller owes fires for the caller.
+   * The rules that watch what is written, what a tool is asked and what it answers hold for it as
+   * for any agent. Absent: no agent is such.
+   */
+  instance?(agent: AgentRef): boolean;
 }
 
 /** What a rule's command answered: yes or no; that it waits for its switch or is off (nothing ran); or why it could not answer. */

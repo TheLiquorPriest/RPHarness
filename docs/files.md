@@ -243,6 +243,12 @@ A header and a body, the text the rule puts in front of an agent. `.rules/exampl
   - `every:` a number of turns, with or without `fact:`.
 - `repeat:` `once per turn` (left out), `once per session`, `after N turns`, `always`.
 
+A rule of a moment or of `every:` speaks to the agent whose moment it is, and not to an agent started
+by one of its own definition: a fork of it, or an instance it handed a piece of its work with `task`
+or `delegate`. Such an agent is its caller's work, so a reminder of what the caller owes fires for
+the caller, at the caller's moments. A rule that watches what is written, or what a tool is asked or
+answers, holds for every agent its `agents:` names, those among them.
+
 The facts a rule can test are RPH's own and the host's; the host's Rules page lists them. A rule's
 text shows a fact by its name (its count), `names`, a group under `by` and the fields the fact
 declares; inside a block over a list field, a name is first an item's field, which the fact declares

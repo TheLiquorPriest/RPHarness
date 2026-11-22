@@ -43,6 +43,7 @@ piece_stopped: {{#name}}{{name}}: {{/name}}{{agent}} was stopped before it start
 not_allowed: {{agent}} was not started: you may start {{#listed}}{{starts}}{{/listed}}{{^listed}}no agent{{/listed}}.
 fork_other: {{agent}} was not started: a fork is of your own definition, {{definition}}.
 fork_none: {{agent}} was not started as a fork: there is no work of yours for it to start from.
+fork_plays: {{agent}} was not started as a fork: a fork is you at work on a piece, and you play nobody, so it cannot play {{asked}}. Leave fork out to start an agent that plays {{asked}}.
 plays_held: {{agent}} was not started: you play {{plays}}, so what you start plays {{plays}} too, not {{asked}}.
 fork_here: This is the call that started you, a fork of the agent that made it. What follows is your own task.
 fork_elsewhere: This call's answer went to the agent that made it, not to you.

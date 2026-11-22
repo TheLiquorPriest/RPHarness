@@ -49,18 +49,20 @@ export function fileRead(deps: FileToolsDeps): OwnTool {
       // Asked for no way of reading, it answers as it always did: the text, as it is in the file.
       let shown = read.text;
       let note: string | undefined;
+      // The whole file's size in characters, which its tokens are counted by, as a part's are: counted where the whole was read; where only lines of it were, worked out from the file's bytes at the rate of the lines read (a character's bytes differ by script).
+      const chars = range === undefined ? read.text.length : Math.round(read.bytes * (read.text.length / Math.max(1, Buffer.byteLength(read.text, "utf8"))));
       if (how === "gist") {
         // A file has no gist in the record: its first line stands in, where it has more than one.
         const first = firstLine(read.text);
         if (first.lines > 1) {
           shown = first.text;
-          note = gistLine(deps.words, "file_read", false, read.lines, read.bytes, deps.sizes);
+          note = gistLine(deps.words, "file_read", false, read.lines, chars, deps.sizes);
         }
       } else if (how === "part") {
         // With an end named the port gave the lines; with none, as many of the lines read as a part holds.
         const cut = end !== undefined ? undefined : partOf(read.text, {}, deps.sizes);
         const part = cut === undefined ? { text: read.text, from: read.start, to: read.end, lines: read.lines } : { text: cut.text, from: read.start, to: read.start + cut.to - 1, lines: read.lines };
-        note = partLine(deps.words, "file_read", part, read.bytes, deps.sizes);
+        note = partLine(deps.words, "file_read", part, chars, deps.sizes);
         if (note !== undefined && cut !== undefined) shown = cut.text;
       }
       return { content: [{ type: "text", text: note === undefined ? shown : `${shown.endsWith("\n") ? shown : `${shown}\n`}${note}` }] };

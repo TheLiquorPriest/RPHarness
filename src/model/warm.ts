@@ -24,6 +24,8 @@ export interface WarmDeps {
 export interface Warmable {
   /** The agent session the request belongs to, as the provider's cache knows it (`sessionKey`). */
   session: string;
+  /** The agent whose request it is, where several send under one session (a fork sends under its caller's); absent: the session's one. */
+  by?: string;
   /** How soon the first of what it asked to keep lapses, in milliseconds from now. */
   soonest: number;
   /** How long before that the read is made, in milliseconds; absent: pi-ai's own rule. */
@@ -39,9 +41,9 @@ export interface Warmable {
   heard(event: LayerEvent): void;
 }
 
-/** What is set for a session: the read due for its last request, and the reads under way. */
+/** What is set for a session: the read due for the last request of each agent that sends under it, and the reads under way. */
 interface Held {
-  due?: unknown;
+  due: Map<string, unknown>;
   reading: Set<AbortController>;
 }
 
@@ -56,11 +58,17 @@ export class Warmer {
     this.#d = deps;
   }
 
-  /** A request of a session went out: the read due for the one before it is let go, and one is set for this. */
+  /**
+   * A request of a session went out: the read due for its agent's request before it is let go, and one is set for this. A request of
+   * another agent under the same session (a fork's, under its caller's) leaves that read as it is: its caller still waits, and its
+   * own last request is still the one its next call reads.
+   */
   sent(request: Warmable): void {
-    const held = this.#held.get(request.session) ?? { reading: new Set() };
-    if (held.due !== undefined) this.#d.clearTimeout(held.due);
-    delete held.due;
+    const held = this.#held.get(request.session) ?? { due: new Map<string, unknown>(), reading: new Set<AbortController>() };
+    const by = request.by ?? "";
+    const was = held.due.get(by);
+    if (was !== undefined) this.#d.clearTimeout(was);
+    held.due.delete(by);
     this.#held.set(request.session, held);
     if (!isCacheWarmingReplayable(request.model, request.options)) {
       if (!this.#told.has(request.session)) {
@@ -71,10 +79,11 @@ export class Warmer {
     }
     const after = request.margin !== undefined ? request.soonest - request.margin : getCacheWarmingDelayMs(request.soonest);
     if (after === undefined || after <= 0) return;
-    held.due = this.#d.setTimeout(() => {
-      delete held.due;
+    const due = this.#d.setTimeout(() => {
+      if (held.due.get(by) === due) held.due.delete(by);
       void this.#read(request, held, after);
     }, after);
+    held.due.set(by, due);
   }
 
   async #read(request: Warmable, held: Held, after: number): Promise<void> {
@@ -97,11 +106,11 @@ export class Warmer {
     }
   }
 
-  /** A session ended: the read due for it is let go, and each under way is stopped. */
+  /** A session ended: each read due for it is let go, and each under way is stopped. */
   ended(session: string): void {
     const held = this.#held.get(session);
     if (held !== undefined) {
-      if (held.due !== undefined) this.#d.clearTimeout(held.due);
+      for (const due of held.due.values()) this.#d.clearTimeout(due);
       for (const stop of held.reading) stop.abort();
       this.#held.delete(session);
     }

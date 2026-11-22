@@ -120,3 +120,18 @@ test("an answer its own tool kept names that file, where it is carried and where
   const own = await s.host.files.find(SCOPE, { by: "glob", pattern: "**/cache/results/*" });
   expect(own.status === "found" ? own.hits.map((hit) => hit.path) : own.status).toEqual([]);
 });
+
+test("a long answer no file holds is carried whole: nothing is cut with nowhere to read the rest", async () => {
+  const s = (open = await stage({
+    drafted: true,
+    // A tool that writes: its answer is saved in no file, and it names none of its own.
+    tools: { world_apply: { tier: "write", lane: "engine", description: "Fixture: records, and says at length what it recorded.", run: async () => said(LONG) } },
+    answers: [{ pieces: [{ call: "world_apply", args: {} }] }, { pieces: [{ text: "<reply>Reply one.</reply>" }] }, { pieces: [{ text: "<reply>Reply two.</reply>" }] }],
+  }));
+  expect((await s.turn(request("t1", { carry: "continuing" }))).outcome.status).toBe("released");
+  expect((await s.turn(request("t2", { carry: "continuing", parent: "t1" }))).outcome.status).toBe("released");
+
+  const second = carried(s.model.requests[2]);
+  expect(second).toContain(LONG);
+  expect(cutOf(second)).toBeUndefined();
+});

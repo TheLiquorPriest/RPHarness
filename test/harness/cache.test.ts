@@ -28,7 +28,7 @@ const LATER: PromptMessage[] = [
   { role: "user", content: "I ask how long the oil will last." },
 ];
 
-test("a session's second turn tells the layer the last whole messages its prompt shares with the first's, the last first, and that the chat is in play when it began within the long lifetime of the first", async () => {
+test("a session's second turn tells the layer every whole message its prompt shares with the first's, the last first, and that the chat is in play when it began within the long lifetime of the first", async () => {
   const s = (open = await stage({ files: { ".agents/lead.md": LEAD }, answers: [REPLY, REPLY, REPLY], cacheLong: HOUR }));
   expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
   // Its first turn shares nothing with a turn before, and no turn came before it.
@@ -36,10 +36,16 @@ test("a session's second turn tells the layer the last whole messages its prompt
 
   s.clock.advance(HOUR - 1);
   expect((await s.turn(request("t2", { lead: "lead", parent: "t1", prompt: LATER }))).outcome.status).toBe("released");
-  // The prompts are the same up to the note at depth, which the new exchange moved: the mark goes by the message before it, then the ones before that.
+  // The prompts are the same up to the note at depth, which the new exchange moved: the mark goes by the message before it, then by each one before that, as far back as the request holds one as it is.
   expect(s.model.requests[1]?.options.cache).toEqual({
     inPlay: true,
-    front: ["Wren is already up there, polishing the brass.", "I climb the stairs to the lamp room.", "The lamp turns above you; the sea is loud tonight."],
+    front: [
+      "Wren is already up there, polishing the brass.",
+      "I climb the stairs to the lamp room.",
+      "The lamp turns above you; the sea is loud tonight.",
+      "Fixture card: Wren Hale keeps the lighthouse on Gannet Rock.",
+      "Fixture preset: write in the second person, present tense, two paragraphs at most.",
+    ],
   });
 
   // Past the long lifetime of the turn before, the chat is not in play; what its prompt shares is told all the same.

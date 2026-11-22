@@ -970,8 +970,8 @@ export class AgentRunner {
         },
         // The run makes a failed call again itself, each try a call of its own (`#retry`).
         ...(this.#o.terms.retry !== undefined ? { retries: 0 } : {}),
-        // A warm read of this request is made only while this stretch of the agent's work is still under way.
-        cache: { ...this.#o.cache?.(), working: () => this.#stint === stint && stint.halt === undefined },
+        // A warm read of this request is made only while this stretch of the agent's work is still under way; it is this agent's own, whoever else sends under its session.
+        cache: { ...this.#o.cache?.(), working: () => this.#stint === stint && stint.halt === undefined, by: this.agent.id },
       };
       source = Promise.resolve(this.#o.streamFn(model, context, layered));
     } catch (error) {
@@ -1721,14 +1721,17 @@ export class AgentRunner {
    * A warm read of this agent's last request was made (plan 3.2 §5.1): traced as work of its own
    * under a handle of its own (`<agent>-warm`, its parent this agent), one call for each read, with
    * the operation `warm`, so that what keeping the cache warm used is counted apart from the agent's
-   * own calls and none of its own records is touched; and counted against the run's limits as any
-   * call is. Its four records go out together, when the read has ended.
+   * own calls and none of its own records is touched. What it sent and wrote counts against the
+   * run's limits on tokens as any call's does; it is no call of the agent's own work, so a limit on
+   * the agent's calls is not spent on it. Its four records go out together, when the read has ended.
    */
   #warmed(stint: Stint, event: Extract<LayerEvent, { kind: "warm" }>): void {
     const ref: AgentRef = { ...this.agent, id: `${this.agent.id}-warm`, parent: this.agent.id };
     this.#warms += 1;
-    const usage: Usage = { ...emptyUsage(), calls: 1, ...event.usage };
-    this.#budget.count(usage);
+    // The provider's own counts, kept as a call's are (`usageOf`): what was sent holds what the cache answered and kept of it.
+    const { input, cacheRead, cacheWrite, output } = event.usage;
+    const usage: Usage = { ...emptyUsage(), calls: 1, input: input + cacheRead + cacheWrite, cacheRead, cacheWrite, output };
+    this.#budget.count({ ...usage, calls: 0 });
     const tell = (record: TraceEvent): void => this.#o.trace.event(ref, stint.parent, record);
     tell({ kind: "agent_started", definition: this.agent.definition, connection: this.#o.connection, model: event.model, session: this.#o.session, given: [], operation: "warm" });
     tell({ kind: "call_started", call: this.#warms, connection: this.#o.connection, model: event.model, messages: 0, tools: this.#tools.size, sinceLast: event.after });

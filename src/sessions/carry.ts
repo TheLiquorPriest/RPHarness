@@ -99,8 +99,9 @@ function headOf(text: string, most: number): string {
 
 /**
  * A turn's intent records and calls, in order, each call with what came back on the path: the
- * answer whole, or its head where it is longer than a session carries (`cut`: how much is shown of
- * how much, and the file that holds the whole where one does). A failed call's answer is whole.
+ * answer whole, or its head where it is longer than a session carries and a file holds it whole
+ * (`cut`: how much is shown of how much, and that file). An answer no file holds is carried whole,
+ * so that nothing is cut with nowhere to read the rest; so is a failed call's.
  */
 function itemsOf(turn: PathTurn, carried: CarriedResults | undefined): JsonObject[] {
   const results = new Map<string, ResultEntry>();
@@ -113,9 +114,9 @@ function itemsOf(turn: PathTurn, carried: CarriedResults | undefined): JsonObjec
     const result = results.get(entry.callId);
     if (result !== undefined) {
       const text = result.text.trimEnd();
-      const shown = most === undefined || result.error === true ? text : headOf(text, most).trimEnd();
+      const shown = most === undefined || result.error === true || result.file === undefined ? text : headOf(text, most).trimEnd();
       call["result"] = shown;
-      if (shown.length < text.length) call["cut"] = { shown: shown.length, length: text.length, ...(result.file !== undefined ? { file: result.file } : {}) };
+      if (shown.length < text.length && result.file !== undefined) call["cut"] = { shown: shown.length, length: text.length, file: result.file };
     }
     if (result?.error === true) call["error"] = true;
     if (result?.reports !== undefined) call["reports"] = result.reports;

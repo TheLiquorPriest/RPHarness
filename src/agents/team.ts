@@ -354,6 +354,8 @@ export class Team implements TeamWork {
   readonly #d: TeamDeps;
   /** Every sub-agent started this turn, by its handle. */
   readonly #members = new Map<string, Member>();
+  /** The definition of every agent this team made, by its handle: a job's first agent among them, and those whose work has ended. */
+  readonly #definitions = new Map<string, string>();
   /** How many of each definition were started, for their handles: the session's count where the turn gives it. */
   readonly #numbers: Map<string, number>;
   #started = 0;
@@ -574,13 +576,16 @@ export class Team implements TeamWork {
 
   /**
    * Why a piece of a `task` is not started, in the file's words: its caller's definition does not
-   * allow its profile (`starts:`), it is a fork of another profile, it names whom it plays where its
-   * caller plays someone else, or the run has started as many agents as the user allows (the trace
-   * says which limit). Undefined where it is started.
+   * allow its profile (`starts:`), it is a fork of another profile, it is a fork that names whom it
+   * plays where its caller plays nobody (a fork is its caller at work on a piece, and plays whom its
+   * caller plays), it names whom it plays where its caller plays someone else, or the run has
+   * started as many agents as the user allows (the trace says which limit). Undefined where it is
+   * started.
    */
   #refusal(ctx: ToolCtx, starts: readonly string[] | undefined, agent: string, piece: TaskPiece, agents: number | undefined, per: "job" | "turn", words: Words): string | undefined {
     if (starts !== undefined && !starts.includes(agent)) return words("not_allowed", { agent, starts: [...starts], ...(starts.length > 0 ? { listed: true } : {}) }) ?? "";
     if (piece.fork === true && agent !== ctx.agent.definition) return words("fork_other", { agent, definition: ctx.agent.definition }) ?? "";
+    if (piece.fork === true && piece.plays !== undefined && ctx.agent.plays === undefined) return words("fork_plays", { agent, asked: piece.plays }) ?? "";
     if (ctx.agent.plays !== undefined && piece.plays !== undefined && piece.plays !== ctx.agent.plays) return words("plays_held", { agent, plays: ctx.agent.plays, asked: piece.plays }) ?? "";
     if (agents !== undefined && this.#started >= agents) {
       this.#d.trace.event(ctx.agent, this.#members.get(ctx.agent.id)?.parent, { kind: "limit", hit: { limit: "agents", per, max: agents, value: this.#started } });
@@ -673,6 +678,7 @@ export class Team implements TeamWork {
     const number = (this.#numbers.get(definition.name) ?? 0) + 1;
     this.#numbers.set(definition.name, number);
     const ref: AgentRef = { id: `${definition.name}-${number}`, definition: definition.name, ...(origin.agent !== undefined ? { parent: origin.agent } : {}), ...(d.job !== undefined ? { job: d.job } : {}), ...(call.plays !== undefined ? { plays: call.plays } : {}) };
+    this.#definitions.set(ref.id, definition.name);
     const fields = fieldsOf(ref);
     const held = d.hold(definition.tools);
     const limits = d.limits(definition);
@@ -830,6 +836,9 @@ export class Team implements TeamWork {
     const number = (this.#numbers.get(definition.name) ?? 0) + 1;
     this.#numbers.set(definition.name, number);
     const ref: AgentRef = { id: `${definition.name}-${number}`, definition: definition.name, parent: ctx.agent.id, ...(d.job !== undefined ? { job: d.job } : {}), ...(ctx.agent.plays !== undefined ? { plays: ctx.agent.plays } : {}) };
+    this.#definitions.set(ref.id, definition.name);
+    // Its count of messages after its first answer is its definition's as the user's settings have it, as an instance's is.
+    const limits = d.limits(definition);
     const fields = fieldsOf(ref);
     // It holds everything its caller held; what the piece attaches is handed beside its brief.
     const wanted: Wanted[] = start.attach.map((name) => ({ ref: name, from: "delegate" as const }));
@@ -888,7 +897,7 @@ export class Team implements TeamWork {
       session,
       model: model.model,
       start: { messages: [...source.work, ...answered, briefMessage] },
-      ...(definition.limits.messages !== undefined ? { most: definition.limits.messages } : {}),
+      ...(limits?.messages !== undefined ? { most: limits.messages } : {}),
     };
   }
 
@@ -943,7 +952,8 @@ export class Team implements TeamWork {
         agent: one.made.ref.id,
         ...name,
         calls: used.calls,
-        sent: used.input + used.cacheRead + used.cacheWrite,
+        // What it sent holds what the provider's cache answered and kept of it (`Usage.input`): counted once.
+        sent: used.input,
         written: used.output,
         ...(kept !== undefined ? { file: kept, from: whole.from, to: whole.to, tokens: tokensOf(whole.text, ratio) } : {}),
         ...(shown.length < whole.text.length ? { cut: true, shown: tokensOf(shown, ratio) } : {}),
@@ -980,7 +990,9 @@ export class Team implements TeamWork {
     const wanted = await this.#wanted(definition, call);
     const slice = d.slice?.bind(d);
     const hands = await this.#hands(ctx.agent);
-    const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: { ...momentOf(call), preview: true }, ...(slice !== undefined ? { slice } : {}), ...(hands !== undefined ? { hands } : {}) }, ref, wanted.list);
+    // A name of the caller's own window is measured as a start hands it over: as the caller's window holds it.
+    const callers = d.windows?.of({ id: ctx.agent.id });
+    const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: { ...momentOf(call), preview: true }, ...(slice !== undefined ? { slice } : {}), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(hands !== undefined ? { hands } : {}) }, ref, wanted.list);
     const ratio = d.terms(definition.name).charsPerToken;
     // Each name once, as a start hands it: one named twice, under whoever named it first.
     const seen = new Set<string>();
@@ -1120,6 +1132,11 @@ export class Team implements TeamWork {
       if (member.runner.working || member.waiting) member.ending = true;
       else this.#finish(member);
     }
+  }
+
+  /** The definition of an agent this team made, by its handle; none for a handle it did not make (the turn's lead is the harness's own). */
+  definitionOf(id: string): string | undefined {
+    return this.#definitions.get(id);
   }
 
   /** The turn's work is over once every agent of it has ended (§13.4): waits for each member's work still going, then ends every member. */

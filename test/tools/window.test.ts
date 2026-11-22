@@ -319,3 +319,34 @@ test("the ledger says of an entry inside a slice of the prompt that is let go th
   expect(listed).toMatch(/\nlore:bell: a lore entry, The drowned bell, \d+ tokens, age 2, inside prompt:message\[2\], which is let go\./);
   expect(listed).not.toMatch(/\nlore:bell: [^\n]*carried/);
 });
+
+test("what a change spares is what the trace's record says where a thing holds another let go already: a slice let go after the entry in it spares what is left of it; brought back, the answer says the entry in it stays let go", async () => {
+  const s = (open = await stage({
+    files: { ".agents/chief.md": chief("window") },
+    answers: [call("window", "w1", { let_go: [{ name: "lore:bell" }] }), call("window", "w2", { let_go: [{ name: "prompt:message[2]" }] }), call("window", "w3", { bring_back: ["prompt:message[2]"] }), reply],
+  }));
+
+  const outcome = await played(s, request("t1", { lead: "chief", prompt: LORE_PROMPT }));
+
+  expect(outcome.status).toBe("released");
+  const requests = s.model.requests;
+  const records = s.trace.of("window");
+  expect(records.map((record) => [record.event.action, record.event.items.map((item) => item.id)])).toEqual([
+    ["let_go", ["lore:bell"]],
+    ["let_go", ["prompt:message[2]"]],
+    ["restore", ["prompt:message[2]"]],
+  ]);
+  const spared = records.map((record) => record.event.sparedTokens);
+  // The slice, the entry's line in it: what it is said to hold and spare is what the record says.
+  const slice = answerTo(requests[2]!, "w2");
+  const [, held, line] = /^prompt:message\[2\] is let go from your next call: its (\d+) tokens become a line of (\d+)\./.exec(slice) ?? [];
+  expect(Number(held) - Number(line)).toBe(spared[1]!);
+  expect(slice).toContain(`From your next call each call is spared ${spared[1]} tokens`);
+  // Brought back, the entry in it is still its line, and the answer says so.
+  const back = answerTo(requests[3]!, "w3");
+  expect(back).toMatch(/^prompt:message\[2\] comes back at your next call, with lore:bell inside it still let go: its line of \d+ tokens becomes its \d+\.\n/);
+  expect(back).toContain(`From your next call each call carries ${-spared[2]!} tokens more`);
+  expect(all(requests[3]!)).toContain("[Let go: lore:bell, ");
+  expect(all(requests[3]!)).not.toContain(LORE);
+  expect(all(requests[3]!)).toContain("Fixture lore:\n");
+});

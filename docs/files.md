@@ -198,14 +198,20 @@ of its calls, and `work:<id>..<id>` a stretch of its own work from one call to t
 stands. A thing let go is one line in its place (`.prompts/window.md`, `line`; with the agent's note,
 `note_line`); a lore entry's line also names the `lore_read` call that reads it whole and the line the
 host's index keeps for it (`LoreEntry.gist`). A result's call stays with its line. `bring_back` makes
-a thing whole again; `handoff` goes on in a fresh window, the agent's note and the things it keeps
-laid out by `.prompts/window-kept.md`. What one call asks is put in place at the agent's next request,
-all of it in one step, and the answer says
-what each later call is spared and what the change costs once (`limits.cachedWeight`,
-`limits.cacheWriteWeight`). A trace `window` record tells each change. What is let go is kept whole in
-`cache/window/<session>.json` in the turn's folder (the session's for a run with no turn), so a job
-that goes on after a restart finds it let go still. A rule reads the agent's window by the facts
-`window.tokens` (its whole next request) and `window.resultTokens` (the results of its calls in it).
+a thing whole again, or, where something inside it stays let go, brings it back with that still its
+line, and the answer says which; `handoff` goes on in a fresh window, the agent's note and the things
+it keeps laid out by `.prompts/window-kept.md`. What that layout leaves out of them follows it, whole
+and plain (all of it, with the part switched off), so a handoff keeps what it names whatever the
+layout; a name the window cannot give whole is not kept, and the answer says so. What one call asks
+is put in place at the agent's next request, all of it in one step. Each change is checked and
+measured on the request as the changes before it leave it, and the answer says what it holds of each
+thing, what each later call is spared (the size the trace's `window` record gives) and what the
+change costs once (`limits.cachedWeight`, `limits.cacheWriteWeight`). A trace `window` record tells
+each change. What is let go is kept whole in `cache/window/<session>.json` in the turn's folder (the
+session's for a run with no turn), so a job that goes on after a restart finds it let go still, and
+a handoff it made goes in place of its work up to the call that asked it, what came after standing
+as it stood. A rule reads the agent's window by the facts `window.tokens` (its whole next request)
+and `window.resultTokens` (the results of its calls in it).
 
 ## Instruction files (`<NAME>.md`)
 

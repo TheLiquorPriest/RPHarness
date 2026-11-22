@@ -57,9 +57,9 @@ interface Rig {
 /**
  * The agent over its brief, with `look` and `weather` (each a long result), and `window`, which asks
  * the window what the call's arguments say; `inner` stands for compaction, `kept` for what a window
- * made before kept.
+ * made before kept, `words` for the words other than the fixture's.
  */
-function rig(answers: readonly Answer[], options: { inner?: RequestPoint; kept?: KeptWindow; start?: AgentMessage[]; things?: (brief: AgentMessage) => PlacedThing[] } = {}): Rig {
+function rig(answers: readonly Answer[], options: { inner?: RequestPoint; kept?: KeptWindow; start?: AgentMessage[]; things?: (brief: AgentMessage) => PlacedThing[]; words?: WindowWords } = {}): Rig {
   const clock = new FakeClock();
   const recorder = new TraceRecorder();
   const trace = new RunTrace(recorder, scope, "run-1", clock);
@@ -69,7 +69,8 @@ function rig(answers: readonly Answer[], options: { inner?: RequestPoint; kept?:
     { name: "lore:bell", kind: "lore", what: { title: "The drowned bell" }, places: [{ message: brief, ranges: [at(LORE)] }] },
     { name: "given:map", kind: "given", places: [{ message: brief, ranges: [at(MAP)] }], piece: { part: "given", name: "map" } },
   ];
-  const window = new Window({ agent, trace, ratio: terms.charsPerToken, weights: () => ({ cached: 0.1, write: 1.25 }), words: async () => WORDS, keep: (state) => kept.push(state) }, [{ message: brief, part: "brief" }], things, options.kept);
+  const words = options.words ?? WORDS;
+  const window = new Window({ agent, trace, ratio: terms.charsPerToken, weights: () => ({ cached: 0.1, write: 1.25 }), words: async () => words, keep: (state) => kept.push(state) }, [{ message: brief, part: "brief" }], things, options.kept);
   const asked: Asked[] = [];
   const ledgers: LedgerRow[][] = [];
   const windowTool: LoopTool = {
@@ -180,11 +181,12 @@ test("a thing inside another goes with it, and comes back with it; a change the 
   );
   await r.run;
   const outcomes = r.answers.map((answer) => answer.changes.map((change) => [change.op, change.name, change.ok ? "ok" : change.why]));
+  // Each change is checked on the request as the changes before it in the step leave it: the entry stands inside the brief its call lets go first.
   expect(outcomes).toEqual([
     [
       ["let_go", "given:brief", "ok"],
       ["let_go", "no-such-thing", "unknown"],
-      ["bring_back", "lore:bell", "not_let_go"],
+      ["bring_back", "lore:bell", "inside"],
     ],
     [
       ["let_go", "lore:bell", "inside"],
@@ -199,6 +201,7 @@ test("a thing inside another goes with it, and comes back with it; a change the 
       ["let_go", "work:w3..w1", "reversed"],
     ],
   ]);
+  expect(r.answers[0]!.changes[2]).toMatchObject({ within: "given:brief" });
   expect(r.answers[1]!.changes[0]).toMatchObject({ within: "given:brief" });
   expect(r.answers.map((answer) => answer.queued)).toEqual([true, true, true, false]);
   // The brief is one line while it is let go, the entry inside it with it; brought back, it is whole.
@@ -422,4 +425,142 @@ test("the ledger lists a stretch of work the window holds as text: one kept by a
   expect(back.ledgers[1]!.find((row) => row.name === "work:c1..c1")).toMatchObject({ state: "gone", left: "summary" });
   expect(all(back.requests[5]!)).toContain(TIDES.trim());
   expect(back.ledgers[2]!.find((row) => row.name === "work:c1..c1")).toMatchObject({ kind: "work", state: "carried" });
+});
+
+test("after a restart the handoff the window kept goes in place of the work up to its own call alone: a result that came after it stands as it stood, one let go after it its line, and the ledger and the window's changes find it so", async () => {
+  const note = "The tides are read; the weather is next.";
+  const before = rig([call("look", "c1"), call("window", "w1", { handoff: { note, keep: [] } }), call("weather", "c2"), call("window", "w2", { letGo: [{ name: "call:c2" }] }), done]);
+  await before.run;
+  const kept = before.kept.at(-1)!;
+  expect(kept.handoff).toEqual({ note, keep: [], after: "w1" });
+  expect(kept.things.find((thing) => thing.name === "call:c2")).toMatchObject({ state: "let_go" });
+  // The work as the session's file keeps it: each message as it came, the call that asked the handoff and its answer among them, none of the window's own.
+  const [, second, , fourth, fifth] = before.requests;
+  const [go, looked, tides] = second!.messages.slice(2) as AgentMessage[];
+  const handing = { ...looked!, content: [{ type: "toolCall", id: "w1", name: "window", arguments: { handoff: { note, keep: [] } } }] } as AgentMessage;
+  const handed = { ...tides!, toolCallId: "w1", toolName: "window", content: [{ type: "text", text: "Fixture answer: handed off." }] } as AgentMessage;
+  const work = [go!, looked!, tides!, handing, handed, ...(fourth!.messages.slice(2) as AgentMessage[]), ...(fifth!.messages.slice(-2) as AgentMessage[])];
+  expect(textOf(result({ messages: work as Message[] }, "c2")!)).toBe(WEATHER);
+
+  const after = rig([call("window", "w3"), call("window", "w4", { letGo: [{ name: "call:c2" }] }), done], { kept, start: work });
+  await after.run;
+  const [first] = after.requests;
+  // The fresh window, then the work after the handoff's call: the result that came after it is its line.
+  expect(first!.messages.map((message) => message.role)).toEqual(["system", "user", "assistant", "toolResult", "assistant", "toolResult"]);
+  expect(textOf(first!.messages[1]!)).toBe(`Note: ${note}`);
+  expect(textOf(result(first!, "c2")!)).toMatch(/^\[let go: call:c2, \d+ tokens\]$/);
+  expect(all(first!)).not.toContain(WEATHER);
+  expect(all(first!)).not.toContain(TIDES);
+  expect(after.ledgers[0]!.map((row) => [row.name, row.state, row.left])).toEqual([
+    ["lore:bell", "gone", "handoff"],
+    ["given:map", "gone", "handoff"],
+    ["call:c1", "gone", "handoff"],
+    ["call:w1", "gone", "handoff"],
+    ["call:c2", "let_go", undefined],
+    ["call:w2", "carried", undefined],
+  ]);
+  expect(after.answers[1]!.changes).toEqual([{ op: "let_go", name: "call:c2", ok: false, why: "already" }]);
+  expect(after.recorder.of("window")).toEqual([]);
+});
+
+test("what a change spares, and what a thing comes back as, are what the request holds of it: a thing let go around one let go already spares what is left of it, the size the trace's record gives; brought back, it says what inside it stays a line", async () => {
+  const nested = (brief: AgentMessage): PlacedThing[] => [
+    { name: "given:brief", kind: "given", places: [{ message: brief, ranges: [[0, BRIEF.length]] }] },
+    { name: "lore:bell", kind: "lore", what: { title: "The drowned bell" }, places: [{ message: brief, ranges: [at(LORE)] }] },
+  ];
+  // A call each: the entry, then the brief that holds it, then the brief back.
+  const apart = rig([call("window", "w1", { letGo: [{ name: "lore:bell" }] }), call("window", "w2", { letGo: [{ name: "given:brief" }] }), call("window", "w3", { bringBack: ["given:brief"] }), done], { things: nested });
+  await apart.run;
+  const records = apart.recorder.of("window");
+  expect(records.map((record) => [record.event.action, record.event.items.map((item) => item.id)])).toEqual([
+    ["let_go", ["lore:bell"]],
+    ["let_go", ["given:brief"]],
+    ["restore", ["given:brief"]],
+  ]);
+  const changes = apart.answers.map((answer) => answer.changes[0]!);
+  expect(changes.map((change) => (change.ok ? change.spared : undefined))).toEqual(records.map((record) => record.event.sparedTokens));
+  expect(apart.answers.map((answer) => answer.spared)).toEqual(records.map((record) => record.event.sparedTokens));
+  // The brief as the request held it, the entry's line in it, is less than the brief whole.
+  const whole = apart.ledgers[1]!.find((row) => row.name === "given:brief")!.tokens;
+  const [, letGo, back] = changes;
+  expect(letGo).toMatchObject({ op: "let_go", name: "given:brief", ok: true });
+  expect(letGo!.ok ? letGo!.tokens : whole).toBeLessThan(whole);
+  // Brought back, it is the brief with the entry still its line, and the answer says so.
+  expect(back).toEqual({ op: "bring_back", name: "given:brief", ok: true, tokens: expect.any(Number), spared: records[2]!.event.sparedTokens, still: ["lore:bell"] });
+  const brief = textOf(apart.requests[3]!.messages[1]!);
+  expect(brief).toContain("[let go: lore:bell, ");
+  expect(brief).toContain(MAP);
+  expect(brief).not.toContain(LORE);
+
+  // Both in one call: each spares what the one before it leaves.
+  const together = rig([call("window", "w1", { letGo: [{ name: "lore:bell" }, { name: "given:brief" }] }), done], { things: nested });
+  await together.run;
+  const both = together.recorder.of("window").map((record) => record.event.sparedTokens);
+  expect(together.answers[0]!.changes.map((change) => (change.ok ? change.spared : undefined))).toEqual(both);
+  expect(together.answers[0]!.spared).toBe(both[0]! + both[1]!);
+  expect(textOf(together.requests[1]!.messages[1]!)).toMatch(/^\[let go: given:brief, \d+ tokens\]$/);
+});
+
+test("a handoff keeps only what the window can give whole: a stretch named by calls its work does not hold is said not kept, and the fresh window holds what is", async () => {
+  const note = "The tides are read.";
+  const r = rig([call("look", "c1"), call("window", "w1", { handoff: { note, keep: ["work:nope1..nope2", "call:c1"] } }), call("window", "w2"), done]);
+  await r.run;
+  expect(r.answers[0]!.handoff).toEqual({ keep: ["call:c1"], unknown: ["work:nope1..nope2"] });
+  expect(textOf(r.requests[2]!.messages[1]!)).toBe([`Note: ${note}`, `## call:c1\n\n${TIDES}`].join("\n\n"));
+  expect(r.ledgers[1]!.some((row) => row.name.startsWith("work:"))).toBe(false);
+  expect(r.ledgers[1]!.find((row) => row.name === "call:c1")).toMatchObject({ state: "carried" });
+  expect(r.recorder.of("window").map((record) => record.event.items.map((item) => item.id))).toEqual([["call:c1"]]);
+});
+
+test("a message the window made is none a compaction may make afresh: after a handoff that keeps what the session carries, no message holds it as itself, and a compaction of earlier turns leaves the note and what else is kept", async () => {
+  const carry = (brief: AgentMessage): PlacedThing[] => [{ name: "carry", kind: "carry", places: [{ message: brief, ranges: [[0, BRIEF.length]] }] }];
+  const untouched = rig([done], { things: carry });
+  await untouched.run;
+  expect(untouched.window.carried("carry")).toBe(untouched.brief);
+
+  const note = "Fixture note: what the session carries, kept.";
+  const afresh = { role: "user", content: "Fixture carry, made afresh.", timestamp: 0 } as AgentMessage;
+  let made: Rig | undefined;
+  // As the lead's compaction of earlier turns does: a fresh block in place of the message that holds what the session carries as itself.
+  const inner: RequestPoint = {
+    reserve: 0,
+    resend: 0,
+    check: (request) => {
+      const replaces = made?.window.carried("carry");
+      const at = replaces === undefined ? -1 : request.messages.indexOf(replaces);
+      return request.call === 3 && at >= request.context.from && at < request.context.to ? [{ from: at, to: at + 1, messages: [afresh] }] : undefined;
+    },
+  };
+  made = rig([call("look", "c1"), call("window", "w1", { handoff: { note, keep: ["carry", "call:c1"] } }), done], { things: carry, inner });
+  await made.run;
+  expect(textOf(made.requests[2]!.messages[1]!)).toBe([`Note: ${note}`, `## carry\n\n${BRIEF}`, `## call:c1\n\n${TIDES}`].join("\n\n"));
+  expect(all(made.requests[2]!)).not.toContain("Fixture carry, made afresh.");
+  expect(made.window.carried("carry")).toBeUndefined();
+});
+
+test("a handoff keeps what it names whatever its layout: with none (window-kept.md switched off) the fresh window holds the note and each thing kept, whole and one after another, with no words of the window's own; a layout that leaves a text out has it after what it lays out", async () => {
+  const note = "The tides are read; the weather is next.";
+  const bare: WindowWords = { line: WORDS.line, kept: () => undefined };
+  const r = rig([call("look", "c1"), call("window", "w1", { handoff: { note, keep: ["call:c1"] } }), call("window", "w2", { bringBack: ["lore:bell"] }), call("window", "w3"), done], { words: bare });
+  await r.run;
+  expect(textOf(r.requests[2]!.messages[1]!)).toBe(`${note}\n\n${TIDES.trim()}`);
+  expect(r.answers[0]!.handoff).toEqual({ keep: ["call:c1"], unknown: [] });
+  expect(r.ledgers[1]!.find((row) => row.name === "call:c1")).toMatchObject({ state: "carried" });
+  // A thing brought back after the work is its text alone.
+  expect(textOf(r.requests[3]!.messages.at(-1)!)).toBe(LORE);
+  expect(r.ledgers[2]!.find((row) => row.name === "lore:bell")).toMatchObject({ state: "carried" });
+  expect(r.recorder.of("window").map((record) => [record.event.action, record.event.items.map((item) => item.id)])).toEqual([
+    ["handoff", ["call:c1"]],
+    ["restore", ["lore:bell"]],
+  ]);
+
+  // A layout of names alone: each text follows it.
+  const names: WindowWords = {
+    line: WORDS.line,
+    kept: (fields) => [`Note: ${String(fields["note"])}`, ...(Array.isArray(fields["things"]) ? (fields["things"] as JsonObject[]).map((thing) => `Kept: ${String(thing["name"])}`) : [])].join("\n"),
+  };
+  const named = rig([call("look", "c1"), call("window", "w1", { handoff: { note, keep: ["call:c1"] } }), call("window", "w2"), done], { words: names });
+  await named.run;
+  expect(textOf(named.requests[2]!.messages[1]!)).toBe(`Note: ${note}\nKept: call:c1\n\n${TIDES.trim()}`);
+  expect(named.ledgers[1]!.find((row) => row.name === "call:c1")).toMatchObject({ state: "carried" });
 });

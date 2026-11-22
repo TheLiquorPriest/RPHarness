@@ -48,7 +48,7 @@ function rowFields(row: LedgerRow): JsonObject {
   };
 }
 
-/** What a call's changes come to, as lines: each change, the handoff, and what they spare and cost. */
+/** What a call's changes come to, as lines: each change, the handoff, and what they spare and cost; each line given the fields it says. */
 function said(asked: Asked, words: Words, weights: { cached: number; write: number }): string[] {
   const out: (string | undefined)[] = [];
   for (const change of asked.changes) {
@@ -56,18 +56,18 @@ function said(asked: Asked, words: Words, weights: { cached: number; write: numb
       out.push(words(change.why, { name: change.name, ...(change.within !== undefined ? { within: change.within } : {}) }));
       continue;
     }
-    // What stands in its place while it is let go, in tokens: its size less what each later call is spared by it.
-    const line = change.op === "let_go" ? change.tokens - change.spared : change.tokens + change.spared;
-    if (change.op === "let_go") out.push(words(change.note === true ? "noted" : "let_go", { name: change.name, tokens: change.tokens, line, spared: change.spared }));
-    else out.push(words(change.after === true ? "back_after" : "back", { name: change.name, tokens: change.tokens, line, added: -change.spared }));
+    // What stands in its place while it is let go, in tokens: what the request holds of it less what each later call is spared by it.
+    if (change.op === "let_go") out.push(words(change.note === true ? "noted" : "let_go", { name: change.name, tokens: change.tokens, line: change.tokens - change.spared }));
+    else if (change.after === true) out.push(words("back_after", { name: change.name, added: -change.spared }));
+    else out.push(words("back", { name: change.name, tokens: change.tokens, line: change.tokens + change.spared, ...(change.still !== undefined ? { partly: true, inside: change.still } : {}) }));
   }
   if (asked.handoff !== undefined) {
     out.push(words("handoff", { kept: asked.handoff.keep, ...(asked.handoff.keep.length > 0 ? { keeps: true } : {}) }));
     for (const name of asked.handoff.unknown) out.push(words("handoff_unknown", { name }));
   }
   if (asked.queued) {
-    const fields = { following: asked.following, cost: asked.cost, cached_weight: weights.cached, write_weight: weights.write };
-    out.push(asked.spared >= 0 ? words("spared", { ...fields, spared: asked.spared, saved: asked.saved }) : words("added", { ...fields, added: -asked.spared }));
+    const fields = { following: asked.following, cost: asked.cost, write_weight: weights.write };
+    out.push(asked.spared >= 0 ? words("spared", { ...fields, spared: asked.spared, saved: asked.saved, cached_weight: weights.cached }) : words("added", { ...fields, added: -asked.spared }));
   }
   return out.filter((line): line is string => line !== undefined && line !== "");
 }

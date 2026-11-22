@@ -230,10 +230,14 @@ export class UsageBook implements UsageApi {
   readonly #gauged = new Map<string, string[]>();
   /** Each user's spend, read from the store the first time this process asks. */
   readonly #days = new Map<string, Promise<Day>>();
-  /** What each working agent's calls that ended whole have counted, by run and agent: its work's end counts the rest. */
-  readonly #ended = new Map<string, Usage>();
-  /** What each working agent's calls are for, by run and agent, as its start record names it: its work's end counts in it. */
-  readonly #operations = new Map<string, AgentOperation>();
+  /**
+   * Each working agent's stints, by run and agent, the one under way last: what its calls that ended
+   * whole have counted, and what they are for, as its start record names it. A stint can start inside
+   * another of the same agent (the save before a compaction runs under the agent's own handle while
+   * its work waits) and ends before it: each end counts in its own stint's operation, and the rest
+   * beyond its own calls.
+   */
+  readonly #stints = new Map<string, { ended: Usage; operation?: AgentOperation }[]>();
   /** Writes not yet kept. */
   readonly #writing = new Set<Promise<unknown>>();
 
@@ -264,23 +268,25 @@ export class UsageBook implements UsageApi {
     const working = JSON.stringify([record.run, agent.id]);
     const kind: SpentIn = agent.job !== undefined ? "job" : "turn";
     if (event.kind === "agent_started") {
-      this.#ended.set(working, emptyUsage());
-      if (event.operation !== undefined) this.#operations.set(working, event.operation);
-      else this.#operations.delete(working);
+      const stints = this.#stints.get(working) ?? [];
+      stints.push({ ended: emptyUsage(), ...(event.operation !== undefined ? { operation: event.operation } : {}) });
+      this.#stints.set(working, stints);
       return;
     }
     if (event.kind === "call_ended") {
       const gauge = this.#gauges.get(gaugeKey(record.scope, agent.id));
       // What the call was sent is what the agent's context held.
       if (gauge !== undefined && event.usage.input > 0) gauge.used = event.usage.input;
-      const ended = this.#ended.get(working);
+      const ended = this.#stints.get(working)?.at(-1)?.ended;
       if (ended !== undefined) addUsage(ended, event.usage);
       this.#spend(record.scope.user, { at: record.at, in: kind, usage: event.usage });
       return;
     }
     if (event.kind !== "agent_ended") return;
-    const operation = this.#operations.get(working);
-    this.#operations.delete(working);
+    const stints = this.#stints.get(working);
+    const stint = stints?.pop();
+    if (stints !== undefined && stints.length === 0) this.#stints.delete(working);
+    const operation = stint?.operation;
     if (book !== undefined) {
       addUsage(book.total, event.usage);
       const entry = book.agents.get(agent.id) ?? { agent, usage: emptyUsage() };
@@ -293,8 +299,7 @@ export class UsageBook implements UsageApi {
       }
     }
     // What its work spent beyond the calls that ended whole: a call a stop or a limit cut off.
-    const ended = this.#ended.get(working) ?? emptyUsage();
-    this.#ended.delete(working);
+    const ended = stint?.ended ?? emptyUsage();
     const rest: Usage = {
       calls: Math.max(0, event.usage.calls - ended.calls),
       input: Math.max(0, event.usage.input - ended.input),

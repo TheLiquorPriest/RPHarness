@@ -29,11 +29,17 @@ const LINES_PART = "window";
 /** How kept things are laid out (`.prompts/window-kept.md`). */
 const KEPT_PART = "window-kept";
 
-/** An activated lore entry, as the lead may read it: what finds it in the prompt, and what its line says of it (its title, and the host's index line where it keeps one). */
+/**
+ * An activated lore entry, as the lead may read it: what finds it in the prompt (`carried`, its
+ * text as the host says the prompt carries it, else `text`, its text as read; one with neither is
+ * not looked for), and what its line says of it (its title, and the host's index line where it
+ * keeps one).
+ */
 export interface LoreText {
   id: string;
   title: string;
-  text: string;
+  text?: string;
+  carried?: string;
   gist?: string;
 }
 
@@ -120,7 +126,7 @@ export function leadPlaced(of: LeadPlaced): Placed {
     }
     // Each entry that activated, where its text stands in a message of the prompt.
     for (const entry of prompt.lore) {
-      const sought = entry.text.trim();
+      const sought = (entry.carried ?? entry.text ?? "").trim();
       if (sought === "") continue;
       for (const message of messages.values()) {
         const at = textOf(message).indexOf(sought);

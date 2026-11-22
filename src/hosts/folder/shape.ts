@@ -197,7 +197,8 @@ function activated(where: string, value: unknown): ActivatedLore[] {
     const v = object(where, raw, `activated[${i}]`);
     const how = v.how;
     if (how !== undefined && how !== "constant" && how !== "keyword" && how !== "vector" && how !== "sticky") throw new ShapeError(where, `"activated[${i}].how" must be "constant", "keyword", "vector" or "sticky"`);
-    return { id: text(where, v.id, `activated[${i}].id`), source: text(where, v.source, `activated[${i}].source`), title: text(where, v.title, `activated[${i}].title`), ...(how !== undefined ? { how } : {}) };
+    const carried = optionalText(where, v.carried, `activated[${i}].carried`);
+    return { id: text(where, v.id, `activated[${i}].id`), source: text(where, v.source, `activated[${i}].source`), title: text(where, v.title, `activated[${i}].title`), ...(how !== undefined ? { how } : {}), ...(carried !== undefined ? { carried } : {}) };
   });
 }
 

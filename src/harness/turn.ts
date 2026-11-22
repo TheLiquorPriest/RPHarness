@@ -626,7 +626,8 @@ export class Turn {
     // The lore that activated, as the lead reads it (series 1.2's plan, its section 6.2): each entry's
     // text is kept in the session's cache, after the briefing listed the cache as it stood (one whose
     // text stands there is not written again), and the lead's window names each entry where the
-    // prompt it is given holds its text.
+    // prompt it is given holds its text: as the host says the prompt carries it (`carried`), else as
+    // it is read.
     const activated = this.#prompt?.facts.activated ?? [];
     const read: LoreEntry[] =
       activated.length === 0
@@ -636,7 +637,15 @@ export class Turn {
             return [];
           });
     this.#keepActivated(read);
-    const lore: LoreText[] = promptAt.size === 0 ? [] : read.map((entry) => ({ id: entry.id, title: entry.title, text: entry.text, ...(entry.gist !== undefined ? { gist: entry.gist } : {}) }));
+    const readById = new Map(read.map((entry) => [entry.id, entry] as const));
+    const lore: LoreText[] =
+      promptAt.size === 0
+        ? []
+        : activated.flatMap((entry): LoreText[] => {
+            const whole = readById.get(entry.id);
+            if (whole === undefined && entry.carried === undefined) return [];
+            return [{ id: entry.id, title: whole?.title ?? entry.title, ...(whole !== undefined ? { text: whole.text } : {}), ...(entry.carried !== undefined ? { carried: entry.carried } : {}), ...(whole?.gist !== undefined ? { gist: whole.gist } : {}) }];
+          });
     // The lead's window (series 1.2's plan, its section 7.2): what it holds, by name, each lore entry
     // among it; and what the host asked the turn to start with let go (`letGo`), put in place before
     // its first call.

@@ -36,7 +36,7 @@ import { tokensOf } from "../model/tokens";
 import type { AgentModel, ModelSource, UserChoice } from "../model/source";
 import { answer, type Held, type HeldTool, type Words } from "../tools";
 import { changedText, openingOf, pinsOf } from "../harness/opening";
-import { attach, joined, type Wanted } from "./attachments";
+import { attach, type Hands, joined, type Wanted } from "./attachments";
 import { briefPlaced, windowed, type Windows } from "../harness/window";
 import type { AskCall, ConsentArgument, DelegateCall, DropCall, MessageCall, TaskCall, TaskPiece, TeamWork } from "./tools";
 import type { Hooks } from "../external/hooks";
@@ -204,6 +204,8 @@ interface Origin {
   /** What its calls are for: a sub-agent's work, a piece of a task, a job's, or a reader's answer; and the purpose it was started for, where one is known (the start's `for`; for a job that names none, its kind: the definition it runs as). */
   operation: "sub" | "task" | "job" | "reader";
   purpose?: string;
+  /** Set where the agent whose call starts it plays a character: what that agent may hand on by name (`AttachDeps.hands`). */
+  hands?: Hands;
 }
 
 /** A start as the team makes it: a `delegate` call, or a piece of a `task` call with what every piece is told and the notes file they share, or a reader's, with the texts it is handed as they are. */
@@ -366,6 +368,17 @@ export class Team implements TeamWork {
     this.#numbers = deps.numbers ?? new Map();
   }
 
+  /**
+   * What `agent` may hand on by name in a call of its own, where it plays a character (§9.4): only
+   * what it holds or could read itself, by the tools its definition gives it (`AttachDeps.hands`).
+   * None for an agent that plays nobody, which hands on whatever it names.
+   */
+  async #hands(agent: AgentRef): Promise<Hands | undefined> {
+    if (agent.plays === undefined) return undefined;
+    const tools = new Set((await this.#d.guidance.definition(agent.definition))?.tools ?? []);
+    return { plays: agent.plays, holds: (tool) => tools.has(tool) };
+  }
+
   async delegate(call: DelegateCall, ctx: ToolCtx): Promise<LoopToolResult> {
     const d = this.#d;
     const loaded = await this.#load();
@@ -384,7 +397,8 @@ export class Team implements TeamWork {
     let made: Made | LoopToolResult;
     const parent: ParentCall = { agent: ctx.agent.id, run: ctx.run, call: ctx.callId };
     try {
-      made = await this.#make(call, { agent: ctx.agent.id, parent, operation: "sub", ...(call.for !== undefined ? { purpose: call.for } : {}) }, loaded);
+      const hands = await this.#hands(ctx.agent);
+      made = await this.#make(call, { agent: ctx.agent.id, parent, operation: "sub", ...(call.for !== undefined ? { purpose: call.for } : {}), ...(hands !== undefined ? { hands } : {}) }, loaded);
     } catch (error) {
       this.#started -= 1;
       throw error;
@@ -459,7 +473,8 @@ export class Team implements TeamWork {
           ...(notes !== undefined ? { notes } : {}),
         };
         try {
-          const one = piece.fork === true ? await this.#fork(start, ctx, parent, loaded) : await this.#make(start, { agent: ctx.agent.id, parent, operation: "task", ...(piece.for !== undefined ? { purpose: piece.for } : {}) }, loaded);
+          const hands = await this.#hands(ctx.agent);
+          const one = piece.fork === true ? await this.#fork(start, ctx, parent, loaded) : await this.#make(start, { agent: ctx.agent.id, parent, operation: "task", ...(piece.for !== undefined ? { purpose: piece.for } : {}), ...(hands !== undefined ? { hands } : {}) }, loaded);
           if ("runner" in one) return { piece, agent, made: one };
           this.#started -= 1;
           return { piece, agent, why: resultText(one) };
@@ -633,7 +648,8 @@ export class Team implements TeamWork {
    * is carried on or resumed. Gives it ready to start, or the answer that says why none can be made.
    */
   async first(call: DelegateCall, by: AgentRef | undefined, parent: ParentCall | undefined, session: string): Promise<FirstAgent | LoopToolResult> {
-    const made = await this.#make(call, { ...(by !== undefined ? { agent: by.id } : {}), ...(parent !== undefined ? { parent } : {}), session, operation: "job", purpose: call.for ?? call.agent }, await this.#load());
+    const hands = by === undefined ? undefined : await this.#hands(by);
+    const made = await this.#make(call, { ...(by !== undefined ? { agent: by.id } : {}), ...(parent !== undefined ? { parent } : {}), session, operation: "job", purpose: call.for ?? call.agent, ...(hands !== undefined ? { hands } : {}) }, await this.#load());
     if (!("runner" in made)) return made;
     this.#d.gauge?.(made.ref, made.limits);
     this.#d.session?.(made.ref, "job", parent);
@@ -669,7 +685,7 @@ export class Team implements TeamWork {
     const slice = d.slice?.bind(d);
     // A name of the caller's own window (`call:<id>`, `briefing:<section>`, …) is handed over as the caller's window holds it.
     const callers = origin.agent === undefined ? undefined : d.windows?.of({ id: origin.agent });
-    const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: momentOf(call), ...(slice !== undefined ? { slice } : {}), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}) }, ref, wanted.list);
+    const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: momentOf(call), ...(slice !== undefined ? { slice } : {}), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(origin.hands !== undefined ? { hands: origin.hands } : {}) }, ref, wanted.list);
     // After them, the texts a tool hands a reader as they are.
     const sources = (call.sources ?? []).map(({ name, text }) => ({ name, text }));
     const attachments = [...given.blocks.map((block) => ({ name: block.name, text: block.text })), ...sources];
@@ -742,9 +758,9 @@ export class Team implements TeamWork {
     const runner = new AgentRunner({ ...options, ...(point !== undefined ? { point } : {}) });
     // Its definition's items as given now: a message that continues it gives again only those that changed.
     const again = new Map<string, string | undefined>(wanted.named.map((name) => [name, given.blocks.find((block) => block.name === name)?.text]));
-    // What its caller's answer ends with: a purpose its definition does not have, then each name nobody could give.
+    // What its caller's answer ends with: a purpose its definition does not have, then each name nobody could give, then each its caller could not hand on.
     const unknown = wanted.unknown && call.for !== undefined ? [loaded.words("no_purpose", { ...fields, ...purposeFields(definition, call.for) })] : [];
-    const reports = [...unknown, ...given.missing.map((name) => loaded.words("missing", { ...fields, ref: name }))].filter((line): line is string => line !== undefined);
+    const reports = [...unknown, ...given.missing.map((name) => loaded.words("missing", { ...fields, ref: name })), ...given.withheld.map((name) => loaded.words("withheld", { ...fields, ref: name }))].filter((line): line is string => line !== undefined);
     // Its start record names only what it was handed, each with its size and who chose it.
     // A text handed as it is was chosen by the caller's call, as an item it names is.
     const chosen: Wanted[] = [...wanted.list, ...sources.map((source): Wanted => ({ ref: source.name, from: "delegate" }))];
@@ -819,7 +835,8 @@ export class Team implements TeamWork {
     const wanted: Wanted[] = start.attach.map((name) => ({ ref: name, from: "delegate" as const }));
     const slice = d.slice?.bind(d);
     const callers = d.windows?.of({ id: ctx.agent.id });
-    const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: momentOf(start), ...(slice !== undefined ? { slice } : {}), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}) }, ref, wanted);
+    const hands = await this.#hands(ctx.agent);
+    const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: momentOf(start), ...(slice !== undefined ? { slice } : {}), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(hands !== undefined ? { hands } : {}) }, ref, wanted);
     const attachments = given.blocks.map((block) => ({ name: block.name, text: block.text }));
     const found: NamedText[] = [...attachments];
     const brief = loaded.brief?.render({ ...fields, fork: true, task: start.brief, attachments, ...briefFields(start) }).text ?? joined([start.shared ?? "", start.brief, ...given.blocks.map((block) => block.text)]);
@@ -857,7 +874,7 @@ export class Team implements TeamWork {
     const inner = this.#compactor(ref, model, connection.label, session, options)?.point(model.limits.contextWindow?.tokens);
     const point = agentWindow !== undefined ? agentWindow.point(inner) : inner;
     const runner = new AgentRunner({ ...options, ...(point !== undefined ? { point } : {}) });
-    const reports = given.missing.map((name) => loaded.words("missing", { ...fields, ref: name })).filter((line): line is string => line !== undefined);
+    const reports = [...given.missing.map((name) => loaded.words("missing", { ...fields, ref: name })), ...given.withheld.map((name) => loaded.words("withheld", { ...fields, ref: name }))].filter((line): line is string => line !== undefined);
     return {
       ref,
       runner,
@@ -962,7 +979,8 @@ export class Team implements TeamWork {
     const ref: AgentRef = { id: `${definition.name}-${number}`, definition: definition.name, parent: ctx.agent.id, ...(as === "sub" && d.job !== undefined ? { job: d.job } : {}), ...(call.plays !== undefined ? { plays: call.plays } : {}) };
     const wanted = await this.#wanted(definition, call);
     const slice = d.slice?.bind(d);
-    const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: { ...momentOf(call), preview: true }, ...(slice !== undefined ? { slice } : {}) }, ref, wanted.list);
+    const hands = await this.#hands(ctx.agent);
+    const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: { ...momentOf(call), preview: true }, ...(slice !== undefined ? { slice } : {}), ...(hands !== undefined ? { hands } : {}) }, ref, wanted.list);
     const ratio = d.terms(definition.name).charsPerToken;
     // Each name once, as a start hands it: one named twice, under whoever named it first.
     const seen = new Set<string>();
@@ -974,7 +992,8 @@ export class Team implements TeamWork {
     });
     const tokens = items.reduce((sum, item) => sum + (item.tokens ?? 0), 0);
     const head = words("preview", { agent: definition.name, tokens, ...(call.for !== undefined ? { for: call.for } : {}), ...(wanted.unknown && call.for !== undefined ? { unknown: true, ...purposeFields(definition, call.for) } : {}) });
-    const rows = items.map((item) => (item.tokens === undefined ? words("preview_missing", { ref: item.ref }) : words("preview_item", { ref: item.ref, tokens: item.tokens, [item.from]: true })));
+    const withheld = new Set(given.withheld);
+    const rows = items.map((item) => (withheld.has(item.ref) ? words("preview_withheld", { ref: item.ref }) : item.tokens === undefined ? words("preview_missing", { ref: item.ref }) : words("preview_item", { ref: item.ref, tokens: item.tokens, [item.from]: true })));
     const left = wanted.left.map((ref) => words("preview_left", { ref }));
     const text = [head, ...rows, ...left].filter((line): line is string => line !== undefined && line !== "").join("\n");
     return said(text, { details: { preview: true, agent: definition.name, ...(call.for !== undefined ? { for: call.for } : {}), items, ...(wanted.left.length > 0 ? { left: wanted.left } : {}) } });

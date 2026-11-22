@@ -60,7 +60,16 @@ export const MODELS = worded(
     retryOnOverloaded: { key: "calls.retryOn.overloaded", takes: { type: "yesNo" }, default: true, perConnection: false, levels: SHARED, at: "model.retryOn.overloaded" },
     retryOnServer: { key: "calls.retryOn.server", takes: { type: "yesNo" }, default: true, perConnection: false, levels: SHARED, at: "model.retryOn.server" },
     retryOnOther: { key: "calls.retryOn.other", takes: { type: "yesNo" }, default: true, perConnection: false, levels: SHARED, at: "model.retryOn.other" },
-    cacheRetention: { key: "calls.cacheRetention", takes: { type: "oneOf", values: ["none", "short", "long"] }, default: "short", perConnection: false, levels: SHARED, at: "model.cacheRetention" },
+    // Series 1.2 (its plan's section 5.1): `auto` asks the long lifetime of what turns share while the chat is in play and the short one of the rest; each other value asks one lifetime of everything.
+    cacheRetention: { key: "calls.cacheRetention", takes: { type: "oneOf", values: ["none", "short", "long", "auto"] }, default: "auto", perConnection: false, levels: SHARED, at: "model.cacheRetention" },
+    // A connection's own, by its name or id, over `calls.cacheRetention`; an agent's definition's own stands over both (`agents.ts`).
+    connectionCache: { key: "connections.<connection>.cacheRetention", takes: { type: "oneOf", values: ["none", "short", "long", "auto"] }, default: null, orNone: true, none: "as calls.cacheRetention says", perConnection: true, levels: SHARED, at: "model.cacheRetentions.<connection>" },
+    // A mark at the end of what a turn's request shares with the one the session's previous turn sent: the next turn reads that front, and writes it no more.
+    cacheFront: { key: "calls.cacheFront", takes: { type: "yesNo" }, default: true, perConnection: false, levels: SHARED, at: "model.cacheFront" },
+    // One read of an agent's front, asked for one token, where its cache is about to lapse while it works: one read of it against one write of it.
+    cacheWarm: { key: "calls.cacheWarm", takes: { type: "yesNo" }, default: true, perConnection: false, levels: SHARED, at: "model.cacheWarm" },
+    // None: the model layer's own rule, pi-ai's (at nine tenths of the lifetime, ten seconds before its end at least).
+    cacheWarmMargin: { key: "calls.cacheWarmMarginSeconds", takes: { type: "whole", least: 1 }, default: null, orNone: true, none: "a tenth of the lifetime, ten seconds at least", perConnection: false, levels: SHARED, at: "model.cacheWarmMargin", ms: true },
     // §13.2 "moved as it is": Build 1's 60 minutes, then native tools are tried again.
     toolRefusalMinutes: { key: "calls.toolRefusalMinutes", takes: { type: "whole", least: 0 }, default: 60, perConnection: false, levels: SHARED, at: "model.toolRefusalMinutes" },
     // As native tools are: a thinking level a connection's model refused is passed over for this long, then tried again.

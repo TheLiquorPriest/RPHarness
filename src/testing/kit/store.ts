@@ -150,6 +150,7 @@ function everyKind(agent: AgentRef): { [K in TraceKind]: Extract<TraceEvent, { k
     waiting: { kind: "waiting", for: "tool", callId: "kit-call-1", tool: "kit_tally", ms: 20 },
     connection_stand_in: { kind: "connection_stand_in", named: "kit-gone-connection", used: "kit-connection" },
     effort_lowered: { kind: "effort_lowered", connection: "kit-connection", model: "kit-model", asked: "max", sent: "high" },
+    warm_unmade: { kind: "warm_unmade", why: "unreplayable" },
     tool_started: { kind: "tool_started", callId: "kit-call-1", tool: "kit_tally", args: { numbers: [1, 2] } },
     tool_update: { kind: "tool_update", callId: "kit-call-1", tool: "kit_tally", partial: { content: [{ type: "text", text: "counting" }] } },
     tool_ended: { kind: "tool_ended", callId: "kit-call-1", tool: "kit_tally", result: { content: [{ type: "text", text: "3" }] }, clean: true, endedRun: true, ms: 2 },

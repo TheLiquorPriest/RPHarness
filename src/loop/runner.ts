@@ -34,7 +34,7 @@ import { Agent, runToolCall, type AfterToolCallContext, type AfterToolCallResult
 import { contentText, createAssistantMessageEventStream, createInitialSystemMessage, getCurrentTools, isContextOverflow, toToolDeclaration, type Api, type AssistantMessage, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type SystemMessage, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
 import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonSchema, JsonValue, LimitHit, ReaderSource, RequestPart, RuleAction, SentItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
 import { failureOf, retried, retryWait, type FailureFacts } from "../model/failure";
-import type { LayerOptions } from "../model/source";
+import type { CacheShape, LayerEvent, LayerOptions } from "../model/source";
 import { estimateOf, promptTokens, type ProviderCount, requestTokens, tokensOf } from "../model/tokens";
 import { addUsage, Budget, countLimit, emptyUsage, type Left, type Room } from "./budget";
 import { PlaceLine } from "./line";
@@ -164,6 +164,13 @@ export interface RunnerOptions {
    * reader's own calls are given none, since a reader hands no question on.
    */
   reader?(ctx: ToolCtx, question: string, sources: readonly ReaderSource[]): Promise<ToolResult>;
+  /**
+   * What the run knows of this agent's requests that the model layer places its cache marks by
+   * (plan 3.2 §5.1), asked at each call: whether the chat is in play, and the texts a mark at the
+   * shared front goes by. None: its requests take pi-ai's marks as placed. Whether the agent still
+   * works, which a warm read is made by, the runner says itself.
+   */
+  cache?(): Pick<CacheShape, "inPlay" | "front"> | undefined;
   /**
    * Tells apart the messages the harness placed in its requests (`harness/parts.ts`), for each call's
    * parts (`call_started.parts`). None: each message is told apart by its role and by what the runner
@@ -362,6 +369,8 @@ export class AgentRunner {
   /** What the provider held in its cache of the last request it counted (read again, or written for later): the next request, which begins with it, likely reads that much again. */
   #cachedLast = 0;
   #calls = 0;
+  /** The warm reads made of this agent's requests, each a call of the handle they are traced under. */
+  #warms = 0;
   #stint: Stint | undefined;
   /** The call its last work ended on with a question, until a message answers it. */
   #asked: string | undefined;
@@ -956,10 +965,13 @@ export class AgentRunner {
           else if (event.kind === "limit") this.#halt(stint, { status: "limit", hit: event.hit });
           // What its request asked of the provider's cache, as it went out: its call's end says it.
           else if (event.kind === "cache") stint.callCache = { asked: event.asked, marks: event.marks, ...(event.lifetime !== undefined ? { lifetime: event.lifetime } : {}), at: now() };
+          else if (event.kind === "warm") this.#warmed(stint, event);
           else this.#emit(stint, event);
         },
         // The run makes a failed call again itself, each try a call of its own (`#retry`).
         ...(this.#o.terms.retry !== undefined ? { retries: 0 } : {}),
+        // A warm read of this request is made only while this stretch of the agent's work is still under way.
+        cache: { ...this.#o.cache?.(), working: () => this.#stint === stint && stint.halt === undefined },
       };
       source = Promise.resolve(this.#o.streamFn(model, context, layered));
     } catch (error) {
@@ -1703,6 +1715,25 @@ export class AgentRunner {
 
   #emit(stint: Stint, event: TraceEvent): void {
     this.#o.trace.event(this.agent, stint.parent, event);
+  }
+
+  /**
+   * A warm read of this agent's last request was made (plan 3.2 §5.1): traced as work of its own
+   * under a handle of its own (`<agent>-warm`, its parent this agent), one call for each read, with
+   * the operation `warm`, so that what keeping the cache warm used is counted apart from the agent's
+   * own calls and none of its own records is touched; and counted against the run's limits as any
+   * call is. Its four records go out together, when the read has ended.
+   */
+  #warmed(stint: Stint, event: Extract<LayerEvent, { kind: "warm" }>): void {
+    const ref: AgentRef = { ...this.agent, id: `${this.agent.id}-warm`, parent: this.agent.id };
+    this.#warms += 1;
+    const usage: Usage = { ...emptyUsage(), calls: 1, ...event.usage };
+    this.#budget.count(usage);
+    const tell = (record: TraceEvent): void => this.#o.trace.event(ref, stint.parent, record);
+    tell({ kind: "agent_started", definition: this.agent.definition, connection: this.#o.connection, model: event.model, session: this.#o.session, given: [], operation: "warm" });
+    tell({ kind: "call_started", call: this.#warms, connection: this.#o.connection, model: event.model, messages: 0, tools: this.#tools.size, sinceLast: event.after });
+    tell({ kind: "call_ended", call: this.#warms, model: event.model, text: "", toolCalls: [], stop: event.error !== undefined ? "error" : "stop", usage, ms: event.ms, ...(event.error !== undefined ? { error: event.error } : {}) });
+    tell({ kind: "agent_ended", status: event.error !== undefined ? "failed" : "done", usage });
   }
 
   /**

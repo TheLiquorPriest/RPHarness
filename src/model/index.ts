@@ -28,7 +28,7 @@
 
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { Api, Model, Provider } from "@earendil-works/pi-ai";
-import { cleanupSessionResources, createAssistantMessageEventStream, normalizeContext } from "@earendil-works/pi-ai";
+import { cleanupSessionResources, createAssistantMessageEventStream, getPromptCacheTtlMs, normalizeContext } from "@earendil-works/pi-ai";
 import { registerLazyOAuthFlows } from "@earendil-works/pi-ai/lazy-oauth";
 import { createModels } from "@earendil-works/pi-ai/models";
 import type { ConnectionView, Effort, ModelChoice, ModelLimitsEntry, ModelsApi, ModelsPort, Scope, SignInApi, Switchable, SwitchesPort, UserScope } from "../contract";
@@ -43,6 +43,7 @@ import { embed } from "./embed";
 import { isRecord } from "../contract/json";
 import { KINDS, builtInProviders, kindOf } from "./kinds";
 import { reportedOf } from "./limits";
+import { Warmer } from "./warm";
 import { passRequest } from "./pass";
 import { Refusals } from "./refusals";
 import { Throttles } from "./throttle";
@@ -52,7 +53,7 @@ import { promptTokens } from "./tokens";
 import type { ModelTexts } from "./texts";
 import { REDIRECT_REFUSED, REDIRECT_WORDS, durationWords, errorWords, failureWords, redact, settingWords } from "./words";
 
-export type { AgentChoice, AgentModel, LayerEvent, LayerOptions, ModelEffort, ModelSource, UserChoice } from "./source";
+export type { AgentChoice, AgentModel, CacheSetting, CacheShape, LayerEvent, LayerOptions, ModelEffort, ModelSource, UserChoice } from "./source";
 export { callUsage, estimateOf, messageText, promptTokens, requestTokens, tokensOf } from "./tokens";
 export type { CallUsage, ProviderCount, UsageEstimate, UsageField } from "./tokens";
 export { inPlace, keepsSystemInPlace } from "./transcript";
@@ -216,7 +217,7 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
     const book = new Book({ store: deps.store, scope: { user }, log: deps.log, switchedOn });
     const pi = createModels({ credentials: book.credentials, authContext: NOWHERE });
     for (const provider of [...builtInProviders(), ...(deps.providers ?? [])]) pi.setProvider(provider);
-    const calls: CallDeps = { pi, book, user, fetch: deps.fetch, now: deps.now, id: deps.id, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, settings: deps.settings, texts: deps.texts, refusals: new Refusals(), throttles: new Throttles({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }) };
+    const calls: CallDeps = { pi, book, user, fetch: deps.fetch, now: deps.now, id: deps.id, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, settings: deps.settings, texts: deps.texts, refusals: new Refusals(), throttles: new Throttles({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }), warmer: new Warmer({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }) };
     // A sign-in has no chat in view: its settings are the levels every chat shares.
     const signIn = createSignIn({ pi, book, id: deps.id, uuid: deps.uuid, now: deps.now, log: deps.log, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, settings: () => deps.settings({ user }), appName: deps.appName });
     // A model made for another user's agent is none of this desk's: its call goes on no connection of his.
@@ -376,7 +377,8 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
       // A model of the agent's own: its user's stream function knows the agent's choice by it.
       const model: Model<Api> = { ...shape.model };
       made.set(model, { ...choice });
-      return { model, thinkingLevel: shape.reasoning ?? "off", ...(shape.asked !== undefined ? { asked: shape.asked } : {}), streamFn: desk.streamFn, limits: shape.limits };
+      const cacheLong = getPromptCacheTtlMs(model, { cacheRetention: "long" });
+      return { model, thinkingLevel: shape.reasoning ?? "off", ...(shape.asked !== undefined ? { asked: shape.asked } : {}), streamFn: desk.streamFn, limits: shape.limits, ...(cacheLong !== undefined ? { cacheLong } : {}) };
     },
     async sentEffort(choice) {
       const shape = await shapeOf(deskOf(choice.user).calls, choice).catch(() => undefined);
@@ -384,12 +386,18 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
     },
     api,
     ended(user, sessionId) {
-      cleanupSessionResources(sessionKey(user, sessionId));
+      const key = sessionKey(user, sessionId);
+      // What was due to keep its cache warm is let go with it; the desk is not made for it.
+      desks.get(user)?.calls.warmer?.ended(key);
+      cleanupSessionResources(key);
     },
     turnStarting: (user) => deskOf(user).book.refresh(),
     toolSecret: (user, name) => deskOf(user).book.toolSecret(name),
     async close() {
-      for (const desk of desks.values()) desk.signIn.close();
+      for (const desk of desks.values()) {
+        desk.signIn.close();
+        desk.calls.warmer?.close();
+      }
       await Promise.all([...desks.values()].map((desk) => desk.book.settled()));
     },
   };

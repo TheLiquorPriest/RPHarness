@@ -129,6 +129,8 @@ export interface StageOptions {
   config?: string;
   /** Every model call's answer, in order, whichever agent makes it. */
   answers: Answer[];
+  /** How long the model's provider keeps a prompt asked the long lifetime, in milliseconds; unknown when not given. */
+  cacheLong?: number;
   /** Model calls go through the model layer, on the connections the host keeps, over this fetch, in place of the scripted model. */
   fetch?: typeof globalThis.fetch;
   tools?: Record<string, HostToolFixture>;
@@ -283,7 +285,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
     ...(options.switches !== undefined ? { switches: options.switches } : {}),
     ...(options.names !== undefined ? { names: options.names } : {}),
   };
-  const model = scriptedModel(options.answers, { clock, contextWindow: 64_000, maxTokens: 4_000 });
+  const model = scriptedModel(options.answers, { clock, contextWindow: 64_000, maxTokens: 4_000, ...(options.cacheLong !== undefined ? { cacheLong: options.cacheLong } : {}) });
   let next = 0;
   let asked = 0;
   const scripted = {

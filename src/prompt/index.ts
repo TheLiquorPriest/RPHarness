@@ -7,7 +7,7 @@ export { type Learned, learn, type WrittenSlice } from "./learn";
 export { type HeldPrompt, type PromptTurnInput, PromptMemory, promptTurn, type SceneMap } from "./memory";
 export { findName, type Item, SLICE_KINDS } from "./names";
 export { type PromptFacts, type PromptSources, type Slice, type SliceFrom, TurnPrompt } from "./prompt";
-export { locatedOf, noticesOf, type PromptRecord, recordOf } from "./shape";
+export { frontTexts, locatedOf, noticesOf, type PromptRecord, recordOf } from "./shape";
 export { PROMPT_TOOLS, promptMapWrite, promptSlice, promptTool, type PromptToolsDeps } from "./tools";
 export { type PromptView, promptViews, type ViewWrites, writeViews } from "./views";
 export { laid, noticeLines, NOTICES_PART, noticeWords, PROMPT_PART, promptWords } from "./words";

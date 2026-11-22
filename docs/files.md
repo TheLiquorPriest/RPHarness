@@ -47,6 +47,28 @@ level (`stack.off: [WORLD]` is `stack:\n  off: [WORLD]`):
 
 `turn.lead` (a setting) names the definition that leads the chat's turns.
 
+### The provider's cache
+
+`calls.cacheRetention` says how long a provider is asked to keep a prompt: `none`, `short`, `long`, or
+`auto`, which is shipped. Under `auto` a chat is in play when a turn begins within the cache's long
+lifetime of the session's turn before it: what turns share is then asked the long lifetime and what
+changes each turn the short one; a chat not in play asks the short one of everything. A connection's
+own setting (`connections.<connection>.cacheRetention`) stands over it, and an agent's
+(`agents.<definition>.cacheRetention`) over both. On Anthropic's API the lead's request takes one mark
+more than pi-ai places (`calls.cacheFront`): at the end of what its prompt shares with the prompt the
+session's previous turn sent, so that the next turn reads that front and writes only what was added to
+it. The API takes four marks; where the front's would be a fifth, the tools' mark gives way, which
+the system prompt's stands for. On an API that takes one lifetime for the whole request, `auto` asks
+the long one while the chat is in play.
+
+With `calls.cacheWarm` on, an agent's request is read once more, asked for one token, when its call
+has run, or it has waited on others, to within a margin of the lifetime of the first of what it asked
+to keep (`calls.cacheWarmMarginSeconds`; without it pi-ai's own rule, nine tenths of the lifetime).
+One read for each request: the agent's next request lets go of it, and an agent whose work has ended
+is read no more. The trace records the read as work of its own, under the handle `<agent>-warm` with
+the operation `warm`, and its tokens count against the run's limits. A model that thinks to a budget
+cannot be read this way; the trace says so once a session (`warm_unmade`).
+
 ## Agent definitions (`<agents>/<name>.md`)
 
 A YAML header between `---` lines, then the agent's instructions. RPH ships none: the lead and every

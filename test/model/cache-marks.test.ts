@@ -1,0 +1,174 @@
+// Where a request's cache marks go, and the lifetime each asks (series 1.2's plan, its section 5.1),
+// on Anthropic's API: a mark at the end of what the request shares with the one the session's
+// previous turn sent, made as pi-ai made its own; under `auto` the long lifetime of every mark but
+// the request's last while the chat is in play, and the short one of all of them otherwise; never
+// more than the four marks the API takes; a setting for a connection and for a definition over
+// `calls.cacheRetention`; and with one lifetime asked and the front's mark switched off, the
+// request as it always was. Every text is invented.
+
+import { afterEach, describe, expect, test } from "bun:test";
+import type { AssistantMessage, Message, SimpleStreamOptions, Tool } from "@earendil-works/pi-ai";
+import type { ConnectionInput } from "../../src/contract";
+import type { CacheSetting, LayerOptions } from "../../src/model";
+import { fitMarks } from "../../src/model/cache";
+import type { Rig, Script } from "./support";
+import { anthropicStream, anthropicTurn, bodyOf, call, eventStream, rig, USER } from "./support";
+
+const KEY = "sk-ant-api03-Ilse0123456789abcdefOkoro";
+const LOOKUP: Tool = { name: "lookup", description: "Looks a thing up.", parameters: { type: "object", properties: { what: { type: "string" } } } };
+const LORE = "The lore of the harbour: three wardens keep it, and the reeve keeps them.";
+const EARLIER = "Ilse came down the quay at dusk.";
+const NEWEST = "Where is Ilse now?";
+const SAID: AssistantMessage = { role: "assistant", content: [{ type: "text", text: "She waits by the nets." }], api: "anthropic-messages", provider: "anthropic", model: "claude-sonnet-4-5", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: 1 };
+/** A turn's request: the opening block with its tool, the lore, an earlier exchange, and this turn's message. */
+const ASK: Message[] = [
+  { role: "system", content: "You narrate a harbour town.", toolsAdded: [LOOKUP], timestamp: 1 },
+  { role: "user", content: LORE, timestamp: 1 },
+  { role: "user", content: EARLIER, timestamp: 1 },
+  SAID,
+  { role: "user", content: NEWEST, timestamp: 1 },
+];
+
+let r: Rig | undefined;
+afterEach(async () => {
+  await r?.done();
+  r = undefined;
+});
+
+const answer: Script = () => eventStream(anthropicStream(anthropicTurn({ text: "At the quay." })));
+const claude: ConnectionInput = { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" };
+
+/** The body a call sent, the run knowing `cache` of its request, the settings as `global` sets them, the definition's own retention `own`. */
+async function bodyFor(cache: LayerOptions["cache"], global?: string, own?: CacheSetting): Promise<Record<string, unknown>> {
+  r = rig({ script: answer, ...(global !== undefined ? { global } : {}) });
+  const saved = await r.layer.api.save(USER, claude, KEY);
+  const agent = await r.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off", ...(own !== undefined ? { cacheRetention: own } : {}) });
+  const options: SimpleStreamOptions & LayerOptions = cache !== undefined ? { cache } : {};
+  const said = await call(agent, ASK, options);
+  expect(said.errorMessage).toBeUndefined();
+  return bodyOf(r.sent[0]);
+}
+
+interface Block {
+  text?: string;
+  cache_control?: { type: string; ttl?: string };
+}
+
+/** Every mark a request places, in the order the API reads it: where, the text it ends, and its lifetime as written. */
+function marksOf(body: Record<string, unknown>): { at: string; text: string; ttl: string | null }[] {
+  const out: { at: string; text: string; ttl: string | null }[] = [];
+  const take = (at: string, item: Block & { name?: string }): void => {
+    if (item.cache_control !== undefined) out.push({ at, text: item.text ?? item.name ?? "", ttl: item.cache_control.ttl ?? null });
+  };
+  for (const tool of (body.tools ?? []) as (Block & { name?: string })[]) take("tools", tool);
+  for (const block of (body.system ?? []) as Block[]) take("system", block);
+  for (const message of (body.messages ?? []) as { content: string | Block[] }[]) for (const block of typeof message.content === "string" ? [] : message.content) take("messages", block);
+  return out;
+}
+
+describe("the mark at the shared front", () => {
+  test("goes on the block that ends what the request shares with the turn before, made as pi-ai made its own, between the system prompt's and the last message's", async () => {
+    const body = await bodyFor({ front: [EARLIER, LORE] }, "calls:\n  cacheRetention: short\n");
+    expect(marksOf(body)).toEqual([
+      { at: "tools", text: "lookup", ttl: null },
+      { at: "system", text: "You narrate a harbour town.", ttl: null },
+      { at: "messages", text: EARLIER, ttl: null },
+      { at: "messages", text: NEWEST, ttl: null },
+    ]);
+  });
+
+  test("a text the request does not hold as a block's end is passed over for the next; with none held, no mark is added", async () => {
+    const next = await bodyFor({ front: ["A message the request never held.", LORE] }, "calls:\n  cacheRetention: short\n");
+    expect(marksOf(next).map((mark) => mark.text)).toEqual(["lookup", "You narrate a harbour town.", LORE, NEWEST]);
+    await r?.done();
+    const none = await bodyFor({ front: ["A message the request never held."] }, "calls:\n  cacheRetention: short\n");
+    expect(marksOf(none).map((mark) => mark.text)).toEqual(["lookup", "You narrate a harbour town.", NEWEST]);
+  });
+
+  test("is not placed with `calls.cacheFront` off, nor where no lifetime is asked: with one lifetime asked and the switch off the request is byte for byte what it was", async () => {
+    const plain = await bodyFor(undefined, "calls:\n  cacheRetention: short\n");
+    await r?.done();
+    const off = await bodyFor({ front: [EARLIER], inPlay: true }, "calls:\n  cacheRetention: short\n  cacheFront: false\n");
+    expect(JSON.stringify(off)).toBe(JSON.stringify(plain));
+    await r?.done();
+    const none = await bodyFor({ front: [EARLIER], inPlay: true }, "calls:\n  cacheRetention: none\n");
+    expect(JSON.stringify(none)).not.toContain("cache_control");
+  });
+});
+
+describe("`auto`, as shipped", () => {
+  test("while the chat is in play asks the long lifetime of the tools, the system prompt and the shared front, and the short one of the last message, which moves with every call", async () => {
+    const body = await bodyFor({ front: [EARLIER], inPlay: true });
+    expect(marksOf(body)).toEqual([
+      { at: "tools", text: "lookup", ttl: "1h" },
+      { at: "system", text: "You narrate a harbour town.", ttl: "1h" },
+      { at: "messages", text: EARLIER, ttl: "1h" },
+      { at: "messages", text: NEWEST, ttl: null },
+    ]);
+  });
+
+  test("with the chat not in play asks the short lifetime of every mark, the front's among them", async () => {
+    const body = await bodyFor({ front: [EARLIER] });
+    expect(marksOf(body).map((mark) => [mark.text, mark.ttl])).toEqual([
+      ["lookup", null],
+      ["You narrate a harbour town.", null],
+      [EARLIER, null],
+      [NEWEST, null],
+    ]);
+  });
+
+  test("an agent with no shared front, in play, keeps its tools and its system prompt long and its last message short", async () => {
+    const body = await bodyFor({ inPlay: true });
+    expect(marksOf(body).map((mark) => [mark.at, mark.ttl])).toEqual([
+      ["tools", "1h"],
+      ["system", "1h"],
+      ["messages", null],
+    ]);
+  });
+});
+
+describe("whose setting holds", () => {
+  test("a connection's own stands over `calls.cacheRetention`, and the definition's own over both", async () => {
+    const onConnection = await bodyFor({ front: [EARLIER] }, "calls:\n  cacheRetention: short\nconnections:\n  Claude:\n    cacheRetention: long\n");
+    expect(marksOf(onConnection).map((mark) => mark.ttl)).toEqual(["1h", "1h", "1h", "1h"]);
+    await r?.done();
+    const own = await bodyFor({ front: [EARLIER] }, "calls:\n  cacheRetention: short\nconnections:\n  Claude:\n    cacheRetention: long\n", "none");
+    expect(JSON.stringify(own)).not.toContain("cache_control");
+  });
+});
+
+describe("the four marks the API takes", () => {
+  /** A request as a sign-in's goes out: two lines of system prompt, each marked, the tools' mark and the last message's. */
+  const signedIn = (): Record<string, unknown> => ({
+    system: [
+      { type: "text", text: "The sign-in's line.", cache_control: { type: "ephemeral", ttl: "1h" } },
+      { type: "text", text: "You narrate a harbour town.", cache_control: { type: "ephemeral", ttl: "1h" } },
+    ],
+    tools: [{ name: "lookup", cache_control: { type: "ephemeral", ttl: "1h" } }],
+    messages: [
+      { role: "user", content: LORE },
+      { role: "user", content: [{ type: "text", text: NEWEST, cache_control: { type: "ephemeral", ttl: "1h" } }] },
+    ],
+  });
+
+  test("with the front's mark a fifth, the tools' mark gives way first: the system prompt's stands for it", () => {
+    const payload = signedIn();
+    fitMarks("anthropic-messages", payload, { front: [LORE], tailShort: true });
+    expect(marksOf(payload)).toEqual([
+      { at: "system", text: "The sign-in's line.", ttl: "1h" },
+      { at: "system", text: "You narrate a harbour town.", ttl: "1h" },
+      { at: "messages", text: LORE, ttl: "1h" },
+      { at: "messages", text: NEWEST, ttl: null },
+    ]);
+  });
+
+  test("a request of another API, and one pi-ai placed no mark in, is left as it is", () => {
+    const other = signedIn();
+    const before = JSON.stringify(other);
+    fitMarks("openai-completions", other, { front: [LORE], tailShort: true });
+    expect(JSON.stringify(other)).toBe(before);
+    const unmarked = { system: [{ type: "text", text: "You narrate a harbour town." }], messages: [{ role: "user", content: LORE }] };
+    fitMarks("anthropic-messages", unmarked, { front: [LORE] });
+    expect(JSON.stringify(unmarked)).not.toContain("cache_control");
+  });
+});

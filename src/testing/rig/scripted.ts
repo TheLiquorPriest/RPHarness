@@ -13,7 +13,7 @@ import type { StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, AssistantMessage, AssistantMessageEventStream, CacheRetention, JsonObject, Message, Model, SimpleStreamOptions, TextContent, ThinkingContent, Tool, ToolCall, ToolChoice, Usage } from "@earendil-works/pi-ai";
 import { createAssistantMessageEventStream, getCurrentTools } from "@earendil-works/pi-ai";
 import type { ModelLimits } from "../../contract";
-import type { AgentModel, ModelSource, UserChoice } from "../../model/source";
+import type { AgentModel, CacheShape, LayerOptions, ModelSource, UserChoice } from "../../model/source";
 import { FakeClock } from "./clock";
 
 /** Something the test opens: a call holding at it goes on once it is open. */
@@ -81,6 +81,8 @@ export interface RecordedOptions {
   sessionId?: string;
   cacheRetention?: CacheRetention;
   toolChoice?: ToolChoice;
+  /** What the agent's run said of the request for the provider's cache (`LayerOptions.cache`): whether the chat is in play, and the texts a mark at the shared front goes by. */
+  cache?: Pick<CacheShape, "inPlay" | "front">;
 }
 
 /** A piece the rig pushed: what kind, its text (a call's arguments as JSON), and when, by the rig's clock and by `performance.now()`. */
@@ -118,6 +120,8 @@ export interface ScriptedOptions {
   reasoning?: boolean;
   /** Every reply ignores the call's signal. */
   ignoreAbort?: boolean;
+  /** How long its provider keeps a prompt asked the long lifetime, in milliseconds, as the model layer says it of a model (`AgentModel.cacheLong`); unknown when not given. */
+  cacheLong?: number;
 }
 
 export interface ScriptedModel {
@@ -153,9 +157,9 @@ function usageOf(given: ReplyUsage | undefined): Usage {
   return { ...NO_USAGE, input, output, cacheRead, cacheWrite, totalTokens: input + output + cacheRead + cacheWrite, ...(given?.reasoning !== undefined ? { reasoning: given.reasoning } : {}), cost: { ...NO_USAGE.cost } };
 }
 
-function recordedOptions(options: SimpleStreamOptions | undefined): RecordedOptions {
+function recordedOptions(options: (SimpleStreamOptions & LayerOptions) | undefined): RecordedOptions {
   if (options === undefined) return {};
-  const { temperature, maxTokens, samplingParams, reasoning, sessionId, cacheRetention, toolChoice } = options;
+  const { temperature, maxTokens, samplingParams, reasoning, sessionId, cacheRetention, toolChoice, cache } = options;
   return {
     ...(temperature !== undefined ? { temperature } : {}),
     ...(maxTokens !== undefined ? { maxTokens } : {}),
@@ -164,6 +168,7 @@ function recordedOptions(options: SimpleStreamOptions | undefined): RecordedOpti
     ...(sessionId !== undefined ? { sessionId } : {}),
     ...(cacheRetention !== undefined ? { cacheRetention } : {}),
     ...(toolChoice !== undefined ? { toolChoice } : {}),
+    ...(cache !== undefined && (cache.inPlay !== undefined || cache.front !== undefined) ? { cache: { ...(cache.inPlay !== undefined ? { inPlay: cache.inPlay } : {}), ...(cache.front !== undefined ? { front: [...cache.front] } : {}) } } : {}),
   };
 }
 
@@ -341,7 +346,7 @@ export function scriptedModel(answers: readonly Answer[], options: ScriptedOptio
     },
     gate,
     agentModel(thinkingLevel = "off") {
-      return { model, thinkingLevel, streamFn, limits };
+      return { model, thinkingLevel, streamFn, limits, ...(options.cacheLong !== undefined ? { cacheLong: options.cacheLong } : {}) };
     },
   };
 }

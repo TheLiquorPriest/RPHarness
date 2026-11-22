@@ -49,12 +49,16 @@ export function folderLayers(): Layer[] {
   ];
 }
 
-/** A scope's places. Its session's and turn's ids have been checked as safe for a path. A job of no chat has its user's notes and its session's folder, and no turn. */
+/**
+ * A scope's places. Its session's and turn's ids have been checked as safe for a path. A job of no
+ * chat has its user's notes and its session's folder, and no turn. A scope that names no turn (a
+ * job's run) may write its session's `scratch/` beside the notes, where the pieces of a task share
+ * their notes (series 1.2's plan, its section 7.5).
+ */
 export function folderPlaces(scope: RunScope): Places {
   const notes = `${NOTES_FOLDER}/`;
   const session = `${SESSIONS_FOLDER}/${scope.session}/`;
-  if (scope.chat === undefined) return { notes, session, writable: [notes] };
-  if (scope.turn === undefined) return { notes, session, writable: [notes] };
+  if (scope.chat === undefined || scope.turn === undefined) return { notes, session, writable: [notes, `${session}scratch/`] };
   const turn = `${session}turns/${scope.turn}/`;
   return { notes, session, turn, writable: [notes, ...TURN_FOLDERS.map((f) => `${turn}${f}/`)] };
 }

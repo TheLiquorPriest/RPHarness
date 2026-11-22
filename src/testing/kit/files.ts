@@ -184,7 +184,15 @@ export function fileCases(ctx: KitContext<"files">): void {
     expect([...places.writable].sort()).toEqual([places.notes, ...["queries", "scratch", "output", "cache"].map((f) => `${turn}${f}/`)].sort());
     const noTurn = await ctx.env.files.places({ user: ctx.scope.user, chat: ctx.scope.chat, session: ctx.scope.session });
     expect(noTurn.turn).toBeUndefined();
-    expect(noTurn.writable).toEqual([noTurn.notes]);
+    // A scope that names no turn writes its notes, and its session's scratch/ where the host gives it (series 1.2's plan, its section 7.5).
+    const scratch = `${noTurn.session}scratch/`;
+    expect([[noTurn.notes], [noTurn.notes, scratch]]).toContainEqual(noTurn.writable);
+    if (noTurn.writable.includes(scratch)) {
+      const run = { user: ctx.scope.user, chat: ctx.scope.chat, session: ctx.scope.session };
+      const note = `${scratch}kit-${randomUUID()}.md`;
+      expect(await ctx.env.files.write(run, note, { op: "write", text: "Lamp oil: two barrels.\n" }, KIT_AGENT)).toMatchObject({ status: "written", path: note });
+      expect(await ctx.env.files.read(run, note)).toMatchObject({ status: "read", text: "Lamp oil: two barrels.\n" });
+    }
   });
 
   test("an agent writes where agents may write, and every change reads back", async () => {

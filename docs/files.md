@@ -27,7 +27,8 @@ Each level keeps each kind in a folder the host names. In the folder host (and i
 
 Agents see the chat's folder as their root, and the other levels mounted read-only as `@shipped/`,
 `@global/` and `@character/`. They write only in the chat's notes folder (`persistent-workspace/`) and
-in the turn's own folders (`queries/`, `scratch/`, `output/`, `cache/` under the session's turn folder).
+in the turn's own folders (`queries/`, `scratch/`, `output/`, `cache/` under the session's turn folder);
+an agent of a run of no turn (a job's) writes in its session's `scratch/` too, where the host gives it.
 
 ## Config (`config.yml`)
 
@@ -136,16 +137,25 @@ of the caller's own window ([below](#the-window)), handed over whole even where 
 instance of a profile, the caller's own unless the call or the piece names another, and reads as its
 caller reads: a piece started by an agent that plays a character plays that character. `shared` is
 told to every piece before its brief (`.prompts/delegate-brief.md` lays both out); with `together:
-true` the pieces share one notes file, `scratch/task-<call>-notes.md` of the turn's folder (the
-session's for a run with no turn), named in each brief. A piece with `fork: true` starts from the
-caller's own request as it stands: its first request is the caller's last, byte for byte, then the
-answer that made the call, each call of it answered (`fork_here`, `fork_elsewhere`), and its brief;
-the provider's cache knows it by its caller's session, and it keeps a session and a file of its own.
+true` the pieces share one notes file, named in each brief: `scratch/task-<call>-notes.md` of the
+turn's folder, or for a run with no turn (a job's) of its session's folder, where the host lets its
+agents write there; where it does not, the pieces work each alone and the answer says so
+(`notes_none`). A piece with `fork: true` starts from the caller's own request as it stands: its
+first request is the caller's last, byte for byte, then the answer that made the call, each call of
+it answered (`fork_here`, `fork_elsewhere`), and its brief; the provider's cache knows it by its
+caller's session, and it keeps a session and a file of its own.
 The answer is a receipt for each piece: what it used, the lines of `cache/task/<call>.md` that hold
 its whole answer, and its answer cut to `tools.taskReceiptTokens` (the lines of `.prompts/delegation.md`).
 While an agent waits for the agents it started, by `task`, `delegate` or `agent_message`, its place
 among the agents at once (`limits.turn.agentsAtOnce`) is another's; it takes one again, in line, as the
 wait ends.
+
+Work over a list (entries to index, a stretch of history to read, a backlog) is one `task` call: each
+piece is one batch, its brief naming that batch alone, with the brief every batch shares in `shared`
+and a short running note in the notes file `together: true` gives them. Each piece starts from its
+brief and what it is handed, so what one batch read does not ride on the next piece's request, and a
+job's agent splits its list the same way (`task` is one of the tools a job's agent may hold). The
+pieces count among the agents of the run and its limits (`jobs.run.*` in a job), not among the jobs.
 
 ### Readers
 

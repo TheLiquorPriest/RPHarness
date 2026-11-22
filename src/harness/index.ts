@@ -10,7 +10,7 @@
 // restart cut off is found in the host's store.
 import type { Environment, Harness, HarnessOptions, JsonObject, Scope } from "../contract";
 import { hookSettings, Hooks, type HookTrace, scopeJson } from "../external/hooks";
-import { listFacts, loadGuidance, partsApi } from "../files";
+import { listFacts, loadGuidance, PartFields, partsApi } from "../files";
 import { limitsWritten } from "../files/definitions";
 import { connectionNamed, createModelLayer, modelTexts, runOf } from "../model";
 import type { ModelSource } from "../model/source";
@@ -83,8 +83,10 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     },
   });
   const external = new External({ files: env.files, switches: env.switches, secret: (user, name) => layer.toolSecret(user, name), log: env.log });
-  const jobs = new Jobs({ env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, book, external });
-  const core: TurnCore = { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, sessions: new Sessions(), book, jobs, external };
+  // The values parts were rendered with are written a moment after the render; they are held here until they have landed.
+  const fields = new PartFields();
+  const jobs = new Jobs({ env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, book, external, fields });
+  const core: TurnCore = { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, sessions: new Sessions(), book, jobs, external, fields };
   const turns = new Map<string, Turn>();
   const answering = new Set<Promise<unknown>>();
   // A change of a session made on the host's word, outside any agent's work, is a run of its own,
@@ -314,6 +316,8 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     async close() {
       for (const turn of turns.values()) turn.stop();
       await Promise.allSettled([...answering, jobs.close()]);
+      // What the turns and jobs rendered is still on its way to the store: a closed harness writes nothing more.
+      await fields.settled();
       await external.close();
       await usage.settled();
       await book.settled();

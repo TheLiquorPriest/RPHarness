@@ -20,7 +20,7 @@ import { attach, fieldsOf, Team, type TeamWork } from "../agents";
 import type { Wanted } from "../agents/attachments";
 import type { AgentRef, Environment, JsonObject, JsonValue, KeptMessage, LimitHit, LoreEntry, ModelsApi, Places, Release, ReleaseForm, ReplyError, ReplySink, RuleFiring, RuleThen, RunOutcome, SentItem, ToolCtx, TurnOutcome, TurnRequest, Usage, Writer } from "../contract";
 import { CACHE, type CacheDeps, GUIDES_KEY, hostCached, keepCached, loreKey, PROMPT_MAP_KEY, readCached, standing } from "../sessions/cache";
-import { createFacts, loadGuidance, partFields } from "../files";
+import { createFacts, loadGuidance, type PartFields } from "../files";
 import type { AgentDefinition, Facts, Fields, Guidance, LinesPart, OwnFactValues, PromptPart, RuleRun, TemplatePart } from "../files/api";
 import { factFields, factsNamed } from "../files/facts";
 import { type AgentOutcome, type AgentRecord, AgentRunner, Budget, type Judged, type KeepRequest, leftFact, type LoopTool, type LoopToolResult, type ParentCall, type RunnerOptions, type RunnerTexts, RunTrace, type TextChannel, type Work } from "../loop";
@@ -80,6 +80,8 @@ export interface TurnCore {
   jobs: JobsWork;
   /** His own tools and rule commands (C3). */
   external: External;
+  /** The keepers of the values parts were rendered with (C17): each run's guidance is given one, and the harness waits for their writes as it closes. */
+  fields: PartFields;
 }
 
 function errorWords(error: unknown): string {
@@ -297,7 +299,7 @@ export class Turn {
     const { env } = this.#c;
     const req = this.#req;
     const scope = this.scope;
-    const guidance = loadGuidance(env.files, scope, { rendered: partFields(env.store, scope, env.log) });
+    const guidance = loadGuidance(env.files, scope, { rendered: this.#c.fields.keeper(env.store, scope, env.log) });
     this.#guidance = guidance;
     const [settings, places, definition, progress, notices, toolNotices, frame, contract, briefing, carried, goOn, broke, roleNote, file] = await Promise.all([
       readSettings(guidance, env, scope),

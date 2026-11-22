@@ -1,8 +1,10 @@
 // The chat's own layered parts for the Prompts page (C17, C-12; §14): a prompt part, a tool's
 // description or a skill read as the chat's levels give it; a part rendered with given values, or
 // previewed from a draft with the values it was last rendered with for an agent of the chat; and the
-// keeper of those values, which a run's guidance tells each render (`GuidanceOptions.rendered`), kept
-// in the host's store by user, chat and part. Everything here reads, save the keeper's own record.
+// keepers of those values, one for each run, which a run's guidance tells each render
+// (`GuidanceOptions.rendered`), kept in the host's store by user, chat and part. A harness holds the
+// keepers' writes that have not landed, so that it writes nothing more once it is closed. Everything
+// here reads, save the keepers' own record.
 
 import type { Environment, FilesPort, FileText, JsonObject, JsonValue, Log, PartFileKind, PartsApi, RunScope, Scope, StorePort } from "../contract/index";
 import { textHash } from "../prompt/text";
@@ -23,36 +25,54 @@ function asJson(fields: Fields): JsonObject {
 }
 
 /**
- * The keeper a run's guidance is given (`GuidanceOptions.rendered`): each render's values, kept as
- * the part's last (of a part of lines, by the line's name), written to the store once the render's
- * moment has passed, so a part rendered many times in one step is written once.
+ * The keepers of the values parts were rendered with, for one harness. A run's guidance is given one
+ * (`keeper`): each render's values, kept as the part's last (of a part of lines, by the line's name),
+ * written to the store once the render's moment has passed, so a part rendered many times in one step
+ * is written once. What is not yet written is held here until it has landed (`settled`): a harness
+ * that closes waits for it, so its host can move or delete its data the moment `close()` returns.
  */
-export function partFields(store: StorePort, scope: RunScope, log: Log): NonNullable<GuidanceOptions["rendered"]> {
-  const pending = new Map<string, { whole?: JsonObject; lines: Record<string, JsonObject> }>();
-  let flushing = false;
-  const flush = async (): Promise<void> => {
-    flushing = false;
-    const writes = [...pending.entries()];
-    pending.clear();
-    for (const [key, kept] of writes) {
-      try {
-        if (kept.whole !== undefined) await store.set({ user: scope.user }, key, kept.whole);
-        else await store.update({ user: scope.user }, key, (current) => ({ ...(typeof current === "object" && current !== null && !Array.isArray(current) ? current : {}), ...kept.lines }));
-      } catch (error) {
-        log.warn("The values a part was rendered with could not be kept; its preview shows the ones before.", { key, error: error instanceof Error ? error.message : String(error) });
+export class PartFields {
+  /** The writes that are due or under way, each until it has landed. */
+  readonly #writing = new Set<Promise<void>>();
+
+  /** The keeper a run's guidance is given (`GuidanceOptions.rendered`). */
+  keeper(store: StorePort, scope: RunScope, log: Log): NonNullable<GuidanceOptions["rendered"]> {
+    const pending = new Map<string, { whole?: JsonObject; lines: Record<string, JsonObject> }>();
+    let flushing = false;
+    const flush = async (): Promise<void> => {
+      flushing = false;
+      const writes = [...pending.entries()];
+      pending.clear();
+      for (const [key, kept] of writes) {
+        try {
+          if (kept.whole !== undefined) await store.set({ user: scope.user }, key, kept.whole);
+          else await store.update({ user: scope.user }, key, (current) => ({ ...(typeof current === "object" && current !== null && !Array.isArray(current) ? current : {}), ...kept.lines }));
+        } catch (error) {
+          log.warn("The values a part was rendered with could not be kept; its preview shows the ones before.", { key, error: error instanceof Error ? error.message : String(error) });
+        }
       }
-    }
-  };
-  return (kind, name, fields, line) => {
-    const key = fieldsKey(scope.chat, kind, name);
-    const kept = pending.get(key) ?? { lines: {} };
-    if (line === undefined) kept.whole = asJson(fields);
-    else kept.lines[line] = asJson(fields);
-    pending.set(key, kept);
-    if (flushing) return;
-    flushing = true;
-    setTimeout(() => void flush(), 0);
-  };
+    };
+    return (kind, name, fields, line) => {
+      const key = fieldsKey(scope.chat, kind, name);
+      const kept = pending.get(key) ?? { lines: {} };
+      if (line === undefined) kept.whole = asJson(fields);
+      else kept.lines[line] = asJson(fields);
+      pending.set(key, kept);
+      if (flushing) return;
+      flushing = true;
+      // Once the step that rendered is over; `flush` keeps its own failures, so the write never rejects.
+      const { promise: later, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, 0);
+      const written = later.then(flush);
+      this.#writing.add(written);
+      void written.finally(() => this.#writing.delete(written));
+    };
+  }
+
+  /** Resolves once every value kept so far is written; a value kept while it waits is waited for too. */
+  async settled(): Promise<void> {
+    while (this.#writing.size > 0) await Promise.allSettled([...this.#writing]);
+  }
 }
 
 /** Every field a part names, in the order first named; of a part of lines, every line's. */

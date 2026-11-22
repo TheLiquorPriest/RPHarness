@@ -9,7 +9,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { AGENT_TOOLS, agentDrop, agentMessage, askAuthor, delegate, Team } from "../agents";
 import type { DelegateCall } from "../agents/tools";
 import type { AgentRef, Environment, JobLimits, JobWrite, JsonValue, LimitHit, ModelsApi, RunScope, ToolCtx, Usage } from "../contract";
-import { createFacts, loadGuidance, partFields } from "../files";
+import { createFacts, loadGuidance, type PartFields } from "../files";
 import { AgentRuns } from "../harness/agent-run";
 import { Judges } from "../harness/judge";
 import type { LiveHub } from "../harness/live";
@@ -48,6 +48,8 @@ export interface JobCore {
   jobs: JobsWork;
   /** His own tools and rule commands (C3). */
   external: External;
+  /** The keepers of the values parts were rendered with (C17): each job's guidance is given one, and the harness waits for their writes as it closes. */
+  fields: PartFields;
 }
 
 /** What a job is asked: its run's id, where it runs, its definition and brief as `delegate` takes them, and who started it with which call. */
@@ -114,7 +116,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
   const { env } = core;
   const { scope } = ask;
   // Each part rendered for the job's agents keeps the values it was rendered with, for the Prompts page's preview (C17).
-  const guidance = loadGuidance(env.files, scope, { rendered: partFields(env.store, scope, env.log) });
+  const guidance = loadGuidance(env.files, scope, { rendered: core.fields.keeper(env.store, scope, env.log) });
   const [settings, places, toolNotices, goOn, broke] = await Promise.all([readSettings(guidance, env, scope), env.files.places(scope), guidance.part("tool-notices"), guidance.part("continue-after-rule"), guidance.part("continue-after-break")]);
   const answers = lines(toolNotices);
   const words: Words = (name, fields) => answers?.line(name, fields);

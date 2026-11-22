@@ -202,7 +202,7 @@ interface Done {
   quiet: boolean;
 }
 
-/** A message's text as the window's offsets count it: its text parts, joined. */
+/** A message's text as the window's offsets count it: its text parts, joined with nothing between them. */
 export function textOf(message: AgentMessage): string {
   const m = message as Message;
   if (typeof m.content === "string") return m.content;
@@ -425,14 +425,14 @@ export class Window {
     return queued.flatMap((change) => this.#put(change, scene, words, calls));
   }
 
-  /** The results in the request that are not yet things of the window, each from the call before this request on. */
+  /** The results in the request that are not yet things of the window, each from the call before this request on; a result's text is its parts of text one under another (its answer, then each report), as its size is counted. */
   #seen(request: PendingRequest): void {
     this.#last = request;
     for (const message of request.messages.slice(request.context.to)) {
       if (message.role !== "toolResult") continue;
       const name = `call:${message.toolCallId}`;
       if (this.#things.has(name)) continue;
-      const text = textOf(message);
+      const text = messageText(message);
       this.#things.set(name, { name, kind: "call", what: { tool: message.toolName }, since: request.call - 1, text, tokens: tokensOf(text, this.#d.ratio), state: "carried", call: { id: message.toolCallId, tool: message.toolName, result: message } });
     }
   }

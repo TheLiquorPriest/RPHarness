@@ -21,6 +21,8 @@ const MAP = "Fixture map: the quay, the lamp room and the stairs.";
 const BRIEF = `Fixture brief: find out whether the supply boat came.\n\n${LORE}\n\n${MAP}`;
 const TIDES = `Fixture tide table: ${"high water at six, low water at noon; ".repeat(12)}`;
 const WEATHER = `Fixture weather: ${"a gale from the west, rain by night; ".repeat(12)}`;
+const SOUNDING = "Fixture sounding: four fathoms at the bar.";
+const FRAYED = "Fixture report: the lead line is frayed.";
 
 /** The fixture's words: a thing let go is one bracketed line, a kept thing a heading over its text. */
 const WORDS: WindowWords = {
@@ -84,7 +86,9 @@ function rig(answers: readonly Answer[], options: { inner?: RequestPoint; kept?:
   };
   const look: LoopTool = { name: "look", description: "Fixture look.", parameters: { type: "object", properties: {} }, run: async () => said(TIDES) };
   const weather: LoopTool = { name: "weather", description: "Fixture weather.", parameters: { type: "object", properties: {} }, run: async () => said(WEATHER) };
-  const rigged = rigAgent(agent, answers, { clock, recorder, trace, instructions: OPENING, context: [brief], tools: [look, weather, windowTool], point: window.point(options.inner) });
+  // An answer with a report after it: the model reads two parts of text.
+  const sound: LoopTool = { name: "sound", description: "Fixture sounding.", parameters: { type: "object", properties: {} }, run: async () => ({ ...said(SOUNDING), reports: [FRAYED] }) };
+  const rigged = rigAgent(agent, answers, { clock, recorder, trace, instructions: OPENING, context: [brief], tools: [look, weather, sound, windowTool], point: window.point(options.inner) });
   const run = clock.settle(rigged.runner.start({ messages: options.start ?? [user("Go.")] }).done);
   return { run, requests: rigged.scripted.requests, recorder, window, brief, answers: asked, ledgers, kept };
 }
@@ -328,4 +332,16 @@ test("a change and a compaction at one request go in one step: the run's own poi
   expect(all(fourth)).not.toContain(TIDES);
   expect(textOf(result(fourth, "c2")!)).toBe(WEATHER);
   expect(r.recorder.of("window").map((record) => record.event.action)).toEqual(["let_go"]);
+});
+
+test("a result's parts of text stand on lines of their own in its thing: an answer and its report do not run together when the result is handed by name or kept by a handoff", async () => {
+  const note = "The bar is shallow.";
+  const r = rig([call("sound", "c1"), call("window", "w1", { handoff: { note, keep: ["call:c1"] } }), done]);
+  await r.run;
+  const [, second, third] = r.requests;
+  // The model read the answer and its report as two parts.
+  expect((result(second!, "c1") as { content: { text: string }[] }).content.map((part) => part.text)).toEqual([SOUNDING, FRAYED]);
+  // By its name the result is both, one under the other; so it is where a handoff keeps it whole.
+  expect(r.window.text("call:c1")).toBe(`${SOUNDING}\n${FRAYED}`);
+  expect(textOf(third!.messages[1]!)).toBe([`Note: ${note}`, `## call:c1\n\n${SOUNDING}\n${FRAYED}`].join("\n\n"));
 });

@@ -27,10 +27,26 @@ export interface Wanted {
   from: AttachmentRef["from"];
 }
 
-/** What was found, in the order it was named, each under its name as written; and the names nobody could give. */
+/**
+ * What was found, in the order it was named, each under its name as written; the names nobody could
+ * give; and the names of the call that were not handed over because its caller plays a character and
+ * could not read them itself (`AttachDeps.hands`).
+ */
 export interface Given {
   blocks: ContextBlock[];
   missing: string[];
+  withheld: string[];
+}
+
+/**
+ * What an agent that plays a character may hand on by name (§9.4, §13.4: an agent it starts plays
+ * the same character and holds only what that character may know): the character, and whether the
+ * agent holds a tool. The names its definition and the user's pins give are not its choice, and are
+ * given as they are.
+ */
+export interface Hands {
+  plays: string;
+  holds(tool: string): boolean;
 }
 
 export interface AttachDeps {
@@ -47,6 +63,15 @@ export interface AttachDeps {
   most: number;
   /** The moment the items are for (C-T13, R-144): the task the brief gave the agent, and on a continuation the message that continues it; told to the host with the list. */
   moment: AttachMoment;
+  /**
+   * Set where the agent whose call names items plays a character: it hands on only what it holds or
+   * could read itself. A name of its call that is a file, a stretch of the chat or a slice of the
+   * prompt is handed over only where it holds the tool that reads such a thing (`file_read`,
+   * `chat_read`, `prompt`), and is withheld otherwise; a lore entry is read as the agent given it
+   * reads, who plays the same character; a thing of its own window it holds already; and a view of
+   * the host's is asked of the host with the character named (`AttachMoment.handedBy`).
+   */
+  hands?: Hands;
 }
 
 /** A stretch of the chat as a name gives it. */
@@ -55,8 +80,8 @@ type Stretch = { named: string } | { last: number } | { from: number; to: number
 /** What RPH makes of a name. */
 type Kind = { kind: "file"; path: string } | { kind: "chat"; stretch: Stretch } | { kind: "lore"; id: string } | { kind: "prompt" } | { kind: "window" } | { kind: "host" };
 
-/** RPH's own answer for a name: its text, or none (not found); or the host is asked. */
-type Own = { own: true; text: string | undefined } | { own: false };
+/** RPH's own answer for a name: its text, or none (not found, or `withheld` from an agent that plays a character and could not read it itself); or the host is asked. */
+type Own = { own: true; text: string | undefined; withheld?: true } | { own: false };
 
 const HISTORY = /^chat:history\[(.+)\]$/;
 const LAST = /^-(\d+):$/;
@@ -192,8 +217,12 @@ export async function attach(deps: AttachDeps, reader: AgentRef, wanted: readonl
     return joined([head, known ?? "", entry.text]);
   };
 
-  const own = async (ref: string): Promise<Own> => {
+  /** The tool that reads each kind of thing RPH finds itself and a character's own knowledge does not bound. */
+  const reads = { file: "file_read", chat: "chat_read", prompt: "prompt" } as const;
+  const own = async ({ ref, from }: Wanted): Promise<Own> => {
     const kind = kindOf(ref);
+    // A name of the call of an agent that plays a character, of a kind it holds no tool to read: not its to hand on.
+    if (deps.hands !== undefined && from === "delegate" && (kind.kind === "file" || kind.kind === "chat" || kind.kind === "prompt") && !deps.hands.holds(reads[kind.kind])) return { own: true, text: undefined, withheld: true };
     try {
       switch (kind.kind) {
         case "file":
@@ -218,21 +247,24 @@ export async function attach(deps: AttachDeps, reader: AgentRef, wanted: readonl
     }
   };
 
-  const found = await Promise.all(list.map((item) => own(item.ref)));
+  const found = await Promise.all(list.map((item) => own(item)));
   const refs: AttachmentRef[] = list.map((item, at) => ({ ref: item.ref, from: item.from, own: found[at]?.own ?? false }));
+  // The host is told where the call's names come from an agent that plays a character, so that it gives only what that character may hold.
+  const moment: AttachMoment = deps.hands !== undefined && list.some((item) => item.from === "delegate") ? { ...deps.moment, handedBy: deps.hands.plays } : deps.moment;
   let hosted: ContextBlock[] = [];
   if (refs.length > 0) {
     try {
-      hosted = await env.events.attachments(scope, reader, refs, deps.moment);
+      hosted = await env.events.attachments(scope, reader, refs, moment);
     } catch (error) {
       env.log.error("The host could not be told what an agent is given, or give its part of it.", { agent: reader.id, error: error instanceof Error ? error.message : String(error) });
     }
   }
-  const given: Given = { blocks: [], missing: [] };
+  const given: Given = { blocks: [], missing: [], withheld: [] };
   for (const [at, item] of list.entries()) {
     const mine = found[at];
     const text = mine?.own === true ? mine.text : hosted.find((block) => block.name === item.ref)?.text;
-    if (text === undefined) given.missing.push(item.ref);
+    if (mine?.own === true && mine.withheld === true) given.withheld.push(item.ref);
+    else if (text === undefined) given.missing.push(item.ref);
     else given.blocks.push({ name: item.ref, text });
   }
   return given;

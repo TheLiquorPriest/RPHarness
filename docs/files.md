@@ -157,6 +157,18 @@ brief and what it is handed, so what one batch read does not ride on the next pi
 job's agent splits its list the same way (`task` is one of the tools a job's agent may hold). The
 pieces count among the agents of the run and its limits (`jobs.run.*` in a job), not among the jobs.
 
+### What an agent that plays a character hands on
+
+An agent it starts plays the same character and holds only what that character may know. So the
+names its own call attaches (`attach`, in `task`, `delegate` or `job_start`) are handed over only
+where it holds them or could read them itself: a thing of its own window; a lore entry, read as the
+one given it reads; a file, a stretch of the chat or a slice of the prompt only where its
+definition gives it the tool that reads such a thing (`file_read`, `chat_read`, `prompt`); and a
+view of the host's as the host gives it for that character ([hosts.md](hosts.md), `handedBy`). A
+name withheld is told in the call's answer (`withheld` in `.prompts/delegation.md`). What its
+definition's `given:` and the user's pins name is not its choice and is given as it is. An agent
+that plays nobody hands on whatever it names.
+
 ### Readers
 
 `lore_read`, `chat_read` and `file_read` take a `question`. Asked with one, the tool reads what it

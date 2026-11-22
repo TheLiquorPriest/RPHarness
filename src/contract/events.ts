@@ -47,6 +47,14 @@ export interface AttachMoment {
    * over. The host gives its views' text as for a start, to be measured, and keeps no list.
    */
   preview?: true;
+  /**
+   * The character played by the agent whose call names items of this list (those `from: "delegate"`),
+   * where it plays one: such an agent hands on only what that character may hold, so the host gives
+   * those names only where they are that character's own, and gives no text for the others (RPH
+   * tells the caller they could not be found). Absent where the caller plays nobody. A host that
+   * keeps no account of what a character may know gives as it gave before.
+   */
+  handedBy?: string;
 }
 
 /**

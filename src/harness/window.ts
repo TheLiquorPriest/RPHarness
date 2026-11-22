@@ -5,10 +5,10 @@
 // stands there (`briefing:<name>`) and the rest of the briefing as one (`briefing:rest`), what the
 // session carries (`carry`) and each item given by name (`given:<ref>`); a sub-agent's or a job's
 // agent's, each item given by name in its brief. The results of every agent's calls are its window's
-// own to find. What is let go is kept whole in the turn's `cache/window/` (the session's for a run
-// with no turn), a file for each agent's session, so a run that goes on after a restart puts the same
-// changes in place again. Every word is a file's: the lines of `.prompts/window.md` and the layout of
-// `.prompts/window-kept.md`.
+// own to find. What is let go, and what a window holds in a message of its own making, is kept whole
+// in the turn's `cache/window/` (the session's for a run with no turn), a file for each agent's
+// session, so a run that goes on after a restart puts the same changes in place again. Every word is
+// a file's: the lines of `.prompts/window.md` and the layout of `.prompts/window-kept.md`.
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AgentRef, ContextBlock, FilesPort, JsonObject, Log, Places, RunScope } from "../contract";
 import type { Guidance } from "../files/api";
@@ -31,9 +31,9 @@ const KEPT_PART = "window-kept";
 
 /**
  * An activated lore entry, as the lead may read it: what finds it in the prompt (`carried`, its
- * text as the host says the prompt carries it, else `text`, its text as read; one with neither is
- * not looked for), and what its line says of it (its title, and the host's index line where it
- * keeps one).
+ * text as the host says the prompt carries it, else `text`, its text as read, where the prompt does
+ * not hold the first; one with neither is not looked for), and what its line says of it (its title,
+ * and the host's index line where it keeps one).
  */
 export interface LoreText {
   id: string;
@@ -124,16 +124,14 @@ export function leadPlaced(of: LeadPlaced): Placed {
       });
       if (places.length > 0) things.push({ name: `prompt:${slice.marker}`, kind: "prompt", what: { slice: slice.kind }, places, piece: { part: "prompt", name: slice.kind } });
     }
-    // Each entry that activated, where its text stands in a message of the prompt.
+    // Each entry that activated, where its text stands in a message of the prompt: as the host says the prompt carries it, else as it is read.
     for (const entry of prompt.lore) {
-      const sought = (entry.carried ?? entry.text ?? "").trim();
-      if (sought === "") continue;
-      for (const message of messages.values()) {
+      const texts = [entry.carried, entry.text].map((text) => text?.trim() ?? "").filter((text) => text !== "");
+      const found = texts.flatMap((sought) => [...messages.values()].flatMap((message) => {
         const at = textOf(message).indexOf(sought);
-        if (at < 0) continue;
-        things.push({ name: `lore:${entry.id}`, kind: "lore", what: { title: entry.title, id: entry.id, ...(entry.gist !== undefined ? { gist: entry.gist } : {}) }, places: [{ message, ranges: [[at, at + sought.length]] }], piece: { part: "prompt", name: "lore" } });
-        break;
-      }
+        return at < 0 ? [] : [{ message, ranges: [[at, at + sought.length] as const] }];
+      }))[0];
+      if (found !== undefined) things.push({ name: `lore:${entry.id}`, kind: "lore", what: { title: entry.title, id: entry.id, ...(entry.gist !== undefined ? { gist: entry.gist } : {}) }, places: [found], piece: { part: "prompt", name: "lore" } });
     }
   }
   if (of.carry !== undefined) {

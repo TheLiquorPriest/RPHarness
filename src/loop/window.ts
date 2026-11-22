@@ -4,7 +4,8 @@
 // entry, a section of the briefing, an item given by name, what the session carries); the results
 // of its own calls are found in its work as they come (`call:<callId>`); a stretch of its own work is
 // named by the calls it runs between (`work:<callId>..<callId>`). Its opening block and its tools
-// are never among them.
+// are never among them, and neither is what it started from where that is another's work: a fork's
+// window holds its brief and its own calls, and nothing of its caller's that stands before them.
 //
 // A change is asked for in a tool call and put in place at the agent's next request, through the
 // run's point before it, every change asked since in one step, one after another on the request as
@@ -12,18 +13,22 @@
 // it back, or the agent's own note in its place: inside the message that holds it, where it is text
 // there; in place of its result, where it is a call's (its call's message stays, so no call is ever
 // parted from its result); or one line in place of the whole stretch. Brought back, it is whole
-// again where its line stands; where its place is gone (a handoff left it, a compaction summarized
-// the work that held it), it comes after the agent's work so far, laid out with its name. A handoff
-// puts one message in place of everything after the opening block: the agent's note and the things
-// it keeps, whole. Only the messages that change are put in place; the opening block is never
+// again where its line stands, what inside it stays let go still its line; where its place is gone
+// (a handoff left it, a compaction summarized the work that held it), it comes after the agent's
+// work so far, laid out with its name. A handoff puts one message in place of everything after the
+// opening block: the agent's note and the things it keeps, whole; what the layout leaves out of them
+// follows it, plain. Only the messages that change are put in place; the opening block is never
 // touched. What the request then holds is described as the harness described it, less what is let
 // go; what a change spared and what the next call writes again are counted, and told to the trace.
+// The answer to the call that asks is worked out the same way, each change put in place on a copy
+// of the agent's last request as the changes before it leave it, so it says what the trace is told.
 //
 // Where nothing is asked, the run's own point (compaction) is asked as before, and what it puts in
 // place is followed: what it replaced in the run's fixed context (what the session carries, made
 // afresh) is the thing in its new message; what its summary stands for is gone, and can be brought
 // back. What was let go is kept whole for the harness to keep (`keep`), so that it comes back after a
-// restart: a window made with what was kept puts the same changes in place at its first request.
+// restart: a window made with what was kept puts the same changes in place at its first request,
+// a handoff in place of the work up to the call that asked it, and what came after as it was.
 // Every word a model reads here comes from the words its builder gives (`.prompts/window.md`,
 // `.prompts/window-kept.md`).
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
@@ -65,7 +70,11 @@ export interface WindowWords {
   kept(fields: JsonObject): string | undefined;
 }
 
-/** What a window keeps whole for after a restart: each thing let go or gone, with its text, and the handoff made, where one was. */
+/**
+ * What a window keeps whole for after a restart: each thing let go or gone, and each thing carried in
+ * a message the window made (which the session's file does not keep), with its text, in the order
+ * they came into the window; and the handoff made, where one was.
+ */
 export interface KeptWindow {
   things: KeptThing[];
   handoff?: { note: string; keep: string[]; after: string };
@@ -78,9 +87,12 @@ export interface KeptThing {
   text: string;
   tokens: number;
   since: number;
-  state: "let_go" | "gone";
+  /** `carried`: whole in a message the window made, a handoff's fresh window or what brought it back after the work. */
+  state: "let_go" | "gone" | "carried";
   note?: string;
   left?: "handoff" | "summary";
+  /** For a thing brought back after its place went: where its message stands in the work, after the results of the call `after`, or at the work's start. */
+  back?: { after?: string };
 }
 
 export interface WindowDeps {
@@ -108,7 +120,7 @@ export interface LedgerRow {
   note?: string;
   /** For a thing gone: a handoff left it, or a compaction summarized the work that held it. */
   left?: "handoff" | "summary";
-  /** For a thing inside a stretch of work let go: that stretch. */
+  /** For a thing inside a thing let go, so that the request holds neither it nor its line: that thing, a stretch of work or the text that holds its own. */
   within?: string;
 }
 
@@ -122,9 +134,16 @@ export interface WindowAsk {
 /** Why a change asked for will not be put in place. */
 export type Refusal = "unknown" | "already" | "not_let_go" | "inside" | "reversed" | "twice";
 
-/** Each change asked: put in place at the next request, with what it spares on each later call (less than 0 where it adds), or why not. */
+/**
+ * Each change asked: put in place at the next request, or why not. `tokens` is what the request
+ * holds of the thing before the change (a thing brought back: what it comes back as; one brought
+ * back after the work: its text whole), and `spared` what each later call is spared by the change
+ * (less than 0 where it adds), each as the change puts it in place on the request as the changes
+ * before it leave it, the size the trace's `window` record gives. `still`: what stays let go inside
+ * a thing brought back, each its line there.
+ */
 export type ChangeOutcome =
-  | { op: "let_go" | "bring_back"; name: string; ok: true; tokens: number; spared: number; note?: true; after?: true }
+  | { op: "let_go" | "bring_back"; name: string; ok: true; tokens: number; spared: number; note?: true; after?: true; still?: string[] }
   | { op: "let_go" | "bring_back"; name: string; ok: false; why: Refusal; within?: string };
 
 /** What a call asked of its window comes to, from the agent's last request. */
@@ -141,8 +160,8 @@ export interface Asked {
   queued: boolean;
 }
 
-/** A change waiting for the next request. */
-type Change = { op: "let_go"; name: string; note?: string; quiet?: true } | { op: "bring_back"; name: string } | { op: "handoff"; note: string; keep: readonly string[]; after: string; quiet?: true };
+/** A change waiting for the next request; one made again after a restart is `quiet` (it was told when it was made), and a thing brought back after the work then goes `after` the results of the call its message stood after. */
+type Change = { op: "let_go"; name: string; note?: string; quiet?: true } | { op: "bring_back"; name: string; quiet?: true; after?: string } | { op: "handoff"; note: string; keep: readonly string[]; after: string; quiet?: true };
 
 /** A cut of a message's text: its stretch, and what stands there in its place. */
 interface Cut {
@@ -158,6 +177,10 @@ interface Home {
   part: RequestPartKind;
   partName?: string;
   things: Thing[];
+  /** A message of the window's own making: a handoff's fresh window (`handoff`), or what brings a thing back after the work (`back`). Its builder placed every other. */
+  made?: "handoff" | "back";
+  /** For what brings a thing back after the work: the call whose results it came after, none where it came first. */
+  after?: string;
 }
 
 interface Place {
@@ -202,7 +225,7 @@ interface Done {
   quiet: boolean;
 }
 
-/** A message's text as the window's offsets count it: its text parts, joined. */
+/** A message's text as the window's offsets count it: its text parts, joined with nothing between them. */
 export function textOf(message: AgentMessage): string {
   const m = message as Message;
   if (typeof m.content === "string") return m.content;
@@ -326,6 +349,22 @@ function stretchOf(name: string): { first: string; last: string } | undefined {
   return found?.[1] === undefined || found[2] === undefined ? undefined : { first: found[1].trim(), last: found[2].trim() };
 }
 
+/** Puts `saved`'s fields back on `target` as they were when it was copied: a field set since goes. */
+function refill<T extends object>(target: T, saved: T): void {
+  for (const key of Object.keys(target)) if (!Object.hasOwn(saved, key)) delete (target as Record<string, unknown>)[key];
+  Object.assign(target, saved);
+}
+
+/** Where `sought` stands in `text` overlapping none of `taken`: the first such place from `from` on, else the first before it; -1 where there is none. */
+function placeIn(text: string, sought: string, from: number, taken: readonly (readonly [number, number])[]): number {
+  for (const start of [from, 0]) {
+    for (let at = text.indexOf(sought, start); at >= 0; at = text.indexOf(sought, at + 1)) {
+      if (!taken.some(([s, e]) => at < e && at + sought.length > s)) return at;
+    }
+  }
+  return -1;
+}
+
 export class Window {
   readonly #d: WindowDeps;
   readonly #things = new Map<string, Thing>();
@@ -370,6 +409,38 @@ export class Window {
 
   #rangesIn(thing: Thing, home: Home): readonly (readonly [number, number])[] {
     return (thing.places ?? []).filter((place) => place.home === home).flatMap((place) => place.ranges);
+  }
+
+  /**
+   * Where the agent's own work begins in `work`: after the last message its builder placed that
+   * stands there. A fork starts from its caller's work with its own brief after it, so its caller's
+   * calls are none of its own; every other agent's brief stands in its run's fixed context, and all
+   * of its work is its own.
+   */
+  #ownFrom(work: readonly AgentMessage[]): number {
+    let from = 0;
+    for (const home of this.#homes) {
+      if (home.made !== undefined) continue;
+      const at = work.indexOf(home.current);
+      if (at >= from) from = at + 1;
+    }
+    return from;
+  }
+
+  /**
+   * Where a stretch named by its two calls lies in `work`, whole groups of calls: from the message
+   * that makes its first call up to, and not with, what follows the last result of its last. It is
+   * looked for in the agent's own work alone. `reversed` where its last call comes before its
+   * first; undefined where the agent's own work holds no such calls.
+   */
+  #span(work: readonly AgentMessage[], first: string, last: string): [number, number] | "reversed" | undefined {
+    const own = this.#ownFrom(work);
+    const mine = own === 0 ? work : work.slice(own);
+    const from = groupOf(mine, first);
+    const to = groupOf(mine, last);
+    if (from === undefined || to === undefined) return undefined;
+    if (to[0] < from[0]) return "reversed";
+    return [own + from[0], own + Math.max(from[1], to[1]) + 1];
   }
 
   /** The run's point before each request: the window's changes first, then the run's own point (`inner`, compaction) on the request as they leave it. */
@@ -425,19 +496,29 @@ export class Window {
     return queued.flatMap((change) => this.#put(change, scene, words, calls));
   }
 
-  /** The results in the request that are not yet things of the window, each from the call before this request on. */
+  /**
+   * The results in the agent's own work that are not yet things of the window, each from the call
+   * before this request on; a result's text is its parts of text one under another (its answer, then
+   * each report), as its size is counted. What the agent started from is not its own: a fork's
+   * window holds none of its caller's results.
+   */
   #seen(request: PendingRequest): void {
     this.#last = request;
-    for (const message of request.messages.slice(request.context.to)) {
+    const work = request.messages.slice(request.context.to);
+    for (const message of work.slice(this.#ownFrom(work))) {
       if (message.role !== "toolResult") continue;
       const name = `call:${message.toolCallId}`;
       if (this.#things.has(name)) continue;
-      const text = textOf(message);
+      const text = messageText(message);
       this.#things.set(name, { name, kind: "call", what: { tool: message.toolName }, since: request.call - 1, text, tokens: tokensOf(text, this.#d.ratio), state: "carried", call: { id: message.toolCallId, tool: message.toolName, result: message } });
     }
   }
 
-  /** What the run's own point put in place: what it made afresh in the fixed context is the thing in its new message; what it summarized is gone. */
+  /**
+   * What the run's own point put in place: what it made afresh in the fixed context is the thing in
+   * its new message; what it summarized is gone, with everything that stood inside a stretch let go
+   * whose line went, however deep (a stretch let go inside another).
+   */
   #followed(request: PendingRequest, spans: readonly RequestSpan[]): void {
     for (const span of spans) {
       const replaced = request.messages.slice(span.from, span.to);
@@ -456,7 +537,7 @@ export class Window {
         }
       }
       const gone = new Set(replaced);
-      // What stood inside a stretch let go goes with it.
+      // What stood inside a stretch let go goes with it, and so does what stood inside that.
       const within = this.#within();
       const lost = new Set<Thing>();
       for (const thing of this.#things.values()) {
@@ -464,26 +545,42 @@ export class Window {
         const where = thing.places?.some((place) => gone.has(place.home.current)) === true || (thing.call !== undefined && thing.places === undefined && [...gone].some((message) => message.role === "toolResult" && message.toolCallId === thing.call?.id)) || (thing.work?.line !== undefined && thing.places === undefined && gone.has(thing.work.line));
         if (where) lost.add(thing);
       }
-      for (const [thing, outer] of within) if (lost.has(this.#things.get(outer) as Thing)) lost.add(thing);
+      for (let more = true; more; ) {
+        more = false;
+        for (const [thing, outer] of within) {
+          const around = this.#things.get(outer);
+          if (around === undefined || !lost.has(around) || lost.has(thing)) continue;
+          lost.add(thing);
+          more = true;
+        }
+      }
+      // A thing gone is its text by its name, kept to come back after the work: no line stands for it, and a stretch is no stretch of the work any more.
       for (const thing of lost) {
         thing.state = "gone";
         thing.left = "summary";
+        delete thing.note;
         delete thing.places;
         delete thing.outer;
+        delete thing.work;
+        if (thing.call !== undefined) delete thing.call.line;
       }
       for (const home of this.#homes) if (gone.has(home.current)) home.things.length = 0;
     }
   }
 
-  /** The ledger as of the agent's last request: every thing in the order it came into the window (what its builder placed, then each result as it came), with the request's size. */
+  /**
+   * The ledger as of the agent's last request: every thing in the order it came into the window
+   * (what its builder placed, then each result as it came, a stretch of work from when it is let go
+   * or held as text), with the request's size.
+   */
   ledger(): { rows: LedgerRow[]; tokens: number } {
     const last = this.#last;
     const calls = last?.call ?? 0;
     const within = this.#within();
     const rows: LedgerRow[] = [];
     for (const thing of this.#things.values()) {
-      if (thing.kind === "work" && thing.state === "carried") continue;
-      const inside = within.get(thing);
+      // What stands inside a thing let go, a stretch of work or the text that holds its own, is not in the request, whatever its own state.
+      const inside = within.get(thing) ?? this.#letGoAround(thing);
       rows.push({
         name: thing.name,
         kind: thing.kind,
@@ -521,27 +618,35 @@ export class Window {
     const stretch = stretchOf(name);
     const work = this.#last?.messages.slice(this.#last.context.to);
     if (stretch === undefined || work === undefined) return undefined;
-    const from = groupOf(work, stretch.first);
-    const to = groupOf(work, stretch.last);
-    if (from === undefined || to === undefined || to[0] < from[0]) return undefined;
-    return stretchText(work.slice(from[0], Math.max(from[1], to[1]) + 1));
+    const span = this.#span(work, stretch.first, stretch.last);
+    return span === undefined || span === "reversed" ? undefined : stretchText(work.slice(span[0], span[1]));
   }
 
-  /** The message that holds a thing as itself, where it is carried whole and its builder placed it: what a compaction may make afresh. */
+  /**
+   * The message that holds a thing as itself, where it is carried whole and its builder placed it:
+   * what a compaction may make afresh. A message of the window's own making (a handoff's fresh
+   * window, what brought a thing back after the work) is none: it holds the agent's note and the
+   * other things it keeps too.
+   */
   carried(name: string): AgentMessage | undefined {
     const thing = this.#things.get(name);
     const home = thing?.places?.[0]?.home;
-    return thing?.state === "carried" && home !== undefined && home.current === home.placed ? home.current : undefined;
+    return thing?.state === "carried" && home !== undefined && home.made === undefined && home.current === home.placed ? home.current : undefined;
   }
 
   /**
    * Whether a thing stands whole in the agent's requests from its next one on, what it asked since
    * its last request counted, the last change standing: carried with nothing it stands inside let
-   * go, or kept by a handoff it asked. Undefined where the window holds no such thing.
+   * go, or kept by a handoff it asked. Undefined where the window holds no such thing; but an entry
+   * of the lore (`lore:<id>`) the window found no place for stands somewhere in the prompt, so it is
+   * not whole there where nothing of the prompt the agent was given is: false then.
    */
   keeps(name: string): boolean | undefined {
     const thing = this.#things.get(name.trim());
-    if (thing === undefined) return undefined;
+    if (thing === undefined) {
+      const slices = [...this.#things.values()].filter((other) => other.kind === "prompt");
+      return name.trim().startsWith("lore:") && slices.length > 0 && slices.every((slice) => this.keeps(slice.name) === false) ? false : undefined;
+    }
     const asked = (at: Thing): boolean | undefined => {
       let whole: boolean | undefined;
       for (const change of this.#queued) if (change.op !== "handoff" && change.name === at.name) whole = change.op === "bring_back";
@@ -599,123 +704,195 @@ export class Window {
   /**
    * What the agent asks in one call (`window`), checked against its window as its last request had
    * it and the changes asked since: each waits for its next request, and the answer says what it
-   * spares on each later call and what the next call writes again.
+   * spares on each later call and what the next call writes again. Each change is tried, in the
+   * order the next request puts them in place, on a copy of the last request as the changes before
+   * it leave it: what it is refused for, and what it spares, are what it will do there, the sizes
+   * the trace's `window` record gives. The window is as it was after.
    */
   async ask(asked: WindowAsk, callId: string): Promise<Asked> {
     const words = await this.#d.words();
     const last = this.#last;
+    const ratio = this.#d.ratio;
+    const calls = last?.call ?? 0;
+    const messages = last?.messages ?? [];
+    const scene: Scene = { fixed: messages.slice(last?.context.from ?? 0, last?.context.to ?? 0), work: messages.slice(last?.context.to ?? 0) };
     const pending = new Set(this.#queued.flatMap((change) => (change.op === "handoff" ? [] : [change.name])));
-    const within = this.#within();
     const changes: ChangeOutcome[] = [];
     const queued: Change[] = [];
-    const firsts: number[] = [];
-    const messages = last?.messages ?? [];
-    const work = last === undefined ? [] : messages.slice(last.context.to);
-    const placeOf = (thing: Thing): number => {
-      const home = thing.places?.[0]?.home;
-      if (home !== undefined) return messages.indexOf(home.current);
-      if (thing.call !== undefined) {
-        const group = groupOf(work, thing.call.id);
-        return group === undefined || last === undefined ? -1 : last.context.to + group[0];
-      }
-      if (thing.work?.line !== undefined) return messages.indexOf(thing.work.line);
-      return -1;
-    };
-    const lineTokens = (thing: Pick<Thing, "name" | "kind" | "what" | "tokens">, note: string | undefined): number => tokensOf(this.#line(words, thing, note), this.#d.ratio);
-    for (const { name: asked_, note } of asked.letGo) {
-      const name = asked_.trim();
-      if (pending.has(name)) {
-        changes.push({ op: "let_go", name, ok: false, why: "twice" });
-        continue;
-      }
-      const stretch = stretchOf(name);
-      const thing = this.#things.get(name);
-      if (thing === undefined && stretch !== undefined) {
-        const from = groupOf(work, stretch.first);
-        const to = groupOf(work, stretch.last);
-        if (from === undefined || to === undefined) {
-          changes.push({ op: "let_go", name, ok: false, why: "unknown" });
-          continue;
-        }
-        if (to[0] < from[0]) {
-          changes.push({ op: "let_go", name, ok: false, why: "reversed" });
-          continue;
-        }
-        const held = work.slice(from[0], Math.max(from[1], to[1]) + 1);
-        const tokens = promptTokens(held as Message[], this.#d.ratio);
-        const spared = tokens - lineTokens({ name, kind: "work", what: { from: stretch.first, to: stretch.last }, tokens }, note);
-        changes.push({ op: "let_go", name, ok: true, tokens, spared, ...(note !== undefined ? { note: true as const } : {}) });
-        queued.push({ op: "let_go", name, ...(note !== undefined ? { note } : {}) });
-        if (last !== undefined) firsts.push(last.context.to + from[0]);
-        pending.add(name);
-        continue;
-      }
-      if (thing === undefined || thing.state === "gone") {
-        changes.push({ op: "let_go", name, ok: false, why: "unknown" });
-        continue;
-      }
-      const outer = within.get(thing) ?? this.#letGoAround(thing);
-      if (outer !== undefined) {
-        changes.push({ op: "let_go", name, ok: false, why: "inside", within: outer });
-        continue;
-      }
-      if (thing.state === "let_go") {
-        changes.push({ op: "let_go", name, ok: false, why: "already" });
-        continue;
-      }
-      const spared = thing.tokens - lineTokens(thing, note);
-      changes.push({ op: "let_go", name, ok: true, tokens: thing.tokens, spared, ...(note !== undefined ? { note: true as const } : {}) });
-      queued.push({ op: "let_go", name, ...(note !== undefined ? { note } : {}) });
-      firsts.push(placeOf(thing));
-      pending.add(name);
-    }
-    for (const asked_ of asked.bringBack) {
-      const name = asked_.trim();
-      const thing = this.#things.get(name);
-      if (pending.has(name)) {
-        changes.push({ op: "bring_back", name, ok: false, why: "twice" });
-        continue;
-      }
-      if (thing === undefined) {
-        changes.push({ op: "bring_back", name, ok: false, why: "unknown" });
-        continue;
-      }
-      const outer = within.get(thing) ?? this.#letGoAround(thing);
-      if (outer !== undefined) {
-        changes.push({ op: "bring_back", name, ok: false, why: "inside", within: outer });
-        continue;
-      }
-      if (thing.state === "carried") {
-        changes.push({ op: "bring_back", name, ok: false, why: "not_let_go" });
-        continue;
-      }
-      // Where its place is gone it comes after the agent's work so far, laid out with its name.
-      const after = thing.state === "gone";
-      const added = after ? tokensOf(words.kept({ things: [{ name, text: thing.text }] }) ?? "", this.#d.ratio) : thing.tokens - lineTokens(thing, thing.note);
-      changes.push({ op: "bring_back", name, ok: true, tokens: thing.tokens, spared: -added, ...(after ? { after: true as const } : {}) });
-      queued.push({ op: "bring_back", name });
-      firsts.push(after ? messages.length : placeOf(thing));
-      pending.add(name);
-    }
     let handoff: Asked["handoff"];
-    let spared = changes.reduce((sum, change) => sum + (change.ok ? change.spared : 0), 0);
-    let following = 0;
-    if (asked.handoff !== undefined) {
-      const keep = asked.handoff.keep.map((name) => name.trim());
-      const known = keep.filter((name) => this.#things.has(name) || stretchOf(name) !== undefined);
-      handoff = { keep: known, unknown: keep.filter((name) => !known.includes(name)) };
-      queued.push({ op: "handoff", note: asked.handoff.note, keep: known, after: callId });
-      const fresh = tokensOf(this.#handoffText(words, asked.handoff.note, known.flatMap((name) => this.#keptOf(name))), this.#d.ratio);
-      const from = last?.context.from ?? 0;
-      spared = promptTokens(messages.slice(from) as Message[], this.#d.ratio) - fresh;
-      following = fresh;
-    } else if (firsts.length > 0) {
-      const first = Math.min(...firsts.map((at) => (at < 0 ? messages.length : at)));
-      following = Math.max(0, promptTokens(messages.slice(first) as Message[], this.#d.ratio) - spared);
+    let spared = 0;
+    // The first message, of the request's fixed context and work, that the changes of this call put another in place of.
+    let first: number | undefined;
+    const lineTokens = (thing: Pick<Thing, "name" | "kind" | "what" | "tokens">, note: string | undefined): number => tokensOf(this.#line(words, thing, note), ratio);
+    const restore = this.#held();
+    try {
+      for (const change of this.#queued) this.#put(change, scene, words, calls);
+      /** Puts a change in place on the copy, as the next request will: what it did, or undefined where it changes nothing. */
+      const tried = (change: Change): Done | undefined => {
+        const before = [...scene.fixed, ...scene.work];
+        const done = this.#put(change, scene, words, calls)[0];
+        if (done === undefined) return undefined;
+        const after = [...scene.fixed, ...scene.work];
+        let at = 0;
+        while (at < before.length && at < after.length && before[at] === after[at]) at += 1;
+        first = Math.min(first ?? at, at);
+        spared += done.spared;
+        queued.push(change);
+        if (change.op !== "handoff") pending.add(change.name);
+        return done;
+      };
+      for (const { name: written, note } of asked.letGo) {
+        const name = written.trim();
+        const refused = (why: Refusal, within?: string): void => void changes.push({ op: "let_go", name, ok: false, why, ...(within !== undefined ? { within } : {}) });
+        if (pending.has(name)) {
+          refused("twice");
+          continue;
+        }
+        const thing = this.#things.get(name);
+        const stretch = thing === undefined ? stretchOf(name) : undefined;
+        if (stretch !== undefined) {
+          const span = this.#span(scene.work, stretch.first, stretch.last);
+          if (span === "reversed") {
+            refused("reversed");
+            continue;
+          }
+          if (span === undefined) {
+            const around = this.#letGoOver(stretch.first) ?? this.#letGoOver(stretch.last);
+            refused(around !== undefined ? "inside" : "unknown", around);
+            continue;
+          }
+        } else if (thing === undefined || thing.state === "gone") {
+          refused("unknown");
+          continue;
+        } else {
+          const outer = this.#within().get(thing) ?? this.#letGoAround(thing);
+          if (outer !== undefined) {
+            refused("inside", outer);
+            continue;
+          }
+          if (thing.state === "let_go") {
+            refused("already");
+            continue;
+          }
+        }
+        const done = tried({ op: "let_go", name, ...(note !== undefined ? { note } : {}) });
+        const letGo = this.#things.get(name);
+        if (done === undefined || letGo === undefined) {
+          refused("unknown");
+          continue;
+        }
+        changes.push({ op: "let_go", name, ok: true, tokens: done.spared + lineTokens(letGo, note), spared: done.spared, ...(note !== undefined ? { note: true as const } : {}) });
+      }
+      for (const written of asked.bringBack) {
+        const name = written.trim();
+        const refused = (why: Refusal, within?: string): void => void changes.push({ op: "bring_back", name, ok: false, why, ...(within !== undefined ? { within } : {}) });
+        const thing = this.#things.get(name);
+        if (pending.has(name)) {
+          refused("twice");
+          continue;
+        }
+        if (thing === undefined) {
+          refused("unknown");
+          continue;
+        }
+        const outer = this.#within().get(thing) ?? this.#letGoAround(thing);
+        if (outer !== undefined) {
+          refused("inside", outer);
+          continue;
+        }
+        if (thing.state === "carried") {
+          refused("not_let_go");
+          continue;
+        }
+        // Where its place is gone it comes after the agent's work so far, laid out with its name, whole; else in its place, what stands let go inside it still its line.
+        const after = thing.state === "gone";
+        const line = after ? 0 : lineTokens(thing, thing.note);
+        const still = after ? [] : this.#stillIn(thing);
+        const tokens = thing.tokens;
+        const done = tried({ op: "bring_back", name });
+        if (done === undefined) {
+          refused("unknown");
+          continue;
+        }
+        changes.push({ op: "bring_back", name, ok: true, tokens: after ? tokens : line - done.spared, spared: done.spared, ...(after ? { after: true as const } : {}), ...(still.length > 0 ? { still } : {}) });
+      }
+      if (asked.handoff !== undefined) {
+        const keep = [...new Set(asked.handoff.keep.map((name) => name.trim()))];
+        // A name is kept where the window can give its text whole: a thing of it, or a stretch of the agent's own work.
+        const known = keep.filter((name) => this.text(name) !== undefined);
+        handoff = { keep: known, unknown: keep.filter((name) => !known.includes(name)) };
+        tried({ op: "handoff", note: asked.handoff.note, keep: known, after: callId });
+      }
+    } finally {
+      restore();
     }
+    // What the next call writes again: everything from the first change on, as the changes leave it.
+    const following = first === undefined ? 0 : promptTokens([...scene.fixed, ...scene.work].slice(first) as Message[], ratio);
     this.#queued.push(...queued);
     const weights = this.#d.weights();
     return { changes, ...(handoff !== undefined ? { handoff } : {}), spared, saved: Math.round(spared * weights.cached), following, cost: Math.round(following * weights.write), queued: queued.length > 0 };
+  }
+
+  /**
+   * The window's own state as it stands, and what puts it back: which things it holds, each one's
+   * fields and each message's, and the handoff made. A change tried on a copy of the request
+   * (`ask`) changes them as it would at the next request; this undoes it.
+   */
+  #held(): () => void {
+    const things = [...this.#things];
+    const fields = things.map(([, thing]) => ({ thing, own: { ...thing }, call: thing.call !== undefined ? { ...thing.call } : undefined, work: thing.work !== undefined ? { ...thing.work } : undefined }));
+    const homes = this.#homes.map((home) => ({ home, own: { ...home }, things: [...home.things] }));
+    const handed = this.#handedAfter;
+    return () => {
+      this.#things.clear();
+      for (const [name, thing] of things) this.#things.set(name, thing);
+      for (const { thing, own, call, work } of fields) {
+        refill(thing, own);
+        if (thing.call !== undefined && call !== undefined) refill(thing.call, call);
+        if (thing.work !== undefined && work !== undefined) refill(thing.work, work);
+      }
+      for (const { home, own, things: held } of homes) {
+        refill(home, own);
+        home.things.splice(0, home.things.length, ...held);
+      }
+      this.#homes.splice(0, this.#homes.length, ...homes.map(({ home }) => home));
+      this.#handedAfter = handed;
+    };
+  }
+
+  /** The stretch let go whose line stands where the call `id` was, the outermost where one is inside another: what a stretch over that call stands inside. */
+  #letGoOver(id: string): string | undefined {
+    let around: Thing | undefined;
+    for (const thing of this.#things.values()) if (thing.state === "let_go" && thing.work?.original.some((message) => callIds(message).includes(id)) === true) around = thing;
+    if (around === undefined) return undefined;
+    const within = this.#within();
+    for (let outer = within.get(around); outer !== undefined; outer = within.get(around)) {
+      const next = this.#things.get(outer);
+      if (next === undefined) break;
+      around = next;
+    }
+    return around.name;
+  }
+
+  /**
+   * What stays let go inside a thing brought back in its place, each its line there: in a stretch,
+   * each thing let go that stands in it; in a text, each thing let go whose text stands in it with
+   * nothing let go between them.
+   */
+  #stillIn(thing: Thing): string[] {
+    if (thing.work !== undefined) return [...this.#within()].flatMap(([inner, outer]) => (outer === thing.name && inner.state === "let_go" ? [inner.name] : []));
+    const still: string[] = [];
+    for (const inner of this.#things.values()) {
+      if (inner === thing || inner.state !== "let_go") continue;
+      for (let at = inner.outer; at !== undefined; at = at.outer) {
+        if (at === thing) {
+          still.push(inner.name);
+          break;
+        }
+        if (at.state !== "carried") break;
+      }
+    }
+    return still;
   }
 
   /** What a thing kept by a handoff is laid out as: its name and its text whole. */
@@ -724,8 +901,40 @@ export class Window {
     return text === undefined ? [] : [{ name, text }];
   }
 
-  #handoffText(words: WindowWords, note: string, things: readonly { name: string; text: string }[]): string {
-    return words.kept({ note, ...(things.length > 0 ? { things: things.map((thing) => ({ ...thing })) } : {}) }) ?? note;
+  /**
+   * A note and things whole as `.prompts/window-kept.md` lays them out, with where each thing's text
+   * stands there: a handoff's fresh window, or a thing brought back where its place was gone. What
+   * the layout leaves out of them follows what it lays out, each whole, plain and one after another,
+   * so that what is kept is kept whatever the layout; with no layout, that is all of it.
+   */
+  #laid(words: WindowWords, note: string | undefined, things: readonly { name: string; text: string }[]): { text: string; at: Map<string, [number, number]> } {
+    let text = words.kept({ ...(note !== undefined ? { note } : {}), ...(things.length > 0 ? { things: things.map((thing) => ({ ...thing })) } : {}) }) ?? "";
+    const at = new Map<string, [number, number]>();
+    const taken: [number, number][] = [];
+    const lacking: { name?: string; text: string }[] = [];
+    const sought = note?.trim() ?? "";
+    if (sought !== "") {
+      const found = placeIn(text, sought, 0, taken);
+      if (found >= 0) taken.push([found, found + sought.length]);
+      else lacking.push({ text: sought });
+    }
+    let from = 0;
+    for (const thing of things) {
+      const whole = thing.text.trim();
+      const found = whole === "" ? -1 : placeIn(text, whole, from, taken);
+      if (found < 0) {
+        lacking.push({ name: thing.name, text: whole });
+        continue;
+      }
+      at.set(thing.name, [found, found + whole.length]);
+      taken.push([found, found + whole.length]);
+      from = found + whole.length;
+    }
+    for (const piece of lacking) {
+      if (piece.text !== "") text = `${text.trimEnd()}${text.trim() === "" ? "" : "\n\n"}${piece.text}`;
+      if (piece.name !== undefined) at.set(piece.name, [text.length - piece.text.length, text.length]);
+    }
+    return { text, at };
   }
 
   /** The line that stands in a thing's place while it is let go: what it was, its size and the call that brings it back, or with the agent's note. */
@@ -739,7 +948,7 @@ export class Window {
     if (change.op === "handoff") return this.#handoff(change, scene, words);
     const thing = this.#things.get(change.name) ?? (change.op === "let_go" ? this.#stretch(change.name, scene, calls) : undefined);
     if (thing === undefined) return [];
-    const quiet = change.op === "let_go" && change.quiet === true;
+    const quiet = change.quiet === true;
     const before = promptTokens([...scene.fixed, ...scene.work] as Message[], this.#d.ratio);
     const measure = (action: Done["action"]): Done[] => [{ action, items: [{ id: thing.name, tokens: thing.tokens }], spared: before - promptTokens([...scene.fixed, ...scene.work] as Message[], this.#d.ratio), quiet }];
     if (change.op === "let_go") {
@@ -765,37 +974,41 @@ export class Window {
         return measure(change.note !== undefined ? "note" : "let_go");
       }
       if (thing.work !== undefined) {
-        const from = groupOf(scene.work, thing.work.first);
-        const to = groupOf(scene.work, thing.work.last);
-        if (from === undefined || to === undefined || to[0] < from[0]) {
+        const span = this.#span(scene.work, thing.work.first, thing.work.last);
+        if (span === undefined || span === "reversed") {
           this.#things.delete(thing.name);
           return [];
         }
-        const end = Math.max(from[1], to[1]) + 1;
+        const [start, end] = span;
         thing.state = "let_go";
         if (change.note !== undefined) thing.note = change.note;
-        thing.work.original = scene.work.slice(from[0], end);
+        thing.work.original = scene.work.slice(start, end);
         thing.work.line = madeAs({ role: "user", content: this.#line(words, thing, change.note), timestamp: this.#d.trace.clock.now() } as AgentMessage, "summary");
-        scene.work.splice(from[0], end - from[0], thing.work.line);
+        scene.work.splice(start, end - start, thing.work.line);
         return measure(change.note !== undefined ? "note" : "let_go");
       }
       return [];
     }
-    // Brought back: whole where its line stands, or after the work so far where its place is gone.
+    // Brought back: whole where its line stands, or after the work so far where its place is gone, laid out with its name; made again after a restart, where its message stood.
     if (thing.state === "gone") {
-      const text = words.kept({ things: [{ name: thing.name, text: thing.text }] }) ?? thing.text;
-      const message = madeAs({ role: "user", content: text, timestamp: this.#d.trace.clock.now() } as AgentMessage, "brief");
-      const home: Home = { placed: message, current: message, part: "brief", things: [thing] };
-      const sought = thing.text.trim();
-      const at = sought === "" ? -1 : text.indexOf(sought);
+      const laid = this.#laid(words, undefined, [{ name: thing.name, text: thing.text }]);
+      const message = madeAs({ role: "user", content: laid.text, timestamp: this.#d.trace.clock.now() } as AgentMessage, "brief");
+      const after = change.quiet === true ? change.after : scene.work.flatMap(callIds).at(-1);
+      const home: Home = { placed: message, current: message, part: "brief", things: [thing], made: "back", ...(after !== undefined ? { after } : {}) };
+      if (change.quiet === true) {
+        // After the results of the call it came after (at the work's start, where that call is not there), and after what came back there before it.
+        const group = after === undefined ? undefined : groupOf(scene.work, after);
+        let at = group === undefined ? 0 : group[1] + 1;
+        while (at < scene.work.length && this.#homes.some((other) => other.made === "back" && other.current === scene.work[at])) at += 1;
+        scene.work.splice(at, 0, message);
+      } else scene.work.push(message);
       this.#homes.push(home);
       thing.state = "carried";
       delete thing.note;
       delete thing.left;
-      thing.places = [{ home, ranges: [at >= 0 ? [at, at + sought.length] : [0, text.length]] }];
+      thing.places = [{ home, ranges: [laid.at.get(thing.name) ?? [0, laid.text.length]] }];
       delete thing.outer;
       if (thing.call !== undefined) delete thing.call.line;
-      scene.work.push(message);
       return measure("restore");
     }
     if (thing.state !== "let_go") return [];
@@ -837,10 +1050,9 @@ export class Window {
   #stretch(name: string, scene: Scene, calls: number): Thing | undefined {
     const stretch = stretchOf(name);
     if (stretch === undefined) return undefined;
-    const from = groupOf(scene.work, stretch.first);
-    const to = groupOf(scene.work, stretch.last);
-    if (from === undefined || to === undefined || to[0] < from[0]) return undefined;
-    const held = scene.work.slice(from[0], Math.max(from[1], to[1]) + 1);
+    const span = this.#span(scene.work, stretch.first, stretch.last);
+    if (span === undefined || span === "reversed") return undefined;
+    const held = scene.work.slice(span[0], span[1]);
     const text = stretchText(held);
     const since = this.#things.get(`call:${stretch.first}`)?.since ?? calls;
     const thing: Thing = { name: name.trim(), kind: "work", what: { from: stretch.first, to: stretch.last }, since, text, tokens: promptTokens(held as Message[], this.#d.ratio), state: "carried", work: { first: stretch.first, last: stretch.last, original: held } };
@@ -899,33 +1111,39 @@ export class Window {
 
   /**
    * A handoff: one message in place of everything after the opening block, the agent's note and the
-   * things it keeps whole; every other thing is gone from the window, to come back after it.
+   * things it keeps whole; every other thing is gone from the window, to come back after it. Made
+   * again after a restart (`quiet`), it goes in place of the work up to its own call alone, as it
+   * did in the run that asked it: what came after that stands as it stood, and stays as it was in
+   * the window.
    */
   #handoff(change: Extract<Change, { op: "handoff" }>, scene: Scene, words: WindowWords): Done[] {
     const before = promptTokens([...scene.fixed, ...scene.work] as Message[], this.#d.ratio);
     const kept = change.keep.flatMap((name) => this.#keptOf(name));
-    const text = this.#handoffText(words, change.note, kept);
-    const message = madeAs({ role: "user", content: text, timestamp: this.#d.trace.clock.now() } as AgentMessage, "brief");
-    const home: Home = { placed: message, current: message, part: "brief", things: [] };
+    const laid = this.#laid(words, change.note, kept);
+    const message = madeAs({ role: "user", content: laid.text, timestamp: this.#d.trace.clock.now() } as AgentMessage, "brief");
+    const home: Home = { placed: message, current: message, part: "brief", things: [], made: "handoff" };
+    const at = change.quiet === true ? groupOf(scene.work, change.after) : undefined;
+    const stays = change.quiet === true ? scene.work.slice(at === undefined ? 0 : at[1] + 1) : [];
+    const after = new Set(stays.flatMap((message_) => (message_.role === "toolResult" ? [message_.toolCallId] : [])));
     for (const thing of this.#things.values()) {
+      if (thing.places === undefined && thing.call !== undefined && after.has(thing.call.id)) continue;
       delete thing.places;
       delete thing.outer;
+      // A stretch that leaves the window is its text by its name, and no stretch of the work any more.
+      delete thing.work;
       if (thing.call !== undefined) delete thing.call.line;
       if (thing.state === "gone" && thing.left !== undefined) continue;
       thing.state = "gone";
       thing.left = "handoff";
       delete thing.note;
     }
-    let from = 0;
-    for (const { name, text: whole } of kept) {
-      const sought = whole.trim();
-      const at = sought === "" ? -1 : text.indexOf(sought, from);
-      if (at < 0) continue;
-      const thing = this.#things.get(name) ?? this.#keptStretch(name, whole);
-      from = at + sought.length;
+    for (const { name, text } of kept) {
+      const range = laid.at.get(name);
+      if (range === undefined) continue;
+      const thing = this.#things.get(name) ?? this.#keptStretch(name, text);
       thing.state = "carried";
       delete thing.left;
-      thing.places = [{ home, ranges: [[at, at + sought.length]] }];
+      thing.places = [{ home, ranges: [range] }];
       home.things.push(thing);
     }
     for (const home_ of this.#homes) home_.things.length = 0;
@@ -934,10 +1152,7 @@ export class Window {
     // What the handoff was asked in, so a run that goes on after a restart drops what came before it.
     this.#handedAfter = { note: change.note, keep: [...change.keep], after: change.after };
     scene.fixed.splice(0, scene.fixed.length, message);
-    if (change.quiet === true) {
-      const at = groupOf(scene.work, change.after);
-      scene.work.splice(0, at === undefined ? 0 : at[1] + 1);
-    } else scene.work.length = 0;
+    scene.work.splice(0, scene.work.length, ...stays);
     const items = kept.map(({ name }) => ({ id: name, tokens: this.#things.get(name)?.tokens ?? 0 }));
     return [{ action: "handoff", items, spared: before - promptTokens([...scene.fixed, ...scene.work] as Message[], this.#d.ratio), quiet: change.quiet === true }];
   }
@@ -956,11 +1171,17 @@ export class Window {
     return undefined;
   }
 
-  /** What is let go or gone, whole, and the handoff made: what a window made after a restart puts back in place. */
+  /**
+   * What is let go or gone, and what is carried whole in a message the window made (a handoff's
+   * fresh window, what brought a thing back after the work), each with its text, in the order the
+   * things came into the window; and the handoff made: what a window made after a restart puts back
+   * in place. A thing brought back after the work keeps the call whose results it came after.
+   */
   kept(): KeptWindow {
     const things: KeptThing[] = [];
     for (const thing of this.#things.values()) {
-      if (thing.state === "carried") continue;
+      const home = thing.places?.[0]?.home;
+      if (thing.state === "carried" && home?.made === undefined) continue;
       things.push({
         name: thing.name,
         kind: thing.kind,
@@ -971,24 +1192,28 @@ export class Window {
         state: thing.state,
         ...(thing.note !== undefined ? { note: thing.note } : {}),
         ...(thing.left !== undefined ? { left: thing.left } : {}),
+        ...(home?.made === "back" ? { back: home.after !== undefined ? { after: home.after } : {} } : {}),
       });
     }
     return { things, ...(this.#handedAfter !== undefined ? { handoff: this.#handedAfter } : {}) };
   }
 
   /**
-   * A window made again after a restart, from what was kept: the handoff made, and each thing let
-   * go, are put in place again at its first request, quietly (they were told when they were made);
-   * a thing gone is a thing of the window again, its text kept, to come back after the work.
+   * A window made again after a restart, from what was kept: the handoff made, each thing brought
+   * back after the work where its message stood, and each thing let go, are put in place again at
+   * its first request, quietly (they were told when they were made). A thing whose text the work
+   * the restart goes on from may no longer hold (one gone, one the handoff keeps, one brought back
+   * after the work) is a thing of the window again, gone, its text kept.
    */
   #restore(kept: KeptWindow): void {
     if (kept.handoff !== undefined) this.#queued.push({ op: "handoff", note: kept.handoff.note, keep: kept.handoff.keep, after: kept.handoff.after, quiet: true });
+    const handed = new Set(kept.handoff?.keep ?? []);
     for (const saved of kept.things) {
-      if (saved.state === "gone") {
-        if (!this.#things.has(saved.name)) this.#things.set(saved.name, { name: saved.name, kind: saved.kind, what: saved.what, since: saved.since, text: saved.text, tokens: saved.tokens, state: "gone", ...(saved.left !== undefined ? { left: saved.left } : {}) });
-        continue;
+      if ((saved.state === "gone" || saved.back !== undefined || handed.has(saved.name)) && !this.#things.has(saved.name)) {
+        this.#things.set(saved.name, { name: saved.name, kind: saved.kind, what: saved.what, since: saved.since, text: saved.text, tokens: saved.tokens, state: "gone", ...(saved.state === "gone" && saved.left !== undefined ? { left: saved.left } : {}) });
       }
-      this.#queued.push({ op: "let_go", name: saved.name, ...(saved.note !== undefined ? { note: saved.note } : {}), quiet: true });
+      if (saved.back !== undefined) this.#queued.push({ op: "bring_back", name: saved.name, quiet: true, ...(saved.back.after !== undefined ? { after: saved.back.after } : {}) });
+      if (saved.state === "let_go") this.#queued.push({ op: "let_go", name: saved.name, ...(saved.note !== undefined ? { note: saved.note } : {}), quiet: true });
     }
   }
 }

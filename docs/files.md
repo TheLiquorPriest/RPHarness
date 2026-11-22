@@ -118,9 +118,11 @@ Names `given:`, `purposes:` and `opening:` take: `prompt:<name>` (`prompt:*` the
 `chat:history[scene]`, `chat:history[-30:]`, `chat:history[#120..#179]`, `lore:<id>`. Any other
 name is a view the host offers. `prompt:kind(lore)`, handed to an agent of a turn, holds the entries
 the lead keeps whole in its window and, for each it let go, its line (`.prompts/prompt-map.md`,
-`entry_line`: its size and the `lore_read` call that reads it whole); `prompt:lore[<id>]` is the entry
-whole whatever the lead did. The `prompt` tool reads names the same way, and its map gives each part
-its size in tokens and says of each activated entry whether the lead keeps it whole or let it go.
+`entry_line`: its size and the `lore_read` call that reads it whole). An entry the lead's window found
+no place for in the prompt is whole while the lead holds any of the prompt, and its line once it holds
+none of it. `prompt:lore[<id>]` is the entry whole whatever the lead did. The `prompt` tool reads names
+the same way, and its map gives each part its size in tokens and says of each activated entry whether
+the lead keeps it whole or let it go.
 
 A start names its purpose with `for` (`delegate`, a piece of `task`, `job_start`, and `agent_message`
 for the agent it goes on with) and is handed its definition's list for that purpose in place of
@@ -198,14 +200,22 @@ of its calls, and `work:<id>..<id>` a stretch of its own work from one call to t
 stands. A thing let go is one line in its place (`.prompts/window.md`, `line`; with the agent's note,
 `note_line`); a lore entry's line also names the `lore_read` call that reads it whole and the line the
 host's index keeps for it (`LoreEntry.gist`). A result's call stays with its line. `bring_back` makes
-a thing whole again; `handoff` goes on in a fresh window, the agent's note and the things it keeps
-laid out by `.prompts/window-kept.md`. What one call asks is put in place at the agent's next request,
-all of it in one step, and the answer says
-what each later call is spared and what the change costs once (`limits.cachedWeight`,
-`limits.cacheWriteWeight`). A trace `window` record tells each change. What is let go is kept whole in
-`cache/window/<session>.json` in the turn's folder (the session's for a run with no turn), so a job
-that goes on after a restart finds it let go still. A rule reads the agent's window by the facts
-`window.tokens` (its whole next request) and `window.resultTokens` (the results of its calls in it).
+a thing whole again, or, where something inside it stays let go, brings it back with that still its
+line, and the answer says which; `handoff` goes on in a fresh window, the agent's note and the things
+it keeps laid out by `.prompts/window-kept.md`. What that layout leaves out of them follows it, whole
+and plain (all of it, with the part switched off), so a handoff keeps what it names whatever the
+layout; a name the window cannot give whole is not kept, and the answer says so. What one call asks
+is put in place at the agent's next request, all of it in one step. Each change is checked and
+measured on the request as the changes before it leave it, and the answer says what it holds of each
+thing, what each later call is spared (the size the trace's `window` record gives) and what the
+change costs once (`limits.cachedWeight`, `limits.cacheWriteWeight`). A trace `window` record tells
+each change. What is let go, and what the window holds in a message of its own making (a handoff's
+fresh window, a thing brought back after the work), is kept whole in `cache/window/<session>.json` in
+the turn's folder (the session's for a run with no turn), so a job that goes on after a restart finds
+it as it was: let go still, a handoff it made in place of its work up to the call that asked it with
+what came after standing as it stood, and a thing it brought back after the work where it came back.
+A rule reads the agent's window by the facts `window.tokens` (its whole next request) and
+`window.resultTokens` (the results of its calls in it).
 
 ## Instruction files (`<NAME>.md`)
 

@@ -10,6 +10,8 @@ import { join } from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
 import type { PromptMessage, TurnOutcome, TurnRequest } from "../../src/contract";
 import { type HostToolFixture, PROMPT, request, said, type Stage, stage, textOf, WatchedSink } from "../harness/support";
+import { LEAD_FILE } from "../lead-file";
+import { play, played as intended, turn } from "../sessions/support";
 
 let open: Stage | undefined;
 afterEach(async () => {
@@ -245,4 +247,204 @@ test("the session's compaction still works after a thing was let go: the earlier
   expect(sent).toContain("[Let go: briefing:world, ");
   expect(s.trace.of("compacted").map((record) => record.event.of)).toEqual(["turns"]);
   expect(s.trace.of("window").map((record) => record.event.items.map((item) => item.id))).toEqual([["briefing:world"]]);
+});
+
+test("a fork's own window holds its brief and its own calls only: it neither lists nor lets go of its caller's results or work, and its caller's request stays as it was", async () => {
+  const given = "given:file:persistent-workspace/notes.md";
+  const s = (open = await stage({
+    files: { ".agents/chief.md": chief("tide_table, task, window"), [NOTES]: NOTE },
+    tools: TOOLS,
+    answers: [
+      call("tide_table", "c1"),
+      call("task", "t1", { pieces: [{ brief: "Fixture: read the tides once more.", fork: true, attach: ["file:persistent-workspace/notes.md"] }] }),
+      // The fork: it lists its window, asks to let its caller's result and work go, reads the tides itself, and lets go of its own result and of what its brief gave it.
+      call("window", "f1"),
+      call("window", "f2", { let_go: [{ name: "call:c1" }, { name: "work:c1..c1" }] }),
+      call("tide_table", "f3"),
+      call("window", "f4"),
+      call("window", "f5", { let_go: [{ name: given }, { name: "call:f3" }] }),
+      { pieces: [{ text: "High water at six." }] },
+      reply,
+    ],
+  }));
+
+  const outcome = await played(s, request("t1", { lead: "chief", prompt: LORE_PROMPT }));
+
+  expect(outcome.status).toBe("released");
+  const requests = s.model.requests;
+  expect(requests).toHaveLength(9);
+  // The caller's last request, the fork's six, and the caller's next.
+  const [, callers, , second, third, , fifth, sixth, after] = requests;
+  // Its window holds what its brief gave it and nothing of its caller's: not the result of the caller's call, nor the call that started it.
+  expect(answerTo(second!, "f1")).toMatch(/^Your window as of your last request, \d+ tokens with your opening instructions and tools, holds 1 things:\ngiven:file:persistent-workspace\/notes\.md: an item given by name, \d+ tokens, age 1, carried\.$/);
+  const asked = answerTo(third!, "f2");
+  expect(asked).toContain("call:c1 is not in your window as of your last request");
+  expect(asked).toContain("work:c1..c1 is not in your window as of your last request");
+  // Its own calls are its window's: listed, and let go, as what its brief gave it is.
+  const listed = answerTo(fifth!, "f4");
+  expect(listed).toMatch(/\ncall:f3: the result of tide_table, \d+ tokens, age 1, carried\./);
+  expect(listed).not.toContain("call:c1");
+  expect(listed).not.toContain("call:t1");
+  expect(answerTo(sixth!, "f5")).toMatch(/\ncall:f3 is let go from your next call: its \d+ tokens become a line of \d+\./);
+  expect(answerTo(sixth!, "f3")).toMatch(/^\[Let go: call:f3, \d+ tokens, the result of tide_table\. /);
+  expect(all(fifth!)).toContain(NOTE);
+  expect(all(sixth!)).not.toContain(NOTE);
+  expect(all(sixth!)).toContain(`[Let go: ${given}, `);
+  // What it started from stands in every request of its own as its caller last sent it, byte for byte.
+  for (const request of [second!, third!, fifth!, sixth!]) {
+    expect(JSON.stringify(request.messages.slice(0, callers!.messages.length))).toBe(JSON.stringify(callers!.messages));
+    expect(answerTo(request, "c1")).toBe(TIDES);
+  }
+  expect(answerTo(after!, "c1")).toBe(TIDES);
+  expect(s.trace.of("window").map((record) => [record.agent?.parent, record.event.action, record.event.items.map((item) => item.id)])).toEqual([
+    [s.trace.of("agent_started").find((record) => record.event.operation === "lead")!.agent!.id, "let_go", [given]],
+    [s.trace.of("agent_started").find((record) => record.event.operation === "lead")!.agent!.id, "let_go", ["call:f3"]],
+  ]);
+});
+
+test("the ledger says of an entry inside a slice of the prompt that is let go that it is inside it, not carried: the request holds the slice's line alone", async () => {
+  const s = (open = await stage({
+    files: { ".agents/chief.md": chief("window") },
+    answers: [call("window", "w1", { let_go: [{ name: "prompt:message[2]" }] }), call("window", "w2"), reply],
+  }));
+
+  const outcome = await played(s, request("t1", { lead: "chief", prompt: LORE_PROMPT }));
+
+  expect(outcome.status).toBe("released");
+  const [, second, third] = s.model.requests;
+  // The slice is one line, and the entry's text went with it.
+  expect(all(second!)).toContain("[Let go: prompt:message[2], ");
+  expect(all(second!)).not.toContain(LORE);
+  expect(all(second!)).not.toContain("[Let go: lore:bell, ");
+  const listed = answerTo(third!, "w2");
+  expect(listed).toMatch(/\nprompt:message\[2\]: a slice of the prompt \(other\), \d+ tokens, age 2, let go\./);
+  expect(listed).toMatch(/\nlore:bell: a lore entry, The drowned bell, \d+ tokens, age 2, inside prompt:message\[2\], which is let go\./);
+  expect(listed).not.toMatch(/\nlore:bell: [^\n]*carried/);
+});
+
+test("what a change spares is what the trace's record says where a thing holds another let go already: a slice let go after the entry in it spares what is left of it; brought back, the answer says the entry in it stays let go", async () => {
+  const s = (open = await stage({
+    files: { ".agents/chief.md": chief("window") },
+    answers: [call("window", "w1", { let_go: [{ name: "lore:bell" }] }), call("window", "w2", { let_go: [{ name: "prompt:message[2]" }] }), call("window", "w3", { bring_back: ["prompt:message[2]"] }), reply],
+  }));
+
+  const outcome = await played(s, request("t1", { lead: "chief", prompt: LORE_PROMPT }));
+
+  expect(outcome.status).toBe("released");
+  const requests = s.model.requests;
+  const records = s.trace.of("window");
+  expect(records.map((record) => [record.event.action, record.event.items.map((item) => item.id)])).toEqual([
+    ["let_go", ["lore:bell"]],
+    ["let_go", ["prompt:message[2]"]],
+    ["restore", ["prompt:message[2]"]],
+  ]);
+  const spared = records.map((record) => record.event.sparedTokens);
+  // The slice, the entry's line in it: what it is said to hold and spare is what the record says.
+  const slice = answerTo(requests[2]!, "w2");
+  const [, held, line] = /^prompt:message\[2\] is let go from your next call: its (\d+) tokens become a line of (\d+)\./.exec(slice) ?? [];
+  expect(Number(held) - Number(line)).toBe(spared[1]!);
+  expect(slice).toContain(`From your next call each call is spared ${spared[1]} tokens`);
+  // Brought back, the entry in it is still its line, and the answer says so.
+  const back = answerTo(requests[3]!, "w3");
+  expect(back).toMatch(/^prompt:message\[2\] comes back at your next call, with lore:bell inside it still let go: its line of \d+ tokens becomes its \d+\.\n/);
+  expect(back).toContain(`From your next call each call carries ${-spared[2]!} tokens more`);
+  expect(all(requests[3]!)).toContain("[Let go: lore:bell, ");
+  expect(all(requests[3]!)).not.toContain(LORE);
+  expect(all(requests[3]!)).toContain("Fixture lore:\n");
+});
+
+test("an entry of the lore the lead's window found no place for is handed to a sub-agent under prompt:kind(lore) as its line where the lead holds none of the prompt, and whole while it holds the prompt", async () => {
+  // The entry as the lore keeps it, a macro in it; the prompt carries it with the macro resolved, and the host says nothing of that.
+  const kept = "The drowned bell lies under {{user}}'s harbour; it rings in storms.";
+  const carried = "The drowned bell lies under Marlow's harbour; it rings in storms.";
+  const prompt: PromptMessage[] = [...PROMPT.slice(0, 2), { role: "system", content: `Fixture lore:\n${carried}` }, ...PROMPT.slice(2)];
+  const scout = "---\nname: scout\ndescription: Fixture scout.\nmodel: default\ntools: []\ngiven: [prompt:kind(lore)]\n---\nFixture scout: you count what you are given.\n";
+  const handed = async (id: string, first: ReturnType<typeof call>[]): Promise<{ lead: string; scout: string }> => {
+    const s = (open = await stage({
+      files: { ".agents/chief.md": chief("window, delegate", "prompt:*"), ".agents/scout.md": scout },
+      answers: [...first, call("delegate", "d1", { agent: "scout", brief: "Count the bells." }), { pieces: [{ text: "One bell." }] }, reply],
+    }));
+    const req = request(id, { lead: "chief", prompt });
+    await mkdir(join(s.dir, "host", "lore"), { recursive: true });
+    await writeFile(join(s.dir, "host", "lore", "bell.json"), JSON.stringify({ id: "bell", source: "harbour-book", title: "The drowned bell", keys: ["bell"], text: kept }));
+    await s.host.givePrompt(req.scope, { messages: req.prompt, activated: [{ id: "bell", source: "harbour-book", title: "The drowned bell" }] });
+    expect((await s.harness.answer(req, new WatchedSink(s.clock), new AbortController().signal)).status).toBe("released");
+    const requests = s.model.requests;
+    const texts = { lead: all(requests[0]!), scout: all(requests[first.length + 1]!) };
+    await s.close();
+    open = undefined;
+    return texts;
+  };
+  const line = /\[bell\] The drowned bell \(harbour-book\), \d+ tokens, let go by the lead\. lore_read \{"ids": \["bell"\]\} reads it whole\./;
+
+  // The lead holds the prompt: the entry is somewhere in it, and is handed whole.
+  const holding = await handed("t1", []);
+  expect(holding.lead).toContain(carried);
+  expect(holding.lead).not.toContain(kept);
+  expect(holding.scout).toContain(kept);
+  expect(holding.scout).not.toMatch(line);
+
+  // The lead handed off keeping none of the prompt: wherever the entry stood, the lead holds it no more.
+  const handedOff = await handed("t2", [call("window", "w1", { handoff: { note: "Fixture note: the bell is in the lore.", keep: [] } })]);
+  expect(handedOff.scout).not.toContain(kept);
+  expect(handedOff.scout).toMatch(line);
+});
+
+test("an entry the prompt does not carry as the host says it does is found by its text as read", async () => {
+  const s = (open = await stage({ files: { ".agents/chief.md": chief("window") }, answers: [reply] }));
+  const req = request("t1", { lead: "chief", prompt: LORE_PROMPT, letGo: ["lore:bell"] });
+  await mkdir(join(s.dir, "host", "lore"), { recursive: true });
+  await writeFile(join(s.dir, "host", "lore", "bell.json"), JSON.stringify({ id: "bell", source: "harbour-book", title: "The drowned bell", keys: ["bell"], text: LORE }));
+  await s.host.givePrompt(req.scope, { messages: req.prompt, activated: [{ id: "bell", source: "harbour-book", title: "The drowned bell", carried: "Fixture: a rendering the prompt does not hold." }] });
+
+  expect((await s.harness.answer(req, new WatchedSink(s.clock), new AbortController().signal)).status).toBe("released");
+
+  const sent = all(s.model.requests[0]!);
+  expect(sent).not.toContain(LORE);
+  expect(sent).toMatch(/\[Let go: lore:bell, \d+ tokens, The drowned bell\. /);
+});
+
+test("a compaction of the session's earlier turns leaves a handoff that keeps what the session carries as it is: the next request still holds the note and the carried block, and nothing is summarized in their place", async () => {
+  const note = `Fixture note: ${"the boat is two days late, and the tide turns at six; ".repeat(2200)}`.trim();
+  const s = (open = await stage({
+    // The lead's requests fit until its handoff note: after it, a call would not fit its model's window less the reserve.
+    config: "compaction:\n  keepTurns: 2\n  reserveTokens: 34000\n",
+    files: { ".agents/lead.md": LEAD_FILE.replace("tools: [", "tools: [window, ") },
+    answers: [intended(1), intended(2), intended(3), call("window", "w1", { handoff: { note, keep: ["carry"] } }), intended(4)],
+  }));
+  await play(s, ["t1", "t2", "t3"]);
+
+  const { outcome } = await s.turn(turn("t4", { parent: "t3" }));
+
+  expect(outcome).toMatchObject({ status: "released", reply: "Reply 4." });
+  const [, , , first, after] = s.model.requests;
+  expect(all(first!)).toContain("Intent 1.");
+  // The fresh window: the note, and the block the session carries, whole, as the handoff laid them out.
+  expect(after!.messages).toHaveLength(2);
+  const fresh = textOf(after!.messages[1]!);
+  expect(fresh).toStartWith(`# Your handoff note\n\n${note}\n\n## carry\n\n`);
+  expect(fresh).toContain("Intent 1.");
+  expect(s.trace.of("compacted")).toEqual([]);
+});
+
+test("with window-kept switched off, a handoff keeps what it names: the fresh window holds the note and each thing kept, whole, and the answer says what was kept", async () => {
+  const note = "The boat is late; the tide table is all that matters now.";
+  const s = (open = await stage({
+    config: "stack:\n  off: [prompts/window-kept]\n",
+    files: { ".agents/chief.md": chief("tide_table, window") },
+    tools: TOOLS,
+    answers: [call("tide_table", "c1"), call("window", "w1", { handoff: { note, keep: ["call:c1"] } }), call("window", "w2"), reply],
+  }));
+
+  const outcome = await played(s, request("t1", { lead: "chief", prompt: LORE_PROMPT, briefing: BRIEFING }));
+
+  expect(outcome.status).toBe("released");
+  const [first, , third, fourth] = s.model.requests;
+  expect(third!.messages).toHaveLength(2);
+  expect(third!.messages[0]).toEqual(first!.messages[0]!);
+  expect(textOf(third!.messages[1]!)).toBe(`${note}\n\n${TIDES}`);
+  // The handoff's own call and its answer went with the rest; the answer is in the trace.
+  expect(JSON.stringify(s.trace.of("tool_ended").find((record) => record.event.callId === "w1")?.event.result)).toContain("From your next call you go on in a fresh window: your opening instructions, your tools and your note, with call:c1 whole.");
+  expect(answerTo(fourth!, "w2")).toMatch(/\ncall:c1: the result of tide_table, \d+ tokens, age \d+, carried\./);
+  expect(s.trace.of("window").map((record) => [record.event.action, record.event.items.map((item) => item.id)])).toEqual([["handoff", ["call:c1"]]]);
 });

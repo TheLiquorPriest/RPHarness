@@ -7,7 +7,8 @@ import { notJson, schemaProblems } from "./schema";
 
 /**
  * RPH's base tools (§6.8, §10.5): a host tool of one of these names would be hidden behind RPH's own.
- * When RPH adds a base tool, it is added here.
+ * When RPH adds a base tool, it is added here; `test/kit/own-tools.test.ts` holds the list to the
+ * tools RPH registers.
  */
 export const BASE_TOOL_NAMES = [
   "prompt",
@@ -20,6 +21,8 @@ export const BASE_TOOL_NAMES = [
   "gap_check",
   "delegate",
   "agent_message",
+  "agent_drop",
+  "task",
   "ask_author",
   "prompt_map_write",
   "write_reply",
@@ -29,8 +32,12 @@ export const BASE_TOOL_NAMES = [
   "file_write",
   "skill_load",
   "job_start",
+  "job_read",
+  "job_list",
+  "job_cancel",
   "suggest",
   "todo",
+  "window",
   "tool_search",
   "tool_use",
 ];

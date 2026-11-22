@@ -326,7 +326,7 @@ test("an agent that ended with the reply and an agent given more than its model 
   expect({ asks: ASKS.test(said), unfilled: said.includes("{{") }).toEqual({ asks: false, unfilled: false });
 });
 
-test("the briefing says what the session has kept, where it is kept and each one's size, only when the cache holds something", async () => {
+test("the briefing says what the session has kept beside this turn's prompt, where it is kept and each one's size, only when the cache holds something", async () => {
   const part = await template("briefing");
   const cache = {
     folder: "sessions/s-1/cache/",
@@ -337,7 +337,7 @@ test("the briefing says what the session has kept, where it is kept and each one
     host: [{ path: "sessions/s-1/cache/base/wren.md", tokens: 900 }, { path: "sessions/s-1/cache/base/gull.md" }],
   };
   const said = part.render({ turn: { kind: "reply" }, cache } as never).text;
-  expect(said).toContain("## What this session has kept\n\nIt is kept in the session's cache folder, sessions/s-1/cache/, to be read from there; nothing writes in it.");
+  expect(said).toContain("## What this session has kept that this turn's prompt does not hold\n\nIt is kept in the session's cache folder, sessions/s-1/cache/, to be read from there; nothing writes in it.");
   for (const line of [
     "- Carried into this turn as it stood: sessions/s-1/turns/t-3/scratch/scene.md, 120 tokens",
     "- Lore entry [e-12] The Gilded Hart, whole, 40 tokens: sessions/s-1/cache/lore-e-12-0a1b2c3d4e5f6a7b.md",

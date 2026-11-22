@@ -320,5 +320,6 @@ The session's cache (`sessions/<session>/cache/`) keeps what holds across a scen
 files `sessions.carried` names, the prompt map, and the text of each lore entry that activated for a
 turn's prompt or that an agent read in full, under its id, in a file named by the hash of its text
 (`lore-<id>-<hash>.md`). An entry whose text stands is not written again; a changed text is a file of
-its own. The host keeps its own files beside them. The lead's briefing lists what the cache keeps,
-each with where it is and its size in tokens (`.prompts/briefing.md`).
+its own. The host keeps its own files beside them. The lead's briefing lists what the cache keeps that
+the turn's prompt does not hold, each with where it is and its size in tokens (`.prompts/briefing.md`):
+an entry the prompt holds is named, with its size, by the prompt map.

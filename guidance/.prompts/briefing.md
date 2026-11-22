@@ -74,7 +74,7 @@ Some lines of it could not be read and were passed over, so what this session ca
 {{/prompt_notices}}
 {{#cache}}
 
-## What this session has kept
+## What this session has kept that this turn's prompt does not hold
 
 It is kept in the session's cache folder, {{cache.folder}}, to be read from there; nothing writes in it.
 {{#cache.carried}}

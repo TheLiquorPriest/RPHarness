@@ -1120,9 +1120,10 @@ export class Turn {
   }
 
   /**
-   * The briefing's `cache` field: the scratch files carried into this turn, the lore entries kept,
-   * the prompt map, and the host's own files there, each with where it is and its size in tokens,
-   * where the host gives a file's size.
+   * The briefing's `cache` field: the scratch files carried into this turn, the lore entries kept that
+   * this turn's prompt does not hold (the prompt map names those, each with its size and whether the
+   * lead keeps it whole), the prompt map, and the host's own files there, each with where it is and
+   * its size in tokens, where the host gives a file's size.
    */
   async #cacheFields(places: Places): Promise<Fields> {
     const file = this.#file;
@@ -1143,7 +1144,12 @@ export class Turn {
             const entry = kept.get(path);
             return entry === undefined ? [] : [{ path: `${places.turn}${path}`, ...size(`${folder}${entry.file}`) }];
           });
-    const lore = [...kept.values()].flatMap((entry) => (entry.key.startsWith("lore/") && entry.meta !== undefined ? [{ id: entry.meta["id"] ?? "", title: entry.meta["title"] ?? "", path: `${folder}${entry.file}`, ...size(`${folder}${entry.file}`) }] : []));
+    // An entry this turn's prompt holds is in front of the lead already; the list names what the session keeps beside it.
+    const held = new Set((this.#prompt?.facts.activated ?? []).map((entry) => entry.id));
+    const lore = [...kept.values()].flatMap((entry) => {
+      const id = entry.meta?.["id"];
+      return entry.key.startsWith("lore/") && entry.meta !== undefined && !(typeof id === "string" && held.has(id)) ? [{ id: id ?? "", title: entry.meta["title"] ?? "", path: `${folder}${entry.file}`, ...size(`${folder}${entry.file}`) }] : [];
+    });
     const map = kept.get(PROMPT_MAP_KEY);
     const host = hostCached(files, d, file.log).map((path) => ({ path, ...size(path) }));
     if (carried.length === 0 && lore.length === 0 && map === undefined && host.length === 0) return {};

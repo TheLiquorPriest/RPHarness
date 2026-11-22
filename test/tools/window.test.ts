@@ -10,6 +10,8 @@ import { join } from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
 import type { PromptMessage, TurnOutcome, TurnRequest } from "../../src/contract";
 import { type HostToolFixture, PROMPT, request, said, type Stage, stage, textOf, WatchedSink } from "../harness/support";
+import { LEAD_FILE } from "../lead-file";
+import { play, played as intended, turn } from "../sessions/support";
 
 let open: Stage | undefined;
 afterEach(async () => {
@@ -400,4 +402,49 @@ test("an entry the prompt does not carry as the host says it does is found by it
   const sent = all(s.model.requests[0]!);
   expect(sent).not.toContain(LORE);
   expect(sent).toMatch(/\[Let go: lore:bell, \d+ tokens, The drowned bell\. /);
+});
+
+test("a compaction of the session's earlier turns leaves a handoff that keeps what the session carries as it is: the next request still holds the note and the carried block, and nothing is summarized in their place", async () => {
+  const note = `Fixture note: ${"the boat is two days late, and the tide turns at six; ".repeat(2200)}`.trim();
+  const s = (open = await stage({
+    // The lead's requests fit until its handoff note: after it, a call would not fit its model's window less the reserve.
+    config: "compaction:\n  keepTurns: 2\n  reserveTokens: 34000\n",
+    files: { ".agents/lead.md": LEAD_FILE.replace("tools: [", "tools: [window, ") },
+    answers: [intended(1), intended(2), intended(3), call("window", "w1", { handoff: { note, keep: ["carry"] } }), intended(4)],
+  }));
+  await play(s, ["t1", "t2", "t3"]);
+
+  const { outcome } = await s.turn(turn("t4", { parent: "t3" }));
+
+  expect(outcome).toMatchObject({ status: "released", reply: "Reply 4." });
+  const [, , , first, after] = s.model.requests;
+  expect(all(first!)).toContain("Intent 1.");
+  // The fresh window: the note, and the block the session carries, whole, as the handoff laid them out.
+  expect(after!.messages).toHaveLength(2);
+  const fresh = textOf(after!.messages[1]!);
+  expect(fresh).toStartWith(`# Your handoff note\n\n${note}\n\n## carry\n\n`);
+  expect(fresh).toContain("Intent 1.");
+  expect(s.trace.of("compacted")).toEqual([]);
+});
+
+test("with window-kept switched off, a handoff keeps what it names: the fresh window holds the note and each thing kept, whole, and the answer says what was kept", async () => {
+  const note = "The boat is late; the tide table is all that matters now.";
+  const s = (open = await stage({
+    config: "stack:\n  off: [prompts/window-kept]\n",
+    files: { ".agents/chief.md": chief("tide_table, window") },
+    tools: TOOLS,
+    answers: [call("tide_table", "c1"), call("window", "w1", { handoff: { note, keep: ["call:c1"] } }), call("window", "w2"), reply],
+  }));
+
+  const outcome = await played(s, request("t1", { lead: "chief", prompt: LORE_PROMPT, briefing: BRIEFING }));
+
+  expect(outcome.status).toBe("released");
+  const [first, , third, fourth] = s.model.requests;
+  expect(third!.messages).toHaveLength(2);
+  expect(third!.messages[0]).toEqual(first!.messages[0]!);
+  expect(textOf(third!.messages[1]!)).toBe(`${note}\n\n${TIDES}`);
+  // The handoff's own call and its answer went with the rest; the answer is in the trace.
+  expect(JSON.stringify(s.trace.of("tool_ended").find((record) => record.event.callId === "w1")?.event.result)).toContain("From your next call you go on in a fresh window: your opening instructions, your tools and your note, with call:c1 whole.");
+  expect(answerTo(fourth!, "w2")).toMatch(/\ncall:c1: the result of tide_table, \d+ tokens, age \d+, carried\./);
+  expect(s.trace.of("window").map((record) => [record.event.action, record.event.items.map((item) => item.id)])).toEqual([["handoff", ["call:c1"]]]);
 });

@@ -7,7 +7,7 @@ import type { Fields } from "../../src/files/api";
 import { HOST_LIMITS } from "../../src/hosts/folder/config";
 import { fileFind } from "../../src/tools";
 import type { OwnTool, Words } from "../../src/tools/kit";
-import { type Bench, bench, LEAD, SCOPE, textOf } from "./base/support";
+import { type Bench, bench, LEAD, SCOPE, SIZES, textOf } from "./base/support";
 
 const GREP_LINE_MAX = HOST_LIMITS.grepLine;
 const GREP_MAX_BYTES = HOST_LIMITS.grepBytes;
@@ -27,12 +27,18 @@ function worded(name: string, fields: Fields): string {
   return text;
 }
 
+/** One of the three small notes as a listing gives it: its path, and its size (the mark and a line break). */
+function file(name: string): string {
+  const bytes = MARK.length + 1;
+  return worded("hit_file", { path: `${notes}${name}`, bytes, tokens: Math.ceil(bytes / SIZES.charsPerToken) });
+}
+
 beforeAll(async () => {
   b = await bench();
   notes = (await b.host.files.places(SCOPE)).notes;
   const lines = await b.guidance.part("tool-notices");
   words = (name, fields) => (lines?.format === "lines" ? lines.line(name, fields) : undefined);
-  find = fileFind({ files: b.host.files, words, texts: new Map() });
+  find = fileFind({ files: b.host.files, words, texts: new Map(), sizes: SIZES });
   const put = async (name: string, text: string) => expect(await b.host.files.write(SCOPE, `${notes}${name}`, { op: "write", text }, LEAD)).toMatchObject({ status: "written" });
   for (const name of ["a.md", "b.md", "c.md"]) await put(name, `${MARK}\n`);
   await put("big.log", `${MARK} first\n${"filler line of the big note\n".repeat(Math.ceil(GREP_MAX_BYTES / 28) + 10)}`);
@@ -62,7 +68,7 @@ describe("file_find", () => {
   test("a search that looked everywhere says nothing about stopping, though it reached its limit exactly", async () => {
     const exact = await ask({ by: "grep", pattern: MARK, literal: true, path: notes, glob: "*.md", limit: 3 });
     expect(exact).toBe([`${notes}a.md:1: ${MARK}`, `${notes}b.md:1: ${MARK}`, `${notes}c.md:1: ${MARK}`].join("\n"));
-    expect(await ask({ by: "glob", pattern: "*.md", path: notes })).toBe([`${notes}a.md`, `${notes}b.md`, `${notes}c.md`].join("\n"));
+    expect(await ask({ by: "glob", pattern: "*.md", path: notes })).toBe([file("a.md"), file("b.md"), file("c.md")].join("\n"));
   });
 
   test("a line cut short is counted, with the length it was cut to", async () => {
@@ -72,16 +78,16 @@ describe("file_find", () => {
 
   test("a listing and a glob that stopped at their limit are narrowed the way a listing and a glob are", async () => {
     const listed = await ask({ by: "list", path: notes, limit: 2 });
-    expect(listed).toBe([`${notes}a.md`, `${notes}b.md`, worded("stopped_limit", { list: true, max: 2 })].join("\n"));
+    expect(listed).toBe([file("a.md"), file("b.md"), worded("stopped_limit", { list: true, max: 2 })].join("\n"));
     const globbed = await ask({ by: "glob", pattern: "*.md", path: notes, limit: 1 });
-    expect(globbed).toBe([`${notes}a.md`, worded("stopped_limit", { glob: true, max: 1 })].join("\n"));
+    expect(globbed).toBe([file("a.md"), worded("stopped_limit", { glob: true, max: 1 })].join("\n"));
     // Each kind is told its own way to narrow: a listing has no pattern.
     expect(worded("stopped_limit", { list: true, max: 2 })).not.toContain("pattern");
   });
 
   test("a host that ran out of time says how long it had, and the hits it found stay", async () => {
     const hit = { path: `${notes}a.md`, type: "file", level: "chat", kind: "notes", line: 1, text: MARK } as const;
-    const timed = fileFind({ files: { ...b.host.files, find: async () => ({ status: "found", hits: [hit], stopped: { time: { ms: 50 } } }) }, words, texts: new Map() });
+    const timed = fileFind({ files: { ...b.host.files, find: async () => ({ status: "found", hits: [hit], stopped: { time: { ms: 50 } } }) }, words, texts: new Map(), sizes: SIZES });
     const ctx: ToolCtx = { scope: SCOPE, agent: LEAD, run: "kit-run", callId: "call-1", signal: new AbortController().signal, onUpdate: () => {} };
     expect(textOf(await timed.run({ by: "grep", pattern: MARK }, ctx))).toBe([`${notes}a.md:1: ${MARK}`, worded("stopped_time", { grep: true, ms: 50 })].join("\n"));
   });

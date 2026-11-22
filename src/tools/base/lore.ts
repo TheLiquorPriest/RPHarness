@@ -1,4 +1,5 @@
-// `lore_read` and `lore_search` (§6.8, §9.4), over the host's lore: entries in full by id, and a
+// `lore_read` and `lore_search` (§6.8, §9.4), over the host's lore: entries by id, in full or as
+// much of each as the call asks for (its gist, a part of its text by lines; plan 3.2 §7.1), and a
 // search of every source attached to the chat, both as the calling agent may read them. The host
 // decides what a reader may know (an agent that plays a character is given only what that character
 // may know) and renders an entry's secrets in its text (§9.6); these tools mark who may know each
@@ -6,17 +7,33 @@
 // `tools.perCall` entries or hits.
 import type { LoreEntry } from "../../contract";
 import { answer, argumentsOf, fieldsOf, type OwnTool, text, whole, type Words } from "../kit";
-import { type BaseToolsDeps, heldLimit, inChat, linesAnswer, shown, textsOf, wordsOf } from "./deps";
+import { firstLine, gistLine, lineCount, partLine, partOf, type Pull, PULL_PROPERTIES, pullOf, type PullSizes } from "../pull";
+import { type BaseToolsDeps, heldLimit, inChat, linesAnswer, noticesOf, shown, textsOf, wordsOf } from "./deps";
 
-/** An entry in full: its head, who may know it where its source says, and its text. */
-function laid(words: Words, entry: LoreEntry): string {
+/**
+ * An entry as the call asks for it, under its head (its id, title, source and keys, and who may know
+ * it where its source says): its text in full; a part of it by lines; or its gist, which is the
+ * host's own line for it, and its first line where the host keeps none. What is not the whole ends
+ * with the line that says how much it is of how much.
+ */
+function laid(words: Words, notices: Words, entry: LoreEntry, pull: Pull, sizes: PullSizes): string {
   const knowing = entry.knowing;
-  return shown([
+  const head = [
     words("lore_entry", { id: entry.id, title: entry.title, source: entry.source, keys: entry.keys.join(", ") }),
     knowing?.by === "characters" ? words("lore_known_by", { names: knowing.names }) : undefined,
     knowing?.by === "gate" ? words("lore_gate", { gate: knowing.gate, ...(knowing.open ? { open: true } : {}) }) : undefined,
-    entry.text,
-  ]).join("\n");
+  ];
+  if (pull.how === "part") {
+    const part = partOf(entry.text, pull, sizes);
+    return shown([...head, part.text, partLine(notices, "lore_read", part, entry.text.length, sizes)]).join("\n");
+  }
+  if (pull.how === "gist") {
+    const kept = entry.gist !== undefined && entry.gist.trim() !== "";
+    const first = firstLine(entry.text);
+    // A text of one line with no gist kept: that line is all of it, and nothing more is said.
+    if (kept || first.lines > 1) return shown([...head, kept ? entry.gist : first.text, gistLine(notices, "lore_read", kept, lineCount(entry.text), entry.text.length, sizes)]).join("\n");
+  }
+  return shown([...head, entry.text]).join("\n");
 }
 
 export function loreRead(deps: BaseToolsDeps): OwnTool {
@@ -26,26 +43,28 @@ export function loreRead(deps: BaseToolsDeps): OwnTool {
     family: "lore",
     tier: "read",
     description: own?.description ?? "",
-    parameters: argumentsOf({ ids: { type: "array", items: { type: "string" } } }, ["ids"], own),
+    parameters: argumentsOf({ ids: { type: "array", items: { type: "string" } }, ...PULL_PROPERTIES }, ["ids"], own),
     async run(args, ctx) {
       const at = await inChat(deps.guidance, ctx, "lore_read");
       if ("answer" in at) return at.answer;
-      const named = [...new Set(textsOf(fieldsOf(args)["ids"]))];
+      const given = fieldsOf(args);
+      const pull = pullOf(given);
+      const named = [...new Set(textsOf(given["ids"]))];
       // One read takes the first ids up to the bound; the rest are named, to be asked for again.
       const ids = named.slice(0, deps.perCall);
       const unread = named.slice(deps.perCall);
-      const [words, entries] = await Promise.all([wordsOf(deps.guidance), ids.length === 0 ? [] : deps.env.lore.read(at.scope, ids, ctx.agent)]);
+      const [words, notices, entries] = await Promise.all([wordsOf(deps.guidance), noticesOf(deps.guidance), ids.length === 0 ? [] : deps.env.lore.read(at.scope, ids, ctx.agent)]);
       const left = unread.length > 0 ? words("lore_unread", { most: deps.perCall, ids: unread }) : undefined;
       if (entries.length === 0) return ids.length === 0 ? answer(words("none_found"), true) : linesAnswer([...ids.map((id) => words("no_entry", { id })), left], "\n", true);
-      // Each entry read in full is kept in the session's cache, where the turn keeps it (§11, R-111).
-      for (const entry of entries) deps.keepLore?.(ctx, entry);
+      // Each entry read in full is kept in the session's cache, where the turn keeps it (§11, R-111); a gist or a part is not the entry.
+      if (pull.how === undefined || pull.how === "whole") for (const entry of entries) deps.keepLore?.(ctx, entry);
       const byId = new Map(entries.map((entry) => [entry.id, entry]));
       // In the order asked: an entry the reader may not know is left out by the host, and said here as one it does not have.
       return linesAnswer(
         [
           ...ids.map((id) => {
             const entry = byId.get(id);
-            return entry === undefined ? words("no_entry", { id }) : laid(words, entry);
+            return entry === undefined ? words("no_entry", { id }) : laid(words, notices, entry, pull, deps.sizes);
           }),
           left,
         ],

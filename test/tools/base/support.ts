@@ -28,6 +28,9 @@ export const LEAD: AgentRef = { id: "lead", definition: "lead" };
 /** What a test may set over the bench's own deps. */
 export type Extra = Partial<BaseToolsDeps>;
 
+/** How much a part holds and the ratio sizes are told at, as shipped. */
+export const SIZES = { partTokens: DEFAULT_SETTINGS.partTokens, charsPerToken: DEFAULT_SETTINGS.tokens.charsPerToken };
+
 export interface Bench {
   host: FolderHost;
   guidance: Guidance;
@@ -51,7 +54,7 @@ export async function bench(files: Readonly<Record<string, string>> = {}): Promi
   const host = await makeFolderHost(KIT_SEED, place);
   const guidance = loadGuidance(host.files, SCOPE);
   let made = 0;
-  const tools = (extra: Extra = {}) => baseTools({ env: host, guidance, texts: new Map(), ids: () => `check-${++made}`, gapHits: DEFAULT_SETTINGS.gapHits, perCall: DEFAULT_SETTINGS.perCall, ...extra });
+  const tools = (extra: Extra = {}) => baseTools({ env: host, guidance, texts: new Map(), ids: () => `check-${++made}`, gapHits: DEFAULT_SETTINGS.gapHits, perCall: DEFAULT_SETTINGS.perCall, sizes: SIZES, ...extra });
   return {
     host,
     guidance,

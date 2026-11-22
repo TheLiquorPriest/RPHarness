@@ -189,6 +189,7 @@ words say after "`~`:".
 | `tools.search` | whole ≥ 1 | 8 | all | **Tools a search gives.** Tools one tool_search gives when the agent asks for no number. |
 | `tools.gap.hits` | whole ≥ 1 | 20 | all | **Hits a gap check takes.** Hits gap_check takes from each place it searches when the agent asks for no number. |
 | `tools.perCall` | whole ≥ 1 | 100 | all | **The most one tool call takes.** Messages chat_read gives, entries lore_read reads, hits a search asks each place for, and messages a stretch of the chat an agent is given holds. |
+| `tools.partTokens` | whole ≥ 1 | 2000 | all | **A part of a text.** Tokens a part of a lore entry, a message or a file holds when a reading tool is asked for a part (how part) and names no last line. |
 | `tools.schemaShownChars` | whole ≥ 0 | 600 | all | **Schema shown with a call that does not fit.** Characters of a tool's schema shown whole in the answer to a call that does not fit it; a longer schema is left out of that answer. |
 | `tools.fixedTokens` | whole ≥ 0 | 8000 | all | **Size of an agent's tool list.** Tokens an agent's fixed list of tools, as its requests carry it, should stay under; a list over it is marked in the live view and on the Turn page, and still runs. |
 | `tools.commandTimeoutSeconds` | whole ≥ 1 | 30 | all | **Time a command tool may take.** Seconds one of your command tools may run when its manifest names no timeout; past them it is stopped and the agent is told. |

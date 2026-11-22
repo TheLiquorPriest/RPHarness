@@ -167,6 +167,7 @@ function knowing(where: string, value: unknown): LoreKnowing {
 export function loreEntry(where: string, value: unknown): LoreEntry {
   const v = object(where, value, "the entry");
   const revision = optionalText(where, v.revision, "revision");
+  const gist = optionalText(where, v.gist, "gist");
   const secrets: LoreSecret[] | undefined =
     v.secrets === undefined
       ? undefined
@@ -183,6 +184,7 @@ export function loreEntry(where: string, value: unknown): LoreEntry {
     title: text(where, v.title, "title"),
     keys: texts(where, v.keys, "keys"),
     text: text(where, v.text, "text"),
+    ...(gist !== undefined ? { gist } : {}),
     ...(revision !== undefined ? { revision } : {}),
     ...(v.knowing !== undefined ? { knowing: knowing(where, v.knowing) } : {}),
     ...(secrets !== undefined ? { secrets } : {}),

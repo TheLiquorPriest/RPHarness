@@ -1,13 +1,15 @@
 // `chat_read` and `chat_search` (§6.8), over the host's chat: any message or stretch of the active
-// path, each message whole, whether or not the history window kept it in the prompt (§4.2); and a
-// search over the whole chat. Hidden and summarized messages come marked, and so does a message the
-// host's story choice leaves out of the story; asked for the story alone (`story: true`), either tool
-// gives only the story's messages. One call takes at most the user's `tools.perCall`: a read stops
-// there and says which stretch it gave. A long answer is clipped by what runs around every call (the
-// user's `results.clipChars`), as every tool's is.
+// path, each message whole or as much of it as the call asks for (plan 3.2 §7.1), whether or not the
+// history window kept it in the prompt (§4.2); and a search over the whole chat. Hidden and
+// summarized messages come marked, and so does a message the host's story choice leaves out of the
+// story; asked for the story alone (`story: true`), either tool gives only the story's messages. One
+// call takes at most the user's `tools.perCall`: a read stops there and says which stretch it gave.
+// A long answer is clipped by what runs around every call (the user's `results.clipChars`), as every
+// tool's is.
 import type { ChatMessage, JsonValue } from "../../contract";
 import { answer, argumentsOf, fieldsOf, type OwnTool, text, whole, type Words } from "../kit";
-import { type BaseToolsDeps, heldLimit, inChat, linesAnswer, wordsOf } from "./deps";
+import { firstLine, gistLine, partLine, partOf, type Pull, PULL_PROPERTIES, pullOf, type PullSizes } from "../pull";
+import { type BaseToolsDeps, heldLimit, inChat, linesAnswer, noticesOf, shown as kept, wordsOf } from "./deps";
 
 /**
  * A stretch asked for, as positions, the last included: where it ends as asked (`to`) and as one
@@ -38,11 +40,22 @@ function outside(item: { story?: false }): { outside_story?: true } {
   return item.story === false ? { outside_story: true } : {};
 }
 
-/** A message as the answers' file lays it out: its text, or the line for a hidden one whose text agents may not read. */
-function laid(words: Words, message: ChatMessage): string | undefined {
+/**
+ * A message as the answers' file lays it out: its text, or as much of it as the call asks for (a
+ * part by lines; for a gist its first line, since the chat keeps no gist of a message), or the line
+ * for a hidden one whose text agents may not read. What is not the whole is followed by the line
+ * that says how much it is of how much.
+ */
+function laid(words: Words, notices: Words, message: ChatMessage, pull: Pull, sizes: PullSizes): string | undefined {
   const fields = { index: message.index, id: message.id, name: message.name, ...outside(message) };
   if (message.text === undefined) return words("chat_withheld", fields);
-  return words("chat_message", { ...fields, text: message.text, ...(message.hidden === true ? { hidden: true } : {}), ...(message.summarized === true ? { summarized: true } : {}) });
+  const marks = { ...(message.hidden === true ? { hidden: true } : {}), ...(message.summarized === true ? { summarized: true } : {}) };
+  const all = message.text;
+  const part = pull.how === "part" ? partOf(all, pull, sizes) : pull.how === "gist" ? firstLine(all) : undefined;
+  const note = part === undefined ? undefined : pull.how === "part" ? partLine(notices, "chat_read", part, all.length, sizes) : part.lines > 1 ? gistLine(notices, "chat_read", false, part.lines, all.length, sizes) : undefined;
+  // A part that is the whole message, or a gist of a message of one line, is the message as it is.
+  if (part === undefined || note === undefined) return words("chat_message", { ...fields, text: all, ...marks });
+  return kept([words("chat_message", { ...fields, text: part.text, ...marks }), note]).join("\n");
 }
 
 export function chatRead(deps: BaseToolsDeps): OwnTool {
@@ -60,6 +73,7 @@ export function chatRead(deps: BaseToolsDeps): OwnTool {
         to_id: { type: "string" },
         last: { type: "integer", minimum: 1 },
         story: { type: "boolean" },
+        ...PULL_PROPERTIES,
       },
       [],
       own,
@@ -70,11 +84,12 @@ export function chatRead(deps: BaseToolsDeps): OwnTool {
       const { scope } = at;
       const { chat } = deps.env;
       const most = deps.perCall;
-      const [words, info] = await Promise.all([wordsOf(deps.guidance), chat.info(scope)]);
+      const [words, notices, info] = await Promise.all([wordsOf(deps.guidance), noticesOf(deps.guidance), chat.info(scope)]);
       const { length } = info;
       if (length === 0) return answer(words("chat_empty"));
       // A message named by its id: its place asked of the host once, then one stretch read.
       const given = fieldsOf(args);
+      const pull = pullOf(given);
       const asked = await askedOf(given, length, most, (id) => chat.position(scope, id));
       if ("unknown" in asked) return answer(words("no_message", { id: asked.unknown }), true);
       const messages = await chat.read(scope, { from: asked.from, to: asked.stop + 1 });
@@ -84,7 +99,7 @@ export function chatRead(deps: BaseToolsDeps): OwnTool {
       // The story alone: the stretch as read, less what the host's story choice leaves out.
       const shown = given["story"] === true ? messages.filter((message) => message.story !== false) : messages;
       const leftOut = messages.length - shown.length;
-      return linesAnswer([words("chat_range", { from: first.index, to: end.index, length, ...(asked.cut ? { most } : {}), ...(leftOut > 0 ? { left_out: leftOut } : {}) }), ...shown.map((message) => laid(words, message))], "\n\n");
+      return linesAnswer([words("chat_range", { from: first.index, to: end.index, length, ...(asked.cut ? { most } : {}), ...(leftOut > 0 ? { left_out: leftOut } : {}) }), ...shown.map((message) => laid(words, notices, message, pull, deps.sizes))], "\n\n");
     },
   };
 }

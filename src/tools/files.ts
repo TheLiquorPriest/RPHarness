@@ -4,6 +4,7 @@
 // agent may write when a write is refused.
 import type { FileOp, FileQuery, FileRead, FilesPort, FindStopped, Found, Refused, RunScope, Written } from "../contract";
 import { answer, argumentsOf, fieldsOf, type OwnTool, text, type ToolText, whole, type Words } from "./kit";
+import { firstLine, gistLine, partLine, partOf, PULL_PROPERTIES, pullOf, type PullSizes, tokensOf } from "./pull";
 
 /** What the file tools are made with. */
 export interface FileToolsDeps {
@@ -13,6 +14,8 @@ export interface FileToolsDeps {
   texts: ReadonlyMap<string, ToolText>;
   /** The most hits one `file_find` asks for (the user's `tools.perCall`): a limit the agent names is held to it before the host is asked; with none, the host's own cap holds. Absent, as in a spike, nothing holds the agent's. */
   most?: number;
+  /** How much a part of a file holds when a read names no end, and the ratio a size is told at (the user's `tools.partTokens` and `tokens.charsPerToken`). */
+  sizes: PullSizes;
   /** A write went through: for the intent record of the two-step form, which the lead writes itself (§10.7). */
   written?(scope: RunScope, by: { id: string; definition: string }, done: Written): Promise<void>;
 }
@@ -28,19 +31,36 @@ export function fileRead(deps: FileToolsDeps): OwnTool {
     family: "files",
     tier: "read",
     description: own?.description ?? "",
-    parameters: argumentsOf({ path: { type: "string" }, start: { type: "integer", minimum: 1 }, end: { type: "integer", minimum: 1 } }, ["path"], own),
+    parameters: argumentsOf({ path: { type: "string" }, start: { type: "integer", minimum: 1 }, end: { type: "integer", minimum: 1 }, how: PULL_PROPERTIES.how }, ["path"], own),
     async run(args, ctx) {
       const given = fieldsOf(args);
       const path = text(given, "path") ?? "";
-      const start = whole(given, "start");
-      const end = whole(given, "end");
-      const range = start === undefined && end === undefined ? undefined : { start: start ?? 1, ...(end !== undefined ? { end } : {}) };
+      const { how, start, end } = pullOf(given);
+      // The whole and the gist are read from the first line; lines are asked of the port where the call names any.
+      const range = how === "whole" || how === "gist" || (start === undefined && end === undefined) ? undefined : { start: start ?? 1, ...(end !== undefined ? { end } : {}) };
       const read = await deps.files.read(ctx.scope, path, range);
       if (read.status === "refused") return refusal(deps.words, read);
       if (read.status === "missing") return answer(deps.words(read.folder === true ? "folder" : "missing", { path: read.path }), true);
-      if (read.text !== "") return { content: [{ type: "text", text: read.text }] };
       // Nothing came back: the file is empty, or the lines asked for are past its end.
-      return answer(read.lines === 0 ? deps.words("empty", { path: read.path }) : deps.words("past_end", { path: read.path, lines: read.lines }));
+      if (read.text === "") return answer(read.lines === 0 ? deps.words("empty", { path: read.path }) : deps.words("past_end", { path: read.path, lines: read.lines }));
+      // Asked for no way of reading, it answers as it always did: the text, as it is in the file.
+      let shown = read.text;
+      let note: string | undefined;
+      if (how === "gist") {
+        // A file has no gist in the record: its first line stands in, where it has more than one.
+        const first = firstLine(read.text);
+        if (first.lines > 1) {
+          shown = first.text;
+          note = gistLine(deps.words, "file_read", false, read.lines, read.bytes, deps.sizes);
+        }
+      } else if (how === "part") {
+        // With an end named the port gave the lines; with none, as many of the lines read as a part holds.
+        const cut = end !== undefined ? undefined : partOf(read.text, {}, deps.sizes);
+        const part = cut === undefined ? { text: read.text, from: read.start, to: read.end, lines: read.lines } : { text: cut.text, from: read.start, to: read.start + cut.to - 1, lines: read.lines };
+        note = partLine(deps.words, "file_read", part, read.bytes, deps.sizes);
+        if (note !== undefined && cut !== undefined) shown = cut.text;
+      }
+      return { content: [{ type: "text", text: note === undefined ? shown : `${shown.endsWith("\n") ? shown : `${shown}\n`}${note}` }] };
     },
   };
 }
@@ -94,7 +114,8 @@ export function fileFind(deps: FileToolsDeps): OwnTool {
       }
       if (found.status === "refused") return refusal(deps.words, found);
       const hitLines = found.hits.flatMap((hit) => {
-        const line = hit.line !== undefined ? deps.words("hit_line", { path: hit.path, line: hit.line, text: hit.text ?? "" }) : deps.words(hit.type === "folder" ? "hit_folder" : "hit_file", { path: hit.path });
+        const size = hit.bytes === undefined ? {} : { bytes: hit.bytes, tokens: tokensOf(hit.bytes, deps.sizes) };
+        const line = hit.line !== undefined ? deps.words("hit_line", { path: hit.path, line: hit.line, text: hit.text ?? "" }) : deps.words(hit.type === "folder" ? "hit_folder" : "hit_file", { path: hit.path, ...size });
         return line === undefined ? [] : [line];
       });
       const none = deps.words("none_found");

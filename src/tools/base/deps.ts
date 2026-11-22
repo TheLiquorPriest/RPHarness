@@ -6,6 +6,7 @@ import type { Environment, JsonValue, LoreEntry, Scope, ToolCtx, WebSearchPort }
 import type { Guidance } from "../../files/api";
 import type { LoopToolResult } from "../../loop/types";
 import { answer, type ToolText, type Words } from "../kit";
+import type { PullSizes } from "../pull";
 
 /** The prompt part that holds every line these tools answer with (`.prompts/base-tools.md`). */
 export const BASE_PART = "base-tools";
@@ -33,6 +34,8 @@ export interface BaseToolsDeps {
    * agent names is held to it before the host is asked, and what comes back past it is not kept.
    */
   perCall: number;
+  /** How much a part of a text holds when a read names no end, and the ratio a size is told at (the user's `tools.partTokens` and `tokens.charsPerToken`). */
+  sizes: PullSizes;
   /** Each lore entry an agent read in full, kept in the session's cache (§11, R-111); the turn keeps only what an agent that plays no character read. */
   keepLore?(ctx: ToolCtx, entry: LoreEntry): void;
 }

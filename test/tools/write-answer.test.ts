@@ -7,7 +7,7 @@ import type { JsonObject, ToolCtx } from "../../src/contract";
 import type { Fields } from "../../src/files/api";
 import { fileWrite } from "../../src/tools";
 import type { OwnTool, Words } from "../../src/tools/kit";
-import { type Bench, bench, LEAD, SCOPE, textOf, turnGate } from "./base/support";
+import { type Bench, bench, LEAD, SCOPE, SIZES, textOf, turnGate } from "./base/support";
 
 let b: Bench;
 let write: OwnTool;
@@ -26,7 +26,7 @@ beforeAll(async () => {
   notes = (await b.host.files.places(SCOPE)).notes;
   const lines = await b.guidance.part("tool-notices");
   words = (name, fields) => (lines?.format === "lines" ? lines.line(name, fields) : undefined);
-  write = fileWrite({ files: b.host.files, words, texts: new Map() });
+  write = fileWrite({ files: b.host.files, words, texts: new Map(), sizes: SIZES });
 });
 afterAll(() => b.close());
 

@@ -34,6 +34,12 @@ export interface LoreEntry {
    * holds them, never as the raw marks (§9.6).
    */
   text: string;
+  /**
+   * Its gist: the line the host's own index of the lore holds for it, where it holds one. A reading
+   * tool asked for an entry's gist gives this in place of its text (plan 3.2 §7.1). Absent: the host
+   * keeps none, and the tool says so and gives the text's first line.
+   */
+  gist?: string;
   /** Its revision, which changes whenever its text or keys change. */
   revision?: string;
   /** Who may know it, where its source says (§9.4). Absent: anyone. */

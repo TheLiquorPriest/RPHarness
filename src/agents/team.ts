@@ -1,24 +1,27 @@
 // A turn's sub-agents (§13.4, §10.5). `delegate` starts an agent from its definition, with its own
 // model and effort, its own tools, its own instruction stack and its own session, on the brief laid
-// out by the brief's part with everything it is given in full; it runs to its end, and its last
-// message is the call's answer. A sub-agent that asks (`ask_author`) ends its work with the
-// question, which comes back through the call that set it going, marked as a question;
-// `agent_message` continues it where it stopped, with everything it had, the message its answer.
-// Several run at once. Each is an agent of the turn's run: its events carry the call that started
-// or continued it, it is counted and shown under its own name, and its writes go through the gate
-// the lead's do, as itself.
+// out by the brief's part with everything it is given in full: what its definition names for the
+// purpose the call names (its `given:` where it names none), less what the call leaves out, with
+// what the call attaches. It runs to its end, and its last message is the call's answer. Asked for a
+// preview, it starts nobody and answers what a start would hand over. A sub-agent that asks
+// (`ask_author`) ends its work with the question, which comes back through the call that set it
+// going, marked as a question; `agent_message` continues it where it stopped, with everything it
+// had, the message its answer. Several run at once. Each is an agent of the turn's run: its events
+// carry the call that started or continued it, it is counted and shown under its own name, and its
+// writes go through the gate the lead's do, as itself.
 // A sub-agent's work ends with the turn's reply unless the agent that started it keeps it (`keep`):
 // a kept one may be continued after the reply, given what of its definition's items changed since
-// it was last given them; a message waits for its answer (§13.4). Its own limits count per stretch
-// of work, the turn's over all of them. A handle is its turn's: the session numbers each
-// definition's agents on.
+// it was last given them, and what its definition names for a purpose the message names; a message
+// waits for its answer (§13.4). Its own limits count per stretch of work, the turn's over all of
+// them. A handle is its turn's: the session numbers each definition's agents on, and a preview
+// takes none.
 //
 // Code holds a sub-agent to the user's limits on how deep, how many and how many at once (one past
 // it waits for a place), and to its definition's count of messages after its first answer, and to
 // nothing else. Every word an agent is told comes from a file: the brief's frame, the question's,
 // the lines of `.prompts/delegation.md`, and a message past its count in `.prompts/tool-notices.md`.
-import type { AgentRef, BodyFields, ConsentGrant, Environment, JsonValue, LimitHit, Log, ModelLimits, SentItem, ToolCtx } from "../contract";
-import { loadGuidance } from "../files";
+import type { AgentRef, AttachMoment, BodyFields, ConsentGrant, Environment, JsonValue, LimitHit, Log, ModelLimits, SentItem, ToolCtx } from "../contract";
+import { givenFor, loadGuidance, purposeFields } from "../files";
 import type { AgentDefinition, DefinitionLimits, Fields, Guidance, LinesPart, PromptPart, RuleRun, TemplatePart } from "../files/api";
 import { userMessage } from "../harness/prompt";
 import { type NamedText, partsOf, sentOf } from "../harness/parts";
@@ -137,7 +140,9 @@ interface Member {
   over: boolean;
   /** The task its brief gave it, told to the host each time its items are asked (C-T13). */
   task: string;
-  /** Its definition's `given:` names, asked again when a message continues it, each with its text as last given. */
+  /** The purpose it was started for, or the one a message to it named since: told to the host with its task, and named by each stretch's start record. */
+  for?: string;
+  /** Its definition's names it was handed (its list for its purpose), asked again when a message continues it, each with its text as last given. */
   again: Map<string, string | undefined>;
   /** Each item it was handed by name, as found, and each given again since: what its requests' parts tell apart in them. */
   found: NamedText[];
@@ -145,12 +150,17 @@ interface Member {
   session?: string;
 }
 
-/** A sub-agent made and ready to start, its brief its runner's fixed context: itself, what it was given by name, what nobody could give, and its model's room. */
+/**
+ * A sub-agent made and ready to start, its brief its runner's fixed context: itself, what it was
+ * given by name, what nobody could give, the lines its caller's answer ends with (what nobody could
+ * give, a purpose its definition does not have), and its model's room.
+ */
 interface Made {
   ref: AgentRef;
   runner: AgentRunner;
   given: string[];
   missing: string[];
+  reports: string[];
   /** Each item it was handed by name, with its size and who chose it, which its start record names. */
   sent: SentItem[];
   /** Each item it was handed by name, as found: a list its requests' parts keep reading, which grows with what it is given again. */
@@ -170,7 +180,7 @@ interface Origin {
   parent?: ParentCall;
   /** Its own session with its model, where it has one already (a job's, which goes on in it). */
   session?: string;
-  /** What its calls are for: a sub-agent's work, or a job's; and the purpose it was started for, where one is known (a job's kind: the definition it runs as). */
+  /** What its calls are for: a sub-agent's work, or a job's; and the purpose it was started for, where one is known (the start's `for`; for a job that names none, its kind: the definition it runs as). */
   operation: "sub" | "job";
   purpose?: string;
 }
@@ -196,6 +206,30 @@ interface Loaded {
   lines: LinesPart | undefined;
   words: Words;
   given: TemplatePart | undefined;
+}
+
+/** What a start hands over by name (`Team.#wanted`). */
+interface Handed {
+  /** Every name, in the order handed: its definition's, the call's, then the files pinned for it. */
+  list: Wanted[];
+  /** Its definition's names it hands: its list for the purpose, less those the call leaves out. */
+  named: string[];
+  /** Its definition's names the call leaves out. */
+  left: string[];
+  /** The call named a purpose its definition does not have, so its `given:` stands in. */
+  unknown: boolean;
+}
+
+/** The moment a start's items are asked for: the task its brief gives, and the purpose it names. */
+function momentOf(call: DelegateCall): AttachMoment {
+  return { task: call.brief, ...(call.for !== undefined ? { purpose: call.for } : {}) };
+}
+
+/** What a member is given as a message continues it (`Team.#again`): laid out, each item with its size and who chose it, and the lines its caller's answer ends with. */
+interface Again {
+  text: string;
+  sent: SentItem[];
+  reports: string[];
 }
 
 /** A stretch of a member's work under way: the turn forgets it when it ends, and the call's stop is let go then. */
@@ -273,7 +307,7 @@ export class Team implements TeamWork {
     let made: Made | LoopToolResult;
     const parent: ParentCall = { agent: ctx.agent.id, run: ctx.run, call: ctx.callId };
     try {
-      made = await this.#make(call, { agent: ctx.agent.id, parent, operation: "sub" }, loaded);
+      made = await this.#make(call, { agent: ctx.agent.id, parent, operation: "sub", ...(call.for !== undefined ? { purpose: call.for } : {}) }, loaded);
     } catch (error) {
       this.#started -= 1;
       throw error;
@@ -285,7 +319,7 @@ export class Team implements TeamWork {
       this.#started -= 1;
       return "runner" in made ? said("") : made;
     }
-    const member: Member = { ref: made.ref, runner: made.runner, level, parent, messages: 0, waiting: false, kept: call.keep === true, ending: false, over: false, task: call.brief, again: made.again, found: made.found, session: made.session, ...(made.most !== undefined ? { most: made.most } : {}) };
+    const member: Member = { ref: made.ref, runner: made.runner, level, parent, messages: 0, waiting: false, kept: call.keep === true, ending: false, over: false, task: call.brief, ...(call.for !== undefined ? { for: call.for } : {}), again: made.again, found: made.found, session: made.session, ...(made.most !== undefined ? { most: made.most } : {}) };
     this.#members.set(member.ref.id, member);
     d.session?.(member.ref, "agent", parent);
     d.gauge?.(member.ref, made.limits);
@@ -293,7 +327,7 @@ export class Team implements TeamWork {
     const working = [...this.#members.values()].filter((other) => other.runner.working).length + 1;
     if (working > 1) d.progress?.("agents", { count: working });
     const work = this.#begin(member, { messages: [] }, { parent: member.parent, given: made.given, sent: made.sent }, ctx.signal, free);
-    return this.#hold(this.#end(member, work, ctx.signal, made.missing, loaded));
+    return this.#hold(this.#end(member, work, ctx.signal, made.reports, loaded));
   }
 
   /**
@@ -305,7 +339,7 @@ export class Team implements TeamWork {
    * is carried on or resumed. Gives it ready to start, or the answer that says why none can be made.
    */
   async first(call: DelegateCall, by: AgentRef | undefined, parent: ParentCall | undefined, session: string): Promise<FirstAgent | LoopToolResult> {
-    const made = await this.#make(call, { ...(by !== undefined ? { agent: by.id } : {}), ...(parent !== undefined ? { parent } : {}), session, operation: "job", purpose: call.agent }, await this.#load());
+    const made = await this.#make(call, { ...(by !== undefined ? { agent: by.id } : {}), ...(parent !== undefined ? { parent } : {}), session, operation: "job", purpose: call.for ?? call.agent }, await this.#load());
     if (!("runner" in made)) return made;
     this.#d.gauge?.(made.ref, made.limits);
     this.#d.session?.(made.ref, "job", parent);
@@ -336,10 +370,10 @@ export class Team implements TeamWork {
     // Its opening block, made as every agent's is (§5.2), by the one builder.
     const block = await openingOf({ guidance: d.guidance, agent: definition.name, definition, tools: held.tools, isTool: (name) => d.hold([name]).tools.length > 0, fields, log: d.env.log });
     const instructions = block.text;
-    // What its definition names, what the call that starts it attaches, and each file pinned for it, read whole now (R-174).
-    const wanted: Wanted[] = [...definition.given.map((name) => ({ ref: name, from: "definition" as const })), ...call.attach.map((name) => ({ ref: name, from: "delegate" as const })), ...(await pinsOf(d.guidance, definition.name, d.env.log))];
+    // What its definition names for the purpose the call names, less what the call leaves out; what the call attaches; and each file pinned for it, read whole now (R-174).
+    const wanted = await this.#wanted(definition, call);
     const slice = d.slice?.bind(d);
-    const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: { task: call.brief }, ...(slice !== undefined ? { slice } : {}) }, ref, wanted);
+    const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: momentOf(call), ...(slice !== undefined ? { slice } : {}) }, ref, wanted.list);
     const attachments = given.blocks.map((block) => ({ name: block.name, text: block.text }));
     // What its requests' parts find in them by name: what it is handed now, and what it is given again as it is continued.
     const found: NamedText[] = [...attachments];
@@ -430,9 +464,62 @@ export class Team implements TeamWork {
           });
     const runner = new AgentRunner({ ...options, ...(compactor !== undefined ? { point: compactor.point(model.limits.contextWindow?.tokens) } : {}) });
     // Its definition's items as given now: a message that continues it gives again only those that changed.
-    const again = new Map<string, string | undefined>(definition.given.map((name) => [name, given.blocks.find((block) => block.name === name)?.text]));
+    const again = new Map<string, string | undefined>(wanted.named.map((name) => [name, given.blocks.find((block) => block.name === name)?.text]));
+    // What its caller's answer ends with: a purpose its definition does not have, then each name nobody could give.
+    const unknown = wanted.unknown && call.for !== undefined ? [loaded.words("no_purpose", { ...fields, ...purposeFields(definition, call.for) })] : [];
+    const reports = [...unknown, ...given.missing.map((name) => loaded.words("missing", { ...fields, ref: name }))].filter((line): line is string => line !== undefined);
     // Its start record names only what it was handed, each with its size and who chose it.
-    return { ref, runner, given: given.blocks.map((block) => block.name), missing: given.missing, sent: sentOf(attachments, wanted, options.terms.charsPerToken), found, limits: model.limits, again, session, model: model.model, ...(limits?.messages !== undefined ? { most: limits.messages } : {}) };
+    return { ref, runner, given: given.blocks.map((block) => block.name), missing: given.missing, reports, sent: sentOf(attachments, wanted.list, options.terms.charsPerToken), found, limits: model.limits, again, session, model: model.model, ...(limits?.messages !== undefined ? { most: limits.messages } : {}) };
+  }
+
+  /**
+   * What a start would hand over (`preview`), starting nobody: name by name, each with its size in
+   * tokens by RPH's own estimate and who named it, what nobody could give, and what the call leaves
+   * out of its definition's list. No handle is taken, no session opened and nothing traced; the host
+   * is asked for its views' text as for a start, marked a preview, so it keeps no list. `as`: a
+   * sub-agent's start, or a job's agent's, the first of its definition in a run of its own.
+   */
+  async preview(call: DelegateCall, ctx: ToolCtx, as: "sub" | "job"): Promise<LoopToolResult> {
+    const d = this.#d;
+    const loaded = await this.#load();
+    const { words } = loaded;
+    const definition = await d.guidance.definition(call.agent);
+    if (definition === undefined) return answer(words("no_agent", { agent: call.agent }), true);
+    // The agent a start would make, under the handle it would take, which stays free.
+    const number = as === "job" ? 1 : (this.#numbers.get(definition.name) ?? 0) + 1;
+    const ref: AgentRef = { id: `${definition.name}-${number}`, definition: definition.name, parent: ctx.agent.id, ...(as === "sub" && d.job !== undefined ? { job: d.job } : {}), ...(call.plays !== undefined ? { plays: call.plays } : {}) };
+    const wanted = await this.#wanted(definition, call);
+    const slice = d.slice?.bind(d);
+    const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: { ...momentOf(call), preview: true }, ...(slice !== undefined ? { slice } : {}) }, ref, wanted.list);
+    const ratio = d.terms(definition.name).charsPerToken;
+    // Each name once, as a start hands it: one named twice, under whoever named it first.
+    const seen = new Set<string>();
+    const items = wanted.list.flatMap((item) => {
+      if (seen.has(item.ref)) return [];
+      seen.add(item.ref);
+      const text = given.blocks.find((block) => block.name === item.ref)?.text;
+      return [{ ref: item.ref, from: item.from === "delegate" ? "caller" : item.from, ...(text !== undefined ? { tokens: tokensOf(text, ratio) } : {}) }];
+    });
+    const tokens = items.reduce((sum, item) => sum + (item.tokens ?? 0), 0);
+    const head = words("preview", { agent: definition.name, tokens, ...(call.for !== undefined ? { for: call.for } : {}), ...(wanted.unknown && call.for !== undefined ? { unknown: true, ...purposeFields(definition, call.for) } : {}) });
+    const rows = items.map((item) => (item.tokens === undefined ? words("preview_missing", { ref: item.ref }) : words("preview_item", { ref: item.ref, tokens: item.tokens, [item.from]: true })));
+    const left = wanted.left.map((ref) => words("preview_left", { ref }));
+    const text = [head, ...rows, ...left].filter((line): line is string => line !== undefined && line !== "").join("\n");
+    return said(text, { details: { preview: true, agent: definition.name, ...(call.for !== undefined ? { for: call.for } : {}), items, ...(wanted.left.length > 0 ? { left: wanted.left } : {}) } });
+  }
+
+  /**
+   * What a start hands over by name: its definition's list for the purpose the call names (`given:`
+   * where it names none, or one its definition does not have), less the names the call leaves out;
+   * then what the call attaches, and each file pinned for it.
+   */
+  async #wanted(definition: AgentDefinition, call: DelegateCall): Promise<Handed> {
+    const d = this.#d;
+    const purpose = givenFor(definition, call.for);
+    const leave = new Set((call.leave ?? []).map((name) => name.trim()));
+    const named = purpose.names.filter((name) => !leave.has(name));
+    const list: Wanted[] = [...named.map((ref) => ({ ref, from: "definition" as const })), ...call.attach.map((ref) => ({ ref, from: "delegate" as const })), ...(await pinsOf(d.guidance, definition.name, d.env.log))];
+    return { list, named, left: purpose.names.filter((name) => leave.has(name)), unknown: purpose.unknown };
   }
 
   async ask(call: AskCall, ctx: ToolCtx): Promise<LoopToolResult> {
@@ -464,16 +551,16 @@ export class Team implements TeamWork {
 
   /**
    * Continues a member with a message, under `parent`'s call, in a place it waits for (in the order
-   * asked, its wait traced, `signal` taking it out of the line): what of its definition's items
-   * changed since it was last given them comes with the message, and its start record says it was
-   * handed them again. Its answer, or none where it was stopped before it began.
+   * asked, its wait traced, `signal` taking it out of the line): what of its definition's items it
+   * is to be given comes with the message, and its start record says it was handed them. Its answer,
+   * or none where it was stopped before it began.
    */
   async #continued(member: Member, call: MessageCall, ctx: ToolCtx, parent: ParentCall, signal: AbortSignal, loaded: Loaded): Promise<LoopToolResult> {
     let free: (() => void) | undefined;
-    let again: { text: string; sent: SentItem[] } = { text: "", sent: [] };
+    let again: Again = { text: "", sent: [], reports: [] };
     try {
       free = await this.#place(ctx, "agent_message", signal);
-      if (free !== undefined && !signal.aborted) again = await this.#again(member, call.message, loaded);
+      if (free !== undefined && !signal.aborted) again = await this.#again(member, call, loaded);
     } catch (error) {
       free?.();
       throw error;
@@ -485,31 +572,48 @@ export class Team implements TeamWork {
       member.messages -= 1;
       return said("");
     }
-    const work = this.#begin(member, { message: joined([again.text, call.message]) }, { parent, sent: again.sent }, signal, free);
+    const work = this.#begin(member, { message: joined([again.text, call.message]) }, { parent, sent: again.sent, ...(member.for !== undefined ? { for: member.for } : {}) }, signal, free);
     if (call.consent !== undefined) await this.#consent(member, call.consent, ctx);
-    return this.#end(member, work, signal, [], loaded);
+    return this.#end(member, work, signal, again.reports, loaded);
   }
 
   /**
-   * What of a member's definition's items changed since it was last given them, asked again as a
-   * message continues it (`from: "again"`, C-T11), with the moment it is for (its task and the
-   * message, C-T13): laid out by the given part, each marked changed; nothing unchanged is given
-   * again. Empty where nothing changed. With it, each item given again, with its size, which its
-   * requests' parts find in them from then on.
+   * What of its definition's items a member is to be given as a message continues it, with the
+   * moment it is for (its task, the message and its purpose, C-T13): its definition's list for the
+   * purpose the message names (`for`), which is its purpose from then on, else the list it was
+   * handed. Each is asked again (`from: "again"`, C-T11) where it was handed it, else handed now
+   * (`from: "definition"`), and laid out by the given part: each whose text changed since it was last
+   * given, marked changed, and each it was not handed, marked new; nothing unchanged is given again.
+   * Empty where nothing is. With it, each item given, with its size, which its requests' parts find
+   * in them from then on; and the line for a purpose its definition does not have.
    */
-  async #again(member: Member, message: string, loaded: Loaded): Promise<{ text: string; sent: SentItem[] }> {
-    if (member.again.size === 0) return { text: "", sent: [] };
+  async #again(member: Member, call: MessageCall, loaded: Loaded): Promise<Again> {
     const d = this.#d;
+    const reports: string[] = [];
+    let names = [...member.again.keys()];
+    const definition = call.for === undefined ? undefined : await d.guidance.definition(member.ref.definition);
+    if (call.for !== undefined && definition !== undefined) {
+      const purpose = givenFor(definition, call.for);
+      names = [...purpose.names];
+      member.for = call.for;
+      const line = purpose.unknown ? loaded.words("no_purpose", { ...fieldsOf(member.ref), ...purposeFields(definition, call.for) }) : undefined;
+      if (line !== undefined) reports.push(line);
+    }
+    if (names.length === 0) return { text: "", sent: [], reports };
     const slice = d.slice?.bind(d);
-    const asked: Wanted[] = [...member.again.keys()].map((ref) => ({ ref, from: "again" as const }));
-    const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: { task: member.task, message }, ...(slice !== undefined ? { slice } : {}) }, member.ref, asked);
-    const changed = given.blocks.filter((block) => member.again.get(block.name) !== block.text).map((block) => ({ name: block.name, text: block.text }));
-    for (const block of given.blocks) member.again.set(block.name, block.text);
-    if (changed.length === 0) return { text: "", sent: [] };
-    member.found.push(...changed);
-    const sent = sentOf(changed, asked, d.terms(member.ref.definition).charsPerToken);
-    // Without the given part, what changed goes as it is, one after another.
-    return { text: loaded.given?.render({ again: true, attachments: changed.map((block) => ({ ...block, changed: true })) }).text ?? joined(changed.map((block) => block.text)), sent };
+    const asked: Wanted[] = names.map((ref) => ({ ref, from: member.again.has(ref) ? ("again" as const) : ("definition" as const) }));
+    const moment: AttachMoment = { task: member.task, message: call.message, ...(member.for !== undefined ? { purpose: member.for } : {}) };
+    const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment, ...(slice !== undefined ? { slice } : {}) }, member.ref, asked);
+    const before = member.again;
+    const handed = given.blocks.filter((block) => before.get(block.name) !== block.text).map((block) => ({ name: block.name, text: block.text, had: before.get(block.name) !== undefined }));
+    // What it holds from now on: each name of its list, with its text as last given.
+    member.again = new Map(names.map((name) => [name, given.blocks.find((block) => block.name === name)?.text ?? before.get(name)]));
+    if (handed.length === 0) return { text: "", sent: [], reports };
+    member.found.push(...handed.map(({ name, text }) => ({ name, text })));
+    const sent = sentOf(handed, asked, d.terms(member.ref.definition).charsPerToken);
+    // Without the given part, what it is given goes as it is, one after another.
+    const text = loaded.given?.render({ again: true, attachments: handed.map(({ name, text: body, had }) => ({ name, text: body, ...(had ? { changed: true } : { new: true }) })) }).text ?? joined(handed.map((block) => block.text));
+    return { text, sent, reports };
   }
 
   /**
@@ -610,8 +714,8 @@ export class Team implements TeamWork {
     return { work, untrack, stop, free };
   }
 
-  /** Waits for the stretch of work to end, gives its place back, ends the member where the reply ended it meanwhile, and gives the call its answer. */
-  async #end(member: Member, begun: Begun, signal: AbortSignal, missing: readonly string[], loaded: Loaded): Promise<LoopToolResult> {
+  /** Waits for the stretch of work to end, gives its place back, ends the member where the reply ended it meanwhile, and gives the call its answer, which `reports` end. */
+  async #end(member: Member, begun: Begun, signal: AbortSignal, reports: readonly string[], loaded: Loaded): Promise<LoopToolResult> {
     let outcome: AgentOutcome;
     try {
       outcome = await begun.work.done;
@@ -624,7 +728,7 @@ export class Team implements TeamWork {
     if (member.ending) this.#finish(member);
     if (outcome.status === "asked") this.#d.progress?.("question", {}, member.ref);
     if (outcome.status === "failed") this.#d.env.log.warn("A sub-agent's work failed.", { agent: member.ref.id, failure: outcome.failure ?? "harness", error: outcome.error ?? "" });
-    return this.#result(member.ref, outcome, missing, loaded);
+    return this.#result(member.ref, outcome, reports, loaded);
   }
 
   /**
@@ -655,15 +759,11 @@ export class Team implements TeamWork {
     return this.#result(ref, outcome, [], await this.#load());
   }
 
-  /** How a stretch of a sub-agent's work came back: its answer, or its question, or why it ended without one; then each attachment nobody could give. */
-  #result(ref: AgentRef, outcome: AgentOutcome, missing: readonly string[], loaded: Loaded): LoopToolResult {
+  /** How a stretch of a sub-agent's work came back: its answer, or its question, or why it ended without one; then `reports`, each line a call's answer ends with (a purpose its definition does not have, each attachment nobody could give). */
+  #result(ref: AgentRef, outcome: AgentOutcome, reports: readonly string[], loaded: Loaded): LoopToolResult {
     const { words } = loaded;
     const fields = fieldsOf(ref);
-    const reports = missing.flatMap((name) => {
-      const line = words("missing", { ...fields, ref: name });
-      return line === undefined ? [] : [line];
-    });
-    const extra = { details: { agent: ref.id, status: outcome.status }, ...(reports.length > 0 ? { reports } : {}) };
+    const extra = { details: { agent: ref.id, status: outcome.status }, ...(reports.length > 0 ? { reports: [...reports] } : {}) };
     switch (outcome.status) {
       case "asked": {
         const asked = questionFields(outcome.question);

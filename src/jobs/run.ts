@@ -284,7 +284,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     askAuthor(team, own.get("ask_author")),
     agentMessage(team, own.get("agent_message")),
     agentDrop(team, own.get("agent_drop")),
-    jobStart(core.jobs, own.get(JOB_START), settings.jobs.perRun),
+    jobStart(core.jobs, own.get(JOB_START), settings.jobs.perRun, team),
     ...jobTools(core.jobs, own, settings.perCall),
     promptTool({ prompt, guidance, texts: own, env }),
     promptMapWrite({ prompt, guidance, texts: own, env, signatureHead: settings.signatureHead }),

@@ -5,6 +5,7 @@
 export * from "./api";
 export { type Checked, checkRule, type Looked } from "./check";
 export { createFacts, listFacts, OWN_FACTS } from "./facts";
+export { givenFor, purposeFields, type PurposeList } from "./definitions";
 export { loadGuidance } from "./guidance";
 export { PartFields, partsApi } from "./preview";
 export { changes, changesText, holdsNothing, snapshot } from "./stack";

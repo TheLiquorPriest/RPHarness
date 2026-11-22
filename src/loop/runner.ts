@@ -179,6 +179,8 @@ export interface WorkOptions {
   given?: string[];
   /** Each item it was handed, with its size and who chose it, for the trace (`agent_started.sent`). */
   sent?: SentItem[];
+  /** The purpose this work is for, where it is not the one the agent was started for (a message that named one), for the trace (`agent_started.for`). */
+  for?: string;
 }
 
 export interface Work {
@@ -472,6 +474,7 @@ export class AgentRunner {
     this.#stint = stint;
     const effort = this.#pi.state.thinkingLevel;
     const model = this.#pi.state.model;
+    const purpose = options.for ?? this.#o.purpose;
     this.#emit(stint, {
       kind: "agent_started",
       definition: this.agent.definition,
@@ -484,7 +487,7 @@ export class AgentRunner {
       ...(this.#o.listSize !== undefined ? { tools: this.#o.listSize } : {}),
       ...(this.#o.judges !== undefined ? { judges: this.#o.judges } : {}),
       ...(this.#o.operation !== undefined ? { operation: this.#o.operation } : {}),
-      ...(this.#o.purpose !== undefined ? { for: this.#o.purpose } : {}),
+      ...(purpose !== undefined ? { for: purpose } : {}),
       ...(options.sent !== undefined ? { sent: options.sent } : {}),
       api: model.api,
     });

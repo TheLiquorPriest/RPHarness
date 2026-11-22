@@ -8,5 +8,8 @@ arguments:
   plays: The character it plays, when it plays one.
   returns: What to send back, when you want it in a particular form.
   keep: true to keep the agent after this turn's reply goes out, so agent_message can still reach it; without it the agent ends when the reply goes out.
+  for: The purpose you start it for, when its definition names purposes - it is given what its definition names for that purpose, in place of what it names for every start.
+  leave: Names of what its definition gives it that it is not to be given this time, each as its definition writes it.
+  preview: true to start nobody and see what it would be given, each name with its size in tokens and who named it.
 ---
 Starts another agent on a task, as its definition says: its own model, its own tools, its own instructions. It works until it is done, and what it last says comes back as the answer to this call, with the name it goes by this turn. If it stops to ask you something, its question comes back instead, and agent_message answers it. Several delegate calls in one message run at the same time.

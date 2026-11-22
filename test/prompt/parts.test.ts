@@ -206,9 +206,11 @@ test("a write's answer says what the file now reads: its text after a write or a
 test("each line of the job tools is there, in plain words that say what became of the call and ask for nothing", async () => {
   const part = (await shippedParts().part("jobs")) as LinesPart | undefined;
   if (part?.format !== "lines") throw new Error("jobs is not a lines part");
-  const rows: [string, Record<string, string | number | boolean>, string][] = [
+  const rows: [string, Record<string, string | number | boolean | string[]>, string][] = [
     ["started", { job: "j-1", agent: "mapper" }, "Job j-1 was started: mapper works on it in the background."],
     ["started", { job: "j-1", agent: "mapper", queued: true }, "Job j-1 was started: mapper works on it in the background once a place is free."],
+    ["no_purpose", { agent: "mapper", for: "survey", purposes: ["chart", "sound"], listed: true }, "mapper has no purpose survey: its purposes are chart, sound. It was handed what its definition gives a start that names no purpose."],
+    ["no_purpose", { agent: "mapper", for: "survey", purposes: [] }, "mapper has no purpose survey: its definition names none. It was handed what its definition gives a start that names no purpose."],
     ["missing", { agent: "mapper", ref: "file:plan.md" }, "mapper was not given file:plan.md: it could not be found."],
     ["day_limit", { value: 6, max: 6 }, "No job was started: 6 jobs were started in the last day, and 6 is the most allowed."],
     ["day_limit", { value: 3, max: 3, connection: "Main" }, "No job was started: 3 jobs were started in the last day on Main, and 3 is the most allowed."],
@@ -239,7 +241,7 @@ test("each line of the job tools is there, in plain words that say what became o
 });
 
 test("the job tools' guides say what each does, and name the arguments each takes", async () => {
-  const guides: [string, string[]][] = [["job_start", ["agent", "brief", "attach", "plays", "returns", "repeats"]], ["job_list", []], ["job_read", ["job"]], ["job_cancel", ["job"]]];
+  const guides: [string, string[]][] = [["job_start", ["agent", "brief", "attach", "plays", "returns", "repeats", "for", "leave", "preview"]], ["job_list", []], ["job_read", ["job"]], ["job_cancel", ["job"]]];
   for (const [name, args] of guides) {
     const guide = await shippedTool(name);
     expect({ name, said: guide.description.length > 0, arguments: Object.keys(guide.arguments) }).toEqual({ name, said: true, arguments: args });

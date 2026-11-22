@@ -1,16 +1,17 @@
 // Agent definitions (§5.4): a header that says what the agent runs on, holds, reads and is given,
-// and who writes the reply when it hands the prose on, and a body that is its instructions. A field
-// the code cannot read is reported and left out; a definition is broken (not used) only when its
-// header or its body cannot be read at all. A body that names a field no run fills (`BODY_FIELDS`)
-// is reported, and the field is put in empty.
+// what it is given for each purpose a start may name, and who writes the reply when it hands the
+// prose on, and a body that is its instructions. A field the code cannot read is reported and left
+// out; a definition is broken (not used) only when its header or its body cannot be read at all. A
+// body that names a field no run fills (`BODY_FIELDS`) is reported, and the field is put in empty.
 //
-// The header's lists of names are written one name to a line or as one bracketed list. A bracketed
-// list is cut only at the commas outside brackets, parentheses and braces, so every name stays whole
-// (R-134): the plan's own `given: [chat:history[scene], world:scene(full, map)]` holds two names,
-// where YAML alone refuses the first and cuts the second in two.
+// The header's lists of names, and the lists `purposes:` maps each purpose to, are written one name
+// to a line or as one bracketed list. A bracketed list is cut only at the commas outside brackets,
+// parentheses and braces, so every name stays whole (R-134): the plan's own
+// `given: [chat:history[scene], world:scene(full, map)]` holds two names, where YAML alone refuses
+// the first and cuts the second in two.
 
 import type { DefinitionLimitsView, Effort, FileText, ToolsAs } from "../contract/index";
-import type { AgentDefinition, DefinitionLimits, Problem, Replaced } from "./api";
+import type { AgentDefinition, DefinitionLimits, Fields, Problem, Replaced } from "./api";
 import { BODY_FIELDS, DEFINITION_FIELDS } from "./api";
 import type { At, Split } from "./header";
 import { fieldLine, isMapping, nameList, problemAt, splitHeader, unknownFields } from "./header";
@@ -34,6 +35,12 @@ export function limitsWritten(limits: DefinitionLimits): DefinitionLimitsView {
 /** A list field's line when its value is a bracketed list, up to and with its `[`. */
 const LIST_START = new RegExp(`^(?:${LISTS.join("|")})[ \\t]*:[ \\t]+\\[`);
 
+/** The header's fields that map each of their keys to a list of names. */
+const MAPS = ["purposes"] as const;
+
+/** The line of a field that maps its keys to lists of names, up to and with its colon. */
+const MAP_START = new RegExp(`^(?:${MAPS.join("|")})[ \\t]*:`);
+
 /** Inside an item of a list, the mark that closes each opening one. */
 const CLOSES: Readonly<Record<string, string | undefined>> = { "[": "]", "(": ")", "{": "}" };
 
@@ -48,11 +55,12 @@ interface Span {
  * The bracketed list whose `[` is at column `at` of `lines[first]`, cut into items at the commas
  * outside brackets, parentheses and braces: where each item stands that YAML would refuse or cut
  * (one that holds a bracket, a brace or a comma, unless it is quoted or is a list or a mapping
- * itself), and the line the list ends on. Undefined when the list does not close, a later line of
- * it is not indented, something other than a comment follows it, or such an item runs onto a second
- * line: YAML reads those as it always has, and reports them at their line.
+ * itself), the line the list ends on and the column past its `]`. Undefined when the list does not
+ * close, a later line of it is not indented, something other than a comment follows it (unless it
+ * is `inside` a mapping, which goes on after it), or such an item runs onto a second line: YAML
+ * reads those as it always has, and reports them at their line.
  */
-function cutList(lines: readonly string[], first: number, at: number): { cut: Span[]; last: number } | undefined {
+function cutList(lines: readonly string[], first: number, at: number, inside = false): { cut: Span[]; last: number; end: number } | undefined {
   const cut: Span[] = [];
   /** The marks that close what is open inside the item being read, innermost last. */
   const closers: string[] = [];
@@ -81,7 +89,8 @@ function cutList(lines: readonly string[], first: number, at: number): { cut: Sp
         }
         item = undefined;
         if (c === ",") continue;
-        return /^(?:[ \t]*|[ \t]+#.*)$/.test(line.slice(i + 1)) ? { cut, last: n } : undefined;
+        if (inside) return { cut, last: n, end: i + 1 };
+        return /^(?:[ \t]*|[ \t]+#.*)$/.test(line.slice(i + 1)) ? { cut, last: n, end: i + 1 } : undefined;
       }
       if (item === undefined) {
         item = { line: n, from: i, lastLine: n, to: i + 1, first: c, cuts: false };
@@ -103,21 +112,69 @@ function cutList(lines: readonly string[], first: number, at: number): { cut: Sp
 }
 
 /**
+ * The bracketed lists of a field that maps its keys to lists of names (`purposes:`), read from
+ * column `at` of `lines[first]`, past the field's colon: on its own line as `{ key: [a, b] }`, or on
+ * the indented lines under it, one `key: [a, b]` each. Each list that follows a key's colon is cut
+ * as `cutList` cuts one. Undefined where one of them cannot be cut.
+ */
+function cutMap(lines: readonly string[], first: number, at: number): { cut: Span[]; last: number } | undefined {
+  const cut: Span[] = [];
+  let quote: string | undefined;
+  let last = first;
+  let n = first;
+  let i = at;
+  while (n < lines.length) {
+    const line = lines[n] ?? "";
+    // The field goes on over the indented lines under it.
+    if (n > first && /^[^ \t#]/.test(line)) break;
+    last = n;
+    const c = line.charAt(i);
+    // At a line's end, or at a comment, the field goes on at the next line.
+    if (i >= line.length || (quote === undefined && c === "#" && (i === 0 || line.charAt(i - 1) === " " || line.charAt(i - 1) === "\t"))) {
+      n += 1;
+      i = 0;
+      continue;
+    }
+    i += 1;
+    if (quote !== undefined) {
+      // `\"` inside double quotes, and `''` inside single ones, do not close them.
+      if (quote === '"' && c === "\\") i += 1;
+      else if (c === quote && quote === "'" && line.charAt(i) === "'") i += 1;
+      else if (c === quote) quote = undefined;
+      continue;
+    }
+    if (c === "'" || c === '"') quote = c;
+    if (c !== ":") continue;
+    let from = i;
+    while (line.charAt(from) === " " || line.charAt(from) === "\t") from += 1;
+    if (line.charAt(from) !== "[") continue;
+    const list = cutList(lines, n, from, true);
+    if (list === undefined) return undefined;
+    cut.push(...list.cut);
+    n = list.last;
+    i = list.end;
+  }
+  return { cut, last };
+}
+
+/**
  * The header's lines with each item of a bracketed list that YAML would refuse or cut put in quotes
- * where it stands, so YAML reads it whole. Every line keeps its number, so whatever is found later
- * is reported at its line in the file.
+ * where it stands, so YAML reads it whole: a list field's, and each list a mapping field holds.
+ * Every line keeps its number, so whatever is found later is reported at its line in the file.
  */
 function quoteLists(lines: readonly string[]): readonly string[] {
   let out: string[] | undefined;
   for (let n = 0; n < lines.length; n++) {
-    const start = LIST_START.exec(lines[n] ?? "");
-    const list = start === null ? undefined : cutList(lines, n, start[0].length - 1);
+    const line = lines[n] ?? "";
+    const start = LIST_START.exec(line);
+    const map = start === null ? MAP_START.exec(line) : null;
+    const list = start !== null ? cutList(lines, n, start[0].length - 1) : map !== null ? cutMap(lines, n, map[0].length) : undefined;
     if (list === undefined) continue;
     // From the last, so the columns of the items before it on its line still stand.
-    for (const { line, from, to } of list.cut.reverse()) {
+    for (const { line: at, from, to } of list.cut.reverse()) {
       out ??= [...lines];
-      const text = out[line] ?? "";
-      out[line] = `${text.slice(0, from)}${JSON.stringify(text.slice(from, to))}${text.slice(to)}`;
+      const text = out[at] ?? "";
+      out[at] = `${text.slice(0, from)}${JSON.stringify(text.slice(from, to))}${text.slice(to)}`;
     }
     n = list.last;
   }
@@ -129,6 +186,32 @@ function splitDefinition(text: string, at: At): Split {
   const split = splitHeader(text, at);
   const lines = quoteLists(split.lines);
   return lines === split.lines ? split : splitHeader(["---", ...lines, "---", split.body].join("\n"), at);
+}
+
+/** What a start hands over of its definition's own for a purpose: its names, and whether the purpose was named and the definition has none by that name. */
+export interface PurposeList {
+  names: readonly string[];
+  unknown: boolean;
+}
+
+/**
+ * The names a definition hands a start that names `purpose` (`for`): its `purposes:` list for it; its
+ * `given:` where the start names none, or one its definition does not have.
+ */
+export function givenFor(definition: Pick<AgentDefinition, "given" | "purposes">, purpose: string | undefined): PurposeList {
+  if (purpose === undefined) return { names: definition.given, unknown: false };
+  const { purposes } = definition;
+  const names = purposes !== undefined && Object.hasOwn(purposes, purpose) ? purposes[purpose] : undefined;
+  return names !== undefined ? { names, unknown: false } : { names: definition.given, unknown: true };
+}
+
+/**
+ * What a line about a purpose a definition does not have is filled from: the purpose named
+ * (`for`), the definition's purposes (`purposes`), and `listed` where it has any.
+ */
+export function purposeFields(definition: Pick<AgentDefinition, "purposes">, purpose: string): Fields {
+  const purposes = Object.keys(definition.purposes ?? {});
+  return { for: purpose, purposes, ...(purposes.length > 0 ? { listed: true } : {}) };
 }
 
 /**
@@ -186,6 +269,21 @@ export function parseDefinition(file: FileText, name: string, replaces: Replaced
   const given = list("given", "what the agent is handed by name");
   const opening = list("opening", "what the agent is given once, when its session opens, by name");
 
+  // What a start that names a purpose is handed in place of `given:`, each purpose's list read as `given:` is.
+  let purposes: Record<string, string[]> | undefined;
+  if (h.purposes !== undefined && h.purposes !== null) {
+    if (!isMapping(h.purposes)) problems.push(problemAt(at, line("purposes"), "`purposes:` maps each purpose a start may name to what the agent is handed for it, `{ take-in: [a, b] }` or one `take-in: [a, b]` line each; as written it is left out, and every start is handed `given:`."));
+    else {
+      const read: [string, string[]][] = [];
+      for (const [purpose, value] of Object.entries(h.purposes)) {
+        const names = nameList(value);
+        if (names !== undefined) read.push([purpose, names]);
+        else problems.push(problemAt(at, line("purposes"), `\`purposes:\` gives ${JSON.stringify(purpose)} no list of names, \`[a, b]\` or one \`- a\` line each; as written it is left out, and a start for it is handed \`given:\`.`));
+      }
+      purposes = Object.fromEntries(read);
+    }
+  }
+
   const limits: DefinitionLimits = {};
   if (h.limits !== undefined && h.limits !== null) {
     if (!isMapping(h.limits)) problems.push(problemAt(at, line("limits"), `\`limits:\` is \`{ calls: 12 }\`, with any of ${LIMITS.join(", ")} (time and callTime in seconds).`));
@@ -235,6 +333,7 @@ export function parseDefinition(file: FileText, name: string, replaces: Replaced
       outOfReach,
       reads,
       given,
+      ...(purposes !== undefined ? { purposes } : {}),
       opening,
       limits,
       ...(writer !== undefined ? { writer } : {}),

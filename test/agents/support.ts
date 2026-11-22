@@ -12,7 +12,7 @@ import { onTestFinished } from "bun:test";
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import type { AgentRef, ApprovalsPort, AttachmentRef, ConsentGrant, Environment, JsonValue, Log, Scope, StorePort, ToolResult, TurnEvents } from "../../src/contract";
+import type { AgentRef, ApprovalsPort, AttachMoment, AttachmentRef, ConsentGrant, Environment, JsonValue, Log, Scope, StorePort, ToolResult, TurnEvents } from "../../src/contract";
 import { agentMessage, AGENT_TOOLS, askAuthor, delegate, Team, type TeamDeps } from "../../src/agents";
 import { createFacts, loadGuidance } from "../../src/files";
 import type { AgentDefinition, PromptPart } from "../../src/files/api";
@@ -101,8 +101,8 @@ export interface Stage {
   trace: TraceRecorder;
   hub: LiveHub;
   usage: UsageBook;
-  /** What the host was told of attachments and consents, in order. */
-  told: ({ kind: "attachments"; agent: AgentRef; refs: AttachmentRef[] } | { kind: "consent"; grant: ConsentGrant })[];
+  /** What the host was told of attachments (with the moment they are for) and consents, in order. */
+  told: ({ kind: "attachments"; agent: AgentRef; refs: AttachmentRef[]; moment: AttachMoment } | { kind: "consent"; grant: ConsentGrant })[];
   /** The progress lines shown, in order. */
   progress: string[];
   logged: { level: string; message: string; fields?: Record<string, JsonValue> }[];
@@ -218,7 +218,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
   const events: TurnEvents = {
     ...host.events,
     async attachments(scope, agent, refs, moment) {
-      told.push({ kind: "attachments", agent, refs });
+      told.push({ kind: "attachments", agent, refs, moment });
       await host.events.attachments(scope, agent, refs, moment);
       return refs.flatMap((ref) => (!ref.own && Object.hasOwn(views, ref.ref) ? [{ name: ref.ref, text: views[ref.ref] ?? "" }] : []));
     },

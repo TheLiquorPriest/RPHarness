@@ -142,7 +142,7 @@ export interface Template {
 // ---------------------------------------------------------------- agent definitions
 
 /** The header fields of an agent definition. Anything else in its header is reported. Frozen: a host reads a definition by this same list (`rp-harness/helpers`). */
-export const DEFINITION_FIELDS = Object.freeze(["name", "description", "model", "effort", "tools_as", "tools", "out_of_reach", "reads", "given", "opening", "limits", "writer"] as const);
+export const DEFINITION_FIELDS = Object.freeze(["name", "description", "model", "effort", "tools_as", "tools", "out_of_reach", "reads", "given", "purposes", "opening", "limits", "writer"] as const);
 
 /** The fields a definition's body may name, each a field of the contract's `BodyFields`. Anything else it names is reported. */
 export const BODY_FIELDS = ["agent", "definition", "plays"] as const satisfies readonly (keyof BodyFields)[];
@@ -186,8 +186,13 @@ export interface AgentDefinition {
   outOfReach: string[];
   /** The instruction files of its stack; `rules` stands for the always-on rules it is named in. They choose the stack's parts and §5.2 orders them; a file that is none of §5.2's numbered parts goes with the `stack.instructions` files, in the order written here. */
   reads: string[];
-  /** What it is handed at the start of a run, by name, as written (`chat:history[scene]`). */
+  /** What it is handed at the start of a run, by name, as written (`chat:history[scene]`): all of it where the start names no purpose, or one `purposes` lacks. */
   given: string[];
+  /**
+   * What it is handed for each purpose a start may name (`purposes:`, the start's `for`), by name as
+   * written: in place of `given`, less what the start leaves out. Absent where its header has none.
+   */
+  purposes?: Record<string, string[]>;
   /**
    * What it is given once, when its session opens, in its opening block (`opening:`, §8.2, R-163):
    * each found as a `given:` name is, asked of the host again only when the block is made afresh.

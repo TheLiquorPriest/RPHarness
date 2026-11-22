@@ -15,7 +15,7 @@ What it has:
 - **A turn for a lead agent** on pi's loop: limits, stop codes, a trace of every call (its request by part, what the agent's calls are for, and what it asked of the provider's cache), and each connection's throttle (its requests and tokens a minute and its calls at once, across every agent, turn and job, each wait in the trace).
 - **The reply in three forms,** set per connection: tagged in the lead's message, written in two steps, or the whole message. One reply per turn, released once.
 - **Guidance from files:** definitions, the instruction stack by level (shipped, the user's, a character's, a chat's), skills, prompt parts, and rules that fire on events, on facts the host gives, at a run's end, or on a yes-or-no question judged by a model.
-- **Sub-agents** (`delegate`, `ask_author`, `agent_message`, `agent_drop`) that own what they wrote.
+- **Sub-agents** (`delegate`, `ask_author`, `agent_message`, `agent_drop`) that own what they wrote, each handed what its definition names for the purpose it is started for, with a preview of what a start would hand over that starts nobody.
 - **Tools:** file tools held to where an agent may write, chat and lore reading, a gap check, a to-do list, skills, suggestions, and a search over every tool that is not in an agent's fixed list (`tool_search`, `tool_use`). Each tool's description is a file.
 - **Sessions** as files: what a turn carries from the turns before it, in three ways; compaction only when a call would not fit, with the turns it summarizes kept.
 - **Jobs:** background runs that go on after the reply, within the user's limits.

@@ -37,6 +37,16 @@ export interface AttachMoment {
   task: string;
   /** On a continuation, the message that continues it. */
   message?: string;
+  /**
+   * The purpose the start, or the message that continues the agent, named (`for`), which chose the
+   * list of its definition's items (`purposes:`) as written; absent where none was named.
+   */
+  purpose?: string;
+  /**
+   * A preview (`delegate` or `job_start` with `preview`): nobody is started and nothing is handed
+   * over. The host gives its views' text as for a start, to be measured, and keeps no list.
+   */
+  preview?: true;
 }
 
 /**
@@ -167,7 +177,9 @@ export interface TurnEvents {
    * text of each ref in its own spaces; a ref it does not know is left out, and RPH says so in a
    * notice (§4.8: "nothing is attached and a notice says so"). It is given with the moment the items
    * are for (C-T13, R-144): the host may lay out what comes to mind for it (who and what the task and
-   * message name); RPH takes back only the items' text.
+   * message name, the purpose named); RPH takes back only the items' text. For a preview
+   * (`moment.preview`) nobody is started: `agent` is the one a start would make, and the list is
+   * kept by nobody.
    */
   attachments(scope: RunScope, agent: AgentRef, refs: AttachmentRef[], moment: AttachMoment): Promise<ContextBlock[]>;
   /** A consent the lead gave, for the record and the Turn page (§10.5 step 6). */

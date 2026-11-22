@@ -77,7 +77,8 @@ You are the lead of this roleplay ...
 | `tools` | The tools it holds from its first call. Any other tool it reaches through `tool_search` and `tool_use`. |
 | `out_of_reach` | Families of tools it does not reach by searching. |
 | `reads` | The instruction files of its stack, and `rules` for the always-on rules it is named in. Their order in the stack is fixed: `ALL-AGENTS`, the rules, `AGENTS`, `WORLD`, `SIMULATION`, `WRITING`, then other files, the definition, then `TURN`, `PRESET`. |
-| `given` | What it is handed at the start of a run, by name (below). |
+| `given` | What it is handed at the start of a run, by name (below): all of it where the start names no purpose. |
+| `purposes` | What it is handed for each purpose a start may name, by the same names: `purposes: { take-in: [a, b], check: [c] }`, or one `take-in: [a, b]` line each under it. |
 | `opening` | What it is handed once, when its session opens, by the same names. |
 | `limits` | Its own limits: `calls`, `tokensIn`, `tokensOut`, `time` (s), `callTokensIn`, `callTokensOut`, `callTime` (s), `toolRounds`, `toolsPerAnswer`, `toolsAtOnce`, `messages`. Each setting `agents.<definition>.limits.<limit>` stands over the header's, `~` lifting it; the settings for `time` and `callTime` are `seconds` and `callSeconds` ([settings](settings.md)). |
 | `writer` | The definition `write_reply` hands the prose to. |
@@ -87,10 +88,19 @@ and `{{plays}}`. A body that names `{{plays}}` or `{{agent}}` gives each instanc
 own, which no two of them share in a provider's cache; the brief's frame says whom an agent plays, so
 a body need not.
 
-Names `given:` and `opening:` take: `prompt:<name>` (`prompt:*` the whole prompt; `prompt:history[-30:]`;
-`prompt:lore[e-112]`; `prompt:message[3]`; a slice by its marker), `session:carry` (what the session
-carries from earlier turns), `briefing`, `file:<path>`, `chat:history[scene]`, `chat:history[-30:]`,
-`chat:history[#120..#179]`, `lore:<id>`. Any other name is a view the host offers.
+Names `given:`, `purposes:` and `opening:` take: `prompt:<name>` (`prompt:*` the whole prompt;
+`prompt:history[-30:]`; `prompt:lore[e-112]`; `prompt:message[3]`; a slice by its marker),
+`session:carry` (what the session carries from earlier turns), `briefing`, `file:<path>`,
+`chat:history[scene]`, `chat:history[-30:]`, `chat:history[#120..#179]`, `lore:<id>`. Any other
+name is a view the host offers.
+
+A start names its purpose with `for` (`delegate`, `job_start`, and `agent_message` for the agent
+it goes on with) and is handed its definition's list for that purpose in place of `given:`, less
+the names its `leave` lists, with what its `attach` adds. A start that names no purpose is handed
+`given:`, and so is one that names a purpose the definition does not have, whose answer says so.
+With `preview: true` nobody is started: the answer lists what the start would hand over, each name
+with its size in tokens and who named it (its definition, the caller, or a pin). The Files page
+shows each definition's purposes.
 
 ## Instruction files (`<NAME>.md`)
 

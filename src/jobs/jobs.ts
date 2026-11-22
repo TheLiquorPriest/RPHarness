@@ -20,8 +20,8 @@
 // until he answers.
 import type { DelegateCall } from "../agents/tools";
 import type { JobAnswer, JobDayCount, JobLimits, JobPage, JobQuery, JobRefusal, JobsApi, JobStart, JobState, JobStopper, JobSwitches, JobView, JsonValue, LimitHit, RunScope, Scope, TagCheck, ToolCtx, Usage, UserScope } from "../contract";
-import { loadGuidance } from "../files";
-import type { Fields } from "../files/api";
+import { givenFor, loadGuidance, purposeFields } from "../files";
+import type { Fields, LinesPart } from "../files/api";
 import { lines } from "../harness/means";
 import { type ConnectionCounts, jobCountsFor, readSettings, type Settings } from "../harness/settings";
 import type { JobCount } from "../harness/usage";
@@ -91,9 +91,9 @@ function added(had: JobLimits | undefined, more: JobLimits): JobLimits {
   return sum;
 }
 
-/** A kept job's start as a call again: its agent, brief, attachments and the character its agent plays. */
+/** A kept job's start as a call again: its agent, brief, attachments, purpose and what it left out of its list, and the character its agent plays. */
 function startOf(view: JobView): DelegateCall {
-  return { agent: view.agent, brief: view.brief, attach: view.attach ?? [], ...(view.plays !== undefined ? { plays: view.plays } : {}) };
+  return { agent: view.agent, brief: view.brief, attach: view.attach ?? [], ...(view.for !== undefined ? { for: view.for } : {}), ...(view.leave !== undefined ? { leave: view.leave } : {}), ...(view.plays !== undefined ? { plays: view.plays } : {}) };
 }
 
 export class Jobs implements JobsApi, JobsWork {
@@ -130,32 +130,20 @@ export class Jobs implements JobsApi, JobsWork {
     // cannot pass the limit together; a call that starts nothing gives it back.
     const full = run.max !== undefined && run.started >= run.max;
     if (!full) run.started += 1;
-    const part = lines(await loadGuidance(this.#core.env.files, scope).part(LINES_PART));
+    const guidance = loadGuidance(this.#core.env.files, scope);
+    const part = lines(await guidance.part(LINES_PART));
     if (full) return answer(part?.line("run_limit", { agent: call.agent, max: run.max, value: run.started, ...(ctx.agent.job !== undefined ? { job: true } : {}) }), true);
     const starter = ctx.agent.job === undefined ? undefined : this.#live.get(ctx.agent.job);
     let begun: Begun;
     try {
-      const { repeats, ...delegate } = call;
-      let asked: DelegateCall = delegate;
-      let limits: JobLimits | undefined;
-      if (repeats !== undefined) {
-        const earlier = await this.get(scope.user, repeats);
-        if (earlier === undefined || earlier.scope.chat !== scope.chat) {
-          run.started -= 1;
-          return answer(part?.line("no_job", { id: repeats }), true);
-        }
-        if (!AGAIN.includes(earlier.state)) {
-          run.started -= 1;
-          return answer(part?.line("not_again", { id: earlier.id, state: earlier.state }), true);
-        }
-        asked = { ...delegate, agent: delegate.agent !== "" ? delegate.agent : earlier.agent, brief: delegate.brief !== "" ? delegate.brief : earlier.brief, attach: delegate.attach.length > 0 ? delegate.attach : (earlier.attach ?? []), ...(delegate.plays === undefined && earlier.plays !== undefined ? { plays: earlier.plays } : {}) };
-        limits = earlier.limits;
-      } else if (call.agent === "" || call.brief === "") {
+      const found = await this.#asked(call, scope, part);
+      if (!("asked" in found)) {
         run.started -= 1;
-        return answer(part?.line("no_task"), true);
+        return found;
       }
+      const { limits } = found;
       // A name of the starting turn's folder is kept by its whole path: the job runs in a session of its own, whose turn folder is another.
-      asked = { ...asked, attach: await Promise.all(asked.attach.map((ref) => startedRef(this.#core.env.files, scope, ref))) };
+      const asked: DelegateCall = { ...found.asked, attach: await Promise.all(found.asked.attach.map((ref) => startedRef(this.#core.env.files, scope, ref))) };
       begun = await this.#begin({
         // A job started in a job of no chat is of no chat too (C-23); else of the caller's chat, tied to its turn.
         scope: scope.chat === undefined ? { user: scope.user, session: this.#core.ids() } : { user: scope.user, chat: scope.chat, session: this.#core.ids(), ...(scope.turn !== undefined ? { turn: scope.turn } : {}) },
@@ -163,7 +151,7 @@ export class Jobs implements JobsApi, JobsWork {
         by: ctx.agent,
         parent: { agent: ctx.agent.id, run: ctx.run, call: ctx.callId },
         ...(limits !== undefined ? { limits } : {}),
-        ...(repeats !== undefined ? { repeats } : {}),
+        ...(call.repeats !== undefined ? { repeats: call.repeats } : {}),
         ...(starter !== undefined ? { over: starter.prepared.budget } : {}),
       });
     } catch (error) {
@@ -183,12 +171,47 @@ export class Jobs implements JobsApi, JobsWork {
     }
     const { view } = begun;
     const started = answer(part?.line("started", { job: view.id, agent: view.agent, ...(view.state === "queued" ? { queued: true } : {}) }));
+    // A purpose its definition does not have is a line after the answer: its agent was handed its `given:`.
+    const definition = view.for === undefined ? undefined : await guidance.definition(view.agent);
+    const unknown = definition !== undefined && view.for !== undefined && givenFor(definition, view.for).unknown ? part?.line("no_purpose", { agent: view.agent, ...purposeFields(definition, view.for) }) : undefined;
     // Each name nobody could find is one line after the answer, as `delegate` reports one.
-    const reports = (view.missing ?? []).flatMap((ref) => {
-      const line = part?.line("missing", { agent: view.agent, ref });
-      return line === undefined ? [] : [line];
-    });
+    const missing = (view.missing ?? []).map((ref) => part?.line("missing", { agent: view.agent, ref }));
+    const reports = [unknown, ...missing].filter((line): line is string => line !== undefined);
     return reports.length > 0 ? { ...started, reports } : started;
+  }
+
+  /** `job_start` with `preview`: what the job's agent would be handed, by `preview`, as its start would read the call; no job is made and none counted. */
+  async previewFor(call: JobCall, ctx: ToolCtx, preview: (call: DelegateCall) => Promise<LoopToolResult>): Promise<LoopToolResult> {
+    const found = await this.#asked(call, ctx.scope, lines(await loadGuidance(this.#core.env.files, ctx.scope).part(LINES_PART)));
+    return "asked" in found ? preview(found.asked) : found;
+  }
+
+  /**
+   * The start an agent's call asks for, with the limits it takes on, or the answer that says why
+   * there is none: its own; or, where it names an earlier job of the chat that was interrupted,
+   * failed or cancelled, that job's agent, brief, attachments, purpose, what it left out of its list
+   * and the character its agent played, each where the call gives none of its own, with that job's
+   * limits.
+   */
+  async #asked(call: JobCall, scope: RunScope, part: LinesPart | undefined): Promise<{ asked: DelegateCall; limits?: JobLimits } | LoopToolResult> {
+    const { repeats, ...delegate } = call;
+    if (repeats === undefined) return call.agent === "" || call.brief === "" ? answer(part?.line("no_task"), true) : { asked: delegate };
+    const earlier = await this.get(scope.user, repeats);
+    if (earlier === undefined || earlier.scope.chat !== scope.chat) return answer(part?.line("no_job", { id: repeats }), true);
+    if (!AGAIN.includes(earlier.state)) return answer(part?.line("not_again", { id: earlier.id, state: earlier.state }), true);
+    const purpose = delegate.for ?? earlier.for;
+    const leave = delegate.leave ?? earlier.leave;
+    const plays = delegate.plays ?? earlier.plays;
+    const asked: DelegateCall = {
+      ...delegate,
+      agent: delegate.agent !== "" ? delegate.agent : earlier.agent,
+      brief: delegate.brief !== "" ? delegate.brief : earlier.brief,
+      attach: delegate.attach.length > 0 ? delegate.attach : (earlier.attach ?? []),
+      ...(purpose !== undefined ? { for: purpose } : {}),
+      ...(leave !== undefined ? { leave } : {}),
+      ...(plays !== undefined ? { plays } : {}),
+    };
+    return { asked, ...(earlier.limits !== undefined ? { limits: earlier.limits } : {}) };
   }
 
   /** `job_list`: the jobs of the caller's chat, the latest started first, one line each, at most `most` of them. */
@@ -546,8 +569,10 @@ export class Jobs implements JobsApi, JobsWork {
       startedBy: by ?? "user",
       started: core.env.clock.now(),
       usage: emptyUsage(),
-      // Its start is kept with it: a job that waits can wait again after a restart, and be started again with the same task, playing the same character.
+      // Its start is kept with it: a job that waits can wait again after a restart, and be started again with the same task, for the same purpose, playing the same character.
       ...(call.attach.length > 0 ? { attach: [...call.attach] } : {}),
+      ...(call.for !== undefined ? { for: call.for } : {}),
+      ...(call.leave !== undefined && call.leave.length > 0 ? { leave: [...call.leave] } : {}),
       ...(call.plays !== undefined ? { plays: call.plays } : {}),
       ...(ask.limits !== undefined ? { limits: ask.limits } : {}),
       ...(ask.repeats !== undefined ? { repeats: ask.repeats } : {}),

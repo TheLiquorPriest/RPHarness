@@ -1,13 +1,14 @@
 // `job_start` (§13.5, §6.8): an agent that holds it starts background work, a run of its own that
-// outlives the turn's reply, with a definition and a brief as `delegate` takes them, or the one an
-// earlier job of the chat had that was interrupted, failed or cancelled (`repeats`, §13.5: "You or
-// the Author start it again"). It answers at once, in the words of `.prompts/jobs.md`; how the job
-// ends is told to the host. What it does is the harness's jobs' (`JobsWork`). Each run, a turn's or a
-// job's, makes its own `job_start`, which counts the jobs that run's agents start against the user's
-// `jobs.perRun`. `job_list`, `job_read` and `job_cancel` (`./tools`) are the same family, reached
-// through the search.
+// outlives the turn's reply, with a definition and a brief as `delegate` takes them, for the purpose
+// it names, or the one an earlier job of the chat had that was interrupted, failed or cancelled
+// (`repeats`, §13.5: "You or the Author start it again"). It answers at once, in the words of
+// `.prompts/jobs.md`; how the job ends is told to the host. With `preview` it starts nothing and says
+// what the job's agent would be handed, as `delegate`'s preview does. What it does is the harness's
+// jobs' (`JobsWork`). Each run, a turn's or a job's, makes its own `job_start`, which counts the jobs
+// that run's agents start against the user's `jobs.perRun`. `job_list`, `job_read` and `job_cancel`
+// (`./tools`) are the same family, reached through the search.
 import type { ToolCtx } from "../contract";
-import type { DelegateCall } from "../agents/tools";
+import { type DelegateCall, filled, namesOf, type TeamWork, yesNo } from "../agents/tools";
 import type { LoopToolResult } from "../loop/types";
 import { argumentsOf, fieldsOf, type OwnTool, text, type ToolText } from "../tools/kit";
 
@@ -29,6 +30,12 @@ export interface RunJobs {
 export interface JobsWork {
   /** Starts a job for an agent's call, tied to the caller's turn and counted among `run`'s; answers with what became of it. */
   startFor(call: JobCall, ctx: ToolCtx, run: RunJobs): Promise<LoopToolResult>;
+  /**
+   * What a job started for an agent's call would hand its agent, starting none and counting none:
+   * the call as its start would read it (an earlier job's start where it repeats one), answered by
+   * `preview`.
+   */
+  previewFor(call: JobCall, ctx: ToolCtx, preview: (call: DelegateCall) => Promise<LoopToolResult>): Promise<LoopToolResult>;
   /** The jobs of the caller's chat, the latest started first, at most `most` of them. */
   listFor(ctx: ToolCtx, most: number): Promise<LoopToolResult>;
   /** One job of the caller's chat, its brief and its report whole. */
@@ -37,33 +44,50 @@ export interface JobsWork {
   cancelFor(ctx: ToolCtx, id: string): Promise<LoopToolResult>;
 }
 
-/** `job_start` for one run: `max` is the most jobs its agents may start, from the run's settings. */
-export function jobStart(work: JobsWork, own: ToolText | undefined, max: number | undefined): OwnTool {
+/**
+ * `job_start` for one run: `max` is the most jobs its agents may start, from the run's settings;
+ * `team`, the run's team, which says what a start would hand over.
+ */
+export function jobStart(work: JobsWork, own: ToolText | undefined, max: number | undefined, team: Pick<TeamWork, "preview">): OwnTool {
   const run: RunJobs = { started: 0, ...(max !== undefined ? { max } : {}) };
   return {
     name: JOB_START,
     family: "jobs",
     tier: "read",
     description: own?.description ?? "",
-    parameters: argumentsOf({ agent: { type: "string" }, brief: { type: "string" }, attach: { type: "array", items: { type: "string" } }, plays: { type: "string" }, returns: { type: "string" }, repeats: { type: "string" } }, [], own),
+    parameters: argumentsOf(
+      {
+        agent: { type: "string" },
+        brief: { type: "string" },
+        attach: { type: "array", items: { type: "string" } },
+        plays: { type: "string" },
+        returns: { type: "string" },
+        repeats: { type: "string" },
+        for: { type: "string" },
+        leave: { type: "array", items: { type: "string" } },
+        preview: { type: "boolean" },
+      },
+      [],
+      own,
+    ),
     run: (args, ctx) => {
       const given = fieldsOf(args);
-      const attach = given["attach"];
+      const purpose = filled(given, "for");
+      const leave = namesOf(given, "leave");
       const plays = text(given, "plays");
       const returns = text(given, "returns");
       const repeats = text(given, "repeats");
-      return work.startFor(
-        {
-          agent: text(given, "agent") ?? "",
-          brief: text(given, "brief") ?? "",
-          attach: Array.isArray(attach) ? attach.filter((item): item is string => typeof item === "string") : [],
-          ...(plays !== undefined && plays.trim() !== "" ? { plays } : {}),
-          ...(returns !== undefined && returns.trim() !== "" ? { returns } : {}),
-          ...(repeats !== undefined && repeats.trim() !== "" ? { repeats: repeats.trim() } : {}),
-        },
-        ctx,
-        run,
-      );
+      const call: JobCall = {
+        agent: text(given, "agent") ?? "",
+        brief: text(given, "brief") ?? "",
+        attach: namesOf(given, "attach"),
+        ...(purpose !== undefined ? { for: purpose.trim() } : {}),
+        ...(leave.length > 0 ? { leave } : {}),
+        ...(plays !== undefined && plays.trim() !== "" ? { plays } : {}),
+        ...(returns !== undefined && returns.trim() !== "" ? { returns } : {}),
+        ...(repeats !== undefined && repeats.trim() !== "" ? { repeats: repeats.trim() } : {}),
+      };
+      return yesNo(given, "preview") === true ? work.previewFor(call, ctx, (asked) => team.preview(asked, ctx, "job")) : work.startFor(call, ctx, run);
     },
   };
 }

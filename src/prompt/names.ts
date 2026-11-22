@@ -3,17 +3,31 @@
 // names. A name is:
 //   *                     the whole prompt, in order, each message with its role
 //   layout                the raw layout: each message and the pieces it was cut into
-//   kind(style)           every slice of that kind, in order
+//   kind(style)           every slice of that kind, in order; kind(lore) gives each entry the lead
+//                         let go of its window as its line, with its size, and the rest whole
 //   history               every chat message in the prompt; history[-30:] the last thirty of them;
 //                         history[#120..#130] those of the chat's messages 120 to 130 it holds
-//   lore[e-112]           a lore entry that activated for this prompt, as the reader may read it
+//   lore[e-112]           a lore entry that activated for this prompt, whole, as the reader may read it
 //   message[3]            the fourth message, whole
 //   anything else         a slice by its marker, or a piece of the raw layout by its name
 // A name the prompt does not have finds nothing. Lore goes through the host's lore, which leaves out
 // what a character the reader plays may not know (§9.4).
 import type { AgentRef, LoreEntry, PromptRole, SliceKind } from "../contract";
+import { type PullSizes, tokensOf } from "../tools/pull";
 import type { Piece } from "./cut";
 import type { Slice, TurnPrompt } from "./prompt";
+
+/**
+ * How a name is read for an agent (series 1.2's plan, its section 6.2): what the lead keeps whole of
+ * the lore that activated, as its window has it, and the sizes a line says. Absent, every entry is
+ * read whole.
+ */
+export interface Reading {
+  /** Whether the lead keeps an entry whole: false where it let it go, undefined where its window holds no such entry. Absent: no lead's window is followed. */
+  kept?(id: string): boolean | undefined;
+  /** The ratio a size is told at (`tokens.charsPerToken`). */
+  sizes: PullSizes;
+}
 
 /** One thing a name found, in the order it is laid out. */
 export type Item =
@@ -21,8 +35,8 @@ export type Item =
   | { type: "message"; index: number; role: PromptRole; length: number; images?: number }
   /** A slice, or the part of it in one message; its text exactly as it stands in the prompt. */
   | { type: "slice"; slice: Slice; text: string }
-  /** A lore entry, as the reader may read it. */
-  | { type: "entry"; entry: LoreEntry }
+  /** A lore entry, as the reader may read it; one the lead let go (`kind(lore)`), as its line with its size in tokens. */
+  | { type: "entry"; entry: LoreEntry; letGo?: { tokens: number } }
   /** A piece of the raw layout: a free piece (a block of the breakdown, a loose stretch) with its whole text (§4.8 L363), history and lore by name and length alone. */
   | { type: "piece"; piece: Piece; length: number; block?: { name: string; type: string }; text?: string };
 
@@ -37,10 +51,10 @@ const ONE = /^#(\d+)$/;
 const LORE = /^lore\[\s*(.+?)\s*\]$/i;
 const MESSAGE = /^message\[(\d+)\]$/i;
 
-/** The prompt's text for a name, as items; none when the prompt has nothing of that name. */
-export async function findName(prompt: TurnPrompt, name: string, reader: AgentRef): Promise<Item[] | undefined> {
+/** The prompt's text for a name, as items, read as `reading` says; none when the prompt has nothing of that name. */
+export async function findName(prompt: TurnPrompt, name: string, reader: AgentRef, reading?: Reading): Promise<Item[] | undefined> {
   const wanted = name.trim();
-  const found = await find(prompt, wanted, reader);
+  const found = await find(prompt, wanted, reader, reading);
   return found === undefined || found.length === 0 ? undefined : found;
 }
 
@@ -49,21 +63,22 @@ export function promptName(ref: string): string | undefined {
   return ref.startsWith("prompt:") ? ref.slice("prompt:".length) : undefined;
 }
 
-async function find(prompt: TurnPrompt, name: string, reader: AgentRef): Promise<Item[] | undefined> {
+async function find(prompt: TurnPrompt, name: string, reader: AgentRef, reading: Reading | undefined): Promise<Item[] | undefined> {
   // `*(as sent, …)`: what follows the star is a note for whoever reads the definition.
   if (name.startsWith("*")) return whole(prompt);
   if (name.toLowerCase() === "layout") return layout(prompt);
   const kind = KIND.exec(name)?.[1]?.toLowerCase();
   if (kind !== undefined) {
     if (!(SLICE_KINDS as readonly string[]).includes(kind)) return undefined;
-    // Lore that activated is given entry by entry, as the reader may read it; a slice of kind lore the preset itself holds is given as it stands.
+    // Lore that activated is given entry by entry, as the reader may read it, and each the lead let go as its line; a slice of kind lore the preset itself holds is given as it stands.
     const own = prompt.slices.filter((slice) => slice.kind === kind && slice.from !== "lore").map((slice) => sliceItem(prompt, slice));
-    return kind === "lore" ? [...own, ...(await entries(prompt, prompt.facts.activated.map((entry) => entry.id), reader))] : own;
+    return kind === "lore" ? [...own, ...(await entries(prompt, prompt.facts.activated.map((entry) => entry.id), reader, reading))] : own;
   }
   const history = HISTORY.exec(name);
   if (history !== null) return historyItems(prompt, history[1]?.trim());
+  // An entry asked for by name is given whole, whatever the lead did with it.
   const lore = LORE.exec(name)?.[1];
-  if (lore !== undefined) return prompt.facts.activated.some((entry) => entry.id === lore) ? entries(prompt, [lore], reader) : undefined;
+  if (lore !== undefined) return prompt.facts.activated.some((entry) => entry.id === lore) ? entries(prompt, [lore], reader, undefined) : undefined;
   const marked = byMarker(prompt.slices, name);
   if (marked !== undefined) return [sliceItem(prompt, marked)];
   const message = MESSAGE.exec(name)?.[1];
@@ -146,14 +161,19 @@ function historyItems(prompt: TurnPrompt, range: string | undefined): Item[] | u
   return chosen.map((slice) => sliceItem(prompt, slice));
 }
 
-/** Entries that activated for this prompt, in the order named, as the reader may read them. */
-async function entries(prompt: TurnPrompt, ids: readonly string[], reader: AgentRef): Promise<Item[]> {
+/** Entries that activated for this prompt, in the order named, as the reader may read them: each the lead let go, as `reading` has it, to be laid out as its line. */
+async function entries(prompt: TurnPrompt, ids: readonly string[], reader: AgentRef, reading: Reading | undefined): Promise<Item[]> {
+  return (await activatedEntries(prompt, ids, reader)).map((entry) => (reading?.kept?.(entry.id) === false ? { type: "entry" as const, entry, letGo: { tokens: tokensOf(entry.text.length, reading.sizes) } } : { type: "entry" as const, entry }));
+}
+
+/** The entries of `ids` that activated for this prompt, in the order named, as the reader may read them: one it may not read, or the host does not know, is left out. */
+export async function activatedEntries(prompt: TurnPrompt, ids: readonly string[], reader: AgentRef): Promise<LoreEntry[]> {
   if (ids.length === 0) return [];
   const { env, scope } = prompt.sources;
   const read = await env.lore.read(scope, [...ids], reader);
   const byId = new Map(read.map((entry) => [entry.id, entry]));
   return ids.flatMap((id) => {
     const entry = byId.get(id);
-    return entry === undefined ? [] : [{ type: "entry" as const, entry }];
+    return entry === undefined ? [] : [entry];
   });
 }

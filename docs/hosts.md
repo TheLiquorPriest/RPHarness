@@ -8,8 +8,8 @@ beside this page.
 
 A host imports only `rp-harness` (`createHarness` and the contract's types), `rp-harness/contract`,
 `rp-harness/helpers` (the settings list and its check, the owner-only list, `placeOf`, `runPattern`,
-`renderTemplate`, `templateOf`, `SHIPPED_GUIDANCE`), `rp-harness/hosts/folder`, `rp-harness/testing/rig` and
-`rp-harness/testing/kit`.
+`renderTemplate`, `templateOf`, `SHIPPED_GUIDANCE`, `keptLoreFile`), `rp-harness/hosts/folder`,
+`rp-harness/testing/rig` and `rp-harness/testing/kit`.
 
 ## The contract and how it changes
 
@@ -27,7 +27,7 @@ the user and its session.
 |---|---|---|
 | `files` (`FilesPort`) | `layers`, `places`, `read`, `find`, `write` | The agents' file tree (§5): the levels farthest first (shipped, global, character, chat), each with its mount and its folders of each kind and its config file; the chat's places (notes, session, turn folders); reads by line range with a hash; finds by list, glob or pattern, saying where it stopped; writes held to where each writer may write, every agent's write in a turn recorded against the turn so a swipe or delete puts it back. A scope that names only the user sees the shipped and global levels, and writes nothing but the global config by the owner's own press. `SHIPPED_GUIDANCE` is the shipped level. |
 | `chat` (`ChatPort`) | `info`, `read`, `position`, `search` | The chat's active path: read by position, hidden messages marked and their text withheld unless the chat lets agents read them, summarized ones marked, and, where the host keeps a choice of whose messages are the story, those it leaves out marked `story: false` (messages and hits alike); searched by words. |
-| `lore` (`LorePort`) | `read`, `search`, `activated` | Entries of every source the chat is bound to, as the reading agent may know them; what activated for the turn's prompt. An entry may carry its `gist`, the line the host's own index keeps for it: `lore_read` gives it when an agent asks for an entry's gist, and says there is none where the host keeps none. |
+| `lore` (`LorePort`) | `read`, `search`, `activated` | Entries of every source the chat is bound to, as the reading agent may know them; what activated for the turn's prompt. An entry may carry its `gist`, the line the host's own index keeps for it: `lore_read` gives it when an agent asks for an entry's gist, and says there is none where the host keeps none, and a lore entry's line in an agent's window names it. At each turn's start RPH reads the entries that activated as the lead reads them and keeps each one's text in the session's cache, in the file `keptLoreFile(id, text)` names; an entry whose text stands is not written again. RPH never lets an entry go by itself: a turn starts with an entry let go only where the host names it in `TurnRequest.letGo`. |
 | `prompt` (`PromptPort`) | `layout`, `map`, `saveMap`, `saveLocated` | The raw layout of the prompt the chat application assembled for the turn, and where prompt maps are kept. RPH finds the slices itself. |
 | `tools` (`ToolsPort`) | `all` | The host's own tools, each with its family, tier, lane, schema and what runs it; one that runs a command or calls out names what it runs (`switchable`). A tool that keeps its whole answer in a file of its own says where in its answer's `kept`, the path as agents see it: RPH then keeps no second copy, and names that file where it cuts the answer to fit and where a session carries it into later turns. A tool that takes a question hands what it read to a reader with `ctx.reader(question, sources)`, each source a `{name, text}`, and returns what comes back (the reader's answer, or the line that says why nobody answered, marked `error`); `ctx.reader` is absent where the caller can ask none, which a reader itself cannot. |
 | `searchers` (`Searcher[]`) | `name`, `search` | What `gap_check` searches besides the chat and lore (a host's records); none is a fine answer. |

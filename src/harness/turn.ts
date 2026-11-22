@@ -19,7 +19,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { attach, fieldsOf, Team, type TeamWork } from "../agents";
 import type { Wanted } from "../agents/attachments";
 import type { AgentRef, Environment, JsonObject, JsonValue, KeptMessage, LimitHit, LoreEntry, ModelsApi, Places, Release, ReleaseForm, ReplyError, ReplySink, RuleFiring, RuleThen, RunOutcome, SentItem, ToolCtx, TurnOutcome, TurnRequest, Usage, Writer } from "../contract";
-import { CACHE, type CacheDeps, GUIDES_KEY, hostCached, keepCached, loreKey, PROMPT_MAP_KEY, readCached, standing } from "../sessions/cache";
+import { CACHE, type CacheDeps, cacheFiles, GUIDES_KEY, hostCached, keepCached, loreKey, PROMPT_MAP_KEY, readCached, standing } from "../sessions/cache";
 import { createFacts, loadGuidance, type PartFields } from "../files";
 import type { AgentDefinition, Facts, Fields, Guidance, LinesPart, OwnFactValues, PromptPart, RuleRun, TemplatePart } from "../files/api";
 import { factFields, factsNamed } from "../files/facts";
@@ -36,13 +36,14 @@ import { type CarriedInput, carriedFields, compactionAt, compactionMaterial, mat
 import { Compactor, type EarlierTurns, saveBeforeCompaction } from "../sessions/compact";
 import { entryOf } from "../sessions/runs";
 import { answer, type OwnTool, Registry, TodoLists, type ToolText, type Words } from "../tools";
+import { type PullSizes, tokensOf as tokensIn } from "../tools/pull";
 import { changedText, DELEGATION_PART, GIVEN_PART, leadOpening, openingOf, pinsOf } from "./opening";
 import { ownTexts, ownTools } from "./own";
 import type { AgentReach } from "../tools/search";
 import type { GuidesGiven } from "../tools/search/tools";
 import type { JobsWork } from "../jobs/tool";
 import type { External } from "../external";
-import { frontTexts, noticeLines, noticeWords, type PromptView, promptSlice, promptTurn, promptViews, type SceneMap, type TurnPrompt, type ViewWrites, writeViews } from "../prompt";
+import { frontTexts, noticeLines, noticeWords, type PromptView, promptSlice, promptTurn, promptViews, type Reading, type SceneMap, type TurnPrompt, type ViewWrites, writeViews } from "../prompt";
 import { AgentRuns } from "./agent-run";
 import { Judges } from "./judge";
 import { agentJson, hookSettings, Hooks, scopeJson } from "../external/hooks";
@@ -201,6 +202,8 @@ export class Turn {
   #intentWritten = false;
   /** Each agent's window this turn (series 1.2's plan, its section 7.2): what it holds, and what it let go of, kept whole in the turn's cache. */
   #windows: Windows | undefined;
+  /** The keeps of lore in the session's cache, one after another (series 1.2's plan, its section 6.2). */
+  #loreKeeping: Promise<void> = Promise.resolve();
   /** The lead's last message that ended whole with any text outside every mark, that text, trimmed: what a run with no reply hands the host. */
   #lastText: string | undefined;
   #notices = 0;
@@ -438,8 +441,8 @@ export class Turn {
 
     const texts = await ownTexts(guidance);
     for (const [name, text] of texts) this.#doing.set(name, text.doing);
-    // A `prompt:` name, given by `delegate` or a definition's `given:`, the lead's or a sub-agent's, read as the prompt tool reads it.
-    const slice = promptSlice(async () => this.#prompt, guidance);
+    // A `prompt:` name, given by `delegate` or a definition's `given:`, the lead's or a sub-agent's, read as the prompt tool reads it: `prompt:kind(lore)` as the lead keeps the lore.
+    const slice = promptSlice(async () => this.#prompt, guidance, this.#reading());
     const team = new Team({
       env: this.#env,
       trace: this.#trace,
@@ -620,19 +623,23 @@ export class Turn {
       givenFound = given.found;
       sent.push(...sentOf(given.found, wanted, ratio));
     }
-    // The lead's window (series 1.2's plan, its section 7.2): what it holds, by name, each lore entry
-    // that activated where the prompt holds its text as the lead may read it; and what the host asked
-    // the turn to start with let go (`letGo`), put in place before its first call.
-    const activated = promptAt.size > 0 ? (this.#prompt?.facts.activated ?? []) : [];
-    const lore: LoreText[] =
+    // The lore that activated, as the lead reads it (series 1.2's plan, its section 6.2): each entry's
+    // text is kept in the session's cache, after the briefing listed the cache as it stood (one whose
+    // text stands there is not written again), and the lead's window names each entry where the
+    // prompt it is given holds its text.
+    const activated = this.#prompt?.facts.activated ?? [];
+    const read: LoreEntry[] =
       activated.length === 0
         ? []
-        : (
-            await env.lore.read(scope, activated.map((entry) => entry.id), this.#lead).catch((error: unknown) => {
-              env.log.warn("The lore that activated could not be read; the lead's window names no lore entry of its own.", { turn: scope.turn, error: errorWords(error) });
-              return [];
-            })
-          ).map((entry) => ({ id: entry.id, title: entry.title, text: entry.text }));
+        : await env.lore.read(scope, activated.map((entry) => entry.id), this.#lead).catch((error: unknown) => {
+            env.log.warn("The lore that activated could not be read; the session's cache keeps none of it this turn, and the lead's window names no lore entry of its own.", { turn: scope.turn, error: errorWords(error) });
+            return [];
+          });
+    this.#keepActivated(read);
+    const lore: LoreText[] = promptAt.size === 0 ? [] : read.map((entry) => ({ id: entry.id, title: entry.title, text: entry.text, ...(entry.gist !== undefined ? { gist: entry.gist } : {}) }));
+    // The lead's window (series 1.2's plan, its section 7.2): what it holds, by name, each lore entry
+    // among it; and what the host asked the turn to start with let go (`letGo`), put in place before
+    // its first call.
     const leadWindow = await windows.open(this.#lead, {
       session: scope.session,
       ratio,
@@ -849,7 +856,7 @@ export class Turn {
       ...(opening.form === "two-step" && opening.intentFile !== undefined && places.turn !== undefined ? { intent_path: `${places.turn}${opening.intentFile}` } : {}),
       // The reply contract as it stands now, rendered for the session's form: the template decides whether and where.
       ...(block.contract !== undefined && block.contract !== "" ? { reply_contract: block.contract } : {}),
-      // What the session's cache holds (§11 l.1361): what it has already looked up, and where each is.
+      // What the session's cache holds (§11 l.1361): what it has kept, the lore that activated among it, where each is and its size.
       ...(await this.#cacheFields(places)),
       // The session's file could not be read, or some of its lines (§17.2): why, so the lead knows what it holds of the scene is short.
       ...(this.#unreadable !== undefined ? { session_unreadable: "reason" in this.#unreadable ? { reason: this.#unreadable.reason } : { lines: this.#unreadable.lines } } : {}),
@@ -903,7 +910,23 @@ export class Turn {
       sceneMap: this.#sceneMap(),
       guidesGiven: this.#guidesGiven(),
       ...(this.#windows !== undefined ? { windows: this.#windows } : {}),
+      loreKept: (id) => this.#loreKept(id),
     });
+  }
+
+  /** Whether the lead keeps an activated lore entry whole in its window (series 1.2's plan, its section 6.2): undefined where its window holds no such entry, or it has none yet. */
+  #loreKept(id: string): boolean | undefined {
+    return this.#windows?.of(this.#lead)?.keeps(`lore:${id}`);
+  }
+
+  /** How a `prompt:` name is read for an agent of this turn: the lore as the lead keeps it, each size at the turn's ratio. */
+  #reading(): Reading {
+    return { kept: (id) => this.#loreKept(id), sizes: this.#sizes() };
+  }
+
+  /** How much a part of a text holds, and the ratio a size is told at (`tools.partTokens`, `tokens.charsPerToken`). */
+  #sizes(): PullSizes {
+    return { partTokens: this.#settings.partTokens, charsPerToken: this.#settings.tokens.charsPerToken };
   }
 
   /**
@@ -1014,10 +1037,33 @@ export class Turn {
 
   /** A lore entry read in full by an agent that plays no character, kept in the session's cache as this turn's work. */
   #keepLore(ctx: ToolCtx, entry: LoreEntry): void {
+    if (ctx.agent.plays === undefined) this.#keepEntry(entry);
+  }
+
+  /**
+   * Each lore entry that activated for the turn's prompt, as the lead read it at the run's start,
+   * kept in the session's cache as this turn's work (series 1.2's plan, its section 6.2); none where
+   * the lead plays a character, whose read leaves out what that character may not know.
+   */
+  #keepActivated(entries: readonly LoreEntry[]): void {
+    if (this.#lead.plays === undefined) for (const entry of entries) this.#keepEntry(entry);
+  }
+
+  /**
+   * Keeps a lore entry's text in the session's cache under its id, after every keep of lore before
+   * it, so an entry kept twice at once (activated, and read in full in the same moment) is written
+   * once; one whose text and fields stand there already is not written again.
+   */
+  #keepEntry(entry: LoreEntry): void {
     const file = this.#file;
     const places = this.#places;
-    if (ctx.agent.plays !== undefined || file === undefined || places === undefined) return;
-    void this.#tell(keepCached(file, this.#cacheDeps(places), this.scope.turn, loreKey(entry.id), entry.text, { id: entry.id, title: entry.title, source: entry.source, ...(entry.revision !== undefined ? { revision: entry.revision } : {}) }));
+    if (file === undefined || places === undefined) return;
+    const kept = this.#loreKeeping.then(() => keepCached(file, this.#cacheDeps(places), this.scope.turn, loreKey(entry.id), entry.text, { id: entry.id, title: entry.title, source: entry.source, ...(entry.revision !== undefined ? { revision: entry.revision } : {}) }));
+    this.#loreKeeping = kept.then(
+      () => undefined,
+      () => undefined,
+    );
+    void this.#tell(kept);
   }
 
   /** The scene's copy of the prompt map in the session's cache (§11, §4.8): read as it stands on this turn's path, and kept as this turn's work. */
@@ -1073,19 +1119,44 @@ export class Turn {
     };
   }
 
-  /** The briefing's `cache` field: the scratch files carried into this turn, the lore entries kept, the prompt map, and the host's own files there, each with where it is. */
+  /**
+   * The briefing's `cache` field: the scratch files carried into this turn, the lore entries kept,
+   * the prompt map, and the host's own files there, each with where it is and its size in tokens,
+   * where the host gives a file's size.
+   */
   async #cacheFields(places: Places): Promise<Fields> {
     const file = this.#file;
     if (file === undefined) return {};
     const d = this.#cacheDeps(places);
     const folder = `${places.session}${CACHE}`;
     const kept = standing(file.log, file.log.tip(this.scope.turn) ?? null);
-    const carried = places.turn === undefined ? [] : this.#settings.sessions.carried.filter((path) => kept.has(path)).map((path) => ({ path: `${places.turn}${path}` }));
-    const lore = [...kept.values()].flatMap((entry) => (entry.key.startsWith("lore/") && entry.meta !== undefined ? [{ id: entry.meta["id"] ?? "", title: entry.meta["title"] ?? "", path: `${folder}${entry.file}` }] : []));
+    const files = await cacheFiles(d);
+    const sizes = this.#sizes();
+    const size = (path: string): { tokens?: number } => {
+      const bytes = files.get(path);
+      return bytes === undefined ? {} : { tokens: tokensIn(bytes, sizes) };
+    };
+    const carried =
+      places.turn === undefined
+        ? []
+        : this.#settings.sessions.carried.flatMap((path) => {
+            const entry = kept.get(path);
+            return entry === undefined ? [] : [{ path: `${places.turn}${path}`, ...size(`${folder}${entry.file}`) }];
+          });
+    const lore = [...kept.values()].flatMap((entry) => (entry.key.startsWith("lore/") && entry.meta !== undefined ? [{ id: entry.meta["id"] ?? "", title: entry.meta["title"] ?? "", path: `${folder}${entry.file}`, ...size(`${folder}${entry.file}`) }] : []));
     const map = kept.get(PROMPT_MAP_KEY);
-    const host = (await hostCached(d, file.log)).map((path) => ({ path }));
+    const host = hostCached(files, d, file.log).map((path) => ({ path, ...size(path) }));
     if (carried.length === 0 && lore.length === 0 && map === undefined && host.length === 0) return {};
-    return { cache: { folder, ...(carried.length > 0 ? { carried } : {}), ...(lore.length > 0 ? { lore } : {}), ...(map !== undefined ? { prompt_map: `${folder}${map.file}` } : {}), ...(host.length > 0 ? { host } : {}) } };
+    const mapSize = map === undefined ? {} : size(`${folder}${map.file}`);
+    return {
+      cache: {
+        folder,
+        ...(carried.length > 0 ? { carried } : {}),
+        ...(lore.length > 0 ? { lore } : {}),
+        ...(map !== undefined ? { prompt_map: `${folder}${map.file}`, ...(mapSize.tokens !== undefined ? { prompt_map_tokens: mapSize.tokens } : {}) } : {}),
+        ...(host.length > 0 ? { host } : {}),
+      },
+    };
   }
 
   /**
@@ -1256,7 +1327,7 @@ export class Turn {
     const wanted: Wanted[] = [...definition.given.filter((given) => !given.startsWith("prompt:*") && given !== WRITER_BRIEF).map((given) => ({ ref: given, from: "definition" as const })), ...(await pinsOf(guidance, writer, env.log))];
     let givenFound: readonly NamedText[] = [];
     if (wanted.length > 0) {
-      const given = await this.#given(guidance, ref, wanted, promptSlice(async () => this.#prompt, guidance));
+      const given = await this.#given(guidance, ref, wanted, promptSlice(async () => this.#prompt, guidance, this.#reading()));
       if (given.text !== "") messages.push(placed(systemMessage(given.text, at), wanted.map((item) => item.ref).join(", ")));
       handed.push(...given.handed);
       givenFound = given.found;

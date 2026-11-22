@@ -115,7 +115,11 @@ Names `given:`, `purposes:` and `opening:` take: `prompt:<name>` (`prompt:*` the
 `prompt:history[-30:]`; `prompt:lore[e-112]`; `prompt:message[3]`; a slice by its marker),
 `session:carry` (what the session carries from earlier turns), `briefing`, `file:<path>`,
 `chat:history[scene]`, `chat:history[-30:]`, `chat:history[#120..#179]`, `lore:<id>`. Any other
-name is a view the host offers.
+name is a view the host offers. `prompt:kind(lore)`, handed to an agent of a turn, holds the entries
+the lead keeps whole in its window and, for each it let go, its line (`.prompts/prompt-map.md`,
+`entry_line`: its size and the `lore_read` call that reads it whole); `prompt:lore[<id>]` is the entry
+whole whatever the lead did. The `prompt` tool reads names the same way, and its map gives each part
+its size in tokens and says of each activated entry whether the lead keeps it whole or let it go.
 
 A start names its purpose with `for` (`delegate`, a piece of `task`, `job_start`, and `agent_message`
 for the agent it goes on with) and is handed its definition's list for that purpose in place of
@@ -170,9 +174,11 @@ of the prompt, `lore:<id>` an entry that activated where its text stands in the 
 of its calls, and `work:<id>..<id>` a stretch of its own work from one call to the results of another.
 `window` with nothing asked lists them, each with its size in tokens, its age in calls and where it
 stands. A thing let go is one line in its place (`.prompts/window.md`, `line`; with the agent's note,
-`note_line`), a result's call staying with it; `bring_back` makes it whole again; `handoff` goes on in
-a fresh window, the agent's note and the things it keeps laid out by `.prompts/window-kept.md`. What
-one call asks is put in place at the agent's next request, all of it in one step, and the answer says
+`note_line`); a lore entry's line also names the `lore_read` call that reads it whole and the line the
+host's index keeps for it (`LoreEntry.gist`). A result's call stays with its line. `bring_back` makes
+a thing whole again; `handoff` goes on in a fresh window, the agent's note and the things it keeps
+laid out by `.prompts/window-kept.md`. What one call asks is put in place at the agent's next request,
+all of it in one step, and the answer says
 what each later call is spared and what the change costs once (`limits.cachedWeight`,
 `limits.cacheWriteWeight`). A trace `window` record tells each change. What is let go is kept whole in
 `cache/window/<session>.json` in the turn's folder (the session's for a run with no turn), so a job
@@ -309,3 +315,10 @@ What a turn carries from the turns before it is the request's `carry`: `continui
 text), `records` (its record of each turn) or `nothing`. A session is compacted only when a call would
 not fit, or when you ask (`sessions compact`); the turns a summary stands for are kept, and the summary
 can be undone.
+
+The session's cache (`sessions/<session>/cache/`) keeps what holds across a scene's turns: the scratch
+files `sessions.carried` names, the prompt map, and the text of each lore entry that activated for a
+turn's prompt or that an agent read in full, under its id, in a file named by the hash of its text
+(`lore-<id>-<hash>.md`). An entry whose text stands is not written again; a changed text is a file of
+its own. The host keeps its own files beside them. The lead's briefing lists what the cache keeps,
+each with where it is and its size in tokens (`.prompts/briefing.md`).

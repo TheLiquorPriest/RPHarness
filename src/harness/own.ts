@@ -57,12 +57,16 @@ export interface OwnToolsDeps {
   guidesGiven?: GuidesGiven;
   /** Each agent's window this run, which the window tool changes; none: the tool finds none. */
   windows?: Windows;
+  /** Whether the turn's lead keeps an activated lore entry whole in its window (series 1.2's plan, its section 6.2): `prompt` gives one it let go as its line. None: every entry is given whole. */
+  loreKept?: (id: string) => boolean | undefined;
 }
 
 export function ownTools(d: OwnToolsDeps): OwnTool[] {
   const { env, guidance, texts, settings } = d;
   // How much a part of a text holds, and the ratio the reading tools tell a size at.
   const sizes = { partTokens: settings.partTokens, charsPerToken: settings.tokens.charsPerToken };
+  // How the prompt tools read a name: the lore as the lead keeps it, each size at the same ratio.
+  const reading = { sizes, ...(d.loreKept !== undefined ? { kept: d.loreKept } : {}) };
   const fileDeps: FileToolsDeps = { files: env.files, words: d.words, texts, most: settings.perCall, sizes, written: d.written };
   return [
     fileRead(fileDeps),
@@ -79,8 +83,8 @@ export function ownTools(d: OwnToolsDeps): OwnTool[] {
     jobStart(d.jobs, texts.get(JOB_START), settings.jobs.perRun, d.team),
     ...jobTools(d.jobs, texts, settings.perCall),
     ...baseTools({ env, guidance, texts, ids: () => d.ids(), gapHits: settings.gapHits, perCall: settings.perCall, sizes, ...(env.web !== undefined ? { web: env.web } : {}), ...(d.keepLore !== undefined ? { keepLore: d.keepLore } : {}) }),
-    promptTool({ prompt: () => d.prompt(), guidance, texts, env }),
-    promptMapWrite({ prompt: () => d.prompt(), guidance, texts, env, signatureHead: settings.signatureHead, ...(d.sceneMap !== undefined ? { sceneMap: d.sceneMap } : {}) }),
+    promptTool({ prompt: () => d.prompt(), guidance, texts, env, reading }),
+    promptMapWrite({ prompt: () => d.prompt(), guidance, texts, env, reading, signatureHead: settings.signatureHead, ...(d.sceneMap !== undefined ? { sceneMap: d.sceneMap } : {}) }),
     ...searchTools({
       reach: d.reach,
       ...(env.switches !== undefined ? { switches: env.switches } : {}),

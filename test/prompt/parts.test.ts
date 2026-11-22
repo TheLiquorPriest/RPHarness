@@ -326,13 +326,28 @@ test("an agent that ended with the reply and an agent given more than its model 
   expect({ asks: ASKS.test(said), unfilled: said.includes("{{") }).toEqual({ asks: false, unfilled: false });
 });
 
-test("the briefing says what the session has already looked up and where it is kept, only when the cache holds something", async () => {
+test("the briefing says what the session has kept, where it is kept and each one's size, only when the cache holds something", async () => {
   const part = await template("briefing");
-  const cache = { folder: "sessions/s-1/cache/", carried: [{ path: "sessions/s-1/turns/t-3/scratch/scene.md" }], lore: [{ id: "e-12", title: "The Gilded Hart", path: "sessions/s-1/cache/lore/e-12.md" }], prompt_map: "sessions/s-1/cache/prompt-map.md", host: [{ path: "sessions/s-1/cache/base/wren.md" }] };
+  const cache = {
+    folder: "sessions/s-1/cache/",
+    carried: [{ path: "sessions/s-1/turns/t-3/scratch/scene.md", tokens: 120 }],
+    lore: [{ id: "e-12", title: "The Gilded Hart", path: "sessions/s-1/cache/lore-e-12-0a1b2c3d4e5f6a7b.md", tokens: 40 }],
+    prompt_map: "sessions/s-1/cache/prompt-map.md",
+    prompt_map_tokens: 300,
+    host: [{ path: "sessions/s-1/cache/base/wren.md", tokens: 900 }, { path: "sessions/s-1/cache/base/gull.md" }],
+  };
   const said = part.render({ turn: { kind: "reply" }, cache } as never).text;
-  expect(said).toContain("## What this session has already looked up\n\nIt is kept in the session's cache folder, sessions/s-1/cache/, to be read from there; nothing writes in it.");
-  for (const line of ["- Carried into this turn as it stood: sessions/s-1/turns/t-3/scratch/scene.md", "- Lore entry [e-12] The Gilded Hart, read in full: sessions/s-1/cache/lore/e-12.md", "- The prompt map as this session has it: sessions/s-1/cache/prompt-map.md", "- From the host: sessions/s-1/cache/base/wren.md"]) expect(said).toContain(line);
-  expect(part.render({ turn: { kind: "reply" } } as never).text).not.toContain("already looked up");
+  expect(said).toContain("## What this session has kept\n\nIt is kept in the session's cache folder, sessions/s-1/cache/, to be read from there; nothing writes in it.");
+  for (const line of [
+    "- Carried into this turn as it stood: sessions/s-1/turns/t-3/scratch/scene.md, 120 tokens",
+    "- Lore entry [e-12] The Gilded Hart, whole, 40 tokens: sessions/s-1/cache/lore-e-12-0a1b2c3d4e5f6a7b.md",
+    "- The prompt map as this session has it: sessions/s-1/cache/prompt-map.md, 300 tokens",
+    "- From the host: sessions/s-1/cache/base/wren.md, 900 tokens",
+  ])
+    expect(said).toContain(line);
+  // A file whose size the host does not give is named without one.
+  expect(said).toMatch(/^- From the host: sessions\/s-1\/cache\/base\/gull\.md$/m);
+  expect(part.render({ turn: { kind: "reply" } } as never).text).not.toContain("What this session has kept");
   expect(ASKS.test(said)).toBe(false);
 });
 

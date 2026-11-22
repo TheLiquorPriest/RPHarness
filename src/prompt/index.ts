@@ -5,7 +5,7 @@
 export { keptPrompt, promptMapApi } from "./edit";
 export { type Learned, learn, type WrittenSlice } from "./learn";
 export { type HeldPrompt, type PromptTurnInput, PromptMemory, promptTurn, type SceneMap } from "./memory";
-export { findName, type Item, SLICE_KINDS } from "./names";
+export { findName, type Item, type Reading, SLICE_KINDS } from "./names";
 export { type PromptFacts, type PromptSources, type Slice, type SliceFrom, TurnPrompt } from "./prompt";
 export { frontTexts, locatedOf, noticesOf, type PromptRecord, recordOf } from "./shape";
 export { PROMPT_TOOLS, promptMapWrite, promptSlice, promptTool, type PromptToolsDeps } from "./tools";

@@ -1,8 +1,10 @@
 // The file tools (§5.1, §6.8): `file_read`, `file_find` and `file_write`, over the host's file port.
 // The port holds the one rule on writes (agents write only in the notes and this turn's own
 // folders); these tools put its answers into the words of the tool answers' file, and say where the
-// agent may write when a write is refused.
-import type { FileOp, FileQuery, FileRead, FilesPort, FindStopped, Found, Refused, RunScope, Written } from "../contract";
+// agent may write when a write is refused. Where the host narrows what an agent reaches at the
+// chat's level (`Places.reads`), these tools reach only those folders there, by every way in.
+import { posix } from "node:path";
+import type { FileOp, FileQuery, FileRead, FilesPort, FindStopped, Found, Refused, RunScope, Scope, ToolCtx, Written } from "../contract";
 import { answer, argumentsOf, fieldsOf, type OwnTool, text, type ToolText, whole, type Words } from "./kit";
 import { firstLine, gistLine, partLine, partOf, PULL_PROPERTIES, pullOf, type PullSizes, QUESTION_PROPERTY, questionOf, readerAnswer, tokensOf } from "./pull";
 
@@ -24,6 +26,37 @@ function refusal(words: Words, refused: Refused) {
   return answer(words(`refused_${refused.reason}`, { path: refused.path, writable: refused.writable }), true);
 }
 
+/** A path as the view reads it: no `./`, no leading `/`, its `..` resolved where it stays in the view. */
+function viewPath(path: string): string {
+  const clean = posix.normalize(path.trim() === "" ? "." : path.trim()).replace(/^\/+/, "");
+  return clean === "." ? "" : clean;
+}
+
+/**
+ * What an agent's file tools reach, where its host narrows it at the chat's level (`Places.reads`):
+ * the other levels as they are, and at the chat's level only the folders it names and the agent's
+ * own. None where the host narrows nothing.
+ */
+async function reachOf(files: FilesPort, ctx: ToolCtx): Promise<{ reaches(path: string): boolean; refused(path: string): Refused } | undefined> {
+  if (ctx.scope.chat === undefined) return undefined;
+  const places = await files.places(ctx.scope, ctx.agent);
+  if (places.reads === undefined) return undefined;
+  const folders = [...places.reads, ...(places.own !== undefined ? [places.own] : [])];
+  const layers = await files.layers(ctx.scope as Scope);
+  const chat = layers.find((layer) => layer.level === "chat")?.mount ?? "";
+  const others = layers.filter((layer) => layer.level !== "chat").map((layer) => layer.mount);
+  const reaches = (path: string): boolean => {
+    const at = viewPath(path);
+    // A path that leaves the view is the host's to refuse.
+    if (at.startsWith("../") || at === "..") return true;
+    if (!at.startsWith(chat) || others.some((mount) => mount !== "" && (at.startsWith(mount) || `${at}/` === mount))) return true;
+    // A folder above one it reaches is only a way there: a listing of it shows nothing else.
+    return at === "" || folders.some((folder) => at.startsWith(folder) || folder.startsWith(`${at.replace(/\/$/, "")}/`));
+  };
+  const writable = places.writable.filter((place) => folders.some((folder) => place.startsWith(folder)));
+  return { reaches, refused: (path) => ({ status: "refused", path: viewPath(path), reason: "outside", writable }) };
+}
+
 export function fileRead(deps: FileToolsDeps): OwnTool {
   const own = deps.texts.get("file_read");
   return {
@@ -39,6 +72,8 @@ export function fileRead(deps: FileToolsDeps): OwnTool {
       const question = questionOf(given);
       // The whole and the gist are read from the first line; lines are asked of the port where the call names any. Asked a question, what is read is the file, or the lines the call names.
       const range = (question === undefined && (how === "whole" || how === "gist")) || (start === undefined && end === undefined) ? undefined : { start: start ?? 1, ...(end !== undefined ? { end } : {}) };
+      const reach = await reachOf(deps.files, ctx);
+      if (reach !== undefined && !reach.reaches(path)) return refusal(deps.words, reach.refused(path));
       const read = await deps.files.read(ctx.scope, path, range);
       if (read.status === "refused") return refusal(deps.words, read);
       if (read.status === "missing") return answer(deps.words(read.folder === true ? "folder" : "missing", { path: read.path }), true);
@@ -110,6 +145,9 @@ export function fileFind(deps: FileToolsDeps): OwnTool {
             ? { by: "glob", pattern: pattern ?? "", ...where }
             : { by: "grep", pattern: pattern ?? "", ...where, ...(given["literal"] === true ? { literal: true } : {}), ...(given["ignore_case"] === true ? { ignoreCase: true } : {}), ...(glob !== undefined ? { glob } : {}) };
       let found: Found | Refused;
+      const reach = await reachOf(deps.files, ctx);
+      // Where the agent reaches only some folders of the chat's level, a search there is refused, and one above them finds only what it reaches.
+      if (reach !== undefined && path !== undefined && !reach.reaches(path) && !reach.reaches(`${viewPath(path)}/`)) return refusal(deps.words, reach.refused(path));
       try {
         found = await deps.files.find(ctx.scope, query);
       } catch (error) {
@@ -118,6 +156,7 @@ export function fileFind(deps: FileToolsDeps): OwnTool {
         throw error;
       }
       if (found.status === "refused") return refusal(deps.words, found);
+      if (reach !== undefined) found = { ...found, hits: found.hits.filter((hit) => reach.reaches(hit.type === "folder" ? `${hit.path.replace(/\/$/, "")}/` : hit.path)) };
       const hitLines = found.hits.flatMap((hit) => {
         const size = hit.bytes === undefined ? {} : { bytes: hit.bytes, tokens: tokensOf(hit.bytes, deps.sizes) };
         const line = hit.line !== undefined ? deps.words("hit_line", { path: hit.path, line: hit.line, text: hit.text ?? "" }) : deps.words(hit.type === "folder" ? "hit_folder" : "hit_file", { path: hit.path, ...size });
@@ -187,6 +226,8 @@ export function fileWrite(deps: FileToolsDeps): OwnTool {
         change = { op, old, new: replacement, ...(given["all"] === true ? { all: true } : {}) };
       } else change = { op: "delete" };
       // An edit is placed by the file as it was, so its changed lines can be found in the file as it is.
+      const reach = await reachOf(deps.files, ctx);
+      if (reach !== undefined && !reach.reaches(path)) return refusal(deps.words, reach.refused(path));
       const before = change.op === "edit" ? await deps.files.read(ctx.scope, path) : undefined;
       const done = await deps.files.write(ctx.scope, path, change, ctx.agent);
       if (done.status === "refused") return refusal(deps.words, done);

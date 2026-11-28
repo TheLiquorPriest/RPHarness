@@ -5,7 +5,7 @@
 
 import { lstat } from "node:fs/promises";
 import { join } from "node:path";
-import type { FileKind, Layer, LayerLevel, Places, RefusalReason, RunScope, Writer } from "../../contract/index";
+import type { AgentRef, FileKind, Layer, LayerLevel, Places, RefusalReason, RunScope, Writer } from "../../contract/index";
 import { codeOf } from "./disk";
 
 /** Where each mounted level appears in the agents' view. A chat folder's own entry of one of these names is not reachable. */
@@ -17,6 +17,10 @@ export const CONFIG_FILE = "config.yml";
 export const NOTES_FOLDER = "persistent-workspace";
 /** The chat's sessions folder (§5 `sessions/`). */
 export const SESSIONS_FOLDER = "sessions";
+/** The agents' own folders of a chat, one by each agent's definition (`Places.own`). */
+export const AGENTS_WORKSPACE = "workspace/agents";
+/** A definition's name as a folder's: what a definition file's name is. */
+const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 /** The guidance folders of the global and shipped levels (§5). */
 const GLOBAL_FOLDERS = { agents: ".agents", skills: ".skills", rules: ".rules", hooks: ".hooks", prompts: ".prompts", tools: ".tools" } as const;
@@ -55,12 +59,15 @@ export function folderLayers(): Layer[] {
  * job's run) may write its session's `scratch/` beside the notes, where the pieces of a task share
  * their notes (series 1.2's plan, its section 7.5).
  */
-export function folderPlaces(scope: RunScope): Places {
+export function folderPlaces(scope: RunScope, agent?: Pick<AgentRef, "definition">): Places {
   const notes = `${NOTES_FOLDER}/`;
   const session = `${SESSIONS_FOLDER}/${scope.session}/`;
-  if (scope.chat === undefined || scope.turn === undefined) return { notes, session, writable: [notes, `${session}scratch/`] };
+  // An agent of a chat has a folder of its own there, by its definition, which lasts from turn to turn and session to session.
+  const own = scope.chat !== undefined && agent !== undefined && SAFE_NAME.test(agent.definition) ? `${AGENTS_WORKSPACE}/${agent.definition}/` : undefined;
+  const mine = own !== undefined ? { own } : {};
+  if (scope.chat === undefined || scope.turn === undefined) return { notes, session, writable: [notes, `${session}scratch/`, ...(own !== undefined ? [own] : [])], ...mine };
   const turn = `${session}turns/${scope.turn}/`;
-  return { notes, session, turn, writable: [notes, ...TURN_FOLDERS.map((f) => `${turn}${f}/`)] };
+  return { notes, session, turn, writable: [notes, ...TURN_FOLDERS.map((f) => `${turn}${f}/`), ...(own !== undefined ? [own] : [])], ...mine };
 }
 
 /** Where a writer may write: its places, and for RPH itself the session's folder too (`Writer`). */

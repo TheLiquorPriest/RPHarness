@@ -195,6 +195,25 @@ export function fileCases(ctx: KitContext<"files">): void {
     }
   });
 
+  test("an agent's own places: a folder of its own, among where it may write, which it writes and reads back and another agent may not write; where reads are named, its own among them", async () => {
+    const places = await ctx.env.files.places(ctx.scope, KIT_AGENT);
+    // A host that gives no agent places of its own answers as for the scope.
+    if (places.own === undefined && places.reads === undefined) return;
+    if (places.own !== undefined) {
+      expect(places.own.endsWith("/")).toBe(true);
+      expect(places.writable).toContain(places.own);
+      const note = `${places.own}kit-${randomUUID()}.md`;
+      expect(await ctx.env.files.write(ctx.scope, note, { op: "write", text: "Fixture: the agent's own note.\n" }, KIT_AGENT)).toMatchObject({ status: "written", path: note });
+      expect(await ctx.env.files.read(ctx.scope, note)).toMatchObject({ status: "read", text: "Fixture: the agent's own note.\n" });
+      const stranger: AgentRef = { id: "kit-stranger-1", definition: "kit-stranger" };
+      expect(await ctx.env.files.write(ctx.scope, `${places.own}kit-stranger.md`, { op: "write", text: "x\n" }, stranger)).toMatchObject({ status: "refused" });
+    }
+    if (places.reads !== undefined) {
+      for (const folder of places.reads) expect(folder.endsWith("/")).toBe(true);
+      if (places.own !== undefined) expect(places.reads).toContain(places.own);
+    }
+  });
+
   test("an agent writes where agents may write, and every change reads back", async () => {
     const places = await ctx.env.files.places(ctx.scope);
     const note = `${places.notes}kit/ledger.md`;
@@ -226,6 +245,8 @@ export function fileCases(ctx: KitContext<"files">): void {
   test("a write outside where agents may write is refused, and changes nothing", async () => {
     const layers = await ctx.env.files.layers(ctx.scope);
     const places = await ctx.env.files.places(ctx.scope);
+    // An agent's refusal names where it may write: its own folder too, where the host gives it one.
+    const agentPlaces = await ctx.env.files.places(ctx.scope, KIT_AGENT);
     const before = await viewPicture(ctx.env.files, ctx.scope);
     const cases: { path: string; reason: string; by?: "harness" }[] = [
       { path: "AGENTS.md", reason: "yours" },
@@ -247,7 +268,7 @@ export function fileCases(ctx: KitContext<"files">): void {
       for (const op of ops) {
         const result = await ctx.env.files.write(ctx.scope, c.path, op, c.by ?? KIT_AGENT);
         expect({ path: c.path, op: op.op, result }).toMatchObject({ result: { status: "refused", reason: c.reason } });
-        if (result.status === "refused") expect(result.writable).toEqual(c.by === "harness" ? [...places.writable, places.session] : places.writable);
+        if (result.status === "refused") expect(result.writable).toEqual(c.by === "harness" ? [...places.writable, places.session] : agentPlaces.writable);
       }
     }
     expect(await viewPicture(ctx.env.files, ctx.scope)).toEqual(before);

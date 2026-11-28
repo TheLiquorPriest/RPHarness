@@ -21,6 +21,7 @@ import type { TeamLoops } from "../agents/team";
 import type { LoopMaker } from "../loop/types";
 import { DurableLoop } from "./loop";
 import { openBunSqlite } from "./sqlite";
+import { keptLoop } from "./kept";
 import { entriesOf, INPUT, type Item, natural, rebuilt, START, VIEW } from "./view";
 
 /** What a seat is opened with: the database's path and the user's settings for pi durable's own pacing and limits. */
@@ -362,6 +363,8 @@ export class Seat {
         const forked = await this.fork(callId);
         return forked !== undefined ? this.loop(forked.conversation, { fresh: true, view: forked.work }) : undefined;
       },
+      // A kept agent's conversation is owned by a background task of its own, which ends with its turn's or job's work.
+      kept: () => keptLoop(this),
     };
   }
 

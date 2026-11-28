@@ -206,10 +206,10 @@ export function fileCases(ctx: KitContext<"files">): void {
     }
   });
 
-  test("an agent's own places: a folder of its own, among where it may write, which it writes and reads back and another agent may not write; where reads are named, its own among them", async () => {
+  test("an agent's own places: a folder of its own, among where it may write, which it writes and reads back and another agent may not write; where reads are named, its own among them; where folders are unreached, each a folder holding neither its own nor a place it may write", async () => {
     const places = await ctx.env.files.places(ctx.scope, KIT_AGENT);
     // A host that gives no agent places of its own answers as for the scope.
-    if (places.own === undefined && places.reads === undefined) return;
+    if (places.own === undefined && places.reads === undefined && places.unreached === undefined) return;
     if (places.own !== undefined) {
       expect(places.own.endsWith("/")).toBe(true);
       expect(places.writable).toContain(places.own);
@@ -222,6 +222,10 @@ export function fileCases(ctx: KitContext<"files">): void {
     if (places.reads !== undefined) {
       for (const folder of places.reads) expect(folder.endsWith("/")).toBe(true);
       if (places.own !== undefined) expect(places.reads).toContain(places.own);
+    }
+    for (const folder of places.unreached ?? []) {
+      expect(folder.endsWith("/")).toBe(true);
+      expect({ folder, own: places.own?.startsWith(folder) === true, writable: places.writable.filter((place) => place.startsWith(folder)) }).toEqual({ folder, own: false, writable: [] });
     }
   });
 

@@ -84,6 +84,14 @@ export interface Places {
    * as they are. Absent: the agent reaches the chat's level as every agent does.
    */
   reads?: string[];
+  /**
+   * Asked for an agent: folders of the chat's level, each ending in "/", that the agent's file tools
+   * do not reach by any way in (a read, a find, a grep, a write), beside what `reads` says. A listing
+   * of a folder above one may show that it is there, never what it holds. A host keeps another's
+   * private folder out of an agent's reach so (a character's own, read only by its agent), with the
+   * rest of the chat's level, its root files among them, in reach as before. Absent: none.
+   */
+  unreached?: string[];
 }
 
 /** Lines of a file to read: from `start` to `end`, both counted from 1 and both included. `end` absent: to the file's end. */

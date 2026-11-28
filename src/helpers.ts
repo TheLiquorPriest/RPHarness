@@ -32,6 +32,11 @@
 // - `keptLoreFile`: the name of the file in a session's cache folder that holds a lore entry's text
 //   as RPH keeps it (series 1.2's plan, its section 6.2), so a host that lists the scene's lore names
 //   the file of each entry's text without reading RPH's session file.
+// - `ownName`, `wordingOf` and `mergedLineSet`: the one rule of a definition's own wording (series
+//   1.2.1's design of agents, item 6), by which `Guidance.as` reads: the name its own file of a part
+//   goes by (`<definition>/<name>`), whether its agents are worded by the general file, its own
+//   whole, or its own lines over the general ones, and that merge, so a host's own reader of its
+//   texts gives a definition's agents what RPH would.
 
 export { mergedConfig, SETTINGS } from "./harness/settings";
 export { checkSettingValue } from "./harness/settings/check";
@@ -44,3 +49,4 @@ export { runPattern, type PatternRun } from "./files/pattern";
 export { renderTemplate, templateOf, type TemplateRender } from "./files/template";
 export { SHIPPED_GUIDANCE } from "./harness/shipped";
 export { keptLoreFile } from "./sessions/cache";
+export { mergedLineSet, ownName, wordingOf, type LinesOf, type Wording, type WordedPart } from "./files/worded";

@@ -14,6 +14,7 @@ import { HOOKS_FILE, parseHooks } from "./hooks";
 import { parseManifest } from "./manifest";
 import { type McpRead, parseMcp } from "./mcp";
 import { mergedLines, parsePart } from "./parts";
+import { ownName, wordingOf } from "./worded";
 import type { ReadRule, Rule } from "./rules";
 import { parseRule } from "./rules";
 import { parseSkill, skillsText, withSkills } from "./skills";
@@ -86,11 +87,6 @@ interface Shared {
   memo: Map<string, Promise<unknown>>;
 }
 
-/** A definition's own file of a name: `<kind>/<definition>/<name>.md`, listed by this name. */
-function ownName(definition: string, name: string): string {
-  return `${definition}/${name}`;
-}
-
 /** A name as its file is listed, split: the definition it is its own file of, if it is one (`<definition>/<name>`), and the name. */
 function listedOf(listed: string): { definition?: string; name: string } {
   const slash = listed.indexOf("/");
@@ -123,18 +119,21 @@ class TreeGuidance implements Guidance {
   }
 
   /**
-   * A prompt part or a tool's text as this read's definition has it: its own file of the name where
-   * one is in force at any level (the nearest of its own), else the general file (the nearest). Its
-   * own part of lines merges line by line over the general one; its own template stands whole. One
-   * of its own that is switched off, or does not read whole, leaves the general file in force.
+   * A prompt part or a tool's text as this read's definition has it, by the one rule (`worded.ts`):
+   * its own file of the name where one is in force at any level (the nearest of its own), else the
+   * general file (the nearest). Its own part of lines merges line by line over the general one; its
+   * own template stands whole. One of its own that is switched off, or does not read whole, leaves
+   * the general file in force.
    */
   async #worded(kind: PartKind, name: string): Promise<PromptPart | undefined> {
     const found = await this.#part(kind, name);
     const general = found === undefined || found.off ? undefined : found.item;
     if (this.#as === undefined) return general;
     const own = await this.#part(kind, ownName(this.#as, name));
-    if (own === undefined || own.off || own.item === undefined) return general;
-    return own.item.format === "lines" && general?.format === "lines" ? mergedLines(general, own.item) : own.item;
+    const mine = own === undefined || own.off ? undefined : own.item;
+    const wording = wordingOf(general, mine);
+    if (wording === "general") return general;
+    return wording === "merged" && general?.format === "lines" && mine?.format === "lines" ? mergedLines(general, mine) : mine;
   }
 
   #once<T>(key: string, make: () => Promise<T>): Promise<T> {

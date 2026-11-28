@@ -11,6 +11,7 @@ import type { AgentRef } from "../../src/contract/index";
 import { createFacts, loadGuidance } from "../../src/files/index";
 import type { Bench } from "./support";
 import { author, bench, scope } from "./support";
+import * as helpers from "rp-harness/helpers";
 
 let b: Bench | undefined;
 afterEach(async () => {
@@ -121,5 +122,42 @@ describe("a definition's own wording", () => {
     expect(await guidance.as("examples").part("frame")).toBeUndefined();
     const listed = (await guidance.rules()).map((rule) => [rule.name, rule.why ?? "in force"]);
     expect(listed).toEqual([["sample", "example"]]);
+  });
+});
+
+describe("the rule a host reads by (`rp-harness/helpers`)", () => {
+  test("over the same files, the exported ownName, wordingOf and mergedLineSet give what Guidance.as gives: the general file, its own whole, and its own lines over the general ones", async () => {
+    b = await bench({
+      shipped: {
+        ".prompts/answers.md": "---\nformat: lines\n---\nkept: Kept as {{what}}.\nnone: Nothing kept.\n",
+        ".prompts/frame.md": "The general frame of {{who}}.\n",
+        ".tools/task.md": "The general task.\n",
+      },
+      global: {
+        ".prompts/character/answers.md": "---\nformat: lines\n---\nkept: Held in mind as {{what}}.\nforgot: Let go of {{what}}.\n",
+        ".prompts/character/frame.md": "A moment of {{who}}'s life.\n",
+      },
+    });
+    const guidance = loadGuidance(b.host.files, scope);
+    const as = guidance.as("character");
+    const wordings: string[] = [];
+    for (const [kind, name] of [["prompts", "answers"], ["prompts", "frame"], ["tools", "task"]] as const) {
+      const read = (n: string) => (kind === "prompts" ? guidance.part(n) : guidance.tool(n));
+      const [general, own, worded] = await Promise.all([read(name), read(helpers.ownName("character", name)), kind === "prompts" ? as.part(name) : as.tool(name)]);
+      const wording = helpers.wordingOf(general, own);
+      wordings.push(wording);
+      const fields = { what: "the bell", who: "Wren" };
+      if (wording === "merged") {
+        if (general?.format !== "lines" || own?.format !== "lines" || worded?.format !== "lines") throw new Error("A merge is of two parts of lines.");
+        const merged = helpers.mergedLineSet(general, own);
+        expect(worded.names).toEqual(merged.names);
+        for (const line of merged.names) expect(worded.line(line, fields)).toBe((own.lines.has(line) ? own : general).line(line, fields));
+        continue;
+      }
+      const expected = wording === "own" ? own : general;
+      expect(worded?.format === "template" ? worded.render(fields).text : undefined).toBe(expected?.format === "template" ? expected.render(fields).text : undefined);
+      expect(worded?.source.path).toBe(expected?.source.path);
+    }
+    expect(wordings).toEqual(["merged", "own", "general"]);
   });
 });

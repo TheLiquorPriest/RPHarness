@@ -7,6 +7,7 @@ import type { FileText, JsonObject } from "../contract/index";
 import type { Fields, LinesPart, PartKind, Problem, PromptPart, Replaced, Template } from "./api";
 import { fieldLine, problemAt, splitHeader } from "./header";
 import { parseTemplate, renderWith } from "./template";
+import { mergedLineSet } from "./worded";
 
 /** A line of a `format: lines` part: a name of letters, digits, `_` and `-`, a colon, and its text. */
 const LINE = /^([A-Za-z0-9_-]+):[ \t]?(.*)$/;
@@ -77,18 +78,15 @@ export function parsePart(file: FileText, name: string, kind: PartKind, replaces
 }
 
 /**
- * A definition's own part of lines over the general part of its name: each line the definition's
- * file has stands, each other line is the general file's, the general lines first in their order,
- * then the definition's own new ones. Each line is filled with its own file's header. The part is
- * the definition's file, as the pages show it.
+ * A definition's own part of lines over the general part of its name, by the one rule
+ * (`mergedLineSet`): each line the definition's file has stands, each other line is the general
+ * file's, the general lines first in their order, then the definition's own new ones. Each line is
+ * filled with its own file's header. The part is the definition's file, as the pages show it.
  */
 export function mergedLines(general: LinesPart, own: LinesPart): LinesPart {
-  const lines = new Map<string, Template>(general.lines);
-  for (const [name, template] of own.lines) lines.set(name, template);
   return {
     ...own,
-    names: [...general.names, ...own.names.filter((name) => !general.lines.has(name))],
-    lines,
+    ...mergedLineSet(general, own),
     line: (name: string, fields?: Fields) => (own.lines.has(name) ? own.line(name, fields) : general.line(name, fields)),
   };
 }

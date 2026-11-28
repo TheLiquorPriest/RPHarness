@@ -8,8 +8,19 @@ beside this page.
 
 A host imports only `rp-harness` (`createHarness` and the contract's types), `rp-harness/contract`,
 `rp-harness/helpers` (the settings list and its check, the owner-only list, `placeOf`, `runPattern`,
-`renderTemplate`, `templateOf`, `SHIPPED_GUIDANCE`, `keptLoreFile`), `rp-harness/hosts/folder`,
+`renderTemplate`, `templateOf`, `SHIPPED_GUIDANCE`, `keptLoreFile`, and the rule of a definition's
+own wording: `ownName`, `wordingOf`, `mergedLineSet`), `rp-harness/hosts/folder`,
 `rp-harness/testing/rig` and `rp-harness/testing/kit`.
+
+A host that reads guidance parts of its own (the answers of its tools, the layouts of its views) for
+an agent words them as RPH words the agent's own ([files.md](files.md), a definition's own
+wording) by these three, never by a rule of its own. It looks for the definition's own file under
+the name `ownName(definition, name)` (`.prompts/<definition>/<name>.md`) at any level, as it looks
+for the general file, each the nearest in force; `wordingOf(general, own)` says whether the agent is
+worded by the general file, by its own whole (a template, or a part of lines with no general part
+of lines), or by its own lines over the general ones, which `mergedLineSet` gives: each line its own
+file has, each other the general file's, the general lines first in their order. A line is filled
+with its own file's header.
 
 ## The contract and how it changes
 

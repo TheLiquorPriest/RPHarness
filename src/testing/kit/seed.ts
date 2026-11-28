@@ -92,6 +92,10 @@ export const KIT_SEED: KitSeed = {
     { level: "global", path: "ALL-AGENTS.md", text: "Every agent reads this first.\n" },
     { level: "global", path: "TURN.md", text: "The user's own turn guidance.\n" },
     { level: "global", path: ".rules/kit-quiet.md", text: "---\ndescription: Keeps the kit quiet.\nagents: all\n---\nSpeak softly.\n" },
+    // How skills stand before an agent (`definitions.skills`): a skill, a definition whose header gives it a mode, and a rule that names it.
+    { level: "global", path: ".skills/kit-tides/SKILL.md", text: "---\nname: kit-tides\ndescription: How the tides of Vell are reckoned.\n---\nHigh water comes twice a day.\n" },
+    { level: "global", path: ".agents/kit-keeper.md", text: '---\nname: kit-keeper\ndescription: Keeps the lighthouse log.\nskills: { "*": off, kit-tides: when }\n---\nThe kit keeper.\n' },
+    { level: "global", path: ".rules/kit-tides-start.md", text: "---\ndescription: The tides before each of the keeper's runs.\nagents: [kit-keeper]\nat: run-start\nskills: [kit-tides]\n---\n" },
     { level: "character", path: "AGENTS.md", text: "Wren speaks little and notices the weather.\n" },
     { level: "chat", path: "AGENTS.md", text: "This chat is played slowly.\n" },
     {

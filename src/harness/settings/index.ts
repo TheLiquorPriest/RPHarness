@@ -460,6 +460,11 @@ export async function readSettings(guidance: Guidance, host: SettingsHost, scope
   return settingsFrom(GROUPS, await levelConfigs(guidance, host.files, scope, host.log), host.log, { gone: GONE, hostKeys: host.settingKeys ?? [] });
 }
 
+/** Each level's config file of a scope, farthest first, as the settings are read from them: what a read that says which level sets a value walks. */
+export function settingLevels(guidance: Guidance, host: Pick<SettingsHost, "files" | "log">, scope: Scope | UserScope): Promise<LevelConfig[]> {
+  return levelConfigs(guidance, host.files, scope, host.log);
+}
+
 /**
  * The model layer's settings at a scope's levels, read as each is used so a change holds from the
  * next call: a chat's levels for an agent's call in a chat, else, with a scope that names only the

@@ -60,7 +60,7 @@
 // `{{stage.unperceived.names}}` the names it counts). A name is looked for in the innermost block's
 // item first, then outwards; a prompt part's own header fields are the outermost.
 
-import type { AgentRef, BodyFields, DefinitionView, Effort, FactDef, FactsPort, FactValue, FileProblem, FilesPort, JsonObject, JsonValue, Layer, LayerLevel, RuleView, RunScope, Scope, StackLeft, StackPart, SwitchesPort, ToolResult, ToolsAs, UserScope } from "../contract/index";
+import type { AgentRef, BodyFields, DefinitionView, Effort, FactDef, FactsPort, FactValue, FileProblem, FilesPort, JsonObject, JsonValue, Layer, LayerLevel, RuleView, RunScope, Scope, SkillMode, StackLeft, StackPart, SwitchesPort, ToolResult, ToolsAs, UserScope } from "../contract/index";
 import type { Fired, RunEndRules, StreamRules } from "../loop/rules";
 import type { HookEntry } from "../external/hooks";
 import type { McpRead } from "./mcp";
@@ -220,15 +220,8 @@ export interface AgentDefinition {
 /** The header fields of a skill. Anything else in its header is reported. */
 export const SKILL_FIELDS = ["name", "description"] as const;
 
-/**
- * How a skill stands before an agent (series 1.2.1's design of agents, item 5): `listed` in the
- * index of skills, for an agent that can load one (today's way); `always` its whole text in the
- * agent's opening, after the index; `off` neither, and not to be loaded; `when` not listed, loaded by
- * name, and put before the agent by a rule that names it. Frozen: the setting `agents.<definition>.skills` takes these.
- */
-export const SKILL_MODES = Object.freeze(["off", "listed", "always", "when"] as const);
-
-export type SkillMode = (typeof SKILL_MODES)[number];
+/** Every mode a skill takes before an agent (the contract's `SkillMode`), in the order a page shows them. Frozen: the setting `agents.<definition>.skills` takes these. */
+export const SKILL_MODES = Object.freeze(["off", "listed", "always", "when"] as const satisfies readonly SkillMode[]);
 
 /** How skills stand before an agent, by a skill's name, `*` for every skill not named: a definition's `skills:`, or the setting `agents.<definition>.skills`. */
 export type SkillChoices = Readonly<Record<string, SkillMode>>;

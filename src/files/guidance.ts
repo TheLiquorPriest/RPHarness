@@ -745,6 +745,7 @@ class TreeGuidance implements Guidance {
         inForce,
         ...(why !== undefined ? { why } : {}),
         replaces: f.replaces,
+        ...(f.item?.rule !== undefined && f.item.rule.skills.length > 0 ? { skills: [...f.item.rule.skills] } : {}),
       };
     };
     const views = await Promise.all([...(await this.#ruleStates()).values()].map((s) => view(s.found, s.inForce, s.why)));

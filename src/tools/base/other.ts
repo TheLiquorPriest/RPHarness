@@ -6,8 +6,8 @@
 // `skills:` and the setting `agents.<definition>.skills` (`skillStanding`). `suggest` hands the user
 // a proposed change to one of their files or to lore, with its reason; the host keeps it for the user
 // to accept, edit or dismiss, and nothing is changed by it. A file is named as the agents' view has it.
-import type { Suggestion } from "../../contract";
-import type { Guidance, SkillMode } from "../../files/api";
+import type { SkillMode, Suggestion } from "../../contract";
+import type { Guidance } from "../../files/api";
 import { skillStanding } from "../../files/definitions";
 import { skillsLaidOut, skillsWhole } from "../../files/skills";
 import { answer, argumentsOf, fieldsOf, type OwnTool, text } from "../kit";

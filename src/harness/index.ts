@@ -32,6 +32,7 @@ import { rebuildRequest } from "./requests";
 import { switchRule, testRule } from "./ruletest";
 import { questionsCannot } from "./judge";
 import { agentEffort, agentLimits, DEFAULT_SETTINGS, formFor, readModelSettings, readSettings } from "./settings";
+import { definitionSkills } from "./skills";
 import { Turn, type TurnCore } from "./turn";
 import { Talks } from "./talk";
 import { Registry } from "../tools";
@@ -317,6 +318,8 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
           .map(({ name, family, from }) => ({ name, family, from }))
           .sort((a, b) => a.name.localeCompare(b.name));
       },
+      // How each skill stands before each definition's agents, for the Agents page's grid.
+      skills: (scope) => definitionSkills(env, scope),
     },
 
     models: layer.api,

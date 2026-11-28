@@ -10,8 +10,8 @@
 // `given: [chat:history[scene], world:scene(full, map)]` holds two names, where YAML alone refuses
 // the first and cuts the second in two.
 
-import type { DefinitionLimitsView, Effort, FileText, ToolsAs } from "../contract/index";
-import type { AgentDefinition, DefinitionLimits, Fields, Problem, Replaced, SkillChoices, SkillMode } from "./api";
+import type { DefinitionLimitsView, Effort, FileText, SkillMode, ToolsAs } from "../contract/index";
+import type { AgentDefinition, DefinitionLimits, Fields, Problem, Replaced, SkillChoices } from "./api";
 import { BODY_FIELDS, DEFINITION_FIELDS, SKILL_MODES } from "./api";
 import type { At, Split } from "./header";
 import { fieldLine, isMapping, nameList, problemAt, splitHeader, unknownFields } from "./header";

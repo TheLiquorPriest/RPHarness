@@ -3,5 +3,5 @@
 // them); `ask_author` is a sub-agent's. What an agent is given by name is found by `attach`, for a
 // sub-agent and the lead alike.
 export { attach } from "./attachments";
-export { fieldsOf, Team, type TeamDeps } from "./team";
+export { fieldsOf, Team, type TeamDeps, type TeamLoops } from "./team";
 export { AGENT_TOOLS, agentDrop, agentMessage, askAuthor, type AskCall, type ConsentArgument, delegate, type DelegateCall, type DropCall, type MessageCall, task, type TaskCall, type TaskPiece, type TeamWork } from "./tools";

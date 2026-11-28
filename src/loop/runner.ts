@@ -30,7 +30,7 @@
 // arguments cut short by the length limit, a call its hook blocked, a tool or the gate that threw),
 // the call is answered with the runner's texts or the gate's instead, which the harness reads from
 // files. A text the file does not have leaves the answer empty.
-import { Agent, runToolCall, type AfterToolCallContext, type AfterToolCallResult, type AgentEvent, type AgentMessage, type AgentRequestUpdate, type AgentTool, type AgentToolResult, type AgentTurnContext, type AgentTurnDecision, type BeforeToolCallContext, type BeforeToolCallResult, type StreamFn, type ThinkingLevel } from "@earendil-works/pi-agent-core";
+import { Agent, runToolCall, type AfterToolCallContext, type AfterToolCallResult, type AgentEvent, type AgentMessage, type AgentOptions, type AgentRequestUpdate, type AgentTool, type AgentToolResult, type AgentTurnContext, type AgentTurnDecision, type BeforeToolCallContext, type BeforeToolCallResult, type StreamFn, type ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { contentText, createAssistantMessageEventStream, createInitialSystemMessage, getCurrentTools, isContextOverflow, toToolDeclaration, type Api, type AssistantMessage, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type SystemMessage, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
 import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonSchema, JsonValue, LimitHit, ReaderSource, RequestPart, RuleAction, SentItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
 import { failureOf, retried, retryWait, type FailureFacts } from "../model/failure";
@@ -42,7 +42,7 @@ import type { ChannelMarks, TextChannel } from "./channel";
 import type { Fired, Judged, Judgment, QuestionRules, RunEndRules, StreamFired, StreamRules } from "./rules";
 import { fit, type Misfit } from "./fit";
 import type { ParentCall, RunTrace } from "./trace";
-import type { AgentLimits, AgentOutcome, Bounded, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, KeepRequest, LoopClock, LoopTool, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, ToolGate } from "./types";
+import type { AgentLimits, AgentLoop, AgentOutcome, Bounded, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, KeepRequest, LoopClock, LoopMaker, LoopTool, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, ToolGate } from "./types";
 
 /** Texts the runner sends a model. Each comes from a file; one that gives undefined leaves its answer empty. */
 export interface RunnerTexts {
@@ -183,6 +183,11 @@ export interface RunnerOptions {
    * under its limits. None: nothing is asked.
    */
   atRunEnd?(): Promise<string | undefined>;
+  /**
+   * The loop its work runs on: a seat's, over a conversation pi durable keeps (`src/durable/`).
+   * None: pi-agent-core's `Agent`, in memory.
+   */
+  loop?: LoopMaker;
 }
 
 /** What a fork of an agent starts from (series 1.2's plan, its section 7.3). */
@@ -201,7 +206,9 @@ export type WorkInput =
   /** Messages a run's first work starts from, as its own: each request carries them after the run's fixed context. None where that context is all the agent is given. */
   | { messages: AgentMessage[] }
   /** A message for an agent that stopped: the answer to its question when it asked one, else a message of its own. */
-  | { message: string };
+  | { message: string }
+  /** The work goes on from its transcript as it stands, a run of its loop already under way included: a seat's agent after its storage was opened again. */
+  | { resume: true };
 
 export interface WorkOptions {
   /** The call that started or continued this work, for a sub-agent. */
@@ -344,7 +351,7 @@ interface Stint {
 export class AgentRunner {
   readonly agent: AgentRef;
   readonly #o: RunnerOptions;
-  readonly #pi: Agent;
+  readonly #pi: AgentLoop;
   readonly #clock: LoopClock;
   /** Its own limits' count, for the stretch of work under way (or the next). */
   #budget: Budget;
@@ -401,7 +408,7 @@ export class AgentRunner {
     // Its opening block, its tools and the run's fixed context go with each request from pi's request
     // hook (`#prepare`), never through pi's state: pi's transcript holds only the agent's own work, and
     // pi declares no tool into it.
-    this.#pi = new Agent({
+    const made: AgentOptions = {
       initialState: {
         model: options.model,
         ...(options.thinkingLevel !== undefined ? { thinkingLevel: options.thinkingLevel } : {}),
@@ -418,7 +425,8 @@ export class AgentRunner {
       steeringMode: "all",
       // pi's loop names itself to providers by default (OpenRouter's attribution headers); RPH's calls go out as the user's own.
       identity: { attribution: null },
-    });
+    };
+    this.#pi = options.loop?.(made, [...this.#tools.values()]) ?? new Agent(made);
     this.#pi.subscribe((event) => this.#onEvent(event));
   }
 
@@ -484,6 +492,8 @@ export class AgentRunner {
         const message = this.#message([input.message], "brief");
         first = () => this.#pi.prompt(message);
       }
+    } else if ("resume" in input) {
+      first = () => this.#pi.continue();
     } else {
       if (this.#asked !== undefined) throw new Error(`Agent ${this.agent.id} is waiting for the answer to its question; continue it with a message.`);
       first = () => this.#pi.prompt(input.messages);

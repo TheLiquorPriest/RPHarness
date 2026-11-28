@@ -5,6 +5,7 @@
     "": {
       "name": "rp-harness",
       "dependencies": {
+        "@earendil-works/chord": "1.7.0",
         "@earendil-works/pi-agent-core": "1.7.0",
         "@earendil-works/pi-ai": "1.7.0",
         "@earendil-works/pi-durable": "1.7.0",

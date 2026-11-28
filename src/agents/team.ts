@@ -29,7 +29,7 @@ import { userMessage } from "../harness/prompt";
 import { type NamedText, partsOf, sentOf } from "../harness/parts";
 import { placed } from "../harness/requests";
 import type { AgentSettings } from "../harness/settings";
-import { type AgentOutcome, AgentRunner, type Budget, type CallTerms, type DescribeMessage, type KeepRequest, type LoopToolResult, type ParentCall, type QuestionRules, type RunnerOptions, type RunnerTexts, type RunTrace, type ToolGate, type Work, type WorkInput, type WorkOptions } from "../loop";
+import { type AgentOutcome, AgentRunner, type Budget, type CallTerms, type DescribeMessage, type KeepRequest, type LoopMaker, type LoopToolResult, type ParentCall, type QuestionRules, type RunnerOptions, type RunnerTexts, type RunTrace, type ToolGate, type Work, type WorkInput, type WorkOptions } from "../loop";
 import { PlaceLine } from "../loop/line";
 import { type CompactFacts, Compactor, saveBeforeCompaction } from "../sessions/compact";
 import { tokensOf } from "../model/tokens";
@@ -53,6 +53,14 @@ const LINES_PART = "delegation";
 const GIVEN_PART = "given";
 /** The mark on a result that is a sub-agent's question (§10.5), which a rule's condition can name (`marked question`). */
 const QUESTION_MARK = "question";
+
+/** Where the agents a call starts run, on a seat (`TeamDeps.loops`). Each answers none outside a seat's tool call. */
+export interface TeamLoops {
+  /** A sub-agent's or an instance's loop, on a conversation of its own that the call owns. */
+  child(): Promise<LoopMaker | undefined>;
+  /** A fork's loop, on a fork of its caller's conversation at the answer that made `callId`: it starts holding its caller's work up to that answer. */
+  fork(callId: string): Promise<LoopMaker | undefined>;
+}
 
 /** What the turn gives its team. What the turn decides after making the team is asked for when it is needed. */
 export interface TeamDeps {
@@ -122,6 +130,13 @@ export interface TeamDeps {
   windows?: Windows;
   /** The runner of an agent of the run the team did not make (the lead, a job's first agent), which a fork of it starts from; none: such an agent has no fork. */
   runnerOf?(agent: AgentRef): AgentRunner | undefined;
+  /**
+   * The loops of the agents a call starts, where the run is on a seat (build 2, `src/durable/`): a
+   * sub-agent's or an instance's, on a conversation the call owns; a fork's, on a fork of its
+   * caller's conversation at the answer that made the call, which starts from its caller's work as
+   * the fork sees it. None, or an answer of none: each runs in memory, as without a seat.
+   */
+  loops?: TeamLoops;
   /** How many tokens of a piece's answer its receipt holds (`tools.taskReceiptTokens`); undefined: the whole. */
   receiptTokens?(): number | undefined;
   /** The definition whose agent answers a question a tool is asked with (`tools.reader`); undefined: none, and a question is answered with why not. */
@@ -761,7 +776,8 @@ export class Team implements TeamWork {
     // What it asks of its window first at the point before each request, then compaction where it asks nothing.
     const inner = this.#compactor(ref, model, connection.label, session, options)?.point(model.limits.contextWindow?.tokens);
     const point = agentWindow !== undefined ? agentWindow.point(inner) : inner;
-    const runner = new AgentRunner({ ...options, ...(point !== undefined ? { point } : {}) });
+    const loop = await d.loops?.child();
+    const runner = new AgentRunner({ ...options, ...(point !== undefined ? { point } : {}), ...(loop !== undefined ? { loop } : {}) });
     // Its definition's items as given now: a message that continues it gives again only those that changed.
     const again = new Map<string, string | undefined>(wanted.named.map((name) => [name, given.blocks.find((block) => block.name === name)?.text]));
     // What its caller's answer ends with: a purpose its definition does not have, then each name nobody could give, then each its caller could not hand on.
@@ -882,7 +898,9 @@ export class Team implements TeamWork {
     };
     const inner = this.#compactor(ref, model, connection.label, session, options)?.point(model.limits.contextWindow?.tokens);
     const point = agentWindow !== undefined ? agentWindow.point(inner) : inner;
-    const runner = new AgentRunner({ ...options, ...(point !== undefined ? { point } : {}) });
+    // On a seat it is a fork of its caller's conversation, which holds its caller's work up to the answer already: it starts from what follows.
+    const loop = await d.loops?.fork(ctx.callId);
+    const runner = new AgentRunner({ ...options, ...(point !== undefined ? { point } : {}), ...(loop !== undefined ? { loop } : {}) });
     const reports = [...given.missing.map((name) => loaded.words("missing", { ...fields, ref: name })), ...given.withheld.map((name) => loaded.words("withheld", { ...fields, ref: name }))].filter((line): line is string => line !== undefined);
     return {
       ref,
@@ -896,7 +914,7 @@ export class Team implements TeamWork {
       again: new Map(),
       session,
       model: model.model,
-      start: { messages: [...source.work, ...answered, briefMessage] },
+      start: { messages: loop !== undefined ? [...answered, briefMessage] : [...source.work, ...answered, briefMessage] },
       ...(limits?.messages !== undefined ? { most: limits.messages } : {}),
     };
   }

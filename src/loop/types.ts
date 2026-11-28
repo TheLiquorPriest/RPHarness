@@ -1,5 +1,5 @@
 // What the agent runner takes and gives, beyond the contract's own types.
-import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
+import type { AgentEvent, AgentMessage, AgentOptions, AgentTool, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, Message, Model } from "@earendil-works/pi-ai";
 import type { AgentRef, AgentStatus, CallFailureKind, CallPermission, CallRefusal, Clock, JsonSchema, JsonValue, LimitHit, RequestPartKind, Sampling, ToolContent, ToolCtx, ToolResult, Usage } from "../contract";
 import type { RetryTerms } from "../model/failure";
@@ -8,6 +8,30 @@ import type { ParentCall } from "./trace";
 
 /** What the loop needs of the host's clock: the time, and timers. */
 export type LoopClock = Pick<Clock, "now" | "setTimeout" | "clearTimeout">;
+
+/**
+ * The loop an agent's work runs on, as the runner drives it: what it uses of pi-agent-core's
+ * `Agent`, which has this shape. A seat's loop (`src/durable/loop.ts`) runs the same work on a
+ * conversation pi durable keeps, with the same hooks and events.
+ */
+export interface AgentLoop {
+  readonly state: {
+    messages: AgentMessage[];
+    readonly model: Model<Api>;
+    readonly thinkingLevel: ThinkingLevel;
+    readonly isStreaming: boolean;
+    readonly pendingToolCalls: ReadonlySet<string>;
+  };
+  subscribe(listener: (event: AgentEvent) => void): () => void;
+  prompt(message: AgentMessage | AgentMessage[]): Promise<void>;
+  continue(): Promise<void>;
+  steer(message: AgentMessage): void;
+  followUp(message: AgentMessage): void;
+  abort(): void;
+}
+
+/** Makes the loop an agent runs on, from what the runner would make pi-agent-core's `Agent` with and the tools it holds. */
+export type LoopMaker = (options: AgentOptions, tools: readonly AgentTool<any>[]) => AgentLoop;
 
 /**
  * A tool as the runner takes it. A host's tool (`HostTool`) has this shape; so do RPH's own base

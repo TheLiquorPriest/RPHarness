@@ -27,6 +27,7 @@ import { layLead } from "../lead-file";
 import { type AgentOutcome, AgentRunner, Budget, type ParentCall, type RunnerTexts, RunTrace, type Work } from "../../src/loop";
 import { type FileToolsDeps, fileFind, fileRead, fileWrite, type HeldTool, Registry, type ToolText, type Words } from "../../src/tools";
 import { type Answer, FakeClock, scriptedModel, type ScriptedModel, scriptedSource } from "../../src/testing/rig";
+import type { Seat } from "../../src/durable/seat";
 import { TraceRecorder } from "../loop/support";
 
 export { gate, type Gate, type RecordedRequest } from "../../src/testing/rig";
@@ -80,6 +81,8 @@ export interface StageOptions {
   compaction?: TeamDeps["compaction"];
   /** How the host's store is reached: a test can hold a write back. */
   store?: (inner: StorePort) => StorePort;
+  /** The seat the turn's agents run on (build 2): the lead on the session's conversation, what its calls start on conversations its calls own. None: in memory. */
+  seat?: Seat;
 }
 
 /** A turn under way: the lead's outcome when its run ends, and a stop for every agent of the turn. */
@@ -299,6 +302,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
       runnerOf: (agent) => (leadRunner?.agent.id === agent.id ? leadRunner : undefined),
       receiptTokens: () => settings.taskReceiptTokens,
       reader: () => settings.reader ?? undefined,
+      ...(options.seat !== undefined ? { loops: options.seat.teamLoops() } : {}),
     });
     const own = new Map<string, ToolText>();
     for (const name of ["file_read", "file_find", "file_write", ...AGENT_TOOLS]) {
@@ -314,7 +318,9 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
     const connection = await connectionOf(leadDefinition);
     const model = await source.agentModel(connection.choice);
     const held = registry.hold(leadDefinition.tools);
+    const leadLoop = options.seat !== undefined ? await options.seat.loop(await options.seat.conversation(scope.session), { fresh: true }) : undefined;
     const runner = new AgentRunner({
+      ...(leadLoop !== undefined ? { loop: leadLoop } : {}),
       agent: lead,
       trace: run,
       terms: callTerms(settings, "lead"),

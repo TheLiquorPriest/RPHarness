@@ -24,6 +24,7 @@ import { DurableLoop } from "./loop";
 import { openBunSqlite } from "./sqlite";
 import { keptLoop } from "./kept";
 import { CUT_RESULTS, entriesOf, INPUT, type Item, natural, placedOf, QUEUED, rebuilt, START, unplaced, VIEW } from "./view";
+import type { Joins } from "../loop/types";
 
 /** What a seat is opened with: the database's path and the user's settings for pi durable's own pacing and limits. */
 export interface SeatOptions {
@@ -141,6 +142,8 @@ export class Seat {
   /** Each message given at work by its stored id, so a record names those it holds. */
   readonly #given = new WeakMap<object, string>();
   readonly #report: (report: Report) => void;
+  /** The conversations whose run a restart cut off and this seat's open ended, until a run of theirs begins again: what a stop after the restart stopped. */
+  readonly #endedAtOpen = new Set<ConversationId>();
 
   private constructor(harness: Harness, registry: Registry, report: (report: Report) => void) {
     this.harness = harness;
@@ -236,6 +239,7 @@ export class Seat {
       await this.harness.abortTask(generation.record.id, context);
       aborted.push(generation.record.id);
       ended?.(generation.record.conversationId, kind);
+      this.#endedAtOpen.add(generation.record.conversationId);
     }
     await Promise.all(aborted.map((id) => this.harness.waitForTask(id, context)));
   }
@@ -263,7 +267,7 @@ export class Seat {
   async loop(conversation: ConversationId, start: { fresh: true; view?: AgentMessage[] } | { fresh: false }): Promise<LoopMaker> {
     let view: AgentMessage[];
     let record: Record;
-    let queued: AgentMessage[] = [];
+    let queued: { message: AgentMessage; as: Joins }[] = [];
     if (start.fresh) {
       view = [...(start.view ?? [])];
       record = { at: 0, base: [], scanned: 0, placed: [] };
@@ -273,7 +277,7 @@ export class Seat {
       // What was given to it while it worked and went into no request: placed again at its next.
       const waiting = unplaced(entries);
       for (const { id, message } of waiting) this.#given.set(message, id);
-      queued = waiting.map(({ message }) => message);
+      queued = waiting.map(({ message, as }) => ({ message, as }));
       const last = entries.findLast((entry) => entry.kind === VIEW);
       // What it rebuilt is found where it was read: the record's items as they stood, the entries after it by their places.
       const items = itemsOf(last);
@@ -308,12 +312,12 @@ export class Seat {
   }
 
   /**
-   * Stores a message given to a loop's agent while it works (`rph.queued`), with an id of its own, at
-   * once and after any given before it: a crash before a request carries it leaves it to go into the
-   * next request after the storage is opened again. One that cannot be stored is reported, and is
-   * still given.
+   * Stores a message given to a loop's agent while it works (`rph.queued`), with an id of its own and
+   * how it joins the work, at once and after any given before it: a crash before a request carries
+   * it leaves it to go into the work after the storage is opened again, as it was given. One that
+   * cannot be stored is reported, and is still given.
    */
-  queue(loop: DurableLoop, message: AgentMessage): void {
+  queue(loop: DurableLoop, message: AgentMessage, as: Joins): void {
     const id = crypto.randomUUID();
     this.#given.set(message, id);
     const before = this.#queued.get(loop.conversation) ?? Promise.resolve();
@@ -321,7 +325,7 @@ export class Seat {
       .then(async () => {
         await this.#ready.get(loop);
         const handle = await this.#conversation(loop.conversation);
-        const entry = await handle.submit({ type: "write", entry: { kind: QUEUED, data: JSON.parse(JSON.stringify({ id, message })) as JsonObject } }, context);
+        const entry = await handle.submit({ type: "write", entry: { kind: QUEUED, data: JSON.parse(JSON.stringify({ id, message, ...(as === "follow-up" ? { as } : {}) })) as JsonObject } }, context);
         await entry.status(context);
       })
       .catch((error: unknown) => this.#report({ kind: "storage_failed", error }));
@@ -331,6 +335,11 @@ export class Seat {
   /** Settles once every message given to the conversation's agent so far is stored. */
   async queued(conversation: ConversationId): Promise<void> {
     await this.#queued.get(conversation);
+  }
+
+  /** Whether the conversation's loop was given something while it worked that no request took: its work ended first, and a run of its own is owed it. */
+  waiting(conversation: ConversationId): boolean {
+    return this.#loops.get(conversation)?.waiting === true;
   }
 
   /** The conversations of the seat with a run under way: what a reopen finds cut off, which their agents' loops go on with (`WorkInput.resume`). */
@@ -391,6 +400,20 @@ export class Seat {
       .catch(() => undefined);
   }
 
+  /**
+   * Stops the run of a conversation where one is under way, and waits for it to end: whether there
+   * was one, or one a restart cut off that this seat's open ended (and none has begun since), so a
+   * stop after a restart, when no signal of the run is left, still stops it.
+   */
+  async stop(conversation: ConversationId): Promise<boolean> {
+    let stopped = this.#endedAtOpen.delete(conversation);
+    const runs = (await this.harness.inspect(context)).tasks.filter((task) => task.record.kind === "pi.generation" && task.record.conversationId === conversation);
+    for (const run of runs) await this.harness.abortTask(run.record.id, context);
+    await Promise.all(runs.map((run) => this.harness.waitForTask(run.record.id, context)));
+    if (runs.length > 0) stopped = true;
+    return stopped;
+  }
+
   async close(): Promise<void> {
     await this.harness.close(context);
   }
@@ -398,6 +421,7 @@ export class Seat {
   /** One run of a loop's conversation: `messages` written first, then a run on its context, or the run a reopen found under way, waited for. */
   async run(loop: DurableLoop, messages: AgentMessage[] | undefined): Promise<void> {
     await this.#ready.get(loop);
+    this.#endedAtOpen.delete(loop.conversation);
     const handle = await this.#conversation(loop.conversation);
     const written = (messages ?? []).filter(isMessage);
     if (written.length > 0) {

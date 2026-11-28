@@ -11,7 +11,7 @@ import type { AgentOperation, TraceDelta, TraceRecord } from "./trace";
 import type { JobPage, JobQuery } from "./store";
 import type { Carry, LimitHit, ReplySink, TurnOutcome, TurnRequest } from "./turn";
 import type { ListedFact } from "./facts";
-import type { JsonObject, JsonSchema } from "./json";
+import type { JsonObject, JsonSchema, JsonValue } from "./json";
 import type { PromptMapApi } from "./prompt";
 import type { ExternalApi, SwitchState } from "./switches";
 
@@ -238,35 +238,38 @@ export interface JobsApi {
   dayCount(scope: Scope | UserScope, connection?: string): Promise<JobDayCount>;
   /**
    * The user starts a job, or learns why none was started. Code never does (§13.5). Called only
-   * from the owner's own presses (C-5, C-24). A scope with a chat starts a job of that chat; one that
+   * from the owner's own presses, or by the agent the owner talks with, on his word in a talk (C-5,
+   * C-24). A scope with a chat starts a job of that chat; one that
    * names only the user starts a job of no chat (C-23: the Build page's model jobs), whose files are
    * the shipped and global levels and whose session sits at the user's level.
    */
   start(scope: Scope | UserScope, start: JobStart): Promise<JobView | JobRefusal>;
-  /** Stops the user's job; undefined when he has none by that id. Owner's presses only (C-24). */
+  /** Stops the user's job; undefined when he has none by that id. Owner's presses only, or the agent the owner talks with, on his word in a talk (C-24). */
   cancel(user: string, id: string): Promise<JobView | undefined>;
-  /** Sets either switch, or both, and answers how they stand. A job that waits starts only while neither is on. Owner's presses only (C-24). */
+  /** Sets either switch, or both, and answers how they stand. A job that waits starts only while neither is on. Owner's presses only, or the agent the owner talks with, on his word in a talk (C-24). */
   setSwitches(user: string, change: Partial<JobSwitches>): Promise<JobSwitches>;
-  /** Holds a job that waits for a place: it keeps its place and does not start until let go. Owner's presses only (C-24). */
+  /** Holds a job that waits for a place: it keeps its place and does not start until let go. Owner's presses only, or the agent the owner talks with, on his word in a talk (C-24). */
   hold(user: string, id: string): Promise<JobView | JobRefusal>;
-  /** Lets a held job that waits go on waiting. Owner's presses only (C-24). */
+  /** Lets a held job that waits go on waiting. Owner's presses only, or the agent the owner talks with, on his word in a talk (C-24). */
   letGo(user: string, id: string): Promise<JobView | JobRefusal>;
-  /** Starts an interrupted, failed or cancelled job again, as a new job with the same agent, brief, attachments and limits, that names the one it repeats. Owner's presses only (C-24). */
+  /** Starts an interrupted, failed or cancelled job again, as a new job with the same agent, brief, attachments and limits, that names the one it repeats. Owner's presses only, or the agent the owner talks with, on his word in a talk (C-24). */
   again(user: string, id: string): Promise<JobView | JobRefusal>;
   /**
    * A job that stopped at one of its own limits goes on from its own session, where it stood, with
-   * more of each limit `more` names, added to what it had. Owner's presses only (C-24).
+   * more of each limit `more` names, added to what it had. Owner's presses only, or the agent the
+   * owner talks with, on his word in a talk (C-24).
    */
   carryOn(user: string, id: string, more: JobLimits): Promise<JobView | JobRefusal>;
-  /** An interrupted job goes on from the last call its own session holds, with what it had done and spent. Owner's presses only (C-24). */
+  /** An interrupted job goes on from the last call its own session holds, with what it had done and spent. Owner's presses only, or the agent the owner talks with, on his word in a talk (C-24). */
   resume(user: string, id: string): Promise<JobView | JobRefusal>;
-  /** The owner's answer to a job that asks: it goes on in its own session, or ends with what it has. Owner's presses only (C-24). */
+  /** The owner's answer to a job that asks: it goes on in its own session, or ends with what it has. Owner's presses only, or the agent the owner talks with, on his word in a talk (C-24). */
   answer(user: string, id: string, answer: JobAnswer): Promise<JobView | JobRefusal>;
   /**
    * Starts a tag check of one of his connections, by id or name (C-20): a job that plays the turns of
    * `.prompts/tag-check.md` on it, each a fresh simple turn under the shipped reply contract in its tag
    * form, counts those whose reply and intent record came back in their tags, keeps the record, and
-   * sets the connection's form from it. Owner's presses only (C-24).
+   * sets the connection's form from it. Owner's presses only, or the agent the owner talks with, on
+   * his word in a talk (C-24).
    */
   tagCheck(user: string, connection: string): Promise<JobView | JobRefusal>;
   /** The newest tag check of each of his connections that had one, for the Connections page. */
@@ -342,11 +345,12 @@ export interface SessionsApi {
   /**
    * Closes it, as the work of `scope.turn` (§11: if that turn is swiped or deleted, the session is
    * open again). With `by: "user"`, the owner's own close (S-3): hung after `scope.turn`, the chat's
-   * newest turn on the path, so a swipe or delete of that turn takes it back; owner's presses only
-   * (C-24). Without a turn, the host's own close, which holds on every path.
+   * newest turn on the path, so a swipe or delete of that turn takes it back; owner's presses only,
+   * or the agent the owner talks with, on his word in a talk (C-24). Without a turn, the host's own
+   * close, which holds on every path.
    */
   close(scope: Scope, how?: { by: "user" }): Promise<SessionView>;
-  /** Takes back the owner's own closing that stands (S-4, his Undo, §10.10); a turn's closing stands until its turn leaves the path. Owner's presses only (C-24). */
+  /** Takes back the owner's own closing that stands (S-4, his Undo, §10.10); a turn's closing stands until its turn leaves the path. Owner's presses only, or the agent the owner talks with, on his word in a talk (C-24). */
   reopen(scope: Scope): Promise<SessionView>;
   /** A branch (§10.10): `to` starts as `from` stood at `from.turn`. */
   fork(from: Scope & { turn: string }, to: Scope): Promise<SessionView>;
@@ -363,7 +367,7 @@ export interface SessionsApi {
   carried(scope: Scope, carry: Carry): Promise<string>;
   /** Each compaction of the session, in the order written (S-8): its summary, the turn that wrote it, what it stands for, why, its sizes, and whether it still stands. */
   compactions(scope: Scope): Promise<CompactionView[]>;
-  /** Undoes a summary (S-8, R-38's "Undo the summary"): from the next turn the turns it stood for are carried whole again, until a later compaction; the file keeps both. Owner's presses only (C-24). */
+  /** Undoes a summary (S-8, R-38's "Undo the summary"): from the next turn the turns it stood for are carried whole again, until a later compaction; the file keeps both. Owner's presses only, or the agent the owner talks with, on his word in a talk (C-24). */
   uncompact(scope: Scope, id: string): Promise<CompactionView[]>;
 }
 
@@ -536,11 +540,11 @@ export interface LiveApi {
   running(user: string): RunView[];
   /** Sends every item of the runs that match, as it happens. The returned function stops it. */
   subscribe(filter: LiveFilter, listener: (item: LiveItem) => void): () => void;
-  /** Holds the user's run, every agent of it at its next call (C-19). False: he has no such run going on, or it was held already by his pause. Owner's presses only (C-24). */
+  /** Holds the user's run, every agent of it at its next call (C-19). False: he has no such run going on, or it was held already by his pause. Owner's presses only, or the agent the owner talks with, on his word in a talk (C-24). */
   pause(user: string, run: string): boolean;
-  /** Lets his pause of the run go; false where there was none. Owner's presses only (C-24). */
+  /** Lets his pause of the run go; false where there was none. Owner's presses only, or the agent the owner talks with, on his word in a talk (C-24). */
   letGo(user: string, run: string): boolean;
-  /** Says something to the run's main agent, which hears it at its next call as the owner's words and the trace shows it (C-19); false: he has no such run, or the words are empty. Owner's presses only (C-24). */
+  /** Says something to the run's main agent, which hears it at its next call as the owner's words and the trace shows it (C-19); false: he has no such run, or the words are empty. Owner's presses only, or the agent the owner talks with, on his word in a talk (C-24). */
   say(user: string, run: string, words: string): boolean;
 }
 
@@ -798,6 +802,54 @@ export interface KeptCount {
   chars: number | null;
 }
 
+// ---------------------------------------------------------------- talks (§13.4; the Assistant)
+
+/** A talk thread (`Harness.talk`): one talk session, of a chat or of no chat, with an agent. */
+export interface TalkView {
+  session: string;
+  /** The chat it is of; none for a thread of no chat. */
+  chat?: string;
+  /** The agent its first message talked with, by its definition. */
+  agent: string;
+  /** When its first message came, in milliseconds since 1970. */
+  opened: number;
+  /** When it was last written to or worked on. */
+  last: number;
+  /** Closed by `TalksApi.close`; a message to it opens it again. */
+  state: "open" | "closed";
+  /** The run going on in it in this process (`RunView.run`, `what: "talk"`), which a page follows in `live`; none while it is idle. */
+  run?: string;
+  /** The first line of its first message, as a page lists it. */
+  first: string;
+}
+
+/**
+ * One entry of a thread, read from the work its database keeps: the user's message (one given while
+ * the agent worked marked `steer` or `followUp`, as it joined), the agent's answer with its thinking
+ * (`error` where the answer ended in a failure or was stopped), or one of its tool calls with its
+ * arguments and its answer (`error` where the call failed or was cut off; `answer` is empty while it
+ * runs). `agent` is the thread's agent, by its definition (`AgentRef.id` is it too). `id` is the
+ * entry's own, and a page of entries starts before one (`TalksApi.read`).
+ */
+export type TalkEntry = { id: string; at: number } & (
+  | { kind: "user"; text: string; steer?: true; followUp?: true }
+  | { kind: "agent"; agent: AgentRef; text: string; thinking?: string; error?: true }
+  | { kind: "tool"; agent: AgentRef; call: string; tool: string; arguments: JsonValue; answer: string; error?: true }
+);
+
+export interface TalksApi {
+  /** A page of the user's threads of the chat `where.chat` names, or of no chat (`null`), newest opened first: `talk.page` of them unless `limit` asks for fewer or more, from after the thread `after` names; `next` while more are left. */
+  list(user: string, where: { chat: string | null }, page?: { after?: string; limit?: number }): Promise<{ talks: TalkView[]; next?: string }>;
+  /** The thread; undefined where no message opened it. */
+  get(scope: RunScope): Promise<TalkView | undefined>;
+  /** A page of the thread's entries, oldest first: the newest `talk.entriesPage` of them unless `limit` asks for fewer or more, ending before the entry `before` names; `before`, where the page before starts, while earlier ones are left. None for a thread no message opened. */
+  read(scope: RunScope, page?: { before?: string; limit?: number }): Promise<{ entries: TalkEntry[]; before?: string }>;
+  /** Stops the thread's run and waits for it to end: true where one was going on, or a restart cut one off and nothing has run in the thread since. It needs no signal, so it works after a restart. */
+  stop(scope: RunScope): Promise<boolean>;
+  /** Closes the thread (its session too, as the owner's close): it stays listed, and its next message opens it again. Its run, if one goes on, goes on. */
+  close(scope: RunScope): Promise<TalkView>;
+}
+
 // ---------------------------------------------------------------- the harness
 
 export interface Harness {
@@ -826,12 +878,21 @@ export interface Harness {
   turnShown(scope: Scope): Promise<void>;
   /**
    * The user talks with an agent (the assistant, or one kept alive past the reply, §13.4); its answer goes to `sink`.
-   * `scope.session` is the thread, which the host picks; the harness has `talk` where the host gives each root session
-   * a database (`Environment.durable`), which keeps the thread's work. A message to a thread at work goes into that work.
-   * `talk` is absent until the harness has it: a host asks whether it is there and offers what
-   * depends on it only then. Nothing stands in for a missing one.
+   * `scope.session` is the thread, which the host picks, and its first message opens it. A thread of a chat
+   * (`Scope`) reads every level of that chat; a thread of no chat (`UserSessionScope`, a world built before any chat
+   * exists) is kept at the user's level as a job of no chat is, and reads the shipped and global levels. Each
+   * message that finds the thread's agent idle is a run of its own (`what: "talk"` in `live`, as `TalkView.run`
+   * names it while it lasts), whose answer and thinking go to `sink`. A message to a thread at work joins that
+   * work as `talk.whileBusy` says (a steer at its next call, or a follow-up once it would end), and settles once
+   * it is stored, its answer being part of the run's; one the work ended before taking is a run of its own after,
+   * its answer to its own `sink`. A run a restart cut off is ended when its thread's database is next opened, and
+   * the thread takes its next message. The harness has `talk` where the host gives each root session a database
+   * (`Environment.durable`), which keeps the thread's work; `talk` is absent until the harness has it: a host asks
+   * whether it is there and offers what depends on it only then. Nothing stands in for a missing one.
    */
-  talk?(scope: Scope, agent: string, message: string, sink: ReplySink, signal?: AbortSignal): Promise<void>;
+  talk?(scope: RunScope, agent: string, message: string, sink: ReplySink, signal?: AbortSignal): Promise<void>;
+  /** The user's talk threads, there whenever `talk` is. */
+  talks?: TalksApi;
   /** Jobs and sessions are always there (Appendix A): a host offers them without asking. */
   jobs: JobsApi;
   sessions: SessionsApi;
@@ -840,7 +901,7 @@ export interface Harness {
   usage: UsageApi;
   definitions: DefinitionsApi;
   models: ModelsApi;
-  /** The prompt map as the Prompt page shows and edits it (C-9): RPH makes the owner's edits and keeps them when the map is learned again. */
+  /** The prompt map as the Prompt page shows and edits it (C-9): RPH makes the owner's edits and keeps them when the map is learned again. Its edits are the owner's presses only, or the agent the owner talks with, on his word in a talk (C-24). */
   promptMap: PromptMapApi;
   /** Everything a scope's files name that runs a command or calls out, with where each stands (C3): what the pages and `rpe allow` list as waiting. */
   external: ExternalApi;

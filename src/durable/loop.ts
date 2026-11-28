@@ -11,7 +11,7 @@
 // stores is the record it is rebuilt from after the storage is opened again (`view.ts`).
 import { runToolCall, type AgentEvent, type AgentMessage, type AgentOptions, type AgentTool, type AgentToolResult, type AgentTurnDecision, type ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { createAssistantMessageEventStream, normalizeContext, type Api, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
-import { type AgentLoop, CUT_OFF } from "../loop/types";
+import { type AgentLoop, CUT_OFF, type Joins } from "../loop/types";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import type { Seat } from "./seat";
 
@@ -56,15 +56,15 @@ export class DurableLoop implements AgentLoop {
   /** The runner's words for a call cut off before it finished. */
   readonly #unfinished: (tool: string) => string | undefined;
 
-  constructor(seat: Seat, conversation: ConversationId, options: AgentOptions, tools: readonly AgentTool<any>[], view: AgentMessage[], unfinished: (tool: string) => string | undefined, queued: readonly AgentMessage[] = []) {
+  constructor(seat: Seat, conversation: ConversationId, options: AgentOptions, tools: readonly AgentTool<any>[], view: AgentMessage[], unfinished: (tool: string) => string | undefined, queued: readonly { message: AgentMessage; as: Joins }[] = []) {
     this.#seat = seat;
     this.conversation = conversation;
     this.#o = options;
     this.#tools = [...tools];
     this.#messages = view;
     this.#unfinished = unfinished;
-    // What was given to it while it worked and went into no request before its storage was opened again: placed at its next request, as a steer is.
-    this.#steering.push(...queued);
+    // What was given to it while it worked and went into no request before its storage was opened again: placed as it was given, a steer at its next request, a follow-up once it would end.
+    for (const { message, as } of queued) (as === "follow-up" ? this.#followUps : this.#steering).push(message);
     const initial = options.initialState ?? {};
     if (initial.model === undefined) throw new Error("A seat's loop needs its agent's model.");
     this.#model = initial.model;
@@ -179,12 +179,18 @@ export class DurableLoop implements AgentLoop {
   /** A message for it while it works, stored at once (`rph.queued`), so a crash before a request carries it does not lose it. */
   steer(message: AgentMessage): void {
     this.#steering.push(message);
-    this.#seat.queue(this, message);
+    this.#seat.queue(this, message, "steer");
   }
 
+  /** A message for it once it would end, stored at once as a steer is. */
   followUp(message: AgentMessage): void {
     this.#followUps.push(message);
-    this.#seat.queue(this, message);
+    this.#seat.queue(this, message, "follow-up");
+  }
+
+  /** Whether something given to it while it worked went into no request: its work ended before taking it. */
+  get waiting(): boolean {
+    return this.#steering.length > 0 || this.#followUps.length > 0;
   }
 
   abort(): void {

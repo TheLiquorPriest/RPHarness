@@ -42,7 +42,7 @@ import type { ChannelMarks, TextChannel } from "./channel";
 import type { Fired, Judged, Judgment, QuestionRules, RunEndRules, StreamFired, StreamRules } from "./rules";
 import { fit, type Misfit } from "./fit";
 import type { ParentCall, RunTrace } from "./trace";
-import type { AgentLimits, AgentLoop, AgentOutcome, Bounded, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, KeepRequest, LoopClock, LoopMaker, LoopTool, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, ToolGate } from "./types";
+import type { AgentLimits, AgentLoop, AgentOutcome, Bounded, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, Joins, KeepRequest, LoopClock, LoopMaker, LoopTool, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, ToolGate } from "./types";
 import { isCutOff } from "./types";
 
 /** Texts the runner sends a model. Each comes from a file; one that gives undefined leaves its answer empty. */
@@ -582,10 +582,12 @@ export class AgentRunner {
     return new Budget("agent", o.limits ?? {}, o.turn, o.terms.cachedWeight !== undefined ? { cachedWeight: o.terms.cachedWeight } : {});
   }
 
-  /** A message for the agent while it works, from a file or his own hooks: it goes in with its next call. False where it is not working. */
-  tell(text: string): boolean {
+  /** A message for the agent while it works, from a file, his own hooks or a talk: it goes in with its next call, or, as a follow-up, once the agent would end. False where it is not working. */
+  tell(text: string, as: Joins = "steer"): boolean {
     if (this.#stint === undefined || this.#stint.halt !== undefined) return false;
-    this.#pi.steer(this.#message([text], "reminder"));
+    const message = this.#message([text], "reminder");
+    if (as === "follow-up") this.#pi.followUp(message);
+    else this.#pi.steer(message);
     return true;
   }
 

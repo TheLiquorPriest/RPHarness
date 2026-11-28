@@ -22,6 +22,7 @@ import { joined } from "../agents/attachments";
 import { type AgentOutcome, AgentRunner, Budget, emptyUsage, RunTrace } from "../loop";
 import { TagParser, type ReplyTags } from "../reply/tags";
 import type { JobAsk, JobCore, PreparedJob } from "./run";
+import { keySegment } from "../keys";
 
 /** The part whose lines the check plays. */
 export const TAG_CHECK = "tag-check";
@@ -143,7 +144,7 @@ export async function prepareTagCheck(core: JobCore, ask: Pick<JobAsk, "id" | "s
       }
     }
     const record: TagCheck = { connection: connection.id, name: connection.name, model, tried, kept, needed: settings.checkKept, form, set, at: env.clock.now(), job: ask.id };
-    await env.store.set({ user }, `${RECORDS}${connection.id}`, record as unknown as JsonValue);
+    await env.store.set({ user }, `${RECORDS}${keySegment(connection.id)}`, record as unknown as JsonValue);
     return record;
   };
 

@@ -9,7 +9,7 @@
 // search) is found in its root's database without a turn to say where; with that key lost, a
 // session's own database is looked for. A read makes nothing: a root whose database is gone (a
 // prune removed its folder) is passed over by every read and listing, and the host may drop its key
-// from its store (`durable/roots/<chat or _>/<session>`).
+// from its store (`durable/roots/<chat or _>/<session>`, each id a key segment as `keySegment` writes it).
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { DurablePort, RunScope, StorePort } from "../contract";
 import type { CarriedFile, SessionDatabase, SessionPiece } from "../sessions/book";
@@ -17,6 +17,7 @@ import type { SeatOwner, SeatSettings, Seats } from "./seats";
 import type { Conversation } from "@earendil-works/pi-durable";
 import type { Seat } from "./seat";
 import { entriesOf } from "./view";
+import { chatSegment, idOfSegment, keySegment } from "../keys";
 
 /** A piece of a session's lines, as its database keeps it. */
 export const SESSION_LINES = "rph.session";
@@ -25,7 +26,7 @@ export const SESSION_LINES = "rph.session";
 const ROOTS = "durable/roots";
 
 function rootKey(chat: string | undefined, session: string): string {
-  return `${ROOTS}/${chat ?? "_"}/${session}`;
+  return `${ROOTS}/${chatSegment(chat)}/${keySegment(session)}`;
 }
 
 /** The root session `root` of a session of `user`'s chat, as the port and the seats name it. */
@@ -88,11 +89,11 @@ export function sessionDatabase(seats: Seats, port: DurablePort, store: StorePor
       });
     },
     async sessions(user, chat) {
-      const prefix = `${ROOTS}/${chat ?? "_"}/`;
+      const prefix = `${ROOTS}/${chatSegment(chat)}/`;
       const out: string[] = [];
       for (const key of await store.list({ user }, prefix)) {
         const root = await store.get({ user }, key);
-        if (typeof root === "string" && (await there(ownerOf(user, chat, root)))) out.push(key.slice(prefix.length));
+        if (typeof root === "string" && (await there(ownerOf(user, chat, root)))) out.push(idOfSegment(key.slice(prefix.length)));
       }
       return out;
     },

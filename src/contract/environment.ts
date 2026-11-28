@@ -83,6 +83,8 @@ export interface Environment {
 export interface DurablePort {
   /** The absolute path of the database of root session `session` of `user` (in `chat`, or of no chat), inside that session's own folder; its folder need not exist. */
   file(owner: { user: string; chat?: string; session: string }): Promise<string>;
+  /** Every database is opened to read alone (a host that only looks, such as a command line beside a running app): nothing is made or written, and one another process has open is refused with `seat_held`. */
+  readOnly?: true;
 }
 
 /**

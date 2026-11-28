@@ -1,8 +1,15 @@
 // The seats RPH holds open (build 2's design, §3): one for each root session whose database something
 // is working on, found by the host's `DurablePort`. A turn, a job or a talk holds its root session's
 // seat while it works; once nothing holds it, it stays open for `durable.idleSeconds`, so the next
-// turn of a scene opens nothing again, and is then closed. One process opens a database once: every
-// holder of the same root session shares its seat. At the harness's close every seat is closed.
+// turn of a scene opens nothing again, and is then closed.
+//
+// One process opens a database once, whatever harness of the process asks for it and however its
+// path is written: seats are kept for the whole process by the file's real path, and every holder of
+// the same file shares its seat (a second open of it would be a second writer). A seat whose storage
+// failed is let go and closed at once, so the next hold opens the database again and what was held
+// meanwhile is written then. At a harness's close the seats it opened that nothing holds are closed.
+import { mkdirSync, realpathSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import type { DurablePort, Log } from "../contract";
 import { Seat } from "./seat";
 
@@ -16,6 +23,14 @@ export interface SeatSettings {
   persistWithinMs: number;
   /** The page size of a database made now; absent: SQLite's own. */
   pageBytes?: number;
+  /** Whether a job's run a restart cut off is left for the job to take up; every other cut-off run is ended at the open. */
+  resumeJobs: boolean;
+  /** SQLite's `synchronous`. */
+  synchronous: "normal" | "full";
+  /** How long a statement waits on a lock; absent: no limit. */
+  busyTimeout?: number;
+  /** The WAL's pages before SQLite folds it into the file; absent: only at close. */
+  checkpointPages?: number;
 }
 
 /** A root session: whose, in which chat, and which. */
@@ -37,12 +52,28 @@ interface Open {
   timer: Timer | undefined;
 }
 
+/** Every seat of the process, by its database's real path. */
+const OPEN = new Map<string, Open>();
+/** The closes under way, by the same path: a seat opens again only once its last close is done. */
+const CLOSING = new Map<string, Promise<void>>();
+
+/** A database's path as the file system has it (its folder's real path, which a link or a letter's case cannot change), its folder made where there is none (a writer's only). */
+function realFile(file: string, make: boolean): string {
+  if (make) mkdirSync(dirname(file), { recursive: true });
+  try {
+    return join(realpathSync.native(dirname(file)), basename(file));
+  } catch {
+    return file;
+  }
+}
+
 export class Seats {
   readonly #port: DurablePort;
   readonly #log: Log;
-  readonly #open = new Map<string, Open>();
-  /** Each root session held at least once, by its owner, and its file: what `live` asks without asking the port, so a look at a session makes nothing. */
+  /** Each root session held at least once, by its owner, and its database's real path: what `live` asks without asking the port, so a look at a session makes nothing. */
   readonly #files = new Map<string, string>();
+  /** The real paths of the seats this harness opened or held, which its close closes where nothing holds them. */
+  readonly #mine = new Set<string>();
   /** The settings the latest holder read, which what holds a seat with no run of its own (a session's lines, a page) is given. */
   latest: SeatSettings;
 
@@ -52,36 +83,65 @@ export class Seats {
     this.latest = settings;
   }
 
-  /** Whether something works on the root session's database now (a turn, a kept agent, a job): its file must be left where it is. Asks the host nothing. */
+  /**
+   * Whether the root session's database is open in this process (something works on it, or it waits
+   * out `durable.idleSeconds`): its folder must be left where it is until the seat has closed. Asks
+   * the host nothing.
+   */
   live(owner: SeatOwner): boolean {
     const file = this.#files.get(ownerKey(owner));
-    return file !== undefined && (this.#open.get(file)?.holds ?? 0) > 0;
+    return file !== undefined && (OPEN.has(file) || CLOSING.has(file));
   }
 
   /** The root session's seat, opened where it is not open, held until the answer's `release`. */
   async hold(owner: SeatOwner, settings: SeatSettings): Promise<HeldSeat> {
     this.latest = settings;
-    const file = await this.#port.file(owner);
+    const readOnly = this.#port.readOnly === true;
+    const file = realFile(await this.#port.file(owner), !readOnly);
     this.#files.set(ownerKey(owner), file);
-    let open = this.#open.get(file);
+    this.#mine.add(file);
+    let open = OPEN.get(file);
     if (open === undefined) {
-      const seat = Seat.open({
+      await CLOSING.get(file);
+      open = OPEN.get(file);
+    }
+    if (open === undefined) {
+      const opening: Open = { seat: Promise.resolve(undefined as never), holds: 0, timer: undefined };
+      opening.seat = Seat.open({
         file,
         restartLimit: settings.restartLimit ?? Number.POSITIVE_INFINITY,
         progressMs: settings.progressMs,
         persistWithinMs: settings.persistWithinMs,
+        synchronous: settings.synchronous,
         ...(settings.pageBytes !== undefined ? { pageBytes: settings.pageBytes } : {}),
-        report: (report) => this.#log.warn("pi durable reported a failure in a session's database.", { file, kind: report.kind, error: report.error instanceof Error ? report.error.message : String(report.error) }),
+        ...(settings.busyTimeout !== undefined ? { busyTimeoutMs: settings.busyTimeout } : {}),
+        ...(settings.checkpointPages !== undefined ? { checkpointPages: settings.checkpointPages } : {}),
+        ...(readOnly ? { readOnly: true } : {}),
+        takenUp: (kind) => settings.resumeJobs && kind === "rph.job",
+        ended: (conversation, kind) => this.#log.warn("A run a restart cut off was ended when its database was opened again: nothing takes it up after a restart.", { file, conversation, ...(kind !== undefined ? { owner: kind } : {}) }),
+        report: (report) => {
+          this.#log.warn("pi durable reported a failure in a session's database.", { file, kind: report.kind, error: report.error instanceof Error ? report.error.message : String(report.error) });
+          // Its storage failed: pi durable closed it. It is let go now, so the next hold opens the database again.
+          if (report.kind === "storage_failed") this.#drop(file, opening);
+        },
       });
-      open = { seat, holds: 0, timer: undefined };
-      this.#open.set(file, open);
-      seat.catch(() => this.#open.delete(file));
+      open = opening;
+      OPEN.set(file, open);
+      open.seat.catch(() => {
+        if (OPEN.get(file) === opening) OPEN.delete(file);
+      });
     }
     const held = open;
     clearTimeout(held.timer);
     held.timer = undefined;
     held.holds += 1;
-    const seat = await held.seat;
+    let seat: Seat;
+    try {
+      seat = await held.seat;
+    } catch (error) {
+      held.holds -= 1;
+      throw error;
+    }
     let released = false;
     return {
       seat,
@@ -89,33 +149,48 @@ export class Seats {
         if (released) return;
         released = true;
         held.holds -= 1;
-        if (held.holds > 0) return;
+        if (held.holds > 0 || OPEN.get(file) !== held) return;
         // Nothing works on it now: the loops of the work that ended are let go, and the seat is closed once it has stayed idle.
         seat.forget();
         if (settings.idle === undefined) return;
         held.timer = setTimeout(() => {
-          if (held.holds > 0 || this.#open.get(file) !== held) return;
-          this.#open.delete(file);
-          for (const [key, one] of this.#files) if (one === file) this.#files.delete(key);
-          void seat.close().catch((error: unknown) => this.#log.error("A session's database could not be closed.", { file, error: error instanceof Error ? error.message : String(error) }));
+          if (held.holds > 0 || OPEN.get(file) !== held) return;
+          this.#drop(file, held);
         }, settings.idle);
         held.timer.unref?.();
       },
     };
   }
 
-  /** How many seats are open now. */
-  get size(): number {
-    return this.#open.size;
+  /** Lets a seat go and closes it: the next hold of its file opens the database again, once this close is done. */
+  #drop(file: string, open: Open): void {
+    if (OPEN.get(file) !== open) return;
+    OPEN.delete(file);
+    clearTimeout(open.timer);
+    const closed = open.seat
+      .then((seat) => seat.close())
+      .catch((error: unknown) => this.#log.error("A session's database could not be closed.", { file, error: error instanceof Error ? error.message : String(error) }))
+      .finally(() => {
+        if (CLOSING.get(file) === closed) CLOSING.delete(file);
+      });
+    CLOSING.set(file, closed);
   }
 
-  /** Closes every seat, held or not: the harness is closing. */
+  /** How many seats this harness has open now. */
+  get size(): number {
+    let size = 0;
+    for (const file of this.#mine) if (OPEN.has(file)) size += 1;
+    return size;
+  }
+
+  /** The harness is closing: every seat it opened or held that nothing holds now is closed, and waited for. */
   async close(): Promise<void> {
-    const open = [...this.#open.values()];
-    this.#open.clear();
+    for (const file of this.#mine) {
+      const open = OPEN.get(file);
+      if (open !== undefined && open.holds === 0) this.#drop(file, open);
+    }
+    await Promise.allSettled([...this.#mine].map((file) => CLOSING.get(file)));
     this.#files.clear();
-    for (const one of open) clearTimeout(one.timer);
-    await Promise.allSettled(open.map(async (one) => (await one.seat).close()));
   }
 }
 

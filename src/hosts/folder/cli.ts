@@ -461,7 +461,9 @@ async function run(argv: readonly string[]): Promise<number> {
   }
   await mkdir(join(dir, "files", "chats", character, chat), { recursive: true });
   const manifest = flags.get("manifest");
-  const host = await createFolderHost({ dir, user, ...(manifest !== undefined ? { manifest } : {}) });
+  // A command that only looks opens every session's database to read alone: beside a running app it is refused there (`seat_held`) rather than taking the app's work over, and it writes nothing.
+  const looks = (command === "sessions" && (args[0] ?? "list") === "list") || command === "waiting" || command === "connections";
+  const host = await createFolderHost({ dir, user, ...(manifest !== undefined ? { manifest } : {}), ...(looks ? { durable: "read" as const } : {}) });
   const p = new Played(dir, user, chat, character, host, flags);
   let interrupts = 0;
   process.on("SIGINT", () => {
@@ -472,7 +474,7 @@ async function run(argv: readonly string[]): Promise<number> {
   // A turn that keeps no reply ends the command with 1.
   let code = 0;
   try {
-    await p.markInterrupted();
+    if (!looks) await p.markInterrupted();
     switch (command) {
       case "say": {
         const text = args.join(" ").trim();

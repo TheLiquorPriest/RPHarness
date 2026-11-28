@@ -64,7 +64,7 @@ test("an earlier build's open session plays its next turns on the seat, its file
   }
 });
 
-test("a session begun on the seat lives in its database alone, live while a turn works on it; the chat's next session lists it and finds its words with archive_search", async () => {
+test("a session begun on the seat lives in its database alone, live while its database is open, a turn working on it or not, and not once it has closed; the chat's next session lists it and finds its words with archive_search", async () => {
   // What the Sessions page would show of the first session while its turn's model is asked.
   let during: unknown;
   const s: Stage = (open = await stage({
@@ -88,10 +88,14 @@ test("a session begun on the seat lives in its database alone, live while a turn
   const listed = (await s.harness.sessions.list(USER, CHAT)).sessions;
   expect(listed.map((one) => one.id).sort()).toEqual(["s1", "s2"]);
   expect(during).toBe(true);
-  expect(listed.map((one) => one.live)).toEqual([undefined, undefined]);
+  // Their databases are open still, waiting out durable.idleSeconds: a prune must leave their folders.
+  expect(listed.map((one) => one.live)).toEqual([true, true]);
   const answered = JSON.stringify(s.model.requests[2]!.messages);
   expect(answered).toContain("sessions/s1/s1.jsonl#");
   expect(answered).toContain("The causeway floods at dusk.");
+  // Once the harness has closed them, they are live no more.
+  await s.restart(true);
+  expect((await s.harness.sessions.list(USER, CHAT)).sessions.map((one) => one.live)).toEqual([undefined, undefined]);
 });
 
 test("a look at a session never played makes nothing: get, list and live ask the host for no database, and no file or folder is there after", async () => {

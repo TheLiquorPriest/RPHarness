@@ -262,18 +262,27 @@ A header and a body, the text the rule puts in front of an agent. `.rules/exampl
   - `question:` a yes-or-no question put to a judging model about `scope:` (`text`, `thinking`,
     `reply`), with `judge:` (a connection) and `interrupt: always` (the agent waits for the answer).
     The judging model's prompt is `.prompts/judge.md`.
-  - `at:` a moment, `turn-start`, `run-end`, `before-compaction` or `after-message` (after each message
-    of an agent that made tool calls, its text going in with the agent's next call: `fact: limits.left
-    <= 2` warns of the last rounds as they come), with or without `fact:` (a test of a named fact) or
-    `command:` (a command of yours asked yes or no, once the host switches it on).
+  - `at:` a moment, `turn-start`, `run-start` (each run of an agent it names: the lead, a sub-agent, a
+    piece of `task`, a job's agent, the writer; its text goes in with the agent's first call, after
+    what starts it, so the opening a provider's cache holds is untouched), `run-end`,
+    `before-compaction` or `after-message` (after each message of an agent that made tool calls, its
+    text going in with the agent's next call: `fact: limits.left <= 2` warns of the last rounds as
+    they come), with or without `fact:` (a test of a named fact) or `command:` (a command of yours
+    asked yes or no, once the host switches it on).
   - `every:` a number of turns, with or without `fact:`.
 - `repeat:` `once per turn` (left out), `once per session`, `after N turns`, `always`.
+- `skills:` skills by name (`skills: [combat]`): whenever the rule gives its text, its body (which may
+  be empty) is followed by each skill's whole text, laid out by `.prompts/skills.md`'s `loaded`
+  block, whatever mode the skill has for the agent. It works with every trigger: an always-on rule
+  with `skills:` is another way to say `always`, and `at: run-start` with a `fact:` puts a skill that
+  is `when` before an agent while the fact holds.
 
 A rule of a moment or of `every:` speaks to the agent whose moment it is, and not to an agent started
 by one of its own definition: a fork of it, or an instance it handed a piece of its work with `task`
 or `delegate`. Such an agent is its caller's work, so a reminder of what the caller owes fires for
-the caller, at the caller's moments. A rule that watches what is written, or what a tool is asked or
-answers, holds for every agent its `agents:` names, those among them.
+the caller, at the caller's moments. `run-start` is the one moment such an agent has of its own: every
+run starts. A rule that watches what is written, or what a tool is asked or answers, holds for every
+agent its `agents:` names, those among them.
 
 The facts a rule can test are RPH's own and the host's; the host's Rules page lists them. A rule's
 text shows a fact by its name (its count), `names`, a group under `by` and the fields the fact

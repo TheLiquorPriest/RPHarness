@@ -361,7 +361,7 @@ export interface FileChange {
 // ---------------------------------------------------------------- rules
 
 /** The header fields of a rule. Anything else in its header is reported. */
-export const RULE_FIELDS = ["description", "title", "agents", "needs", "turns", "condition", "case", "scope", "question", "judge", "at", "fact", "command", "every", "repeat", "interrupt", "hold"] as const;
+export const RULE_FIELDS = ["description", "title", "agents", "needs", "turns", "condition", "case", "scope", "question", "judge", "at", "fact", "command", "every", "repeat", "interrupt", "hold", "skills"] as const;
 
 // ---------------------------------------------------------------- facts
 
@@ -513,6 +513,8 @@ export interface RuleRun {
   readonly runEnd: RunEndRules;
   /** Rules `at: after-message` whose fact holds, for any agent: after each of its messages that made tool calls, before its next call, which their texts go in with. */
   readonly afterMessage: RunEndRules;
+  /** Rules `at: run-start` whose fact holds, for every run of an agent they name, instances of its caller's definition too (a piece of `task`): their texts go in with its first call, after what starts it. */
+  readonly runStart: RunEndRules;
   /** Before a tool runs: rules on its arguments. */
   toolCall(agent: AgentRef, call: ToolCallSeen): Promise<ToolCallFired>;
   /** After a tool ran: rules on its result; their texts are added to it. */

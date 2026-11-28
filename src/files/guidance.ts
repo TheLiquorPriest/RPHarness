@@ -16,7 +16,7 @@ import { type McpRead, parseMcp } from "./mcp";
 import { mergedLines, parsePart } from "./parts";
 import type { ReadRule, Rule } from "./rules";
 import { parseRule } from "./rules";
-import { parseSkill } from "./skills";
+import { parseSkill, skillsText, withSkills } from "./skills";
 import { holdsNothing } from "./stack";
 import type { FileRef, InstructionsList, Listing } from "./tree";
 import { itemKey, LEVEL_ORDER, stoppedWhy, Tree, writtenKey } from "./tree";
@@ -581,7 +581,7 @@ class TreeGuidance implements Guidance {
         level: state.found.ref.level,
         ...(state.found.file !== undefined ? { hash: state.found.file.hash } : {}),
         replaces: state.found.replaces,
-        ...(state.inForce && rule !== undefined ? { text: rule.text.text } : { left: state.why ?? "broken" }),
+        ...(state.inForce && rule !== undefined ? { text: withSkills(rule.text.text, await skillsText(this, rule.skills)) } : { left: state.why ?? "broken" }),
         ...(these !== undefined ? { situations: these } : {}),
       });
     }
@@ -758,7 +758,8 @@ class TreeGuidance implements Guidance {
   /**
    * The triggered rules in force (`always` rules are the stack's), as this read found the files. A
    * definition's own rule (`<rules>/<definition>/<name>.md`) is for it alone, under the rule's name;
-   * the rule of that name is then not for that definition, where its own is not switched off.
+   * the rule of that name is then not for that definition, where its own is not switched off. Each
+   * comes with the whole text of the skills it names, as they stand now.
    */
   async #triggered(): Promise<Rule[]> {
     const states = await this.#ruleStates();
@@ -767,7 +768,7 @@ class TreeGuidance implements Guidance {
       const of = listedOf(name);
       if (of.definition !== undefined && !s.found.off) own.set(of.name, [...(own.get(of.name) ?? []), of.definition]);
     }
-    return [...states].flatMap(([name, s]) => {
+    const rules = [...states].flatMap(([name, s]) => {
       const rule = s.found.item?.rule;
       if (!s.inForce || rule === undefined || rule.when.trigger === "always") return [];
       const of = listedOf(name);
@@ -775,6 +776,13 @@ class TreeGuidance implements Guidance {
       const except = own.get(name);
       return [except !== undefined ? { ...rule, except } : rule];
     });
+    return Promise.all(rules.map((rule) => this.#withSkills(rule)));
+  }
+
+  /** A rule with the whole text of the skills it names, as they stand now; as it is where it names none, or none of them is in force. */
+  async #withSkills(rule: Rule): Promise<Rule> {
+    const loaded = await skillsText(this, rule.skills);
+    return loaded === "" ? rule : { ...rule, loaded };
   }
 
   async ruleRun(options: RuleRunOptions): Promise<RuleRun> {

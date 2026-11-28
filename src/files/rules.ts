@@ -6,7 +6,8 @@
 // well as `a testament to`; left out, it counts). A rule that cannot be read whole is broken and is
 // not in force: guessing at half of one would put words in front of an agent that the user did not
 // ask for. A pattern is refused only when it cannot be parsed (R-55): one that could take long runs
-// where it can be stopped (pattern.ts), under the user's `rules.patternMs`.
+// where it can be stopped (pattern.ts), under the user's `rules.patternMs`. Either kind may name
+// skills (`skills:`), whose whole texts follow its own wherever it is given.
 
 import type { FileText, RuleTrigger } from "../contract/index";
 import type { Problem, Replaced, Template } from "./api";
@@ -27,12 +28,13 @@ export type RuleScope = { watch: "text" | "thinking" | "reply" } | { watch: "arg
 export type Repeat = { per: "turn" } | { per: "session" } | { per: "always" } | { per: "turns"; turns: number };
 
 /**
- * The moments `at:` can name: a turn's start, a run's end, before a compaction, and after each
- * message of an agent that goes on (it made tool calls), before its next call, so that a fact such as
+ * The moments `at:` can name: a turn's start; the start of each run of an agent, its text going in
+ * with the first call after what starts it; a run's end; before a compaction; and after each message
+ * of an agent that goes on (it made tool calls), before its next call, so that a fact such as
  * `limits.left` reaches the agent at its threshold (PlanHarnessCore-14 item 8).
  */
-export type RuleMomentName = "turn-start" | "run-end" | "before-compaction" | "after-message";
-const MOMENTS: readonly RuleMomentName[] = ["turn-start", "run-end", "before-compaction", "after-message"];
+export type RuleMomentName = "turn-start" | "run-start" | "run-end" | "before-compaction" | "after-message";
+const MOMENTS: readonly RuleMomentName[] = ["turn-start", "run-start", "run-end", "before-compaction", "after-message"];
 
 /** What makes a rule fire. */
 export type RuleWhen =
@@ -62,6 +64,10 @@ export interface Rule {
   repeat: Repeat;
   /** Its body, a template filled from the facts' fields and, for a pattern, `matched` and `tool`. */
   text: Template;
+  /** The skills its text is followed by, each whole (`skills:`), by name; empty where it names none. */
+  skills: string[];
+  /** Those skills' whole texts as the guidance read them with the rule, laid out by the skills part: what follows its body whenever it is given. Absent where it names none, or none is in force. */
+  loaded?: string;
   path: string;
   level: FileText["level"];
   hash: string;
@@ -226,12 +232,16 @@ export function parseRule(file: FileText, name: string, replaces: Replaced[]): R
   if (turns === undefined) fail("turns", "`turns:` names the kinds of turn an always-on rule is for: `turns: [swipe, regenerate]`.");
   else if (turns.length > 0 && trigger !== undefined) problem("turns", "`turns:` is for always-on rules, and is not read on a rule that fires.");
 
+  // Each skill named is given whole after the body, whenever the rule is.
+  const skills = nameList(h.skills);
+  if (skills === undefined) fail("skills", "`skills:` names the skills whose whole text follows the rule's own, by their names: `skills: [combat]`.");
+
   const repeat = parseRepeat(h.repeat);
   if (repeat === undefined) fail("repeat", `${REPEAT_FORM}.`);
 
   const text = parseTemplate(split.body, { ...at, firstLine: split.bodyLine });
   read.problems.push(...text.problems);
-  if (broken || text.template === undefined || agents === undefined || needs === undefined || repeat === undefined) return read;
+  if (broken || text.template === undefined || agents === undefined || needs === undefined || repeat === undefined || skills === undefined) return read;
   read.rule = {
     name,
     description: read.description,
@@ -242,6 +252,7 @@ export function parseRule(file: FileText, name: string, replaces: Replaced[]): R
     when,
     repeat,
     text: text.template,
+    skills,
     path: file.path,
     level: file.level,
     hash: file.hash,

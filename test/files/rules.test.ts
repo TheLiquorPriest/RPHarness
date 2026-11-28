@@ -13,6 +13,8 @@ import { createFacts, loadGuidance } from "../../src/files/index";
 import { parseRule } from "../../src/files/rules";
 import type { Bench } from "./support";
 import { author, bench, drafted, draftedFile, gm, PLAN_FACTS, scope } from "./support";
+import { join } from "node:path";
+import { SHIPPED_GUIDANCE } from "../../src/harness/shipped";
 
 let b: Bench | undefined;
 afterEach(async () => {
@@ -380,5 +382,26 @@ describe("when a run begins", () => {
       ["rules/typo.md", 9, "The text shows {{what}} inside the list {{#asked.held}}, and neither an item of it nor any fact gives it, so it stays empty. asked does not say what an item of `held` carries: its definition names each as a field `held.<name>`."],
     ]);
     expect((await r.runEnd.due({ agent: author, call: 1 })).find((f) => f.firing.rule === "held")?.text).toBe("Waiting: Wren Hale.\n- Wren Hale: 3, 2 turn(s) ago; The harbour.\n");
+  });
+});
+
+describe("a rule's skills", () => {
+  const TIDES = "---\nname: fixture-tides\ndescription: Fixture - load it when the tide matters.\n---\nFixture body of fixture-tides.\n";
+  const LAID = "## The skill fixture-tides\n\nFixture body of fixture-tides.";
+
+  test("an always-on rule's skills follow its body in the stack of the agents it names, a moment's follow its text whenever it fires, and `skills:` that is no list of names leaves the rule out of force with a problem", async () => {
+    const skillsPart = await Bun.file(join(SHIPPED_GUIDANCE, ".prompts", "skills.md")).text();
+    const always = "---\ndescription: Fixture - the tides for the GM.\nagents: [gm]\nskills: [fixture-tides, fixture-none]\n---\nFixture rule: the tide is on.\n";
+    const atEnd = "---\ndescription: Fixture - the tides at the GM's end.\nagents: [gm]\nat: run-end\nskills: [fixture-tides]\n---\n";
+    const broken = "---\ndescription: Fixture - skills as a number.\nagents: [gm]\nat: run-end\nskills: 5\n---\nFixture rule: never given.\n";
+    const definition = "---\nname: gm\ndescription: Fixture GM.\nreads: [rules]\n---\nFixture gm.\n";
+    b = await bench({ shipped: { ".prompts/skills.md": skillsPart }, chat: { "agents/gm.md": definition, "skills/fixture-tides/SKILL.md": TIDES, "rules/tides-always.md": always, "rules/tides-end.md": atEnd, "rules/tides-broken.md": broken } });
+    const g = loadGuidance(b.host.files, scope);
+
+    // A skill no level has is passed over; the body stays as written, the skill after it.
+    expect((await g.stack("gm")).entries.find((entry) => entry.part === "rules/tides-always")?.text).toBe(`Fixture rule: the tide is on.\n\n${LAID}`);
+    // With an empty body, the skill is the whole text.
+    expect((await (await run()).runEnd.due({ agent: gm, call: 1 })).map((fired) => [fired.firing.rule, fired.text])).toEqual([["tides-end", LAID]]);
+    expect(await g.problems()).toContainEqual(expect.objectContaining({ path: "rules/tides-broken.md", message: "`skills:` names the skills whose whole text follows the rule's own, by their names: `skills: [combat]`." }));
   });
 });

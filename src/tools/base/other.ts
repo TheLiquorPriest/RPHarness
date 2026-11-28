@@ -9,20 +9,12 @@
 import type { Suggestion } from "../../contract";
 import type { Guidance, SkillMode } from "../../files/api";
 import { skillStanding } from "../../files/definitions";
+import { skillsLaidOut, skillsWhole } from "../../files/skills";
 import { answer, argumentsOf, fieldsOf, type OwnTool, text } from "../kit";
 import { type BaseToolsDeps, inChat, noticesOf, textsOf, wordsOf } from "./deps";
 
 /** The tool that gives a skill's text by its name. */
 export const SKILL_LOAD = "skill_load";
-
-/** The part that lists the skills in force and lays out a skill's whole text (`.prompts/skills.md`). */
-export const SKILLS_PART = "skills";
-
-/** Each of the skills named that is in force, by its name, with its whole text: what the skills part's `loaded` block lays out. */
-async function loadedOf(guidance: Pick<Guidance, "skill">, names: readonly string[]): Promise<{ name: string; body: string }[]> {
-  const skills = await Promise.all(names.map((name) => guidance.skill(name)));
-  return skills.flatMap((skill) => (skill === undefined ? [] : [{ name: skill.name, body: skill.body.trim() }]));
-}
 
 /**
  * The skills in force as they stand before an agent (`standing`), laid out by the skills part: each
@@ -33,13 +25,11 @@ async function loadedOf(guidance: Pick<Guidance, "skill">, names: readonly strin
  * or when the part is not a template.
  */
 export async function skillsIndex(guidance: Pick<Guidance, "part" | "skills" | "skill">, canLoad: boolean, standing: (skill: string) => SkillMode): Promise<string> {
-  const [part, skills] = await Promise.all([guidance.part(SKILLS_PART), guidance.skills()]);
-  if (part?.format !== "template" || skills.length === 0) return "";
+  const skills = await guidance.skills();
   const listed = canLoad ? skills.filter((skill) => standing(skill.name) === "listed") : [];
-  const loaded = await loadedOf(guidance, skills.flatMap((skill) => (standing(skill.name) === "always" ? [skill.name] : [])));
+  const loaded = await skillsWhole(guidance, skills.flatMap((skill) => (standing(skill.name) === "always" ? [skill.name] : [])));
   if (listed.length === 0 && loaded.length === 0) return "";
-  // With nothing listed, the loaded block's opening blank line has nothing to stand after.
-  return part.render({ ...(listed.length > 0 ? { listed: true, skills: listed.map(({ name, description }) => ({ name, description })) } : {}), ...(loaded.length > 0 ? { loaded } : {}) }).text.replace(/^\n+/, "");
+  return skillsLaidOut(guidance, { ...(listed.length > 0 ? { listed: true as const, skills: listed.map(({ name, description }) => ({ name, description })) } : {}), ...(loaded.length > 0 ? { loaded } : {}) });
 }
 
 export function skillLoad(deps: BaseToolsDeps): OwnTool {

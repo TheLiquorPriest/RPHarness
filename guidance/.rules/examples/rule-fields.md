@@ -19,11 +19,13 @@ interrupt: always
 hold: false
 # How often it may fire. `once per turn` when left out, or `once per session`, `after 6 turns`, or `always`.
 repeat: once per turn
+# Skills by name whose whole text follows the rule's own whenever it is given, laid out by the skills part; the body may then be empty. With any trigger, or none. None when left out.
+# skills: [combat]
 # TRIGGER, a question, in place of `condition`. Asked yes or no of a judging model about what `scope` names; the rule fires on yes.
 # question: Does the reply speak for the player's character?
 # Goes with `question`. The name of the connection the judging model runs on; left out, the agent's own.
 # judge: cheap
-# TRIGGER, a moment, in place of `condition`. `turn-start`, `run-end`, `before-compaction`, or `after-message`: after each message of the agent that made tool calls, the rule's text going in with its next call.
+# TRIGGER, a moment, in place of `condition`. `turn-start`; `run-start`, the start of each run of an agent it names (a sub-agent, a piece of `task`, a job's agent and the writer as well as the lead), the rule's text going in with its first call; `run-end`, `before-compaction`, or `after-message`: after each message of the agent that made tool calls, the rule's text going in with its next call.
 # at: run-end
 # Goes with `at` or `every`. A fact of the turn and a test of it, such as `todo.open > 0` or `limits.left <= 2`: the rule fires only while it holds.
 # fact: todo.open > 0

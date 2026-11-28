@@ -137,6 +137,8 @@ export interface RunnerOptions {
   runEnd?: RunEndRules;
   /** The rules `at: after-message`, asked after each message that made tool calls: their texts go in with the next call. */
   afterMessage?: RunEndRules;
+  /** The rules `at: run-start`, asked as a stretch of work starts from a brief or its first messages: their texts go in with its first call, after what starts it, so the opening the cache holds is as it was. */
+  runStart?: RunEndRules;
   /** The `question:` rules, put to a judging model about each message it finishes. */
   questions?: QuestionRules;
   /** What is asked around each of its tool calls: permissions, rules, the bound on what the model reads. None: each call simply runs. */
@@ -491,13 +493,13 @@ export class AgentRunner {
         first = () => this.#pi.continue();
       } else {
         const message = this.#message([input.message], "brief");
-        first = () => this.#pi.prompt(message);
+        first = () => this.#open(stint, [message]);
       }
     } else if ("resume" in input) {
       first = () => this.#pi.continue();
     } else {
       if (this.#asked !== undefined) throw new Error(`Agent ${this.agent.id} is waiting for the answer to its question; continue it with a message.`);
-      first = () => this.#pi.prompt(input.messages);
+      first = () => this.#open(stint, input.messages);
     }
     this.#asked = undefined;
     // Its own limits count per stretch of work, the run's over all of them (§13.4): a sub-agent continued has its own calls again.
@@ -574,6 +576,14 @@ export class AgentRunner {
     }
     void this.#drive(stint, first);
     return { done: promise, stop: () => this.#halt(stint, { status: "stopped" }) };
+  }
+
+  /** A stretch's first call: what starts it, then the text of each rule due at a run's start (`at: run-start`), each as a rule's message. */
+  async #open(stint: Stint, messages: AgentMessage[]): Promise<void> {
+    const due = (await this.#o.runStart?.due({ agent: this.agent, call: this.#calls })) ?? [];
+    if (stint.halt !== undefined) return;
+    for (const fired of due) this.#emit(stint, { kind: "rule_fired", firing: { ...fired.firing, agent: this.agent, action: "remind" } });
+    await this.#pi.prompt([...messages, ...due.map((fired) => this.#message([fired.text], "rule"))]);
   }
 
   /** A fresh count of its own limits, counted into the run's budget too. */

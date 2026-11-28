@@ -2,9 +2,11 @@
 // (`SqliteDatabase`), which pi durable's `SqliteStorage` is built over, kept as chord's own Node
 // adapter keeps it: one connection, every operation in call order behind one queue, a transaction
 // holding the queue until it settles, prepared statements cached by their text, WAL with
-// `synchronous = NORMAL`, and a checkpoint of the WAL into the file at close.
+// `synchronous = NORMAL`, and a checkpoint of the WAL into the file at close. A database made now
+// is given its page size before anything is written to it, WAL included: SQLite fixes the size
+// with the first page it writes, and a database that is there keeps its own.
 import { Database, type Statement } from "bun:sqlite";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { SqliteDatabase, SqliteExecutor, SqliteValue } from "@earendil-works/pi-durable/storage/sqlite";
 
@@ -141,10 +143,12 @@ class BunSqliteDatabase extends Executor implements SqliteDatabase {
   }
 }
 
-/** Opens (and makes, with its folder) the database at `path`, as pi durable's storage takes one. */
-export function openBunSqlite(path: string): SqliteDatabase {
+/** Opens (and makes, with its folder) the database at `path`, as pi durable's storage takes one; one made now has pages of `pageBytes`, where given. */
+export function openBunSqlite(path: string, pageBytes?: number): SqliteDatabase {
   mkdirSync(dirname(path), { recursive: true });
+  const made = !existsSync(path);
   const db = new Database(path, { create: true });
+  if (made && pageBytes !== undefined) db.exec(`PRAGMA page_size = ${Math.trunc(pageBytes)}`);
   db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
   db.exec("PRAGMA journal_mode = WAL");
   db.exec("PRAGMA synchronous = NORMAL");

@@ -5,4 +5,5 @@ export const DURABLE_WORDS = {
   "durable.resumeTurns": { name: "Turns go on after a restart", about: "Whether a turn at work when RPH stopped goes on when RPH starts again. Off, the turn ends as interrupted, as before." },
   "durable.progressMs": { name: "Pace of what is stored as it comes", about: "Milliseconds between two stored pieces of an answer being written, or of a tool's output, as they come." },
   "durable.persistWithinMs": { name: "Longest an answer waits to be stored", about: "Milliseconds a piece of an answer being written may wait in memory before it is stored: about this much of an answer is what a crash may lose." },
+  "durable.pageBytes": { name: "Page size of a new session's database", about: "Bytes in each page of a session's database, set when the database is made; one made before keeps its own. A smaller page keeps a database that holds little small: every job has one of its own. SQLite takes a power of two from 512 to 65536." },
 };

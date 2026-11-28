@@ -14,6 +14,8 @@ export interface SeatSettings {
   restartLimit?: number;
   progressMs: number;
   persistWithinMs: number;
+  /** The page size of a database made now; absent: SQLite's own. */
+  pageBytes?: number;
 }
 
 /** A root session: whose, in which chat, and which. */
@@ -64,6 +66,7 @@ export class Seats {
         restartLimit: settings.restartLimit ?? Number.POSITIVE_INFINITY,
         progressMs: settings.progressMs,
         persistWithinMs: settings.persistWithinMs,
+        ...(settings.pageBytes !== undefined ? { pageBytes: settings.pageBytes } : {}),
         report: (report) => this.#log.warn("pi durable reported a failure in a session's database.", { file, kind: report.kind, error: report.error instanceof Error ? report.error.message : String(report.error) }),
       });
       open = { seat, holds: 0, timer: undefined };

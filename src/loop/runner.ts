@@ -562,6 +562,8 @@ export class AgentRunner {
       ...(purpose !== undefined ? { for: purpose } : {}),
       ...(options.sent !== undefined ? { sent: options.sent } : {}),
       api: model.api,
+      // Its work goes on where its database kept it, after RPH started again (build 2).
+      ...("resume" in input ? { resumed: true as const } : {}),
     });
     const time = this.#o.limits?.time;
     if (time !== undefined) {

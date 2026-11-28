@@ -22,6 +22,8 @@ export const DURABLE = worded(
     progress: { key: "durable.progressMs", takes: { type: "whole", least: 0 }, default: 100, perConnection: false, levels: PROCESS, at: "durable.progressMs" },
     // pi durable's own: about this much of an answer is what a crash may lose.
     persistWithin: { key: "durable.persistWithinMs", takes: { type: "whole", least: 0 }, default: 1000, perConnection: false, levels: PROCESS, at: "durable.persistWithinMs" },
+    // A small page keeps a new database small: an empty one is about 34 KB at 1 KB a page, 120 KB at SQLite's 4 KB, and every job has one. SQLite takes powers of two from 512 to 65536.
+    pageBytes: { key: "durable.pageBytes", takes: { type: "whole", least: 512, most: 65536 }, default: 1024, perConnection: false, levels: PROCESS, at: "durable.pageBytes" },
   },
   DURABLE_WORDS,
 );

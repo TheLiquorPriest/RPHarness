@@ -33,6 +33,8 @@ export interface SeatOptions {
   progressMs: number;
   /** How long such pieces may wait in memory before they are stored (`durable.persistWithinMs`): what a crash may lose of an answer. */
   persistWithinMs: number;
+  /** The page size a database made now is given (`durable.pageBytes`); none: SQLite's own. One that is there keeps its own. */
+  pageBytes?: number;
   /** Failures pi durable reports that fail no call of RPH's: a hook that threw, a task that faulted, the storage failing. */
   report(report: Report): void;
 }
@@ -121,7 +123,7 @@ export class Seat {
 
   /** Opens the root session's database, made where there is none. Nothing runs until an agent's work asks for it (`run`). */
   static async open(options: SeatOptions): Promise<Seat> {
-    const storage = await SqliteStorage.open(openBunSqlite(options.file));
+    const storage = await SqliteStorage.open(openBunSqlite(options.file, options.pageBytes));
     const registry = createRegistry();
     const holder: { stream?: (options: SimpleStreamOptions | undefined) => AssistantMessageEventStream } = {};
     const models = createModels();

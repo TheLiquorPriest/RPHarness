@@ -8,13 +8,14 @@
 
 import type { Environment, FilesPort, FileText, JsonObject, JsonValue, Log, PartFileKind, PartsApi, RunScope, Scope, StorePort } from "../contract/index";
 import { textHash } from "../prompt/text";
+import { keySegment } from "../keys";
 import type { Fields, GuidanceOptions, PartKind, PromptPart, Template } from "./api";
 import { loadGuidance } from "./guidance";
 import { parsePart } from "./parts";
 
-/** The store's key of a part's last fields in a chat, or, for a job of no chat, the user's own. */
+/** The store's key of a part's last fields in a chat, or, for a job of no chat, the user's own: the part's name a key segment for each of its pieces (`keySegment`). */
 function fieldsKey(chat: string | undefined, kind: PartKind, name: string): string {
-  return `parts/fields/${chat === undefined ? "user" : textHash(chat)}/${kind}/${name}`;
+  return `parts/fields/${chat === undefined ? "user" : textHash(chat)}/${kind}/${name.split("/").map((piece) => keySegment(piece)).join("/")}`;
 }
 
 const KIND: Record<"prompt" | "tool", PartKind> = { prompt: "prompts", tool: "tools" };

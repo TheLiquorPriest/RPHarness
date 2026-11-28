@@ -23,6 +23,7 @@ import type { AgentOperation, AgentRef, Clock, FilesPort, JsonObject, JsonValue,
 import { addUsage, emptyUsage } from "../loop/budget";
 import { readSettingsOf } from "./settings";
 import { USAGE } from "./settings/usage";
+import { keySegment } from "../keys";
 
 /** One hour, the span of one stored document of spend: a stored form, not a setting. */
 const HOUR_MS = 3_600_000;
@@ -31,6 +32,10 @@ const DAY_MS = 24 * HOUR_MS;
 
 const HOURS = "usage/hours/";
 const RUNS = "usage/runs/";
+/** A finished run's key: its id a key segment (`keySegment`), so a host's run ids of any shape are kept. */
+function runKey(run: string): string {
+  return `${RUNS}${keySegment(run)}`;
+}
 /** The user's finished runs whose usage is kept, oldest first. */
 const KEPT = "usage/kept";
 /** The older records, one per calendar day: every agent's usage, and the jobs' counts with their tokens. */
@@ -333,7 +338,7 @@ export class UsageBook implements UsageApi {
   async run(user: string, run: string): Promise<RunUsage | undefined> {
     const book = this.#runs.get(run);
     if (book !== undefined) return book.user === user ? runUsage(book) : undefined;
-    return runUsageOf(await this.#d.store.get({ user }, `${RUNS}${run}`), run);
+    return runUsageOf(await this.#d.store.get({ user }, runKey(run)), run);
   }
 
   /** What the user's agents spent over the last 24 hours; with `"jobs"`, his jobs' agents' alone. */
@@ -479,7 +484,7 @@ export class UsageBook implements UsageApi {
   async #keepRun(user: string, book: RunBook): Promise<void> {
     const { store, files, log } = this.#d;
     const settings = await readSettingsOf([USAGE] as const, { layers: () => files.layers({ user }) }, files, { user }, log);
-    await store.set({ user }, `${RUNS}${book.run}`, runUsage(book) as unknown as JsonObject);
+    await store.set({ user }, runKey(book.run), runUsage(book) as unknown as JsonObject);
     const gone: string[] = [];
     await store.update({ user }, KEPT, (current) => {
       const kept = (Array.isArray(current) ? current : []).filter((run): run is string => typeof run === "string" && run !== book.run);
@@ -487,7 +492,7 @@ export class UsageBook implements UsageApi {
       gone.push(...kept.splice(0, Math.max(0, kept.length - settings.usage.keptRuns)));
       return kept;
     });
-    await Promise.all(gone.map((run) => store.delete({ user }, `${RUNS}${run}`)));
+    await Promise.all(gone.map((run) => store.delete({ user }, runKey(run))));
   }
 
   #pend(work: Promise<unknown>, message: string, fields: Record<string, JsonValue>): void {

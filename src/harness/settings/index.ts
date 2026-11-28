@@ -62,7 +62,7 @@ export const SETTINGS: readonly ListedSetting[] = listOf(GROUPS);
 // ---------------------------------------------------------------- what the settings read as
 
 /** What a level may set that a setting takes, by what it takes, as it is read. */
-type TakenBy<T extends SettingTakes> = T extends { type: "whole" | "number" } ? number : T extends { type: "oneOf"; values: readonly (infer V)[] } ? V : T extends { type: "yesNo" } ? boolean : T extends { type: "text" } ? string : readonly string[];
+type TakenBy<T extends SettingTakes> = T extends { type: "whole" | "number" } ? number : T extends { type: "oneOf"; values: readonly (infer V)[] } ? V : T extends { type: "yesNo" } ? boolean : T extends { type: "text" } ? string : T extends { type: "choices"; values: readonly (infer V)[] } ? Readonly<Record<string, V>> : readonly string[];
 
 /** A value a level may set that the setting takes: `~` too, where it takes that. */
 type Taken<D extends SettingEntry> = TakenBy<D["takes"]> | (D extends { readonly orNone: true } ? null : never);
@@ -301,7 +301,7 @@ export class SettingsRead {
       this.#pass(key, "A setting has a value it does not take; its default holds.", fields);
       return undefined;
     }
-    this.#pass(key, "A setting's list has items that are not names; they are passed over, and the rest is read.", fields);
+    this.#pass(key, def.takes.type === "choices" ? "A setting's mapping has entries it does not take; they are passed over, and the rest is read." : "A setting's list has items that are not names; they are passed over, and the rest is read.", fields);
     return check.kept;
   }
 

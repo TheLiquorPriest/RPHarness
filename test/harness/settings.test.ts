@@ -144,7 +144,9 @@ function takenValues(def: SettingDef): [JsonValue, JsonValue] {
             ? [true, false]
             : t.type === "text"
               ? ["Harbour judge", "Lantern judge"]
-              : [["Harbour model"], ["Lantern model"]];
+              : t.type === "texts"
+                ? [["Harbour model"], ["Lantern model"]]
+                : t.values.map((value) => ({ lantern: value }));
   const chat = values.find((value) => !Bun.deepEquals(value, def.default))!;
   return [chat, values.find((value) => !Bun.deepEquals(value, chat))!];
 }
@@ -163,7 +165,9 @@ function untakenValues(def: SettingDef): JsonValue[] {
             ? ["yes"]
             : t.type === "text"
               ? ["   "]
-              : ["Harbour model"];
+              : t.type === "texts"
+                ? ["Harbour model"]
+                : [t.values[0]!, [t.values[0]!]];
   return def.orNone === true ? wrong : [...wrong, null];
 }
 
@@ -424,6 +428,22 @@ test("a list of names with a blank item: the reader logs it once, naming the key
   expect(check).toEqual({ ok: false, why: 'reply.streamAnyway takes a list of names, and " ", "" are not names.', kept: ["Harbour model", "Lantern model"] });
   // The reader's own line is what says the rest of the list is read.
   expect(read.said.map(({ message, why }) => ({ message, why }))).toEqual([{ message: "A setting's list has items that are not names; they are passed over, and the rest is read.", why: check.ok ? null : check.why }]);
+});
+
+test("an agent's skills are merged skill by skill across the levels, the nearest naming a skill deciding it; an entry none of the modes is passed over with one line, and the check refuses the mapping as written", async () => {
+  const global = { agents: { lantern: { skills: { "*": "off", tides: "always", ropes: "when" } } } };
+  const read = await settingsOf({ global, chat: { agents: { lantern: { skills: { tides: "listed", knots: "always" } } } } });
+  expect(read.settings.agents["lantern"]?.skills).toEqual({ "*": "off", tides: "listed", ropes: "when", knots: "always" });
+  expect(read.logged).toEqual([]);
+  // None set, the definition's own header holds.
+  expect((await settingsOf({})).settings.agents["lantern"]?.skills).toBeUndefined();
+
+  const wrong = { tides: "sometimes", " ": "off", knots: "always" };
+  const passed = await settingsOf({ global, chat: { agents: { lantern: { skills: wrong } } } });
+  expect(passed.settings.agents["lantern"]?.skills).toEqual({ "*": "off", ropes: "when", knots: "always" });
+  const check = checkSettingValue(SETTINGS.find((def) => def.key === "agents.<definition>.skills")!, wrong, "lantern");
+  expect(check).toEqual({ ok: false, why: 'agents.lantern.skills takes a mapping of names, each one of off, listed, always, when, and "tides": "sometimes", " ": "off" are not.', kept: { knots: "always" } });
+  expect(passed.said.map(({ message, setting, file, why }) => ({ message, setting, file, why }))).toEqual([{ message: "A setting's mapping has entries it does not take; they are passed over, and the rest is read.", setting: "agents.lantern.skills", file: CHAT_FILE, why: check.ok ? null : check.why }]);
 });
 
 test("a number JSON cannot write is named as itself in a reason: NaN for a setting, Infinity for a mapping of settings", async () => {

@@ -218,6 +218,16 @@ export interface AgentDefinition {
 /** The header fields of a skill. Anything else in its header is reported. */
 export const SKILL_FIELDS = ["name", "description"] as const;
 
+/**
+ * How a skill stands before an agent (series 1.2.1's design of agents, item 5): `listed` in the
+ * index of skills, for an agent that can load one (today's way); `always` its whole text in the
+ * agent's opening, after the index; `off` neither, and not to be loaded; `when` not listed, loaded by
+ * name, and put before the agent by a rule that names it. Frozen: the setting `agents.<definition>.skills` takes these.
+ */
+export const SKILL_MODES = Object.freeze(["off", "listed", "always", "when"] as const);
+
+export type SkillMode = (typeof SKILL_MODES)[number];
+
 /** A skill as the prompt's index shows it (§5.4): its folder's name and what it is for. */
 export interface SkillEntry {
   name: string;

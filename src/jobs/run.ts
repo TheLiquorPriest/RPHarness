@@ -126,6 +126,15 @@ export interface PreparedJob {
   run(signal: AbortSignal, hearing: JobHearing): Promise<JobEnd>;
   /** The job ends without its run having begun (refused, cancelled while it waited): what it holds is let go. Nothing where it ran. */
   release(): Promise<void>;
+  /**
+   * RPH stops, and the job is to go on at its next start: where it runs on its root session's seat,
+   * the seat is closed now, its run stopped where it stands and its task left live in its database
+   * for the next start to take up, and true; what the run does after is none of the job's (no hook,
+   * no end). False where it has no seat: it is stopped as any job is.
+   */
+  leave(): Promise<boolean>;
+  /** Its run goes on from where a restart or a stop of RPH left it in its database. */
+  resumed: boolean;
 }
 
 /** What a job's run tells its job as it goes, so the job's record is true if the process is cut off: its first agent's latest text, what the run has spent, and each write. */
@@ -188,6 +197,8 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
   for (const problem of rules.problems) env.log.warn("A rule cannot be used.", { path: problem.path, problem: problem.message });
   /** Its run on its root session's seat (build 2), once it has one. */
   let seated: SeatedJob | undefined;
+  /** RPH stopped and left its run for its next start (`leave`): what the run does after is none of the job's. */
+  let left = false;
   // The settings' limits on a job's run, each given by the start standing in place of the setting where the owner started the job (his word for it, looser or tighter, §12), and made tighter, never looser, where an agent did. The day's limits hold either way.
   const given = ask.limits ?? {};
   const owner = ask.by === undefined;
@@ -407,6 +418,15 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     missing: [...made.missing],
     tell: (text) => runner.tell(text),
     release: async () => seated?.end(),
+    leave: async () => {
+      if (seated === undefined) return false;
+      left = true;
+      await seated.leave();
+      // Its seat is closed, its work written back live: what of its run still waits in this process (an agent held while the job asks, a call's answer) is let go, and nothing of it reaches the database now.
+      for (const entry of working) entry.work.stop();
+      return true;
+    },
+    resumed: seated?.resumed === true,
     async run(signal, hearing) {
       const startedAt = env.clock.now();
       core.hub.started({ run: ask.id, scope, what: ask.talk !== undefined ? "talk" : "job", agents: [], started: startedAt });
@@ -494,8 +514,8 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
         outcome = await work.done;
         // What the judging model still has under way is part of the run.
         await judges.settled();
-        // His job-end hooks: what they add goes into the job's report.
-        if (ask.talk === undefined) ended = (await hooks.run("job-end", { scope: scopeJson(scope), job: { id: ask.id, agent: ref.definition }, outcome: { status: outcome.status, text: outcome.text } }, { agent: ref })).added;
+        // His job-end hooks: what they add goes into the job's report. A job left for the next start has not ended.
+        if (ask.talk === undefined && !left) ended = (await hooks.run("job-end", { scope: scopeJson(scope), job: { id: ask.id, agent: ref.definition }, outcome: { status: outcome.status, text: outcome.text } }, { agent: ref })).added;
         // The sessions of the job's agents close at its end, and their lines settle with its request files and transcripts before its end is told, as a turn's do.
         // On a seat, what holds a kept agent of the job ends with the job's work.
         if (seated !== undefined) await team.over();

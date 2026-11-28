@@ -223,6 +223,14 @@ export interface SeatedJob {
   begin(): void;
   /** The run ended, or ends without having begun (refused, cancelled while it waited): its task ends with it, and then the seat is let go. Once; a later call does nothing. */
   end(): Promise<void>;
+  /**
+   * RPH stops, and the job is to go on at its next start (`durable.resumeJobs`): its seat is closed
+   * now, which stops its run where it stands and leaves its task, and everything the task owns, live
+   * in its database as a close leaves it, its batches as they were last kept; the next start finds it
+   * as it finds one a crash cut off (`liveJob`). Its task is not ended. Once, in place of `end`: an
+   * `end` after does nothing.
+   */
+  leave(): Promise<void>;
 }
 
 /** A job a restart cut off, found live in its root session's database: go on with it (`prepareJob`'s `resume`), or let it go. */
@@ -333,6 +341,21 @@ export async function seatJob(seats: Seats, port: DurablePort, owner: SeatOwner,
           else await stop(seat, task, log);
         } catch (error) {
           log.warn("A job's task did not end in its database.", { job, error: error instanceof Error ? error.message : String(error) });
+        } finally {
+          anchors.forget(task);
+          working.delete(key);
+          held.release();
+        }
+      },
+      leave: async () => {
+        if (done) return;
+        done = true;
+        try {
+          // What its batches told it is kept before the close, which then writes its task back live.
+          await anchor.settled();
+          await held.close();
+        } catch (error) {
+          log.warn("A job's database could not be closed as RPH stopped; the next start finds it as a crash left it.", { job, error: error instanceof Error ? error.message : String(error) });
         } finally {
           anchors.forget(task);
           working.delete(key);

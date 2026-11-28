@@ -27,8 +27,9 @@ export type JobState = "queued" | "held" | "running" | "asking" | "done" | "fail
 /**
  * Who ended a job before its agent was done (§13.5): an agent, by its `job_cancel`, with the run it
  * worked in; the person, by his own press; or RPH itself, and why: a limit of his reached (the job's
- * `limit` says which), the turn that started it left the path, the host stopping RPH, or a restart
- * that found it cut off.
+ * `limit` says which), the turn that started it left the path, the host stopping RPH (`stopping`: a
+ * running job its next start does not take up, `Harness.close`), or a restart that found it cut
+ * off and did not take it up.
  */
 export type JobStopper = { by: "agent"; agent: AgentRef; run: string } | { by: "user" } | { by: "engine"; reason: "limit" | "off-path" | "stopping" | "restart" };
 
@@ -218,10 +219,15 @@ export type JobRefusal =
 /**
  * The Jobs page's way to the jobs (§13.5). Each member names the user it acts for, and a job is found
  * only under its own user's name, so no user reads or stops another's job by its id (READINGS R-52).
- * After a restart, a job the store holds as under way and running is kept as interrupted, with what it
- * had done and spent, and told, on its user's first call here; one that was only waiting is queued
- * again from its kept start (§13.5). A list is such a call, so it is listed so. A host that wants that
- * done at its start, as before, calls `list` for each user it knows.
+ * After a restart (a crash, or the host's own stop, `Harness.close`), on its user's first call
+ * here: a job the store holds as running or asking goes on where its database holds it, where the
+ * host gives the `durable` port and `durable.resumeJobs` is on (its start not saying `afterRestart:
+ * "interrupted"`), told as queued and then running (one that asked still asks), its trace's
+ * `resumed` saying `after: "restart"`; any other is kept as interrupted, with what it had done and
+ * spent, and told. One that was only waiting is queued again from its kept start (§13.5). A list is
+ * such a call, so it is listed so. A host that wants that done at its start, as before, calls `list`
+ * for each user it knows. Between a stop and the next start the store holds a job that goes on as it
+ * stood: running (or asking), with no `ended`.
  */
 export interface JobsApi {
   /** The user's jobs a page at a time, the latest started first: only that page is read (`JobQuery`). */
@@ -876,7 +882,16 @@ export interface Harness {
    * global levels' alone. A read: it changes nothing.
    */
   problems(scope: Scope | UserScope): Promise<FileProblem[]>;
-  /** Stops every run and job (a running job is kept as interrupted, §13.5) and waits for what RPH keeps to be written. */
+  /**
+   * Stops every run and job and waits for what RPH keeps to be written. A turn under way is stopped
+   * (its outcome `stopped`, as at the host's signal). A talk's run going on is waited for to its end. A running or asking
+   * job whose run is on its root session's database, with `durable.resumeJobs` on and its start not
+   * saying `afterRestart: "interrupted"`, is left as a crash leaves it, cleanly: its run stopped where
+   * it stands, its database closed, its record kept as it stood (running, or asking with its
+   * question), nothing told; the next start takes it up (`JobsApi`). Any other running job is kept as
+   * interrupted (§13.5), stopped by `stopping`. A job that only waited is kept queued, and queued again
+   * at the next start.
+   */
   close(): Promise<void>;
 }
 

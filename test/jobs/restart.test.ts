@@ -168,9 +168,9 @@ describe("a job that was waiting", () => {
     }
   });
 
-  test("a harness closed with a job waiting keeps it queued, and the next harness queues it again, while the one that was running stays interrupted", async () => {
+  test("a harness closed with a job waiting keeps it queued, and the next harness queues it again, while the one that was running stays interrupted (durable.resumeJobs off)", async () => {
     const held = gate();
-    const s = (open = await stage({ config: "jobs:\n  atOnce: 1\n", files: { ".agents/keeper.md": KEEPER }, tools: { note: NOTE }, answers: [{ pieces: [{ hold: held }, { text: "Never written." }] }] }));
+    const s = (open = await stage({ config: "jobs:\n  atOnce: 1\ndurable:\n  resumeJobs: false\n", files: { ".agents/keeper.md": KEEPER }, tools: { note: NOTE }, answers: [{ pieces: [{ hold: held }, { text: "Never written." }] }] }));
     const running = jobOf(await s.harness.jobs!.start(request("t1").scope, { agent: "keeper", brief: BRIEF }));
     const waiting = jobOf(await s.harness.jobs!.start(request("t1").scope, { agent: "keeper", brief: "Count the lamps." }));
     expect([running.state, waiting.state]).toEqual(["running", "queued"]);
@@ -189,9 +189,9 @@ describe("a job that was waiting", () => {
     }
   });
 
-  test("a job whose start says it is interrupted after a restart is not queued again: it is kept as interrupted, its start kept, and nothing of it runs", async () => {
+  test("a job whose start says it is interrupted after a restart is not queued again: it is kept as interrupted, its start kept, and nothing of it runs (the job at work is kept as interrupted: durable.resumeJobs off)", async () => {
     const held = gate();
-    const s = (open = await stage({ config: "jobs:\n  atOnce: 1\n", files: { ".agents/keeper.md": KEEPER }, tools: { note: NOTE }, answers: [{ pieces: [{ hold: held }, { text: "Never written." }] }] }));
+    const s = (open = await stage({ config: "jobs:\n  atOnce: 1\ndurable:\n  resumeJobs: false\n", files: { ".agents/keeper.md": KEEPER }, tools: { note: NOTE }, answers: [{ pieces: [{ hold: held }, { text: "Never written." }] }] }));
     const running = jobOf(await s.harness.jobs!.start(request("t1").scope, { agent: "keeper", brief: BRIEF }));
     const waiting = jobOf(await s.harness.jobs!.start(request("t1").scope, { agent: "keeper", brief: "Count the lamps.", afterRestart: "interrupted" }));
     expect([running.state, waiting.state, waiting.afterRestart]).toEqual(["running", "queued", "interrupted"]);

@@ -10,7 +10,7 @@
 // pi durable's own retries and compaction are off: RPH's own make a failed call again and compact,
 // as the runner and its point do. Everything of pi durable that RPH reaches is in this folder.
 import { AsyncLocalStorage } from "node:async_hooks";
-import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+import { awaitWithContext, BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { AgentMessage, AgentOptions, AgentTool } from "@earendil-works/pi-agent-core";
 import type { Api, AssistantMessage, AssistantMessageEventStream, Message, Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import type { Cursor, TaskId } from "@earendil-works/pi-durable";
@@ -527,10 +527,11 @@ export class Seat {
         tasks: [END, ...this.#tasks.values()],
         hooks: [
           hook(GenerationTask, {
-            beforeRequest: async (_request, api) => {
+            beforeRequest: async (_request, api, hookContext) => {
               const loop = this.#loops.get(api.conversationId);
               if (loop === undefined) return undefined;
-              const messages = await loop.beforeRequest();
+              // What waits before a request (an agent held while its job asks the owner) ends with its invocation, so a close of the seat is not held up by it: the run is left as the close leaves it.
+              const messages = await awaitWithContext(loop.beforeRequest(), hookContext);
               await this.record(loop);
               return { messages };
             },

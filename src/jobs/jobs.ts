@@ -61,6 +61,8 @@ interface Live {
   /** Settles once its end is kept and told. */
   done: Promise<JobView>;
   settle(view: JobView): void;
+  /** RPH stopped and left its run for its next start to take up (`close`): its run's end is none of the job's, and nothing of it is kept or told. */
+  left?: boolean;
 }
 
 /** What came of making a job: the job, as it stands once it had its chance at a place; the user's limit it would pass; why none may be made; or the answer that says why none could be made. */
@@ -528,22 +530,52 @@ export class Jobs implements JobsApi, JobsWork {
   }
 
   /**
-   * Stops every running job, kept as interrupted (§13.5), and waits for what is kept and told to settle.
-   * A job that was only waiting is let go as it is kept, queued: the next start of the harness queues it again.
+   * RPH stops: every job under way is let go, and the next start of the harness finds each as its
+   * record keeps it, waits for what is kept and told to settle. Where its run is on its root session's
+   * seat and `durable.resumeJobs` is on (its start not saying `afterRestart: "interrupted"`), a running
+   * or asking job is left as a crash leaves it, cleanly: its seat closed, its run stopped where it
+   * stands, its task live in its database, its record kept as it stood (running, or asking with its
+   * question), and nothing told; the next start takes it up and its trace says `resumed`, `after:
+   * "restart"`. Any other running job is stopped and kept as interrupted (§13.5). A job that was only
+   * waiting is let go as it is kept, queued: the next start queues it again; one a restart took up that
+   * waited for its place is kept running again, for the next start to take up.
    */
   async close(): Promise<void> {
     await Promise.allSettled([...this.#recovered.values()]);
-    await Promise.all(
-      [...this.#live.values()].map((live) => {
-        const waiting = this.#queue.indexOf(live);
-        if (waiting < 0) return this.#stop(live, "interrupted", { by: "engine", reason: "stopping" });
-        this.#queue.splice(waiting, 1);
-        this.#live.delete(live.view.id);
-        live.settle({ ...live.view });
-        return live.done;
-      }),
-    );
+    await Promise.all([...this.#live.values()].map((live) => this.#closing(live)));
     while (this.#pending.size > 0) await Promise.allSettled([...this.#pending]);
+  }
+
+  /** One job at RPH's stop, as `close` says. */
+  async #closing(live: Live): Promise<JobView> {
+    const goesOn = live.prepared.settings.durable.resumeJobs && live.view.afterRestart !== "interrupted";
+    const waiting = this.#queue.indexOf(live);
+    if (waiting >= 0) {
+      this.#queue.splice(waiting, 1);
+      this.#live.delete(live.view.id);
+      if (goesOn && live.prepared.resumed) {
+        // Its record as the restart found it, and its task left live, never ended: the next start takes it up as this one did.
+        if (live.view.state === "queued") {
+          live.view = { ...live.view, state: "running" };
+          this.#keep(live.view);
+        }
+        await live.prepared.leave();
+      }
+      live.settle({ ...live.view });
+      return live.done;
+    }
+    if (goesOn) {
+      live.left = true;
+      if (await live.prepared.leave()) return live.done;
+      live.left = false;
+    }
+    return this.#stop(live, "interrupted", { by: "engine", reason: "stopping" });
+  }
+
+  /** A job RPH's stop left for its next start, once its run has unwound: let go as its record keeps it. */
+  #leftAt(live: Live): void {
+    this.#live.delete(live.view.id);
+    live.settle({ ...live.view });
   }
 
   // ---------------------------------------------------------------- inside
@@ -680,6 +712,7 @@ export class Jobs implements JobsApi, JobsWork {
       })
       .then(
         (end) => {
+          if (live.left === true) return this.#leftAt(live);
           const { outcome } = end;
           const stoppedAs = signal.aborted ? (signal.reason as JobState) : undefined;
           const state: JobState = stoppedAs ?? (outcome.status === "failed" ? "failed" : outcome.status === "stopped" ? "cancelled" : "done");
@@ -690,6 +723,7 @@ export class Jobs implements JobsApi, JobsWork {
           this.#end(live, { ...live.view, state, usage: end.usage, ...(report !== undefined ? { report } : {}), ...(end.limit !== undefined && stoppedAs === undefined ? { limit: end.limit, stoppedBy: { by: "engine", reason: "limit" } } : {}) });
         },
         (error: unknown) => {
+          if (live.left === true) return this.#leftAt(live);
           this.#core.env.log.error("A job failed in the harness.", { job: live.view.id, error: errorWords(error) });
           this.#end(live, { ...live.view, state: "failed" });
         },

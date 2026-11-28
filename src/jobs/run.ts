@@ -23,7 +23,7 @@ import { joined } from "../agents/attachments";
 import { type HeldFile, MIB, type SessionBook, sessionScope } from "../sessions/book";
 import { keptWork } from "../sessions/work";
 import { userMessage } from "../harness/prompt";
-import { type AgentOutcome, type AgentRunner, Budget, emptyUsage, leftFact, type LoopTool, type LoopToolResult, type ParentCall, RunTrace, type Work } from "../loop";
+import { type AgentOutcome, type AgentRunner, Budget, emptyUsage, leftFact, type LoopMaker, type LoopTool, type LoopToolResult, type ParentCall, RunTrace, type Work } from "../loop";
 import type { ModelSource } from "../model/source";
 import { fileFind, fileRead, fileWrite, type OwnTool, Registry, todo, TodoLists, type ToolText, type Words } from "../tools";
 import { BASE_TOOLS, baseTools } from "../tools/base";
@@ -78,6 +78,13 @@ export interface JobAsk {
    * with what the owner gave it beyond them (`more`) added to each.
    */
   goOn?: { used: Usage; more?: JobLimits; line?: string };
+  /**
+   * A run of a talk, not of a job (§13.4, build 2): the user's message to the agent `call.agent`
+   * names, its thread `scope.session`. Its agent has no brief; it works on `loop`, its thread's
+   * conversation, which keeps its work from one message to the next, and its work begins with the
+   * message. It is no job: no job's hooks run for it, and its agents' writes are no job's.
+   */
+  talk?: { loop: LoopMaker; message: string };
 }
 
 /** How a job's run ended: its agent's outcome, what every agent of it spent, and a limit of the run's own it reached. */
@@ -105,6 +112,8 @@ export interface PreparedJob {
   day: Budget;
   /** What the agents found nobody to give them: the names in the job's `attach` that nobody could find. */
   missing: string[];
+  /** A message for its first agent while it works (a talk's next message), at its next call: false where it is not working. None: it takes none (a tag check). */
+  tell?(text: string): boolean;
   /** Runs it to its end. `hearing` is told what its agent writes, what all its agents have spent and each write any of them makes, as they happen; the signal stops every agent of it. */
   run(signal: AbortSignal, hearing: JobHearing): Promise<JobEnd>;
 }
@@ -276,7 +285,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     keep: (agent, kind) => runs.keep(agent, kind),
     // A job's agents are compacted at any call that would not fit, as a turn's are (§11).
     compaction: () => settings.compaction,
-    job: ask.id,
+    ...(ask.talk === undefined ? { job: ask.id } : {}),
     slice: promptSlice(prompt, guidance),
     session: (agent, kind, by) => runs.session(agent, kind, by),
     compacted: (agent, summary, facts) => runs.compacted(agent, summary, facts),
@@ -339,11 +348,11 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
 
   // His job-start hooks, with the job's brief (§5.4 "Hooks"): what they add goes into the brief; a block keeps the job from starting.
   const asJob: AgentRef = { id: ask.id, definition: ask.call.agent, job: ask.id };
-  const starting = await hooks.run("job-start", { scope: scopeJson(scope), job: { id: ask.id, agent: ask.call.agent, brief: ask.call.brief, ...(ask.goOn !== undefined ? { goesOn: true } : {}) }, agent: agentJson(ask.by ?? asJob) }, { agent: ask.by ?? asJob, ...(ask.parent !== undefined ? { parent: ask.parent } : {}) });
-  if (starting.blocked !== undefined) return { blocked: starting.blocked };
+  const starting = ask.talk !== undefined ? { added: [] } : await hooks.run("job-start", { scope: scopeJson(scope), job: { id: ask.id, agent: ask.call.agent, brief: ask.call.brief, ...(ask.goOn !== undefined ? { goesOn: true } : {}) }, agent: agentJson(ask.by ?? asJob) }, { agent: ask.by ?? asJob, ...(ask.parent !== undefined ? { parent: ask.parent } : {}) });
+  if ("blocked" in starting && starting.blocked !== undefined) return { blocked: starting.blocked };
   const call = starting.added.length > 0 ? { ...ask.call, brief: joined([ask.call.brief, ...starting.added]) } : ask.call;
-  // Its agent's own session is the job's: its work is kept there, and a job that goes on reads it back.
-  const made = await team.first(call, ask.by, ask.parent, scope.session);
+  // Its agent's own session is the job's: its work is kept there, and a job that goes on reads it back. A talk's agent's is its thread.
+  const made = ask.talk !== undefined ? await team.talker(ask.call.agent, scope.session, ask.talk.loop) : await team.first(call, ask.by, ask.parent, scope.session);
   if (!("runner" in made)) return made;
   if (made.missing.length > 0) env.log.warn("A job's agent was not given what nobody could find.", { job: ask.id, agent: made.ref.id, missing: made.missing });
   const definition = await guidance.definition(ask.call.agent);
@@ -358,9 +367,10 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     budget,
     day,
     missing: [...made.missing],
+    tell: (text) => runner.tell(text),
     async run(signal, hearing) {
       const startedAt = env.clock.now();
-      core.hub.started({ run: ask.id, scope, what: "job", agents: [], started: startedAt });
+      core.hub.started({ run: ask.id, scope, what: ask.talk !== undefined ? "talk" : "job", agents: [], started: startedAt });
       core.usage.begin(ask.id);
       heard = hearing;
       // The job's own session file, held for the run: its lines are tried once more at the end, and the lines held past `sessions.maxUnwrittenMiB` while it cannot be written stop the run.
@@ -382,7 +392,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
         // What a call that broke off wrote is no text of the job's: the call is made again, or the job ends failed on it.
         if (record.agent?.id === ref.id && event.stop !== "error" && event.text.trim() !== "") hearing.text(event.text);
       });
-      trace.event(ref, ask.parent, { kind: "run_started", run: "job", lead: ref.definition });
+      trace.event(ref, ask.parent, { kind: "run_started", run: ask.talk !== undefined ? "talk" : "job", lead: ref.definition });
       let hit: LimitHit | undefined;
       // The run's time is the time it runs: while the owner holds it (his pause, all jobs held, or the point it asks him at) the clock waits.
       let left = time;
@@ -421,7 +431,8 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
       };
       // Its brief is its runner's fixed context (`Team.first`), which every request carries after its opening block.
       // A job that goes on starts from its own work as its session kept it, then the line it goes on under; one whose session cannot be read starts from that line alone.
-      let messages: AgentMessage[] = [];
+      // A talk's agent goes on in its thread's conversation, from the user's message.
+      let messages: AgentMessage[] = ask.talk !== undefined ? [userMessage(ask.talk.message, env.clock.now())] : [];
       if (ask.goOn !== undefined) {
         try {
           messages = await core.book.with(sessionScope(scope, scope.session), (file) => keptWork(file.log, scope.turn ?? ask.id, made.model, (tool) => texts.unfinished?.({ tool })));
@@ -442,7 +453,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
         // What the judging model still has under way is part of the run.
         await judges.settled();
         // His job-end hooks: what they add goes into the job's report.
-        ended = (await hooks.run("job-end", { scope: scopeJson(scope), job: { id: ask.id, agent: ref.definition }, outcome: { status: outcome.status, text: outcome.text } }, { agent: ref })).added;
+        if (ask.talk === undefined) ended = (await hooks.run("job-end", { scope: scopeJson(scope), job: { id: ask.id, agent: ref.definition }, outcome: { status: outcome.status, text: outcome.text } }, { agent: ref })).added;
         // The sessions of the job's agents close at its end, and their lines settle with its request files and transcripts before its end is told, as a turn's do.
         await runs.close();
         while (pending.size > 0) await Promise.allSettled([...pending]);

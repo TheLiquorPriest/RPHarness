@@ -54,6 +54,15 @@ the user and its session.
   `progress` lines apart) and ends with `finish` or `error`. Give the prompt to the prompt port first.
 - `harness.turnLeft(scope)` when a turn leaves the path (a swipe, a delete, or a turn you dropped
   because it kept nothing); `harness.turnShown(scope)` when an earlier attempt is shown again.
+- `harness.talk(scope, agent, message, sink, signal)`, there only where you give the `durable` port:
+  the user's message to the agent `agent` names, outside any turn. `scope.session` is the thread,
+  an id you pick; its first message opens it as a talk session, which stays open. Each message is a
+  run of its own (`what: "talk"` in the live view, `run_started` with `run: "talk"`), with the
+  limits of a job's run, and the agent's answer and thinking stream to the sink as they are written
+  and end with `finish` or `error`. The thread keeps the agent's work in its database, so the next
+  message goes on from it, after a restart too. A message to a thread whose agent is at work goes
+  into that work at its next call, and the call settles once it is given; its answer is part of the
+  answer the running message's sink gets.
 - The pages' ways in: `jobs`, `sessions`, `rules`, `live`, `usage` (a run's calls and tokens by agent
   and by operation, a day's spend of every agent, or `day(user, "jobs")` of the jobs alone),
   `definitions`, `models`, `promptMap`, `external` (everything that waits to be switched on),

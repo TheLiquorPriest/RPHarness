@@ -112,8 +112,8 @@ export interface TeamDeps {
   keep?(agent: AgentRef, kind?: "call" | "save"): KeepRequest | undefined;
   /** The run's compaction settings (§11): each agent the team makes is compacted at any call that would not fit, as the lead is. None: its requests go out as set. */
   compaction?(): { reserveTokens: number; overflowTries: number; keepRecentTokens: number; saveCalls: number };
-  /** An agent the team made is a session of its own (§13.4): a sub-agent (`agent`), or a job's first agent (`job`); `by` the call that started it, none for a job the owner started. None: no file is kept. */
-  session?(agent: AgentRef, kind: "agent" | "job", by: ParentCall | undefined): void;
+  /** An agent the team made is a session of its own (§13.4): a sub-agent (`agent`), a job's first agent (`job`), or the agent the user talks with (`talk`); `by` the call that started it, none for a job the owner started or a talk. None: no file is kept. */
+  session?(agent: AgentRef, kind: "agent" | "job" | "talk", by: ParentCall | undefined): void;
   /** A summary of such an agent's own older calls (§11), kept in its session's file as its run's compaction. */
   compacted?(agent: AgentRef, summary: string, facts: CompactFacts): void;
   /** The job this team's run is, when it is one: every agent the team makes carries it (`AgentRef.job`), so the host keeps their writes as the job's. */
@@ -216,11 +216,15 @@ interface Origin {
   parent?: ParentCall;
   /** Its own session with its model, where it has one already (a job's, which goes on in it). */
   session?: string;
-  /** What its calls are for: a sub-agent's work, a piece of a task, a job's, or a reader's answer; and the purpose it was started for, where one is known (the start's `for`; for a job that names none, its kind: the definition it runs as). */
-  operation: "sub" | "task" | "job" | "reader";
+  /** What its calls are for: a sub-agent's work, a piece of a task, a job's, a reader's answer, or the lead of a talk's run; and the purpose it was started for, where one is known (the start's `for`; for a job that names none, its kind: the definition it runs as). */
+  operation: "sub" | "task" | "job" | "reader" | "lead";
   purpose?: string;
   /** Set where the agent whose call starts it plays a character: what that agent may hand on by name (`AttachDeps.hands`). */
   hands?: Hands;
+  /** The agent the user talks with (`Team.talker`): no brief, so no frame; what its definition gives it is its fixed context, and the user's messages its work. */
+  talk?: true;
+  /** The loop its work runs on, where it is given one (a talk's, on its thread's seat); else a seat's child, or none. */
+  loop?: LoopMaker;
 }
 
 /** A start as the team makes it: a `delegate` call, or a piece of a `task` call with what every piece is told and the notes file they share, or a reader's, with the texts it is handed as they are. */
@@ -676,6 +680,20 @@ export class Team implements TeamWork {
     return { ref: made.ref, runner: made.runner, given: made.given, missing: made.missing, sent: made.sent, model: made.model };
   }
 
+  /**
+   * The agent the user talks with (a talk, §13.4), the first agent of its run: made from its
+   * definition with no brief, so what its definition gives it is its fixed context and the user's
+   * messages are its work, on `loop` (its thread's conversation on its seat), which keeps that work
+   * from one message to the next. `session` is the thread's. It stands where a turn's lead does.
+   */
+  async talker(agent: string, session: string, loop: LoopMaker): Promise<FirstAgent | LoopToolResult> {
+    const made = await this.#make({ agent, brief: "", attach: [] }, { session, operation: "lead", talk: true, loop }, await this.#load());
+    if (!("runner" in made)) return made;
+    this.#d.gauge?.(made.ref, made.limits);
+    this.#d.session?.(made.ref, "talk", undefined);
+    return { ref: made.ref, runner: made.runner, given: made.given, missing: made.missing, sent: made.sent, model: made.model };
+  }
+
   /** An agent made from its definition and ready to start, or the answer that says why none can be. */
   async #make(call: Start, origin: Origin, loaded: Loaded): Promise<Made | LoopToolResult> {
     const d = this.#d;
@@ -714,7 +732,8 @@ export class Team implements TeamWork {
     const found: NamedText[] = [...attachments];
     // A job the user started has nobody above its agent: its brief has a frame of its own. Without the frame, what every piece is told, the brief and what it is given go as they are, one after another.
     // An agent started within a job's run is told so (`job`): its work is no turn of the roleplay, and the frame's words follow.
-    const frame = origin.agent === undefined ? loaded.jobBrief : loaded.brief;
+    // The agent the user talks with has no brief: what its definition gives it goes as it is, and nothing when it is given nothing.
+    const frame = origin.talk === true ? undefined : origin.agent === undefined ? loaded.jobBrief : loaded.brief;
     const brief = frame?.render({ ...fields, ...(ref.job !== undefined ? { job: true } : {}), task: call.brief, attachments, ...briefFields(call) }).text ?? joined([call.shared ?? "", call.brief, ...attachments.map((block) => block.text)]);
     const rules = d.rules();
     const keep = d.keep?.(ref);
@@ -723,7 +742,7 @@ export class Team implements TeamWork {
     // Its brief and what it was given go with each of its requests from pi's request hook, after its opening block (§10.2).
     const briefMessage = placed(userMessage(joined([brief]), d.trace.clock.now()), "brief");
     // Its window, over its brief and each item given in it; a job's, which goes on in its own session, as that session's file kept it.
-    const agentWindow = await d.windows?.open(ref, { session, placed: briefPlaced(briefMessage, found), ratio: d.terms(definition.name).charsPerToken, again: origin.session !== undefined });
+    const agentWindow = await d.windows?.open(ref, { session, placed: brief === "" ? { homes: [], things: [] } : briefPlaced(briefMessage, found), ratio: d.terms(definition.name).charsPerToken, again: origin.session !== undefined });
     const options: RunnerOptions = {
       agent: ref,
       trace: d.trace,
@@ -735,7 +754,7 @@ export class Team implements TeamWork {
       ...(model.asked !== undefined ? { effortSet: model.asked } : {}),
       terms: d.terms(definition.name),
       ...(instructions !== "" ? { instructions } : {}),
-      context: [briefMessage],
+      context: brief === "" ? [] : [briefMessage],
       tools: held.tools,
       texts: d.texts(),
       limits,
@@ -776,7 +795,7 @@ export class Team implements TeamWork {
     // What it asks of its window first at the point before each request, then compaction where it asks nothing.
     const inner = this.#compactor(ref, model, connection.label, session, options)?.point(model.limits.contextWindow?.tokens);
     const point = agentWindow !== undefined ? agentWindow.point(inner) : inner;
-    const loop = await d.loops?.child();
+    const loop = origin.loop ?? (await d.loops?.child());
     const runner = new AgentRunner({ ...options, ...(point !== undefined ? { point } : {}), ...(loop !== undefined ? { loop } : {}) });
     // Its definition's items as given now: a message that continues it gives again only those that changed.
     const again = new Map<string, string | undefined>(wanted.named.map((name) => [name, given.blocks.find((block) => block.name === name)?.text]));

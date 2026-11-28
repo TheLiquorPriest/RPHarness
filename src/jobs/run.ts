@@ -302,7 +302,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     // On its root session's seat (build 2): what a call of its agents starts runs on a conversation that call owns, and each batch of a list is kept as it ends.
     ...(core.seats !== undefined
       ? {
-          loops: { child: async () => seated?.loops.child(), fork: async (callId: string) => seated?.loops.fork(callId) },
+          loops: { child: async () => seated?.loops.child(), fork: async (callId: string) => seated?.loops.fork(callId), kept: async () => seated?.loops.kept?.() },
           batches: { take: (key: string, at: string) => seated?.batches.take(key, at), ended: (key: string, at: string, batch: KeptBatch) => seated?.batches.ended(key, at, batch), settled: (at: string) => seated?.batches.settled(at) },
         }
       : {}),
@@ -487,6 +487,8 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
         // His job-end hooks: what they add goes into the job's report.
         ended = (await hooks.run("job-end", { scope: scopeJson(scope), job: { id: ask.id, agent: ref.definition }, outcome: { status: outcome.status, text: outcome.text } }, { agent: ref })).added;
         // The sessions of the job's agents close at its end, and their lines settle with its request files and transcripts before its end is told, as a turn's do.
+        // On a seat, what holds a kept agent of the job ends with the job's work.
+        if (seated !== undefined) await team.over();
         await runs.close();
         while (pending.size > 0) await Promise.allSettled([...pending]);
         // Its own session's lines tried once more: a run that could not keep them, or was stopped past the lines held, ends failed and says why; the lines stay held with the file, for a later write to land.

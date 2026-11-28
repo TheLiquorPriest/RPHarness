@@ -246,6 +246,8 @@ interface PartBase {
   header: JsonObject;
   source: Source;
   replaces: Replaced[];
+  /** The definition whose own wording it is (`<prompts>/<definition>/<name>.md`, `<tools>/<definition>/<name>.md`); none for a general file. */
+  of?: string;
 }
 
 /** A part whose body is one template. */

@@ -35,6 +35,7 @@ import { agentEffort, agentLimits, DEFAULT_SETTINGS, formFor, readModelSettings,
 import { Turn, type TurnCore } from "./turn";
 import { Talks } from "./talk";
 import { Registry } from "../tools";
+import { worded } from "../tools/registry";
 import { UsageBook } from "./usage";
 
 export { SHIPPED_GUIDANCE } from "./shipped";
@@ -301,11 +302,11 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
         memory.clear();
         for (const [lead, opening] of made) memory.set(lead, opening);
       },
-      // What an agent's requests carry as its fixed list, as a run declares it: a lead's as its session opened it, else its definition's as the registry holds it now; with its size.
+      // What an agent's requests carry as its fixed list, as a run declares it: a lead's as its session opened it, else its definition's as the registry holds it now, worded as its definition words it; with its size.
       declared: async (scope, agent) => {
         const { guidance, settings, registry } = await registryOf(scope);
         const opening = core.sessions.of(scope).openings.get(agent) ?? (await book.with(scope, (file) => keptOpening(file.log, agent)));
-        const held = opening !== undefined ? registry.opened(opening.tools, opening.declared, async () => ({ content: [], error: true })).tools : registry.hold((await guidance.definition(agent))?.tools ?? []).tools;
+        const held = opening !== undefined ? registry.opened(opening.tools, opening.declared, async () => ({ content: [], error: true })).tools : await worded(registry.hold((await guidance.definition(agent))?.tools ?? []).tools, guidance.as(agent));
         const tools = held.map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters }));
         return { tools, tokens: tokensOf(JSON.stringify(tools), settings.tokens.charsPerToken), most: settings.fixedTokens };
       },

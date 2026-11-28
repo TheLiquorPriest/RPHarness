@@ -91,8 +91,8 @@ function ownName(definition: string, name: string): string {
   return `${definition}/${name}`;
 }
 
-/** A rule's name as its file is listed, split: the definition it is its own rule of, if it is one, and the rule's name. */
-function ruleOf(listed: string): { definition?: string; name: string } {
+/** A name as its file is listed, split: the definition it is its own file of, if it is one (`<definition>/<name>`), and the name. */
+function listedOf(listed: string): { definition?: string; name: string } {
   const slash = listed.indexOf("/");
   return slash === -1 ? { name: listed } : { definition: listed.slice(0, slash), name: listed.slice(slash + 1) };
 }
@@ -185,7 +185,7 @@ class TreeGuidance implements Guidance {
   #part(kind: PartKind, name: string): Promise<Found<PromptPart> | undefined> {
     const rendered = this.#options.rendered;
     return this.#found(kind, name, (file, replaces) => {
-      const { part, problems } = parsePart(file, name, kind, replaces);
+      const { part, problems } = parsePart(file, name, kind, replaces, listedOf(name).definition);
       if (part === undefined || rendered === undefined) return { item: part, problems };
       // Each render tells the values it was rendered with, so the page previews the part with them (C17).
       if (part.format === "template")
@@ -565,7 +565,7 @@ class TreeGuidance implements Guidance {
     for (const [name, state] of states) {
       const read = state.found.item;
       const rule = read?.rule;
-      const of = ruleOf(name);
+      const of = listedOf(name);
       if (of.definition !== undefined ? of.definition !== agent : states.get(ownName(agent, name))?.found.off === false) continue;
       const agents = of.definition !== undefined ? [agent] : (rule?.agents ?? read?.agents ?? []);
       if ((rule?.when.trigger ?? read?.trigger) !== "always" || (agents !== "all" && !agents.includes(agent))) continue;
@@ -764,13 +764,13 @@ class TreeGuidance implements Guidance {
     const states = await this.#ruleStates();
     const own = new Map<string, string[]>();
     for (const [name, s] of states) {
-      const of = ruleOf(name);
+      const of = listedOf(name);
       if (of.definition !== undefined && !s.found.off) own.set(of.name, [...(own.get(of.name) ?? []), of.definition]);
     }
     return [...states].flatMap(([name, s]) => {
       const rule = s.found.item?.rule;
       if (!s.inForce || rule === undefined || rule.when.trigger === "always") return [];
-      const of = ruleOf(name);
+      const of = listedOf(name);
       if (of.definition !== undefined) return [{ ...rule, name: of.name, agents: [of.definition] }];
       const except = own.get(name);
       return [except !== undefined ? { ...rule, except } : rule];

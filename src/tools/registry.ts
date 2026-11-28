@@ -2,9 +2,12 @@
 // the tools its definition lists; a name nobody registered is left out and reported, never an error.
 // A lead's session holds the list it opened with (`opened`): RPH, not the host, holds what its
 // requests carry, so a tool the host withdraws mid-session stays declared and answers that it is gone.
-import type { HostTool, JsonSchema, Switchable, ToolTier } from "../contract";
+// An agent whose definition has its own wording of a tool (`<tools>/<definition>/<name>.md`) holds
+// that tool as its own file describes it (`worded`).
+import type { HostTool, JsonObject, JsonSchema, Switchable, ToolTier } from "../contract";
+import type { Guidance } from "../files/api";
 import type { LoopTool, LoopToolResult } from "../loop/types";
-import type { OwnTool } from "./kit";
+import { type OwnTool, toolTextOf } from "./kit";
 
 /** A tool as an agent holds it, with what the user's permissions are judged by. */
 export interface HeldTool extends LoopTool {
@@ -91,4 +94,30 @@ export class Registry {
     }
     return { tools, withdrawn: gone };
   }
+}
+
+/**
+ * The tools an agent holds, as its definition words them: `guidance` read as that definition
+ * (`Guidance.as`). A tool its definition has its own file of (`<tools>/<definition>/<name>.md`) is
+ * declared with that file's description, and each argument the file's `arguments:` describes with
+ * that description; RPH's tools and the host's alike. Its name, the rest of its schema and how it
+ * runs stay as they are; every other tool is as the registry holds it.
+ */
+export async function worded(tools: readonly HeldTool[], guidance: Guidance): Promise<HeldTool[]> {
+  return Promise.all(
+    tools.map(async (tool) => {
+      const file = await guidance.tool(tool.name);
+      const text = file?.of === undefined ? undefined : toolTextOf(file);
+      if (text === undefined) return tool;
+      const properties = tool.parameters["properties"];
+      if (typeof properties !== "object" || properties === null || Array.isArray(properties)) return { ...tool, description: text.description };
+      const described: JsonObject = {};
+      for (const [name, schema] of Object.entries(properties)) {
+        const said = text.arguments[name];
+        described[name] = said !== undefined && typeof schema === "object" && schema !== null && !Array.isArray(schema) ? { ...schema, description: said } : schema;
+      }
+      const parameters: JsonSchema = { ...tool.parameters, properties: described };
+      return { ...tool, description: text.description, parameters };
+    }),
+  );
 }

@@ -6,9 +6,8 @@
 
 import type { HostTool, JsonObject, JsonValue, SwitchesPort } from "../contract";
 import type { Guidance, ToolManifest } from "../files/api";
-import { toolTextOf } from "../harness/means";
 import type { SecretTerms } from "../model/words";
-import type { ToolText, Words } from "../tools/kit";
+import { type ToolText, toolTextOf, type Words } from "../tools/kit";
 import { callCommandTool } from "./command";
 import { callHttpTool } from "./http";
 

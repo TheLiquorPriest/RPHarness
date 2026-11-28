@@ -13,7 +13,7 @@ import { createFacts, loadGuidance, type PartFields } from "../files";
 import { AgentRuns } from "../harness/agent-run";
 import { Judges } from "../harness/judge";
 import type { LiveHub } from "../harness/live";
-import { connectionOf, lines, runnerTexts, template, toolTextOf } from "../harness/means";
+import { connectionOf, lines, runnerTexts, runnerTextsOf, template } from "../harness/means";
 import { agentLimits, callTerms, interruptFor, readSettings, type Settings } from "../harness/settings";
 import type { DaySpend, UsageBook } from "../harness/usage";
 import { Windows } from "../harness/window";
@@ -23,9 +23,9 @@ import { joined } from "../agents/attachments";
 import { type HeldFile, MIB, type SessionBook, sessionScope } from "../sessions/book";
 import { keptWork } from "../sessions/work";
 import { userMessage } from "../harness/prompt";
-import { type AgentOutcome, type AgentRunner, Budget, emptyUsage, leftFact, type LoopMaker, type LoopTool, type LoopToolResult, type ParentCall, RunTrace, type Work } from "../loop";
+import { type AgentOutcome, type AgentRunner, Budget, emptyUsage, leftFact, type LoopMaker, type LoopTool, type LoopToolResult, type ParentCall, type RunnerTexts, RunTrace, type Work } from "../loop";
 import type { ModelSource } from "../model/source";
-import { fileFind, fileRead, fileWrite, type OwnTool, Registry, todo, TodoLists, type ToolText, type Words } from "../tools";
+import { fileFind, fileRead, fileWrite, type OwnTool, Registry, todo, TodoLists, type ToolText, toolTextOf, type Words } from "../tools";
 import { BASE_TOOLS, baseTools } from "../tools/base";
 import { SEARCH_TOOLS, searchTools } from "../tools/search";
 import { WINDOW, windowTool } from "../tools/window";
@@ -145,6 +145,8 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
   const answers = lines(toolNotices);
   const words: Words = (name, fields) => answers?.line(name, fields);
   const texts = runnerTexts(words, template(goOn), template(broke), settings.schemaShown);
+  // Each definition's, as it words them, read once a run.
+  const textsBy = new Map<string, Promise<RunnerTexts>>();
   const trace = new RunTrace(core.hub.tee(env.trace, scope, () => settings.liveBacklog), scope, ask.id, env.clock, core.hub.hold(ask.id));
   const todos = new TodoLists();
   const rules = await guidance.ruleRun({
@@ -278,7 +280,15 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     hold: (names) => registry?.hold(names) ?? { tools: [], missing: [...names] },
     unregistered: (name, tools) => env.log.warn("Tools an agent's definition lists are registered by nobody; it holds the rest.", { agent: name, tools: [...tools] }),
     gate: (agent, parent) => runs.gate(agent, parent),
-    texts: () => texts,
+    texts: (definition) => {
+      if (definition === undefined) return texts;
+      let own = textsBy.get(definition);
+      if (own === undefined) {
+        own = runnerTextsOf(guidance.as(definition), settings.schemaShown);
+        textsBy.set(definition, own);
+      }
+      return own;
+    },
     rules: () => rules,
     questions: () => judges,
     budget: () => budget,

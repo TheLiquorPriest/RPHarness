@@ -9,9 +9,8 @@
 import type { HostTool, JsonObject, JsonValue, Log, SwitchesPort, ToolContent, ToolResult } from "../../contract";
 import type { Guidance } from "../../files/api";
 import type { McpServer } from "../../files/mcp";
-import { toolTextOf } from "../../harness/means";
 import { redact } from "../../model/words";
-import { answer, type Words } from "../../tools/kit";
+import { answer, toolTextOf, type Words } from "../../tools/kit";
 import type { ExternalTerms } from "../tools";
 import { McpClient, ServerGone } from "./client";
 

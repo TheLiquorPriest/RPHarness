@@ -16,9 +16,10 @@ import { splitHeader } from "../files/header";
 import { changes, changesText, snapshot } from "../files/stack";
 import type { ReplyTags } from "../reply/tags";
 import { SKILL_LOAD, SKILLS_PART, skillsIndex } from "../tools/base/other";
-import type { HeldTool, Registry } from "../tools/registry";
+import { type HeldTool, type Registry, worded } from "../tools/registry";
+import { toolTextOf } from "../tools/kit";
 import { TOOL_USE } from "../tools/search";
-import { lines, template, toolTextOf } from "./means";
+import { lines, template } from "./means";
 import type { Opening } from "./sessions";
 import { formFor, type ReplyFormSetting, type Settings } from "./settings";
 
@@ -118,9 +119,10 @@ function filePart(kind: StackPart["kind"], part: string, source: { path: string;
   return { kind, part, path: source.path, level: source.level, hash: source.hash, where: "opening", text: text.trimEnd() };
 }
 
-/** The one builder of an agent's opening block and of its list of parts. */
+/** The one builder of an agent's opening block and of its list of parts: its parts as its definition words them (`Guidance.as`), where it has its own wording of one. */
 export async function openingOf(o: OpeningOf): Promise<OpeningBlock> {
-  const { guidance, definition, log } = o;
+  const { definition, log } = o;
+  const guidance = o.guidance.as(o.agent);
   const stack = await guidance.stack(o.agent, o.situations !== undefined ? { situations: o.situations } : {});
   for (const problem of stack.problems) log?.warn("A file of an agent's stack cannot be used.", { agent: o.agent, path: problem.path, problem: problem.message });
   const parts: StackPart[] = [];
@@ -247,12 +249,13 @@ export async function leadOpening(o: LeadOpeningOf): Promise<Opening | "no-tags"
     intentFile = typeof file === "string" && file !== "" ? file : undefined;
   }
   if (form === "tags" && tags === undefined) return "no-tags";
-  const held = registry.hold(definition.tools);
-  const [layout, delegation] = await Promise.all([guidance.part(GIVEN_PART), guidance.part(DELEGATION_PART)]);
+  // Its tools as its definition words them, which its session declares from now on.
+  const held = await worded(registry.hold(definition.tools).tools, guidance.as(definition.name));
+  const [layout, delegation] = await Promise.all([guidance.as(definition.name).part(GIVEN_PART), guidance.as(definition.name).part(DELEGATION_PART)]);
   const items = await attach({ env, scope: o.scope, lines: lines(delegation), most: settings.perCall, moment: { task: "" }, slice: o.slice }, o.lead, definition.opening.map((ref) => ({ ref, from: "opening" as const })));
   if (items.missing.length > 0) env.log.warn("What the lead's definition gives as its session opens could not be found.", { agent: definition.name, missing: items.missing });
   // The skills in the block stand as the session opened it, and the briefing says when the list no longer does.
-  const block = await openingOf({ guidance, agent: definition.name, definition, tools: held.tools, isTool: (name) => registry.has(name), ...(contract !== undefined ? { contract: { part: contract, form } } : {}), items: { given: items, layout: template(layout) }, log: env.log });
+  const block = await openingOf({ guidance, agent: definition.name, definition, tools: held, isTool: (name) => registry.has(name), ...(contract !== undefined ? { contract: { part: contract, form } } : {}), items: { given: items, layout: template(layout) }, log: env.log });
   // What `opening:` named that was found, as the block holds it: what the lead is handed of it.
   const opened = block.parts.flatMap((part) => (part.kind === "given" && part.where === "opening" && part.text !== undefined ? [{ name: part.part, chars: part.text.length }] : []));
   return {
@@ -263,7 +266,7 @@ export async function leadOpening(o: LeadOpeningOf): Promise<Opening | "no-tags"
     given: [...definition.given],
     ...(opened.length > 0 ? { items: opened } : {}),
     outOfReach: [...definition.outOfReach],
-    declared: Object.fromEntries(held.tools.map((tool) => [tool.name, { description: tool.description, parameters: tool.parameters }])),
+    declared: Object.fromEntries(held.map((tool) => [tool.name, { description: tool.description, parameters: tool.parameters }])),
     form,
     stream,
     ...(tags !== undefined ? { tags } : {}),

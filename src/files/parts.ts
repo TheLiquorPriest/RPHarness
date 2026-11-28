@@ -11,7 +11,8 @@ import { parseTemplate, renderWith } from "./template";
 /** A line of a `format: lines` part: a name of letters, digits, `_` and `-`, a colon, and its text. */
 const LINE = /^([A-Za-z0-9_-]+):[ \t]?(.*)$/;
 
-export function parsePart(file: FileText, name: string, kind: PartKind, replaces: Replaced[]): { part?: PromptPart; problems: Problem[] } {
+/** A part from its file; `of`, the definition whose own wording it is, where it is one (`<prompts>/<definition>/<name>.md`). */
+export function parsePart(file: FileText, name: string, kind: PartKind, replaces: Replaced[], of?: string): { part?: PromptPart; problems: Problem[] } {
   const at = { path: file.path, level: file.level };
   const split = splitHeader(file.text, at);
   const problems: Problem[] = [...split.problems];
@@ -24,6 +25,7 @@ export function parsePart(file: FileText, name: string, kind: PartKind, replaces
     header,
     source: { path: file.path, level: file.level, hash: file.hash },
     replaces,
+    ...(of !== undefined ? { of } : {}),
   };
 
   if (header.format === "lines") {

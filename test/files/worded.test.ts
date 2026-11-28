@@ -29,6 +29,15 @@ async function toolText(as: string | undefined, name: string): Promise<string | 
 }
 
 describe("a definition's own wording", () => {
+  test("with no file of its own, a definition reads the general file itself, so what it is given is byte for byte what every agent is", async () => {
+    b = await bench({ shipped: { ".tools/task.md": "Shipped task.\n", ".prompts/tool-notices.md": "---\nformat: lines\n---\nfailed: {{tool}} failed.\n" } });
+    const guidance = loadGuidance(b.host.files, scope);
+
+    expect(await guidance.as("character").tool("task")).toBe((await guidance.tool("task"))!);
+    expect(await guidance.as("character").part("tool-notices")).toBe((await guidance.part("tool-notices"))!);
+    expect(await guidance.as("character").layered("tools", "task")).toEqual((await guidance.layered("tools", "task"))!);
+  });
+
   test("its own file at any level stands over the general file at any level, for it alone", async () => {
     b = await bench({ shipped: { ".tools/task.md": "Shipped task.\n", ".tools/character/task.md": "Shipped task, in the character's words.\n" }, global: { ".tools/task.md": "His own task, for the Author.\n" } });
 

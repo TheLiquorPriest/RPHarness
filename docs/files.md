@@ -303,6 +303,14 @@ that definition alone:
 - `stack.off` names it by kind, definition and name (`stack: { off: [tools/character/task] }`); one
   switched off, or one that does not read whole, leaves the general file in force for it.
 - Every other agent reads the general file as before. A tool's name never changes, only its words.
+- An agent of that definition is given its own wording wherever its text is made: its opening (each
+  tool's description and each family's guide, the skills' index), its brief's frame and how what it
+  is handed is laid out, what a message to it is given again, the lines its runner sends (`tool-notices`'
+  `not_held`, `invalid`, `failed`, `unfinished`, `said` and the rest, `continue-after-rule`,
+  `continue-after-break`), and its tools as declared: a tool its definition has its own `.tools/`
+  file of is declared with that file's description and each argument's words from its `arguments:`,
+  RPH's tools and the host's alike. A lead's session keeps its tools as declared when it opened.
+  What a tool itself answers, and a lead's reply contract, are the run's general files.
 - `examples` is never a definition's folder: `<rules>/examples/` holds the examples, and an
   `examples/` folder of the other kinds holds nothing that is read.
 

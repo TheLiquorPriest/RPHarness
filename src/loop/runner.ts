@@ -43,6 +43,7 @@ import type { Fired, Judged, Judgment, QuestionRules, RunEndRules, StreamFired, 
 import { fit, type Misfit } from "./fit";
 import type { ParentCall, RunTrace } from "./trace";
 import type { AgentLimits, AgentLoop, AgentOutcome, Bounded, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, KeepRequest, LoopClock, LoopMaker, LoopTool, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, ToolGate } from "./types";
+import { isCutOff } from "./types";
 
 /** Texts the runner sends a model. Each comes from a file; one that gives undefined leaves its answer empty. */
 export interface RunnerTexts {
@@ -1150,8 +1151,9 @@ export class AgentRunner {
         const read = stint.read.get(id);
         const ms = event.durationMs ?? 0;
         // A call the hook before it answered in its tool's place: what the model reads is the gate's, never pi's words for a blocked call.
+        // One a crash cut off (`CUT_OFF`) comes already in the runner's words for that, and is recorded as it is.
         if (read !== undefined) made.content.splice(0, made.content.length, ...read);
-        else if (!stint.results.has(id)) {
+        else if (!stint.results.has(id) && !isCutOff(made.details)) {
           this.#reword(stint, id, event.toolName, made);
           // The runner's words for it are held to the bound as a tool's own answer is, and recorded then, before the next request (`#finishTurn`).
           if (this.#o.gate?.bound !== undefined) {

@@ -140,7 +140,7 @@ if (process.env.SEAT_CHILD !== undefined) {
     expect(rig.recorder.of("call_started")[0]!.event.parts!.map((part) => part.part)).toEqual(["tools", "brief", "calls", "results"]);
   });
 
-  test("a tool killed while it ran is never run again when its database is opened again: its call is answered in the runner's words for a call cut off, and the run goes on", async () => {
+  test("a tool killed while it ran is never run again when its database is opened again: its call is answered in the runner's words for a call cut off, ended so in the trace, and the run goes on", async () => {
     dir = await mkdtemp(join(tmpdir(), "rph-seat-"));
     const file = join(dir, "sessions", "s1", "rph.sqlite");
     expect(await killedAt(file, "tool")).toContain("asked");
@@ -158,6 +158,8 @@ if (process.env.SEAT_CHILD !== undefined) {
     const [again] = rig.scripted.requests;
     expect(again!.messages.map((message) => message.role)).toEqual(["system", "user", "user", "assistant", "toolResult"]);
     expect(textOf(again!.messages.at(-1)!)).toBe("Fixture: note_read did not finish.");
+    // The run taken up again ends the call in the trace, so a page that follows it shows it ended.
+    expect(rig.recorder.of("tool_ended").map((record) => [record.event.callId, record.event.tool, record.event.result.error, textOf(record.event.result)])).toEqual([["n-1", "note_read", true, "Fixture: note_read did not finish."]]);
   });
 }
 

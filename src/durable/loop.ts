@@ -10,8 +10,8 @@
 // The agent's own work as the runner sees it (`state.messages`) is the loop's; what pi durable
 // stores is the record it is rebuilt from after the storage is opened again (`view.ts`).
 import { runToolCall, type AgentEvent, type AgentMessage, type AgentOptions, type AgentTool, type AgentToolResult, type AgentTurnDecision, type ThinkingLevel } from "@earendil-works/pi-agent-core";
-import { createAssistantMessageEventStream, normalizeContext, type Api, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
-import type { AgentLoop } from "../loop/types";
+import { createAssistantMessageEventStream, normalizeContext, type Api, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
+import { type AgentLoop, CUT_OFF } from "../loop/types";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import type { Seat } from "./seat";
 
@@ -108,15 +108,17 @@ export class DurableLoop implements AgentLoop {
   /**
    * A call of the round under way that pi durable ended itself without its tool finishing (the process
    * stopped while it ran, or the work was stopped): answered in the runner's words for a call cut off,
-   * never run again. Its result joins the work with the round's others.
+   * never run again, and ended so in the trace (`CUT_OFF`). Its result joins the work with the round's others.
    */
   cutOff(callId: string): Ended {
     const found = this.#answerOf(callId);
     const tool = found?.call.name ?? "";
     const text = this.#unfinished(tool);
-    const message: ToolResultMessage = { role: "toolResult", toolCallId: callId, toolName: tool, content: text !== undefined && text !== "" ? [{ type: "text", text }] : [], isError: true, timestamp: Date.now() };
+    const content: TextContent[] = text !== undefined && text !== "" ? [{ type: "text", text }] : [];
+    const message: ToolResultMessage = { role: "toolResult", toolCallId: callId, toolName: tool, content, isError: true, timestamp: Date.now() };
     const ended = { message, terminate: false };
     this.#round.set(callId, ended);
+    this.#emit({ type: "tool_execution_end", toolCallId: callId, toolName: tool, result: { content: [...content], details: { [CUT_OFF]: true } }, isError: true });
     this.passed(callId);
     return ended;
   }

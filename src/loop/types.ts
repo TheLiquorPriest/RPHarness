@@ -38,6 +38,18 @@ export interface AgentLoop {
 export type LoopMaker = (options: AgentOptions, tools: readonly AgentTool<any>[], unfinished: (tool: string) => string | undefined) => AgentLoop;
 
 /**
+ * What a loop marks the end of a call with (`tool_execution_end`'s `result.details`) when the call
+ * was cut off before it finished and is answered in the runner's words for that, which the loop gave
+ * it already: a crash cut it off, and the run taken up again ends it so in the trace.
+ */
+export const CUT_OFF = "rph.cutOff";
+
+/** Whether a call's end is one a loop marked as cut off (`CUT_OFF`). */
+export function isCutOff(details: unknown): boolean {
+  return typeof details === "object" && details !== null && (details as { [CUT_OFF]?: unknown })[CUT_OFF] === true;
+}
+
+/**
  * A tool as the runner takes it. A host's tool (`HostTool`) has this shape; so do RPH's own base
  * tools, which may also end their agent's work with a question.
  */

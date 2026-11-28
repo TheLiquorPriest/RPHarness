@@ -181,12 +181,22 @@ export function fileCases(ctx: KitContext<"files">): void {
     for (const p of [places.notes, places.session, places.turn ?? ""]) expect(p.endsWith("/")).toBe(true);
     expect(places.turn?.startsWith(places.session)).toBe(true);
     const turn = places.turn ?? "";
-    expect([...places.writable].sort()).toEqual([places.notes, ...["queries", "scratch", "output", "cache"].map((f) => `${turn}${f}/`)].sort());
+    const own = [places.notes, ...["queries", "scratch", "output", "cache"].map((f) => `${turn}${f}/`)];
+    expect(places.writable).toEqual(expect.arrayContaining(own));
+    // A host may give lasting folders beside the notes (a shared workspace, say): outside the session's folder, each of the notes kind, written and read back.
+    const lasting = places.writable.filter((place) => !own.includes(place));
+    for (const folder of lasting) {
+      expect(folder.endsWith("/")).toBe(true);
+      expect(folder.startsWith(places.session)).toBe(false);
+      const note = `${folder}kit-${randomUUID()}.md`;
+      expect(await ctx.env.files.write(ctx.scope, note, { op: "write", text: "Fixture: a lasting note.\n" }, KIT_AGENT)).toMatchObject({ status: "written", kind: "notes" });
+      expect(await ctx.env.files.read(ctx.scope, note)).toMatchObject({ status: "read", kind: "notes" });
+    }
     const noTurn = await ctx.env.files.places({ user: ctx.scope.user, chat: ctx.scope.chat, session: ctx.scope.session });
     expect(noTurn.turn).toBeUndefined();
-    // A scope that names no turn writes its notes, and its session's scratch/ where the host gives it (series 1.2's plan, its section 7.5).
+    // A scope that names no turn writes its notes and the same lasting folders, and its session's scratch/ where the host gives it (series 1.2's plan, its section 7.5).
     const scratch = `${noTurn.session}scratch/`;
-    expect([[noTurn.notes], [noTurn.notes, scratch]]).toContainEqual(noTurn.writable);
+    expect([[noTurn.notes], [noTurn.notes, scratch]]).toContainEqual(noTurn.writable.filter((place) => !lasting.includes(place)));
     if (noTurn.writable.includes(scratch)) {
       const run = { user: ctx.scope.user, chat: ctx.scope.chat, session: ctx.scope.session };
       const note = `${scratch}kit-${randomUUID()}.md`;
@@ -236,7 +246,8 @@ export function fileCases(ctx: KitContext<"files">): void {
 
     for (const folder of places.writable.filter((w) => w !== places.notes)) {
       const path = `${folder}kit-${folder.split("/").at(-2) ?? ""}.md`;
-      expect(await ctx.env.files.write(ctx.scope, path, { op: "write", text: "kept\n" }, KIT_AGENT)).toMatchObject({ status: "written", kind: "generated" });
+      // The turn's own folders hold generated files; a lasting folder beside the notes holds notes.
+      expect(await ctx.env.files.write(ctx.scope, path, { op: "write", text: "kept\n" }, KIT_AGENT)).toMatchObject({ status: "written", kind: folder.startsWith(places.session) ? "generated" : "notes" });
       expect(await ctx.env.files.read(ctx.scope, path)).toMatchObject({ status: "read", text: "kept\n" });
     }
     expect(await ctx.env.files.write(ctx.scope, `${places.session}${ctx.scope.session}.jsonl`, { op: "append", text: "{}\n" }, "harness")).toMatchObject({ status: "written", kind: "generated" });

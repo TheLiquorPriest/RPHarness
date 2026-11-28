@@ -64,7 +64,7 @@ export function sessionDatabase(seats: Seats, store: StorePort, settings: () => 
     },
     async live(scope) {
       const root = (await store.get(scope, rootKey(scope.chat, scope.session))) ?? scope.session;
-      return typeof root === "string" && (await seats.live({ user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: root }));
+      return typeof root === "string" && seats.live({ user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: root });
     },
   };
 }

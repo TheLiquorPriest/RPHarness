@@ -456,10 +456,12 @@ export class SessionBook {
     const places = await files.places(scope);
     const path = `${places.session}${scope.session}.jsonl`;
     // With a database for its root, the session's lines are there once it keeps any: else in a file an earlier build wrote, carried in at its first new line, or nowhere yet.
-    const rooted = database !== undefined ? (root ?? (await database.rootOf(scope)) ?? scope.session) : undefined;
-    if (database !== undefined && rooted !== undefined) {
-      const pieces = await database.read(scope, rooted);
-      if (pieces.length > 0) return this.#parsed(scope, path, pieces.join(""), seatBacking(database, scope, rooted, undefined));
+    // A read never makes a database: only a session whose root the store names (its lines were kept) is read there; one with none is read from its file, and its first new line makes its root's.
+    const stored = database !== undefined ? await database.rootOf(scope) : undefined;
+    const rooted = database !== undefined ? (root ?? stored ?? scope.session) : undefined;
+    if (database !== undefined && stored !== undefined) {
+      const pieces = await database.read(scope, stored);
+      if (pieces.length > 0) return this.#parsed(scope, path, pieces.join(""), seatBacking(database, scope, stored, undefined));
     }
     const backing = (carry?: { file: CarriedFile; text: string }): Backing => (database !== undefined && rooted !== undefined ? seatBacking(database, scope, rooted, carry) : fileBacking(files, scope, path));
     let read: FileRead;

@@ -6,9 +6,10 @@
 // again finds it there. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createHarness } from "../../src/harness";
 import { Seat } from "../../src/durable/seat";
 import { SESSION_LINES } from "../../src/durable/sessions";
 import { entriesOf } from "../../src/durable/view";
@@ -91,4 +92,21 @@ test("a session begun on the seat lives in its database alone, live while a turn
   const answered = JSON.stringify(s.model.requests[2]!.messages);
   expect(answered).toContain("sessions/s1/s1.jsonl#");
   expect(answered).toContain("The causeway floods at dusk.");
+});
+
+test("a look at a session never played makes nothing: get, list and live ask the host for no database, and no file or folder is there after", async () => {
+  const s = (open = await stage({ durable: true, answers: [] }));
+  const port = s.env.durable!;
+  const asked: unknown[] = [];
+  const harness = createHarness({ ...s.env, durable: { file: (owner) => (asked.push(owner), port.file(owner)) } }, {});
+  try {
+    const none = { user: USER, chat: CHAT, session: "none" };
+    expect(await harness.sessions.get(none)).toBeUndefined();
+    expect((await harness.sessions.list(USER, CHAT)).sessions.map((one) => one.id)).not.toContain("none");
+    expect(asked).toEqual([]);
+    expect(await Bun.file(join(s.dir, "files", "chats", CHARACTER, CHAT, "sessions", "none", "rph.sqlite")).exists()).toBe(false);
+    expect(await stat(join(s.dir, "files", "chats", CHARACTER, CHAT, "sessions", "none")).then(() => true, () => false)).toBe(false);
+  } finally {
+    await harness.close();
+  }
 });

@@ -41,6 +41,8 @@ export class Seats {
   readonly #port: DurablePort;
   readonly #log: Log;
   readonly #open = new Map<string, Open>();
+  /** Each root session held at least once, by its owner, and its file: what `live` asks without asking the port, so a look at a session makes nothing. */
+  readonly #files = new Map<string, string>();
   /** The settings the latest holder read, which what holds a seat with no run of its own (a session's lines, a page) is given. */
   latest: SeatSettings;
 
@@ -50,15 +52,17 @@ export class Seats {
     this.latest = settings;
   }
 
-  /** Whether something works on the root session's database now (a turn, a kept agent, a job): its file must be left where it is. */
-  async live(owner: SeatOwner): Promise<boolean> {
-    return (this.#open.get(await this.#port.file(owner))?.holds ?? 0) > 0;
+  /** Whether something works on the root session's database now (a turn, a kept agent, a job): its file must be left where it is. Asks the host nothing. */
+  live(owner: SeatOwner): boolean {
+    const file = this.#files.get(ownerKey(owner));
+    return file !== undefined && (this.#open.get(file)?.holds ?? 0) > 0;
   }
 
   /** The root session's seat, opened where it is not open, held until the answer's `release`. */
   async hold(owner: SeatOwner, settings: SeatSettings): Promise<HeldSeat> {
     this.latest = settings;
     const file = await this.#port.file(owner);
+    this.#files.set(ownerKey(owner), file);
     let open = this.#open.get(file);
     if (open === undefined) {
       const seat = Seat.open({
@@ -92,6 +96,7 @@ export class Seats {
         held.timer = setTimeout(() => {
           if (held.holds > 0 || this.#open.get(file) !== held) return;
           this.#open.delete(file);
+          for (const [key, one] of this.#files) if (one === file) this.#files.delete(key);
           void seat.close().catch((error: unknown) => this.#log.error("A session's database could not be closed.", { file, error: error instanceof Error ? error.message : String(error) }));
         }, settings.idle);
         held.timer.unref?.();
@@ -108,7 +113,13 @@ export class Seats {
   async close(): Promise<void> {
     const open = [...this.#open.values()];
     this.#open.clear();
+    this.#files.clear();
     for (const one of open) clearTimeout(one.timer);
     await Promise.allSettled(open.map(async (one) => (await one.seat).close()));
   }
+}
+
+/** A root session's key among those held. */
+function ownerKey(owner: SeatOwner): string {
+  return JSON.stringify([owner.user, owner.chat ?? null, owner.session]);
 }

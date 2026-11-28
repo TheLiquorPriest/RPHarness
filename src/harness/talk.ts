@@ -31,6 +31,7 @@ import type { RuleMemory } from "../files/api";
 import type { Joins } from "../loop/types";
 import { closingOf } from "../sessions/api";
 import { readSettings } from "./settings";
+import { chatSegment, idOfSegment, keySegment } from "../keys";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { EntryRecord } from "@earendil-works/pi-durable";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
@@ -75,12 +76,9 @@ type TalkRecord = {
 /** Where the store keeps the user's threads, by chat (`_` for those of no chat). */
 const RECORDS = "talks";
 
-function chatPart(chat: string | undefined | null): string {
-  return chat ?? "_";
-}
-
+/** A thread's record's key: its chat (`_` for none) and its session, each a key segment (`keySegment`), so a host's ids of any shape make a key its store takes. */
 function recordKey(scope: RunScope): string {
-  return `${RECORDS}/${chatPart(scope.chat)}/${scope.session}`;
+  return `${RECORDS}/${chatSegment(scope.chat)}/${keySegment(scope.session)}`;
 }
 
 /** Where a thread is: its user, its chat (none for a thread of no chat) and its session. */
@@ -312,12 +310,12 @@ export class Talks {
   readonly api: TalksApi = {
     list: async (user, where, page) => {
       const chat = where.chat ?? undefined;
-      const prefix = `${RECORDS}/${chatPart(chat)}/`;
+      const prefix = `${RECORDS}/${chatSegment(chat)}/`;
       const limit = page?.limit ?? (await this.#settings(chat !== undefined ? { user, chat, session: "any" } : { user })).talk.page;
       const records: { scope: RunScope; record: TalkRecord }[] = [];
       for (const key of await this.#d.core.env.store.list({ user }, prefix)) {
         const kept = recordOf(await this.#d.core.env.store.get({ user }, key));
-        if (kept !== undefined) records.push({ scope: threadScope(user, chat, key.slice(prefix.length)), record: kept });
+        if (kept !== undefined) records.push({ scope: threadScope(user, chat, idOfSegment(key.slice(prefix.length))), record: kept });
       }
       // Newest opened first; a thread's place never moves, so a page starts where the last one ended.
       records.sort((a, b) => b.record.opened - a.record.opened || (a.scope.session < b.scope.session ? -1 : a.scope.session > b.scope.session ? 1 : 0));

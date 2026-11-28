@@ -75,6 +75,8 @@ export interface JobView {
   more?: JobLimits;
   /** For a tag check (C-20): the connection it measures, by id. Its `agent` is `tag-check`, the part whose turns it plays. */
   check?: { connection: string };
+  /** What its start said becomes of it if RPH stops while it is under way and starts again (`JobStart.afterRestart`), kept as given. */
+  afterRestart?: "interrupted";
 }
 
 /**
@@ -147,6 +149,14 @@ export interface JobStart {
   for?: string;
   leave?: string[];
   limits?: JobLimits;
+  /**
+   * What becomes of the job if RPH stops while it is under way (queued, held, running or asking)
+   * and starts again. Absent: as the setting `durable.resumeJobs` says. `"interrupted"`: it never
+   * goes on or waits again by itself: it is listed as interrupted, with Resume, and its task in its
+   * database is ended, so nothing of it runs. For a host whose own record of the job, or what its
+   * tools need of it, does not outlast the process. Kept on the job (`JobView.afterRestart`).
+   */
+  afterRestart?: "interrupted";
 }
 
 /** The owner's two switches over all of his jobs (today's Jobs page): none may start; every job held. Kept in the host's store, so a restart keeps them. */

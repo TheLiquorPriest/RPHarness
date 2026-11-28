@@ -86,7 +86,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       const { scope } = file;
       if (scope.chat !== undefined) listing.keep(scope, viewOf(file, scope, env.clock.now()), file.log.leftTurns());
     },
-    ...(seats !== undefined ? { database: sessionDatabase(seats, env.store, () => seats.latest) } : {}),
+    ...(seats !== undefined && env.durable !== undefined ? { database: sessionDatabase(seats, env.durable, env.store, () => seats.latest) } : {}),
   });
   const external = new External({ files: env.files, switches: env.switches, secret: (user, name) => layer.toolSecret(user, name), log: env.log });
   // The values parts were rendered with are written a moment after the render; they are held here until they have landed.

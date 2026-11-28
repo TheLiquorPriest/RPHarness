@@ -9,6 +9,8 @@
 // again as a script (`JOB_CHILD`). Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import type { Message } from "@earendil-works/pi-ai";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { Seat } from "../../src/durable/seat";
 import { createFolderHost } from "../../src/hosts/folder";
 import { createHarness } from "../../src/index";
 import { type Answer, FakeClock, gate, type RecordedRequest, scriptedModel } from "../../src/testing/rig";
@@ -50,32 +52,51 @@ function routed(batch: (at: number) => string | undefined): Answer[] {
   return Array.from({ length: 30 }, () => route);
 }
 
+/** The model's answers for a job that asks: its first call spends past its ask point and notes; anything after is never to be asked for. */
+function asking(): Answer[] {
+  const route: Answer = (request) => (request.messages.some((message: Message) => message.role === "toolResult") ? { pieces: [{ text: "Never written." }] } : { pieces: [{ text: "Counted three bells." }, { call: "note", args: {}, id: "n-1" }], usage: { input: 800, output: 300 } });
+  return Array.from({ length: 10 }, () => route);
+}
+
+/** How the killed process's job is started: over a list in batches, the same with its start saying it never goes on by itself after a restart, or a job that asks at its ask point. */
+type ChildKind = "batches" | "batches-interrupted" | "asking";
+
 if (process.env.JOB_CHILD !== undefined) {
-  // The process that is killed: it starts the job, and once two batches have ended and the third is under way, says so and waits.
+  // The process that is killed: it starts the job and, once it is where the test wants it (two batches ended and the third under way, or the job asking and its agent held), says so and waits.
   const dir = process.env.JOB_CHILD;
+  const kind = (process.env.JOB_CHILD_KIND ?? "batches") as ChildKind;
   const clock = new FakeClock();
   let third = false;
   const model = scriptedModel(
-    routed((at) => {
-      if (at === 3) third = true;
-      return at === 3 ? undefined : `Batch ${at} indexed.`;
-    }),
+    kind === "asking"
+      ? asking()
+      : routed((at) => {
+          if (at === 3) third = true;
+          return at === 3 ? undefined : `Batch ${at} indexed.`;
+        }),
     { clock },
   );
   const host = await createFolderHost({ dir, user: USER, clock, tools: { note: NOTE.run }, durable: true });
   let ended = 0;
   let told = false;
   let next = 0;
+  const say = (): void => {
+    if (told) return;
+    told = true;
+    // What the job keeps of itself is written into its database as it goes, in this process, which nothing here can watch land: a moment for it.
+    setTimeout(() => void process.stdout.write("asked\n"), 500);
+  };
   const harness = createHarness(
     {
       ...host,
       trace: {
         event: (record) => {
+          if (kind === "asking") {
+            if (record.event.kind === "paused" && record.agent?.definition === "indexer") say();
+            return;
+          }
           if (record.event.kind === "agent_ended" && record.agent?.definition === "scout") ended += 1;
-          if (ended < 2 || !third || told) return;
-          told = true;
-          // What the two batches ended with is written into the job's task as each ends, in this process's database, which nothing here can watch land: a moment for it.
-          setTimeout(() => void process.stdout.write("asked\n"), 500);
+          if (ended >= 2 && third) say();
         },
         delta: () => {},
         flush: async () => {},
@@ -83,7 +104,7 @@ if (process.env.JOB_CHILD !== undefined) {
     },
     { models: { agentModel: async () => model.agentModel() }, ids: () => `child-${(next += 1)}` },
   );
-  await harness.jobs.start({ user: USER, chat: CHAT, session: "s1" }, { agent: "indexer", brief: LIST });
+  await harness.jobs.start({ user: USER, chat: CHAT, session: "s1" }, { agent: "indexer", brief: LIST, ...(kind === "asking" ? { limits: { askAt: 1000 } } : {}), ...(kind === "batches-interrupted" ? { afterRestart: "interrupted" as const } : {}) });
 } else {
   let open: Stage | undefined;
   afterEach(async () => {
@@ -91,15 +112,26 @@ if (process.env.JOB_CHILD !== undefined) {
     open = undefined;
   });
 
-  /** The stage the job runs on, with the database of each root session, the note counting its runs, and the batches answered `batch` after the restart. */
-  async function staged(config: string | undefined, runs: { count: number }, batch: (at: number) => string): Promise<Stage> {
+  /** The stage the job runs on, with the database of each root session, the note counting its runs, and the model's answers after the restart: the batches answered `batch`, or `answers` whole. */
+  async function staged(config: string | undefined, runs: { count: number }, batch: ((at: number) => string) | Answer[]): Promise<Stage> {
     return (open = await stage({
       durable: true,
       ...(config !== undefined ? { config } : {}),
       files: { ".agents/indexer.md": INDEXER, ".agents/scout.md": SCOUT },
       tools: { note: { ...NOTE, run: async () => ((runs.count += 1), NOTE.run()) } },
-      answers: routed(batch),
+      answers: Array.isArray(batch) ? batch : routed(batch),
     }));
+  }
+
+  /** The kinds of task still live in the job's own database, read once the harness is closed: none once nothing of the job may run. */
+  async function liveIn(s: Stage, session: string): Promise<string[]> {
+    await s.harness.close();
+    const seat = await Seat.open({ file: await s.env.durable!.file({ user: USER, chat: CHAT, session }), restartLimit: 5, progressMs: 100, persistWithinMs: 1000, report: () => undefined });
+    try {
+      return (await seat.harness.inspect(BACKGROUND_CONTEXT)).tasks.map((task) => task.record.kind).sort();
+    } finally {
+      await seat.close();
+    }
   }
 
   test("a job killed in the middle of a batch goes on when its database is opened again: no finished call or batch is run again, and only the batch cut off is worked again", async () => {
@@ -136,7 +168,7 @@ if (process.env.JOB_CHILD !== undefined) {
     expect(new Set(handles).size).toBe(3);
   });
 
-  test("with durable.resumeJobs off, a job killed in the middle is listed as interrupted when RPH starts again, and nothing of it runs", async () => {
+  test("with durable.resumeJobs off, a job killed in the middle is listed as interrupted when RPH starts again, nothing of it runs, and its task and its run are ended in its database", async () => {
     const runs = { count: 0 };
     const s = await staged("durable:\n  resumeJobs: false\n", runs, (at) => `Batch ${at} run again.`);
     expect(await killed(s.dir)).toContain("asked");
@@ -147,12 +179,43 @@ if (process.env.JOB_CHILD !== undefined) {
     expect(s.trace.of("resumed").filter((record) => "agents" in record.event)).toEqual([]);
     expect(s.model.requests).toEqual([]);
     expect(runs.count).toBe(0);
+    expect(await liveIn(s, job!.scope.session)).toEqual([]);
+  });
+
+  test("a job whose start says it is interrupted after a restart is listed so, its start kept, though durable.resumeJobs is on: nothing of it runs, and its task is ended in its database", async () => {
+    const runs = { count: 0 };
+    const s = await staged(undefined, runs, (at) => `Batch ${at} run again.`);
+    expect(await killed(s.dir, "batches-interrupted")).toContain("asked");
+
+    const [job] = (await s.harness.jobs.list({ user: USER })).jobs;
+
+    expect(job).toMatchObject({ state: "interrupted", afterRestart: "interrupted", stoppedBy: { by: "engine", reason: "restart" } });
+    expect(s.model.requests).toEqual([]);
+    expect(runs.count).toBe(0);
+    expect(await liveIn(s, job!.scope.session)).toEqual([]);
+  });
+
+  test("a job asking the owner at its ask point when RPH stops still asks after the restart, its question kept: it makes no call until he answers, and ends with what it has when he says to end", async () => {
+    const runs = { count: 0 };
+    const s = await staged(undefined, runs, asking());
+    expect(await killed(s.dir, "asking")).toContain("asked");
+
+    await s.harness.jobs.list({ user: USER });
+    // Its agent goes on, and waits at its next call for his answer.
+    await s.trace.seen((record) => record.event.kind === "paused" && record.agent?.definition === "indexer");
+    const [job] = (await s.harness.jobs.list({ user: USER })).jobs;
+    expect(job).toMatchObject({ state: "asking", asks: { at: 1000, tokens: 1100 } });
+    expect(s.model.requests).toEqual([]);
+
+    expect(await s.harness.jobs.answer(USER, job!.id, { go: "end" })).toMatchObject({ state: "done", report: "Counted three bells." });
+    expect(s.model.requests).toEqual([]);
+    expect(runs.count).toBe(0);
   });
 }
 
-/** Runs this file as the process that is killed, over the stage's folder, until it says the third batch is under way, then kills it. */
-async function killed(dir: string): Promise<string> {
-  const child = Bun.spawn([process.execPath, import.meta.path], { env: { ...process.env, JOB_CHILD: dir }, stdout: "pipe", stderr: "inherit" });
+/** Runs this file as the process that is killed, over the stage's folder, with its job started as `kind` says, until it says the job is where the test wants it, then kills it. */
+async function killed(dir: string, kind: ChildKind = "batches"): Promise<string> {
+  const child = Bun.spawn([process.execPath, import.meta.path], { env: { ...process.env, JOB_CHILD: dir, JOB_CHILD_KIND: kind }, stdout: "pipe", stderr: "inherit" });
   const reader = child.stdout.getReader();
   let heard = "";
   while (!heard.includes("asked")) {

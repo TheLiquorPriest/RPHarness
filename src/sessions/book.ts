@@ -6,7 +6,10 @@
 // (build 2: the host's `DurablePort`) they are kept in that database, beside the work of the agents
 // of its root session (`SessionDatabase`), in the same lines. A file an earlier build wrote is only
 // ever read: the session's first new line carries it into the database whole, once, with its own
-// lines first, and the file stays as it was. Either way, one whole line per entry, in the order the
+// lines first, and the file stays as it was. Each time the session is read from its database, the
+// file is compared with what was carried: what the earlier build added to it since, whole lines past
+// the bytes carried, is taken in; a file changed in any other way is logged and said (`drift`), and
+// the database's lines stand. Either way, one whole line per entry, in the order the
 // entries are made. A write that fails is said once while it
 // lasts (at its first failure, and again when a write lands), and its lines are not lost: they go
 // out again, before anything newer, with the next append, and the file is kept in memory until they
@@ -29,9 +32,23 @@ function chatOf(scope: RunScope): { chat?: string } {
 
 type Unsaved<E> = E extends SessionEntry ? Omit<E, "id" | "at"> : never;
 
-/** The file of an earlier build a session's lines were first read from, as its first piece in a database names it. */
+/** The file of an earlier build a session's lines were read from, as a piece in a database names it: its path, and its size and hash as far as the database holds its lines. */
 export interface CarriedFile {
   path: string;
+  bytes: number;
+  hash: string;
+}
+
+/** A piece of a session's lines as its root's database keeps it: whole lines; and for one taken from a file of an earlier build, that file as far as it was taken. */
+export interface SessionPiece {
+  lines: string;
+  carried?: CarriedFile;
+}
+
+/** A carried file that no longer holds what was carried from it: its size and hash now, against what the database holds of it. Its later lines are not taken in. */
+export interface CarriedDrift {
+  path: string;
+  carried: CarriedFile;
   bytes: number;
   hash: string;
 }
@@ -40,15 +57,16 @@ export interface CarriedFile {
  * Where the sessions of a root session keep their lines, in that root session's database (build 2):
  * `src/durable/sessions.ts` keeps them there. A session's root is its own for a scene's session, a
  * talk's or a job of no turn's; its turn's session for a sub-agent's or a job's run of a turn.
+ * Nothing here makes a database by reading: a root whose database is not there is passed over.
  */
 export interface SessionDatabase {
-  /** The root a session's lines were first kept under; none for a session the database never kept. */
+  /** The root a session's lines were first kept under, whose database is there; with no root kept, the session's own where it has one; none for a session no database keeps. */
   rootOf(scope: RunScope): Promise<string | undefined>;
-  /** Each piece of a session's lines its root's database keeps, in order: whole lines, the first piece of a carried file as the file held it. */
-  read(scope: RunScope, root: string): Promise<string[]>;
-  /** Keeps a piece of a session's lines after every other, and the session's root with it; `carried`, the file of an earlier build the piece is. */
+  /** Each piece of a session's lines its root's database keeps, in order; none where that database is not there. */
+  read(scope: RunScope, root: string): Promise<SessionPiece[]>;
+  /** Keeps a piece of a session's lines after every other, and the session's root with it; `carried`, the file of an earlier build the piece is taken from, as far as it is. */
   append(scope: RunScope, root: string, lines: string, carried?: CarriedFile): Promise<void>;
-  /** Every session of a user's chat whose lines a database keeps. */
+  /** Every session of a user's chat whose lines a database that is there keeps. */
   sessions(user: string, chat: string | undefined): Promise<string[]>;
   /** Whether something works on the database the session's lines are kept in now, so its file must be left where it is. */
   live(scope: RunScope): Promise<boolean>;
@@ -143,6 +161,8 @@ export class SessionFile {
    * goes on from what was read.
    */
   readonly unreadable: Unreadable | undefined;
+  /** Where its lines are in a database and the file of an earlier build they were carried from no longer holds what was carried: how it stands now. Logged as it is read; its later lines are not taken in. */
+  drift: CarriedDrift | undefined = undefined;
   /** Where its lines go. */
   readonly #backing: Backing;
 
@@ -461,7 +481,12 @@ export class SessionBook {
     const rooted = database !== undefined ? (root ?? stored ?? scope.session) : undefined;
     if (database !== undefined && stored !== undefined) {
       const pieces = await database.read(scope, stored);
-      if (pieces.length > 0) return this.#parsed(scope, path, pieces.join(""), seatBacking(database, scope, stored, undefined));
+      if (pieces.length > 0) {
+        const now = await this.#carriedNow(scope, stored, pieces);
+        const file = this.#parsed(scope, path, [...pieces.map((piece) => piece.lines), now.tail ?? ""].join(""), seatBacking(database, scope, stored, undefined));
+        file.drift = now.drift;
+        return file;
+      }
     }
     const backing = (carry?: { file: CarriedFile; text: string }): Backing => (database !== undefined && rooted !== undefined ? seatBacking(database, scope, rooted, carry) : fileBacking(files, scope, path));
     let read: FileRead;
@@ -480,6 +505,40 @@ export class SessionBook {
     }
     const carry = { file: { path, bytes: Buffer.byteLength(read.text, "utf8"), hash: createHash("sha256").update(read.text, "utf8").digest("hex") }, text: read.text };
     return this.#parsed(scope, path, read.text, backing(carry));
+  }
+
+  /**
+   * The file of an earlier build a session's database lines were carried from, against what was
+   * carried (its last piece that names it): whole lines the file gained past the bytes carried are
+   * kept in the database as a piece of their own, naming the file as far as they reach, and given
+   * back (`tail`); a file whose bytes up to there are not what was carried, or that is shorter, is
+   * logged and given back as `drift`. A file that is gone, or cannot be read, leaves the database's
+   * lines as they are. The file is never written.
+   */
+  async #carriedNow(scope: RunScope, root: string, pieces: readonly SessionPiece[]): Promise<{ tail?: string; drift?: CarriedDrift }> {
+    const { files, log, database } = this.#d;
+    const carried = pieces.findLast((piece) => piece.carried !== undefined)?.carried;
+    if (carried === undefined || database === undefined) return {};
+    let read: FileRead;
+    try {
+      read = await files.read(scope, carried.path);
+    } catch {
+      return {};
+    }
+    if (read.status !== "read") return {};
+    const bytes = Buffer.from(read.text, "utf8");
+    const hashOf = (upTo: number): string => createHash("sha256").update(bytes.subarray(0, upTo)).digest("hex");
+    if (bytes.length >= carried.bytes && hashOf(carried.bytes) === carried.hash) {
+      // Only whole lines: a line the earlier build is still writing waits for its end.
+      const end = bytes.lastIndexOf(0x0a);
+      if (end + 1 <= carried.bytes) return {};
+      const tail = bytes.subarray(carried.bytes, end + 1).toString("utf8");
+      await database.append(scope, root, tail, { path: carried.path, bytes: end + 1, hash: hashOf(end + 1) });
+      return { tail };
+    }
+    const drift: CarriedDrift = { path: carried.path, carried, bytes: bytes.length, hash: hashOf(bytes.length) };
+    log.warn("A session file of an earlier build changed after it was carried into its database; the database's lines stand and its change is not taken in.", { session: scope.session, path: carried.path, carriedBytes: carried.bytes, bytes: drift.bytes });
+    return { drift };
   }
 
   /** A session's file from its lines as read, its lines going to `backing` from then on. */

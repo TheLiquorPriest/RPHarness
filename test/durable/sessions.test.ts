@@ -98,7 +98,7 @@ test("a session begun on the seat lives in its database alone, live while its da
   expect((await s.harness.sessions.list(USER, CHAT)).sessions.map((one) => one.live)).toEqual([undefined, undefined]);
 });
 
-test("a look at a session never played makes nothing: get, list and live ask the host for no database, and no file or folder is there after", async () => {
+test("a look at a session never played makes nothing: get, list and live ask the host only where its own database would be, and no file or folder is there after", async () => {
   const s = (open = await stage({ durable: true, answers: [] }));
   const port = s.env.durable!;
   const asked: unknown[] = [];
@@ -107,7 +107,8 @@ test("a look at a session never played makes nothing: get, list and live ask the
     const none = { user: USER, chat: CHAT, session: "none" };
     expect(await harness.sessions.get(none)).toBeUndefined();
     expect((await harness.sessions.list(USER, CHAT)).sessions.map((one) => one.id)).not.toContain("none");
-    expect(asked).toEqual([]);
+    // A session whose root the store does not hold is looked for in its own database, which is only asked where it would be.
+    expect(asked.every((owner) => JSON.stringify(owner) === JSON.stringify(none))).toBe(true);
     expect(await Bun.file(join(s.dir, "files", "chats", CHARACTER, CHAT, "sessions", "none", "rph.sqlite")).exists()).toBe(false);
     expect(await stat(join(s.dir, "files", "chats", CHARACTER, CHAT, "sessions", "none")).then(() => true, () => false)).toBe(false);
   } finally {

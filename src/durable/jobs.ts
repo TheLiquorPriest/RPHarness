@@ -236,11 +236,13 @@ export interface FoundJob {
 
 /**
  * The job's task, live in its root session's database after a restart, or none: none where the host
- * gives no database, where no task of the job is kept there (a job of an earlier build, or one that
- * ended), or where this process works on it still.
+ * gives no database, where the job has no database (a job of an earlier build: none is made by
+ * looking), where no task of the job is kept there (one that ended), or where this process works on
+ * it still.
  */
 export async function liveJob(seats: Seats, port: DurablePort, owner: SeatOwner, settings: SeatSettings, job: string): Promise<FoundJob | undefined> {
   if (WORKING.get(port)?.has(keyOf(owner)) === true) return undefined;
+  if (!(await Bun.file(await port.file(owner)).exists())) return undefined;
   const held = await seats.hold(owner, settings);
   try {
     const kept = await held.seat.harness.snapshot(JOBS, job, context);
@@ -255,6 +257,21 @@ export async function liveJob(seats: Seats, port: DurablePort, owner: SeatOwner,
   } catch (error) {
     held.release();
     throw error;
+  }
+}
+
+/**
+ * Ends a job's task in its root session's database, and everything it owns, its agent's run that a
+ * restart cut off among it, where it is live there: the job is kept as interrupted, and nothing of it
+ * may run until it is started afresh. Nothing where it has no live task there.
+ */
+export async function endJob(seats: Seats, port: DurablePort, owner: SeatOwner, settings: SeatSettings, job: string, log: Log): Promise<void> {
+  const found = await liveJob(seats, port, owner, settings, job);
+  if (found === undefined) return;
+  try {
+    await stop(found.held.seat, found.task, log);
+  } finally {
+    found.release();
   }
 }
 

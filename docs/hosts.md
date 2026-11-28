@@ -87,6 +87,22 @@ the user and its session.
   makes and writes nothing. A session whose database is open in the process is `live` until it
   closes (after `durable.idleSeconds` with nothing at work, or at `harness.close()`); prune a
   session's folder only while it is not live.
+- **Backups: copy a store through RPH,** never the file itself. A session's database is held
+  exclusively while its seat is open, so a copy of the file, a `VACUUM INTO` of your own or any
+  connection of yours fails with "database is locked", in your own process too.
+  `harness.sessions.copyStore({user, chat?, session}, to)` writes a consistent copy of the root
+  session's store to `to`, a path you name in a folder that already exists, where nothing is yet. It
+  answers `{copied: true, bytes}`, or `{copied: false, reason: "none"}` for a session that has no
+  store (none is made for it) and for every session when you give no `durable` port.
+  - The copy is a plain SQLite database with no `-wal` beside it. It holds every commit made before
+    the copy began, and a harness over it reads the session as it stood.
+  - Where the process holds the store open, the copy goes through that connection, between two of
+    its commits: a commit under way finishes first, a run's next commit waits while the copy is
+    written (about as long as reading the store once), and no commit is torn.
+  - Where nothing holds the store, the file is opened for the copy alone, and a turn that starts
+    meanwhile waits for the copy to end.
+  - A store another process holds cannot be copied from outside it: the call is refused with
+    `seat_held`. Ask the process that holds it to make the copy.
 - **At shutdown,** `harness.close()`: it stops every run and job (a running job is kept as
   interrupted) and waits for what RPH keeps to be written.
 

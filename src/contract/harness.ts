@@ -365,7 +365,25 @@ export interface SessionsApi {
   compactions(scope: Scope): Promise<CompactionView[]>;
   /** Undoes a summary (S-8, R-38's "Undo the summary"): from the next turn the turns it stood for are carried whole again, until a later compaction; the file keeps both. Owner's presses only (C-24). */
   uncompact(scope: Scope, id: string): Promise<CompactionView[]>;
+  /**
+   * A consistent copy of a root session's store (its database, build 2), for a backup: written whole
+   * to `to`, a path the host names in a folder that is there, where nothing is yet; a plain SQLite
+   * database (no `-wal` beside it) that opens as the store did, holding every commit made before the
+   * copy began and nothing of one made after. `owner` names the root session as `DurablePort.file`
+   * is asked for it. Where this process holds it open (a turn, a job or a talk works on it, or it
+   * waits out `durable.idleSeconds`), the copy is made through that connection between two of its
+   * commits: a commit under way finishes first, and the run's next commit waits while the copy is
+   * written, which takes about as long as reading the store once. Where nothing holds it, the file
+   * is opened for the copy alone, and a seat asked for meanwhile waits for the copy to end. A
+   * session with no store answers `none`, and none is made for it; so does every session where the
+   * host gives no `durable` port. Another process holding the store refuses it with `seat_held`
+   * (`SeatHeld`): a store open in a process is copied by asking that process.
+   */
+  copyStore(owner: { user: string; chat?: string; session: string }, to: string): Promise<StoreCopy>;
 }
+
+/** What `SessionsApi.copyStore` did: the copy's size in bytes, or that the session has no store. */
+export type StoreCopy = { copied: true; bytes: number } | { copied: false; reason: "none" };
 
 /** A compaction as the Sessions page shows it (S-8). */
 export interface CompactionView {

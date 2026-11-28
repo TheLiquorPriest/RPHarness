@@ -1,12 +1,17 @@
 // The kit's cases for the place of each root session's database (build 2, `DurablePort`): where a
 // host gives one, the path is the host's own and absolute, one for each root session and the same
-// every time it is asked, and a seat opened there keeps what it was given across a close. A host that
-// gives no such place runs every agent in memory, and these cases ask nothing of it.
+// every time it is asked, a seat opened there keeps what it was given across a close, and a store a
+// seat holds is copied, for a backup, to a path the host names, the copy holding what was given. A
+// host that gives no such place runs every agent in memory, and these cases ask nothing of it.
 
-import { isAbsolute } from "node:path";
+import { mkdtemp, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { isAbsolute, join } from "node:path";
 import { expect, test } from "bun:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { Seat } from "../../durable/seat";
+import { Seats } from "../../durable/seats";
 import type { KitContext } from "./context";
 
 function seatAt(file: string): Promise<Seat> {
@@ -43,6 +48,38 @@ export function durableCases(ctx: KitContext<"durable">): void {
       expect(entries.items.map((entry) => entry.data)).toContainEqual({ note: "The lamp was lit at dusk." });
     } finally {
       await again.close();
+    }
+  });
+
+  test("where the host gives that place, a store a seat holds is copied to a path the host names, and the copy, a store with nothing beside it, holds what was given", async () => {
+    const port = ctx.env.durable;
+    if (port === undefined) return;
+    const owner = { user: ctx.scope.user, chat: ctx.scope.chat, session: "kit-session-copy" };
+    const settings = { progressMs: 100, persistWithinMs: 1000, resumeJobs: true, synchronous: "normal" as const };
+    const quiet = (): void => undefined;
+    const seats = new Seats(port, { debug: quiet, info: quiet, warn: quiet, error: quiet }, settings);
+    const folder = await mkdtemp(join(tmpdir(), "rph-kit-copy-"));
+    try {
+      expect(await seats.copy(owner, join(folder, "none.sqlite"))).toEqual({ copied: false, reason: "none" });
+      const held = await seats.hold(owner, settings);
+      const handle = (await held.seat.harness.conversation(await held.seat.conversation("kit-lead"), BACKGROUND_CONTEXT))!;
+      await handle.submit({ type: "write", entry: { kind: "kit.note", data: { note: "The tide turned at noon." } } }, BACKGROUND_CONTEXT);
+      const to = join(folder, "copy.sqlite");
+      expect(await seats.copy(owner, to)).toMatchObject({ copied: true });
+      held.release();
+      expect(existsSync(`${to}-wal`)).toBe(false);
+      const copy = await seatAt(to);
+      try {
+        const made = await copy.find("kit-lead");
+        expect(made).toBeDefined();
+        const entries = await (await copy.harness.conversation(made!, BACKGROUND_CONTEXT))!.entries({}, 10, undefined, BACKGROUND_CONTEXT);
+        expect(entries.items.map((entry) => entry.data)).toContainEqual({ note: "The tide turned at noon." });
+      } finally {
+        await copy.close();
+      }
+    } finally {
+      await seats.close();
+      await rm(folder, { recursive: true, force: true });
     }
   });
 }

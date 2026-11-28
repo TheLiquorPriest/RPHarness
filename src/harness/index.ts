@@ -201,6 +201,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       },
       listing,
       closed: sessionClosed,
+      ...(seats !== undefined ? { copyStore: (owner: { user: string; chat?: string; session: string }, to: string) => seats.copy(owner, to) } : {}),
       log: env.log,
       told,
       // His session-close hooks: a run of the host's word of its own, as `told`'s, with no agent.

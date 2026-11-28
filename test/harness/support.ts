@@ -141,6 +141,8 @@ export interface StageOptions {
   events?: (inner: TurnEvents) => TurnEvents;
   /** How the agents' files are read and written: tests can hold a read back. */
   filesPort?: (inner: FilesPort) => FilesPort;
+  /** The whole environment the harness is given, made from the stage's (and from each restart's): a test can stand a host of other ids in front of the folder host. */
+  around?: (env: Environment) => Environment;
   /** Each time an agent's model is asked for, by its count from 1: a test can hold the answer back. */
   modelAsked?: (count: number) => void | Promise<void>;
   /** Each agent session the harness lets go (the model layer's `ended`), as it does. */
@@ -310,7 +312,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
     },
     ended: (_user: string, session: string) => options.ended?.(session),
   };
-  const made = (over: Environment) => createHarness(over, { ...(options.fetch !== undefined ? { fetch: options.fetch } : { models: scripted }), ids: () => `id-${(next += 1)}` });
+  const made = (over: Environment) => createHarness(options.around?.(over) ?? over, { ...(options.fetch !== undefined ? { fetch: options.fetch } : { models: scripted }), ids: () => `id-${(next += 1)}` });
   let harness = made(env);
   // A second host over the same folder, for its place of each root session's database alone.
   let other: FolderHost | undefined;

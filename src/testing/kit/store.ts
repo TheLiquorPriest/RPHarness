@@ -7,6 +7,7 @@ import { expect, test } from "bun:test";
 import type { AgentRef, JobView, JsonValue, Scope, TraceEvent, TraceKind, TraceRecord, Usage } from "../../contract/index";
 import type { KitContext } from "./context";
 import { KIT_OTHER_USER, unlessRefused } from "./context";
+import { idOfSegment, keySegment } from "../../keys";
 
 export function storeCases(ctx: KitContext<"store">): void {
   test("a value is kept whole, and a key with none gives undefined", async () => {
@@ -33,6 +34,16 @@ export function storeCases(ctx: KitContext<"store">): void {
     await ctx.env.store.delete(ctx.scope, "kit/approvals/a");
     await ctx.env.store.delete(ctx.scope, "kit/approvals/never-set");
     expect(await ctx.env.store.list(ctx.scope, "kit/approvals/")).toEqual(["kit/approvals/b"]);
+  });
+
+  test("keys RPH makes from ids of any shape (your chats', sessions', runs', connections'), none of them a key segment as it is, are keys your store takes, and each id comes back from its key", async () => {
+    const ids = ["~no-chat", "a chat", "a/b", "Café", "x--looks-written", ".", "_", "kit-plain.id_1"];
+    for (const [at, id] of ids.entries()) await ctx.env.store.set(ctx.scope, `kit/ids/${keySegment(id)}`, at);
+    const keys = await ctx.env.store.list(ctx.scope, "kit/ids/");
+    expect(keys.map((key) => idOfSegment(key.slice("kit/ids/".length))).sort()).toEqual([...ids].sort());
+    for (const [at, id] of ids.entries()) expect(await ctx.env.store.get(ctx.scope, `kit/ids/${keySegment(id)}`)).toBe(at);
+    // An id that is a key segment already is written as itself, so keys written before stay where they were.
+    expect(keys).toContain("kit/ids/kit-plain.id_1");
   });
 
   test("two users' values under the same key stay apart, and a list by prefix gives only the user's own keys", async () => {

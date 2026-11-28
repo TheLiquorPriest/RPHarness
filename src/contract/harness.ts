@@ -5,7 +5,7 @@
 import type { AgentRef, Effort, RunScope, Scope, Usage, UserScope } from "./common";
 import type { Environment } from "./environment";
 import type { RuleFiring } from "./events";
-import type { LayerLevel } from "./files";
+import type { LayerLevel, SkillMode } from "./files";
 import type { ModelsApi, ToolsAs } from "./models";
 import type { AgentOperation, TraceDelta, TraceRecord } from "./trace";
 import type { JobPage, JobQuery } from "./store";
@@ -443,6 +443,8 @@ export interface RuleView {
   judge?: "part" | "yes" | "connection";
   /** The farther files of the same name it replaces (§5.2). */
   replaces: { level: LayerLevel; path: string }[];
+  /** The skills whose whole text follows its own (`skills:`), by name; absent where it names none. */
+  skills?: string[];
 }
 
 /** A rule run against a past turn: whether it would have fired, and on what. */
@@ -771,6 +773,29 @@ export interface DefinitionsApi {
   declared(scope: Scope, agent: string): Promise<DeclaredTools>;
   /** Every tool the registry holds for a scope, built as a run builds it (RPH's own and the host's, a host tool under one of RPH's names left out), each name once, in name order (C-T14). A read. */
   tools(scope: Scope): Promise<RegisteredTool[]>;
+  /**
+   * How each skill in force stands before each definition's agents at a scope (series 1.2.1's
+   * design of agents, item 5): a definition by a skill, its mode, what says so, and the rules in
+   * force for that definition that name the skill. What the Agents page draws its grid from. A read.
+   */
+  skills(scope: Scope): Promise<DefinitionSkill[]>;
+}
+
+/** How one skill stands before one definition's agents at a scope, as a run reads it. */
+export interface DefinitionSkill {
+  definition: string;
+  skill: string;
+  mode: SkillMode;
+  /**
+   * What says so, the first that names it in this order: the setting `agents.<definition>.skills`'s
+   * entry for the skill, the definition's `skills:` entry for it, the setting's `*`, the header's
+   * `*`; else nothing, and the skill is `listed`. `entry` is the skill's name or `*`; a setting's
+   * `level` and `path` are those of the config file that decides it, a header's those of the
+   * definition's file.
+   */
+  from: { by: "setting"; entry: string; level: LayerLevel; path: string } | { by: "header"; entry: string; level: LayerLevel; path: string } | { by: "default" };
+  /** The rules in force for the definition whose `skills:` names the skill: each puts it before the agent when it fires, whatever its mode. */
+  rules: { name: string; path: string; level: LayerLevel; trigger: RuleTrigger }[];
 }
 
 // ---------------------------------------------------------------- what a model call was sent

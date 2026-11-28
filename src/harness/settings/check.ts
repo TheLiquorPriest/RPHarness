@@ -2,7 +2,7 @@
 // sets through it, and a host's settings page can check a value with it before writing it, so the
 // two take and refuse the same values, for the same reason.
 
-import type { JsonValue, SettingDef } from "../../contract";
+import type { JsonObject, JsonValue, SettingDef } from "../../contract";
 import { isNamed } from "./entry";
 
 /** What a check of a value finds: the value as the setting reads it; or why the setting takes no such value, with what of it is read all the same. */
@@ -35,7 +35,9 @@ function takesWords(def: SettingDef): string {
             ? "true or false"
             : t.type === "text"
               ? "a line of text"
-              : "a list of names";
+              : t.type === "texts"
+                ? "a list of names"
+                : `a mapping of names, each one of ${t.values.join(", ")}`;
   return def.orNone === true ? `${what}, or ~ for ${def.none ?? "none"}` : what;
 }
 
@@ -43,8 +45,9 @@ function takesWords(def: SettingDef): string {
  * Whether a setting takes a value, and the value as the setting reads it: a line of text trimmed,
  * `~` (null) where the setting takes that. A list with an item that is not a name (not text, or blank) is refused with its
  * names kept, as the contract's `texts` says: a reader reads the names and passes the other items
- * over; a page refuses the list. `connection` is the name the key is set under, where the key has
- * `<connection>` or `<definition>`.
+ * over; a page refuses the list. A mapping of choices with an entry whose name is blank or whose
+ * value is none of its values is refused the same way, the other entries kept. `connection` is the
+ * name the key is set under, where the key has `<connection>` or `<definition>`.
  */
 export function checkSettingValue(def: SettingDef, value: JsonValue, connection?: string): SettingCheck {
   const key = connection === undefined ? def.key : def.key.split(".").map((part) => (isNamed(part) ? connection : part)).join(".");
@@ -68,6 +71,17 @@ export function checkSettingValue(def: SettingDef, value: JsonValue, connection?
       if (names.length === value.length) return { ok: true, value: names };
       const others = value.filter((item) => typeof item !== "string" || item.trim() === "").map((item) => valueWords(item));
       return { ok: false, why: `${key} takes a list of names, and ${others.join(", ")} ${others.length === 1 ? "is not one" : "are not names"}.`, kept: names };
+    }
+    case "choices": {
+      if (typeof value !== "object" || Array.isArray(value)) return refused;
+      const kept: JsonObject = {};
+      const others: string[] = [];
+      for (const [name, choice] of Object.entries(value)) {
+        if (name.trim() !== "" && typeof choice === "string" && t.values.includes(choice)) kept[name] = choice;
+        else others.push(`${valueWords(name)}: ${valueWords(choice)}`);
+      }
+      if (others.length === 0) return { ok: true, value: kept };
+      return { ok: false, why: `${key} takes a mapping of names, each one of ${t.values.join(", ")}, and ${others.join(", ")} ${others.length === 1 ? "is not one" : "are not"}.`, kept };
     }
   }
 }

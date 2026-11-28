@@ -24,7 +24,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ToolResultMessage } from "@earendil-works/pi-ai";
 import type { AgentRef, AttachMoment, BodyFields, ConsentGrant, Environment, JsonValue, LimitHit, Log, ModelLimits, SentItem, ToolCtx } from "../contract";
 import { givenFor, loadGuidance, purposeFields } from "../files";
-import type { AgentDefinition, DefinitionLimits, Fields, Guidance, LinesPart, PromptPart, RuleRun, TemplatePart } from "../files/api";
+import type { AgentDefinition, DefinitionLimits, Fields, Guidance, LinesPart, PromptPart, RuleRun, SkillChoices, TemplatePart } from "../files/api";
 import { userMessage } from "../harness/prompt";
 import { type NamedText, partsOf, sentOf } from "../harness/parts";
 import { placed } from "../harness/requests";
@@ -35,6 +35,7 @@ import { type CompactFacts, Compactor, saveBeforeCompaction } from "../sessions/
 import { tokensOf } from "../model/tokens";
 import type { AgentModel, ModelSource, UserChoice } from "../model/source";
 import { answer, type Held, type HeldTool, type Words } from "../tools";
+import { worded } from "../tools/registry";
 import { changedText, openingOf, pinsOf } from "../harness/opening";
 import { attach, type Hands, joined, type Wanted } from "./attachments";
 import { briefPlaced, windowed, type Windows } from "../harness/window";
@@ -109,8 +110,8 @@ export interface TeamDeps {
   unregistered(definition: string, tools: readonly string[]): void;
   /** What runs around each of an agent's tool calls, made for that agent as the lead's is made for the lead; `parent` is the call its work hangs under, none for the first agent of a run the user started. */
   gate(agent: AgentRef, parent: ParentCall | undefined, tools: readonly HeldTool[]): ToolGate;
-  /** The texts the turn's runners send a model. */
-  texts(): RunnerTexts;
+  /** The texts the runners of agents of `definition` send a model, as it words them (its own `tool-notices`, `continue-after-*`); without one, the run's. */
+  texts(definition?: string): RunnerTexts | Promise<RunnerTexts>;
   /** The turn's rules. */
   rules(): RuleRun;
   /** The `question:` rules' judging model, which every agent of the run is asked about; none asks nothing. */
@@ -125,6 +126,8 @@ export interface TeamDeps {
   terms(definition: string): CallTerms;
   /** The limits an agent of that definition is held to: its header's, with what the settings set for it standing over them (`agents.<definition>.limits`). */
   limits(definition: AgentDefinition): DefinitionLimits | undefined;
+  /** How skills stand before an agent of that definition as the user's settings say (`agents.<definition>.skills`), over its header's `skills:`; none where they say nothing. */
+  skills(definition: string): SkillChoices | undefined;
   /** A sub-agent's work began: the turn stops it with the rest, and its time reaches it. The answer forgets the work once it ends. */
   track(entry: { runner: AgentRunner; work: Work }): () => void;
   /** A sub-agent's model's room, for its window gauge. */
@@ -420,7 +423,8 @@ export class Team implements TeamWork {
   /** How many of each definition were started, for their handles: the session's count where the turn gives it. */
   readonly #numbers: Map<string, number>;
   #started = 0;
-  #loaded: Promise<Loaded> | undefined;
+  /** What the team reads, as each definition words it (the general files under ""): read the first time it is asked. */
+  readonly #loaded = new Map<string, Promise<Loaded>>();
   /** Where a sub-agent's work waits for a place past the sub-agents at once, made at its first use. */
   #line: PlaceLine | undefined;
   /** Its members' stretches of work still going: the turn's end waits for them all. */
@@ -444,7 +448,7 @@ export class Team implements TeamWork {
 
   async delegate(call: DelegateCall, ctx: ToolCtx): Promise<LoopToolResult> {
     const d = this.#d;
-    const loaded = await this.#load();
+    const loaded = await this.#load(ctx.agent.definition);
     const { words } = loaded;
     // A definition's `starts:` names the profiles its agent may start; without the line, any.
     const starts = (await d.guidance.definition(ctx.agent.definition))?.starts;
@@ -496,7 +500,7 @@ export class Team implements TeamWork {
    */
   async task(call: TaskCall, ctx: ToolCtx): Promise<LoopToolResult> {
     const d = this.#d;
-    const loaded = await this.#load();
+    const loaded = await this.#load(ctx.agent.definition);
     const { words } = loaded;
     if (call.pieces.length === 0) return answer(words("task_none"), true);
     const level = (this.#members.get(ctx.agent.id)?.level ?? 0) + 1;
@@ -601,7 +605,7 @@ export class Team implements TeamWork {
    */
   async reader(question: string, sources: readonly NamedText[], ctx: ToolCtx): Promise<LoopToolResult> {
     const d = this.#d;
-    const loaded = await this.#load();
+    const loaded = await this.#load(ctx.agent.definition);
     const { words } = loaded;
     const name = d.reader?.();
     if (name === undefined || (await d.guidance.definition(name)) === undefined) return answer(words("no_reader", name !== undefined ? { agent: name } : {}), true);
@@ -771,18 +775,21 @@ export class Team implements TeamWork {
     const ref: AgentRef = { id: `${definition.name}-${number}`, definition: definition.name, ...(origin.agent !== undefined ? { parent: origin.agent } : {}), ...(d.job !== undefined ? { job: d.job } : {}), ...(call.plays !== undefined ? { plays: call.plays } : {}) };
     this.#definitions.set(ref.id, definition.name);
     const fields = fieldsOf(ref);
+    // Its tools as its definition words them, its block and its brief's frame as well (`Guidance.as`).
     const held = d.hold(definition.tools);
+    const tools = await worded(held.tools, d.guidance.as(definition.name));
+    const own = await this.#load(definition.name);
     const limits = d.limits(definition);
     if (held.missing.length > 0) d.unregistered(definition.name, held.missing);
     // Its opening block, made as every agent's is (§5.2), by the one builder.
-    const block = await openingOf({ guidance: d.guidance, agent: definition.name, definition, tools: held.tools, isTool: (name) => d.hold([name]).tools.length > 0, fields, log: d.env.log });
+    const block = await openingOf({ guidance: d.guidance, agent: definition.name, definition, tools, isTool: (name) => d.hold([name]).tools.length > 0, skills: d.skills(definition.name), fields, log: d.env.log });
     const instructions = block.text;
     // What its definition names for the purpose the call names, less what the call leaves out; what the call attaches; and each file pinned for it, read whole now (R-174).
     const wanted = await this.#wanted(definition, call);
     const slice = d.slice?.bind(d);
     // A name of the caller's own window (`call:<id>`, `briefing:<section>`, …) is handed over as the caller's window holds it.
     const callers = origin.agent === undefined ? undefined : d.windows?.of({ id: origin.agent });
-    const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: momentOf(call), ...(slice !== undefined ? { slice } : {}), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(origin.hands !== undefined ? { hands: origin.hands } : {}) }, ref, wanted.list);
+    const given = await attach({ env: d.env, scope: d.trace.scope, lines: own.lines, most: d.perCall(), moment: momentOf(call), ...(slice !== undefined ? { slice } : {}), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(origin.hands !== undefined ? { hands: origin.hands } : {}) }, ref, wanted.list);
     // After them, the texts a tool hands a reader as they are.
     const sources = (call.sources ?? []).map(({ name, text }) => ({ name, text }));
     const attachments = [...given.blocks.map((block) => ({ name: block.name, text: block.text })), ...sources];
@@ -791,7 +798,7 @@ export class Team implements TeamWork {
     // A job the user started has nobody above its agent: its brief has a frame of its own. Without the frame, what every piece is told, the brief and what it is given go as they are, one after another.
     // An agent started within a job's run is told so (`job`): its work is no turn of the roleplay, and the frame's words follow.
     // The agent the user talks with has no brief: what its definition gives it goes as it is, and nothing when it is given nothing.
-    const frame = origin.talk === true ? undefined : origin.agent === undefined ? loaded.jobBrief : loaded.brief;
+    const frame = origin.talk === true ? undefined : origin.agent === undefined ? own.jobBrief : own.brief;
     const brief = frame?.render({ ...fields, ...(ref.job !== undefined ? { job: true } : {}), task: call.brief, attachments, ...briefFields(call) }).text ?? joined([call.shared ?? "", call.brief, ...attachments.map((block) => block.text)]);
     const rules = d.rules();
     const keep = d.keep?.(ref);
@@ -813,23 +820,24 @@ export class Team implements TeamWork {
       terms: d.terms(definition.name),
       ...(instructions !== "" ? { instructions } : {}),
       context: brief === "" ? [] : [briefMessage],
-      tools: held.tools,
-      texts: d.texts(),
+      tools,
+      texts: await d.texts(definition.name),
       limits,
       turn: d.budget(),
       stream: rules.stream(ref),
       runEnd: rules.runEnd,
       afterMessage: rules.afterMessage,
+      runStart: rules.runStart,
       ...(questions !== undefined ? { questions } : {}),
-      gate: d.gate(ref, origin.parent, held.tools),
+      gate: d.gate(ref, origin.parent, tools),
       ...(keep !== undefined ? { keep } : {}),
       ...(d.atRunEnd !== undefined ? { atRunEnd: () => d.atRunEnd?.(ref, origin.parent) ?? Promise.resolve(undefined) } : {}),
       // A run that goes on past an edit (a job's agent; one continued) is told what of its block no
       // longer stands, against its block made again from the files as they stand (R-128).
       changed: async () => {
         const now = loadGuidance(d.env.files, d.trace.scope);
-        const [current, notices] = await Promise.all([now.definition(definition.name), now.part("notices")]);
-        return changedText(block, await openingOf({ guidance: now, agent: definition.name, definition: current, tools: held.tools, isTool: (name) => d.hold([name]).tools.length > 0, fields }), notices);
+        const [current, notices] = await Promise.all([now.definition(definition.name), now.as(definition.name).part("notices")]);
+        return changedText(block, await openingOf({ guidance: now, agent: definition.name, definition: current, tools, isTool: (name) => d.hold([name]).tools.length > 0, skills: d.skills(definition.name), fields }), notices);
       },
       operation: origin.operation,
       ...(origin.purpose !== undefined ? { purpose: origin.purpose } : {}),
@@ -843,7 +851,7 @@ export class Team implements TeamWork {
     const window = model.limits.contextWindow?.tokens;
     if (window !== undefined && window > 0) {
       const ratio = options.terms.charsPerToken;
-      const size = tokensOf(instructions, ratio) + tokensOf(joined([brief]), ratio) + tokensOf(JSON.stringify(held.tools.map(({ name, description, parameters }) => ({ name, description, parameters }))), ratio);
+      const size = tokensOf(instructions, ratio) + tokensOf(joined([brief]), ratio) + tokensOf(JSON.stringify(tools.map(({ name, description, parameters }) => ({ name, description, parameters }))), ratio);
       const room = window - (compaction?.reserveTokens ?? 0);
       if (size > room) {
         d.env.log.info("A sub-agent was not started: what it starts with would not fit its model.", { agent: ref.id, size, room });
@@ -967,6 +975,7 @@ export class Team implements TeamWork {
       stream: rules.stream(ref),
       runEnd: rules.runEnd,
       afterMessage: rules.afterMessage,
+      runStart: rules.runStart,
       ...(questions !== undefined ? { questions } : {}),
       gate: d.gate(ref, parent, d.hold(tools.map((tool) => tool.name)).tools),
       ...(keep !== undefined ? { keep } : {}),
@@ -1079,7 +1088,7 @@ export class Team implements TeamWork {
    */
   async preview(call: DelegateCall, ctx: ToolCtx, as: "sub" | "job"): Promise<LoopToolResult> {
     const d = this.#d;
-    const loaded = await this.#load();
+    const loaded = await this.#load(ctx.agent.definition);
     const { words } = loaded;
     const definition = await d.guidance.definition(call.agent);
     if (definition === undefined) return answer(words("no_agent", { agent: call.agent }), true);
@@ -1126,13 +1135,13 @@ export class Team implements TeamWork {
 
   async ask(call: AskCall, ctx: ToolCtx): Promise<LoopToolResult> {
     // The run's own first agent has nobody to put a question to: asking would end its run unheard.
-    if (!this.#members.has(ctx.agent.id)) return answer((await this.#load()).words("nobody_to_ask", fieldsOf(ctx.agent)), true);
+    if (!this.#members.has(ctx.agent.id)) return answer((await this.#load(ctx.agent.definition)).words("nobody_to_ask", fieldsOf(ctx.agent)), true);
     return { content: [], ask: { question: call.question, searched: call.searched } };
   }
 
   async message(call: MessageCall, ctx: ToolCtx): Promise<LoopToolResult> {
     const d = this.#d;
-    const loaded = await this.#load();
+    const loaded = await this.#load(ctx.agent.definition);
     const member = this.#members.get(call.agent);
     // A handle is held by the agent that started it (§10.5, §13.4), in the turn it started it: no other answers, continues or grants it consent.
     if (member === undefined || member.ref.parent !== ctx.agent.id) return answer(loaded.words("no_handle", { agent: call.agent }), true);
@@ -1141,7 +1150,7 @@ export class Team implements TeamWork {
     if (member.over) return answer(loaded.words("ended", fieldsOf(member.ref)), true);
     // On a seat, a kept agent at work, or waiting for a place to work, takes the message into its work (§2 of build 2's design): it goes in with its next request, and what it says comes back to the call that set it going.
     if (member.anchor !== undefined && (member.runner.working || member.waiting)) {
-      if (member.most !== undefined && member.messages >= member.most) return answer(d.texts().pastMessageCount?.({ agent: member.ref.definition, max: member.most }), true);
+      if (member.most !== undefined && member.messages >= member.most) return answer((await d.texts(ctx.agent.definition)).pastMessageCount?.({ agent: member.ref.definition, max: member.most }), true);
       if (call.keep !== undefined) member.kept = call.keep;
       member.messages += 1;
       if (!member.runner.working || !member.runner.tell(call.message)) (member.told ??= []).push(call.message);
@@ -1152,7 +1161,7 @@ export class Team implements TeamWork {
     if (member.runner.working || member.waiting) return answer(loaded.words("busy", fieldsOf(member.ref)), true);
     if (ctx.signal.aborted) return said("");
     // A message past its definition's count after its first answer is answered, and the agent is not run.
-    if (member.most !== undefined && member.messages >= member.most) return answer(d.texts().pastMessageCount?.({ agent: member.ref.definition, max: member.most }), true);
+    if (member.most !== undefined && member.messages >= member.most) return answer((await d.texts(ctx.agent.definition)).pastMessageCount?.({ agent: member.ref.definition, max: member.most }), true);
     if (call.keep !== undefined) member.kept = call.keep;
     member.messages += 1;
     member.waiting = true;
@@ -1201,6 +1210,8 @@ export class Team implements TeamWork {
    * in them from then on; and the line for a purpose its definition does not have.
    */
   async #again(member: Member, call: MessageCall, loaded: Loaded): Promise<Again> {
+    // What it is given is laid out as its own definition words it.
+    const own = await this.#load(member.ref.definition);
     const d = this.#d;
     const reports: string[] = [];
     let names = [...member.again.keys()];
@@ -1216,7 +1227,7 @@ export class Team implements TeamWork {
     const slice = d.slice?.bind(d);
     const asked: Wanted[] = names.map((ref) => ({ ref, from: member.again.has(ref) ? ("again" as const) : ("definition" as const) }));
     const moment: AttachMoment = { task: member.task, message: call.message, ...(member.for !== undefined ? { purpose: member.for } : {}) };
-    const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment, ...(slice !== undefined ? { slice } : {}) }, member.ref, asked);
+    const given = await attach({ env: d.env, scope: d.trace.scope, lines: own.lines, most: d.perCall(), moment, ...(slice !== undefined ? { slice } : {}) }, member.ref, asked);
     const before = member.again;
     const handed = given.blocks.filter((block) => before.get(block.name) !== block.text).map((block) => ({ name: block.name, text: block.text, had: before.get(block.name) !== undefined }));
     // What it holds from now on: each name of its list, with its text as last given.
@@ -1225,7 +1236,7 @@ export class Team implements TeamWork {
     member.found.push(...handed.map(({ name, text }) => ({ name, text })));
     const sent = sentOf(handed, asked, d.terms(member.ref.definition).charsPerToken);
     // Without the given part, what it is given goes as it is, one after another.
-    const text = loaded.given?.render({ again: true, attachments: handed.map(({ name, text: body, had }) => ({ name, text: body, ...(had ? { changed: true } : { new: true }) })) }).text ?? joined(handed.map((block) => block.text));
+    const text = own.given?.render({ again: true, attachments: handed.map(({ name, text: body, had }) => ({ name, text: body, ...(had ? { changed: true } : { new: true }) })) }).text ?? joined(handed.map((block) => block.text));
     return { text, sent, reports };
   }
 
@@ -1278,7 +1289,7 @@ export class Team implements TeamWork {
   /** Drops what an agent the caller started wrote this turn, which the host staged under the turn (§13.4); the host says what that undoes. */
   async drop(call: DropCall, ctx: ToolCtx): Promise<LoopToolResult> {
     const d = this.#d;
-    const { words } = await this.#load();
+    const { words } = await this.#load(ctx.agent.definition);
     const member = this.#members.get(call.agent);
     if (member === undefined || member.ref.parent !== ctx.agent.id) return answer(words("no_handle", { agent: call.agent }), true);
     // What it writes while it works would come after the drop.
@@ -1292,18 +1303,23 @@ export class Team implements TeamWork {
     return answer(words("dropped", fieldsOf(member.ref)));
   }
 
-  #load(): Promise<Loaded> {
-    this.#loaded ??= (async (): Promise<Loaded> => {
-      const { guidance } = this.#d;
+  /** What the team reads, as `definition` words it (`Guidance.as`), or the general files where none is named. */
+  #load(definition?: string): Promise<Loaded> {
+    const key = definition ?? "";
+    let loading = this.#loaded.get(key);
+    if (loading !== undefined) return loading;
+    loading = (async (): Promise<Loaded> => {
+      const guidance = definition === undefined ? this.#d.guidance : this.#d.guidance.as(definition);
       const [brief, jobBrief, question, lines, given] = await Promise.all([guidance.part(BRIEF_PART), guidance.part(JOB_BRIEF_PART), guidance.part(QUESTION_PART), guidance.part(LINES_PART), guidance.part(GIVEN_PART)]);
       const wordLines = lines?.format === "lines" ? lines : undefined;
       return { brief: template(brief), jobBrief: template(jobBrief), question: template(question), lines: wordLines, given: template(given), words: (name, fields) => wordLines?.line(name, fields) };
     })().catch((error: unknown) => {
       // A read that failed is tried again by the next call.
-      this.#loaded = undefined;
+      this.#loaded.delete(key);
       throw error;
     });
-    return this.#loaded;
+    this.#loaded.set(key, loading);
+    return loading;
   }
 
   /**

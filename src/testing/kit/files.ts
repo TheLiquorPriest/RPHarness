@@ -7,6 +7,7 @@ import { expect, test } from "bun:test";
 import type { AgentRef, FileOp, LayerLevel, Scope, UserScope, Writer } from "../../contract/index";
 import type { KitContext } from "./context";
 import { foundOf, hitsOf, KIT_OTHER_USER, landed, mountOf, sha256, unlessRefused, viewPicture } from "./context";
+import { definitionSkills } from "../../harness/skills";
 
 const ORDER: LayerLevel[] = ["shipped", "global", "character", "chat"];
 
@@ -385,5 +386,17 @@ export function fileCases(ctx: KitContext<"files">): void {
       if (read?.status === "read" && read.text === f.text) leaks.push(f.path);
     }
     expect(leaks).toEqual([]);
+  });
+
+  test("the read of how skills stand before each definition finds, over this host's files, a header's mode for a skill and the rule that names it", async () => {
+    const quiet = (): void => {};
+    const read = await definitionSkills({ files: ctx.env.files, log: { debug: quiet, info: quiet, warn: quiet, error: quiet } }, ctx.scope);
+    expect(read.find((one) => one.definition === "kit-keeper" && one.skill === "kit-tides")).toEqual({
+      definition: "kit-keeper",
+      skill: "kit-tides",
+      mode: "when",
+      from: { by: "header", entry: "kit-tides", level: "global", path: "@global/.agents/kit-keeper.md" },
+      rules: [{ name: "kit-tides-start", path: "@global/.rules/kit-tides-start.md", level: "global", trigger: "moment" }],
+    });
   });
 }

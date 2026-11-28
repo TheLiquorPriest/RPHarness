@@ -20,6 +20,14 @@ export type LayerLevel = "shipped" | "global" | "character" | "chat";
 /** The kinds of guidance that live in folders of their own at each level (§5.4). */
 export type GuidanceKind = "agents" | "skills" | "rules" | "hooks" | "prompts" | "tools";
 
+/**
+ * How a skill stands before an agent (series 1.2.1's design of agents, item 5): `listed` in its index
+ * of skills, for an agent that can load one; `always` its whole text in the agent's opening; `off`
+ * neither, and not to be loaded; `when` not listed, loaded by name, and put before the agent by a
+ * rule that names it. A definition's `skills:` and the setting `agents.<definition>.skills` say which.
+ */
+export type SkillMode = "off" | "listed" | "always" | "when";
+
 /** One level of the tree, where guidance is loaded from. */
 export interface Layer {
   level: LayerLevel;

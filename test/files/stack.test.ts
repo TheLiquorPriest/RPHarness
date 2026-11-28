@@ -235,7 +235,7 @@ describe("the snapshot of an opening block", () => {
     const [definition, part] = await Promise.all([g.definition("lead"), g.part("reply-contract")]);
     if (part?.format !== "template") throw new Error("The fixture contract is not a template.");
     const tool: HeldTool = { name: "file_read", description: "Fixture file_read description.", parameters: { type: "object" }, run: async () => ({ content: [] }), family: "files", tier: "read", from: "rph" };
-    const block = await openingOf({ guidance: g, agent: "lead", definition, tools: [tool], isTool: () => false, contract: { part, form: "tags" } });
+    const block = await openingOf({ guidance: g, agent: "lead", definition, tools: [tool], isTool: () => false, skills: undefined, contract: { part, form: "tags" } });
     const hash = (text: string): string => createHash("sha256").update(text).digest("hex");
 
     expect(block.snapshot.agent).toBe("lead");
@@ -250,7 +250,7 @@ describe("the snapshot of an opening block", () => {
     expect(JSON.parse(JSON.stringify(block.snapshot))).toEqual(block.snapshot);
 
     // The contract rendered for the other form is another part's text: a block made so is compared as changed.
-    const twoStep = await openingOf({ guidance: g, agent: "lead", definition, tools: [tool], isTool: () => false, contract: { part, form: "two-step" } });
+    const twoStep = await openingOf({ guidance: g, agent: "lead", definition, tools: [tool], isTool: () => false, skills: undefined, contract: { part, form: "two-step" } });
     expect(changes(block.snapshot, twoStep.front)).toEqual([{ part: "prompts/reply-contract", change: "changed", path: "@global/.prompts/reply-contract.md", level: "global", text: "Reply in two steps." }]);
   });
 });

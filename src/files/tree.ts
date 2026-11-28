@@ -106,8 +106,19 @@ function base(layer: Layer, listing: Listing): string | undefined {
   return `${layer.mount}${folder}${listing === "examples" ? "/examples" : ""}`;
 }
 
-/** A file's name, from its path below the listing's folder; undefined when it is not one of the listing's files. */
+/** The listings whose files a definition may have its own of, one folder down: `<kind>/<definition>/<name>.md`, listed as `<definition>/<name>`. */
+const WORDED: readonly Listing[] = ["prompts", "tools", "rules"];
+
+/** The folder name no definition's own files take: `<rules>/examples/` holds the examples, and the name is kept from the other kinds as well. */
+const RESERVED = "examples";
+
+/** A file's name, from its path below the listing's folder; undefined when it is not one of the listing's files. A definition's own file is named `<definition>/<name>`. */
 function nameOf(listing: Listing, rest: string): string | undefined {
+  if (WORDED.includes(listing)) {
+    const m = /^(?:([^/]+)\/)?([^/]+)\.md$/.exec(rest);
+    if (m === null || m[1] === RESERVED) return undefined;
+    return m[1] === undefined ? m[2] : `${m[1]}/${m[2]}`;
+  }
   const m = (listing === "skills" ? /^([^/]+)\/SKILL\.md$/ : listing === "manifests" ? /^([^/]+)\.json$/ : /^([^/]+)\.md$/).exec(rest);
   return m?.[1];
 }
@@ -175,7 +186,7 @@ export class Tree {
         try {
           // Every file in the folder (§5.2 "everything loaded", R-183): a find that names no limit stops
           // at the host's own cap, which is for an agent's search, not for loading the owner's guidance.
-          found = await this.files.find(this.scope, { by: "list", path, depth: listing === "skills" ? 2 : 1, limit: Number.POSITIVE_INFINITY });
+          found = await this.files.find(this.scope, { by: "list", path, depth: listing === "skills" || WORDED.includes(listing) ? 2 : 1, limit: Number.POSITIVE_INFINITY });
         } catch (error) {
           this.problems.push({ path, level: layer.level, message: `The folder could not be listed: ${error instanceof Error ? error.message : String(error)}` });
           return [];

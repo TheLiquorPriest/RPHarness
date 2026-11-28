@@ -17,6 +17,7 @@ import { factFields, factsNamed, holds } from "./facts";
 import { namesOf } from "./template";
 import { firedRule, type Rule, type RuleScope } from "./rules";
 import { runPattern } from "./pattern";
+import { withSkills } from "./skills";
 
 export interface RuleRunInput extends Pick<RuleRunOptions, "command" | "commandFailed" | "commandWaiting" | "instance"> {
   /** The run's scope: a chat's, or a job of no chat's, whose run is given no rules. */
@@ -189,6 +190,7 @@ class Run implements RuleRun {
   readonly problems: Problem[] = [];
   readonly runEnd: RunEndRules;
   readonly afterMessage: RunEndRules;
+  readonly runStart: RunEndRules;
   readonly #scope: RunScope;
   /** The rules in force as last read: at the run's start, then at each moment and each model call's start. */
   #rules: readonly Rule[];
@@ -252,6 +254,13 @@ class Run implements RuleRun {
         return this.#due(moment.agent, (rule) => (rule.when.trigger === "moment" && rule.when.at === "after-message" ? "after-message" : undefined));
       },
     };
+    // Every run of an agent a rule names has its start, a piece of its caller's work among them.
+    this.runStart = {
+      due: async (moment) => {
+        await this.#now();
+        return this.#due(moment.agent, (rule) => (rule.when.trigger === "moment" && rule.when.at === "run-start" ? "run-start" : undefined), true);
+      },
+    };
   }
 
   /** The rules as read, each new rule's facts checked once. */
@@ -279,7 +288,7 @@ class Run implements RuleRun {
   }
 
   #for(agent: AgentRef): Rule[] {
-    return this.#rules.filter((rule) => rule.agents === "all" || rule.agents.includes(agent.definition));
+    return this.#rules.filter((rule) => (rule.agents === "all" || rule.agents.includes(agent.definition)) && rule.except?.includes(agent.definition) !== true);
   }
 
   /** Whether `repeat:` lets the rule fire for this agent now. */
@@ -324,16 +333,16 @@ class Run implements RuleRun {
   /** The rule's text, filled from the facts it names and `extra`. */
   async #fill(rule: Rule, agent: AgentRef, extra: Fields): Promise<string> {
     const values = await this.#read(agent, factsNamed(rule.text.fields, this.#factNames), [rule]);
-    return rule.text.render({ ...factFields(values), ...extra }).text;
+    return withSkills(rule.text.render({ ...factFields(values), ...extra }).text, rule.loaded);
   }
 
   /**
    * The rules for `agent` due at a moment (`momentOf` says which moment each is due at, if any), with the facts of the moment read once
    * for all of them. None for an agent started by one of its own definition (`instance`): its moments are its caller's work, and the
-   * rules of a moment speak to its caller.
+   * rules of a moment speak to its caller; but at a run's start (`everyRun`), which is its own.
    */
-  async #due(agent: AgentRef, momentOf: (rule: Rule) => RuleMoment | undefined): Promise<Fired[]> {
-    if (this.#instance?.(agent) === true) return [];
+  async #due(agent: AgentRef, momentOf: (rule: Rule) => RuleMoment | undefined, everyRun = false): Promise<Fired[]> {
+    if (!everyRun && this.#instance?.(agent) === true) return [];
     const candidates = this.#for(agent).flatMap((rule) => {
       const moment = momentOf(rule);
       return moment !== undefined && this.#may(rule, agent) ? [{ rule, moment }] : [];
@@ -361,7 +370,7 @@ class Run implements RuleRun {
       this.#mark(rule, agent);
       out.push({
         firing: { ...firedRule(rule), moment, ...(test !== undefined && value !== undefined ? { fact: { name: test.name, value } } : {}), ...(command !== undefined ? { matched: "yes" } : {}) },
-        text: rule.text.render(factFields(values, test)).text,
+        text: withSkills(rule.text.render(factFields(values, test)).text, rule.loaded),
       });
     }
     return out;
@@ -452,7 +461,7 @@ class Run implements RuleRun {
         const reminded = rule.when.interrupt && !stops;
         return {
           firing: { ...firedRule(rule), moment: "stream", watched: scope.watch, matched, ...(reminded ? { reminded: "connection" as const } : {}) },
-          text: rule.text.render({ matched }).text,
+          text: withSkills(rule.text.render({ matched }).text, rule.loaded),
           interrupt: rule.when.interrupt && stops,
         };
       }

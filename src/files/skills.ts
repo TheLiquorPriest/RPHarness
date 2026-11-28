@@ -1,10 +1,43 @@
 // Skills (§5.4): the Agent Skills shape, a folder with `SKILL.md` holding a name, a description and
-// a body. Only the name and description go in the prompt's index; the body is given when asked for.
+// a body. Only the name and description go in the prompt's index; the body is given when asked for,
+// and whole where a skill is always before an agent or a rule names it, laid out by the skills part's
+// `loaded` block.
 
 import type { FileText } from "../contract/index";
-import type { Problem, Replaced, Skill } from "./api";
+import type { Guidance, Problem, Replaced, Skill } from "./api";
 import { SKILL_FIELDS } from "./api";
 import { fieldLine, problemAt, splitHeader, unknownFields } from "./header";
+
+/** The part that lists the skills in force and lays out a skill's whole text (`.prompts/skills.md`). */
+export const SKILLS_PART = "skills";
+
+/** Each of the skills named that is in force, in the order named, with its whole text: what the skills part's `loaded` block lays out. */
+export async function skillsWhole(guidance: Pick<Guidance, "skill">, names: readonly string[]): Promise<{ name: string; body: string }[]> {
+  const skills = await Promise.all(names.map((name) => guidance.skill(name)));
+  return skills.flatMap((skill) => (skill === undefined ? [] : [{ name: skill.name, body: skill.body.trim() }]));
+}
+
+/**
+ * The skills part rendered with `fields`, its `loaded` block's opening blank line taken off where it
+ * has nothing to stand after; empty where the part is not a template.
+ */
+export async function skillsLaidOut(guidance: Pick<Guidance, "part">, fields: { listed?: true; skills?: { name: string; description: string }[]; loaded?: { name: string; body: string }[] }): Promise<string> {
+  const part = await guidance.part(SKILLS_PART);
+  return part?.format === "template" ? part.render(fields).text.replace(/^\n+/, "") : "";
+}
+
+/** The whole text of each skill named that is in force, laid out by the skills part's `loaded` block, as a rule that names them gives them; empty where none is. */
+export async function skillsText(guidance: Pick<Guidance, "part" | "skill">, names: readonly string[]): Promise<string> {
+  if (names.length === 0) return "";
+  const loaded = await skillsWhole(guidance, names);
+  return loaded.length === 0 ? "" : (await skillsLaidOut(guidance, { loaded })).trimEnd();
+}
+
+/** A rule's text as it is given: its body, then the whole text of the skills it names (`loaded`), a blank line between; the body alone where it names none. */
+export function withSkills(body: string, loaded: string | undefined): string {
+  if (loaded === undefined || loaded === "") return body;
+  return body.trim() === "" ? loaded : `${body.trimEnd()}\n\n${loaded}`;
+}
 
 export function parseSkill(file: FileText, name: string, replaces: Replaced[]): { skill?: Skill; problems: Problem[] } {
   const at = { path: file.path, level: file.level };

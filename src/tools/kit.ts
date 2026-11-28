@@ -3,7 +3,7 @@
 // only what the tool does and what it takes), and its answers, each a line of a file. A tool never
 // says anything in words of its own: an answer whose line the file does not have is given empty.
 import type { JsonObject, JsonSchema, JsonValue, ToolTier } from "../contract";
-import type { Fields } from "../files/api";
+import type { Fields, PromptPart } from "../files/api";
 import type { Misfit } from "../loop/fit";
 import type { LoopTool, LoopToolResult } from "../loop/types";
 
@@ -22,6 +22,19 @@ export interface ToolText {
   description: string;
   arguments: Readonly<Record<string, string>>;
   doing?: string;
+}
+
+/** A tool's file as the tool takes it: its body for the model, its header's `arguments`, and its header's `doing` for a person. None for a part of lines. */
+export function toolTextOf(part: PromptPart | undefined): ToolText | undefined {
+  if (part?.format !== "template") return undefined;
+  const given = part.header["arguments"];
+  const args: Record<string, string> = {};
+  if (typeof given === "object" && given !== null && !Array.isArray(given)) {
+    for (const [name, text] of Object.entries(given)) if (typeof text === "string") args[name] = text;
+  }
+  const doing = part.header["doing"];
+  const body = part.render().text;
+  return { description: body.trim() === "" ? "" : body.trimEnd(), arguments: args, ...(typeof doing === "string" && doing.trim() !== "" ? { doing: doing.trim() } : {}) };
 }
 
 /** A line of the tool answers' file, filled in; undefined when the file has no line of that name. */

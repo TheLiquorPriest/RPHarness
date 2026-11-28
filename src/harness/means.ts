@@ -1,13 +1,13 @@
 // What a turn's run and a job's run (§13.5) both make their agents with: a part of a given
-// format, a tool's file as the tool takes it, the texts the runners send a model from the tool
-// answers' file, and the connection a definition names.
+// format, the texts the runners send a model from the tool answers' file, as each definition reads
+// them, and the connection a definition names.
 import { joined } from "../agents/attachments";
 import type { Log, ModelsApi, RunScope } from "../contract";
-import type { AgentDefinition, LinesPart, PromptPart, TemplatePart } from "../files/api";
+import type { AgentDefinition, Guidance, LinesPart, PromptPart, TemplatePart } from "../files/api";
 import type { RunnerTexts } from "../loop";
 import { connectionNamed } from "../model/runs-on";
 import type { UserChoice } from "../model/source";
-import { invalidFields, type ToolText, type Words } from "../tools";
+import { invalidFields, type Words } from "../tools";
 import { agentEffort, type Settings } from "./settings";
 
 export function template(part: PromptPart | undefined): TemplatePart | undefined {
@@ -16,19 +16,6 @@ export function template(part: PromptPart | undefined): TemplatePart | undefined
 
 export function lines(part: PromptPart | undefined): LinesPart | undefined {
   return part?.format === "lines" ? part : undefined;
-}
-
-/** A tool's file as the tool takes it: its body for the model, its header's `arguments`, and its header's `doing` for a person. */
-export function toolTextOf(part: PromptPart | undefined): ToolText | undefined {
-  const body = template(part);
-  if (body === undefined) return undefined;
-  const given = body.header["arguments"];
-  const args: Record<string, string> = {};
-  if (typeof given === "object" && given !== null && !Array.isArray(given)) {
-    for (const [name, text] of Object.entries(given)) if (typeof text === "string") args[name] = text;
-  }
-  const doing = body.header["doing"];
-  return { description: joined([body.render().text]), arguments: args, ...(typeof doing === "string" && doing.trim() !== "" ? { doing: doing.trim() } : {}) };
 }
 
 /**
@@ -52,6 +39,13 @@ export function runnerTexts(words: Words, goOn: TemplatePart | undefined, broke:
     pastMessageCount: (fields) => words("past_message_count", fields),
     said: (fields) => words("said", fields),
   };
+}
+
+/** The texts a run's runners send a model, from the files as `guidance` reads them: read as a definition (`Guidance.as`), its own wording of them where it has one. */
+export async function runnerTextsOf(guidance: Guidance, schemaShown: number): Promise<RunnerTexts> {
+  const [notices, goOn, broke] = await Promise.all([guidance.part("tool-notices"), guidance.part("continue-after-rule"), guidance.part("continue-after-break")]);
+  const answers = lines(notices);
+  return runnerTexts((name, fields) => answers?.line(name, fields), template(goOn), template(broke), schemaShown);
 }
 
 /** A definition's connection, as its header names it among the user's connections: the choice for the model layer, and the connection's id and name where they are known. */

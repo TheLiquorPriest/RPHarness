@@ -63,7 +63,7 @@ export const SETTINGS: readonly ListedSetting[] = listOf(GROUPS);
 // ---------------------------------------------------------------- what the settings read as
 
 /** What a level may set that a setting takes, by what it takes, as it is read. */
-type TakenBy<T extends SettingTakes> = T extends { type: "whole" | "number" } ? number : T extends { type: "oneOf"; values: readonly (infer V)[] } ? V : T extends { type: "yesNo" } ? boolean : T extends { type: "text" } ? string : readonly string[];
+type TakenBy<T extends SettingTakes> = T extends { type: "whole" | "number" } ? number : T extends { type: "oneOf"; values: readonly (infer V)[] } ? V : T extends { type: "yesNo" } ? boolean : T extends { type: "text" } ? string : T extends { type: "choices"; values: readonly (infer V)[] } ? Readonly<Record<string, V>> : readonly string[];
 
 /** A value a level may set that the setting takes: `~` too, where it takes that. */
 type Taken<D extends SettingEntry> = TakenBy<D["takes"]> | (D extends { readonly orNone: true } ? null : never);
@@ -302,7 +302,7 @@ export class SettingsRead {
       this.#pass(key, "A setting has a value it does not take; its default holds.", fields);
       return undefined;
     }
-    this.#pass(key, "A setting's list has items that are not names; they are passed over, and the rest is read.", fields);
+    this.#pass(key, def.takes.type === "choices" ? "A setting's mapping has entries it does not take; they are passed over, and the rest is read." : "A setting's list has items that are not names; they are passed over, and the rest is read.", fields);
     return check.kept;
   }
 
@@ -459,6 +459,11 @@ export type SettingsHost = Pick<Environment, "files" | "log" | "settingKeys">;
 /** The settings of a scope, as its config files set them over the defaults; a key the harness does not read, or reads no longer, in a section of its own is logged, but the host's own (`Environment.settingKeys`). */
 export async function readSettings(guidance: Guidance, host: SettingsHost, scope: Scope | UserScope): Promise<Settings> {
   return settingsFrom(GROUPS, await levelConfigs(guidance, host.files, scope, host.log), host.log, { gone: GONE, hostKeys: host.settingKeys ?? [] });
+}
+
+/** Each level's config file of a scope, farthest first, as the settings are read from them: what a read that says which level sets a value walks. */
+export function settingLevels(guidance: Guidance, host: Pick<SettingsHost, "files" | "log">, scope: Scope | UserScope): Promise<LevelConfig[]> {
+  return levelConfigs(guidance, host.files, scope, host.log);
 }
 
 /**

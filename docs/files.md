@@ -263,14 +263,20 @@ A header and a body, the text the rule puts in front of an agent. `.rules/exampl
     `reply`), with `judge:` (a connection) and `interrupt: always` (the agent waits for the answer).
     The judging model's prompt is `.prompts/judge.md`.
   - `at:` a moment, `turn-start`, `run-start` (each run of an agent it names: the lead, a sub-agent, a
-    piece of `task`, a job's agent, the writer; its text goes in with the agent's first call, after
-    what starts it, so the opening a provider's cache holds is untouched), `run-end`,
+    piece of `task`, a job's agent, the writer, and the agent of a talk at each message; its text goes
+    in with the agent's first call, after what starts it, so the opening a provider's cache holds is
+    untouched), `run-end`,
     `before-compaction` or `after-message` (after each message of an agent that made tool calls, its
     text going in with the agent's next call: `fact: limits.left <= 2` warns of the last rounds as
     they come), with or without `fact:` (a test of a named fact) or `command:` (a command of yours
     asked yes or no, once the host switches it on).
   - `every:` a number of turns, with or without `fact:`.
-- `repeat:` `once per turn` (left out), `once per session`, `after N turns`, `always`.
+- `repeat:` `once per turn` (left out), `once per session`, `after N turns`, `always`. In a talk,
+  each message is a turn of its thread and the thread is its session: `once per turn` gives a
+  `run-start` rule's text with every message (it stays in the thread's work, so it is read again with
+  each later one), `once per session` with the thread's first message alone. What should stand
+  before a talk's agent on every message without piling up in its work is a skill that is `always`
+  for it, which stands in its opening.
 - `skills:` skills by name (`skills: [combat]`): whenever the rule gives its text, its body (which may
   be empty) is followed by each skill's whole text, laid out by `.prompts/skills.md`'s `loaded`
   block, whatever mode the skill has for the agent. It works with every trigger: an always-on rule

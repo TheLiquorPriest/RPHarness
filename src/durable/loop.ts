@@ -38,6 +38,8 @@ export class DurableLoop implements AgentLoop {
   readonly #listeners = new Set<(event: AgentEvent) => void>();
   readonly #steering: AgentMessage[] = [];
   readonly #followUps: AgentMessage[] = [];
+  /** What was given to its agent before this loop was made and went into no request (after a restart, or a run that ended before taking it): it goes in first, before what its next run starts with. */
+  readonly #left: AgentMessage[] = [];
   readonly #pending = new Set<string>();
   readonly #round = new Map<string, Ended>();
   /** Each call of the answer under way: when its steps before its tool are done, and when it has ended (`#turn`). */
@@ -63,8 +65,8 @@ export class DurableLoop implements AgentLoop {
     this.#tools = [...tools];
     this.#messages = view;
     this.#unfinished = unfinished;
-    // What was given to it while it worked and went into no request before its storage was opened again: placed as it was given, a steer at its next request, a follow-up once it would end.
-    for (const { message, as } of queued) (as === "follow-up" ? this.#followUps : this.#steering).push(message);
+    // What was given to it while it worked and went into no request before this loop was made: it goes in first at its next run, in the order given, whether it was a steer or a follow-up, since the work it was given to has ended.
+    this.#left.push(...queued.map(({ message }) => message));
     const initial = options.initialState ?? {};
     if (initial.model === undefined) throw new Error("A seat's loop needs its agent's model.");
     this.#model = initial.model;
@@ -188,9 +190,9 @@ export class DurableLoop implements AgentLoop {
     this.#seat.queue(this, message, "follow-up");
   }
 
-  /** Whether something given to it while it worked went into no request: its work ended before taking it. */
+  /** Whether something given to it went into no request: its work ended before taking it. */
   get waiting(): boolean {
-    return this.#steering.length > 0 || this.#followUps.length > 0;
+    return this.#steering.length > 0 || this.#followUps.length > 0 || this.#left.length > 0;
   }
 
   abort(): void {
@@ -205,9 +207,8 @@ export class DurableLoop implements AgentLoop {
     this.#added = [];
     this.#emit({ type: "agent_start" });
     if (messages !== undefined) {
-      // What was given to it before this run and went into no request goes first, in the order it was given.
-      this.#place(this.#steering);
-      this.#place(this.#followUps);
+      // What was given to it before this loop was made and went into no request goes first, in the order it was given. What is given after (a steer or a follow-up while this run opens) follows what the run starts with: at its next request, or once it would end.
+      this.#place(this.#left);
       for (const message of messages) {
         this.#emit({ type: "message_start", message });
         this.#emit({ type: "message_end", message });
@@ -223,8 +224,9 @@ export class DurableLoop implements AgentLoop {
     }
   }
 
-  /** Before each request (pi durable's `beforeRequest`): the runner's request hook, whose answer is the whole request. */
+  /** Before each request (pi durable's `beforeRequest`): what was left from before this loop (where a run that goes on after a reopen first places it), then what was steered in, then the runner's request hook, whose answer is the whole request. */
   async beforeRequest(): Promise<Message[]> {
+    this.#place(this.#left);
     this.#place(this.#steering);
     const update = await this.#o.prepareRequest?.({ context: { messages: this.#messages, tools: this.#tools }, model: this.#model, thinkingLevel: this.#thinkingLevel });
     const context = update?.context?.messages ?? this.#messages;

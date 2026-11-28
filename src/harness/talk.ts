@@ -20,13 +20,14 @@
 // opening any thread's database. A thread is read from the work its database keeps, not from its
 // session's lines: the work holds the thinking, each call's arguments whole and how each message
 // given at work joined it, which the lines do not.
-import type { AgentRef, JsonValue, ReplySink, RunScope, TalkEntry, TalksApi, TalkView, Usage, UserScope } from "../contract";
+import type { AgentRef, JsonObject, JsonValue, ReplySink, RunScope, TalkEntry, TalksApi, TalkView, Usage, UserScope } from "../contract";
 import type { Seat } from "../durable/seat";
 import type { Seats } from "../durable/seats";
 import { CUT_RESULTS, entriesOf, INPUT, QUEUED, resultOf } from "../durable/view";
 import { loadGuidance } from "../files";
 import { type JobCore, prepareJob } from "../jobs/run";
 import type { AgentOutcome } from "../loop";
+import type { RuleMemory } from "../files/api";
 import type { Joins } from "../loop/types";
 import { closingOf } from "../sessions/api";
 import { readSettings } from "./settings";
@@ -67,6 +68,8 @@ type TalkRecord = {
   last: number;
   state: "open" | "closed";
   first: string;
+  /** What its rules remembered after its last message (a `RuleMemory`, as the store keeps it): each message is a turn of the thread to them, so `repeat: once per session` and `after N turns` hold across its messages. */
+  rules?: JsonObject;
 };
 
 /** Where the store keeps the user's threads, by chat (`_` for those of no chat). */
@@ -88,9 +91,11 @@ function threadKey(scope: RunScope): string {
 /** A thread's record as the store keeps it; undefined where there is none, or what is there is not one. */
 function recordOf(value: JsonValue | undefined): TalkRecord | undefined {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
-  const { agent, agents, opened, last, state, first } = value;
+  const { agent, agents, opened, last, state, first, rules } = value;
   if (typeof agent !== "string" || !Array.isArray(agents) || typeof opened !== "number" || typeof last !== "number" || (state !== "open" && state !== "closed") || typeof first !== "string") return undefined;
-  return { agent, agents: agents.filter((one): one is string => typeof one === "string"), opened, last, state, first };
+  // Its rules' memory is written only by the rules' own `memory()`: taken as it was written, where it is there.
+  const memory = typeof rules === "object" && rules !== null && !Array.isArray(rules) && typeof rules["turns"] === "number" ? rules : undefined;
+  return { agent, agents: agents.filter((one): one is string => typeof one === "string"), opened, last, state, first, ...(memory !== undefined ? { rules: memory } : {}) };
 }
 
 /** A thread's scope from its user, its chat and its session. */
@@ -232,7 +237,10 @@ export class Talks {
     const { core } = this.#d;
     const loop = await seat.loop(conversation, { fresh: false });
     const id = core.ids();
-    const prepared = await prepareJob(core, { id, scope, call: { agent, brief: "", attach: [] }, spend: await core.usage.spend(scope.user), talk: { loop, ...(message !== undefined ? { message } : {}) } });
+    // Its rules go on from what they remembered after the thread's last message, this message one more turn of it.
+    const kept = (await this.#record(scope))?.rules as unknown as RuleMemory | undefined;
+    const memory: RuleMemory = kept !== undefined ? { ...kept, turns: kept.turns + 1 } : { turns: 1, fired: {}, held: [] };
+    const prepared = await prepareJob(core, { id, scope, call: { agent, brief: "", attach: [] }, spend: await core.usage.spend(scope.user), talk: { loop, memory, ...(message !== undefined ? { message } : {}) } });
     if (!("run" in prepared)) {
       const said = "content" in prepared ? prepared.content.map((part) => (part.type === "text" ? part.text : "")).join("") : prepared.blocked.reason;
       sink.error({ code: "failed", detail: said });
@@ -270,6 +278,13 @@ export class Talks {
     } finally {
       thread.tell = undefined;
       thread.run = undefined;
+      const remembered = prepared.ruleMemory?.();
+      if (remembered !== undefined) {
+        await core.env.store.update({ user: scope.user }, recordKey(scope), (current) => {
+          const record = recordOf(current);
+          return record !== undefined ? { ...record, rules: remembered as unknown as JsonObject } : current;
+        });
+      }
     }
     return true;
   }
@@ -408,16 +423,24 @@ function timeOf(message: { timestamp?: unknown }): number {
 }
 
 /**
- * A thread's entries from its agent's conversation, in the order written: the user's messages (its
- * input, and each given at work, as it joined), each answer whole with its thinking, and each tool
- * call with its answer, which pi durable's own words are left out of. `named`: the ids carry the
- * agent, where a thread has more than one.
+ * A thread's entries from its agent's conversation, in the order of its work: the user's messages
+ * (its input, and each given at work, as it joined), each answer whole with its thinking, and each
+ * tool call with its answer, which pi durable's own words are left out of. A message given at work
+ * is stored the moment it is given, which may be before the input of the run it joined is written
+ * (it came while that run opened): it is read after that input, before the next answer, where the
+ * work took it. `named`: the ids carry the agent, where a thread has more than one.
  */
 export function talkEntries(records: readonly EntryRecord[], agent: string, named: boolean): TalkEntry[] {
   const ref: AgentRef = { id: agent, definition: agent };
   const idOf = (entry: EntryRecord, i: number): string => `${named ? `${agent}:` : ""}${entry.id}.${i}`;
   const out: TalkEntry[] = [];
   const calls = new Map<string, Extract<TalkEntry, { kind: "tool" }>>();
+  // Messages given at work, read once the work's next answer comes (or the read ends).
+  let given: TalkEntry[] = [];
+  const flush = (): void => {
+    out.push(...given);
+    given = [];
+  };
   for (const entry of records) {
     if (entry.kind === INPUT) {
       (entry.model ?? []).forEach((message, i) => {
@@ -428,8 +451,9 @@ export function talkEntries(records: readonly EntryRecord[], agent: string, name
       if (typeof data !== "object" || data === null || Array.isArray(data)) continue;
       const message = data["message"] as unknown as AgentMessage | undefined;
       if (typeof message !== "object" || message === null || !("role" in message) || message.role !== "user") continue;
-      out.push({ id: idOf(entry, 0), at: timeOf(message), kind: "user", text: textOf(message.content), ...(data["as"] === "follow-up" ? { followUp: true as const } : { steer: true as const }) });
+      given.push({ id: idOf(entry, 0), at: timeOf(message), kind: "user", text: textOf(message.content), ...(data["as"] === "follow-up" ? { followUp: true as const } : { steer: true as const }) });
     } else if (entry.kind === "pi.assistant") {
+      flush();
       const message = entry.model?.[0];
       if (message?.role !== "assistant") continue;
       const text = message.content.map((part) => (part.type === "text" ? part.text : "")).join("");
@@ -450,6 +474,7 @@ export function talkEntries(records: readonly EntryRecord[], agent: string, name
       if (result.isError || CUT_RESULTS.has(result)) call.error = true;
     }
   }
+  flush();
   return out;
 }
 

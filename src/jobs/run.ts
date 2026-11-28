@@ -10,6 +10,7 @@ import { AGENT_TOOLS, agentDrop, agentMessage, askAuthor, delegate, task, Team }
 import type { DelegateCall } from "../agents/tools";
 import type { AgentRef, Environment, JobLimits, JobWrite, JsonValue, LimitHit, ModelsApi, RunScope, ToolCtx, Usage } from "../contract";
 import { createFacts, loadGuidance, type PartFields } from "../files";
+import type { RuleMemory } from "../files/api";
 import { AgentRuns } from "../harness/agent-run";
 import { Judges } from "../harness/judge";
 import type { LiveHub } from "../harness/live";
@@ -86,9 +87,11 @@ export interface JobAsk {
    * names, its thread `scope.session`. Its agent has no brief; it works on `loop`, its thread's
    * conversation, which keeps its work from one message to the next, and its work begins with the
    * message; with none, with what was given to the agent while it last worked and no request took.
+   * `memory`: what the thread's rules remembered after its last message, each message counting as a
+   * turn of the thread, so `repeat: once per session` and `after N turns` hold across its messages.
    * It is no job: no job's hooks run for it, and its agents' writes are no job's.
    */
-  talk?: { loop: LoopMaker; message?: string };
+  talk?: { loop: LoopMaker; message?: string; memory?: RuleMemory };
   /**
    * A job a restart cut off, found live in its root session's database (build 2): its agent's work
    * goes on there as it stood, the call the restart cut off answered as cut off, and its run counts
@@ -124,6 +127,8 @@ export interface PreparedJob {
   missing: string[];
   /** A message for its first agent while it works (a talk's next message), as `as` says it joins (a steer at its next call, by default, or a follow-up once it would end): false where it is not working. None: it takes none (a tag check). */
   tell?(text: string, as?: Joins): boolean;
+  /** What its rules remember now (a talk keeps it with its thread for the next message). None: it has no rules (a tag check). */
+  ruleMemory?(): RuleMemory;
   /** Runs it to its end. `hearing` is told what its agent writes, what all its agents have spent and each write any of them makes, as they happen; the signal stops every agent of it. */
   run(signal: AbortSignal, hearing: JobHearing): Promise<JobEnd>;
   /** The job ends without its run having begun (refused, cancelled while it waited): what it holds is let go. Nothing where it ran. */
@@ -166,6 +171,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     }),
     ...(settings.ruleWindow !== undefined ? { window: settings.ruleWindow } : {}),
     patternTime: settings.patternTime,
+    ...(ask.talk?.memory !== undefined ? { memory: ask.talk.memory } : {}),
     // A pattern that ran out of time is shown in the run's trace and the log (R-55).
     ranOut: (agent, rule, length) => {
       trace.event(agent, undefined, { kind: "rule_failed", rule: rule.rule, path: rule.path, why: "time", length });
@@ -419,6 +425,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     day,
     missing: [...made.missing],
     tell: (text, as) => runner.tell(text, as),
+    ruleMemory: () => rules.memory(),
     release: async () => seated?.end(),
     async run(signal, hearing) {
       const startedAt = env.clock.now();

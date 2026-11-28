@@ -15,7 +15,7 @@ import type { AgentMessage, AgentOptions, AgentTool } from "@earendil-works/pi-a
 import type { Api, AssistantMessageEventStream, Message, Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { createModels, createProvider } from "@earendil-works/pi-ai/models";
-import { configure, createRegistry, defineDocFamily, defineExtension, defineTask, defineTool, GenerationTask, Harness, hook, hookTask, LiveDoc, ProviderDoc, ToolTask, type AfterToolsDecision, type AgentChange, type Conversation, type ConversationId, type EntryRecord, type JsonObject, type Registry, type Report, type ToolExecutionApi, type ToolExecutionResult, type ToolRegistration } from "@earendil-works/pi-durable";
+import { configure, createRegistry, defineDocFamily, defineExtension, defineTask, defineTool, GenerationTask, Harness, hook, hookTask, LiveDoc, ProviderDoc, ToolTask, type AfterToolsDecision, type AgentChange, type AnyTask, type Conversation, type ConversationId, type EntryRecord, type JsonObject, type Registry, type Report, type ToolExecutionApi, type ToolExecutionResult, type ToolRegistration } from "@earendil-works/pi-durable";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import type { TeamLoops } from "../agents/team";
 import type { LoopMaker } from "../loop/types";
@@ -111,6 +111,8 @@ export class Seat {
   readonly #unfound = new WeakMap<DurableLoop, { inputs: AgentMessage[]; answers: AgentMessage[]; results: Map<string, AgentMessage> }>();
   readonly #tools = new Map<string, ToolRegistration>();
   readonly #calls = new AsyncLocalStorage<Call>();
+  /** Tasks of RPH's own the seat runs beside its agents' work (a job, a kept agent's anchor), by their names. */
+  readonly #tasks = new Map<string, AnyTask>();
 
   private constructor(harness: Harness, registry: Registry) {
     this.harness = harness;
@@ -249,6 +251,17 @@ export class Seat {
     return { conversation, work: work.slice(0, at + 1) };
   }
 
+  /** Installs tasks of RPH's own (`defineTask`) for the seat to run: a job's, a kept agent's anchor. One of a name already installed is replaced. */
+  addTasks(tasks: readonly AnyTask[]): void {
+    for (const task of tasks) this.#tasks.set(task.definition.name, task);
+    this.#install();
+  }
+
+  /** The tool call of the seat being run where this is asked, for what that call starts beneath itself in its own commits; none outside one. */
+  current(): ToolExecutionApi | undefined {
+    return this.#calls.getStore()?.api;
+  }
+
   /** Lets go of every agent's loop: nothing holds the seat, so no agent's work on it goes on. */
   forget(): void {
     this.#loops.clear();
@@ -379,7 +392,7 @@ export class Seat {
       defineExtension({
         name: "rph",
         tools: [...this.#tools.values()],
-        tasks: [END],
+        tasks: [END, ...this.#tasks.values()],
         hooks: [
           hook(GenerationTask, {
             beforeRequest: async (_request, api) => {

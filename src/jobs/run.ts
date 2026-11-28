@@ -32,6 +32,7 @@ import { WINDOW, windowTool } from "../tools/window";
 import { JOB_START, jobStart, type JobsWork } from "./tool";
 import { JOB_SEARCHED, jobTools } from "./tools";
 import { keptPrompt, PROMPT_TOOLS, promptMapWrite, promptSlice, promptTool, type TurnPrompt } from "../prompt";
+import type { Seats } from "../durable/seats";
 
 /** RPH's own tools a job's agents may hold, each described by its file in `.tools/`. */
 const JOB_TOOLS = ["file_read", "file_find", "file_write", "todo", ...AGENT_TOOLS, ...BASE_TOOLS, ...SEARCH_TOOLS, JOB_START, ...JOB_SEARCHED, ...PROMPT_TOOLS, WINDOW] as const;
@@ -52,6 +53,8 @@ export interface JobCore {
   external: External;
   /** The keepers of the values parts were rendered with (C17): each job's guidance is given one, and the harness waits for their writes as it closes. */
   fields: PartFields;
+  /** The root sessions' databases (build 2), where the host gives them a place: a job's agents run on its root session's seat. None: in memory. */
+  seats?: Seats;
 }
 
 /** What a job is asked: its run's id, where it runs, its definition and brief as `delegate` takes them, and who started it with which call. */

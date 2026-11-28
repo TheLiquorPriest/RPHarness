@@ -86,9 +86,9 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   const external = new External({ files: env.files, switches: env.switches, secret: (user, name) => layer.toolSecret(user, name), log: env.log });
   // The values parts were rendered with are written a moment after the render; they are held here until they have landed.
   const fields = new PartFields();
-  const jobs = new Jobs({ env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, book, external, fields });
   // Where the host gives each root session a database, every agent runs on pi durable (build 2): a seat for each root session at work.
   const seats = env.durable !== undefined ? new Seats(env.durable, env.log) : undefined;
+  const jobs = new Jobs({ env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, book, external, fields, ...(seats !== undefined ? { seats } : {}) });
   const core: TurnCore = { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, sessions: new Sessions(), book, jobs, external, fields, ...(seats !== undefined ? { seats } : {}) };
   const turns = new Map<string, Turn>();
   const answering = new Set<Promise<unknown>>();

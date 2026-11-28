@@ -17,7 +17,9 @@ there; one set for one agent, `agents.<definition>.` and its key.
 
 A host lists these from `rp-harness/helpers` (`SETTINGS`: each key, what it takes, its default, its
 name and what it is for) and checks a value with `checkSettingValue`; RPE shows them on its Settings
-page, the per-connection and per-agent ones as tables, a row per connection or per agent.
+page, the per-connection and per-agent ones as tables, a row per connection or per agent. What a
+setting takes is one kind of `SettingTakes`; a mapping of names each to one of its values
+(`choices`, as `agents.<definition>.skills` takes them) is merged by the levels name by name.
 
 Levels: every level where none is named; `shipped, global` means a chat's own file cannot set it.
 

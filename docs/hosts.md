@@ -113,7 +113,9 @@ the user and its session.
     a talk, through the tools you give it: that is his press.
 - The pages' ways in: `jobs`, `sessions`, `rules`, `live`, `usage` (a run's calls and tokens by agent
   and by operation, a day's spend of every agent, or `day(user, "jobs")` of the jobs alone),
-  `definitions`, `models`, `promptMap`, `external` (everything that waits to be switched on),
+  `definitions` (each definition, and `skills(scope)`: how each skill stands before each
+  definition's agents, its mode, what decides it and the rules that put it before them, for the
+  Agents page's grid), `models`, `promptMap`, `external` (everything that waits to be switched on),
   `parts`, `problems` (every problem RPH finds in the files it reads, a
   hooks file that does not parse among them), `rebuildRequest` (a kept call's messages, each naming
   the file of the turn's folder it points into). The members on `OWNER_ONLY` (from

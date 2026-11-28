@@ -402,8 +402,13 @@ export class Talks {
     },
   };
 
-  /** Waits for every run going on to end. */
-  async settled(): Promise<void> {
+  /**
+   * RPH stops: every run going on is stopped where it stands, as `stop` stops one, and only its stop
+   * is waited for, never its answer. What it had done stays; its message, stored before it ran, reads
+   * as unanswered, and the thread's next message's run takes it up.
+   */
+  async close(): Promise<void> {
+    for (const thread of this.#threads.values()) if (!thread.stop.signal.aborted) thread.stop.abort(new Error("RPH stopped."));
     while (this.#running.size > 0) await Promise.allSettled([...this.#running]);
   }
 }

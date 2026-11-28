@@ -338,8 +338,9 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     },
 
     async close() {
+      // Every turn and every talk's run is stopped where it stands, never waited for to its answer.
       for (const turn of turns.values()) turn.stop();
-      await Promise.allSettled([...answering, jobs.close(), talks?.settled()]);
+      await Promise.allSettled([...answering, jobs.close(), talks?.close()]);
       // What the turns and jobs rendered is still on its way to the store: a closed harness writes nothing more.
       await fields.settled();
       await external.close();

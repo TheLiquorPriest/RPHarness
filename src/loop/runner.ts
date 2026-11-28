@@ -426,7 +426,7 @@ export class AgentRunner {
       // pi's loop names itself to providers by default (OpenRouter's attribution headers); RPH's calls go out as the user's own.
       identity: { attribution: null },
     };
-    this.#pi = options.loop?.(made, [...this.#tools.values()]) ?? new Agent(made);
+    this.#pi = options.loop?.(made, [...this.#tools.values()], (tool) => options.texts.unfinished?.({ tool })) ?? new Agent(made);
     this.#pi.subscribe((event) => this.#onEvent(event));
   }
 

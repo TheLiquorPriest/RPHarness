@@ -51,13 +51,16 @@ export class DurableLoop implements AgentLoop {
   #added: AgentMessage[] = [];
   /** Set by `abort`: the run under way ends, and nothing it queued is placed. */
   #aborted = false;
+  /** The runner's words for a call cut off before it finished. */
+  readonly #unfinished: (tool: string) => string | undefined;
 
-  constructor(seat: Seat, conversation: ConversationId, options: AgentOptions, tools: readonly AgentTool<any>[], view: AgentMessage[]) {
+  constructor(seat: Seat, conversation: ConversationId, options: AgentOptions, tools: readonly AgentTool<any>[], view: AgentMessage[], unfinished: (tool: string) => string | undefined) {
     this.#seat = seat;
     this.conversation = conversation;
     this.#o = options;
     this.#tools = [...tools];
     this.#messages = view;
+    this.#unfinished = unfinished;
     const initial = options.initialState ?? {};
     if (initial.model === undefined) throw new Error("A seat's loop needs its agent's model.");
     this.#model = initial.model;
@@ -96,6 +99,21 @@ export class DurableLoop implements AgentLoop {
   /** Whether its loop ran the call `callId` of the round under way (else pi durable answered it itself). */
   ran(callId: string): boolean {
     return this.#round.has(callId);
+  }
+
+  /**
+   * A call of the round under way that pi durable ended itself without its tool finishing (the process
+   * stopped while it ran, or the work was stopped): answered in the runner's words for a call cut off,
+   * never run again. Its result joins the work with the round's others.
+   */
+  cutOff(callId: string): Ended {
+    const found = this.#answerOf(callId);
+    const tool = found?.call.name ?? "";
+    const text = this.#unfinished(tool);
+    const message: ToolResultMessage = { role: "toolResult", toolCallId: callId, toolName: tool, content: text !== undefined && text !== "" ? [{ type: "text", text }] : [], isError: true, timestamp: Date.now() };
+    const ended = { message, terminate: false };
+    this.#round.set(callId, ended);
+    return ended;
   }
 
   subscribe(listener: (event: AgentEvent) => void): () => void {

@@ -206,8 +206,8 @@ export class Seat {
       });
     }
     const initial = [...view];
-    return (options: AgentOptions, tools: readonly AgentTool<any>[]) => {
-      const loop = new DurableLoop(this, conversation, options, tools, view);
+    return (options: AgentOptions, tools: readonly AgentTool<any>[], unfinished: (tool: string) => string | undefined) => {
+      const loop = new DurableLoop(this, conversation, options, tools, view, unfinished);
       this.#loops.set(conversation, loop);
       this.#records.set(loop, record);
       this.#unfound.set(loop, { inputs: [], answers: [], results: new Map() });
@@ -314,7 +314,8 @@ export class Seat {
     const unfound = this.#unfound.get(loop);
     if (record === undefined || unfound === undefined) return;
     const handle = await this.#conversation(loop.conversation);
-    const entries = await entriesOf(handle, context, record.at);
+    // A fresh agent's start is written as it is: nothing of the conversation before it is its work, so nothing of it is read.
+    const entries = start === undefined ? await entriesOf(handle, context, record.at) : [];
     const found = natural(entries);
     for (const { message, item } of found) {
       if (item.e <= record.scanned) continue;
@@ -415,14 +416,20 @@ export class Seat {
             },
           }),
           hook(ToolTask, {
-            // A call pi durable answered itself, before any tool ran (a tool its conversation does not offer, arguments it would not take): the loop answers it as pi-agent-core's loop would, with its hooks.
+            // A call pi durable answered itself: before any tool ran (a tool its conversation does not offer, arguments it would not take), the loop answers it as pi-agent-core's loop would, with its hooks; one a crash or a stop cut off, in the runner's words for a call cut off, and never runs again.
             afterTool: async (call, result, api) => {
               const loop = this.#loops.get(api.conversationId);
               if (loop === undefined || loop.ran(call.id)) return undefined;
               const code = result.diagnostics?.[0]?.code;
-              if (code !== "tool_unavailable" && code !== "invalid_arguments") return undefined;
-              const ended = await loop.tool(call.id, undefined);
-              return { output: ended.message.content, isError: ended.message.isError };
+              if (code === "tool_unavailable" || code === "invalid_arguments") {
+                const ended = await loop.tool(call.id, undefined);
+                return { output: ended.message.content, isError: ended.message.isError };
+              }
+              if (code === "interrupted" || code === "restart_limit" || code === "aborted" || code === "abandoned") {
+                const ended = loop.cutOff(call.id);
+                return { output: ended.message.content, isError: true };
+              }
+              return undefined;
             },
           }),
         ],

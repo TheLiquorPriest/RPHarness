@@ -23,23 +23,29 @@ function open(file: string): Promise<Seat> {
   return Seat.open({ file, restartLimit: 5, progressMs: 100, persistWithinMs: 1000, report: () => undefined });
 }
 
-/** The agent of the run that is killed: a tool that counts its runs, its brief, and the answers it is given. */
-function killedAgent(seatLoop: LoopMaker, answers: Parameters<typeof rigAgent>[1], runs: { count: number }) {
+/** The agent of the run that is killed: a tool that counts its runs (and, where `hang`, never finishes), its brief, and the answers it is given. */
+function killedAgent(seatLoop: LoopMaker, answers: Parameters<typeof rigAgent>[1], runs: { count: number }, hang?: () => void) {
   const tools = [tool("note_read", async () => {
     runs.count += 1;
+    if (hang !== undefined) {
+      hang();
+      return new Promise(() => undefined);
+    }
     return said("The lamp room is locked from the inside.");
   })];
   return rigAgent({ id: "lead-1", definition: "lead" }, answers, { tools, context: [user("Fixture brief: find out who locked the lamp room.")], loop: seatLoop });
 }
 
 if (process.env.SEAT_CHILD !== undefined) {
-  // The process that is killed: it runs the agent until its second request, says so, and waits there.
+  // The process that is killed: it runs the agent until its second request (or, `SEAT_CHILD_IN=tool`, into its tool), says so, and waits there.
   const seat = await open(process.env.SEAT_CHILD);
   const loop = await seat.loop(await seat.conversation("lead-1"), { fresh: true });
+  const inTool = process.env.SEAT_CHILD_IN === "tool";
+  const said = (): void => void process.stdout.write("asked\n");
   const rig = killedAgent(loop, [{ pieces: [{ call: "note_read", args: { note: "lamp room" }, id: "n-1" }] }, () => {
-    process.stdout.write("asked\n");
+    said();
     return new Promise(() => undefined);
-  }], { count: 0 });
+  }], { count: 0 }, inTool ? said : undefined);
   rig.runner.start({ messages: [user("Who locked it?")] });
 } else {
   let opened: Stage | undefined;
@@ -115,17 +121,7 @@ if (process.env.SEAT_CHILD !== undefined) {
   test("a run killed in the middle goes on when its database is opened again: the call that ran is not run again, and the request cut off is made again from the work as it stood", async () => {
     dir = await mkdtemp(join(tmpdir(), "rph-seat-"));
     const file = join(dir, "sessions", "s1", "rph.sqlite");
-    const child = Bun.spawn([process.execPath, import.meta.path], { env: { ...process.env, SEAT_CHILD: file }, stdout: "pipe", stderr: "inherit" });
-    const reader = child.stdout.getReader();
-    let heard = "";
-    while (!heard.includes("asked")) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      heard += new TextDecoder().decode(value);
-    }
-    child.kill(9);
-    await child.exited;
-    expect(heard).toContain("asked");
+    expect(await killedAt(file, "request")).toContain("asked");
 
     seat = await open(file);
     const conversation = await seat.conversation("lead-1");
@@ -143,4 +139,39 @@ if (process.env.SEAT_CHILD !== undefined) {
     expect(textOf(again!.messages.at(-1)!)).toContain("locked from the inside");
     expect(rig.recorder.of("call_started")[0]!.event.parts!.map((part) => part.part)).toEqual(["tools", "brief", "calls", "results"]);
   });
+
+  test("a tool killed while it ran is never run again when its database is opened again: its call is answered in the runner's words for a call cut off, and the run goes on", async () => {
+    dir = await mkdtemp(join(tmpdir(), "rph-seat-"));
+    const file = join(dir, "sessions", "s1", "rph.sqlite");
+    expect(await killedAt(file, "tool")).toContain("asked");
+
+    seat = await open(file);
+    const conversation = await seat.conversation("lead-1");
+    const runs = { count: 0 };
+    const rig = killedAgent(await seat.loop(conversation, { fresh: false }), [{ pieces: [{ text: "Nobody can say yet." }] }], runs);
+    expect(rig.runner.transcript.map((message) => message.role)).toEqual(["user", "assistant"]);
+
+    const outcome = await rig.runner.start({ resume: true }).done;
+
+    expect(outcome).toMatchObject({ status: "done", text: "Nobody can say yet." });
+    expect(runs.count).toBe(0);
+    const [again] = rig.scripted.requests;
+    expect(again!.messages.map((message) => message.role)).toEqual(["system", "user", "user", "assistant", "toolResult"]);
+    expect(textOf(again!.messages.at(-1)!)).toBe("Fixture: note_read did not finish.");
+  });
+}
+
+/** Runs this file as the process that is killed, until it says it is where it waits, then kills it. */
+async function killedAt(file: string, where: "request" | "tool"): Promise<string> {
+  const child = Bun.spawn([process.execPath, import.meta.path], { env: { ...process.env, SEAT_CHILD: file, SEAT_CHILD_IN: where }, stdout: "pipe", stderr: "inherit" });
+  const reader = child.stdout.getReader();
+  let heard = "";
+  while (!heard.includes("asked")) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    heard += new TextDecoder().decode(value);
+  }
+  child.kill(9);
+  await child.exited;
+  return heard;
 }

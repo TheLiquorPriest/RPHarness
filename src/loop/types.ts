@@ -30,8 +30,12 @@ export interface AgentLoop {
   abort(): void;
 }
 
-/** Makes the loop an agent runs on, from what the runner would make pi-agent-core's `Agent` with and the tools it holds. */
-export type LoopMaker = (options: AgentOptions, tools: readonly AgentTool<any>[]) => AgentLoop;
+/**
+ * Makes the loop an agent runs on, from what the runner would make pi-agent-core's `Agent` with, the
+ * tools it holds, and the words it answers a call with that was cut off before it finished (its
+ * file's `unfinished`; none leaves the answer empty), which a seat's loop needs for a call a crash cut off.
+ */
+export type LoopMaker = (options: AgentOptions, tools: readonly AgentTool<any>[], unfinished: (tool: string) => string | undefined) => AgentLoop;
 
 /**
  * A tool as the runner takes it. A host's tool (`HostTool`) has this shape; so do RPH's own base

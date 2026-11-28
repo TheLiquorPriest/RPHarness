@@ -52,6 +52,8 @@ export interface Rule {
   title?: string;
   /** Who it is for: every agent, or the definitions it names. */
   agents: "all" | string[];
+  /** The definitions it is not for, though `agents` names them: each has its own rule of this name (`<rules>/<definition>/<name>.md`), which stands in its place for that definition alone. */
+  except?: string[];
   /** Files it is in force only while they are: a rule's name, or an instruction file's (`TURN`). */
   needs: string[];
   /** For an always-on rule: the situations it is for (`swipe`); it is handed over for those turns' briefings. */

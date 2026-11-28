@@ -279,7 +279,7 @@ class Run implements RuleRun {
   }
 
   #for(agent: AgentRef): Rule[] {
-    return this.#rules.filter((rule) => rule.agents === "all" || rule.agents.includes(agent.definition));
+    return this.#rules.filter((rule) => (rule.agents === "all" || rule.agents.includes(agent.definition)) && rule.except?.includes(agent.definition) !== true);
   }
 
   /** Whether `repeat:` lets the rule fire for this agent now. */

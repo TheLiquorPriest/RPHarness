@@ -285,6 +285,27 @@ empty (once per item of a list, `{{.}}` the item); `{{^name}}…{{/name}}` when 
 Nothing else. A line that holds only a block's tag leaves no line. A part's own header fields are the
 outermost fields.
 
+### A definition's own wording (`.prompts/<definition>/<name>.md`, `.tools/<definition>/<name>.md`, `<rules>/<definition>/<name>.md`)
+
+A definition can have its own wording of any prompt part, tool description or rule: the same file,
+one folder down, in a folder named after the definition (`.tools/character/task.md` is how the
+`character` agent is told of `task`; `.prompts/character/tool-notices.md` the notices it meets). For
+that definition alone:
+
+- Its own file at any level stands over the general file at any level: your general rewrite of
+  `.tools/task.md` at the global level does not reach an agent whose definition has its own `task.md`
+  shipped. Among its own files, and among the general ones, the nearer level's stands.
+- Its own part of lines (`format: lines`) merges line by line over the general one: write only the
+  lines that differ, and every other line is the general file's. Its own template stands whole.
+- Its own rule stands in place of the rule of that name, for it alone: in its stack where the rule is
+  always on, and among the rules a run fires. It is for that definition whatever its `agents:` says.
+  Its own rule with no general rule of its name is a rule for that definition alone.
+- `stack.off` names it by kind, definition and name (`stack: { off: [tools/character/task] }`); one
+  switched off, or one that does not read whole, leaves the general file in force for it.
+- Every other agent reads the general file as before. A tool's name never changes, only its words.
+- `examples` is never a definition's folder: `<rules>/examples/` holds the examples, and an
+  `examples/` folder of the other kinds holds nothing that is read.
+
 ## Your own tools (`.tools/<name>.json`, `.tools/mcp.json`)
 
 Nothing here runs until the host switches it on (in the folder host, `rph-folder <dir> allow <name>`),

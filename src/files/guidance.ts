@@ -13,7 +13,7 @@ import { normalized, problemAt, WrittenItems } from "./header";
 import { HOOKS_FILE, parseHooks } from "./hooks";
 import { parseManifest } from "./manifest";
 import { type McpRead, parseMcp } from "./mcp";
-import { parsePart } from "./parts";
+import { mergedLines, parsePart } from "./parts";
 import type { ReadRule, Rule } from "./rules";
 import { parseRule } from "./rules";
 import { parseSkill } from "./skills";
@@ -79,20 +79,62 @@ interface RuleState {
 
 export const loadGuidance: LoadGuidance = (files, scope, options) => new TreeGuidance(files, scope, options);
 
+/** What every read of one guidance shares, whichever definition it reads as: the tree, the problems found and each file read once. */
+interface Shared {
+  tree: Tree;
+  problems: Problem[];
+  memo: Map<string, Promise<unknown>>;
+}
+
+/** A definition's own file of a name: `<kind>/<definition>/<name>.md`, listed by this name. */
+function ownName(definition: string, name: string): string {
+  return `${definition}/${name}`;
+}
+
+/** A rule's name as its file is listed, split: the definition it is its own rule of, if it is one, and the rule's name. */
+function ruleOf(listed: string): { definition?: string; name: string } {
+  const slash = listed.indexOf("/");
+  return slash === -1 ? { name: listed } : { definition: listed.slice(0, slash), name: listed.slice(slash + 1) };
+}
+
 class TreeGuidance implements Guidance {
   readonly scope: Scope | UserScope;
   readonly #files: FilesPort;
   readonly #tree: Tree;
   readonly #options: GuidanceOptions;
   /** What parsing found, each file's once. */
-  readonly #problems: Problem[] = [];
-  readonly #memo = new Map<string, Promise<unknown>>();
+  readonly #problems: Problem[];
+  readonly #memo: Map<string, Promise<unknown>>;
+  /** The definition whose own wording this read gives where it has one (`as`); none: the general files alone. */
+  readonly #as: string | undefined;
 
-  constructor(files: FilesPort, scope: Scope | UserScope, options: GuidanceOptions = {}) {
+  constructor(files: FilesPort, scope: Scope | UserScope, options: GuidanceOptions = {}, shared?: Shared, as?: string) {
     this.scope = scope;
     this.#files = files;
-    this.#tree = new Tree(files, scope);
+    this.#tree = shared?.tree ?? new Tree(files, scope);
     this.#options = options;
+    this.#problems = shared?.problems ?? [];
+    this.#memo = shared?.memo ?? new Map();
+    this.#as = as;
+  }
+
+  as(definition: string): Guidance {
+    return new TreeGuidance(this.#files, this.scope, this.#options, { tree: this.#tree, problems: this.#problems, memo: this.#memo }, definition);
+  }
+
+  /**
+   * A prompt part or a tool's text as this read's definition has it: its own file of the name where
+   * one is in force at any level (the nearest of its own), else the general file (the nearest). Its
+   * own part of lines merges line by line over the general one; its own template stands whole. One
+   * of its own that is switched off, or does not read whole, leaves the general file in force.
+   */
+  async #worded(kind: PartKind, name: string): Promise<PromptPart | undefined> {
+    const found = await this.#part(kind, name);
+    const general = found === undefined || found.off ? undefined : found.item;
+    if (this.#as === undefined) return general;
+    const own = await this.#part(kind, ownName(this.#as, name));
+    if (own === undefined || own.off || own.item === undefined) return general;
+    return own.item.format === "lines" && general?.format === "lines" ? mergedLines(general, own.item) : own.item;
   }
 
   #once<T>(key: string, make: () => Promise<T>): Promise<T> {
@@ -171,7 +213,9 @@ class TreeGuidance implements Guidance {
   }
 
   async layered(kind: PartKind | "skills", name: string): Promise<{ text: string; path: string; level: LayerLevel; off: boolean; broken: boolean } | undefined> {
-    const found = kind === "skills" ? await this.#skill(name) : await this.#part(kind, name);
+    // Read as a definition, its own file of the name where it has one in force.
+    const own = kind === "skills" || this.#as === undefined ? undefined : await this.#part(kind, ownName(this.#as, name));
+    const found = own !== undefined && !own.off ? own : kind === "skills" ? await this.#skill(name) : await this.#part(kind, name);
     if (found === undefined) return undefined;
     return { text: found.file?.text ?? "", path: found.ref.path, level: found.ref.level, off: found.off, broken: found.item === undefined };
   }
@@ -511,13 +555,19 @@ class TreeGuidance implements Guidance {
     });
   }
 
-  /** The always-on rules naming `agent`, in force or not: those for every turn in the opening block, or those whose `turns:` name the situations at hand for the briefing. Shipped first, then global, character, chat; by name within a level. */
+  /**
+   * The always-on rules naming `agent`, in force or not: those for every turn in the opening block, or those whose `turns:` name the situations at hand for the briefing. Shipped first, then global, character, chat; by name within a level.
+   * A rule of `agent`'s own (`<rules>/<agent>/<name>.md`, not switched off) stands in place of the rule of its name, for it alone.
+   */
   async #ruleEntries(agent: string, where: StackEntry["where"], situations?: readonly string[]): Promise<StackEntry[]> {
     const out: StackEntry[] = [];
-    for (const [name, state] of await this.#ruleStates()) {
+    const states = await this.#ruleStates();
+    for (const [name, state] of states) {
       const read = state.found.item;
       const rule = read?.rule;
-      const agents = rule?.agents ?? read?.agents ?? [];
+      const of = ruleOf(name);
+      if (of.definition !== undefined ? of.definition !== agent : states.get(ownName(agent, name))?.found.off === false) continue;
+      const agents = of.definition !== undefined ? [agent] : (rule?.agents ?? read?.agents ?? []);
       if ((rule?.when.trigger ?? read?.trigger) !== "always" || (agents !== "all" && !agents.includes(agent))) continue;
       const turns = rule?.turns;
       if (where === "opening" ? turns !== undefined : turns === undefined) continue;
@@ -603,14 +653,12 @@ class TreeGuidance implements Guidance {
     return found === undefined || found.off ? undefined : found.item;
   }
 
-  async part(name: string): Promise<PromptPart | undefined> {
-    const found = await this.#part("prompts", name);
-    return found === undefined || found.off ? undefined : found.item;
+  part(name: string): Promise<PromptPart | undefined> {
+    return this.#worded("prompts", name);
   }
 
-  async tool(name: string): Promise<PromptPart | undefined> {
-    const found = await this.#part("tools", name);
-    return found === undefined || found.off ? undefined : found.item;
+  tool(name: string): Promise<PromptPart | undefined> {
+    return this.#worded("tools", name);
   }
 
   async manifests(): Promise<ToolManifest[]> {
@@ -707,11 +755,25 @@ class TreeGuidance implements Guidance {
     return views;
   }
 
-  /** The triggered rules in force (`always` rules are the stack's), as this read found the files. */
+  /**
+   * The triggered rules in force (`always` rules are the stack's), as this read found the files. A
+   * definition's own rule (`<rules>/<definition>/<name>.md`) is for it alone, under the rule's name;
+   * the rule of that name is then not for that definition, where its own is not switched off.
+   */
   async #triggered(): Promise<Rule[]> {
-    return [...(await this.#ruleStates()).values()].flatMap((s) => {
+    const states = await this.#ruleStates();
+    const own = new Map<string, string[]>();
+    for (const [name, s] of states) {
+      const of = ruleOf(name);
+      if (of.definition !== undefined && !s.found.off) own.set(of.name, [...(own.get(of.name) ?? []), of.definition]);
+    }
+    return [...states].flatMap(([name, s]) => {
       const rule = s.found.item?.rule;
-      return s.inForce && rule !== undefined && rule.when.trigger !== "always" ? [rule] : [];
+      if (!s.inForce || rule === undefined || rule.when.trigger === "always") return [];
+      const of = ruleOf(name);
+      if (of.definition !== undefined) return [{ ...rule, name: of.name, agents: [of.definition] }];
+      const except = own.get(name);
+      return [except !== undefined ? { ...rule, except } : rule];
     });
   }
 

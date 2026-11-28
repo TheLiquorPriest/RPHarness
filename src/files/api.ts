@@ -581,6 +581,16 @@ export interface Guidance {
   part(name: string): Promise<PromptPart | undefined>;
   /** A tool's description in force, from the tools folders (`<tools>/<tool's name>.md`). */
   tool(name: string): Promise<PromptPart | undefined>;
+  /**
+   * The same guidance as one definition reads it: its own wording of a prompt part, a tool's text or
+   * a rule (`<prompts>/<definition>/<name>.md`, `<tools>/<definition>/<name>.md`,
+   * `<rules>/<definition>/<name>.md`) in place of the general file of that name. Its own file at any
+   * level stands over the general file at any level; among each, the nearer level's. Its own part of
+   * lines merges line by line over the general one; its own template stands whole; one switched off
+   * or broken leaves the general file in force. Rules are its own in every read: its stack and a
+   * run's rules give each definition its own (`stack`, `ruleRun`). It reads the same files once.
+   */
+  as(definition: string): Guidance;
   /** The owner's own tools' manifests in force (`<tools>/<name>.json`, the nearest of each name, those `stack.off` names left out), by name. */
   manifests(): Promise<ToolManifest[]>;
   /** Each manifest file in force, broken ones too: what the list of what runs a command or calls out shows (C3). */

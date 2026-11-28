@@ -314,7 +314,7 @@ export interface SessionView {
   closedHow?: "user" | "turn" | "host" | "run" | "job";
   /** The session and turn it was forked from, for a branch (§10.10). */
   from?: { chat: string; session: string; turn: string };
-  /** Where its lines are kept in its root session's database (build 2): something works on that database now (a turn, a kept agent, a job), so the session's folder must be left where it is. */
+  /** Where its lines are kept in its root session's database (build 2): that database is open in this process (something works on it, or it waits out `durable.idleSeconds`, or it is closing), so the session's folder must be left where it is until it is no longer live. */
   live?: true;
   /** Turns played in it. */
   turns: number;

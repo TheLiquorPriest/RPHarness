@@ -215,6 +215,14 @@ export async function stage(options: StageOptions): Promise<Stage> {
   }
 }
 
+/**
+ * A stage over `dir`, laid there again where it was laid before, closed by its caller (its close
+ * removes the folder): what a process killed in the middle of a turn, and the one after it, stand on.
+ */
+export function stageAt(dir: string, options: StageOptions): Promise<Stage> {
+  return staged(dir, options, () => undefined);
+}
+
 /** The stage over its made folder; `hosted` hears of the folder host as soon as it is made. */
 async function staged(dir: string, options: StageOptions, hosted: (host: FolderHost) => void): Promise<Stage> {
   const files = join(dir, "files");

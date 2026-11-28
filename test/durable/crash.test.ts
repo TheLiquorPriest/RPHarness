@@ -86,17 +86,20 @@ if (process.env.CRASH_CHILD !== undefined) {
     expect(await settles(s.close())).toBe(true);
   });
 
-  test("a job's run cut off in a tool call by a crash, with jobs left to go on by the owner's word, is ended when the job's database is opened again, as a job's, and the database closes", async () => {
-    const s = await after(await crashed("job"), { answers: [], config: "durable:\n  resumeJobs: false\n" });
+  test("a job's run cut off in a tool call by a crash, with jobs left to go on by the owner's word, is ended when the job's database is opened again, as a job's; the job is listed as interrupted and the harness closes", async () => {
+    const dir = await crashed("job");
+    // The job's is the one database the crash left.
+    const files = [...new Bun.Glob("files/**/rph.sqlite").scanSync({ cwd: dir, absolute: true })];
+    expect(files).toHaveLength(1);
+    // Opened as the harness opens it with durable.resumeJobs off: its run is ended there, not woken.
+    const owners: (string | undefined)[] = [];
+    const seat = await Seat.open({ file: files[0]!, restartLimit: 5, progressMs: 100, persistWithinMs: 1000, takenUp: () => false, ended: (_conversation, kind) => owners.push(kind), report: () => undefined });
+    expect(owners).toEqual(["rph.job"]);
+    expect(await settles(seat.close())).toBe(true);
+    const s = await after(dir, { answers: [], config: "durable:\n  resumeJobs: false\n" });
     try {
       const [job] = (await s.harness.jobs.list({ user: USER })).jobs;
       expect(job?.state).toBe("interrupted");
-      // The job's database opened as the harness opens it with durable.resumeJobs off: its run is ended there, not woken.
-      const file = await s.env.durable!.file({ user: USER, ...(job!.scope.chat !== undefined ? { chat: job!.scope.chat } : {}), session: job!.scope.session });
-      const owners: (string | undefined)[] = [];
-      const seat = await Seat.open({ file, restartLimit: 5, progressMs: 100, persistWithinMs: 1000, takenUp: () => false, ended: (_conversation, kind) => owners.push(kind), report: () => undefined });
-      expect(owners).toEqual(["rph.job"]);
-      expect(await settles(seat.close())).toBe(true);
     } finally {
       expect(await settles(s.close())).toBe(true);
     }

@@ -74,8 +74,19 @@ the user and its session.
   words (turns being answered, runs going on, session files held with their characters, the sessions'
   opening blocks and rule memories, live listeners and the items waiting for them, jobs), for a
   host's page of what its process holds.
-- **At start,** list each user's jobs (`harness.jobs.list({ user })`): a job a restart cut off is then
-  kept as interrupted and told, and one that only waited is queued again.
+- **At start,** list each user's jobs (`harness.jobs.list({ user })`): a job a restart cut off goes
+  on where the host gives the `durable` port and `durable.resumeJobs` is on, and is otherwise kept as
+  interrupted and told; one that only waited is queued again, and one that was asking still asks,
+  its question kept, with no call until it is answered. A job started with
+  `JobStart.afterRestart: "interrupted"` (for a host whose own record of it does not outlast the
+  process) is always kept as interrupted, with Resume, and nothing of it runs. Every other run a
+  restart cut off (a turn's, a talk's) is ended when its database is next opened, and logged.
+- **One process to a folder.** A session's database is held by the process that opened it: a second
+  process's open is refused at once with an error whose `code` is `seat_held` (`SeatHeld`), whose
+  words say so, to show the user. A host that only looks gives a port with `readOnly: true`, which
+  makes and writes nothing. A session whose database is open in the process is `live` until it
+  closes (after `durable.idleSeconds` with nothing at work, or at `harness.close()`); prune a
+  session's folder only while it is not live.
 - **At shutdown,** `harness.close()`: it stops every run and job (a running job is kept as
   interrupted) and waits for what RPH keeps to be written.
 

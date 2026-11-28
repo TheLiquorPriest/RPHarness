@@ -121,9 +121,11 @@ class Executor implements SqliteExecutor {
   }
 }
 
-class BunSqliteDatabase extends Executor implements SqliteDatabase {
+export class BunSqliteDatabase extends Executor implements SqliteDatabase {
   readonly #line: Line;
   #closed = false;
+  /** Whether nothing is changed from now on: a transaction then only reads, and takes no write lock. */
+  #queryOnly = false;
 
   constructor(db: Database) {
     const line = new Line();
@@ -131,9 +133,15 @@ class BunSqliteDatabase extends Executor implements SqliteDatabase {
     this.#line = line;
   }
 
+  /** Nothing of the database is changed from now on (`query_only`): a statement that would change it fails. */
+  queryOnly(): void {
+    this.db.exec("PRAGMA query_only = 1");
+    this.#queryOnly = true;
+  }
+
   transaction<T>(callback: (transaction: SqliteExecutor) => Promise<T>): Promise<T> {
     return this.#line.run(async () => {
-      this.db.exec("BEGIN IMMEDIATE");
+      this.db.exec(this.#queryOnly ? "BEGIN" : "BEGIN IMMEDIATE");
       const scope = { active: true };
       const inside = new Executor(this.db, this.statements, async (operation) => {
         if (!scope.active) throw new Error("A transaction's handle was used after the transaction ended.");
@@ -175,23 +183,17 @@ class BunSqliteDatabase extends Executor implements SqliteDatabase {
  * Opens (and makes, with its folder) the database at `path`, as pi durable's storage takes one; one
  * made now has pages of `pageBytes`, where given. It is held alone for as long as it is open
  * (`locking_mode = EXCLUSIVE`, taken at once): a second process's open is refused with `SeatHeld`.
- * Opened `readOnly`, nothing is made or written, and one another process holds is refused the same.
+ * Opened `readOnly`, a database that is not there is not made; it is held alone the same, and one
+ * another process holds is refused the same. Its opener makes it `queryOnly` once pi durable's
+ * storage has opened it (which checks its schema in a transaction that changes nothing of a
+ * database of this pi durable). SQLite cannot open a WAL database it may not write to once its
+ * `-wal` and `-shm` are gone, as a clean close leaves it, so a reader opens it to write.
  */
-export function openBunSqlite(path: string, options: SqliteOptions): SqliteDatabase {
-  if (options.readOnly === true) {
-    const db = new Database(path, { readonly: true });
-    db.exec("PRAGMA busy_timeout = 0");
-    try {
-      db.query("SELECT count(*) FROM sqlite_master").get();
-    } catch (error) {
-      db.close();
-      throw isBusy(error) ? new SeatHeld(path) : error;
-    }
-    return new BunSqliteDatabase(db);
-  }
-  mkdirSync(dirname(path), { recursive: true });
+export function openBunSqlite(path: string, options: SqliteOptions): BunSqliteDatabase {
+  const readOnly = options.readOnly === true;
+  if (!readOnly) mkdirSync(dirname(path), { recursive: true });
   const made = !existsSync(path);
-  const db = new Database(path, { create: true });
+  const db = new Database(path, { readwrite: true, create: !readOnly });
   if (made && options.pageBytes !== undefined) db.exec(`PRAGMA page_size = ${Math.trunc(options.pageBytes)}`);
   // SQLite removes `-wal` and `-shm` itself at the last clean close, once it holds the file alone; a crash leaves them, for the next open to recover from.
   db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
@@ -199,7 +201,7 @@ export function openBunSqlite(path: string, options: SqliteOptions): SqliteDatab
   db.exec("PRAGMA busy_timeout = 0");
   try {
     db.exec("PRAGMA locking_mode = EXCLUSIVE");
-    db.exec("PRAGMA journal_mode = WAL");
+    if (!readOnly) db.exec("PRAGMA journal_mode = WAL");
     db.exec("BEGIN EXCLUSIVE");
     db.exec("COMMIT");
   } catch (error) {

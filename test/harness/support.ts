@@ -175,8 +175,8 @@ export interface Stage {
   order: string[];
   /** Answers one turn and waits for the lead's run to end. */
   turn(req: TurnRequest, sink?: WatchedSink, signal?: AbortSignal): Promise<{ outcome: TurnOutcome; sink: WatchedSink }>;
-  /** Closes the harness and makes another over the same host, as a newer build started over the same folder would be: `durable`, with a place for each root session's database. Later turns go to it. */
-  restart(durable: boolean): Promise<Harness>;
+  /** Closes the harness and makes another over the same host, as a newer build started over the same folder would be: `durable`, with a place for each root session's database; `"read"`, whose databases open to read alone, as the command line's looking commands open them. Later turns go to it. */
+  restart(durable: boolean | "read"): Promise<Harness>;
   /** Every file of the agents' tree, as text: what a turn could have loaded. */
   files(): Promise<string[]>;
   close(): Promise<void>;
@@ -314,6 +314,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
   let harness = made(env);
   // A second host over the same folder, for its place of each root session's database alone.
   let other: FolderHost | undefined;
+  let reader: FolderHost | undefined;
 
   let closing: Promise<void> | undefined;
   const stage: Stage = {
@@ -336,7 +337,10 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
       await harness.close();
       const { durable: _none, ...plain } = env;
       let durable: Environment["durable"];
-      if (on) {
+      if (on === "read") {
+        reader ??= await createFolderHost({ dir, user: USER, clock, log: recordingLog(logged), tools: handlers, durable: "read" });
+        durable = reader.durable;
+      } else if (on) {
         other ??= await createFolderHost({ dir, user: USER, clock, log: recordingLog(logged), tools: handlers, durable: true });
         durable = other.durable;
       }
@@ -354,6 +358,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
         try {
           await harness.close();
           await other?.close();
+          await reader?.close();
           await host.close();
         } finally {
           await rm(dir, { recursive: true, force: true });

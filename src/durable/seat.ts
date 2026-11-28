@@ -155,15 +155,16 @@ export class Seat {
    * an agent's work asks for it (`run`).
    */
   static async open(options: SeatOptions): Promise<Seat> {
-    const storage = await SqliteStorage.open(
-      openBunSqlite(options.file, {
-        synchronous: options.synchronous ?? "normal",
-        ...(options.pageBytes !== undefined ? { pageBytes: options.pageBytes } : {}),
-        ...(options.busyTimeoutMs !== undefined ? { busyTimeoutMs: options.busyTimeoutMs } : {}),
-        ...(options.checkpointPages !== undefined ? { checkpointPages: options.checkpointPages } : {}),
-        ...(options.readOnly === true ? { readOnly: true } : {}),
-      }),
-    );
+    const db = openBunSqlite(options.file, {
+      synchronous: options.synchronous ?? "normal",
+      ...(options.pageBytes !== undefined ? { pageBytes: options.pageBytes } : {}),
+      ...(options.busyTimeoutMs !== undefined ? { busyTimeoutMs: options.busyTimeoutMs } : {}),
+      ...(options.checkpointPages !== undefined ? { checkpointPages: options.checkpointPages } : {}),
+      ...(options.readOnly === true ? { readOnly: true } : {}),
+    });
+    const storage = await SqliteStorage.open(db);
+    // A reader changes nothing past the storage's own check of its schema.
+    if (options.readOnly === true) db.queryOnly();
     const registry = createRegistry();
     const holder: { stream?: (options: SimpleStreamOptions | undefined) => AssistantMessageEventStream } = {};
     const models = createModels();

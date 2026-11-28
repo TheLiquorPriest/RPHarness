@@ -48,10 +48,10 @@ export function sessionDatabase(seats: Seats, port: DurablePort, store: StorePor
   async function there(owner: SeatOwner): Promise<boolean> {
     return Bun.file(await port.file(owner)).exists();
   }
-  async function onSeat<T>(scope: RunScope, root: string, work: (conversation: Conversation) => Promise<T>): Promise<T> {
+  async function onSeat<T>(scope: RunScope, root: string, make: boolean, work: (conversation: Conversation | undefined) => Promise<T>): Promise<T> {
     const held = await seats.hold(ownerOf(scope.user, scope.chat, root), settings());
     try {
-      return await work(await conversationOf(held.seat, scope.session));
+      return await work(await conversationOf(held.seat, scope.session, make));
     } finally {
       held.release();
     }
@@ -65,7 +65,9 @@ export function sessionDatabase(seats: Seats, port: DurablePort, store: StorePor
     },
     async read(scope, root) {
       if (!(await there(ownerOf(scope.user, scope.chat, root)))) return [];
-      return onSeat(scope, root, async (conversation) => {
+      // A read finds the session's conversation and makes none: a database that never kept its lines gives no pieces.
+      return onSeat(scope, root, false, async (conversation) => {
+        if (conversation === undefined) return [];
         const entries = await entriesOf(conversation, BACKGROUND_CONTEXT);
         return entries.flatMap((entry): SessionPiece[] => {
           const data = entry.data;
@@ -81,8 +83,8 @@ export function sessionDatabase(seats: Seats, port: DurablePort, store: StorePor
         await store.set(scope, key, root);
         known.add(key);
       }
-      await onSeat(scope, root, async (conversation) => {
-        await conversation.submit({ type: "write", entry: { kind: SESSION_LINES, data: { lines, ...(carried !== undefined ? { carried: { ...carried } } : {}) } } }, BACKGROUND_CONTEXT);
+      await onSeat(scope, root, true, async (conversation) => {
+        await conversation?.submit({ type: "write", entry: { kind: SESSION_LINES, data: { lines, ...(carried !== undefined ? { carried: { ...carried } } : {}) } } }, BACKGROUND_CONTEXT);
       });
     },
     async sessions(user, chat) {
@@ -101,9 +103,11 @@ export function sessionDatabase(seats: Seats, port: DurablePort, store: StorePor
   };
 }
 
-/** The conversation of a session's lines on its root's seat. */
-async function conversationOf(seat: Seat, session: string): Promise<Conversation> {
-  const id = await seat.conversation(`session:${session}`);
+/** The conversation of a session's lines on its root's seat, made there where `make` and none was; none where a read finds none. */
+async function conversationOf(seat: Seat, session: string, make: boolean): Promise<Conversation | undefined> {
+  const key = `session:${session}`;
+  const id = make ? await seat.conversation(key) : await seat.find(key);
+  if (id === undefined) return undefined;
   const handle = await seat.harness.conversation(id, BACKGROUND_CONTEXT);
   if (handle === undefined) throw new Error(`The seat holds no conversation for session ${session}.`);
   return handle;

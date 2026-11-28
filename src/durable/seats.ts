@@ -11,7 +11,7 @@
 import { mkdirSync, realpathSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { DurablePort, Log } from "../contract";
-import { Seat } from "./seat";
+import { Seat, type SeatOptions } from "./seat";
 
 /** What the seats are opened and kept by, as the latest holder read the settings (`durable.*`). */
 export interface SeatSettings {
@@ -77,10 +77,14 @@ export class Seats {
   /** The settings the latest holder read, which what holds a seat with no run of its own (a session's lines, a page) is given. */
   latest: SeatSettings;
 
-  constructor(port: DurablePort, log: Log, settings: SeatSettings) {
+  /** How a database is opened: `Seat.open`, but for a test that must see what pi durable reports. */
+  readonly #open: (options: SeatOptions) => Promise<Seat>;
+
+  constructor(port: DurablePort, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options)) {
     this.#port = port;
     this.#log = log;
     this.latest = settings;
+    this.#open = open;
   }
 
   /**
@@ -107,7 +111,7 @@ export class Seats {
     }
     if (open === undefined) {
       const opening: Open = { seat: Promise.resolve(undefined as never), holds: 0, timer: undefined };
-      opening.seat = Seat.open({
+      opening.seat = this.#open({
         file,
         restartLimit: settings.restartLimit ?? Number.POSITIVE_INFINITY,
         progressMs: settings.progressMs,

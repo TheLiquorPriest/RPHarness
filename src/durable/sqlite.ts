@@ -4,8 +4,11 @@
 // holding the queue until it settles, prepared statements cached by their text, WAL with
 // `synchronous = NORMAL`, and a checkpoint of the WAL into the file at close. A database made now
 // is given its page size before anything is written to it, WAL included: SQLite fixes the size
-// with the first page it writes, and a database that is there keeps its own.
-import { Database, type Statement } from "bun:sqlite";
+// with the first page it writes, and a database that is there keeps its own. Its WAL and shared
+// memory files are SQLite's own to remove when the last connection closes cleanly: the SQLite macOS
+// ships keeps them by default (persistent WAL), so that is turned off on every connection, and a
+// clean close leaves the database file alone.
+import { constants, Database, type Statement } from "bun:sqlite";
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { SqliteDatabase, SqliteExecutor, SqliteValue } from "@earendil-works/pi-durable/storage/sqlite";
@@ -149,6 +152,8 @@ export function openBunSqlite(path: string, pageBytes?: number): SqliteDatabase 
   const made = !existsSync(path);
   const db = new Database(path, { create: true });
   if (made && pageBytes !== undefined) db.exec(`PRAGMA page_size = ${Math.trunc(pageBytes)}`);
+  // SQLite removes `-wal` and `-shm` itself at the last clean close, once it holds the file alone; a crash leaves them, for the next open to recover from.
+  db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
   db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
   db.exec("PRAGMA journal_mode = WAL");
   db.exec("PRAGMA synchronous = NORMAL");

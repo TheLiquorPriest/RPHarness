@@ -36,7 +36,8 @@ import { tokensOf } from "../model/tokens";
 import type { AgentModel, ModelSource, UserChoice } from "../model/source";
 import { answer, type Held, type HeldTool, type Words } from "../tools";
 import { worded } from "../tools/registry";
-import { changedText, openingOf, pinsOf } from "../harness/opening";
+import { keptReaches } from "../tools/files";
+import { changedText, openingOf, ownFolderOf, pinsOf } from "../harness/opening";
 import { attach, type Hands, joined, type Wanted } from "./attachments";
 import { briefPlaced, windowed, type Windows } from "../harness/window";
 import type { AskCall, ConsentArgument, DelegateCall, DropCall, MessageCall, TaskCall, TaskPiece, TeamWork } from "./tools";
@@ -781,8 +782,9 @@ export class Team implements TeamWork {
     const own = await this.#load(definition.name);
     const limits = d.limits(definition);
     if (held.missing.length > 0) d.unregistered(definition.name, held.missing);
-    // Its opening block, made as every agent's is (§5.2), by the one builder.
-    const block = await openingOf({ guidance: d.guidance, agent: definition.name, definition, tools, isTool: (name) => d.hold([name]).tools.length > 0, skills: d.skills(definition.name), fields, log: d.env.log });
+    // Its opening block, made as every agent's is (§5.2), by the one builder, naming its own folder where its host gives it one.
+    const ownFolder = await ownFolderOf(d.env.files, d.trace.scope, ref, tools);
+    const block = await openingOf({ guidance: d.guidance, agent: definition.name, definition, tools, isTool: (name) => d.hold([name]).tools.length > 0, skills: d.skills(definition.name), fields, log: d.env.log, ...(ownFolder !== undefined ? { own: ownFolder } : {}) });
     const instructions = block.text;
     // What its definition names for the purpose the call names, less what the call leaves out; what the call attaches; and each file pinned for it, read whole now (R-174).
     const wanted = await this.#wanted(definition, call);
@@ -837,7 +839,7 @@ export class Team implements TeamWork {
       changed: async () => {
         const now = loadGuidance(d.env.files, d.trace.scope);
         const [current, notices] = await Promise.all([now.definition(definition.name), now.as(definition.name).part("notices")]);
-        return changedText(block, await openingOf({ guidance: now, agent: definition.name, definition: current, tools, isTool: (name) => d.hold([name]).tools.length > 0, skills: d.skills(definition.name), fields }), notices);
+        return changedText(block, await openingOf({ guidance: now, agent: definition.name, definition: current, tools, isTool: (name) => d.hold([name]).tools.length > 0, skills: d.skills(definition.name), fields, ...(ownFolder !== undefined ? { own: ownFolder } : {}) }), notices);
       },
       operation: origin.operation,
       ...(origin.purpose !== undefined ? { purpose: origin.purpose } : {}),
@@ -1043,7 +1045,9 @@ export class Team implements TeamWork {
         d.env.log.warn(failed, { path, error: error instanceof Error ? error.message : String(error) });
       }
     }
-    const most = kept === undefined ? undefined : d.receiptTokens?.();
+    // The receipts name the file, and are cut, only where the caller's file tools reach it; where they do not, each receipt holds its piece's whole answer, and the file is kept for the user and the record.
+    const named = kept !== undefined && keptReaches(await d.env.files.places(d.trace.scope, ctx.agent), kept) ? kept : undefined;
+    const most = named === undefined ? undefined : d.receiptTokens?.();
     const started = wholes.filter((whole) => whole !== undefined).length;
     const said: string[] = [words("task", { count: pieces.length, started }) ?? "", ...(alone ? [words("notes_none") ?? ""] : [])];
     pieces.forEach((one, at) => {
@@ -1063,7 +1067,7 @@ export class Team implements TeamWork {
         // What it sent holds what the provider's cache answered and kept of it (`Usage.input`): counted once.
         sent: used.input,
         written: used.output,
-        ...(kept !== undefined ? { file: kept, from: whole.from, to: whole.to, tokens: tokensOf(whole.text, ratio) } : {}),
+        ...(named !== undefined ? { file: named, from: whole.from, to: whole.to, tokens: tokensOf(whole.text, ratio) } : {}),
         ...(shown.length < whole.text.length ? { cut: true, shown: tokensOf(shown, ratio) } : {}),
       });
       said.push(joined([line ?? "", shown]));

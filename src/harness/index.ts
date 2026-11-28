@@ -25,7 +25,7 @@ import { Seats } from "../durable/seats";
 import { sessionDatabase } from "../durable/sessions";
 import { LiveHub } from "./live";
 import { connectionOf, template } from "./means";
-import { leadOpening, openingOf } from "./opening";
+import { leadOpening, openingOf, ownFolderOf } from "./opening";
 import { listedTools, ownTexts } from "./own";
 import { keptOpening, type Opening, Sessions } from "./sessions";
 import { rebuildRequest } from "./requests";
@@ -269,7 +269,10 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
         const [definition, contract] = await Promise.all([guidance.definition(agent), guidance.part("reply-contract")]);
         const lead = definition?.given.includes("briefing") === true ? template(contract) : undefined;
         const form = lead === undefined || definition === undefined ? undefined : formFor(settings, await connectionOf(layer.api, scope, definition, env.log, settings)).form;
-        const block = await openingOf({ guidance, agent, definition, tools: definition === undefined ? [] : registry.hold(definition.tools).tools, isTool: (name) => registry.has(name), skills: settings.agents[agent]?.skills, ...(lead !== undefined && form !== undefined ? { contract: { part: lead, form } } : {}) });
+        const tools = definition === undefined ? [] : registry.hold(definition.tools).tools;
+        // Its own folder as its host gives an agent of the definition that plays no one.
+        const own = await ownFolderOf(env.files, scope, { id: agent, definition: agent }, tools);
+        const block = await openingOf({ guidance, agent, definition, tools, isTool: (name) => registry.has(name), skills: settings.agents[agent]?.skills, ...(lead !== undefined && form !== undefined ? { contract: { part: lead, form } } : {}), ...(own !== undefined ? { own } : {}) });
         return block.parts;
       },
       // "Apply now", at the press (R-119): each lead whose block the session holds has its block made

@@ -38,7 +38,7 @@ import { entryOf } from "../sessions/runs";
 import { answer, type OwnTool, Registry, TodoLists, type ToolText, toolTextOf, type Words } from "../tools";
 import { worded } from "../tools/registry";
 import { type PullSizes, tokensOf as tokensIn } from "../tools/pull";
-import { changedText, DELEGATION_PART, GIVEN_PART, leadOpening, openingOf, pinsOf } from "./opening";
+import { changedText, DELEGATION_PART, GIVEN_PART, leadOpening, openingOf, ownFolderOf, pinsOf } from "./opening";
 import { ownTexts, ownTools } from "./own";
 import type { AgentReach } from "../tools/search";
 import type { GuidesGiven } from "../tools/search/tools";
@@ -241,7 +241,7 @@ export class Turn {
       ...core.env,
       files: {
         layers: (scope) => files.layers(scope),
-        places: (scope) => files.places(scope),
+        places: (scope, agent) => files.places(scope, agent),
         find: (scope, query) => files.find(scope, query),
         write: (scope, path, op, by) => {
           if (by !== "owner") this.#writing(path, by);
@@ -852,15 +852,19 @@ export class Turn {
     const req = this.#req;
     const situations = [...new Set([req.kind, ...req.since.map((item) => item.kind)])];
     const registry = this.#registry;
+    const tools = registry?.hold(opening.tools).tools ?? [];
+    // Its own folder, as the block the session opened with names it.
+    const own = await ownFolderOf(this.#env.files, this.scope, this.#lead, tools);
     const block = await openingOf({
       guidance,
       agent: req.lead,
       definition,
-      tools: registry?.hold(opening.tools).tools ?? [],
+      tools,
       isTool: (name) => registry?.has(name) ?? false,
       situations,
       skills: this.#settings.agents[req.lead]?.skills,
       ...(contract !== undefined ? { contract: { part: contract, form: opening.form } } : {}),
+      ...(own !== undefined ? { own } : {}),
     });
     // The briefing's own parts as the block lays them out: an instruction file without its header block.
     const added = joined(block.parts.flatMap((part) => (part.where === "briefing" && part.left === undefined && part.text !== undefined ? [part.text] : [])));
@@ -1345,8 +1349,9 @@ export class Turn {
     const held = this.#registry?.hold(definition.tools) ?? { tools: [], missing: [] };
     // Its tools as its definition words them.
     const tools = await worded(held.tools, guidance.as(writer));
-    // Its opening block is made as any agent's is, by the one builder (§10.6: an agent like the others).
-    const block = await openingOf({ guidance, agent: writer, definition, tools, isTool: (name) => this.#registry?.has(name) ?? false, skills: this.#settings.agents[writer]?.skills, fields: fieldsOf(ref), log: env.log });
+    // Its opening block is made as any agent's is, by the one builder (§10.6: an agent like the others), naming its own folder where its host gives it one.
+    const own = await ownFolderOf(this.#env.files, this.scope, ref, tools);
+    const block = await openingOf({ guidance, agent: writer, definition, tools, isTool: (name) => this.#registry?.has(name) ?? false, skills: this.#settings.agents[writer]?.skills, fields: fieldsOf(ref), log: env.log, ...(own !== undefined ? { own } : {}) });
     const connection = await this.#connection(definition);
     const model = await this.#c.models.agentModel(connection.choice);
     const parent: ParentCall = { agent: ctx.agent.id, run: this.run, call: ctx.callId };

@@ -69,6 +69,7 @@ test("the Author's stack lists the reply contract, each family guide, each held 
     ["opening", "guide", "tools/files", "@global/.tools/files.md"],
     ["opening", "guide", "tools/agents", "@global/.tools/agents.md"],
     ["opening", "guide", "tools/skills", "@shipped/.tools/skills.md"],
+    ["opening", "guide", "prompts/own-folder", "@shipped/.prompts/own-folder.md"],
     ["opening", "description", "tools/file_read", "@shipped/.tools/file_read.md"],
     ["opening", "description", "tools/delegate", "@shipped/.tools/delegate.md"],
     ["opening", "description", "tools/skill_load", "@shipped/.tools/skill_load.md"],
@@ -95,8 +96,35 @@ test("the lead's first request and a sub-agent's first request hold exactly the 
   // Each held tool's description is what its declaration carries.
   for (const part of chief.filter((p) => p.kind === "description")) expect(lead!.tools.find((tool) => `tools/${tool.name}` === part.part)?.description).toBe(part.text!);
   const kept = await s.harness.definitions.stack(scope, "keeper");
-  expect(kept.map((part) => part.kind)).toEqual(["instruction", "definition", "guide", "description"]);
+  expect(kept.map((part) => part.kind)).toEqual(["instruction", "definition", "guide", "guide", "description"]);
   expect(textOf(keeper!.messages[0]!)).toBe(openingText(kept));
+});
+
+test("an agent its host gives a folder of its own and that holds a file tool is told the folder in its opening, in its definition's own words where it has them; one with no file tool, or no folder, is told nothing", async () => {
+  const OWN_KEEPER = "---\ndescription: Fixture keeper's wording of its folder.\nformat: lines\n---\nown_folder: Fixture keeper's shelf is {{path}}.\n";
+  const BARE = "---\nname: bare\ndescription: Fixture agent with no file tool.\nmodel: default\ntools: [todo]\n---\nFixture bare.\n";
+  const files = { ...TREE, ".agents/bare.md": BARE, ".prompts/keeper/own-folder.md": OWN_KEEPER };
+  const scope = request("t1").scope;
+  const s = (open = await stage({ files, answers: [] }));
+  const said = async (agent: string): Promise<string | undefined> => (await s.harness.definitions.stack(scope, agent)).find((part) => part.part === "prompts/own-folder")?.text;
+  expect(await said("chief")).toBe("Your own folder is workspace/agents/chief/. What you keep there lasts from one turn and session to the next: keep in it what a later turn will want, and name each file for what it holds.");
+  expect(await said("keeper")).toBe("Fixture keeper's shelf is workspace/agents/keeper/.");
+  expect(await said("bare")).toBeUndefined();
+  await s.close();
+  open = undefined;
+  // A host that gives no folder of its own: no line, whatever the agent holds.
+  const none = (open = await stage({
+    files,
+    answers: [],
+    filesPort: (inner) => ({
+      ...inner,
+      places: async (at, agent) => {
+        const { own: _own, ...rest } = await inner.places(at, agent);
+        return rest;
+      },
+    }),
+  }));
+  for (const agent of ["chief", "keeper"]) expect((await none.harness.definitions.stack(scope, agent)).some((part) => part.part === "prompts/own-folder")).toBe(false);
 });
 
 test("a definition whose reads: names SWIPE: its opening block holds no SWIPE.md, and a swipe's briefing holds it once", async () => {

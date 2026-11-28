@@ -126,8 +126,10 @@ test("every text sent to the lead and its sub-agents is a file, the request, the
 
   const requests = Object.values(s.models).flatMap((model) => model.requests);
   expect(requests).toHaveLength(11);
-  // The paths the harness makes and names to an agent: the task's answers, and the notes its pieces share.
-  const places = await s.env.files.places({ user: "reader", chat: CHAT, session: "s1", turn: "t1" });
+  // The paths the harness makes and names to an agent: the task's answers, and the notes its pieces share; and the host's: each agent's own folder, which its opening names.
+  const scope = { user: "reader", chat: CHAT, session: "s1", turn: "t1" };
+  const places = await s.env.files.places(scope);
+  const owns = await Promise.all(["lead", "gm", "keeper", "scribe"].map(async (definition) => (await s.env.files.places(scope, { id: definition, definition })).own ?? ""));
   const known = [
     ...(await s.files()).flatMap(pieces),
     PLAYER,
@@ -144,6 +146,7 @@ test("every text sent to the lead and its sub-agents is a file, the request, the
     VIEW,
     `${places.turn}cache/task/t-1.md`,
     `${places.turn}scratch/task-t-1-notes.md`,
+    ...owns,
   ].sort((a, b) => b.length - a.length);
 
   // Each path a sub-agent's work may take is in these requests.

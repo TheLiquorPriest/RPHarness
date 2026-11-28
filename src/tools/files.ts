@@ -5,7 +5,7 @@
 // chat's level (`Places.reads`, `Places.unreached`), these tools reach only what it leaves them
 // there, by every way in.
 import { posix } from "node:path";
-import type { FileHit, FileOp, FileQuery, FileRead, FilesPort, FindStopped, Found, Refused, RunScope, Scope, ToolCtx, Written } from "../contract";
+import type { FileHit, FileOp, FileQuery, FileRead, FilesPort, FindStopped, Found, Places, Refused, RunScope, Scope, ToolCtx, Written } from "../contract";
 import { answer, argumentsOf, fieldsOf, type OwnTool, text, type ToolText, whole, type Words } from "./kit";
 import { firstLine, gistLine, partLine, partOf, PULL_PROPERTIES, pullOf, type PullSizes, QUESTION_PROPERTY, questionOf, readerAnswer, tokensOf } from "./pull";
 
@@ -31,6 +31,17 @@ function refusal(words: Words, refused: Refused) {
 function viewPath(path: string): string {
   const clean = posix.normalize(path.trim() === "" ? "." : path.trim()).replace(/^\/+/, "");
   return clean === "." ? "" : clean;
+}
+
+/**
+ * Whether an agent's file tools reach a file RPH kept at the chat's level for it (a clipped answer's whole, a task's answers), by its
+ * places as `reachOf` reads them: not in a folder `Places.unreached` names, and with `Places.reads`, in one it names or the agent's own.
+ * A line that names such a file to an agent it does not reach would send it where its tools refuse it, so the file is not named.
+ */
+export function keptReaches(places: Places, path: string): boolean {
+  const at = viewPath(path);
+  if ((places.unreached ?? []).some((folder) => at.startsWith(folder))) return false;
+  return places.reads === undefined || [...places.reads, ...(places.own !== undefined ? [places.own] : [])].some((folder) => at.startsWith(folder));
 }
 
 /**

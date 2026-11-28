@@ -251,6 +251,30 @@ describe("answers in a file's words", () => {
     const read = await s.host.files.read(request("t1").scope, kept);
     expect(read.status === "read" ? read.text : "").toBe(long);
   });
+
+  test("a caller whose file tools do not reach the turn's folder is told how much was shown and left out, and pointed nowhere; the whole is kept as ever", async () => {
+    const long = "The tide table for the week: ".padEnd(100, "x");
+    const s = (open = await stage({
+      drafted: true,
+      config: "results:\n  clipChars: 40\n",
+      tools: { world_query: { tier: "read", description: "Fixture: a long read.", run: async () => said(long) } },
+      answers: [{ pieces: [{ call: "world_query" }] }, { pieces: [{ text: "<reply>High water at six.</reply>" }] }],
+      // The host narrows every agent's reach at the chat's level to its own folder.
+      filesPort: (inner) => ({
+        ...inner,
+        places: async (scope, agent) => {
+          const places = await inner.places(scope, agent);
+          return agent === undefined ? places : { ...places, reads: places.own !== undefined ? [places.own] : [] };
+        },
+      }),
+    }));
+
+    await s.turn(request("t1"));
+
+    expect(answered(s.model.requests[1]!.messages, "call_1_1")).toBe(`${long.slice(0, 40)}[40 of 100 characters shown; 60 left out.]`);
+    const read = await s.host.files.read(request("t1").scope, "sessions/s1/turns/t1/cache/results/call_1_1.md");
+    expect(read.status === "read" ? read.text : "").toBe(long);
+  });
 });
 
 describe("the bound on one answer", () => {

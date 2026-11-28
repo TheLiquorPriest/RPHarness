@@ -12,7 +12,7 @@
 import { createHash } from "node:crypto";
 import type { Wanted } from "../agents/attachments";
 import { attach, type Given, joined } from "../agents/attachments";
-import type { AgentRef, Environment, Log, Scope, StackPart } from "../contract";
+import type { AgentRef, Environment, FilesPort, Log, RunScope, Scope, StackPart } from "../contract";
 import type { AgentDefinition, Fields, FrontPart, Guidance, PromptPart, SkillChoices, Stack, StackEntry, StackSnapshot, TemplatePart } from "../files/api";
 import { skillStanding } from "../files/definitions";
 import { splitHeader } from "../files/header";
@@ -34,6 +34,11 @@ export const DELEGATION_PART = "delegation";
 
 /** The family `skill_load` belongs to, which a definition's `out_of_reach:` may keep from a search. */
 const SKILLS_FAMILY = "skills";
+/** The family of the file tools, whose holder is told its own folder. */
+const FILES_FAMILY = "files";
+/** The part that words the line of an agent's opening naming its own folder, and that line (`{{path}}`). */
+export const OWN_FOLDER_PART = "own-folder";
+const OWN_FOLDER_LINE = "own_folder";
 
 /** How `given:` and a pin name a file (`file:scratch/scene.md`, §5.4). */
 const FILE = "file:";
@@ -73,6 +78,17 @@ export interface OpeningOf {
   items?: { given: Given; layout: TemplatePart | undefined };
   /** Where a run's start says what of its stack cannot be used; a page's list says nothing. */
   log?: Log;
+  /** Its own folder, which its opening names after its tools' guides (`ownFolderOf`); none where it holds no file tool or its host gives it none. */
+  own?: string;
+}
+
+/**
+ * An agent's own folder as its host gives it (`Places.own`), where it holds a file tool, for its opening to name (`.prompts/own-folder.md`);
+ * none where it holds none, so its host is not asked.
+ */
+export async function ownFolderOf(files: Pick<FilesPort, "places">, scope: RunScope, agent: AgentRef, tools: readonly { family: string }[]): Promise<string | undefined> {
+  if (!tools.some((tool) => tool.family === FILES_FAMILY)) return undefined;
+  return (await files.places(scope, agent)).own;
 }
 
 export interface OpeningBlock {
@@ -159,6 +175,12 @@ export async function openingOf(o: OpeningOf): Promise<OpeningBlock> {
     if (o.isTool(family)) continue;
     const guide = template(await guidance.tool(family));
     if (guide !== undefined) fronted(filePart("guide", `tools/${family}`, guide.source, guide.render().text));
+  }
+  // Its own folder, where its host gives it one and it holds a file tool: one line, which a definition's own wording of the part words for it.
+  if (o.own !== undefined) {
+    const part = lines(await guidance.part(OWN_FOLDER_PART));
+    const line = part?.line(OWN_FOLDER_LINE, { path: o.own });
+    if (part !== undefined && line !== undefined && line.trim() !== "") fronted(filePart("guide", `prompts/${OWN_FOLDER_PART}`, part.source, line));
   }
   // Each held tool of RPH's own, described by its file: the description its declaration carries, as the file has it now.
   for (const tool of o.tools) {
@@ -260,8 +282,9 @@ export async function leadOpening(o: LeadOpeningOf): Promise<Opening | "no-tags"
   const [layout, delegation] = await Promise.all([guidance.as(definition.name).part(GIVEN_PART), guidance.as(definition.name).part(DELEGATION_PART)]);
   const items = await attach({ env, scope: o.scope, lines: lines(delegation), most: settings.perCall, moment: { task: "" }, slice: o.slice }, o.lead, definition.opening.map((ref) => ({ ref, from: "opening" as const })));
   if (items.missing.length > 0) env.log.warn("What the lead's definition gives as its session opens could not be found.", { agent: definition.name, missing: items.missing });
-  // The skills in the block stand as the session opened it, and the briefing says when the list no longer does.
-  const block = await openingOf({ guidance, agent: definition.name, definition, tools: held, isTool: (name) => registry.has(name), skills: settings.agents[definition.name]?.skills, ...(contract !== undefined ? { contract: { part: contract, form } } : {}), items: { given: items, layout: template(layout) }, log: env.log });
+  // The skills in the block stand as the session opened it, and the briefing says when the list no longer does. Its own folder is named where its host gives it one.
+  const own = await ownFolderOf(env.files, o.scope, o.lead, held);
+  const block = await openingOf({ guidance, agent: definition.name, definition, tools: held, isTool: (name) => registry.has(name), skills: settings.agents[definition.name]?.skills, ...(contract !== undefined ? { contract: { part: contract, form } } : {}), items: { given: items, layout: template(layout) }, log: env.log, ...(own !== undefined ? { own } : {}) });
   // What `opening:` named that was found, as the block holds it: what the lead is handed of it.
   const opened = block.parts.flatMap((part) => (part.kind === "given" && part.where === "opening" && part.text !== undefined ? [{ name: part.part, chars: part.text.length }] : []));
   return {

@@ -306,6 +306,12 @@ the judging model's prompt, the compaction prompt, the tools' answers (`tool-not
 of `guidance/.prompts/`. Each tool RPH offers is described by `.tools/<tool>.md`, and a family's guide
 by `.tools/<family>.md`, handed over once a session when a search finds the family.
 
+`.prompts/own-folder.md` (a lines part) words the line of an agent's opening that names its own
+folder: `own_folder`, with the folder as `{{path}}`. It is given, after the guides of the tools'
+families, to an agent whose host gives it a folder of its own (`Places.own`) and that holds a file
+tool, and to no other; a definition's own `own-folder.md` words it for that definition. Delete the
+line and no agent is told its folder.
+
 A host may ship parts RPH does not: `.prompts/tag-check.md` (a lines part) holds the simple turns a
 tag check plays on a connection, `ask:` being what each turn asks besides the reply contract.
 

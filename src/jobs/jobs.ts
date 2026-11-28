@@ -31,6 +31,7 @@ import { joined, startedRef } from "../agents/attachments";
 import { type JobAsk, type JobCore, type JobHooked, type PreparedJob, prepareJob } from "./run";
 import { prepareTagCheck, TAG_CHECK, tagChecks } from "./tagcheck";
 import type { JobCall, JobsWork, RunJobs } from "./tool";
+import { liveJob } from "../durable/jobs";
 
 /** The lines `job_start` answers with (`.prompts/jobs.md`). */
 const LINES_PART = "jobs";
@@ -452,7 +453,10 @@ export class Jobs implements JobsApi, JobsWork {
     if ("blocked" in prepared) return { refused: "hook", hook: prepared.blocked.hook, reason: prepared.blocked.reason };
     if (!("run" in prepared)) return { refused: "agent", agent: view.agent };
     const hit = prepared.day.reached(prepared.agent)[0];
-    if (hit !== undefined) return { refused: "day-tokens", max: hit.max, value: hit.value };
+    if (hit !== undefined) {
+      await prepared.release();
+      return { refused: "day-tokens", max: hit.max, value: hit.value };
+    }
     const { ended: _ended, limit: _limit, asks: _asks, stoppedBy: _stopped, ...rest } = view;
     return { ...this.#enqueue({ ...rest, state: "queued" }, prepared, jobCountsFor(prepared.settings, prepared.connection)).view };
   }
@@ -571,6 +575,7 @@ export class Jobs implements JobsApi, JobsWork {
     const hit = prepared.day.reached(prepared.agent)[0] ?? (await this.#count(scope.user, prepared.settings, own));
     if (hit !== undefined) {
       prepared.trace.event(by ?? prepared.agent, parent, { kind: "limit", hit });
+      await prepared.release();
       return { hit };
     }
     await this.#prune(scope.user, prepared.settings);
@@ -725,6 +730,8 @@ export class Jobs implements JobsApi, JobsWork {
     live.view = { ...rest, ended: this.#core.env.clock.now() };
     this.#live.delete(view.id);
     this.#changed(live);
+    // What a job that never ran holds is let go (its task in its database, build 2); one that ran let go of it as it ended.
+    this.#pend(live.prepared.release(), "A job's database could not let it go.", view.id);
     live.settle({ ...live.view });
     this.#next();
   }
@@ -797,12 +804,63 @@ export class Jobs implements JobsApi, JobsWork {
         continue;
       }
       if ((view.state === "queued" || view.state === "held") && (await this.#again(view))) continue;
+      if ((view.state === "running" || view.state === "asking") && (await this.#resumed(view))) continue;
       const { asks: _asked, ...cut } = view;
       const interrupted: JobView = { ...cut, state: "interrupted", ended: clock.now(), stoppedBy: { by: "engine", reason: "restart" } };
       done.push(this.#keep(interrupted), this.#tell(interrupted));
     }
     // Its own writes and words alone: other users' jobs may be running and writing meanwhile.
     await Promise.all(done);
+  }
+
+  /**
+   * A job that was running when the process stopped, on a host that gives each root session a
+   * database (build 2): where its task is live in its database and `durable.resumeJobs` is on, it
+   * goes on there as it stood, waiting for its place again, its spend counting on from what it had;
+   * true once it is queued. False, and it is kept as interrupted with Resume as before: no database,
+   * no live task of it there (a job of an earlier build), the setting off, or it could not be made
+   * again (logged).
+   */
+  async #resumed(view: JobView): Promise<boolean> {
+    const core = this.#core;
+    const { env } = core;
+    if (core.seats === undefined || env.durable === undefined) return false;
+    const { scope } = view;
+    try {
+      const guidance = loadGuidance(env.files, scope);
+      const settings = await readSettings(guidance, env, scope);
+      if (!settings.durable.resumeJobs) return false;
+      const owner = { user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session };
+      const found = await liveJob(core.seats, env.durable, owner, settings.durable, view.id);
+      if (found === undefined) return false;
+      const spend = await core.usage.spend(scope.user);
+      // Its agent's work goes on as its database keeps it; where that cannot be read, from its session, under the line a resumed job goes on under.
+      const line = lines(await guidance.part(LINES_PART))?.line("resumed", {});
+      const prepared = await prepareJob(
+        { ...core, jobs: this },
+        {
+          id: view.id,
+          scope,
+          call: startOf(view),
+          ...(view.startedBy !== "user" ? { by: view.startedBy } : {}),
+          spend,
+          ...(view.limits !== undefined ? { limits: view.limits } : {}),
+          goOn: { used: view.usage, ...(view.more !== undefined ? { more: view.more } : {}), ...(line !== undefined ? { line } : {}) },
+          resume: found,
+        },
+      );
+      if (!("run" in prepared)) {
+        found.release();
+        env.log.warn("A job a restart cut off could not go on; it is kept as interrupted.", { job: view.id, agent: view.agent });
+        return false;
+      }
+      const { asks: _asks, ended: _ended, stoppedBy: _stopped, ...rest } = view;
+      this.#enqueue({ ...rest, state: "queued" }, prepared, jobCountsFor(prepared.settings, prepared.connection));
+      return true;
+    } catch (error) {
+      env.log.error("A job a restart cut off could not go on; it is kept as interrupted.", { job: view.id, error: errorWords(error) });
+      return false;
+    }
   }
 
   /** A job that was waiting when the process stopped waits again, from its kept start; false when it cannot be made again (logged), and it is then kept as interrupted. */

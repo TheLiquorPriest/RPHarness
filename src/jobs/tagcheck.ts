@@ -155,6 +155,8 @@ export async function prepareTagCheck(core: JobCore, ask: Pick<JobAsk, "id" | "s
     budget,
     day,
     missing: [],
+    // A tag check's turns run in memory: it holds nothing to let go.
+    release: async () => {},
     async run(signal, hearing) {
       core.hub.started({ run: ask.id, scope, what: "job", agents: [], started: env.clock.now() });
       core.usage.begin(ask.id);

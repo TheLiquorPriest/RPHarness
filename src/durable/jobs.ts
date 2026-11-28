@@ -1,0 +1,349 @@
+// A job on a seat (build 2's design, §2 "Jobs and batches", §5 "Restart"): a job's run is a durable
+// task `rph.job` in its root session's database, and its first agent's conversation is owned by that
+// task, so a stop of the task reaches the agent and everything beneath it. Each batch of a job over a
+// list (a piece of a `task` call its agent makes) is checkpointed in the task as it ends, so a job
+// that a crash cut off in the middle of a list goes on with the batches that had not finished: the
+// call the crash cut off is answered as cut off and never run again, and when the agent asks for
+// the same batches again, those that had ended are answered as they ended, not run again.
+//
+// The task's one phase holds while the job's run goes on in this process and ends with it. After a
+// restart it is found live (`liveJob`), and the job goes on where its setting says so: its agent's
+// loop is rebuilt from what its conversation holds, and the run that was cut off goes on. A job the
+// process still works on (another harness of this process over the same storage) is never taken for
+// one a restart cut off.
+import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+import { defineDocFamily, defineTask, type ConversationId, type Task, type TaskId } from "@earendil-works/pi-durable";
+import type { DurablePort, Log } from "../contract";
+import type { Batches, KeptBatch, TeamLoops } from "../agents/team";
+import type { LoopMaker } from "../loop/types";
+import type { Seat } from "./seat";
+import type { HeldSeat, SeatOwner, Seats, SeatSettings } from "./seats";
+
+const context: Context = BACKGROUND_CONTEXT;
+
+/** A batch as the job's task keeps it: which batch (`key`), the call it ended in, and how it ended. */
+interface StoredBatch extends KeptBatch {
+  key: string;
+  call: string;
+}
+
+/** The job's task's checkpoint: the batches of calls not yet answered, as they ended. */
+interface JobState {
+  phase: "run";
+  batches: StoredBatch[];
+}
+
+/** Each job's task and its first agent's conversation, by the job's id, so a reopen finds them. */
+const JOBS = defineDocFamily<{ task: number; conversation: number }, { task: number; conversation: number }>({
+  kind: "rph.job",
+  version: 1,
+  scope: "session",
+  family: true,
+  initial: (seed) => ({ ...seed }),
+  checkpointWhen: () => true,
+});
+
+/** What the job's run tells its task as it goes: a checkpoint of its batches, then its end. */
+class Anchor {
+  #commit: ((batches: StoredBatch[]) => Promise<void>) | undefined;
+  #pending: StoredBatch[] | undefined;
+  #chain: Promise<void> = Promise.resolve();
+  readonly #ended = Promise.withResolvers<void>();
+  readonly #log: Log;
+
+  constructor(log: Log) {
+    this.#log = log;
+  }
+
+  get ended(): Promise<void> {
+    return this.#ended.promise;
+  }
+
+  /** The task's phase holds it: checkpoints go through `commit` from now on. */
+  attach(commit: (batches: StoredBatch[]) => Promise<void>): void {
+    this.#commit = commit;
+    this.#flush();
+  }
+
+  detach(): void {
+    this.#commit = undefined;
+  }
+
+  checkpoint(batches: StoredBatch[]): void {
+    this.#pending = batches;
+    this.#flush();
+  }
+
+  end(): void {
+    this.#ended.resolve();
+  }
+
+  /** Every checkpoint asked for so far is stored, or could not be (logged). */
+  settled(): Promise<void> {
+    return this.#chain;
+  }
+
+  #flush(): void {
+    const commit = this.#commit;
+    const batches = this.#pending;
+    if (commit === undefined || batches === undefined) return;
+    this.#pending = undefined;
+    this.#chain = this.#chain
+      .then(() => commit(batches))
+      .catch((error: unknown) => this.#log.warn("A job's batches could not be kept in its database; a restart may run them again.", { error: error instanceof Error ? error.message : String(error) }));
+  }
+}
+
+/** The anchors of one seat's jobs, by their tasks, and the task their phase runs in. */
+class Anchors {
+  readonly task: Task<{ job: string }, JobState, null, object>;
+  readonly #anchors = new Map<number, Anchor>();
+  readonly #waiting = new Map<number, (anchor: Anchor) => void>();
+
+  constructor() {
+    this.task = defineTask<{ job: string }, JobState, null>({
+      name: "rph.job",
+      version: 1,
+      initial: () => ({ phase: "run", batches: [] }),
+      phases: {
+        // Holds while the job's run goes on in this process, keeping what it is told of its batches, and ends with it.
+        run: async (task, runtime, phaseContext) => {
+          const anchor = await this.#wait(task.id, runtime.signal);
+          anchor.attach(async (batches) => {
+            await runtime.commit(() => ({ status: "running", checkpoint: { phase: "run", batches } }), phaseContext);
+          });
+          try {
+            await Promise.race([anchor.ended, aborted(runtime.signal)]);
+            await anchor.settled();
+          } finally {
+            anchor.detach();
+          }
+          await runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result: null } }), phaseContext);
+        },
+      },
+      abort: async (_task, runtime, abortContext) => {
+        await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), abortContext);
+      },
+    });
+  }
+
+  register(task: number, anchor: Anchor): void {
+    this.#anchors.set(task, anchor);
+    this.#waiting.get(task)?.(anchor);
+    this.#waiting.delete(task);
+  }
+
+  forget(task: number): void {
+    this.#anchors.delete(task);
+  }
+
+  #wait(task: number, signal: AbortSignal): Promise<Anchor> {
+    const known = this.#anchors.get(task);
+    if (known !== undefined) return Promise.resolve(known);
+    const { promise, resolve, reject } = Promise.withResolvers<Anchor>();
+    this.#waiting.set(task, resolve);
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    return promise;
+  }
+}
+
+/** Rejects once `signal` fires. */
+function aborted(signal: AbortSignal): Promise<never> {
+  const { promise, reject } = Promise.withResolvers<never>();
+  if (signal.aborted) reject(signal.reason);
+  else signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  return promise;
+}
+
+const ANCHORS = new WeakMap<Seat, Anchors>();
+
+/** The seat's anchors, its `rph.job` task installed with the first. */
+function anchorsOf(seat: Seat): Anchors {
+  let anchors = ANCHORS.get(seat);
+  if (anchors === undefined) {
+    anchors = new Anchors();
+    ANCHORS.set(seat, anchors);
+    seat.addTasks([anchors.task]);
+  }
+  return anchors;
+}
+
+/** The jobs this process has on seats now, by the host's port and their root sessions: none of them is one a restart cut off. */
+const WORKING = new WeakMap<DurablePort, Set<string>>();
+
+function keyOf(owner: SeatOwner): string {
+  return JSON.stringify([owner.user, owner.chat ?? null, owner.session]);
+}
+
+/** The batches of a job's run: those of calls a restart cut off, to be answered as they ended; those of its calls under way, kept as each ends. */
+class JobBatches implements Batches {
+  #all: StoredBatch[];
+  /** The calls a restart cut off, whose batches a call again finds. */
+  readonly #cut: Set<string>;
+  readonly #anchor: Anchor;
+
+  constructor(kept: StoredBatch[], anchor: Anchor) {
+    // Copies: what the database gave is frozen, and a batch taken changes the call it is of.
+    this.#all = kept.map((batch) => ({ ...batch }));
+    this.#cut = new Set(kept.map((batch) => batch.call));
+    this.#anchor = anchor;
+  }
+
+  take(key: string, call: string): KeptBatch | undefined {
+    const found = this.#all.find((batch) => batch.key === key && this.#cut.has(batch.call));
+    if (found === undefined) return undefined;
+    // It is the new call's now: a restart that cuts this one off too finds it again.
+    found.call = call;
+    this.#anchor.checkpoint([...this.#all]);
+    return { agent: found.agent, outcome: found.outcome, result: found.result };
+  }
+
+  ended(key: string, call: string, batch: KeptBatch): void {
+    this.#all.push({ key, call, ...batch });
+    this.#anchor.checkpoint([...this.#all]);
+  }
+
+  settled(call: string): void {
+    const before = this.#all.length;
+    this.#all = this.#all.filter((batch) => batch.call !== call);
+    if (this.#all.length !== before) this.#anchor.checkpoint([...this.#all]);
+  }
+}
+
+/** A job's run on its root session's seat, made and ready: its first agent's loop, the loops of what its agents' calls start, its batches, and what its run tells its task. */
+export interface SeatedJob {
+  /** The first agent's loop: fresh, or its work as the conversation holds it (`resumed`). */
+  loop: LoopMaker;
+  loops: TeamLoops;
+  batches: Batches;
+  /** Its run went on after a restart: its agent's work goes on where the conversation holds it. */
+  resumed: boolean;
+  /** The run begins: its task's phase holds from now. */
+  begin(): void;
+  /** The run ended, or ends without having begun (refused, cancelled while it waited): its task ends with it, and then the seat is let go. Once; a later call does nothing. */
+  end(): Promise<void>;
+}
+
+/** A job a restart cut off, found live in its root session's database: go on with it (`prepareJob`'s `resume`), or let it go. */
+export interface FoundJob {
+  held: HeldSeat;
+  task: number;
+  conversation: number;
+  batches: StoredBatch[];
+  release(): void;
+}
+
+/**
+ * The job's task, live in its root session's database after a restart, or none: none where the host
+ * gives no database, where no task of the job is kept there (a job of an earlier build, or one that
+ * ended), or where this process works on it still.
+ */
+export async function liveJob(seats: Seats, port: DurablePort, owner: SeatOwner, settings: SeatSettings, job: string): Promise<FoundJob | undefined> {
+  if (WORKING.get(port)?.has(keyOf(owner)) === true) return undefined;
+  const held = await seats.hold(owner, settings);
+  try {
+    const kept = await held.seat.harness.snapshot(JOBS, job, context);
+    const record = kept === undefined ? undefined : await held.seat.harness.getTask(kept.task as TaskId, context);
+    const state = record?.state;
+    if (kept === undefined || state === undefined || state.status === "terminal" || state.status === "completing") {
+      held.release();
+      return undefined;
+    }
+    anchorsOf(held.seat);
+    return { held, task: kept.task, conversation: kept.conversation, batches: batchesOf(state.checkpoint), release: () => held.release() };
+  } catch (error) {
+    held.release();
+    throw error;
+  }
+}
+
+/**
+ * The job's run on its root session's seat: going on from `found` (a job a restart cut off), or
+ * fresh, its task and its first agent's conversation made now (a task an earlier start of the same
+ * job left live, that never ran or was cut off, is stopped first).
+ */
+export async function seatJob(seats: Seats, port: DurablePort, owner: SeatOwner, settings: SeatSettings, job: string, log: Log, found?: FoundJob): Promise<SeatedJob> {
+  const held = found?.held ?? (await seats.hold(owner, settings));
+  const key = keyOf(owner);
+  const working = WORKING.get(port) ?? new Set<string>();
+  WORKING.set(port, working);
+  working.add(key);
+  const { seat } = held;
+  const harness = seat.harness;
+  try {
+    const anchors = anchorsOf(seat);
+    let task: number;
+    let conversation: number;
+    let loop: LoopMaker;
+    if (found !== undefined) {
+      ({ task, conversation } = found);
+      loop = await seat.loop(conversation as ConversationId, { fresh: false });
+    } else {
+      const earlier = await harness.snapshot(JOBS, job, context);
+      if (earlier !== undefined) await stop(seat, earlier.task, log);
+      const anchor = await harness.conversation(await seat.conversation(`job:${job}`), context);
+      if (anchor === undefined) throw new Error(`The seat holds no conversation for job ${job}.`);
+      ({ task, conversation } = await anchor.commit(async (tx) => {
+        const made = await tx.createTask(anchors.task, { job }, { ownership: { kind: "conversation" } });
+        const owned = await tx.createConversation({ ownership: { kind: "task", taskId: made } });
+        const doc = await tx.doc(JOBS, job, { task: made, conversation: owned.id });
+        doc.task = made;
+        doc.conversation = owned.id;
+        return { task: made as number, conversation: owned.id as number };
+      }, context));
+      loop = await seat.loop(conversation as ConversationId, { fresh: true });
+    }
+    const anchor = new Anchor(log);
+    const batches = new JobBatches(found?.batches ?? [], anchor);
+    let begun = false;
+    let done = false;
+    return {
+      loop,
+      loops: seat.teamLoops(),
+      batches,
+      resumed: found !== undefined,
+      begin: () => {
+        begun = true;
+        anchors.register(task, anchor);
+      },
+      end: async () => {
+        if (done) return;
+        done = true;
+        anchor.end();
+        try {
+          if (begun) await harness.waitForTask(task as TaskId, context);
+          else await stop(seat, task, log);
+        } catch (error) {
+          log.warn("A job's task did not end in its database.", { job, error: error instanceof Error ? error.message : String(error) });
+        } finally {
+          anchors.forget(task);
+          working.delete(key);
+          held.release();
+        }
+      },
+    };
+  } catch (error) {
+    working.delete(key);
+    if (found === undefined) held.release();
+    throw error;
+  }
+}
+
+/** Stops a job's task that is still live, and everything it owns, and waits for it to end; one that ended already is left as it is. */
+async function stop(seat: Seat, task: number, log: Log): Promise<void> {
+  try {
+    const record = await seat.harness.getTask(task as TaskId, context);
+    if (record === undefined || record.state.status === "terminal") return;
+    await seat.harness.abortTask(task as TaskId, context);
+    await seat.harness.waitForTask(task as TaskId, context);
+  } catch (error) {
+    log.warn("An earlier task of a job could not be stopped in its database.", { task, error: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+/** The batches a checkpoint holds; none where it holds none, or none of this shape. */
+function batchesOf(checkpoint: unknown): StoredBatch[] {
+  if (typeof checkpoint !== "object" || checkpoint === null || !("batches" in checkpoint) || !Array.isArray(checkpoint.batches)) return [];
+  return checkpoint.batches.filter((batch: unknown): batch is StoredBatch => typeof batch === "object" && batch !== null && "key" in batch && typeof batch.key === "string" && "call" in batch && typeof batch.call === "string" && "agent" in batch && typeof batch.agent === "string" && "outcome" in batch && "result" in batch);
+}
+

@@ -290,8 +290,8 @@ export class Seat {
     const live = await this.harness.snapshot(LiveDoc, loop.conversation, context);
     if (live?.run !== undefined) {
       await handle.waitForIdle(context);
-      const last = loop.state.messages.at(-1);
-      if (last === undefined || last.role === "assistant") {
+      // The run a reopen found answered: its answer is the work's last. Work that is empty (a handoff put its window in place of all of it) or that ends in results goes on.
+      if (loop.state.messages.at(-1)?.role === "assistant") {
         await this.record(loop);
         return;
       }

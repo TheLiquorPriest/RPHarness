@@ -5,8 +5,9 @@
 // the call the crash cut off is answered as cut off and never run again, and when its agent asks for
 // the same batches again, those that had ended are answered as they ended and only the one cut off
 // is worked again; the trace says the job's run went on after the restart. Where the setting is off,
-// the job is listed as interrupted and nothing of it runs. The process killed is this file, run
-// again as a script (`JOB_CHILD`). Every text is invented.
+// the job is listed as interrupted and nothing of it runs. A job the host stops RPH under
+// (`harness.close()`, not a crash) goes on at the next start as one killed does. The process killed
+// or closed is this file, run again as a script (`JOB_CHILD`). Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import type { Message } from "@earendil-works/pi-ai";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -62,9 +63,10 @@ function asking(): Answer[] {
 type ChildKind = "batches" | "batches-interrupted" | "asking";
 
 if (process.env.JOB_CHILD !== undefined) {
-  // The process that is killed: it starts the job and, once it is where the test wants it (two batches ended and the third under way, or the job asking and its agent held), says so and waits.
+  // The process that is killed: it starts the job and, once it is where the test wants it (two batches ended and the third under way, or the job asking and its agent held), says so and waits; with `JOB_CHILD_END=close` it closes RPH there instead, as a host stops it, and ends.
   const dir = process.env.JOB_CHILD;
   const kind = (process.env.JOB_CHILD_KIND ?? "batches") as ChildKind;
+  const closes = process.env.JOB_CHILD_END === "close";
   const clock = new FakeClock();
   let third = false;
   const model = scriptedModel(
@@ -84,7 +86,13 @@ if (process.env.JOB_CHILD !== undefined) {
     if (told) return;
     told = true;
     // What the job keeps of itself is written into its database as it goes, in this process, which nothing here can watch land: a moment for it.
-    setTimeout(() => void process.stdout.write("asked\n"), 500);
+    setTimeout(() => {
+      if (!closes) return void process.stdout.write("asked\n");
+      void harness.close().then(() => {
+        process.stdout.write("asked\n");
+        process.exit(0);
+      });
+    }, 500);
   };
   const harness = createHarness(
     {
@@ -168,6 +176,24 @@ if (process.env.JOB_CHILD !== undefined) {
     expect(new Set(handles).size).toBe(3);
   });
 
+  test("a job at work when its host stops RPH (harness.close(), not a crash) is kept running, and goes on at the next start where it stood", async () => {
+    const runs = { count: 0 };
+    const s = await staged(undefined, runs, (at) => (at === 3 ? "Batch 3 indexed." : `Batch ${at} run again.`));
+    expect(await killed(s.dir, "batches", true)).toContain("asked");
+    // Until RPH starts again its record says it is at work, as it is: nothing told it ended.
+    expect((await s.env.store.jobs.list({ user: USER }, {})).jobs).toMatchObject([{ state: "running" }]);
+
+    await s.harness.jobs.list({ user: USER });
+    await s.trace.seen(() => s.trace.of("job").some((record) => record.event.job.state === "done"));
+    expect((await s.harness.jobs.list({ user: USER })).jobs[0]).toMatchObject({ state: "done", report: "The ledger is indexed." });
+    expect(s.trace.of("job").map((record) => record.event.job.state)).toEqual(["queued", "running", "done"]);
+    expect(s.trace.of("resumed").find((record) => "agents" in record.event)?.event).toMatchObject({ run: "job", after: "restart" });
+    // Nothing it had finished is done again: the note, the first two batches.
+    expect(runs.count).toBe(0);
+    expect(s.model.requests.filter((request) => batchOf(request) === 1 || batchOf(request) === 2)).toEqual([]);
+    expect(s.model.requests.filter((request) => batchOf(request) === 3).length).toBe(1);
+  });
+
   test("with durable.resumeJobs off, a job killed in the middle is listed as interrupted when RPH starts again, nothing of it runs, and its task and its run are ended in its database", async () => {
     const runs = { count: 0 };
     const s = await staged("durable:\n  resumeJobs: false\n", runs, (at) => `Batch ${at} run again.`);
@@ -213,9 +239,9 @@ if (process.env.JOB_CHILD !== undefined) {
   });
 }
 
-/** Runs this file as the process that is killed, over the stage's folder, with its job started as `kind` says, until it says the job is where the test wants it, then kills it. */
-async function killed(dir: string, kind: ChildKind = "batches"): Promise<string> {
-  const child = Bun.spawn([process.execPath, import.meta.path], { env: { ...process.env, JOB_CHILD: dir, JOB_CHILD_KIND: kind }, stdout: "pipe", stderr: "inherit" });
+/** Runs this file as the process that is killed, over the stage's folder, with its job started as `kind` says, until it says the job is where the test wants it, then kills it; `closes`: it closes RPH there itself, as a host stops it, and the run waits for it to end. */
+async function killed(dir: string, kind: ChildKind = "batches", closes = false): Promise<string> {
+  const child = Bun.spawn([process.execPath, import.meta.path], { env: { ...process.env, JOB_CHILD: dir, JOB_CHILD_KIND: kind, ...(closes ? { JOB_CHILD_END: "close" } : {}) }, stdout: "pipe", stderr: "inherit" });
   const reader = child.stdout.getReader();
   let heard = "";
   while (!heard.includes("asked")) {
@@ -223,7 +249,7 @@ async function killed(dir: string, kind: ChildKind = "batches"): Promise<string>
     if (done) break;
     heard += new TextDecoder().decode(value);
   }
-  child.kill(9);
+  if (!closes) child.kill(9);
   await child.exited;
   return heard;
 }

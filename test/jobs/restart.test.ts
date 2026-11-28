@@ -188,4 +188,22 @@ describe("a job that was waiting", () => {
       await harness.close();
     }
   });
+
+  test("a job whose start says it is interrupted after a restart is not queued again: it is kept as interrupted, its start kept, and nothing of it runs", async () => {
+    const held = gate();
+    const s = (open = await stage({ config: "jobs:\n  atOnce: 1\n", files: { ".agents/keeper.md": KEEPER }, tools: { note: NOTE }, answers: [{ pieces: [{ hold: held }, { text: "Never written." }] }] }));
+    const running = jobOf(await s.harness.jobs!.start(request("t1").scope, { agent: "keeper", brief: BRIEF }));
+    const waiting = jobOf(await s.harness.jobs!.start(request("t1").scope, { agent: "keeper", brief: "Count the lamps.", afterRestart: "interrupted" }));
+    expect([running.state, waiting.state, waiting.afterRestart]).toEqual(["running", "queued", "interrupted"]);
+    await s.harness.close();
+
+    const model = scriptedModel([{ pieces: [{ text: "Counted nine." }] }], { clock: s.clock });
+    const { harness } = userHarness(s, { "": model });
+    try {
+      expect(await harness.jobs!.get(USER, waiting.id)).toMatchObject({ state: "interrupted", afterRestart: "interrupted", brief: "Count the lamps.", stoppedBy: { by: "engine", reason: "restart" } });
+      expect(model.requests).toEqual([]);
+    } finally {
+      await harness.close();
+    }
+  });
 });

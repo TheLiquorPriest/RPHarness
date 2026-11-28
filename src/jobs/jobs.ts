@@ -31,7 +31,7 @@ import { joined, startedRef } from "../agents/attachments";
 import { type JobAsk, type JobCore, type JobHooked, type PreparedJob, prepareJob } from "./run";
 import { prepareTagCheck, TAG_CHECK, tagChecks } from "./tagcheck";
 import type { JobCall, JobsWork, RunJobs } from "./tool";
-import { liveJob } from "../durable/jobs";
+import { endJob, liveJob } from "../durable/jobs";
 
 /** The lines `job_start` answers with (`.prompts/jobs.md`). */
 const LINES_PART = "jobs";
@@ -323,7 +323,7 @@ export class Jobs implements JobsApi, JobsWork {
       ...(start.leave !== undefined && start.leave.length > 0 ? { leave: [...start.leave] } : {}),
       ...(start.plays !== undefined ? { plays: start.plays } : {}),
     };
-    const begun = await this.#begin({ scope: this.#ownScope(scope.user, "chat" in scope ? scope.chat : undefined), call, ...(start.limits !== undefined ? { limits: start.limits } : {}) });
+    const begun = await this.#begin({ scope: this.#ownScope(scope.user, "chat" in scope ? scope.chat : undefined), call, ...(start.limits !== undefined ? { limits: start.limits } : {}), ...(start.afterRestart !== undefined ? { afterRestart: start.afterRestart } : {}) });
     return this.#started(begun, start.agent);
   }
 
@@ -391,7 +391,7 @@ export class Jobs implements JobsApi, JobsWork {
     if (!AGAIN.includes(old.state)) return { refused: "state", id, state: old.state, applies: [...AGAIN] };
     // A tag check is started again as a check of the same connection, all its turns played afresh.
     if (old.check !== undefined) return this.tagCheck(user, old.check.connection);
-    const begun = await this.#begin({ scope: this.#ownScope(user, old.scope.chat), call: startOf(old), ...(old.limits !== undefined ? { limits: old.limits } : {}), repeats: id });
+    const begun = await this.#begin({ scope: this.#ownScope(user, old.scope.chat), call: startOf(old), ...(old.limits !== undefined ? { limits: old.limits } : {}), repeats: id, ...(old.afterRestart !== undefined ? { afterRestart: old.afterRestart } : {}) });
     return this.#started(begun, old.agent);
   }
 
@@ -560,7 +560,7 @@ export class Jobs implements JobsApi, JobsWork {
    * started once the user's jobs have spent the day's tokens, and none such is counted among the
    * day's jobs. The user's job records older than `jobs.keepDays` are removed as a job starts.
    */
-  async #begin(ask: Omit<JobAsk, "id" | "spend"> & { repeats?: string }): Promise<Begun> {
+  async #begin(ask: Omit<JobAsk, "id" | "spend"> & { repeats?: string; afterRestart?: "interrupted" }): Promise<Begun> {
     const { scope, call, by, parent } = ask;
     const core = this.#core;
     // What a restart cut off of the user's is kept as interrupted first, so no job of this process is taken for one.
@@ -595,6 +595,7 @@ export class Jobs implements JobsApi, JobsWork {
       ...(call.plays !== undefined ? { plays: call.plays } : {}),
       ...(ask.limits !== undefined ? { limits: ask.limits } : {}),
       ...(ask.repeats !== undefined ? { repeats: ask.repeats } : {}),
+      ...(ask.afterRestart !== undefined ? { afterRestart: ask.afterRestart } : {}),
       ...(prepared.missing.length > 0 ? { missing: prepared.missing } : {}),
     };
     // As it stands once it had its chance at a place: running, or still waiting.
@@ -648,7 +649,8 @@ export class Jobs implements JobsApi, JobsWork {
       // Held by the owner, or his jobs switched off or held: it keeps its place and waits.
       const switches = this.#switchesOf(user);
       if (live.view.state === "held" || switches.off || switches.held) continue;
-      const running = [...this.#live.values()].filter((other) => (other.view.state === "running" || other.view.state === "asking") && other.view.scope.user === user);
+      // Those at work: a job taken up again that waits for its place is not yet at work, whatever it was doing when the process stopped.
+      const running = [...this.#live.values()].filter((other) => (other.view.state === "running" || other.view.state === "asking") && other.view.scope.user === user && !this.#queue.includes(other));
       if (running.length >= live.prepared.settings.jobs.atOnce) continue;
       const full = live.connections.some(({ key, atOnce }) => atOnce !== undefined && running.filter((other) => other.connections.some((c) => c.key === key)).length >= atOnce);
       if (full) continue;
@@ -658,7 +660,8 @@ export class Jobs implements JobsApi, JobsWork {
   }
 
   #run(live: Live): void {
-    live.view = { ...live.view, state: "running" };
+    // One that asked before a restart still asks: its agents wait at their next call for his answer.
+    live.view = { ...live.view, state: live.view.state === "asking" ? "asking" : "running" };
     this.#changed(live);
     const signal = live.controller.signal;
     // What the run tells as it goes is kept as it comes, so a record found after a crash shows what the job said, wrote and spent.
@@ -803,8 +806,12 @@ export class Jobs implements JobsApi, JobsWork {
         log.warn("A kept job names another user than the one whose store holds it, and is passed over.", { job: view.id, user, names: view.scope.user });
         continue;
       }
-      if ((view.state === "queued" || view.state === "held") && (await this.#again(view))) continue;
-      if ((view.state === "running" || view.state === "asking") && (await this.#resumed(view))) continue;
+      // A job whose start said so never goes on or waits again by itself (`JobStart.afterRestart`).
+      const again = view.afterRestart !== "interrupted";
+      if (again && (view.state === "queued" || view.state === "held") && (await this.#again(view))) continue;
+      if (again && (view.state === "running" || view.state === "asking") && (await this.#resumed(view))) continue;
+      // Its task in its database is ended, so nothing of it runs: a later Resume starts it afresh.
+      await this.#endTask(view);
       const { asks: _asked, ...cut } = view;
       const interrupted: JobView = { ...cut, state: "interrupted", ended: clock.now(), stoppedBy: { by: "engine", reason: "restart" } };
       done.push(this.#keep(interrupted), this.#tell(interrupted));
@@ -814,10 +821,11 @@ export class Jobs implements JobsApi, JobsWork {
   }
 
   /**
-   * A job that was running when the process stopped, on a host that gives each root session a
-   * database (build 2): where its task is live in its database and `durable.resumeJobs` is on, it
+   * A job that was running or asking when the process stopped, on a host that gives each root session
+   * a database (build 2): where its task is live in its database and `durable.resumeJobs` is on, it
    * goes on there as it stood, waiting for its place again, its spend counting on from what it had;
-   * true once it is queued. False, and it is kept as interrupted with Resume as before: no database,
+   * one that was asking still asks, its question kept, and makes no call until the owner answers.
+   * True once it is queued. False, and it is kept as interrupted with Resume as before: no database,
    * no live task of it there (a job of an earlier build), the setting off, or it could not be made
    * again (logged).
    */
@@ -854,12 +862,29 @@ export class Jobs implements JobsApi, JobsWork {
         env.log.warn("A job a restart cut off could not go on; it is kept as interrupted.", { job: view.id, agent: view.agent });
         return false;
       }
-      const { asks: _asks, ended: _ended, stoppedBy: _stopped, ...rest } = view;
-      this.#enqueue({ ...rest, state: "queued" }, prepared, jobCountsFor(prepared.settings, prepared.connection));
+      const { asks, ended: _ended, stoppedBy: _stopped, ...rest } = view;
+      const asking = view.state === "asking" && asks !== undefined;
+      // A job that asked still asks: its agents wait at their next call until he answers.
+      if (asking) core.hub.holds.add(view.id, "asking");
+      this.#enqueue({ ...rest, state: asking ? "asking" : "queued", ...(asking ? { asks } : {}) }, prepared, jobCountsFor(prepared.settings, prepared.connection));
       return true;
     } catch (error) {
       env.log.error("A job a restart cut off could not go on; it is kept as interrupted.", { job: view.id, error: errorWords(error) });
       return false;
+    }
+  }
+
+  /** Ends a job's task in its database, where it is live there, so nothing of it runs after it is kept as interrupted; one of an earlier build, or of a host that gives no database, has none. A failure is logged. */
+  async #endTask(view: JobView): Promise<void> {
+    const core = this.#core;
+    const { env } = core;
+    if (core.seats === undefined || env.durable === undefined) return;
+    const { scope } = view;
+    try {
+      const settings = await readSettings(loadGuidance(env.files, scope), env, scope);
+      await endJob(core.seats, env.durable, { user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session }, settings.durable, view.id, env.log);
+    } catch (error) {
+      env.log.error("A job's task could not be ended in its database.", { job: view.id, error: errorWords(error) });
     }
   }
 

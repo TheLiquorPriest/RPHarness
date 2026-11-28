@@ -9,6 +9,9 @@ import type { ParentCall } from "./trace";
 /** What the loop needs of the host's clock: the time, and timers. */
 export type LoopClock = Pick<Clock, "now" | "setTimeout" | "clearTimeout">;
 
+/** How a message given to an agent at work joins its work: at its next call (pi-agent-core's steer), or once it would end (its follow-up). */
+export type Joins = "steer" | "follow-up";
+
 /**
  * The loop an agent's work runs on, as the runner drives it: what it uses of pi-agent-core's
  * `Agent`, which has this shape. A seat's loop (`src/durable/loop.ts`) runs the same work on a

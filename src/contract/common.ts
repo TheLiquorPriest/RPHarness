@@ -40,21 +40,23 @@ export interface UserScope {
 }
 
 /**
- * Where a job the owner starts for no chat runs (C-23; the Build page's model jobs): the user and
- * the job's own session, which sits at the user's level; no chat and no turn. Its files are the
- * shipped and global levels (C19).
+ * Where a job the owner starts for no chat runs (C-23; the Build page's model jobs), or a talk
+ * thread of no chat (a world built before any chat exists): the user and the job's or the thread's
+ * own session, which sits at the user's level; no chat and no turn. Its files are the shipped and
+ * global levels (C19).
  */
 export interface UserSessionScope extends UserScope {
-  /** The job's own session, at the user's level. */
+  /** The job's or the thread's own session, at the user's level. */
   session: string;
   chat?: undefined;
   turn?: undefined;
 }
 
 /**
- * Where a run's work happens: a chat's (`Scope`), or that of a job of no chat (`UserSessionScope`).
- * Every port and tool a job's run reaches takes this, and one that cannot do its work without a chat
- * says so in its own words; `answer`, `talk` and a turn's own work keep a chat.
+ * Where a run's work happens: a chat's (`Scope`), or that of a job or a talk thread of no chat
+ * (`UserSessionScope`). Every port and tool a job's or a talk's run reaches takes this, and one that
+ * cannot do its work without a chat says so in its own words; `answer` and a turn's own work keep a
+ * chat.
  */
 export type RunScope = Scope | UserSessionScope;
 

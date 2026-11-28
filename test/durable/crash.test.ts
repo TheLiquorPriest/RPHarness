@@ -86,6 +86,23 @@ if (process.env.CRASH_CHILD !== undefined) {
     expect(await settles(s.close())).toBe(true);
   });
 
+  test("after a crash, the thread shows no run, the cut-off run is seen ended, a stop with no signal left stops it once, and the thread's next message is answered", async () => {
+    const s = await after(await crashed("talk"), { answers: [{ pieces: [{ text: "Lit since dusk." }] }] });
+    // Its record outlived the process; no run of it goes on in this one.
+    expect(await s.harness.talks!.get(THREAD)).toMatchObject({ session: "talk-1", agent: "keeper", state: "open", first: "Fixture: is the lamp lit?" });
+    expect((await s.harness.talks!.get(THREAD))?.run).toBeUndefined();
+    expect(await settles(s.harness.talks!.stop(THREAD))).toBe(true);
+    expect(s.logged.filter((line) => line.message === ENDED)).toHaveLength(1);
+    expect(await s.harness.talks!.stop(THREAD)).toBe(false);
+    // The call it was in reads as cut off.
+    const calls = (await s.harness.talks!.read(THREAD)).entries.filter((entry) => entry.kind === "tool");
+    expect(calls).toEqual([expect.objectContaining({ tool: "lamp_check", error: true })]);
+    const sink = new WatchedSink();
+    expect(await settles(s.harness.talk!(THREAD, "keeper", "Fixture: and now?", sink))).toBe(true);
+    expect(sink.text).toBe("Lit since dusk.");
+    expect(await settles(s.close())).toBe(true);
+  });
+
   test("a job's run cut off in a tool call by a crash, with jobs left to go on by the owner's word, is ended when the job's database is opened again, as a job's; the job is listed as interrupted and the harness closes", async () => {
     const dir = await crashed("job");
     // The job's is the one database the crash left.

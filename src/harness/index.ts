@@ -8,7 +8,7 @@
 // opening block is kept in the session's file, and what the rules remembered at each turn's end in
 // the host's store, so a restart, or a session open again after a close, goes on with both. A job a
 // restart cut off is found in the host's store.
-import type { Environment, Harness, HarnessOptions, JsonObject, ReplySink, Scope } from "../contract";
+import type { Environment, Harness, HarnessOptions, JsonObject, ReplySink, RunScope, Scope } from "../contract";
 import { hookSettings, Hooks, type HookTrace, scopeJson } from "../external/hooks";
 import { listFacts, loadGuidance, PartFields, partsApi } from "../files";
 import { limitsWritten } from "../files/definitions";
@@ -136,7 +136,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     },
     external: { list: (scope) => external.list(scope) },
     parts: partsApi(env),
-    ...(talks !== undefined ? { talk: (scope: Scope, agent: string, message: string, sink: ReplySink, signal?: AbortSignal) => talks.talk(scope, agent, message, sink, signal) } : {}),
+    ...(talks !== undefined ? { talk: (scope: RunScope, agent: string, message: string, sink: ReplySink, signal?: AbortSignal) => talks.talk(scope, agent, message, sink, signal), talks: talks.api } : {}),
 
     async answer(req, sink, signal) {
       const turn = new Turn(core, req, sink);

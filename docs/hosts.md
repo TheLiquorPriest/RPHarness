@@ -55,21 +55,48 @@ the user and its session.
 - `harness.turnLeft(scope)` when a turn leaves the path (a swipe, a delete, or a turn you dropped
   because it kept nothing); `harness.turnShown(scope)` when an earlier attempt is shown again.
 - `harness.talk(scope, agent, message, sink, signal)`, there only where you give the `durable` port:
-  the user's message to the agent `agent` names, outside any turn. `scope.session` is the thread,
-  an id you pick; its first message opens it as a talk session, which stays open. Each message is a
-  run of its own (`what: "talk"` in the live view, `run_started` with `run: "talk"`), with the
-  limits of a job's run, and the agent's answer and thinking stream to the sink as they are written
-  and end with `finish` or `error`. The thread keeps the agent's work in its database, so the next
-  message goes on from it, after a restart too. A message to a thread whose agent is at work goes
-  into that work at its next call, and the call settles once it is given; its answer is part of the
-  answer the running message's sink gets.
+  the user's message to the agent `agent` names, outside any turn (the Assistant). `scope.session`
+  is the thread, an id you pick; its first message opens it as a talk session, which stays open. A
+  thread of a chat (`{user, chat, session}`) reads every level of that chat; a thread of no chat
+  (`{user, session}`, for a world built before any chat exists) is the user's own, as a job of no
+  chat is: it reads the shipped and global levels, and its database is the one your port names for
+  `{user, session}`. Each message that finds the agent idle is a run of its own (`what: "talk"` in
+  the live view, `run_started` with `run: "talk"`), with the limits of a job's run, and the agent's
+  answer and thinking stream to the sink as they are written and end with `finish` or `error`. The
+  thread keeps the agent's work in its database, so the next message goes on from it, after a
+  restart too. A message to a thread whose agent is at work joins that work as `talk.whileBusy`
+  says (`steer`: at its next call; `follow-up`: once it would end), and the call settles once it is
+  stored; its answer is part of the answer the running message's sink gets. One the work ended
+  before taking becomes a run of its own, answered to its own sink. A run a restart cut off is ended
+  when the thread's database is next opened; the thread takes its next message.
+- `harness.talks`, there whenever `talk` is: the Assistant page's ways in.
+  - `list(user, {chat})` gives a page of the user's threads of that chat, or of no chat
+    (`chat: null`), newest opened first, `talk.page` of them unless `limit` says otherwise, from
+    `after`. Each `TalkView` says its agent, when it opened and was last at work, whether it is
+    closed, its first line, and `run` while a run of it goes on in this process. Follow that run in
+    `live`; you need no sink for it.
+  - `get(scope)` gives one thread.
+  - `read(scope, {before, limit})` gives a page of its entries, oldest first, the newest
+    `talk.entriesPage` of them unless `limit` says otherwise. The entries are: the user's messages,
+    one given while the agent worked marked `steer` or `followUp`; the agent's answers with their
+    thinking, `error` where one failed or was stopped; and each tool call with its arguments and its
+    answer, `error` where it failed or was cut off. They are read from the work the thread's database
+    keeps, not from the session's lines, so every word the agent thought and every argument is there.
+  - `stop(scope)` stops the thread's run and waits for it to end. It needs no signal, so it works
+    after a restart too: it answers true where a run went on, or where a restart cut one off and
+    nothing has run in the thread since.
+  - `close(scope)` closes the thread, its session too, as the owner's close does. It stays listed,
+    and its next message opens it again.
+  - The agent the owner talks with may call the owner's members below (`OWNER_ONLY`) on his word in
+    a talk, through the tools you give it: that is his press.
 - The pages' ways in: `jobs`, `sessions`, `rules`, `live`, `usage` (a run's calls and tokens by agent
   and by operation, a day's spend of every agent, or `day(user, "jobs")` of the jobs alone),
   `definitions`, `models`, `promptMap`, `external` (everything that waits to be switched on),
   `parts`, `problems` (every problem RPH finds in the files it reads, a
   hooks file that does not parse among them), `rebuildRequest` (a kept call's messages, each naming
   the file of the turn's folder it points into). The members on `OWNER_ONLY` (from
-  `rp-harness/helpers`) are called only from the owner's own presses.
+  `rp-harness/helpers`) are called only from the owner's own presses, or by the agent the owner
+  talks with, on his word in a talk.
 - `harness.kept()`: what RPH keeps in memory now that can grow with play, each by its name in plain
   words (turns being answered, runs going on, session files held with their characters, the sessions'
   opening blocks and rule memories, live listeners and the items waiting for them, jobs), for a

@@ -34,6 +34,7 @@ import { JOB_SEARCHED, jobTools } from "./tools";
 import { keptPrompt, PROMPT_TOOLS, promptMapWrite, promptSlice, promptTool, type TurnPrompt } from "../prompt";
 import type { Seats } from "../durable/seats";
 import { type FoundJob, type SeatedJob, seatJob } from "../durable/jobs";
+import type { Joins } from "../loop/types";
 import type { FirstAgent, KeptBatch } from "../agents/team";
 
 /** RPH's own tools a job's agents may hold, each described by its file in `.tools/`. */
@@ -84,9 +85,10 @@ export interface JobAsk {
    * A run of a talk, not of a job (§13.4, build 2): the user's message to the agent `call.agent`
    * names, its thread `scope.session`. Its agent has no brief; it works on `loop`, its thread's
    * conversation, which keeps its work from one message to the next, and its work begins with the
-   * message. It is no job: no job's hooks run for it, and its agents' writes are no job's.
+   * message; with none, with what was given to the agent while it last worked and no request took.
+   * It is no job: no job's hooks run for it, and its agents' writes are no job's.
    */
-  talk?: { loop: LoopMaker; message: string };
+  talk?: { loop: LoopMaker; message?: string };
   /**
    * A job a restart cut off, found live in its root session's database (build 2): its agent's work
    * goes on there as it stood, the call the restart cut off answered as cut off, and its run counts
@@ -120,8 +122,8 @@ export interface PreparedJob {
   day: Budget;
   /** What the agents found nobody to give them: the names in the job's `attach` that nobody could find. */
   missing: string[];
-  /** A message for its first agent while it works (a talk's next message), at its next call: false where it is not working. None: it takes none (a tag check). */
-  tell?(text: string): boolean;
+  /** A message for its first agent while it works (a talk's next message), as `as` says it joins (a steer at its next call, by default, or a follow-up once it would end): false where it is not working. None: it takes none (a tag check). */
+  tell?(text: string, as?: Joins): boolean;
   /** Runs it to its end. `hearing` is told what its agent writes, what all its agents have spent and each write any of them makes, as they happen; the signal stops every agent of it. */
   run(signal: AbortSignal, hearing: JobHearing): Promise<JobEnd>;
   /** The job ends without its run having begun (refused, cancelled while it waited): what it holds is let go. Nothing where it ran. */
@@ -405,7 +407,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     budget,
     day,
     missing: [...made.missing],
-    tell: (text) => runner.tell(text),
+    tell: (text, as) => runner.tell(text, as),
     release: async () => seated?.end(),
     async run(signal, hearing) {
       const startedAt = env.clock.now();
@@ -472,7 +474,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
       // A job that goes on starts from its own work as its session kept it, then the line it goes on under; one whose session cannot be read starts from that line alone.
       // One a restart cut off goes on where its database keeps its work, as it stood. A talk's agent goes on in its thread's conversation, from the user's message.
       const resumed = seated?.resumed === true;
-      let messages: AgentMessage[] = ask.talk !== undefined ? [userMessage(ask.talk.message, env.clock.now())] : [];
+      let messages: AgentMessage[] = ask.talk?.message !== undefined ? [userMessage(ask.talk.message, env.clock.now())] : [];
       if (ask.goOn !== undefined && !resumed) {
         try {
           messages = await core.book.with(sessionScope(scope, scope.session), (file) => keptWork(file.log, scope.turn ?? ask.id, first.model, (tool) => texts.unfinished?.({ tool })));

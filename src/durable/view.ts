@@ -12,6 +12,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Message, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { Context } from "@earendil-works/chord/context";
 import type { Conversation, EntryRecord } from "@earendil-works/pi-durable";
+import type { Joins } from "../loop/types";
 
 /** What a start or a message of the runner's wrote: the messages, as model context. */
 export const INPUT = "rph.input";
@@ -22,9 +23,10 @@ export const START = "rph.start";
 /**
  * A message given to an agent while it works (a steer, a follow-up: a person's message to a busy
  * thread, `agent_message` to a kept agent at work), stored the moment it is given, with an id of its
- * own, before any request carries it. Data only, so it is neither the conversation's context nor its
- * natural order. Each record of the work names the ids of those it holds (`placed`); one no record
- * names went into no request yet, and goes back into the work when the conversation is opened again.
+ * own, before any request carries it; a follow-up says so (`as: "follow-up"`), a steer says nothing.
+ * Data only, so it is neither the conversation's context nor its natural order. Each record of the
+ * work names the ids of those it holds (`placed`); one no record names went into no request yet, and
+ * goes back into the work as it was given when the conversation is opened again.
  */
 export const QUEUED = "rph.queued";
 
@@ -64,7 +66,7 @@ export const CUT_RESULTS = new WeakSet<object>();
  * rendered diagnostics, `<harness>…</harness>`) left out, so no word of pi durable's reaches a model;
  * one pi durable ended itself as cut off is marked for the loop's words (`CUT_RESULTS`).
  */
-function resultOf(entry: EntryRecord): ToolResultMessage | undefined {
+export function resultOf(entry: EntryRecord): ToolResultMessage | undefined {
   const message = entry.model?.[0];
   if (message?.role !== "toolResult") return undefined;
   const data = entry.data;
@@ -119,17 +121,17 @@ export function placedOf(entries: readonly EntryRecord[]): string[] {
 /**
  * The messages given to an agent at work that no request carried: those since its agent began
  * afresh on the conversation (the last record marked `fresh`) that the last record does not name,
- * in the order given.
+ * in the order given, each with how it joins the work.
  */
-export function unplaced(entries: readonly EntryRecord[]): { id: string; message: AgentMessage }[] {
+export function unplaced(entries: readonly EntryRecord[]): { id: string; message: AgentMessage; as: Joins }[] {
   const placed = new Set(placedOf(entries));
   const from = entries.findLastIndex((entry) => entry.kind === VIEW && typeof entry.data === "object" && entry.data !== null && !Array.isArray(entry.data) && (entry.data as { fresh?: unknown }).fresh === true);
   return entries.slice(from + 1).flatMap((entry) => {
     const data = entry.data;
     if (entry.kind !== QUEUED || typeof data !== "object" || data === null || Array.isArray(data)) return [];
-    const { id, message } = data as { id?: unknown; message?: unknown };
+    const { id, message, as } = data as { id?: unknown; message?: unknown; as?: unknown };
     if (typeof id !== "string" || placed.has(id)) return [];
-    return typeof message === "object" && message !== null && "role" in message ? [{ id, message: message as AgentMessage }] : [];
+    return typeof message === "object" && message !== null && "role" in message ? [{ id, message: message as AgentMessage, as: as === "follow-up" ? ("follow-up" as const) : ("steer" as const) }] : [];
   });
 }
 

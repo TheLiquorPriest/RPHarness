@@ -32,6 +32,27 @@ export function durableCases(ctx: KitContext<"durable">): void {
     expect(other).toContain("kit-session-other");
   });
 
+  test("where the host gives that place, a talk thread of no chat (the user's own, as a job of no chat is) has an absolute path of its own, apart from a chat's session of the same id, and a seat opened there keeps what it was given", async () => {
+    const port = ctx.env.durable;
+    if (port === undefined) return;
+    const thread = { user: ctx.scope.user, session: "kit-talk-world" };
+    const path = await port.file(thread);
+    expect(isAbsolute(path)).toBe(true);
+    expect(await port.file(thread)).toBe(path);
+    expect(path).toContain("kit-talk-world");
+    expect(await port.file({ ...thread, chat: ctx.scope.chat })).not.toBe(path);
+    const seat = await seatAt(path);
+    try {
+      const made = await seat.conversation("talk:kit-agent");
+      const handle = (await seat.harness.conversation(made, BACKGROUND_CONTEXT))!;
+      await handle.submit({ type: "write", entry: { kind: "kit.note", data: { note: "A world begins with its places." } } }, BACKGROUND_CONTEXT);
+      const entries = await handle.entries({}, 10, undefined, BACKGROUND_CONTEXT);
+      expect(entries.items.map((entry) => entry.data)).toContainEqual({ note: "A world begins with its places." });
+    } finally {
+      await seat.close();
+    }
+  });
+
   test("where the host gives that place, a seat opened there keeps what it was given, and a seat opened again over it finds it", async () => {
     const port = ctx.env.durable;
     if (port === undefined) return;

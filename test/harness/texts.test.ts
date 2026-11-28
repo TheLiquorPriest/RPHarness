@@ -351,6 +351,8 @@ test("every text sent to a provider in five whole turns, as the provider receive
     "recorded",
     "Not tonight.",
     ...places.writable,
+    // Where the folder host keeps each agent's own folder, which the opening names after its definition.
+    "workspace/agents/",
     ...["t1", "t2", "t3", "t4"].map((turn) => `sessions/s1/turns/${turn}/`),
     "persistent-workspace",
     "story",

@@ -8,7 +8,7 @@
 // opening block is kept in the session's file, and what the rules remembered at each turn's end in
 // the host's store, so a restart, or a session open again after a close, goes on with both. A job a
 // restart cut off is found in the host's store.
-import type { Environment, Harness, HarnessOptions, JsonObject, ReplySink, Scope } from "../contract";
+import type { Environment, Harness, HarnessOptions, JsonObject, ReplySink, RunScope, Scope } from "../contract";
 import { hookSettings, Hooks, type HookTrace, scopeJson } from "../external/hooks";
 import { listFacts, loadGuidance, PartFields, partsApi } from "../files";
 import { limitsWritten } from "../files/definitions";
@@ -25,16 +25,18 @@ import { Seats } from "../durable/seats";
 import { sessionDatabase } from "../durable/sessions";
 import { LiveHub } from "./live";
 import { connectionOf, template } from "./means";
-import { leadOpening, openingOf } from "./opening";
+import { leadOpening, openingOf, ownFolderOf } from "./opening";
 import { listedTools, ownTexts } from "./own";
 import { keptOpening, type Opening, Sessions } from "./sessions";
 import { rebuildRequest } from "./requests";
 import { switchRule, testRule } from "./ruletest";
 import { questionsCannot } from "./judge";
 import { agentEffort, agentLimits, DEFAULT_SETTINGS, formFor, readModelSettings, readSettings } from "./settings";
+import { definitionSkills } from "./skills";
 import { Turn, type TurnCore } from "./turn";
 import { Talks } from "./talk";
 import { Registry } from "../tools";
+import { worded } from "../tools/registry";
 import { UsageBook } from "./usage";
 
 export { SHIPPED_GUIDANCE } from "./shipped";
@@ -136,7 +138,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     },
     external: { list: (scope) => external.list(scope) },
     parts: partsApi(env),
-    ...(talks !== undefined ? { talk: (scope: Scope, agent: string, message: string, sink: ReplySink, signal?: AbortSignal) => talks.talk(scope, agent, message, sink, signal) } : {}),
+    ...(talks !== undefined ? { talk: (scope: RunScope, agent: string, message: string, sink: ReplySink, signal?: AbortSignal) => talks.talk(scope, agent, message, sink, signal), talks: talks.api } : {}),
 
     async answer(req, sink, signal) {
       const turn = new Turn(core, req, sink);
@@ -267,7 +269,10 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
         const [definition, contract] = await Promise.all([guidance.definition(agent), guidance.part("reply-contract")]);
         const lead = definition?.given.includes("briefing") === true ? template(contract) : undefined;
         const form = lead === undefined || definition === undefined ? undefined : formFor(settings, await connectionOf(layer.api, scope, definition, env.log, settings)).form;
-        const block = await openingOf({ guidance, agent, definition, tools: definition === undefined ? [] : registry.hold(definition.tools).tools, isTool: (name) => registry.has(name), ...(lead !== undefined && form !== undefined ? { contract: { part: lead, form } } : {}) });
+        const tools = definition === undefined ? [] : registry.hold(definition.tools).tools;
+        // Its own folder as its host gives an agent of the definition that plays no one.
+        const own = await ownFolderOf(env.files, scope, { id: agent, definition: agent }, tools);
+        const block = await openingOf({ guidance, agent, definition, tools, isTool: (name) => registry.has(name), skills: settings.agents[agent]?.skills, ...(lead !== undefined && form !== undefined ? { contract: { part: lead, form } } : {}), ...(own !== undefined ? { own } : {}) });
         return block.parts;
       },
       // "Apply now", at the press (R-119): each lead whose block the session holds has its block made
@@ -302,11 +307,11 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
         memory.clear();
         for (const [lead, opening] of made) memory.set(lead, opening);
       },
-      // What an agent's requests carry as its fixed list, as a run declares it: a lead's as its session opened it, else its definition's as the registry holds it now; with its size.
+      // What an agent's requests carry as its fixed list, as a run declares it: a lead's as its session opened it, else its definition's as the registry holds it now, worded as its definition words it; with its size.
       declared: async (scope, agent) => {
         const { guidance, settings, registry } = await registryOf(scope);
         const opening = core.sessions.of(scope).openings.get(agent) ?? (await book.with(scope, (file) => keptOpening(file.log, agent)));
-        const held = opening !== undefined ? registry.opened(opening.tools, opening.declared, async () => ({ content: [], error: true })).tools : registry.hold((await guidance.definition(agent))?.tools ?? []).tools;
+        const held = opening !== undefined ? registry.opened(opening.tools, opening.declared, async () => ({ content: [], error: true })).tools : await worded(registry.hold((await guidance.definition(agent))?.tools ?? []).tools, guidance.as(agent));
         const tools = held.map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters }));
         return { tools, tokens: tokensOf(JSON.stringify(tools), settings.tokens.charsPerToken), most: settings.fixedTokens };
       },
@@ -317,6 +322,8 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
           .map(({ name, family, from }) => ({ name, family, from }))
           .sort((a, b) => a.name.localeCompare(b.name));
       },
+      // How each skill stands before each definition's agents, for the Agents page's grid.
+      skills: (scope) => definitionSkills(env, scope),
     },
 
     models: layer.api,

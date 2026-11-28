@@ -2,9 +2,10 @@
 // The port holds the one rule on writes (agents write only in the notes and this turn's own
 // folders); these tools put its answers into the words of the tool answers' file, and say where the
 // agent may write when a write is refused. Where the host narrows what an agent reaches at the
-// chat's level (`Places.reads`), these tools reach only those folders there, by every way in.
+// chat's level (`Places.reads`, `Places.unreached`), these tools reach only what it leaves them
+// there, by every way in.
 import { posix } from "node:path";
-import type { FileOp, FileQuery, FileRead, FilesPort, FindStopped, Found, Refused, RunScope, Scope, ToolCtx, Written } from "../contract";
+import type { FileHit, FileOp, FileQuery, FileRead, FilesPort, FindStopped, Found, Places, Refused, RunScope, Scope, ToolCtx, Written } from "../contract";
 import { answer, argumentsOf, fieldsOf, type OwnTool, text, type ToolText, whole, type Words } from "./kit";
 import { firstLine, gistLine, partLine, partOf, PULL_PROPERTIES, pullOf, type PullSizes, QUESTION_PROPERTY, questionOf, readerAnswer, tokensOf } from "./pull";
 
@@ -33,28 +34,49 @@ function viewPath(path: string): string {
 }
 
 /**
- * What an agent's file tools reach, where its host narrows it at the chat's level (`Places.reads`):
- * the other levels as they are, and at the chat's level only the folders it names and the agent's
- * own. None where the host narrows nothing.
+ * Whether an agent's file tools reach a file RPH kept at the chat's level for it (a clipped answer's whole, a task's answers), by its
+ * places as `reachOf` reads them: not in a folder `Places.unreached` names, and with `Places.reads`, in one it names or the agent's own.
+ * A line that names such a file to an agent it does not reach would send it where its tools refuse it, so the file is not named.
  */
-async function reachOf(files: FilesPort, ctx: ToolCtx): Promise<{ reaches(path: string): boolean; refused(path: string): Refused } | undefined> {
+export function keptReaches(places: Places, path: string): boolean {
+  const at = viewPath(path);
+  if ((places.unreached ?? []).some((folder) => at.startsWith(folder))) return false;
+  return places.reads === undefined || [...places.reads, ...(places.own !== undefined ? [places.own] : [])].some((folder) => at.startsWith(folder));
+}
+
+/**
+ * What an agent's file tools reach, where its host narrows it at the chat's level: with `Places.reads`,
+ * only the folders it names there and the agent's own; never a folder `Places.unreached` names, nor
+ * anything in one. The other levels as they are. `reaches` is asked of a path a call names; `shows`
+ * of a hit a find gives, which may be an unreached folder itself (that it is there), never what it
+ * holds. None where the host narrows nothing.
+ */
+async function reachOf(files: FilesPort, ctx: ToolCtx): Promise<{ reaches(path: string): boolean; shows(path: string): boolean; refused(path: string): Refused } | undefined> {
   if (ctx.scope.chat === undefined) return undefined;
   const places = await files.places(ctx.scope, ctx.agent);
-  if (places.reads === undefined) return undefined;
-  const folders = [...places.reads, ...(places.own !== undefined ? [places.own] : [])];
+  const unreached = places.unreached ?? [];
+  if (places.reads === undefined && unreached.length === 0) return undefined;
+  const folders = places.reads === undefined ? undefined : [...places.reads, ...(places.own !== undefined ? [places.own] : [])];
   const layers = await files.layers(ctx.scope as Scope);
   const chat = layers.find((layer) => layer.level === "chat")?.mount ?? "";
   const others = layers.filter((layer) => layer.level !== "chat").map((layer) => layer.mount);
+  /** Whether a path is the host's to judge, not these tools': one that leaves the view, or one of another level. */
+  const beyond = (at: string): boolean => at.startsWith("../") || at === ".." || !at.startsWith(chat) || others.some((mount) => mount !== "" && (at.startsWith(mount) || `${at}/` === mount));
+  /** Whether the reads the host names hold a path: a folder above one is only a way there. */
+  const named = (at: string): boolean => folders === undefined || at === "" || folders.some((folder) => at.startsWith(folder) || folder.startsWith(`${at.replace(/\/$/, "")}/`));
+  /** An unreached folder itself, as a path names it with or without its "/". */
+  const isUnreached = (at: string): boolean => unreached.includes(`${at.replace(/\/$/, "")}/`);
+  const within = (at: string): boolean => unreached.some((folder) => at.startsWith(folder));
   const reaches = (path: string): boolean => {
     const at = viewPath(path);
-    // A path that leaves the view is the host's to refuse.
-    if (at.startsWith("../") || at === "..") return true;
-    if (!at.startsWith(chat) || others.some((mount) => mount !== "" && (at.startsWith(mount) || `${at}/` === mount))) return true;
-    // A folder above one it reaches is only a way there: a listing of it shows nothing else.
-    return at === "" || folders.some((folder) => at.startsWith(folder) || folder.startsWith(`${at.replace(/\/$/, "")}/`));
+    return beyond(at) || (!isUnreached(at) && !within(at) && named(at));
   };
-  const writable = places.writable.filter((place) => folders.some((folder) => place.startsWith(folder)));
-  return { reaches, refused: (path) => ({ status: "refused", path: viewPath(path), reason: "outside", writable }) };
+  const shows = (path: string): boolean => {
+    const at = viewPath(path);
+    return beyond(at) || (isUnreached(at) ? named(at) : reaches(path));
+  };
+  const writable = places.writable.filter((place) => (folders === undefined || folders.some((folder) => place.startsWith(folder))) && !within(place));
+  return { reaches, shows, refused: (path) => ({ status: "refused", path: viewPath(path), reason: "outside", writable }) };
 }
 
 export function fileRead(deps: FileToolsDeps): OwnTool {
@@ -156,7 +178,13 @@ export function fileFind(deps: FileToolsDeps): OwnTool {
         throw error;
       }
       if (found.status === "refused") return refusal(deps.words, found);
-      if (reach !== undefined) found = { ...found, hits: found.hits.filter((hit) => reach.reaches(hit.type === "folder" ? `${hit.path.replace(/\/$/, "")}/` : hit.path)) };
+      if (reach !== undefined) {
+        const atOf = (hit: FileHit): string => (hit.type === "folder" ? `${hit.path.replace(/\/$/, "")}/` : hit.path);
+        // A folder it may not reach is shown as there, with nothing of what it holds.
+        const bare = ({ bytes: _bytes, line: _line, text: _text, ...hit }: FileHit): FileHit => hit;
+        const hits = found.hits.filter((hit) => reach.shows(atOf(hit))).map((hit) => (reach.reaches(atOf(hit)) ? hit : bare(hit)));
+        found = { ...found, hits };
+      }
       const hitLines = found.hits.flatMap((hit) => {
         const size = hit.bytes === undefined ? {} : { bytes: hit.bytes, tokens: tokensOf(hit.bytes, deps.sizes) };
         const line = hit.line !== undefined ? deps.words("hit_line", { path: hit.path, line: hit.line, text: hit.text ?? "" }) : deps.words(hit.type === "folder" ? "hit_folder" : "hit_file", { path: hit.path, ...size });

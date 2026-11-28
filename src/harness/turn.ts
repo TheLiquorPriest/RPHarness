@@ -35,9 +35,10 @@ import { type HeldFile, MIB, type SessionBook, type SessionFile, type Unreadable
 import { type CarriedInput, carriedFields, compactionAt, compactionMaterial, materialFields, pathTurns, recordsTokens } from "../sessions/carry";
 import { Compactor, type EarlierTurns, saveBeforeCompaction } from "../sessions/compact";
 import { entryOf } from "../sessions/runs";
-import { answer, type OwnTool, Registry, TodoLists, type ToolText, type Words } from "../tools";
+import { answer, type OwnTool, Registry, TodoLists, type ToolText, toolTextOf, type Words } from "../tools";
+import { worded } from "../tools/registry";
 import { type PullSizes, tokensOf as tokensIn } from "../tools/pull";
-import { changedText, DELEGATION_PART, GIVEN_PART, leadOpening, openingOf, pinsOf } from "./opening";
+import { changedText, DELEGATION_PART, GIVEN_PART, leadOpening, openingOf, ownFolderOf, pinsOf } from "./opening";
 import { ownTexts, ownTools } from "./own";
 import type { AgentReach } from "../tools/search";
 import type { GuidesGiven } from "../tools/search/tools";
@@ -48,7 +49,7 @@ import { AgentRuns } from "./agent-run";
 import { Judges } from "./judge";
 import { agentJson, hookSettings, Hooks, scopeJson } from "../external/hooks";
 import type { LiveHub } from "./live";
-import { type Connection, connectionOf, lines, runnerTexts, template, toolTextOf } from "./means";
+import { type Connection, connectionOf, lines, runnerTextsOf, template } from "./means";
 import { type NamedText, partsOf, sentOf } from "./parts";
 import { assistantMessage, promptMessages, promptText, type RoleMark, roleMark, systemMessage, userMessage } from "./prompt";
 import { type PointedFile, placed, sentMessages } from "./requests";
@@ -160,6 +161,8 @@ export class Turn {
   readonly #nths = new Map<string, string[]>();
   #words: Words = () => undefined;
   #texts: RunnerTexts = { continueAfterRule: () => "" };
+  /** The runners' texts as each definition words them, read once a turn (`#textsOf`). */
+  readonly #textsBy = new Map<string, Promise<RunnerTexts>>();
   #guidance: Guidance | undefined;
   /** The note a prompt message whose role no model's API places goes as (`.prompts/role-note.md`), read as the turn starts. */
   #roleMark: RoleMark | undefined;
@@ -238,7 +241,7 @@ export class Turn {
       ...core.env,
       files: {
         layers: (scope) => files.layers(scope),
-        places: (scope) => files.places(scope),
+        places: (scope, agent) => files.places(scope, agent),
         find: (scope, query) => files.find(scope, query),
         write: (scope, path, op, by) => {
           if (by !== "owner") this.#writing(path, by);
@@ -317,7 +320,7 @@ export class Turn {
     const scope = this.scope;
     const guidance = loadGuidance(env.files, scope, { rendered: this.#c.fields.keeper(env.store, scope, env.log) });
     this.#guidance = guidance;
-    const [settings, places, definition, progress, notices, toolNotices, frame, contract, briefing, carried, goOn, broke, roleNote, file] = await Promise.all([
+    const [settings, places, definition, progress, notices, toolNotices, frame, contract, briefing, carried, roleNote, file] = await Promise.all([
       readSettings(guidance, env, scope),
       env.files.places(scope),
       guidance.definition(req.lead),
@@ -328,8 +331,6 @@ export class Turn {
       guidance.part("reply-contract"),
       guidance.part("briefing"),
       guidance.part("carried"),
-      guidance.part("continue-after-rule"),
-      guidance.part("continue-after-break"),
       guidance.part("role-note"),
       (this.#holding = this.#c.book.hold(scope)).then((held) => held.file),
     ]);
@@ -473,7 +474,7 @@ export class Turn {
       hold: (names) => this.#registry?.hold(names) ?? { tools: [], missing: [...names] },
       unregistered: (name, tools) => this.#unheld("unregistered", name, tools, "Tools a sub-agent's definition lists are registered by nobody; it holds the rest."),
       gate: (agent, parent) => this.#agentRuns().gate(agent, parent),
-      texts: () => this.#texts,
+      texts: (definition) => (definition === undefined ? this.#texts : this.#textsOf(definition)),
       rules: () => this.#rulesRun(),
       questions: () => this.#judges,
       budget: () => this.#budget,
@@ -481,6 +482,7 @@ export class Turn {
       perCall: () => this.#settings.perCall,
       terms: (definition) => callTerms(this.#settings, definition),
       limits: (definition) => agentLimits(this.#settings, definition),
+      skills: (definition) => this.#settings.agents[definition]?.skills,
       track: (entry) => {
         this.#working.add(entry);
         return () => this.#working.delete(entry);
@@ -540,7 +542,7 @@ export class Turn {
     }
     session.openings.set(req.lead, opening);
     this.#opening = opening;
-    this.#texts = runnerTexts(this.#words, template(goOn), template(broke), settings.schemaShown);
+    this.#texts = await this.#textsOf(req.lead);
 
     let model: AgentModel;
     try {
@@ -793,6 +795,7 @@ export class Turn {
       stream: streamRules,
       runEnd: rules.runEnd,
       afterMessage: rules.afterMessage,
+      runStart: rules.runStart,
       questions: judges,
       gate: this.#agentRuns().gate(this.#lead, undefined),
       channel,
@@ -849,14 +852,19 @@ export class Turn {
     const req = this.#req;
     const situations = [...new Set([req.kind, ...req.since.map((item) => item.kind)])];
     const registry = this.#registry;
+    const tools = registry?.hold(opening.tools).tools ?? [];
+    // Its own folder, as the block the session opened with names it.
+    const own = await ownFolderOf(this.#env.files, this.scope, this.#lead, tools);
     const block = await openingOf({
       guidance,
       agent: req.lead,
       definition,
-      tools: registry?.hold(opening.tools).tools ?? [],
+      tools,
       isTool: (name) => registry?.has(name) ?? false,
       situations,
+      skills: this.#settings.agents[req.lead]?.skills,
       ...(contract !== undefined ? { contract: { part: contract, form: opening.form } } : {}),
+      ...(own !== undefined ? { own } : {}),
     });
     // The briefing's own parts as the block lays them out: an instruction file without its header block.
     const added = joined(block.parts.flatMap((part) => (part.where === "briefing" && part.left === undefined && part.text !== undefined ? [part.text] : [])));
@@ -920,6 +928,16 @@ export class Turn {
   /** The connection a definition names: `default` (or none) is the default connection; any other name is a connection's name or id. The effort is the one the settings and its header give an agent of it. */
   #connection(definition: AgentDefinition): Promise<Connection> {
     return connectionOf(this.#c.connections, this.scope, definition, this.#c.env.log, this.#settings);
+  }
+
+  /** The texts the runners of an agent of `definition` send a model, as it words them. */
+  #textsOf(definition: string): Promise<RunnerTexts> {
+    let texts = this.#textsBy.get(definition);
+    if (texts === undefined) {
+      texts = runnerTextsOf(this.#guidance?.as(definition) ?? loadGuidance(this.#c.env.files, this.scope).as(definition), this.#settings.schemaShown);
+      this.#textsBy.set(definition, texts);
+    }
+    return texts;
   }
 
   #ownTools(texts: ReadonlyMap<string, ToolText>, team: TeamWork, guidance: Guidance): OwnTool[] {
@@ -1329,8 +1347,11 @@ export class Turn {
     // The writer's session is its own, as a sub-agent's is: never the lead's cached front or thread (§10.2, §11). It is let go each time its run ends.
     const session = this.#c.ids();
     const held = this.#registry?.hold(definition.tools) ?? { tools: [], missing: [] };
-    // Its opening block is made as any agent's is, by the one builder (§10.6: an agent like the others).
-    const block = await openingOf({ guidance, agent: writer, definition, tools: held.tools, isTool: (name) => this.#registry?.has(name) ?? false, fields: fieldsOf(ref), log: env.log });
+    // Its tools as its definition words them.
+    const tools = await worded(held.tools, guidance.as(writer));
+    // Its opening block is made as any agent's is, by the one builder (§10.6: an agent like the others), naming its own folder where its host gives it one.
+    const own = await ownFolderOf(this.#env.files, this.scope, ref, tools);
+    const block = await openingOf({ guidance, agent: writer, definition, tools, isTool: (name) => this.#registry?.has(name) ?? false, skills: this.#settings.agents[writer]?.skills, fields: fieldsOf(ref), log: env.log, ...(own !== undefined ? { own } : {}) });
     const connection = await this.#connection(definition);
     const model = await this.#c.models.agentModel(connection.choice);
     const parent: ParentCall = { agent: ctx.agent.id, run: this.run, call: ctx.callId };
@@ -1416,14 +1437,15 @@ export class Turn {
       ...(model.asked !== undefined ? { effortSet: model.asked } : {}),
       // The preset's sampling comes by its settings; a writer has none of its own.
       terms: callTerms(this.#settings),
-      tools: held.tools,
-      texts: this.#texts,
+      tools,
+      texts: await this.#textsOf(writer),
       settings: () => ({ ...(req.presetSampling !== undefined ? { sampling: req.presetSampling } : {}), ...(req.replyMaxTokens !== undefined ? { maxTokens: req.replyMaxTokens } : {}) }),
       limits: agentLimits(this.#settings, definition),
       turn: this.#budget,
       stream: streamRules,
       runEnd: rules.runEnd,
       afterMessage: rules.afterMessage,
+      runStart: rules.runStart,
       ...(this.#judges !== undefined ? { questions: this.#judges } : {}),
       gate: this.#agentRuns().gate(ref, parent),
       channel,

@@ -23,7 +23,14 @@ export type SettingTakes =
   /** A line of text that is not blank, read without the space at its ends. */
   | { readonly type: "text" }
   /** A list of names; as read, an item that is not a name (not text, or blank) is passed over, and written, refused. */
-  | { readonly type: "texts" };
+  | { readonly type: "texts" }
+  /**
+   * A mapping of names, each to one of `values` (`{ "*": listed, combat: always }`). Levels merge it
+   * as they merge every mapping, name by name, so the nearest level that names a name decides it. As
+   * read, an entry whose name is blank or whose value is none of `values` is passed over and the rest
+   * read; written, the mapping is refused.
+   */
+  | { readonly type: "choices"; readonly values: readonly string[] };
 
 /** A line the Settings page shows beside a setting's control while its value is below `below` or above `above` (one of them); the value is taken either way. */
 export interface SettingAdvice {

@@ -3,7 +3,7 @@
 // is called. Each tool's description and its arguments' are its own file in `.tools/`, read by the
 // harness with its other tools' files (`BASE_TOOLS`).
 import type { Environment, JsonValue, LoreEntry, Scope, ToolCtx, WebSearchPort } from "../../contract";
-import type { Guidance } from "../../files/api";
+import type { Guidance, SkillChoices } from "../../files/api";
 import type { LoopToolResult } from "../../loop/types";
 import { answer, type ToolText, type Words } from "../kit";
 import type { PullSizes } from "../pull";
@@ -19,8 +19,10 @@ const NOTICES_PART = "tool-notices";
 export interface BaseToolsDeps {
   /** The host's ports they work over. */
   env: Pick<Environment, "chat" | "lore" | "searchers" | "stores" | "files" | "events" | "log">;
-  /** The guidance of the scope the tools serve: the answers' lines, and the skills `skill_load` gives. */
-  guidance: Pick<Guidance, "part" | "skill">;
+  /** The guidance of the scope the tools serve: the answers' lines, the skills `skill_load` gives, and the definition of the agent that asks for one. */
+  guidance: Pick<Guidance, "part" | "skill" | "definition">;
+  /** How skills stand before a definition's agents as the user's settings say (`agents.<definition>.skills`); none where they say nothing. */
+  skills(definition: string): SkillChoices | undefined;
   /** Each tool's file, by tool name. */
   texts: ReadonlyMap<string, ToolText>;
   /** Makes a gap check's id. */

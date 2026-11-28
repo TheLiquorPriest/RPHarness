@@ -20,6 +20,14 @@ export type LayerLevel = "shipped" | "global" | "character" | "chat";
 /** The kinds of guidance that live in folders of their own at each level (§5.4). */
 export type GuidanceKind = "agents" | "skills" | "rules" | "hooks" | "prompts" | "tools";
 
+/**
+ * How a skill stands before an agent (series 1.2.1's design of agents, item 5): `listed` in its index
+ * of skills, for an agent that can load one; `always` its whole text in the agent's opening; `off`
+ * neither, and not to be loaded; `when` not listed, loaded by name, and put before the agent by a
+ * rule that names it. A definition's `skills:` and the setting `agents.<definition>.skills` say which.
+ */
+export type SkillMode = "off" | "listed" | "always" | "when";
+
 /** One level of the tree, where guidance is loaded from. */
 export interface Layer {
   level: LayerLevel;
@@ -76,6 +84,14 @@ export interface Places {
    * as they are. Absent: the agent reaches the chat's level as every agent does.
    */
   reads?: string[];
+  /**
+   * Asked for an agent: folders of the chat's level, each ending in "/", that the agent's file tools
+   * do not reach by any way in (a read, a find, a grep, a write), beside what `reads` says. A listing
+   * of a folder above one may show that it is there, never what it holds. A host keeps another's
+   * private folder out of an agent's reach so (a character's own, read only by its agent), with the
+   * rest of the chat's level, its root files among them, in reach as before. Absent: none.
+   */
+  unreached?: string[];
 }
 
 /** Lines of a file to read: from `start` to `end`, both counted from 1 and both included. `end` absent: to the file's end. */

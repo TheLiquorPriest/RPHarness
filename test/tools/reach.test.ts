@@ -80,3 +80,44 @@ test("an agent given reads reaches no sibling folder of the chat's level by any 
   // The other levels stay in reach.
   expect(await mara.find({ by: "list", path: "@shipped/" })).not.toContain("outside");
 });
+
+test("a folder the host names unreached for an agent is reached by none of its file tools, a listing above it shows only that it is there, and the rest of the chat's level, its root files among it, stays in reach", async () => {
+  const other = (await b.host.files.places(SCOPE, OTHER)).own!;
+  expect(await tools(b.host.files, OTHER).write({ path: `${other}ledger.md`, op: "write", text: `${SECRET}\n` })).not.toContain("outside");
+  const narrowed: FilesPort = { ...b.host.files, places: async (scope, agent) => {
+    const places = await b.host.files.places(scope, agent);
+    return agent?.definition === "mara" ? { ...places, unreached: [other] } : places;
+  } };
+  const mara = tools(narrowed, MARA);
+
+  // Every way into it is refused, in words that say nothing of what it holds.
+  for (const answer of [
+    await mara.read({ path: `${other}ledger.md` }),
+    await mara.read({ path: other }),
+    await mara.find({ by: "list", path: other }),
+    await mara.find({ by: "list", path: other.slice(0, -1) }),
+    await mara.find({ by: "glob", pattern: "*.md", path: other }),
+    await mara.find({ by: "grep", pattern: "third stair", literal: true, path: other }),
+    await mara.write({ path: `${other}ledger.md`, op: "write", text: "gone\n" }),
+    await mara.write({ path: `${other}new.md`, op: "write", text: "x\n" }),
+  ]) {
+    expect(answer).toContain("outside");
+    expect(answer).not.toContain(SECRET);
+  }
+  expect(await mara.find({ by: "list", path: other })).not.toContain("ledger");
+  // A search from above finds nothing in it; a listing of the folder above shows that it is there, and nothing of it.
+  for (const answer of [await mara.find({ by: "glob", pattern: "**/*.md" }), await mara.find({ by: "grep", pattern: "third stair", literal: true }), await mara.find({ by: "list", depth: 5 })]) {
+    expect(answer).not.toContain("ledger");
+    expect(answer).not.toContain(SECRET);
+  }
+  const above = await mara.find({ by: "list", path: "workspace/agents/" });
+  expect(above).toContain(other.slice(0, -1));
+  expect(above).not.toContain("ledger");
+  // The rest of the chat's level is in reach as before: its root files, and her own folder.
+  expect(await mara.read({ path: "AGENTS.md" })).toContain("This chat is played slowly.");
+  const own = (await narrowed.places(SCOPE, MARA)).own!;
+  expect(await mara.write({ path: `${own}diary.md`, op: "write", text: "Fixture: the tide came in.\n" })).not.toContain("outside");
+  expect(await mara.read({ path: `${own}diary.md` })).toContain("the tide came in");
+  // The ledger is still there for its own agent.
+  expect(await tools(b.host.files, OTHER).read({ path: `${other}ledger.md` })).toContain(SECRET);
+});

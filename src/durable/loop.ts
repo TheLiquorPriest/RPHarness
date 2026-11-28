@@ -11,7 +11,7 @@
 // stores is the record it is rebuilt from after the storage is opened again (`view.ts`).
 import { runToolCall, type AgentEvent, type AgentMessage, type AgentOptions, type AgentTool, type AgentToolResult, type AgentTurnDecision, type ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { createAssistantMessageEventStream, normalizeContext, type Api, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
-import { type AgentLoop, CUT_OFF } from "../loop/types";
+import { type AgentLoop, CUT_OFF, type Joins } from "../loop/types";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import type { Seat } from "./seat";
 
@@ -38,6 +38,8 @@ export class DurableLoop implements AgentLoop {
   readonly #listeners = new Set<(event: AgentEvent) => void>();
   readonly #steering: AgentMessage[] = [];
   readonly #followUps: AgentMessage[] = [];
+  /** What was given to its agent before this loop was made and went into no request (after a restart, or a run that ended before taking it): it goes in first, before what its next run starts with. */
+  readonly #left: AgentMessage[] = [];
   readonly #pending = new Set<string>();
   readonly #round = new Map<string, Ended>();
   /** Each call of the answer under way: when its steps before its tool are done, and when it has ended (`#turn`). */
@@ -63,8 +65,8 @@ export class DurableLoop implements AgentLoop {
     this.#tools = [...tools];
     this.#messages = view;
     this.#unfinished = unfinished;
-    // What was given to it while it worked and went into no request before its storage was opened again: placed at its next request, as a steer is.
-    this.#steering.push(...queued);
+    // What was given to it and went into no request before this loop was made (a message given at work, a talk's message whose run never took it): it goes in first at its next run, in the order given, since the work it was given to has ended.
+    this.#left.push(...queued);
     const initial = options.initialState ?? {};
     if (initial.model === undefined) throw new Error("A seat's loop needs its agent's model.");
     this.#model = initial.model;
@@ -179,12 +181,13 @@ export class DurableLoop implements AgentLoop {
   /** A message for it while it works, stored at once (`rph.queued`), so a crash before a request carries it does not lose it. */
   steer(message: AgentMessage): void {
     this.#steering.push(message);
-    this.#seat.queue(this, message);
+    this.#seat.queue(this, message, "steer");
   }
 
+  /** A message for it once it would end, stored at once as a steer is. */
   followUp(message: AgentMessage): void {
     this.#followUps.push(message);
-    this.#seat.queue(this, message);
+    this.#seat.queue(this, message, "follow-up");
   }
 
   abort(): void {
@@ -198,10 +201,10 @@ export class DurableLoop implements AgentLoop {
     this.#aborted = false;
     this.#added = [];
     this.#emit({ type: "agent_start" });
+    let given = 0;
     if (messages !== undefined) {
-      // What was given to it before this run and went into no request goes first, in the order it was given.
-      this.#place(this.#steering);
-      this.#place(this.#followUps);
+      // What was given to it before this loop was made and went into no request goes first, in the order it was given. What is given after (a steer or a follow-up while this run opens) follows what the run starts with: at its next request, or once it would end.
+      given = this.#place(this.#left).length;
       for (const message of messages) {
         this.#emit({ type: "message_start", message });
         this.#emit({ type: "message_end", message });
@@ -210,15 +213,16 @@ export class DurableLoop implements AgentLoop {
       }
     }
     try {
-      await this.#seat.run(this, messages);
+      await this.#seat.run(this, messages, given > 0);
     } finally {
       this.#streaming = false;
       this.#emit({ type: "agent_end", messages: this.#added });
     }
   }
 
-  /** Before each request (pi durable's `beforeRequest`): the runner's request hook, whose answer is the whole request. */
+  /** Before each request (pi durable's `beforeRequest`): what was left from before this loop (where a run that goes on after a reopen first places it), then what was steered in, then the runner's request hook, whose answer is the whole request. */
   async beforeRequest(): Promise<Message[]> {
+    this.#place(this.#left);
     this.#place(this.#steering);
     const update = await this.#o.prepareRequest?.({ context: { messages: this.#messages, tools: this.#tools }, model: this.#model, thinkingLevel: this.#thinkingLevel });
     const context = update?.context?.messages ?? this.#messages;

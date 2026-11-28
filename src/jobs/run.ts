@@ -10,10 +10,11 @@ import { AGENT_TOOLS, agentDrop, agentMessage, askAuthor, delegate, task, Team }
 import type { DelegateCall } from "../agents/tools";
 import type { AgentRef, Environment, JobLimits, JobWrite, JsonValue, LimitHit, ModelsApi, RunScope, ToolCtx, Usage } from "../contract";
 import { createFacts, loadGuidance, type PartFields } from "../files";
+import type { RuleMemory } from "../files/api";
 import { AgentRuns } from "../harness/agent-run";
 import { Judges } from "../harness/judge";
 import type { LiveHub } from "../harness/live";
-import { connectionOf, lines, runnerTexts, template, toolTextOf } from "../harness/means";
+import { connectionOf, lines, runnerTexts, runnerTextsOf, template } from "../harness/means";
 import { agentLimits, callTerms, interruptFor, readSettings, type Settings } from "../harness/settings";
 import type { DaySpend, UsageBook } from "../harness/usage";
 import { Windows } from "../harness/window";
@@ -23,9 +24,9 @@ import { joined } from "../agents/attachments";
 import { type HeldFile, MIB, type SessionBook, sessionScope } from "../sessions/book";
 import { keptWork } from "../sessions/work";
 import { userMessage } from "../harness/prompt";
-import { type AgentOutcome, type AgentRunner, Budget, emptyUsage, leftFact, type LoopMaker, type LoopTool, type LoopToolResult, type ParentCall, RunTrace, type Work } from "../loop";
+import { type AgentOutcome, type AgentRunner, Budget, emptyUsage, leftFact, type LoopMaker, type LoopTool, type LoopToolResult, type ParentCall, type RunnerTexts, RunTrace, type Work } from "../loop";
 import type { ModelSource } from "../model/source";
-import { fileFind, fileRead, fileWrite, type OwnTool, Registry, todo, TodoLists, type ToolText, type Words } from "../tools";
+import { fileFind, fileRead, fileWrite, type OwnTool, Registry, todo, TodoLists, type ToolText, toolTextOf, type Words } from "../tools";
 import { BASE_TOOLS, baseTools } from "../tools/base";
 import { SEARCH_TOOLS, searchTools } from "../tools/search";
 import { WINDOW, windowTool } from "../tools/window";
@@ -34,6 +35,7 @@ import { JOB_SEARCHED, jobTools } from "./tools";
 import { keptPrompt, PROMPT_TOOLS, promptMapWrite, promptSlice, promptTool, type TurnPrompt } from "../prompt";
 import type { Seats } from "../durable/seats";
 import { type FoundJob, type SeatedJob, seatJob } from "../durable/jobs";
+import type { Joins } from "../loop/types";
 import type { FirstAgent, KeptBatch } from "../agents/team";
 
 /** RPH's own tools a job's agents may hold, each described by its file in `.tools/`. */
@@ -81,12 +83,16 @@ export interface JobAsk {
    */
   goOn?: { used: Usage; more?: JobLimits; line?: string };
   /**
-   * A run of a talk, not of a job (§13.4, build 2): the user's message to the agent `call.agent`
-   * names, its thread `scope.session`. Its agent has no brief; it works on `loop`, its thread's
-   * conversation, which keeps its work from one message to the next, and its work begins with the
-   * message. It is no job: no job's hooks run for it, and its agents' writes are no job's.
+   * A run of a talk, not of a job (§13.4, build 2): its thread `scope.session`, with the agent
+   * `call.agent` names. Its agent has no brief; it works on `loop`, its thread's conversation, which
+   * keeps its work from one message to the next, and its work begins with what the thread was given
+   * and no run took: the user's message, stored there before the run (`Seat.give`), and any given
+   * at work that an earlier run ended before taking. `memory`: what the thread's rules remembered
+   * after its last run, each run counting as a turn of the thread, so `repeat: once per session` and
+   * `after N turns` hold across its messages. It is no job: no job's hooks run for it, and its
+   * agents' writes are no job's.
    */
-  talk?: { loop: LoopMaker; message: string };
+  talk?: { loop: LoopMaker; memory?: RuleMemory };
   /**
    * A job a restart cut off, found live in its root session's database (build 2): its agent's work
    * goes on there as it stood, the call the restart cut off answered as cut off, and its run counts
@@ -120,8 +126,10 @@ export interface PreparedJob {
   day: Budget;
   /** What the agents found nobody to give them: the names in the job's `attach` that nobody could find. */
   missing: string[];
-  /** A message for its first agent while it works (a talk's next message), at its next call: false where it is not working. None: it takes none (a tag check). */
-  tell?(text: string): boolean;
+  /** A message for its first agent while it works (a talk's next message), as `as` says it joins (a steer at its next call, by default, or a follow-up once it would end): false where it is not working. None: it takes none (a tag check). */
+  tell?(text: string, as?: Joins): boolean;
+  /** What its rules remember now (a talk keeps it with its thread for the next message). None: it has no rules (a tag check). */
+  ruleMemory?(): RuleMemory;
   /** Runs it to its end. `hearing` is told what its agent writes, what all its agents have spent and each write any of them makes, as they happen; the signal stops every agent of it. */
   run(signal: AbortSignal, hearing: JobHearing): Promise<JobEnd>;
   /** The job ends without its run having begun (refused, cancelled while it waited): what it holds is let go. Nothing where it ran. */
@@ -145,6 +153,8 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
   const answers = lines(toolNotices);
   const words: Words = (name, fields) => answers?.line(name, fields);
   const texts = runnerTexts(words, template(goOn), template(broke), settings.schemaShown);
+  // Each definition's, as it words them, read once a run.
+  const textsBy = new Map<string, Promise<RunnerTexts>>();
   const trace = new RunTrace(core.hub.tee(env.trace, scope, () => settings.liveBacklog), scope, ask.id, env.clock, core.hub.hold(ask.id));
   const todos = new TodoLists();
   const rules = await guidance.ruleRun({
@@ -162,6 +172,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     }),
     ...(settings.ruleWindow !== undefined ? { window: settings.ruleWindow } : {}),
     patternTime: settings.patternTime,
+    ...(ask.talk?.memory !== undefined ? { memory: ask.talk.memory } : {}),
     // A pattern that ran out of time is shown in the run's trace and the log (R-55).
     ranOut: (agent, rule, length) => {
       trace.event(agent, undefined, { kind: "rule_failed", rule: rule.rule, path: rule.path, why: "time", length });
@@ -278,7 +289,15 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     hold: (names) => registry?.hold(names) ?? { tools: [], missing: [...names] },
     unregistered: (name, tools) => env.log.warn("Tools an agent's definition lists are registered by nobody; it holds the rest.", { agent: name, tools: [...tools] }),
     gate: (agent, parent) => runs.gate(agent, parent),
-    texts: () => texts,
+    texts: (definition) => {
+      if (definition === undefined) return texts;
+      let own = textsBy.get(definition);
+      if (own === undefined) {
+        own = runnerTextsOf(guidance.as(definition), settings.schemaShown);
+        textsBy.set(definition, own);
+      }
+      return own;
+    },
     rules: () => rules,
     questions: () => judges,
     budget: () => budget,
@@ -289,6 +308,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     perCall: () => settings.perCall,
     terms: (definition) => callTerms(settings, definition),
     limits: (definition) => agentLimits(settings, definition),
+    skills: (definition) => settings.agents[definition]?.skills,
     track: (entry) => {
       working.add(entry);
       return () => working.delete(entry);
@@ -342,7 +362,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     // A job's run follows no lead's window: every activated entry is read whole.
     promptTool({ prompt, guidance, texts: own, env, reading: { sizes } }),
     promptMapWrite({ prompt, guidance, texts: own, env, reading: { sizes }, signatureHead: settings.signatureHead }),
-    ...baseTools({ env, guidance, texts: own, ids: () => core.ids(), gapHits: settings.gapHits, perCall: settings.perCall, sizes, ...(env.web !== undefined ? { web: env.web } : {}) }),
+    ...baseTools({ env, guidance, texts: own, skills: (definition) => settings.agents[definition]?.skills, ids: () => core.ids(), gapHits: settings.gapHits, perCall: settings.perCall, sizes, ...(env.web !== undefined ? { web: env.web } : {}) }),
     ...searchTools({
       reach: {
         of: async (agent) => {
@@ -405,7 +425,8 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     budget,
     day,
     missing: [...made.missing],
-    tell: (text) => runner.tell(text),
+    tell: (text, as) => runner.tell(text, as),
+    ruleMemory: () => rules.memory(),
     release: async () => seated?.end(),
     async run(signal, hearing) {
       const startedAt = env.clock.now();
@@ -470,9 +491,9 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
       };
       // Its brief is its runner's fixed context (`Team.first`), which every request carries after its opening block.
       // A job that goes on starts from its own work as its session kept it, then the line it goes on under; one whose session cannot be read starts from that line alone.
-      // One a restart cut off goes on where its database keeps its work, as it stood. A talk's agent goes on in its thread's conversation, from the user's message.
+      // One a restart cut off goes on where its database keeps its work, as it stood. A talk's agent goes on in its thread's conversation, from what it was given there.
       const resumed = seated?.resumed === true;
-      let messages: AgentMessage[] = ask.talk !== undefined ? [userMessage(ask.talk.message, env.clock.now())] : [];
+      let messages: AgentMessage[] = [];
       if (ask.goOn !== undefined && !resumed) {
         try {
           messages = await core.book.with(sessionScope(scope, scope.session), (file) => keptWork(file.log, scope.turn ?? ask.id, first.model, (tool) => texts.unfinished?.({ tool })));

@@ -23,6 +23,7 @@ import type { ParentCall, RunTrace } from "../loop/trace";
 import type { Bounded, GateAfter, GateBefore, GateCall, LoopToolResult, ToolGate } from "../loop/types";
 import type { HeldTool } from "../tools/registry";
 import { answer, type Words } from "../tools/kit";
+import { keptReaches } from "../tools/files";
 import { FailingWrites } from "./failing";
 import { agentFileName } from "./requests";
 
@@ -227,9 +228,11 @@ export class TurnGate implements ToolGate {
     });
     const shown = most - left;
     const reportsLeft = reports.length - shownReports.filter((kept, at) => kept.length === reports[at]?.length).length;
-    // An answer its own tool kept whole is not kept again: the line names that file.
+    // An answer its own tool kept whole is not kept again: the line names that file, where the caller's file tools reach it. Where they
+    // do not, the line says how much was shown and left out, and names nowhere; the whole is kept as ever, for the user and the record.
     const path = result.kept ?? (await this.#keep(call, whole.join("\n")));
-    const line = d.words("clipped", { shown, length, left: length - shown, ...(reportsLeft > 0 ? { reports: reports.length, reports_left: reportsLeft } : {}), ...(path !== undefined ? { path } : {}) });
+    const named = path !== undefined && keptReaches(await d.files.places(d.scope, d.agent), path) ? path : undefined;
+    const line = d.words("clipped", { shown, length, left: length - shown, ...(reportsLeft > 0 ? { reports: reports.length, reports_left: reportsLeft } : {}), ...(named !== undefined ? { path: named } : {}) });
     const notKept = path === undefined ? d.words("not_kept", { tool: call.tool }) : undefined;
     const said = [line, notKept, ...beside].filter((text): text is string => text !== undefined);
     const read = [...content, ...lines([...shownReports, ...shownAdded, ...said])];

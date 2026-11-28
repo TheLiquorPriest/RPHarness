@@ -42,7 +42,7 @@ import type { ChannelMarks, TextChannel } from "./channel";
 import type { Fired, Judged, Judgment, QuestionRules, RunEndRules, StreamFired, StreamRules } from "./rules";
 import { fit, type Misfit } from "./fit";
 import type { ParentCall, RunTrace } from "./trace";
-import type { AgentLimits, AgentLoop, AgentOutcome, Bounded, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, KeepRequest, LoopClock, LoopMaker, LoopTool, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, ToolGate } from "./types";
+import type { AgentLimits, AgentLoop, AgentOutcome, Bounded, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, Joins, KeepRequest, LoopClock, LoopMaker, LoopTool, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, ToolGate } from "./types";
 import { isCutOff } from "./types";
 
 /** Texts the runner sends a model. Each comes from a file; one that gives undefined leaves its answer empty. */
@@ -137,6 +137,8 @@ export interface RunnerOptions {
   runEnd?: RunEndRules;
   /** The rules `at: after-message`, asked after each message that made tool calls: their texts go in with the next call. */
   afterMessage?: RunEndRules;
+  /** The rules `at: run-start`, asked as a stretch of work starts from a brief or its first messages: their texts go in with its first call, after what starts it, so the opening the cache holds is as it was. */
+  runStart?: RunEndRules;
   /** The `question:` rules, put to a judging model about each message it finishes. */
   questions?: QuestionRules;
   /** What is asked around each of its tool calls: permissions, rules, the bound on what the model reads. None: each call simply runs. */
@@ -491,13 +493,13 @@ export class AgentRunner {
         first = () => this.#pi.continue();
       } else {
         const message = this.#message([input.message], "brief");
-        first = () => this.#pi.prompt(message);
+        first = () => this.#open(stint, [message]);
       }
     } else if ("resume" in input) {
       first = () => this.#pi.continue();
     } else {
       if (this.#asked !== undefined) throw new Error(`Agent ${this.agent.id} is waiting for the answer to its question; continue it with a message.`);
-      first = () => this.#pi.prompt(input.messages);
+      first = () => this.#open(stint, input.messages);
     }
     this.#asked = undefined;
     // Its own limits count per stretch of work, the run's over all of them (§13.4): a sub-agent continued has its own calls again.
@@ -576,16 +578,26 @@ export class AgentRunner {
     return { done: promise, stop: () => this.#halt(stint, { status: "stopped" }) };
   }
 
+  /** A stretch's first call: what starts it, then the text of each rule due at a run's start (`at: run-start`), each as a rule's message. */
+  async #open(stint: Stint, messages: AgentMessage[]): Promise<void> {
+    const due = (await this.#o.runStart?.due({ agent: this.agent, call: this.#calls })) ?? [];
+    if (stint.halt !== undefined) return;
+    for (const fired of due) this.#emit(stint, { kind: "rule_fired", firing: { ...fired.firing, agent: this.agent, action: "remind" } });
+    await this.#pi.prompt([...messages, ...due.map((fired) => this.#message([fired.text], "rule"))]);
+  }
+
   /** A fresh count of its own limits, counted into the run's budget too. */
   #ownBudget(): Budget {
     const o = this.#o;
     return new Budget("agent", o.limits ?? {}, o.turn, o.terms.cachedWeight !== undefined ? { cachedWeight: o.terms.cachedWeight } : {});
   }
 
-  /** A message for the agent while it works, from a file or his own hooks: it goes in with its next call. False where it is not working. */
-  tell(text: string): boolean {
+  /** A message for the agent while it works, from a file, his own hooks or a talk: it goes in with its next call, or, as a follow-up, once the agent would end. False where it is not working. */
+  tell(text: string, as: Joins = "steer"): boolean {
     if (this.#stint === undefined || this.#stint.halt !== undefined) return false;
-    this.#pi.steer(this.#message([text], "reminder"));
+    const message = this.#message([text], "reminder");
+    if (as === "follow-up") this.#pi.followUp(message);
+    else this.#pi.steer(message);
     return true;
   }
 

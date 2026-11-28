@@ -17,7 +17,9 @@ there; one set for one agent, `agents.<definition>.` and its key.
 
 A host lists these from `rp-harness/helpers` (`SETTINGS`: each key, what it takes, its default, its
 name and what it is for) and checks a value with `checkSettingValue`; RPE shows them on its Settings
-page, the per-connection and per-agent ones as tables, a row per connection or per agent.
+page, the per-connection and per-agent ones as tables, a row per connection or per agent. What a
+setting takes is one kind of `SettingTakes`; a mapping of names each to one of its values
+(`choices`, as `agents.<definition>.skills` takes them) is merged by the levels name by name.
 
 Levels: every level where none is named; `shipped, global` means a chat's own file cannot set it.
 
@@ -52,6 +54,7 @@ words say after "`~`:".
 |---|---|---|---|---|
 | `agents.<definition>.effort` | off \\| minimal \\| low \\| medium \\| high \\| xhigh \\| max | as its definition says | all | **Effort.** How hard this agent's model reasons, in place of its definition's effort: off to max; a level its model does not have is the nearest it has. `~`: its connection's. |
 | `agents.<definition>.cacheRetention` | none \\| short \\| long \\| auto | as its connection's, else calls.cacheRetention | all | **Prompt cache retention of an agent.** How long a provider is asked to keep the prompts of this agent's calls (none, short, long or auto), in place of its connection's setting and calls.cacheRetention. Without it, those hold. |
+| `agents.<definition>.skills` | names, each off \\| listed \\| always \\| when, or `~` | as its definition says | all | **Skills.** How each skill stands before this agent, by the skill's name, * for every skill not named: off (not shown, not loaded), listed (in its list of skills), always (its whole text in the agent's opening) or when (loaded by name, or put before it by a rule). Each skill not set here is as its definition says. The levels merge it skill by skill: the nearest that names a skill decides it, and an entry none of the four is passed over. `~`: every skill as its definition says, whatever a farther level sets. |
 | `agents.<definition>.limits.calls` | whole ≥ 0 | as its definition says | all | **Calls.** Model calls this agent may make in one stretch of its work; past it its work ends at this limit. `~`: no limit. Below 1: At 0 this agent makes no call: its work ends as it starts. |
 | `agents.<definition>.limits.tokensIn` | whole ≥ 0 | as its definition says | all | **Tokens sent.** Tokens this agent's calls may send in one stretch of its work. `~`: no limit. Below 1: At 0 no call of this agent can be sent. |
 | `agents.<definition>.limits.tokensOut` | whole ≥ 0 | as its definition says | all | **Tokens written.** Tokens this agent's model may write in one stretch of its work. `~`: no limit. Below 1: At 0 this agent's model can write nothing. |
@@ -278,9 +281,19 @@ Where a host gives a place for each root session's database (`Environment.durabl
 | `durable.idleSeconds` | whole ≥ 0, or `~` | 600 | shipped, global | **A session's database kept open.** Seconds a session's database stays open after its last work ends, so its next turn opens nothing again. A session that is closed and has nothing at work is let go at once. None keeps every database open while RPH runs. `~`: kept open while RPH runs. |
 | `durable.restartLimit` | whole ≥ 1, or `~` | 5 | shipped, global | **Restarts a task may be cut off by.** How many times in a row a piece of stored work (a run, a tool call, a job) may be cut off by RPH stopping before it ends as failed instead of going on. A job that stops RPH each time it goes on would otherwise keep RPH from ever starting. None never ends one for it. `~`: no limit. |
 | `durable.resumeJobs` | yes or no | yes | shipped, global | **Jobs go on after a restart.** Whether a job at work when RPH stopped goes on by itself when RPH starts again. Off, it is listed as interrupted, with Resume. |
-| `durable.synchronous` | one of normal, full | normal | shipped, global | **How safely each change is written.** normal: what RPH writes survives RPH stopping or crashing, but a power loss or a crash of the machine may lose the last few changes, which may already have been shown. full: nothing is lost to those either, and every change waits on the disk, which is slower. |
+| `durable.synchronous` | normal \\| full | normal | shipped, global | **How safely each change is written.** normal: what RPH writes survives RPH stopping or crashing, but a power loss or a crash of the machine may lose the last few changes, which may already have been shown. full: nothing is lost to those either, and every change waits on the disk, which is slower. |
 | `durable.busyTimeoutMs` | whole ≥ 0, or `~` | 5000 | shipped, global | **Wait for a database's lock.** Milliseconds a write waits on a session's database while other work of RPH's has it, before it fails. RPH holds each database alone, so a wait is short. None waits for as long as it takes. `~`: no limit. |
 | `durable.checkpointPages` | whole ≥ 1, or `~` | 1000 | shipped, global | **How much a database's log grows.** Pages (of durable.pageBytes each) a session database's log grows to before it is folded into the database. More means fewer, longer folds and a larger log file beside the database meanwhile. None folds it only when the database closes. `~`: only at close. |
 | `durable.progressMs` | whole ≥ 0 | 100 | shipped, global | **Pace of what is stored as it comes.** Milliseconds between two stored pieces of an answer being written, or of a tool's output, as they come. |
 | `durable.persistWithinMs` | whole ≥ 0 | 1000 | shipped, global | **Longest an answer waits to be stored.** Milliseconds a piece of an answer being written may wait in memory before it is stored: about this much of an answer is what a crash may lose. |
 | `durable.pageBytes` | whole from 512 to 65536 | 1024 | shipped, global | **Page size of a new session's database.** Bytes in each page of a session's database, set when the database is made; one made before keeps its own. A smaller page keeps a database that holds little small: every job has one of its own. SQLite takes a power of two from 512 to 65536. |
+
+## `talk`
+
+How the user talks with an agent outside a turn (`harness.talk`, `harness.talks`): the Assistant's threads. A thread of no chat reads the shipped and global levels.
+
+| Key | Takes | Default | Levels | What it is |
+|---|---|---|---|---|
+| `talk.whileBusy` | steer \\| follow-up | steer | all | **A message while the agent works.** How a message to a thread whose agent is at work joins its work. steer: it goes in with the agent's next call, so the agent reads it at once, in the middle of what it is doing. follow-up: it waits until the agent has finished what it was doing, then the agent goes on with it. |
+| `talk.page` | whole ≥ 1 | 50 | all | **Threads a page.** Threads listed in one page of a list of talk threads when the page asks for no number. |
+| `talk.entriesPage` | whole ≥ 1 | 100 | all | **A thread's entries a page.** Entries of a talk thread (the user's messages, the agent's words and thinking, its tool calls) in one page of the thread when the page asks for no number. |

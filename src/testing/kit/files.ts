@@ -7,6 +7,7 @@ import { expect, test } from "bun:test";
 import type { AgentRef, FileOp, LayerLevel, Scope, UserScope, Writer } from "../../contract/index";
 import type { KitContext } from "./context";
 import { foundOf, hitsOf, KIT_OTHER_USER, landed, mountOf, sha256, unlessRefused, viewPicture } from "./context";
+import { definitionSkills } from "../../harness/skills";
 
 const ORDER: LayerLevel[] = ["shipped", "global", "character", "chat"];
 
@@ -205,10 +206,10 @@ export function fileCases(ctx: KitContext<"files">): void {
     }
   });
 
-  test("an agent's own places: a folder of its own, among where it may write, which it writes and reads back and another agent may not write; where reads are named, its own among them", async () => {
+  test("an agent's own places: a folder of its own, among where it may write, which it writes and reads back and another agent may not write; where reads are named, its own among them; where folders are unreached, each a folder holding neither its own nor a place it may write", async () => {
     const places = await ctx.env.files.places(ctx.scope, KIT_AGENT);
     // A host that gives no agent places of its own answers as for the scope.
-    if (places.own === undefined && places.reads === undefined) return;
+    if (places.own === undefined && places.reads === undefined && places.unreached === undefined) return;
     if (places.own !== undefined) {
       expect(places.own.endsWith("/")).toBe(true);
       expect(places.writable).toContain(places.own);
@@ -221,6 +222,10 @@ export function fileCases(ctx: KitContext<"files">): void {
     if (places.reads !== undefined) {
       for (const folder of places.reads) expect(folder.endsWith("/")).toBe(true);
       if (places.own !== undefined) expect(places.reads).toContain(places.own);
+    }
+    for (const folder of places.unreached ?? []) {
+      expect(folder.endsWith("/")).toBe(true);
+      expect({ folder, own: places.own?.startsWith(folder) === true, writable: places.writable.filter((place) => place.startsWith(folder)) }).toEqual({ folder, own: false, writable: [] });
     }
   });
 
@@ -385,5 +390,17 @@ export function fileCases(ctx: KitContext<"files">): void {
       if (read?.status === "read" && read.text === f.text) leaks.push(f.path);
     }
     expect(leaks).toEqual([]);
+  });
+
+  test("the read of how skills stand before each definition finds, over this host's files, a header's mode for a skill and the rule that names it", async () => {
+    const quiet = (): void => {};
+    const read = await definitionSkills({ files: ctx.env.files, log: { debug: quiet, info: quiet, warn: quiet, error: quiet } }, ctx.scope);
+    expect(read.find((one) => one.definition === "kit-keeper" && one.skill === "kit-tides")).toEqual({
+      definition: "kit-keeper",
+      skill: "kit-tides",
+      mode: "when",
+      from: { by: "header", entry: "kit-tides", level: "global", path: "@global/.agents/kit-keeper.md" },
+      rules: [{ name: "kit-tides-start", path: "@global/.rules/kit-tides-start.md", level: "global", trigger: "moment" }],
+    });
   });
 }

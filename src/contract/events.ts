@@ -114,10 +114,10 @@ export interface GapCheck {
 
 /**
  * When a rule's condition was checked (§5.4): as the agent writes; on a tool's arguments or its
- * result; after a message (a `question:` rule); at a run's end; at a turn's start; before a
- * compaction; or on its interval.
+ * result; after a message (a `question:` rule); at a run's end; at a turn's start; at the start of
+ * each run of an agent (`run-start`); before a compaction; or on its interval.
  */
-export type RuleMoment = "stream" | "tool-call" | "tool-result" | "after-message" | "run-end" | "turn-start" | "before-compaction" | "interval";
+export type RuleMoment = "stream" | "tool-call" | "tool-result" | "after-message" | "run-end" | "turn-start" | "run-start" | "before-compaction" | "interval";
 
 /**
  * What a firing did (§5.4 table, "What happens"). `cut`: the call was stopped, what was written and

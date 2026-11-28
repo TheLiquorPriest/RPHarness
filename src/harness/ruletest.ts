@@ -147,7 +147,7 @@ async function recorded(env: Environment, scope: Scope, folder: string, definiti
 function actionOf(rule: Rule, moment: RuleMoment): RuleAction {
   if (moment === "stream") return rule.when.trigger === "pattern" && rule.when.interrupt ? "cut" : "remind";
   if (moment === "tool-call") return rule.when.trigger === "pattern" && rule.when.hold ? "hold" : "remind";
-  if (moment === "tool-result" || moment === "after-message") return "remind";
+  if (moment === "tool-result" || moment === "after-message" || moment === "run-start") return "remind";
   if (moment === "run-end") return "follow-up";
   if (moment === "before-compaction") return "call";
   return "briefing";

@@ -60,7 +60,7 @@
 // `{{stage.unperceived.names}}` the names it counts). A name is looked for in the innermost block's
 // item first, then outwards; a prompt part's own header fields are the outermost.
 
-import type { AgentRef, BodyFields, DefinitionView, Effort, FactDef, FactsPort, FactValue, FileProblem, FilesPort, JsonObject, JsonValue, Layer, LayerLevel, RuleView, RunScope, Scope, StackLeft, StackPart, SwitchesPort, ToolResult, ToolsAs, UserScope } from "../contract/index";
+import type { AgentRef, BodyFields, DefinitionView, Effort, FactDef, FactsPort, FactValue, FileProblem, FilesPort, JsonObject, JsonValue, Layer, LayerLevel, RuleView, RunScope, Scope, SkillMode, StackLeft, StackPart, SwitchesPort, ToolResult, ToolsAs, UserScope } from "../contract/index";
 import type { Fired, RunEndRules, StreamRules } from "../loop/rules";
 import type { HookEntry } from "../external/hooks";
 import type { McpRead } from "./mcp";
@@ -142,7 +142,7 @@ export interface Template {
 // ---------------------------------------------------------------- agent definitions
 
 /** The header fields of an agent definition. Anything else in its header is reported. Frozen: a host reads a definition by this same list (`rp-harness/helpers`). */
-export const DEFINITION_FIELDS = Object.freeze(["name", "description", "model", "effort", "tools_as", "tools", "out_of_reach", "reads", "given", "purposes", "opening", "starts", "limits", "writer"] as const);
+export const DEFINITION_FIELDS = Object.freeze(["name", "description", "model", "effort", "tools_as", "tools", "out_of_reach", "reads", "given", "purposes", "opening", "starts", "limits", "skills", "writer"] as const);
 
 /** The fields a definition's body may name, each a field of the contract's `BodyFields`. Anything else it names is reported. */
 export const BODY_FIELDS = ["agent", "definition", "plays"] as const satisfies readonly (keyof BodyFields)[];
@@ -205,6 +205,8 @@ export interface AgentDefinition {
    */
   starts?: string[];
   limits: DefinitionLimits;
+  /** How each skill stands before its agents (`skills:`), by the skill's name, `*` for every skill it does not name. Absent where its header has no such line: every skill is listed, as the setting `agents.<definition>.skills` leaves it. */
+  skills?: SkillChoices;
   /** The definition `write_reply` hands the prose to when this agent calls it (§10.6), by name as its header writes it. Absent when its header names none: code names no writer of its own. */
   writer?: string;
   /** Its body: the agent's instructions, a template a sub-agent's run fills with `BODY_FIELDS` (`You are {{plays}}.`). */
@@ -217,6 +219,12 @@ export interface AgentDefinition {
 
 /** The header fields of a skill. Anything else in its header is reported. */
 export const SKILL_FIELDS = ["name", "description"] as const;
+
+/** Every mode a skill takes before an agent (the contract's `SkillMode`), in the order a page shows them. Frozen: the setting `agents.<definition>.skills` takes these. */
+export const SKILL_MODES = Object.freeze(["off", "listed", "always", "when"] as const satisfies readonly SkillMode[]);
+
+/** How skills stand before an agent, by a skill's name, `*` for every skill not named: a definition's `skills:`, or the setting `agents.<definition>.skills`. */
+export type SkillChoices = Readonly<Record<string, SkillMode>>;
 
 /** A skill as the prompt's index shows it (§5.4): its folder's name and what it is for. */
 export interface SkillEntry {
@@ -246,6 +254,8 @@ interface PartBase {
   header: JsonObject;
   source: Source;
   replaces: Replaced[];
+  /** The definition whose own wording it is (`<prompts>/<definition>/<name>.md`, `<tools>/<definition>/<name>.md`); none for a general file. */
+  of?: string;
 }
 
 /** A part whose body is one template. */
@@ -344,7 +354,7 @@ export interface FileChange {
 // ---------------------------------------------------------------- rules
 
 /** The header fields of a rule. Anything else in its header is reported. */
-export const RULE_FIELDS = ["description", "title", "agents", "needs", "turns", "condition", "case", "scope", "question", "judge", "at", "fact", "command", "every", "repeat", "interrupt", "hold"] as const;
+export const RULE_FIELDS = ["description", "title", "agents", "needs", "turns", "condition", "case", "scope", "question", "judge", "at", "fact", "command", "every", "repeat", "interrupt", "hold", "skills"] as const;
 
 // ---------------------------------------------------------------- facts
 
@@ -496,6 +506,8 @@ export interface RuleRun {
   readonly runEnd: RunEndRules;
   /** Rules `at: after-message` whose fact holds, for any agent: after each of its messages that made tool calls, before its next call, which their texts go in with. */
   readonly afterMessage: RunEndRules;
+  /** Rules `at: run-start` whose fact holds, for every run of an agent they name, instances of its caller's definition too (a piece of `task`): their texts go in with its first call, after what starts it. */
+  readonly runStart: RunEndRules;
   /** Before a tool runs: rules on its arguments. */
   toolCall(agent: AgentRef, call: ToolCallSeen): Promise<ToolCallFired>;
   /** After a tool ran: rules on its result; their texts are added to it. */
@@ -581,6 +593,16 @@ export interface Guidance {
   part(name: string): Promise<PromptPart | undefined>;
   /** A tool's description in force, from the tools folders (`<tools>/<tool's name>.md`). */
   tool(name: string): Promise<PromptPart | undefined>;
+  /**
+   * The same guidance as one definition reads it: its own wording of a prompt part, a tool's text or
+   * a rule (`<prompts>/<definition>/<name>.md`, `<tools>/<definition>/<name>.md`,
+   * `<rules>/<definition>/<name>.md`) in place of the general file of that name. Its own file at any
+   * level stands over the general file at any level; among each, the nearer level's. Its own part of
+   * lines merges line by line over the general one; its own template stands whole; one switched off
+   * or broken leaves the general file in force. Rules are its own in every read: its stack and a
+   * run's rules give each definition its own (`stack`, `ruleRun`). It reads the same files once.
+   */
+  as(definition: string): Guidance;
   /** The owner's own tools' manifests in force (`<tools>/<name>.json`, the nearest of each name, those `stack.off` names left out), by name. */
   manifests(): Promise<ToolManifest[]>;
   /** Each manifest file in force, broken ones too: what the list of what runs a command or calls out shows (C3). */

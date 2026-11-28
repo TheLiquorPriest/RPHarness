@@ -24,6 +24,7 @@ import { DurableLoop } from "./loop";
 import { type BunSqliteDatabase, openBunSqlite } from "./sqlite";
 import { keptLoop } from "./kept";
 import { CUT_RESULTS, entriesOf, INPUT, type Item, natural, placedOf, QUEUED, rebuilt, START, unplaced, VIEW } from "./view";
+import type { Joins } from "../loop/types";
 
 /** What a seat is opened with: the database's path and the user's settings for pi durable's own pacing and limits. */
 export interface SeatOptions {
@@ -143,6 +144,8 @@ export class Seat {
   readonly #report: (report: Report) => void;
   /** The database's own connection, which a copy of it is made through. */
   readonly #db: BunSqliteDatabase;
+  /** The conversations whose run a restart cut off and this seat's open ended, until a run of theirs begins again: what a stop after the restart stopped. */
+  readonly #endedAtOpen = new Set<ConversationId>();
 
   private constructor(harness: Harness, registry: Registry, report: (report: Report) => void, db: BunSqliteDatabase) {
     this.harness = harness;
@@ -239,6 +242,7 @@ export class Seat {
       await this.harness.abortTask(generation.record.id, context);
       aborted.push(generation.record.id);
       ended?.(generation.record.conversationId, kind);
+      this.#endedAtOpen.add(generation.record.conversationId);
     }
     await Promise.all(aborted.map((id) => this.harness.waitForTask(id, context)));
   }
@@ -273,7 +277,7 @@ export class Seat {
     } else {
       const entries = await entriesOf(await this.#conversation(conversation), context);
       view = rebuilt(entries);
-      // What was given to it while it worked and went into no request: placed again at its next.
+      // What was given to it and went into no request (a message given at work, a message whose run never took it): placed first at its next run.
       const waiting = unplaced(entries);
       for (const { id, message } of waiting) this.#given.set(message, id);
       queued = waiting.map(({ message }) => message);
@@ -311,12 +315,12 @@ export class Seat {
   }
 
   /**
-   * Stores a message given to a loop's agent while it works (`rph.queued`), with an id of its own, at
-   * once and after any given before it: a crash before a request carries it leaves it to go into the
-   * next request after the storage is opened again. One that cannot be stored is reported, and is
-   * still given.
+   * Stores a message given to a loop's agent while it works (`rph.queued`), with an id of its own and
+   * how it joins the work, at once and after any given before it: a crash before a request carries
+   * it leaves it to go into the work after the storage is opened again, as it was given. One that
+   * cannot be stored is reported, and is still given.
    */
-  queue(loop: DurableLoop, message: AgentMessage): void {
+  queue(loop: DurableLoop, message: AgentMessage, as: Joins): void {
     const id = crypto.randomUUID();
     this.#given.set(message, id);
     const before = this.#queued.get(loop.conversation) ?? Promise.resolve();
@@ -324,7 +328,7 @@ export class Seat {
       .then(async () => {
         await this.#ready.get(loop);
         const handle = await this.#conversation(loop.conversation);
-        const entry = await handle.submit({ type: "write", entry: { kind: QUEUED, data: JSON.parse(JSON.stringify({ id, message })) as JsonObject } }, context);
+        const entry = await handle.submit({ type: "write", entry: { kind: QUEUED, data: JSON.parse(JSON.stringify({ id, message, ...(as === "follow-up" ? { as } : {}) })) as JsonObject } }, context);
         await entry.status(context);
       })
       .catch((error: unknown) => this.#report({ kind: "storage_failed", error }));
@@ -334,6 +338,43 @@ export class Seat {
   /** Settles once every message given to the conversation's agent so far is stored. */
   async queued(conversation: ConversationId): Promise<void> {
     await this.#queued.get(conversation);
+  }
+
+  /**
+   * Stores a message for the conversation's agent that begins a run of its own (a talk's message),
+   * as a message given to it is stored (`rph.queued`, `as: "message"`), before any run of it: a
+   * stop, a failure or a crash before a run takes it leaves it in the conversation, untaken, and
+   * the next run of it takes it first (`unplaced`). Settles once it is stored.
+   */
+  async give(conversation: ConversationId, message: AgentMessage): Promise<void> {
+    const before = this.#queued.get(conversation) ?? Promise.resolve();
+    const stored = before.then(async () => {
+      const handle = await this.#conversation(conversation);
+      const entry = await handle.submit({ type: "write", entry: { kind: QUEUED, data: JSON.parse(JSON.stringify({ id: crypto.randomUUID(), message, as: "message" })) as JsonObject } }, context);
+      await entry.status(context);
+    });
+    this.#queued.set(
+      conversation,
+      stored.catch(() => undefined),
+    );
+    await stored;
+  }
+
+  /**
+   * Whether the conversation's agent owes an answer: it holds a message given to it that no run took,
+   * or a message in its work that no answer came after (a run halted at a limit before the request
+   * that would have carried it, or failed first; an answer that ended in a failure or was cut off is
+   * none).
+   */
+  async owed(conversation: ConversationId): Promise<boolean> {
+    await this.#queued.get(conversation);
+    const entries = await entriesOf(await this.#conversation(conversation), context);
+    if (unplaced(entries).length > 0) return true;
+    for (const message of rebuilt(entries).toReversed()) {
+      if (message.role === "assistant" && (message.stopReason === "error" || message.stopReason === "aborted")) continue;
+      return message.role === "user";
+    }
+    return false;
   }
 
   /** The conversations of the seat with a run under way: what a reopen finds cut off, which their agents' loops go on with (`WorkInput.resume`). */
@@ -399,13 +440,28 @@ export class Seat {
     return this.#db.copyInto(to);
   }
 
+  /**
+   * Stops the run of a conversation where one is under way, and waits for it to end: whether there
+   * was one, or one a restart cut off that this seat's open ended (and none has begun since), so a
+   * stop after a restart, when no signal of the run is left, still stops it.
+   */
+  async stop(conversation: ConversationId): Promise<boolean> {
+    let stopped = this.#endedAtOpen.delete(conversation);
+    const runs = (await this.harness.inspect(context)).tasks.filter((task) => task.record.kind === "pi.generation" && task.record.conversationId === conversation);
+    for (const run of runs) await this.harness.abortTask(run.record.id, context);
+    await Promise.all(runs.map((run) => this.harness.waitForTask(run.record.id, context)));
+    if (runs.length > 0) stopped = true;
+    return stopped;
+  }
+
   async close(): Promise<void> {
     await this.harness.close(context);
   }
 
-  /** One run of a loop's conversation: `messages` written first, then a run on its context, or the run a reopen found under way, waited for. */
-  async run(loop: DurableLoop, messages: AgentMessage[] | undefined): Promise<void> {
+  /** One run of a loop's conversation: `messages` written first, then a run on its context, or the run a reopen found under way, waited for. `given`: the run begins from messages given to it beforehand (`rph.queued`, data its context does not hold). */
+  async run(loop: DurableLoop, messages: AgentMessage[] | undefined, given = false): Promise<void> {
     await this.#ready.get(loop);
+    this.#endedAtOpen.delete(loop.conversation);
     const handle = await this.#conversation(loop.conversation);
     const written = (messages ?? []).filter(isMessage);
     if (written.length > 0) {
@@ -422,8 +478,8 @@ export class Seat {
       }
     }
     const last = loop.state.messages.at(-1);
-    // pi durable answers a context that ends in a user message or results; an agent whose whole input is its fixed context has none of its own yet.
-    if (last === undefined || last.role === "assistant") await handle.submit({ type: "write", entry: { kind: START, model: [{ role: "user", content: [], timestamp: Date.now() }] } }, context);
+    // pi durable answers a context that ends in a user message or results; an agent whose whole input is its fixed context has none of its own yet, and one that begins from what it was given has none in its context.
+    if (last === undefined || last.role === "assistant" || (given && written.length === 0)) await handle.submit({ type: "write", entry: { kind: START, model: [{ role: "user", content: [], timestamp: Date.now() }] } }, context);
     const submitted = await handle.submit({ type: "continue" }, context);
     await submitted.wait(context);
     await handle.waitForIdle(context);

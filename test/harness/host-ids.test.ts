@@ -78,3 +78,28 @@ for (const chat of ["~no-chat", "a chat", "a/b", "Café"]) {
     expect(s.logged.filter((line) => line.message.includes("store") && line.level === "error")).toEqual([]);
   });
 }
+
+test("talk threads whose chat's and session's ids no store key could hold as they are, of a chat and of no chat, are talked to, listed, read and closed", async () => {
+  const chat = "~no-chat";
+  const threads = [
+    { user: USER, chat, session: "talk ~1" },
+    { user: USER, session: "talk/Café" },
+  ] as const;
+  const s = (open = await stage({
+    durable: true,
+    files: { ".agents/keeper.md": KEEPER },
+    around: renamed({ [chat]: CHAT, "talk ~1": "talk-1", "talk/Café": "talk-2" }),
+    answers: [{ pieces: [{ text: "Lit." }] }, { pieces: [{ text: "Begin with the places." }] }],
+  }));
+  for (const thread of threads) {
+    const sink = new WatchedSink();
+    await s.harness.talk!(thread, "keeper", "Fixture: a question.", sink);
+    expect(sink.finished).toHaveLength(1);
+  }
+  expect((await s.harness.talks!.list(USER, { chat })).talks.map((one) => one.session)).toEqual(["talk ~1"]);
+  expect((await s.harness.talks!.list(USER, { chat: null })).talks.map((one) => one.session)).toEqual(["talk/Café"]);
+  for (const thread of threads) {
+    expect((await s.harness.talks!.read(thread)).entries.map((entry) => entry.kind)).toEqual(["user", "agent"]);
+    expect((await s.harness.talks!.close(thread)).state).toBe("closed");
+  }
+});

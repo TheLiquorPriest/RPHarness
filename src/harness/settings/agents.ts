@@ -9,8 +9,14 @@
 // (`connections.<connection>.effort`; plan §20: "low effort on the floor model, set per connection,
 // the shipped definitions unchanged"): it stands over each definition's `effort:`, and an agent's own
 // setting stands over it. Not under `models`: a host keeps the model layer's connections there.
+//
+// And how each skill stands before a definition's agents (`agents.<definition>.skills`, series
+// 1.2.1's design of agents, item 5): a mapping of skills' names, `*` for the rest, each to a mode.
+// The levels merge it skill by skill, so each skill's nearest level decides it; with none set, the
+// definition's `skills:` holds (`skillStanding` in `src/files/definitions.ts` puts the two in order).
 
 import type { Effort } from "../../contract";
+import { SKILL_MODES } from "../../files/api";
 import { AGENTS_WORDS } from "./agents-words";
 import { CONNECTION, DEFINITION, worded } from "./entry";
 
@@ -28,6 +34,8 @@ export const AGENTS = worded(
     connection: { key: `connections.${CONNECTION}.effort`, takes: { type: "oneOf", values: Object.keys(EFFORTS) as Effort[] }, default: null, orNone: true, none: "as each agent's definition says", perConnection: true, at: `efforts.${CONNECTION}` },
     // Series 1.2 (its plan's section 5.1): the lifetime asked of the cache for this definition's agents, over its connection's and `calls.cacheRetention` (`models.ts`); none follows them.
     cacheRetention: { key: `${OWN}.cacheRetention`, takes: { type: "oneOf", values: ["none", "short", "long", "auto"] }, default: null, orNone: true, none: "as its connection's, else calls.cacheRetention", perConnection: false, at: `${OWN}.cacheRetention` },
+    // `~` at a level takes back what the farther levels set, every skill as its definition says.
+    skills: { key: `${OWN}.skills`, takes: { type: "choices", values: SKILL_MODES }, default: null, orNone: true, none: AS_ITS_DEFINITION, perConnection: false, at: `${OWN}.skills` },
     calls: { key: `${LIMIT}.calls`, takes: { type: "whole", least: 0 }, advise: { below: 1 }, default: null, orNone: true, none: NO_LIMIT, unset: AS_ITS_DEFINITION, perConnection: false, at: `${LIMIT}.calls`, noneKept: true },
     tokensIn: { key: `${LIMIT}.tokensIn`, takes: { type: "whole", least: 0 }, advise: { below: 1 }, default: null, orNone: true, none: NO_LIMIT, unset: AS_ITS_DEFINITION, perConnection: false, at: `${LIMIT}.tokensIn`, noneKept: true },
     tokensOut: { key: `${LIMIT}.tokensOut`, takes: { type: "whole", least: 0 }, advise: { below: 1 }, default: null, orNone: true, none: NO_LIMIT, unset: AS_ITS_DEFINITION, perConnection: false, at: `${LIMIT}.tokensOut`, noneKept: true },

@@ -105,6 +105,7 @@ You are the lead of this roleplay ...
 | `opening` | What it is handed once, when its session opens, by the same names. |
 | `starts` | The profiles its agent may start, by their definitions' names (`starts: [character]`): a start of another, by `delegate`, a piece of `task` or `job_start`, is answered with why. Left out, it may start any. |
 | `limits` | Its own limits: `calls`, `tokensIn`, `tokensOut`, `time` (s), `callTokensIn`, `callTokensOut`, `callTime` (s), `toolRounds`, `toolsPerAnswer`, `toolsAtOnce`, `messages`. Each setting `agents.<definition>.limits.<limit>` stands over the header's, `~` lifting it; the settings for `time` and `callTime` are `seconds` and `callSeconds` ([settings](settings.md)). |
+| `skills` | How each skill stands before its agents, by the skill's name, `"*"` (in quotes: YAML reads a bare `*` as something else) for every skill it does not name: `skills: { "*": listed, combat: always, sandbox: off, verse: when }` ([Skills](#skills-skillsnameskillmd)). Left out, every skill is listed. |
 | `writer` | The definition `write_reply` hands the prose to. |
 
 The body is a template ([Templates](#templates)); a sub-agent's may name `{{agent}}`, `{{definition}}`
@@ -224,8 +225,23 @@ Plain markdown at a level's root, no header, never filled in: `ALL-AGENTS.md`, `
 
 ## Skills (`<skills>/<name>/SKILL.md`)
 
-The Agent Skills shape: a header with `name` and `description`, and a body. Only the name and the
-description are in the prompt's index; an agent loads the body with `skill_load`.
+The Agent Skills shape: a header with `name` and `description`, and a body. Each skill stands before
+each agent in one of four ways:
+
+- `listed` (as before there were modes): its name and description are in the index of skills, for an
+  agent that can load it (it holds `skill_load`, or `tool_use` with `skills` not out of its reach),
+  and the agent loads the body with `skill_load`.
+- `always`: its whole text stands in the agent's opening, after the index, for an agent that cannot
+  load skills too (a narrator), in the cached front.
+- `off`: it is not listed, and `skill_load` answers with `tool-notices.md`'s `skill_off` line.
+- `when`: it is not listed, `skill_load` gives it by its name, and a rule that names it puts it before
+  the agent.
+
+What says how it stands, the first that names it: the setting `agents.<definition>.skills`'s entry
+for it ([settings](settings.md)), the definition's `skills:` entry for it, the setting's `"*"`, the
+header's `"*"`, else `listed`. With neither, every agent is given what it was before. The index and
+each skill's whole text are laid out by `.prompts/skills.md` (`listed` and `skills` for the index,
+`loaded` for the skills given whole).
 
 ## Rules (`<rules>/<name>.md`)
 
@@ -246,18 +262,33 @@ A header and a body, the text the rule puts in front of an agent. `.rules/exampl
   - `question:` a yes-or-no question put to a judging model about `scope:` (`text`, `thinking`,
     `reply`), with `judge:` (a connection) and `interrupt: always` (the agent waits for the answer).
     The judging model's prompt is `.prompts/judge.md`.
-  - `at:` a moment, `turn-start`, `run-end`, `before-compaction` or `after-message` (after each message
-    of an agent that made tool calls, its text going in with the agent's next call: `fact: limits.left
-    <= 2` warns of the last rounds as they come), with or without `fact:` (a test of a named fact) or
-    `command:` (a command of yours asked yes or no, once the host switches it on).
+  - `at:` a moment, `turn-start`, `run-start` (each run of an agent it names: the lead, a sub-agent, a
+    piece of `task`, a job's agent, the writer, and the agent of a talk at each message; its text goes
+    in with the agent's first call, after what starts it, so the opening a provider's cache holds is
+    untouched), `run-end`,
+    `before-compaction` or `after-message` (after each message of an agent that made tool calls, its
+    text going in with the agent's next call: `fact: limits.left <= 2` warns of the last rounds as
+    they come), with or without `fact:` (a test of a named fact) or `command:` (a command of yours
+    asked yes or no, once the host switches it on).
   - `every:` a number of turns, with or without `fact:`.
-- `repeat:` `once per turn` (left out), `once per session`, `after N turns`, `always`.
+- `repeat:` `once per turn` (left out), `once per session`, `after N turns`, `always`. In a talk,
+  each message is a turn of its thread and the thread is its session: `once per turn` gives a
+  `run-start` rule's text with every message (it stays in the thread's work, so it is read again with
+  each later one), `once per session` with the thread's first message alone. What should stand
+  before a talk's agent on every message without piling up in its work is a skill that is `always`
+  for it, which stands in its opening.
+- `skills:` skills by name (`skills: [combat]`): whenever the rule gives its text, its body (which may
+  be empty) is followed by each skill's whole text, laid out by `.prompts/skills.md`'s `loaded`
+  block, whatever mode the skill has for the agent. It works with every trigger: an always-on rule
+  with `skills:` is another way to say `always`, and `at: run-start` with a `fact:` puts a skill that
+  is `when` before an agent while the fact holds.
 
 A rule of a moment or of `every:` speaks to the agent whose moment it is, and not to an agent started
 by one of its own definition: a fork of it, or an instance it handed a piece of its work with `task`
 or `delegate`. Such an agent is its caller's work, so a reminder of what the caller owes fires for
-the caller, at the caller's moments. A rule that watches what is written, or what a tool is asked or
-answers, holds for every agent its `agents:` names, those among them.
+the caller, at the caller's moments. `run-start` is the one moment such an agent has of its own: every
+run starts. A rule that watches what is written, or what a tool is asked or answers, holds for every
+agent its `agents:` names, those among them.
 
 The facts a rule can test are RPH's own and the host's; the host's Rules page lists them. A rule's
 text shows a fact by its name (its count), `names`, a group under `by` and the fields the fact
@@ -275,6 +306,12 @@ the judging model's prompt, the compaction prompt, the tools' answers (`tool-not
 of `guidance/.prompts/`. Each tool RPH offers is described by `.tools/<tool>.md`, and a family's guide
 by `.tools/<family>.md`, handed over once a session when a search finds the family.
 
+`.prompts/own-folder.md` (a lines part) words the line of an agent's opening that names its own
+folder: `own_folder`, with the folder as `{{path}}`. It is given, after the guides of the tools'
+families, to an agent whose host gives it a folder of its own (`Places.own`) and that holds a file
+tool, and to no other; a definition's own `own-folder.md` words it for that definition. Delete the
+line and no agent is told its folder.
+
 A host may ship parts RPH does not: `.prompts/tag-check.md` (a lines part) holds the simple turns a
 tag check plays on a connection, `ask:` being what each turn asks besides the reply contract.
 
@@ -284,6 +321,35 @@ tag check plays on a connection, `ask:` being what each turn asks besides the re
 empty (once per item of a list, `{{.}}` the item); `{{^name}}…{{/name}}` when it is absent or empty.
 Nothing else. A line that holds only a block's tag leaves no line. A part's own header fields are the
 outermost fields.
+
+### A definition's own wording (`.prompts/<definition>/<name>.md`, `.tools/<definition>/<name>.md`, `<rules>/<definition>/<name>.md`)
+
+A definition can have its own wording of any prompt part, tool description or rule: the same file,
+one folder down, in a folder named after the definition (`.tools/character/task.md` is how the
+`character` agent is told of `task`; `.prompts/character/tool-notices.md` the notices it meets). For
+that definition alone:
+
+- Its own file at any level stands over the general file at any level: your general rewrite of
+  `.tools/task.md` at the global level does not reach an agent whose definition has its own `task.md`
+  shipped. Among its own files, and among the general ones, the nearer level's stands.
+- Its own part of lines (`format: lines`) merges line by line over the general one: write only the
+  lines that differ, and every other line is the general file's. Its own template stands whole.
+- Its own rule stands in place of the rule of that name, for it alone: in its stack where the rule is
+  always on, and among the rules a run fires. It is for that definition whatever its `agents:` says.
+  Its own rule with no general rule of its name is a rule for that definition alone.
+- `stack.off` names it by kind, definition and name (`stack: { off: [tools/character/task] }`); one
+  switched off, or one that does not read whole, leaves the general file in force for it.
+- Every other agent reads the general file as before. A tool's name never changes, only its words.
+- An agent of that definition is given its own wording wherever its text is made: its opening (each
+  tool's description and each family's guide, the skills' index), its brief's frame and how what it
+  is handed is laid out, what a message to it is given again, the lines its runner sends (`tool-notices`'
+  `not_held`, `invalid`, `failed`, `unfinished`, `said` and the rest, `continue-after-rule`,
+  `continue-after-break`), and its tools as declared: a tool its definition has its own `.tools/`
+  file of is declared with that file's description and each argument's words from its `arguments:`,
+  RPH's tools and the host's alike. A lead's session keeps its tools as declared when it opened.
+  What a tool itself answers, and a lead's reply contract, are the run's general files.
+- `examples` is never a definition's folder: `<rules>/examples/` holds the examples, and an
+  `examples/` folder of the other kinds holds nothing that is read.
 
 ## Your own tools (`.tools/<name>.json`, `.tools/mcp.json`)
 

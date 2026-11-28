@@ -8,8 +8,19 @@ beside this page.
 
 A host imports only `rp-harness` (`createHarness` and the contract's types), `rp-harness/contract`,
 `rp-harness/helpers` (the settings list and its check, the owner-only list, `placeOf`, `runPattern`,
-`renderTemplate`, `templateOf`, `SHIPPED_GUIDANCE`, `keptLoreFile`), `rp-harness/hosts/folder`,
+`renderTemplate`, `templateOf`, `SHIPPED_GUIDANCE`, `keptLoreFile`, and the rule of a definition's
+own wording: `ownName`, `wordingOf`, `mergedLineSet`), `rp-harness/hosts/folder`,
 `rp-harness/testing/rig` and `rp-harness/testing/kit`.
+
+A host that reads guidance parts of its own (the answers of its tools, the layouts of its views) for
+an agent words them as RPH words the agent's own ([files.md](files.md), a definition's own
+wording) by these three, never by a rule of its own. It looks for the definition's own file under
+the name `ownName(definition, name)` (`.prompts/<definition>/<name>.md`) at any level, as it looks
+for the general file, each the nearest in force; `wordingOf(general, own)` says whether the agent is
+worded by the general file, by its own whole (a template, or a part of lines with no general part
+of lines), or by its own lines over the general ones, which `mergedLineSet` gives: each line its own
+file has, each other the general file's, the general lines first in their order. A line is filled
+with its own file's header.
 
 ## The contract and how it changes
 
@@ -25,7 +36,7 @@ the user and its session.
 
 | Port | Members | What it must do |
 |---|---|---|
-| `files` (`FilesPort`) | `layers`, `places`, `read`, `find`, `write` | The agents' file tree (§5): the levels farthest first (shipped, global, character, chat), each with its mount and its folders of each kind and its config file; the chat's places (notes, session, turn folders), and the folders an agent of the scope may write in (`writable`): the notes and the turn's own folders, and for a scope that names no turn (a job's run) its session's `scratch/` where the host gives it, which is where the pieces of a job's task share their notes (a host that gives no such place leaves them to work each alone; the kit takes either). Asked for an agent (`places(scope, agent)`), a host may give that agent a folder of its own that lasts (`own`, listed in `writable` too, which the agent's writes there must be taken in; the folder host gives `workspace/agents/<definition>/`), and may name the only folders of the chat's level that agent's file tools reach (`reads`): RPH's file tools then read, list, glob, search and write nothing else at the chat's level, while the other levels stay in reach. A host that gives neither works as before. Reads by line range with a hash; finds by list, glob or pattern, saying where it stopped; writes held to where each writer may write, every agent's write in a turn recorded against the turn so a swipe or delete puts it back. A scope that names only the user sees the shipped and global levels, and writes nothing but the global config by the owner's own press. `SHIPPED_GUIDANCE` is the shipped level. |
+| `files` (`FilesPort`) | `layers`, `places`, `read`, `find`, `write` | The agents' file tree (§5): the levels farthest first (shipped, global, character, chat), each with its mount and its folders of each kind and its config file; the chat's places (notes, session, turn folders), and the folders an agent of the scope may write in (`writable`): the notes and the turn's own folders, and for a scope that names no turn (a job's run) its session's `scratch/` where the host gives it, which is where the pieces of a job's task share their notes (a host that gives no such place leaves them to work each alone; the kit takes either). Asked for an agent (`places(scope, agent)`), a host may give that agent a folder of its own that lasts (`own`, listed in `writable` too, which the agent's writes there must be taken in; the folder host gives `workspace/agents/<definition>/`), which the agent's opening names where it holds a file tool (`.prompts/own-folder.md`), and may name the only folders of the chat's level that agent's file tools reach (`reads`): RPH's file tools then read, list, glob, search and write nothing else at the chat's level, while the other levels stay in reach. It may instead, or as well, name folders of the chat's level the agent's file tools do not reach (`unreached`, each ending in "/"): a folder another agent keeps private (RPE keeps a character's own folder from every agent but that character's), which no read, find, grep or write of the agent's reaches, and which a listing above it shows only as there, with nothing of what it holds; the rest of the chat's level, its root files among it, stays in reach. A refusal of one says the path is outside what the agent can see, and nothing of what is in it. A host still refuses a write there by its own rule (`writable`); `unreached` is what the agent's file tools do not try. A file RPH keeps for an agent in the turn's folder (a clipped answer's whole, a task's answers) is named to it only where its reach takes the file in; where it does not, the clipped line says how much was shown and left out and names nowhere, a task's receipts hold each piece's whole answer, and the file is kept either way. A host that gives none of them works as before. Reads by line range with a hash; finds by list, glob or pattern, saying where it stopped; writes held to where each writer may write, every agent's write in a turn recorded against the turn so a swipe or delete puts it back. A scope that names only the user sees the shipped and global levels, and writes nothing but the global config by the owner's own press. `SHIPPED_GUIDANCE` is the shipped level. |
 | `chat` (`ChatPort`) | `info`, `read`, `position`, `search` | The chat's active path: read by position, hidden messages marked and their text withheld unless the chat lets agents read them, summarized ones marked, and, where the host keeps a choice of whose messages are the story, those it leaves out marked `story: false` (messages and hits alike); searched by words. |
 | `lore` (`LorePort`) | `read`, `search`, `activated` | Entries of every source the chat is bound to, as the reading agent may know them; what activated for the turn's prompt. An entry may carry its `gist`, the line the host's own index keeps for it: `lore_read` gives it when an agent asks for an entry's gist, and says there is none where the host keeps none, and a lore entry's line in an agent's window names it. At each turn's start RPH reads the entries that activated as the lead reads them and keeps each one's text in the session's cache, in the file `keptLoreFile(id, text)` names; an entry whose text stands is not written again. An activated entry may say its text as the prompt carries it (`carried`), where the chat application's rendering differs from what an agent reads (a macro resolved, a secret worded otherwise): the lead's window finds the entry in the prompt by it, else by its text as read, and an entry found by neither is no thing of the window, so it cannot be let go. RPH never lets an entry go by itself: a turn starts with an entry let go only where the host names it in `TurnRequest.letGo`. |
 | `prompt` (`PromptPort`) | `layout`, `map`, `saveMap`, `saveLocated` | The raw layout of the prompt the chat application assembled for the turn, and where prompt maps are kept. RPH finds the slices itself. |
@@ -55,21 +66,61 @@ the user and its session.
 - `harness.turnLeft(scope)` when a turn leaves the path (a swipe, a delete, or a turn you dropped
   because it kept nothing); `harness.turnShown(scope)` when an earlier attempt is shown again.
 - `harness.talk(scope, agent, message, sink, signal)`, there only where you give the `durable` port:
-  the user's message to the agent `agent` names, outside any turn. `scope.session` is the thread,
-  an id you pick; its first message opens it as a talk session, which stays open. Each message is a
-  run of its own (`what: "talk"` in the live view, `run_started` with `run: "talk"`), with the
-  limits of a job's run, and the agent's answer and thinking stream to the sink as they are written
-  and end with `finish` or `error`. The thread keeps the agent's work in its database, so the next
-  message goes on from it, after a restart too. A message to a thread whose agent is at work goes
-  into that work at its next call, and the call settles once it is given; its answer is part of the
-  answer the running message's sink gets.
+  the user's message to the agent `agent` names, outside any turn (the Assistant). `scope.session`
+  is the thread, an id you pick; its first message opens it as a talk session, which stays open. A
+  thread of a chat (`{user, chat, session}`) reads every level of that chat; a thread of no chat
+  (`{user, session}`, for a world built before any chat exists) is the user's own, as a job of no
+  chat is: it reads the shipped and global levels, and its database is the one your port names for
+  `{user, session}`. Each message that finds the agent idle is a run of its own (`what: "talk"` in
+  the live view, `run_started` with `run: "talk"`), with the limits of a job's run, and the agent's
+  answer and thinking stream to the sink as they are written and end with `finish` or `error`. The
+  thread keeps the agent's work in its database, so the next message goes on from it, after a
+  restart too. A message to a thread whose agent is at work joins that work as `talk.whileBusy`
+  says (`steer`: at its next call; `follow-up`: once it would end), and the call settles once it is
+  stored; its answer is part of the answer the running message's sink gets. One the work ended
+  before taking becomes a run of its own, answered to its own sink. A run a restart cut off is ended
+  when the thread's database is next opened; the thread takes its next message.
+- `harness.talks`, there whenever `talk` is: the Assistant page's ways in.
+  - `list(user, {chat})` gives a page of the user's threads of that chat, or of no chat
+    (`chat: null`), newest opened first, `talk.page` of them unless `limit` says otherwise, from
+    `after`. Each `TalkView` says its agent, when it opened and was last at work, whether it is
+    closed, its first line, and `run` while a run of it goes on in this process. Follow that run in
+    `live`; you need no sink for it.
+  - `get(scope)` gives one thread.
+  - `read(scope, {before, limit})` gives a page of its entries, oldest first, the newest
+    `talk.entriesPage` of them unless `limit` says otherwise. The entries are: the user's messages,
+    one given while the agent worked marked `steer` or `followUp`, each where the work took it; the
+    agent's answers with their thinking, `error` where one failed or was stopped; and each tool call
+    with its arguments and its answer, `error` where it failed or was cut off. They are read from
+    the work the thread's database keeps, not from the session's lines, so every word the agent
+    thought and every argument is there.
+  - Every message the user sends is an entry, whatever its run does: it is stored in the thread
+    before its run starts. What the user said last that nothing of the agent's followed is marked
+    `unanswered` while no run of the thread goes on (it was stopped before its first call, or its run
+    failed or reached a limit first). The thread's next message's run takes it first, with it in
+    view. A run that ends without taking a message given while it worked (at a limit, or as it ended)
+    is followed by a run of its own for it, answered to that message's sink; a run that was stopped
+    or failed is not.
+  - `stop(scope)` stops the thread's run and waits for it to end. It needs no signal, so it works
+    after a restart too: it answers true where a run went on, or where a restart cut one off and
+    nothing has run in the thread since. A message sent while a stop is under way is not taken by
+    the run being stopped: it runs on its own once that run has ended.
+  - `close(scope)` closes the thread, its session too, as the owner's close does. It stays listed,
+    and its next message opens it again. A run going on goes on: the view says `closed` at once and
+    names the run until it ends, and the run's answer is the thread's last entry, as it would be
+    open. Stop it first where closing should end it.
+  - The agent the owner talks with may call the owner's members below (`OWNER_ONLY`) on his word in
+    a talk, through the tools you give it: that is his press.
 - The pages' ways in: `jobs`, `sessions`, `rules`, `live`, `usage` (a run's calls and tokens by agent
   and by operation, a day's spend of every agent, or `day(user, "jobs")` of the jobs alone),
-  `definitions`, `models`, `promptMap`, `external` (everything that waits to be switched on),
+  `definitions` (each definition, and `skills(scope)`: how each skill stands before each
+  definition's agents, its mode, what decides it and the rules that put it before them, for the
+  Agents page's grid), `models`, `promptMap`, `external` (everything that waits to be switched on),
   `parts`, `problems` (every problem RPH finds in the files it reads, a
   hooks file that does not parse among them), `rebuildRequest` (a kept call's messages, each naming
   the file of the turn's folder it points into). The members on `OWNER_ONLY` (from
-  `rp-harness/helpers`) are called only from the owner's own presses.
+  `rp-harness/helpers`) are called only from the owner's own presses, or by the agent the owner
+  talks with, on his word in a talk.
 - `harness.kept()`: what RPH keeps in memory now that can grow with play, each by its name in plain
   words (turns being answered, runs going on, session files held with their characters, the sessions'
   opening blocks and rule memories, live listeners and the items waiting for them, jobs), for a

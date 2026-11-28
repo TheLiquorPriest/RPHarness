@@ -4,7 +4,7 @@
 // compaction asked for, and each session as it stands now. Every change is told as it happens, to
 // the host's trace and the chat's live view (§13.1: RPH reports everything it does). Code never
 // closes a session for its size, and nothing here is a step of a turn.
-import type { CompactionView, FilesPort, JsonObject, Log, Scope, SessionsApi, SessionView, TraceEvent } from "../contract";
+import type { CompactionView, FilesPort, JsonObject, Log, Scope, SessionsApi, SessionView, StoreCopy, TraceEvent } from "../contract";
 import { joined } from "../agents/attachments";
 import type { HookAnswer } from "../external/hooks";
 import type { TemplatePart } from "../files/api";
@@ -86,6 +86,8 @@ export interface SessionsDeps {
   told(scope: Scope, change: SessionChange): void;
   /** His session-close hooks, with what the closing gives them (§5.4 "Hooks"). None: none runs. */
   closing?(scope: Scope, facts: JsonObject): Promise<HookAnswer>;
+  /** A copy of a root session's database, through the harness's seats (build 2). None: the host gives no place for databases, and no session has one. */
+  copyStore?(owner: { user: string; chat?: string; session: string }, to: string): Promise<StoreCopy>;
 }
 
 /** A compaction as the Sessions page shows it, from its entry. */
@@ -274,5 +276,7 @@ export function sessionsApi(book: SessionBook, d: SessionsDeps): SessionsApi {
         }
         return compactionsOf(file.log);
       }),
+
+    copyStore: async (owner, to) => (d.copyStore !== undefined ? d.copyStore(owner, to) : { copied: false, reason: "none" }),
   };
 }

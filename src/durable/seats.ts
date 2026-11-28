@@ -8,10 +8,13 @@
 // the same file shares its seat (a second open of it would be a second writer). A seat whose storage
 // failed is let go and closed at once, so the next hold opens the database again and what was held
 // meanwhile is written then. At a harness's close the seats it opened that nothing holds are closed.
-import { mkdirSync, realpathSync } from "node:fs";
+// A host's backup copies a database through its seat where one is open, and by opening the file for
+// the copy alone where none is, a seat asked for meanwhile waiting for that copy as for a close.
+import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import type { DurablePort, Log } from "../contract";
+import type { DurablePort, Log, StoreCopy } from "../contract";
 import { Seat, type SeatOptions } from "./seat";
+import { copyDatabase } from "./sqlite";
 
 /** What the seats are opened and kept by, as the latest holder read the settings (`durable.*`). */
 export interface SeatSettings {
@@ -54,7 +57,7 @@ interface Open {
 
 /** Every seat of the process, by its database's real path. */
 const OPEN = new Map<string, Open>();
-/** The closes under way, by the same path: a seat opens again only once its last close is done. */
+/** The closes under way, and the copies made of a file no seat holds, by the same path: a seat opens again only once the last is done. */
 const CLOSING = new Map<string, Promise<void>>();
 
 /** A database's path as the file system has it (its folder's real path, which a link or a letter's case cannot change), its folder made where there is none (a writer's only). */
@@ -104,11 +107,9 @@ export class Seats {
     const file = realFile(await this.#port.file(owner), !readOnly);
     this.#files.set(ownerKey(owner), file);
     this.#mine.add(file);
+    // Checked again after each wait, and the seat made at once after the last check, so no copy or close begins between.
+    while (OPEN.get(file) === undefined && CLOSING.has(file)) await CLOSING.get(file);
     let open = OPEN.get(file);
-    if (open === undefined) {
-      await CLOSING.get(file);
-      open = OPEN.get(file);
-    }
     if (open === undefined) {
       const opening: Open = { seat: Promise.resolve(undefined as never), holds: 0, timer: undefined };
       opening.seat = this.#open({
@@ -185,6 +186,43 @@ export class Seats {
     let size = 0;
     for (const file of this.#mine) if (OPEN.has(file)) size += 1;
     return size;
+  }
+
+  /**
+   * A consistent copy of the root session's database, written whole to `to` (`SessionsApi.copyStore`):
+   * through its seat where one is open in this process, between two of its commits; by opening the
+   * file for the copy alone where none is; none where the session has no database, and none is made.
+   */
+  async copy(owner: SeatOwner, to: string): Promise<StoreCopy> {
+    const file = realFile(await this.#port.file(owner), false);
+    for (;;) {
+      if (OPEN.has(file)) {
+        const held = await this.hold(owner, this.latest);
+        try {
+          await held.seat.copyInto(to);
+        } finally {
+          held.release();
+        }
+        return { copied: true, bytes: statSync(to).size };
+      }
+      const closing = CLOSING.get(file);
+      if (closing === undefined) break;
+      await closing;
+    }
+    if (!existsSync(file)) return { copied: false, reason: "none" };
+    // Nothing holds it: opened for the copy alone, a seat asked for meanwhile waiting for it. SQLite's work is the process's own, so the copy is made after this turn of the event loop and everything waits for it, as for any read of the store.
+    const copying = Promise.resolve().then(() => copyDatabase(file, to));
+    const done = copying.then(
+      () => undefined,
+      () => undefined,
+    );
+    CLOSING.set(file, done);
+    try {
+      await copying;
+    } finally {
+      if (CLOSING.get(file) === done) CLOSING.delete(file);
+    }
+    return { copied: true, bytes: statSync(to).size };
   }
 
   /** The harness is closing: every seat it opened or held that nothing holds now is closed, and waited for. */

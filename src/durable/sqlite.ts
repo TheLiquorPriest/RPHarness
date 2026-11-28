@@ -164,6 +164,23 @@ export class BunSqliteDatabase extends Executor implements SqliteDatabase {
     });
   }
 
+  /**
+   * A copy of the database as its last commit left it, written whole to `to` (`VACUUM INTO`: a plain
+   * database, in rollback mode, with no `-wal` beside it), in this connection's line: after the
+   * transaction under way, before the next, so no commit is torn and none waits longer than the copy.
+   * A reader's lets the copy write its file, and changes nothing of its own.
+   */
+  copyInto(to: string): Promise<void> {
+    return this.#line.run(() => {
+      if (this.#queryOnly) this.db.exec("PRAGMA query_only = 0");
+      try {
+        this.db.run("VACUUM INTO ?", [to]);
+      } finally {
+        if (this.#queryOnly) this.db.exec("PRAGMA query_only = 1");
+      }
+    });
+  }
+
   close(): Promise<void> {
     return this.#line.run(() => {
       if (this.#closed) return;
@@ -176,6 +193,30 @@ export class BunSqliteDatabase extends Executor implements SqliteDatabase {
         this.db.close();
       }
     });
+  }
+}
+
+/**
+ * A copy of the database at `path`, which nothing of this process holds, written whole to `to` as
+ * `copyInto` writes one: the file is opened for the copy alone, held alone while it is read (one
+ * another process holds is refused with `SeatHeld`), and closed. Nothing of it is made or changed,
+ * but that SQLite folds what a crash left in its `-wal` into it, as every open of it would.
+ */
+export function copyDatabase(path: string, to: string): void {
+  const db = new Database(path, { readwrite: true, create: false });
+  try {
+    db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
+    db.exec("PRAGMA busy_timeout = 0");
+    try {
+      db.exec("PRAGMA locking_mode = EXCLUSIVE");
+      db.exec("BEGIN EXCLUSIVE");
+      db.exec("COMMIT");
+    } catch (error) {
+      throw isBusy(error) ? new SeatHeld(path) : error;
+    }
+    db.run("VACUUM INTO ?", [to]);
+  } finally {
+    db.close();
   }
 }
 

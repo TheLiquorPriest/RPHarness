@@ -21,7 +21,7 @@ import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import type { TeamLoops } from "../agents/team";
 import type { LoopMaker } from "../loop/types";
 import { DurableLoop } from "./loop";
-import { openBunSqlite } from "./sqlite";
+import { type BunSqliteDatabase, openBunSqlite } from "./sqlite";
 import { keptLoop } from "./kept";
 import { CUT_RESULTS, entriesOf, INPUT, type Item, natural, placedOf, QUEUED, rebuilt, START, unplaced, VIEW } from "./view";
 
@@ -141,11 +141,14 @@ export class Seat {
   /** Each message given at work by its stored id, so a record names those it holds. */
   readonly #given = new WeakMap<object, string>();
   readonly #report: (report: Report) => void;
+  /** The database's own connection, which a copy of it is made through. */
+  readonly #db: BunSqliteDatabase;
 
-  private constructor(harness: Harness, registry: Registry, report: (report: Report) => void) {
+  private constructor(harness: Harness, registry: Registry, report: (report: Report) => void, db: BunSqliteDatabase) {
     this.harness = harness;
     this.#registry = registry;
     this.#report = report;
+    this.#db = db;
   }
 
   /**
@@ -204,7 +207,7 @@ export class Seat {
       },
       context,
     );
-    const seat = new Seat(harness, registry, options.report);
+    const seat = new Seat(harness, registry, options.report, db);
     holder.stream = (streamOptions) => seat.#stream(streamOptions);
     seat.#install();
     if (options.readOnly !== true) await seat.#settle(options.takenUp, options.ended);
@@ -389,6 +392,11 @@ export class Seat {
     void this.#conversation(conversation)
       .then((handle) => handle.abort(context))
       .catch(() => undefined);
+  }
+
+  /** A copy of its database as its last commit left it, written whole to `to`, between two of its commits (`BunSqliteDatabase.copyInto`). */
+  copyInto(to: string): Promise<void> {
+    return this.#db.copyInto(to);
   }
 
   async close(): Promise<void> {

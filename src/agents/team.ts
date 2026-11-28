@@ -509,13 +509,14 @@ export class Team implements TeamWork {
     const per = d.job !== undefined ? "job" : "turn";
     const profile = call.agent ?? ctx.agent.definition;
     if (level > depth) return this.#limited(ctx, { limit: "depth", per, max: depth, value: level }, words("depth", { agent: profile, max: depth, value: level }));
-    const [definition, places] = await Promise.all([d.guidance.definition(ctx.agent.definition), d.env.files.places(d.trace.scope)]);
+    const [definition, places, mine] = await Promise.all([d.guidance.definition(ctx.agent.definition), d.env.files.places(d.trace.scope), d.env.files.places(d.trace.scope, ctx.agent)]);
     const folder = places.turn ?? places.session;
     const parent: ParentCall = { agent: ctx.agent.id, run: ctx.run, call: ctx.callId };
     // The notes file the pieces share (`together`): in the turn's `scratch/`, or where the run has no
-    // turn (a job's), in its session's, as far as the host lets its agents write there; where it gives
-    // no such place, the pieces work each alone, and the answer says so.
-    const scratch = [...(places.turn !== undefined ? [`${places.turn}scratch/`] : []), `${places.session}scratch/`].find((at) => places.writable.includes(at));
+    // turn (a job's), in its session's, as far as the host lets the calling agent write there and its
+    // file tools reach it (an agent whose host narrows its reach to its own folder has neither); where
+    // it gives no such place, the pieces work each alone, and the answer says so.
+    const scratch = [...(places.turn !== undefined ? [`${places.turn}scratch/`] : []), `${places.session}scratch/`].find((at) => mine.writable.includes(at) && keptReaches(mine, at));
     const notes = call.together === true && scratch !== undefined ? `${scratch}task-${fileName(ctx.callId)}-notes.md` : undefined;
     const alone = call.together === true && scratch === undefined;
     // Why each piece is not started is decided before anything more is awaited, and each that is

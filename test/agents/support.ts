@@ -12,7 +12,7 @@ import { onTestFinished } from "bun:test";
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import type { AgentRef, ApprovalsPort, AttachMoment, AttachmentRef, ConsentGrant, Environment, JsonValue, Log, Scope, StorePort, ToolResult, TurnEvents } from "../../src/contract";
+import type { AgentRef, ApprovalsPort, AttachMoment, AttachmentRef, ConsentGrant, Environment, FilesPort, JsonValue, Log, Scope, StorePort, ToolResult, TurnEvents } from "../../src/contract";
 import { agentMessage, AGENT_TOOLS, askAuthor, delegate, task, Team, type TeamDeps } from "../../src/agents";
 import { createFacts, loadGuidance } from "../../src/files";
 import type { AgentDefinition, PromptPart } from "../../src/files/api";
@@ -81,6 +81,8 @@ export interface StageOptions {
   compaction?: TeamDeps["compaction"];
   /** How the host's store is reached: a test can hold a write back. */
   store?: (inner: StorePort) => StorePort;
+  /** How the agents' files are reached: a test can narrow what an agent's places give. */
+  filesPort?: (inner: FilesPort) => FilesPort;
   /** The seat the turn's agents run on (build 2): the lead on the session's conversation, what its calls start on conversations its calls own. None: in memory. */
   seat?: Seat;
 }
@@ -231,7 +233,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
     },
   };
   const trace = new TraceRecorder();
-  const env: Environment = { ...host, store: options.store?.(host.store) ?? host.store, events, trace, ...(options.approvals !== undefined ? { approvals: options.approvals } : {}) };
+  const env: Environment = { ...host, files: options.filesPort?.(host.files) ?? host.files, store: options.store?.(host.store) ?? host.store, events, trace, ...(options.approvals !== undefined ? { approvals: options.approvals } : {}) };
   const models = Object.fromEntries(Object.entries(options.models).map(([name, answers]) => [name, scriptedModel(answers, { clock, id: name, contextWindow: 64_000, maxTokens: 4_000 })]));
   const source = scriptedSource(models, USER);
   const hub = new LiveHub();

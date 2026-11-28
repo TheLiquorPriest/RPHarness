@@ -255,6 +255,39 @@ test("pieces that work together share one notes file, named in each brief, with 
   for (const brief of briefs) expect(brief).toContain("## What every part of this work is told\n\nThe storm reaches the rock tonight.\n\n## Your task");
 });
 
+test("a caller whose host narrows its reach to its own folder shares no notes file and is named no file of the turn's: its pieces work each alone, and each receipt holds its piece's whole answer", async () => {
+  const s = (open = await stage({
+    files: { ".agents/lead.md": LEAD },
+    // Every agent's file tools reach its own folder alone at the chat's level, and it writes nowhere else.
+    filesPort: (inner) => ({
+      ...inner,
+      places: async (scope, agent) => {
+        const places = await inner.places(scope, agent);
+        if (agent === undefined) return places;
+        const mine = places.own !== undefined ? [places.own] : [];
+        return { ...places, reads: mine, writable: mine };
+      },
+    }),
+    models: {
+      "lead-model": routed(4, (request) => {
+        if (first(request).includes("## Your task")) return says("Noted.");
+        if (request.messages.some((message) => message.role === "toolResult")) return says("Both noted.");
+        return call("task", { shared: "The storm reaches the rock tonight.", together: true, pieces: [{ brief: "Watch the sea." }, { brief: "Watch the sky." }] }, "t-1");
+      }),
+    },
+  }));
+
+  await (await s.play("Watch.")).done;
+
+  const briefs = s.models["lead-model"]!.requests.map(first).filter((text) => text.includes("## Your task"));
+  expect(briefs).toHaveLength(2);
+  for (const brief of briefs) expect(brief).not.toContain("keep their notes in");
+  const answer = textOf(s.trace.of("tool_ended").find((record) => record.event.callId === "t-1")!.event.result);
+  expect(answer).toContain("No notes file was shared");
+  expect(answer).not.toContain("cache/task/");
+  expect(answer.split("Noted.")).toHaveLength(3);
+});
+
 test("a fork asked to play someone, where its caller plays nobody, is answered with why and not started: a fork is its caller at work on a piece", async () => {
   const s = (open = await stage({
     files: { ".agents/lead.md": LEAD },

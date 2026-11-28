@@ -12,7 +12,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { AgentMessage, AgentOptions, AgentTool } from "@earendil-works/pi-agent-core";
-import type { Api, AssistantMessageEventStream, Message, Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, AssistantMessageEventStream, Message, Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
+import type { Cursor, TaskId } from "@earendil-works/pi-durable";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { createModels, createProvider } from "@earendil-works/pi-ai/models";
 import { configure, createRegistry, defineDocFamily, defineExtension, defineTask, defineTool, GenerationTask, Harness, hook, hookTask, LiveDoc, ProviderDoc, ToolTask, type AfterToolsDecision, type AgentChange, type AnyTask, type Conversation, type ConversationId, type EntryRecord, type JsonObject, type Registry, type Report, type ToolExecutionApi, type ToolExecutionResult, type ToolRegistration } from "@earendil-works/pi-durable";
@@ -22,7 +23,7 @@ import type { LoopMaker } from "../loop/types";
 import { DurableLoop } from "./loop";
 import { openBunSqlite } from "./sqlite";
 import { keptLoop } from "./kept";
-import { entriesOf, INPUT, type Item, natural, placedOf, QUEUED, rebuilt, START, unplaced, VIEW } from "./view";
+import { CUT_RESULTS, entriesOf, INPUT, type Item, natural, placedOf, QUEUED, rebuilt, START, unplaced, VIEW } from "./view";
 
 /** What a seat is opened with: the database's path and the user's settings for pi durable's own pacing and limits. */
 export interface SeatOptions {
@@ -36,6 +37,23 @@ export interface SeatOptions {
   persistWithinMs: number;
   /** The page size a database made now is given (`durable.pageBytes`); none: SQLite's own. One that is there keeps its own. */
   pageBytes?: number;
+  /** SQLite's `synchronous` (`durable.synchronous`); none: `normal`. */
+  synchronous?: "normal" | "full";
+  /** How long a statement waits on a lock (`durable.busyTimeoutMs`); none: no limit. */
+  busyTimeoutMs?: number;
+  /** The WAL's pages before SQLite folds it into the file (`durable.checkpointPages`); none: only at close. */
+  checkpointPages?: number;
+  /** Opened to read alone: nothing is made, written, taken up or stopped. */
+  readOnly?: boolean;
+  /**
+   * Whether a run a restart cut off is left for its owner to take up, by the kind of the task that
+   * owns its conversation (`rph.job` for a job's first agent; none for a turn's or a talk's). Every
+   * other run the open finds under way is ended at once, before anything else runs: nothing will
+   * take it up. None: every such run is ended. The harness keeps a job's where `durable.resumeJobs` is on.
+   */
+  takenUp?(owner: string | undefined): boolean;
+  /** Told of each run the open ended so: its conversation and the kind of the task that owns it (none for a turn's or a talk's). */
+  ended?(conversation: ConversationId, owner: string | undefined): void;
   /** Failures pi durable reports that fail no call of RPH's: a hook that threw, a task that faulted, the storage failing. */
   report(report: Report): void;
 }
@@ -130,9 +148,22 @@ export class Seat {
     this.#report = report;
   }
 
-  /** Opens the root session's database, made where there is none. Nothing runs until an agent's work asks for it (`run`). */
+  /**
+   * Opens the root session's database, made where there is none, held alone while it is open
+   * (`SeatHeld` where another process has it). Before anything runs, every run a restart cut off
+   * that nothing will take up is ended (`SeatOptions.takenUp`, `ended`). Nothing else runs until
+   * an agent's work asks for it (`run`).
+   */
   static async open(options: SeatOptions): Promise<Seat> {
-    const storage = await SqliteStorage.open(openBunSqlite(options.file, options.pageBytes));
+    const storage = await SqliteStorage.open(
+      openBunSqlite(options.file, {
+        synchronous: options.synchronous ?? "normal",
+        ...(options.pageBytes !== undefined ? { pageBytes: options.pageBytes } : {}),
+        ...(options.busyTimeoutMs !== undefined ? { busyTimeoutMs: options.busyTimeoutMs } : {}),
+        ...(options.checkpointPages !== undefined ? { checkpointPages: options.checkpointPages } : {}),
+        ...(options.readOnly === true ? { readOnly: true } : {}),
+      }),
+    );
     const registry = createRegistry();
     const holder: { stream?: (options: SimpleStreamOptions | undefined) => AssistantMessageEventStream } = {};
     const models = createModels();
@@ -143,8 +174,8 @@ export class Seat {
         auth: { apiKey: { name: "RPH", resolve: async () => ({ auth: {} }) } },
         models: [SEAT_MODEL],
         api: {
-          stream: (_model, _context, streamOptions) => holder.stream?.(streamOptions) ?? ended(),
-          streamSimple: (_model, _context, streamOptions) => holder.stream?.(streamOptions) ?? ended(),
+          stream: (_model, _context, streamOptions) => holder.stream?.(streamOptions) ?? unclaimed(),
+          streamSimple: (_model, _context, streamOptions) => holder.stream?.(streamOptions) ?? unclaimed(),
         },
       }),
     );
@@ -168,13 +199,44 @@ export class Seat {
           if (conversation.parent === undefined && conversation.owner === undefined) await configure(tx, conversation.id, agent);
         },
         onReport: (report) => options.report(report),
+        ...(options.readOnly === true ? { readOnly: true } : {}),
       },
       context,
     );
     const seat = new Seat(harness, registry, options.report);
     holder.stream = (streamOptions) => seat.#stream(streamOptions);
     seat.#install();
+    if (options.readOnly !== true) await seat.#settle(options.takenUp, options.ended);
     return seat;
+  }
+
+  /**
+   * The runs a restart cut off that nothing will take up, ended before anything else runs: each
+   * whose owner `takenUp` does not keep (a turn's, a talk's, a sub-agent's, a kept agent's, a job's
+   * left to nobody) is aborted, and waited for, so the next work on its conversation begins from a
+   * run that ended.
+   */
+  async #settle(takenUp: SeatOptions["takenUp"], ended: SeatOptions["ended"]): Promise<void> {
+    const generations = (await this.harness.inspect(context)).tasks.filter((task) => task.record.kind === "pi.generation");
+    if (generations.length === 0) return;
+    const owners = new Map<ConversationId, TaskId>();
+    let cursor: Cursor | undefined;
+    for (;;) {
+      const page = await this.harness.commit((tx) => tx.scanConversations({}, 500, cursor), context);
+      for (const record of page.items) if (record.owner !== undefined) owners.set(record.id, record.owner.taskId);
+      if (page.next === undefined) break;
+      cursor = page.next;
+    }
+    const aborted: TaskId[] = [];
+    for (const generation of generations) {
+      const owner = owners.get(generation.record.conversationId);
+      const kind = owner !== undefined ? (await this.harness.getTask(owner, context))?.kind : undefined;
+      if (takenUp?.(kind) === true) continue;
+      await this.harness.abortTask(generation.record.id, context);
+      aborted.push(generation.record.id);
+      ended?.(generation.record.conversationId, kind);
+    }
+    await Promise.all(aborted.map((id) => this.harness.waitForTask(id, context)));
   }
 
   /** The conversation of an RPH key (a session's, an agent's), ownerless, made with the key's first use. */
@@ -186,6 +248,11 @@ export class Seat {
       await tx.doc(KEYS, key, made.id);
     }, context);
     return made.id;
+  }
+
+  /** The conversation of an RPH key where one was made; none, and nothing made, where none was. */
+  async find(key: string): Promise<ConversationId | undefined> {
+    return (await this.harness.snapshot(KEYS, key, context))?.id as ConversationId | undefined;
   }
 
   /**
@@ -223,6 +290,13 @@ export class Seat {
     }
     const initial = [...view];
     return (options: AgentOptions, tools: readonly AgentTool<any>[], unfinished: (tool: string) => string | undefined) => {
+      // A call pi durable ended itself as cut off (a crash, a stop, a run ended at an open) is answered in the runner's words for that, never in pi durable's.
+      for (const message of view) {
+        if (message.role !== "toolResult" || !CUT_RESULTS.has(message)) continue;
+        const text = unfinished(message.toolName);
+        message.content = text !== undefined && text !== "" ? [{ type: "text", text }] : [];
+        message.isError = true;
+      }
       const loop = new DurableLoop(this, conversation, options, tools, view, unfinished, queued);
       this.#loops.set(conversation, loop);
       this.#records.set(loop, record);
@@ -487,13 +561,14 @@ export class Seat {
     );
   }
 
-  /** The tool of one name: its call runs in the loop of the conversation that made it. */
+  /** The tool of one name: its call runs in the loop of the conversation that made it. pi durable bounds no output of it: what the model reads of a result is RPH's to bound (`results.clipChars`). */
   #tool(name: string): ToolRegistration {
     return defineTool({
       name,
       description: "",
       parameters: { type: "object" },
       replay: "unsafe",
+      outputLimits: { maxBytes: Number.POSITIVE_INFINITY, maxLines: Number.POSITIVE_INFINITY },
       execute: async (_args, api, callContext): Promise<ToolExecutionResult> => {
         const loop = this.#loops.get(api.conversationId);
         if (loop === undefined) return { output: [], isError: true };
@@ -507,7 +582,7 @@ export class Seat {
   #stream(options: SimpleStreamOptions | undefined): AssistantMessageEventStream {
     const session = options?.sessionId;
     for (const loop of this.#loops.values()) if (loop.provider === session) return loop.stream(options);
-    return ended();
+    return unclaimed();
   }
 }
 
@@ -532,9 +607,14 @@ function json(value: { items: Item[]; placed: string[]; fresh?: true }): JsonObj
   return parsed;
 }
 
-/** A request no loop makes: it ends at once, with nothing. */
-function ended(): AssistantMessageEventStream {
+/**
+ * A request no loop makes (its work was ended at the open, or no agent of this process works on its
+ * conversation): it ends at once, failed, so pi durable ends the run rather than waiting on it.
+ */
+function unclaimed(): AssistantMessageEventStream {
   const out = createAssistantMessageEventStream();
-  out.end();
+  const message: AssistantMessage = { role: "assistant", content: [], api: SEAT_MODEL.api, provider: SEAT_MODEL.provider, model: SEAT_MODEL.id, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "error", errorMessage: "No agent of this process works on this conversation.", timestamp: Date.now() };
+  out.push({ type: "error", reason: "error", error: message });
+  out.end(message);
   return out;
 }

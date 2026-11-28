@@ -50,14 +50,46 @@ function isItems(value: unknown): value is Item[] {
   return Array.isArray(value);
 }
 
+/** The codes of pi durable's own ends of a call cut off before its tool finished (a crash, a stop, a run ended at an open). */
+const CUT_CODES: Record<string, true> = { interrupted: true, restart_limit: true, aborted: true, abandoned: true };
+
+/**
+ * The results pi durable wrote itself for a call cut off before its tool finished: no words of a
+ * tool's, none of RPH's yet. The loop answers them in the runner's words for a call cut off.
+ */
+export const CUT_RESULTS = new WeakSet<object>();
+
+/**
+ * A tool result as RPH's agent reads it: what pi durable added after the tool's own content (its
+ * rendered diagnostics, `<harness>…</harness>`) left out, so no word of pi durable's reaches a model;
+ * one pi durable ended itself as cut off is marked for the loop's words (`CUT_RESULTS`).
+ */
+function resultOf(entry: EntryRecord): ToolResultMessage | undefined {
+  const message = entry.model?.[0];
+  if (message?.role !== "toolResult") return undefined;
+  const data = entry.data;
+  const diagnostics = typeof data === "object" && data !== null && !Array.isArray(data) && Array.isArray((data as { diagnostics?: unknown }).diagnostics) ? ((data as { diagnostics: { code?: unknown }[] }).diagnostics) : [];
+  if (diagnostics.length === 0) return message;
+  const last = message.content.at(-1);
+  const own = last?.type === "text" && last.text.startsWith("<harness>\n") && last.text.endsWith("\n</harness>") ? message.content.slice(0, -1) : message.content;
+  const read: ToolResultMessage = { ...message, content: own };
+  if (diagnostics.some((diagnostic) => typeof diagnostic.code === "string" && CUT_CODES[diagnostic.code] === true)) CUT_RESULTS.add(read);
+  return read;
+}
+
+/** An entry's message at its place, as RPH's agent reads it. */
+function messageOf(entry: EntryRecord, i: number): Message | undefined {
+  return entry.kind === "pi.tool-result" && i === 0 ? resultOf(entry) : entry.model?.[i];
+}
+
 /** The entries' messages in their natural order, each with its place: answers that ended whole, each call's result after its answer in the order of its calls. */
 export function natural(entries: readonly EntryRecord[]): { message: Message; item: { e: number; i: number } }[] {
   const out: { message: Message; item: { e: number; i: number } }[] = [];
   const results = new Map<string, { message: ToolResultMessage; item: { e: number; i: number } }>();
   for (const entry of entries) {
     if (entry.kind !== "pi.tool-result") continue;
-    const message = entry.model?.[0];
-    if (message?.role === "toolResult") results.set(message.toolCallId, { message, item: { e: entry.id, i: 0 } });
+    const message = resultOf(entry);
+    if (message !== undefined) results.set(message.toolCallId, { message, item: { e: entry.id, i: 0 } });
   }
   for (const entry of entries) {
     const model = entry.model ?? [];
@@ -117,7 +149,8 @@ export function rebuilt(entries: readonly EntryRecord[]): AgentMessage[] {
   for (const item of items) {
     if ("m" in item) work.push(item.m);
     else {
-      const message = byId.get(item.e)?.model?.[item.i];
+      const entry = byId.get(item.e);
+      const message = entry !== undefined ? messageOf(entry, item.i) : undefined;
       if (message !== undefined) work.push(message);
     }
   }

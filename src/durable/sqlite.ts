@@ -13,10 +13,35 @@ import { existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { SqliteDatabase, SqliteExecutor, SqliteValue } from "@earendil-works/pi-durable/storage/sqlite";
 
-/** How many pages the WAL grows to before SQLite folds it into the file, as chord's own adapter has it. */
-const WAL_CHECKPOINT_PAGES = 1_000;
-/** How long a statement waits for a lock another connection holds, as chord's own adapter has it. */
-const BUSY_TIMEOUT_MS = 5_000;
+/** How a database is opened: SQLite's own pacing and safety, as the user's `durable` settings give them. */
+export interface SqliteOptions {
+  /** The page size a database made now is given; none: SQLite's own. One that is there keeps its own. */
+  pageBytes?: number;
+  /** `synchronous`: `normal` may lose the last commits to a power loss or a crash of the machine (never to one of the process); `full` syncs each commit, slower. */
+  synchronous: "normal" | "full";
+  /** How long a statement waits for a lock another connection holds; none: no limit. */
+  busyTimeoutMs?: number;
+  /** How many pages the WAL grows to before SQLite folds it into the file; none: only at close. */
+  checkpointPages?: number;
+  /** Opened to read alone: nothing is made, written or locked against a writer. */
+  readOnly?: boolean;
+}
+
+/**
+ * A database another process has open (`code` `seat_held`): one process writes a root session's
+ * database at a time, and a second is refused at once rather than taking the first one's work.
+ */
+export class SeatHeld extends Error {
+  readonly code = "seat_held";
+  constructor(readonly path: string) {
+    super(`Another process has this session's database open, so it cannot be opened here as well: ${path}. Close the other process (an RPH running on the same folder) and try again.`);
+  }
+}
+
+function isBusy(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return code === "SQLITE_BUSY" || code === "SQLITE_LOCKED" || (error instanceof Error && /database is locked|SQLITE_BUSY/i.test(error.message));
+}
 
 /** Runs operations in call order: one waits for every operation before it, an asynchronous one until it settles. */
 class Line {
@@ -146,17 +171,43 @@ class BunSqliteDatabase extends Executor implements SqliteDatabase {
   }
 }
 
-/** Opens (and makes, with its folder) the database at `path`, as pi durable's storage takes one; one made now has pages of `pageBytes`, where given. */
-export function openBunSqlite(path: string, pageBytes?: number): SqliteDatabase {
+/**
+ * Opens (and makes, with its folder) the database at `path`, as pi durable's storage takes one; one
+ * made now has pages of `pageBytes`, where given. It is held alone for as long as it is open
+ * (`locking_mode = EXCLUSIVE`, taken at once): a second process's open is refused with `SeatHeld`.
+ * Opened `readOnly`, nothing is made or written, and one another process holds is refused the same.
+ */
+export function openBunSqlite(path: string, options: SqliteOptions): SqliteDatabase {
+  if (options.readOnly === true) {
+    const db = new Database(path, { readonly: true });
+    db.exec("PRAGMA busy_timeout = 0");
+    try {
+      db.query("SELECT count(*) FROM sqlite_master").get();
+    } catch (error) {
+      db.close();
+      throw isBusy(error) ? new SeatHeld(path) : error;
+    }
+    return new BunSqliteDatabase(db);
+  }
   mkdirSync(dirname(path), { recursive: true });
   const made = !existsSync(path);
   const db = new Database(path, { create: true });
-  if (made && pageBytes !== undefined) db.exec(`PRAGMA page_size = ${Math.trunc(pageBytes)}`);
+  if (made && options.pageBytes !== undefined) db.exec(`PRAGMA page_size = ${Math.trunc(options.pageBytes)}`);
   // SQLite removes `-wal` and `-shm` itself at the last clean close, once it holds the file alone; a crash leaves them, for the next open to recover from.
   db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
-  db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
-  db.exec("PRAGMA journal_mode = WAL");
-  db.exec("PRAGMA synchronous = NORMAL");
-  db.exec(`PRAGMA wal_autocheckpoint = ${WAL_CHECKPOINT_PAGES}`);
+  // Held alone from the first statement that takes the lock until it closes; asked once, at once, so a second process is told now.
+  db.exec("PRAGMA busy_timeout = 0");
+  try {
+    db.exec("PRAGMA locking_mode = EXCLUSIVE");
+    db.exec("PRAGMA journal_mode = WAL");
+    db.exec("BEGIN EXCLUSIVE");
+    db.exec("COMMIT");
+  } catch (error) {
+    db.close();
+    throw isBusy(error) ? new SeatHeld(path) : error;
+  }
+  db.exec(`PRAGMA busy_timeout = ${options.busyTimeoutMs ?? 2_147_483_647}`);
+  db.exec(`PRAGMA synchronous = ${options.synchronous === "full" ? "FULL" : "NORMAL"}`);
+  db.exec(`PRAGMA wal_autocheckpoint = ${options.checkpointPages ?? 0}`);
   return new BunSqliteDatabase(db);
 }

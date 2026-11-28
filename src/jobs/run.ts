@@ -83,15 +83,16 @@ export interface JobAsk {
    */
   goOn?: { used: Usage; more?: JobLimits; line?: string };
   /**
-   * A run of a talk, not of a job (§13.4, build 2): the user's message to the agent `call.agent`
-   * names, its thread `scope.session`. Its agent has no brief; it works on `loop`, its thread's
-   * conversation, which keeps its work from one message to the next, and its work begins with the
-   * message; with none, with what was given to the agent while it last worked and no request took.
-   * `memory`: what the thread's rules remembered after its last message, each message counting as a
-   * turn of the thread, so `repeat: once per session` and `after N turns` hold across its messages.
-   * It is no job: no job's hooks run for it, and its agents' writes are no job's.
+   * A run of a talk, not of a job (§13.4, build 2): its thread `scope.session`, with the agent
+   * `call.agent` names. Its agent has no brief; it works on `loop`, its thread's conversation, which
+   * keeps its work from one message to the next, and its work begins with what the thread was given
+   * and no run took: the user's message, stored there before the run (`Seat.give`), and any given
+   * at work that an earlier run ended before taking. `memory`: what the thread's rules remembered
+   * after its last run, each run counting as a turn of the thread, so `repeat: once per session` and
+   * `after N turns` hold across its messages. It is no job: no job's hooks run for it, and its
+   * agents' writes are no job's.
    */
-  talk?: { loop: LoopMaker; message?: string; memory?: RuleMemory };
+  talk?: { loop: LoopMaker; memory?: RuleMemory };
   /**
    * A job a restart cut off, found live in its root session's database (build 2): its agent's work
    * goes on there as it stood, the call the restart cut off answered as cut off, and its run counts
@@ -490,9 +491,9 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
       };
       // Its brief is its runner's fixed context (`Team.first`), which every request carries after its opening block.
       // A job that goes on starts from its own work as its session kept it, then the line it goes on under; one whose session cannot be read starts from that line alone.
-      // One a restart cut off goes on where its database keeps its work, as it stood. A talk's agent goes on in its thread's conversation, from the user's message.
+      // One a restart cut off goes on where its database keeps its work, as it stood. A talk's agent goes on in its thread's conversation, from what it was given there.
       const resumed = seated?.resumed === true;
-      let messages: AgentMessage[] = ask.talk?.message !== undefined ? [userMessage(ask.talk.message, env.clock.now())] : [];
+      let messages: AgentMessage[] = [];
       if (ask.goOn !== undefined && !resumed) {
         try {
           messages = await core.book.with(sessionScope(scope, scope.session), (file) => keptWork(file.log, scope.turn ?? ask.id, first.model, (tool) => texts.unfinished?.({ tool })));

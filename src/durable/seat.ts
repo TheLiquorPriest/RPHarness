@@ -270,17 +270,17 @@ export class Seat {
   async loop(conversation: ConversationId, start: { fresh: true; view?: AgentMessage[] } | { fresh: false }): Promise<LoopMaker> {
     let view: AgentMessage[];
     let record: Record;
-    let queued: { message: AgentMessage; as: Joins }[] = [];
+    let queued: AgentMessage[] = [];
     if (start.fresh) {
       view = [...(start.view ?? [])];
       record = { at: 0, base: [], scanned: 0, placed: [] };
     } else {
       const entries = await entriesOf(await this.#conversation(conversation), context);
       view = rebuilt(entries);
-      // What was given to it while it worked and went into no request: placed again at its next.
+      // What was given to it and went into no request (a message given at work, a message whose run never took it): placed first at its next run.
       const waiting = unplaced(entries);
       for (const { id, message } of waiting) this.#given.set(message, id);
-      queued = waiting.map(({ message, as }) => ({ message, as }));
+      queued = waiting.map(({ message }) => message);
       const last = entries.findLast((entry) => entry.kind === VIEW);
       // What it rebuilt is found where it was read: the record's items as they stood, the entries after it by their places.
       const items = itemsOf(last);
@@ -340,9 +340,41 @@ export class Seat {
     await this.#queued.get(conversation);
   }
 
-  /** Whether the conversation's loop was given something while it worked that no request took: its work ended first, and a run of its own is owed it. */
-  waiting(conversation: ConversationId): boolean {
-    return this.#loops.get(conversation)?.waiting === true;
+  /**
+   * Stores a message for the conversation's agent that begins a run of its own (a talk's message),
+   * as a message given to it is stored (`rph.queued`, `as: "message"`), before any run of it: a
+   * stop, a failure or a crash before a run takes it leaves it in the conversation, untaken, and
+   * the next run of it takes it first (`unplaced`). Settles once it is stored.
+   */
+  async give(conversation: ConversationId, message: AgentMessage): Promise<void> {
+    const before = this.#queued.get(conversation) ?? Promise.resolve();
+    const stored = before.then(async () => {
+      const handle = await this.#conversation(conversation);
+      const entry = await handle.submit({ type: "write", entry: { kind: QUEUED, data: JSON.parse(JSON.stringify({ id: crypto.randomUUID(), message, as: "message" })) as JsonObject } }, context);
+      await entry.status(context);
+    });
+    this.#queued.set(
+      conversation,
+      stored.catch(() => undefined),
+    );
+    await stored;
+  }
+
+  /**
+   * Whether the conversation's agent owes an answer: it holds a message given to it that no run took,
+   * or a message in its work that no answer came after (a run halted at a limit before the request
+   * that would have carried it, or failed first; an answer that ended in a failure or was cut off is
+   * none).
+   */
+  async owed(conversation: ConversationId): Promise<boolean> {
+    await this.#queued.get(conversation);
+    const entries = await entriesOf(await this.#conversation(conversation), context);
+    if (unplaced(entries).length > 0) return true;
+    for (const message of rebuilt(entries).toReversed()) {
+      if (message.role === "assistant" && (message.stopReason === "error" || message.stopReason === "aborted")) continue;
+      return message.role === "user";
+    }
+    return false;
   }
 
   /** The conversations of the seat with a run under way: what a reopen finds cut off, which their agents' loops go on with (`WorkInput.resume`). */
@@ -426,8 +458,8 @@ export class Seat {
     await this.harness.close(context);
   }
 
-  /** One run of a loop's conversation: `messages` written first, then a run on its context, or the run a reopen found under way, waited for. */
-  async run(loop: DurableLoop, messages: AgentMessage[] | undefined): Promise<void> {
+  /** One run of a loop's conversation: `messages` written first, then a run on its context, or the run a reopen found under way, waited for. `given`: the run begins from messages given to it beforehand (`rph.queued`, data its context does not hold). */
+  async run(loop: DurableLoop, messages: AgentMessage[] | undefined, given = false): Promise<void> {
     await this.#ready.get(loop);
     this.#endedAtOpen.delete(loop.conversation);
     const handle = await this.#conversation(loop.conversation);
@@ -446,8 +478,8 @@ export class Seat {
       }
     }
     const last = loop.state.messages.at(-1);
-    // pi durable answers a context that ends in a user message or results; an agent whose whole input is its fixed context has none of its own yet.
-    if (last === undefined || last.role === "assistant") await handle.submit({ type: "write", entry: { kind: START, model: [{ role: "user", content: [], timestamp: Date.now() }] } }, context);
+    // pi durable answers a context that ends in a user message or results; an agent whose whole input is its fixed context has none of its own yet, and one that begins from what it was given has none in its context.
+    if (last === undefined || last.role === "assistant" || (given && written.length === 0)) await handle.submit({ type: "write", entry: { kind: START, model: [{ role: "user", content: [], timestamp: Date.now() }] } }, context);
     const submitted = await handle.submit({ type: "continue" }, context);
     await submitted.wait(context);
     await handle.waitForIdle(context);

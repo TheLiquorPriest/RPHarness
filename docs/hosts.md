@@ -78,15 +78,26 @@ the user and its session.
   - `get(scope)` gives one thread.
   - `read(scope, {before, limit})` gives a page of its entries, oldest first, the newest
     `talk.entriesPage` of them unless `limit` says otherwise. The entries are: the user's messages,
-    one given while the agent worked marked `steer` or `followUp`; the agent's answers with their
-    thinking, `error` where one failed or was stopped; and each tool call with its arguments and its
-    answer, `error` where it failed or was cut off. They are read from the work the thread's database
-    keeps, not from the session's lines, so every word the agent thought and every argument is there.
+    one given while the agent worked marked `steer` or `followUp`, each where the work took it; the
+    agent's answers with their thinking, `error` where one failed or was stopped; and each tool call
+    with its arguments and its answer, `error` where it failed or was cut off. They are read from
+    the work the thread's database keeps, not from the session's lines, so every word the agent
+    thought and every argument is there.
+  - Every message the user sends is an entry, whatever its run does: it is stored in the thread
+    before its run starts. What the user said last that nothing of the agent's followed is marked
+    `unanswered` while no run of the thread goes on (it was stopped before its first call, or its run
+    failed or reached a limit first). The thread's next message's run takes it first, with it in
+    view. A run that ends without taking a message given while it worked (at a limit, or as it ended)
+    is followed by a run of its own for it, answered to that message's sink; a run that was stopped
+    or failed is not.
   - `stop(scope)` stops the thread's run and waits for it to end. It needs no signal, so it works
     after a restart too: it answers true where a run went on, or where a restart cut one off and
-    nothing has run in the thread since.
+    nothing has run in the thread since. A message sent while a stop is under way is not taken by
+    the run being stopped: it runs on its own once that run has ended.
   - `close(scope)` closes the thread, its session too, as the owner's close does. It stays listed,
-    and its next message opens it again.
+    and its next message opens it again. A run going on goes on: the view says `closed` at once and
+    names the run until it ends, and the run's answer is the thread's last entry, as it would be
+    open. Stop it first where closing should end it.
   - The agent the owner talks with may call the owner's members below (`OWNER_ONLY`) on his word in
     a talk, through the tools you give it: that is his press.
 - The pages' ways in: `jobs`, `sessions`, `rules`, `live`, `usage` (a run's calls and tokens by agent

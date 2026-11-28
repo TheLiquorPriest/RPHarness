@@ -23,7 +23,7 @@
 import type { AgentRef, JsonObject, JsonValue, ReplySink, RunScope, TalkEntry, TalksApi, TalkView, Usage, UserScope } from "../contract";
 import type { Seat } from "../durable/seat";
 import type { Seats } from "../durable/seats";
-import { CUT_RESULTS, entriesOf, INPUT, QUEUED, resultOf } from "../durable/view";
+import { CUT_RESULTS, entriesOf, INPUT, QUEUED, resultOf, VIEW } from "../durable/view";
 import { loadGuidance } from "../files";
 import { type JobCore, prepareJob } from "../jobs/run";
 import type { AgentOutcome } from "../loop";
@@ -31,6 +31,7 @@ import type { RuleMemory } from "../files/api";
 import type { Joins } from "../loop/types";
 import { closingOf } from "../sessions/api";
 import { readSettings } from "./settings";
+import { userMessage } from "./prompt";
 import { chatSegment, idOfSegment, keySegment } from "../keys";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { EntryRecord } from "@earendil-works/pi-durable";
@@ -206,10 +207,6 @@ export class Talks {
     const { env } = core;
     await this.#d.starting(scope.user);
     const guidance = loadGuidance(env.files, scope);
-    if ((await guidance.definition(agent)) === undefined) {
-      sink.error({ code: "no-definition", agent });
-      return;
-    }
     const settings = await readSettings(guidance, env, scope);
     const held = await seats.hold({ user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session }, settings.durable);
     try {
@@ -217,12 +214,17 @@ export class Talks {
       // Its agent's one conversation in the thread, its work as the conversation keeps it.
       const conversation = await seat.conversation(talkKey(agent));
       thread.stored = () => seat.queued(conversation);
-      // The message, then, for as long as the work ended before taking what was given to it meanwhile, a run for that, answered where the newest of it was given.
-      let next: { message?: string; sink: ReplySink } | undefined = { message, sink };
-      while (next !== undefined && !thread.stop.signal.aborted) {
-        const ran = await this.#once(scope, agent, next.message, next.sink, thread, seat, conversation, made);
-        await seat.queued(conversation);
-        next = ran && seat.waiting(conversation) ? { sink: thread.late ?? next.sink } : undefined;
+      // The message is the thread's before anything runs: a stop, a failure or a crash before a run takes it leaves it there, read as unanswered, and the thread's next run takes it first.
+      await seat.give(conversation, userMessage(message, env.clock.now()));
+      if ((await guidance.definition(agent)) === undefined) {
+        sink.error({ code: "no-definition", agent });
+        return;
+      }
+      // A run takes what the thread was given and no run took, this message first; then, for as long as one that got to work ends owing an answer (it ended, at its end or at a limit, before taking what was given to it meanwhile), another, answered where the newest of that was given. A run stopped, or failed, is not followed: what it left unanswered is read so, and the next message's run takes it.
+      let answer: ReplySink | undefined = sink;
+      while (answer !== undefined && !thread.stop.signal.aborted) {
+        const worked = await this.#once(scope, agent, answer, thread, seat, conversation, made);
+        answer = worked && !thread.stop.signal.aborted && (await seat.owed(conversation)) ? (thread.late ?? answer) : undefined;
         thread.late = undefined;
       }
     } finally {
@@ -230,15 +232,15 @@ export class Talks {
     }
   }
 
-  /** One run of the thread; whether it ran. */
-  async #once(scope: RunScope, agent: string, message: string | undefined, sink: ReplySink, thread: Thread, seat: Seat, conversation: Awaited<ReturnType<Seat["conversation"]>>, made: () => void): Promise<boolean> {
+  /** One run of the thread, from what it was given that no run took; whether it got to work (made a call) and ended neither stopped nor failed. */
+  async #once(scope: RunScope, agent: string, sink: ReplySink, thread: Thread, seat: Seat, conversation: Awaited<ReturnType<Seat["conversation"]>>, made: () => void): Promise<boolean> {
     const { core } = this.#d;
     const loop = await seat.loop(conversation, { fresh: false });
     const id = core.ids();
     // Its rules go on from what they remembered after the thread's last message, this message one more turn of it.
     const kept = (await this.#record(scope))?.rules as unknown as RuleMemory | undefined;
     const memory: RuleMemory = kept !== undefined ? { ...kept, turns: kept.turns + 1 } : { turns: 1, fired: {}, held: [] };
-    const prepared = await prepareJob(core, { id, scope, call: { agent, brief: "", attach: [] }, spend: await core.usage.spend(scope.user), talk: { loop, memory, ...(message !== undefined ? { message } : {}) } });
+    const prepared = await prepareJob(core, { id, scope, call: { agent, brief: "", attach: [] }, spend: await core.usage.spend(scope.user), talk: { loop, memory } });
     if (!("run" in prepared)) {
       const said = "content" in prepared ? prepared.content.map((part) => (part.type === "text" ? part.text : "")).join("") : prepared.blocked.reason;
       sink.error({ code: "failed", detail: said });
@@ -270,9 +272,11 @@ export class Talks {
       thinking = { call };
       sink.thinking({ agent: lead, text, first });
     });
+    let worked = false;
     try {
       const end = await prepared.run(thread.stop.signal, { text: () => undefined, spent: () => undefined, wrote: () => undefined });
       told(sink, lead, end.outcome, end.usage);
+      worked = end.usage.calls > 0 && end.outcome.status !== "failed" && end.outcome.status !== "stopped";
     } finally {
       thread.tell = undefined;
       thread.run = undefined;
@@ -284,7 +288,7 @@ export class Talks {
         });
       }
     }
-    return true;
+    return worked;
   }
 
   /** The thread as a page lists it, from its record and what goes on in it now. */
@@ -342,7 +346,7 @@ export class Talks {
           if (id === undefined) continue;
           const conversation = await held.seat.harness.conversation(id, BACKGROUND_CONTEXT);
           if (conversation === undefined) continue;
-          entries.push(...talkEntries(await entriesOf(conversation, BACKGROUND_CONTEXT), agent, record.agents.length > 1));
+          entries.push(...talkEntries(await entriesOf(conversation, BACKGROUND_CONTEXT), agent, record.agents.length > 1, this.#threads.has(threadKey(scope))));
         }
       } finally {
         held.release();
@@ -422,23 +426,29 @@ function timeOf(message: { timestamp?: unknown }): number {
 
 /**
  * A thread's entries from its agent's conversation, in the order of its work: the user's messages
- * (its input, and each given at work, as it joined), each answer whole with its thinking, and each
- * tool call with its answer, which pi durable's own words are left out of. A message given at work
- * is stored the moment it is given, which may be before the input of the run it joined is written
- * (it came while that run opened): it is read after that input, before the next answer, where the
- * work took it. `named`: the ids carry the agent, where a thread has more than one.
+ * (each stored before its run, and each given at work, as it joined), each answer whole with its
+ * thinking, and each tool call with its answer, which pi durable's own words are left out of. A
+ * message given is stored the moment it is given, which may be well before the work takes it (while
+ * a run opens, or while an answer is written): it is read where the work took it, at the record of
+ * the work that first holds it, which comes before the request that carries it; one no run took yet
+ * is read where it was given. What the user said last that nothing of the agent's followed is marked
+ * `unanswered` while the thread has no run going (it was stopped before its run's first call, or the
+ * run failed or reached a limit first); the thread's next run takes it, with it in view. `named`:
+ * the ids carry the agent, where a thread has more than one.
  */
-export function talkEntries(records: readonly EntryRecord[], agent: string, named: boolean): TalkEntry[] {
+export function talkEntries(records: readonly EntryRecord[], agent: string, named: boolean, going: boolean): TalkEntry[] {
   const ref: AgentRef = { id: agent, definition: agent };
   const idOf = (entry: EntryRecord, i: number): string => `${named ? `${agent}:` : ""}${entry.id}.${i}`;
   const out: TalkEntry[] = [];
   const calls = new Map<string, Extract<TalkEntry, { kind: "tool" }>>();
-  // Messages given at work, read once the work's next answer comes (or the read ends).
-  let given: TalkEntry[] = [];
-  const flush = (): void => {
-    out.push(...given);
-    given = [];
-  };
+  // Each message given, by its id, and the record of the work that first took it.
+  const given = new Map<string, TalkEntry>();
+  const takenAt = new Map<string, number>();
+  for (const entry of records) {
+    const data = entry.data;
+    if (entry.kind !== VIEW || typeof data !== "object" || data === null || Array.isArray(data) || !Array.isArray(data["placed"])) continue;
+    for (const id of data["placed"]) if (typeof id === "string" && !takenAt.has(id)) takenAt.set(id, entry.id);
+  }
   for (const entry of records) {
     if (entry.kind === INPUT) {
       (entry.model ?? []).forEach((message, i) => {
@@ -446,12 +456,24 @@ export function talkEntries(records: readonly EntryRecord[], agent: string, name
       });
     } else if (entry.kind === QUEUED) {
       const data = entry.data;
-      if (typeof data !== "object" || data === null || Array.isArray(data)) continue;
+      if (typeof data !== "object" || data === null || Array.isArray(data) || typeof data["id"] !== "string") continue;
       const message = data["message"] as unknown as AgentMessage | undefined;
       if (typeof message !== "object" || message === null || !("role" in message) || message.role !== "user") continue;
-      given.push({ id: idOf(entry, 0), at: timeOf(message), kind: "user", text: textOf(message.content), ...(data["as"] === "follow-up" ? { followUp: true as const } : { steer: true as const }) });
+      const as = data["as"];
+      const taken = takenAt.has(data["id"]);
+      const read: TalkEntry = { id: idOf(entry, 0), at: timeOf(message), kind: "user", text: textOf(message.content), ...(as === "follow-up" ? { followUp: true as const } : as === "message" ? {} : { steer: true as const }) };
+      // Taken: read where the work took it. Not (yet): where it was given.
+      if (taken) given.set(data["id"], read);
+      else out.push(read);
+    } else if (entry.kind === VIEW) {
+      const data = entry.data;
+      const placed = typeof data === "object" && data !== null && !Array.isArray(data) && Array.isArray(data["placed"]) ? data["placed"] : [];
+      for (const id of placed) {
+        if (typeof id !== "string" || takenAt.get(id) !== entry.id) continue;
+        const read = given.get(id);
+        if (read !== undefined) out.push(read);
+      }
     } else if (entry.kind === "pi.assistant") {
-      flush();
       const message = entry.model?.[0];
       if (message?.role !== "assistant") continue;
       const text = message.content.map((part) => (part.type === "text" ? part.text : "")).join("");
@@ -472,7 +494,14 @@ export function talkEntries(records: readonly EntryRecord[], agent: string, name
       if (result.isError || CUT_RESULTS.has(result)) call.error = true;
     }
   }
-  flush();
+  // What the user said last that nothing of the agent's followed, with no run going: no run answered it.
+  if (!going) {
+    for (let at = out.length - 1; at >= 0; at -= 1) {
+      const entry = out[at]!;
+      if (entry.kind !== "user") break;
+      out[at] = { ...entry, unanswered: true };
+    }
+  }
   return out;
 }
 

@@ -58,15 +58,15 @@ export class DurableLoop implements AgentLoop {
   /** The runner's words for a call cut off before it finished. */
   readonly #unfinished: (tool: string) => string | undefined;
 
-  constructor(seat: Seat, conversation: ConversationId, options: AgentOptions, tools: readonly AgentTool<any>[], view: AgentMessage[], unfinished: (tool: string) => string | undefined, queued: readonly { message: AgentMessage; as: Joins }[] = []) {
+  constructor(seat: Seat, conversation: ConversationId, options: AgentOptions, tools: readonly AgentTool<any>[], view: AgentMessage[], unfinished: (tool: string) => string | undefined, queued: readonly AgentMessage[] = []) {
     this.#seat = seat;
     this.conversation = conversation;
     this.#o = options;
     this.#tools = [...tools];
     this.#messages = view;
     this.#unfinished = unfinished;
-    // What was given to it while it worked and went into no request before this loop was made: it goes in first at its next run, in the order given, whether it was a steer or a follow-up, since the work it was given to has ended.
-    this.#left.push(...queued.map(({ message }) => message));
+    // What was given to it and went into no request before this loop was made (a message given at work, a talk's message whose run never took it): it goes in first at its next run, in the order given, since the work it was given to has ended.
+    this.#left.push(...queued);
     const initial = options.initialState ?? {};
     if (initial.model === undefined) throw new Error("A seat's loop needs its agent's model.");
     this.#model = initial.model;
@@ -190,11 +190,6 @@ export class DurableLoop implements AgentLoop {
     this.#seat.queue(this, message, "follow-up");
   }
 
-  /** Whether something given to it went into no request: its work ended before taking it. */
-  get waiting(): boolean {
-    return this.#steering.length > 0 || this.#followUps.length > 0 || this.#left.length > 0;
-  }
-
   abort(): void {
     this.#aborted = true;
     this.#call?.abort();
@@ -206,9 +201,10 @@ export class DurableLoop implements AgentLoop {
     this.#aborted = false;
     this.#added = [];
     this.#emit({ type: "agent_start" });
+    let given = 0;
     if (messages !== undefined) {
       // What was given to it before this loop was made and went into no request goes first, in the order it was given. What is given after (a steer or a follow-up while this run opens) follows what the run starts with: at its next request, or once it would end.
-      this.#place(this.#left);
+      given = this.#place(this.#left).length;
       for (const message of messages) {
         this.#emit({ type: "message_start", message });
         this.#emit({ type: "message_end", message });
@@ -217,7 +213,7 @@ export class DurableLoop implements AgentLoop {
       }
     }
     try {
-      await this.#seat.run(this, messages);
+      await this.#seat.run(this, messages, given > 0);
     } finally {
       this.#streaming = false;
       this.#emit({ type: "agent_end", messages: this.#added });

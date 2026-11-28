@@ -36,7 +36,9 @@ function turn(id: string, extra: Partial<TurnRequest> = {}): TurnRequest {
 }
 
 test("a continue goes on from the turn it continues: that turn's work stays carried by the continue and by the turn after it, and the closing it made still holds", async () => {
+  // The session file is read off its `.jsonl`: the session in memory and its file, as before build 2.
   const s = (open = await stage({
+    durable: false,
     answers: [
       said("<intent>Intent one.</intent><reply>Reply one.</reply>"),
       said("<intent>Intent two.</intent><reply>Reply two.</reply>"),

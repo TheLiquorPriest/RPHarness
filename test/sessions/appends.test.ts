@@ -32,7 +32,9 @@ test("the lines a turn makes while an append is under way reach the file togethe
       return inner.write(scope, path, change, by);
     },
   });
+  // The appends to the session's `.jsonl` file are held: the session in memory and its file, as before build 2.
   const s = (open = await stage({
+    durable: false,
     filesPort,
     files: { [TIDE]: "High water at nine.\n" },
     answers: [

@@ -30,7 +30,9 @@ test("appends refused from the one holding the compacted entry to the end of tha
       return inner.write(scope, path, change, by);
     },
   });
+  // The host refuses the session's `.jsonl` file: the session in memory and its file, as before build 2.
   const s = (open = await stage({
+    durable: false,
     filesPort,
     config: "compaction:\n  keepTurns: 2\n",
     answers: [played(1), played(2), played(3), said("Fixture summary: the tide was checked."), played(4), played(5), played(6)],

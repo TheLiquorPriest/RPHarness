@@ -155,7 +155,7 @@ export interface StageOptions {
   switches?: SwitchesPort;
   /** What the host calls each agent; without it, an agent is named by its definition's name. */
   names?: NamesPort;
-  /** The host gives each root session a database, so the turn's agents run on pi durable (build 2). Absent: as `RPH_TEST_DURABLE=1` says, else in memory. */
+  /** The host gives each root session a database, so the turn's agents run on pi durable (build 2). Absent: so, unless `RPH_TEST_DURABLE=0` runs every stage in memory, each session its `.jsonl` file. */
   durable?: boolean;
 }
 
@@ -243,8 +243,8 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
   const clock = new FakeClock();
   const logged: Stage["logged"] = [];
   const order: string[] = [];
-  const durable = options.durable ?? process.env.RPH_TEST_DURABLE === "1";
-  const host = await createFolderHost({ dir, user: USER, clock, log: recordingLog(logged), tools: handlers, ...(durable ? { durable: true as const } : {}) });
+  const durable = options.durable ?? process.env.RPH_TEST_DURABLE !== "0";
+  const host = await createFolderHost({ dir, user: USER, clock, log: recordingLog(logged), tools: handlers, durable });
   hosted(host);
   const told: Stage["told"] = [];
   const recorded = (inner: TurnEvents): TurnEvents => {

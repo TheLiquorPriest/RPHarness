@@ -259,7 +259,9 @@ describe("the bound on one answer", () => {
   const OFF = Array.from({ length: 2_000 }, (_, at) => `Fixture: square ${at + 1} is off the map.`);
 
   test("a tool's reports count with its text: what the model reads, what the session file keeps and what the next turn carries stay within the setting, and the line says how much was left out and where the whole answer is", async () => {
+    // What the session file keeps is read off its `.jsonl`: the session in memory and its file, as before build 2.
     const s = (open = await stage({
+      durable: false,
       drafted: true,
       config: "results:\n  clipChars: 200\n",
       tools: { world_apply: { tier: "read", description: "Fixture: paints a floor.", run: async () => ({ content: [{ type: "text", text: DONE }], reports: OFF }) } },

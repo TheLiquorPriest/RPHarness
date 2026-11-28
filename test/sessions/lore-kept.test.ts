@@ -54,7 +54,9 @@ function answerTo(request: { messages: readonly Message[] }, id: string): string
 
 test("two turns of one session with the same two entries: the first keeps each in the session's cache, the second writes nothing new; a changed text writes one file; the briefing lists what the cache keeps that the turn's prompt does not hold, with its size", async () => {
   const writes: string[] = [];
+  // The session file is read off its `.jsonl`: the session in memory and its file, as before build 2.
   const s = (open = await stage({
+    durable: false,
     answers: [answered(1), answered(2), answered(3), answered(4)],
     filesPort: (inner) => ({
       layers: (scope) => inner.layers(scope),

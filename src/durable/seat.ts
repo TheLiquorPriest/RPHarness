@@ -477,6 +477,8 @@ export class Seat {
                 const ended = loop.cutOff(call.id);
                 return { output: ended.message.content, isError: true };
               }
+              // pi durable's own answer stands; the calls after it go on.
+              loop.passed(call.id);
               return undefined;
             },
           }),

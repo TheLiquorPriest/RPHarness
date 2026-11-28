@@ -84,14 +84,14 @@ export async function layFolderSeed(seed: KitSeed, place: string): Promise<void>
   await put(join(place, "host", "tools.json"), json(KIT_MANIFEST));
 }
 
-/** Makes a folder host over `place`, laying the seed there first when the place is empty; `durable`, with a place for each root session's database. */
-export async function makeFolderHost(seed: KitSeed, place: string, durable?: true): Promise<FolderHost> {
+/** Makes a folder host over `place`, laying the seed there first when the place is empty; with a place for each root session's database unless `durable` is `false` (as `RPH_TEST_DURABLE=0` says, where it is not given). */
+export async function makeFolderHost(seed: KitSeed, place: string, durable: boolean = process.env.RPH_TEST_DURABLE !== "0"): Promise<FolderHost> {
   const laid = await access(join(place, "files")).then(
     () => true,
     () => false,
   );
   if (!laid) await layFolderSeed(seed, place);
-  return createFolderHost({ dir: place, user: seed.scope.user, tools: KIT_HANDLERS, ...(durable !== undefined ? { durable } : {}) });
+  return createFolderHost({ dir: place, user: seed.scope.user, tools: KIT_HANDLERS, durable });
 }
 
 /** The kit's factory for the folder host, which gives a place for each root session's database. */

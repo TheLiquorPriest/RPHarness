@@ -75,8 +75,8 @@ export interface FolderHostOptions {
   clock?: Clock;
   /** Lines of `host/log.jsonl` when absent. */
   log?: Log;
-  /** Runs the harness's agents on pi durable (build 2): each root session's database is `sessions/<session>/rph.sqlite` in its chat's folder, or in the user's jobs folder for a job of no chat. Absent: every agent runs in memory, as before. */
-  durable?: true;
+  /** Runs the harness's agents on pi durable (build 2), as it does unless this is `false`: each root session's database is `sessions/<session>/rph.sqlite` in its chat's folder, or in the user's jobs folder for a job of no chat. `false`: every agent runs in memory and every session is its `.jsonl` file, as before build 2. */
+  durable?: boolean;
 }
 
 export interface FolderHost extends Environment {
@@ -121,8 +121,8 @@ export async function createFolderHost(options: FolderHostOptions): Promise<Fold
     events: folderEvents(site, clock, fileSerial),
     clock,
     log,
-    // Each root session's database in its own folder (build 2), where the host is made to run its agents on pi durable.
-    ...(options.durable === true
+    // Each root session's database in its own folder (build 2), unless the host is made to run its agents in memory.
+    ...(options.durable !== false
       ? {
           durable: {
             async file(owner: { user: string; chat?: string; session: string }) {

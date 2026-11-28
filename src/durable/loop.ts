@@ -40,6 +40,8 @@ export class DurableLoop implements AgentLoop {
   readonly #followUps: AgentMessage[] = [];
   readonly #pending = new Set<string>();
   readonly #round = new Map<string, Ended>();
+  /** Each call of the answer under way: when its steps before its tool are done, and when it has ended (`#turn`). */
+  readonly #gates = new Map<string, { started: PromiseWithResolvers<void>; ended: PromiseWithResolvers<void> }>();
   #messages: AgentMessage[];
   #model: Model<Api>;
   #thinkingLevel: ThinkingLevel;
@@ -115,7 +117,43 @@ export class DurableLoop implements AgentLoop {
     const message: ToolResultMessage = { role: "toolResult", toolCallId: callId, toolName: tool, content: text !== undefined && text !== "" ? [{ type: "text", text }] : [], isError: true, timestamp: Date.now() };
     const ended = { message, terminate: false };
     this.#round.set(callId, ended);
+    this.passed(callId);
     return ended;
+  }
+
+  /**
+   * The calls of one answer run as pi-agent-core runs them: each one's steps before its tool (its
+   * arguments, the runner's hook) one call after another in the answer's order, the tools themselves
+   * at once, and a tool that must run alone (`executionMode: "sequential"`) only once the call
+   * before it has ended, and before the call after it begins. A call waits here for its turn.
+   */
+  async #turn(message: AssistantMessage, call: ToolCall): Promise<void> {
+    const calls = message.content.filter((part): part is ToolCall => part.type === "toolCall");
+    const before = calls[calls.indexOf(call) - 1];
+    if (before === undefined) return;
+    const gate = this.#gate(before.id);
+    await gate.started.promise;
+    if (this.#alone(call.name) || this.#alone(before.name)) await gate.ended.promise;
+  }
+
+  #alone(tool: string): boolean {
+    return this.#tools.find((one) => one.name === tool)?.executionMode === "sequential";
+  }
+
+  #gate(callId: string): { started: PromiseWithResolvers<void>; ended: PromiseWithResolvers<void> } {
+    let gate = this.#gates.get(callId);
+    if (gate === undefined) {
+      gate = { started: Promise.withResolvers<void>(), ended: Promise.withResolvers<void>() };
+      this.#gates.set(callId, gate);
+    }
+    return gate;
+  }
+
+  /** A call is done with, however it ended (its tool, pi durable's own answer, a crash): the calls after it go on. */
+  passed(callId: string): void {
+    const gate = this.#gate(callId);
+    gate.started.resolve();
+    gate.ended.resolve();
   }
 
   subscribe(listener: (event: AgentEvent) => void): () => void {
@@ -294,20 +332,34 @@ export class DurableLoop implements AgentLoop {
       return { message, terminate: false };
     }
     const { message: assistantMessage, call } = found;
+    await this.#turn(assistantMessage, call);
     this.#emit({ type: "tool_execution_start", toolCallId: call.id, toolName: call.name, args: call.arguments });
     this.#pending.add(call.id);
-    const outcome = await runToolCall(call, {
-      tools: this.#tools,
-      assistantMessage,
-      context: { messages: this.#messages, tools: this.#tools },
-      ...(this.#o.beforeToolCall !== undefined ? { beforeToolCall: this.#o.beforeToolCall } : {}),
-      ...(this.#o.afterToolCall !== undefined ? { afterToolCall: this.#o.afterToolCall } : {}),
-      ...(signal !== undefined ? { signal } : {}),
-      onUpdate: (partialResult) => this.#emit({ type: "tool_execution_update", toolCallId: call.id, toolName: call.name, args: call.arguments, partialResult }),
-    });
+    const before = this.#o.beforeToolCall;
+    let outcome: Awaited<ReturnType<typeof runToolCall>>;
+    try {
+      outcome = await runToolCall(call, {
+        tools: this.#tools,
+        assistantMessage,
+        context: { messages: this.#messages, tools: this.#tools },
+        // Its steps before the tool are done once the runner's hook lets it run: the next call's begin then. One it holds back ends first.
+        beforeToolCall: async (...args) => {
+          const held = await before?.(...args);
+          if (held?.block !== true) this.#gate(call.id).started.resolve();
+          return held;
+        },
+        ...(this.#o.afterToolCall !== undefined ? { afterToolCall: this.#o.afterToolCall } : {}),
+        ...(signal !== undefined ? { signal } : {}),
+        onUpdate: (partialResult) => this.#emit({ type: "tool_execution_update", toolCallId: call.id, toolName: call.name, args: call.arguments, partialResult }),
+      });
+    } catch (error) {
+      this.passed(call.id);
+      throw error;
+    }
     this.#pending.delete(call.id);
     const result: AgentToolResult<any> = outcome.result;
     this.#emit({ type: "tool_execution_end", toolCallId: call.id, toolName: call.name, result, isError: outcome.isError, ...(outcome.durationMs !== undefined ? { durationMs: outcome.durationMs } : {}) });
+    this.passed(call.id);
     // The result message is made after its end is heard: the runner may change what the model reads of it there.
     const message: ToolResultMessage = {
       role: "toolResult",

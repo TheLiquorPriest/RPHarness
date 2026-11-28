@@ -210,7 +210,7 @@ export function folderFiles(site: Site, serial: Serial): FilesPort {
   function refusal(scope: RunScope | UserScope, path: string, reason: Refused["reason"], writer: Writer | OwnerWrite | undefined): Refused {
     const run = runOf(scope);
     if (run === undefined || writer === "owner") return { status: "refused", path, reason, writable: [] };
-    const places = folderPlaces(run);
+    const places = folderPlaces(run, writer === undefined || writer === "harness" ? undefined : writer);
     return { status: "refused", path, reason, writable: writer === undefined ? places.writable : writableFor(places, writer) };
   }
 
@@ -294,9 +294,9 @@ export function folderFiles(site: Site, serial: Serial): FilesPort {
       return folderLayers();
     },
 
-    async places(scope) {
+    async places(scope, agent) {
       site.check(scope);
-      return folderPlaces(scope);
+      return folderPlaces(scope, agent);
     },
 
     async read(scope, path, range): Promise<FileRead> {
@@ -329,7 +329,7 @@ export function folderFiles(site: Site, serial: Serial): FilesPort {
       // With no chat in view, what is found is a level every chat shares, no one's to write through the port; save a job's own notes and session folder.
       const run = runOf(scope);
       if (run === undefined || (run.chat === undefined && lookup.at.level !== "chat")) return refusal(scope, lookup.at.path, "mounted", by);
-      const reason = refusalFor(lookup.at, writableFor(folderPlaces(run), by));
+      const reason = refusalFor(lookup.at, writableFor(folderPlaces(run, by === "harness" ? undefined : by), by));
       if (reason !== undefined) return refusal(scope, lookup.at.path, reason, by);
       return serial.run(lookup.at.disk, async () => {
         // Found again in this file's turn, so a write that waited sees what the one before it left.

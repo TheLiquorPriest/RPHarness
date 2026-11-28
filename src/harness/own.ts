@@ -59,6 +59,8 @@ export interface OwnToolsDeps {
   windows?: Windows;
   /** Whether the turn's lead keeps an activated lore entry whole in its window (series 1.2's plan, its section 6.2): `prompt` gives one it let go as its line. None: every entry is given whole. */
   loreKept?: (id: string) => boolean | undefined;
+  /** The chat's earlier sessions a database keeps (build 2), which `archive_search` searches with the files; none: every session is its file. */
+  keptSessions?: NonNullable<BaseToolsDeps["keptSessions"]>;
 }
 
 export function ownTools(d: OwnToolsDeps): OwnTool[] {
@@ -82,7 +84,7 @@ export function ownTools(d: OwnToolsDeps): OwnTool[] {
     agentDrop(d.team, texts.get("agent_drop")),
     jobStart(d.jobs, texts.get(JOB_START), settings.jobs.perRun, d.team),
     ...jobTools(d.jobs, texts, settings.perCall),
-    ...baseTools({ env, guidance, texts, ids: () => d.ids(), gapHits: settings.gapHits, perCall: settings.perCall, sizes, ...(env.web !== undefined ? { web: env.web } : {}), ...(d.keepLore !== undefined ? { keepLore: d.keepLore } : {}) }),
+    ...baseTools({ env, guidance, texts, ids: () => d.ids(), gapHits: settings.gapHits, perCall: settings.perCall, sizes, ...(env.web !== undefined ? { web: env.web } : {}), ...(d.keepLore !== undefined ? { keepLore: d.keepLore } : {}), ...(d.keptSessions !== undefined ? { keptSessions: d.keptSessions } : {}) }),
     promptTool({ prompt: () => d.prompt(), guidance, texts, env, reading }),
     promptMapWrite({ prompt: () => d.prompt(), guidance, texts, env, reading, signatureHead: settings.signatureHead, ...(d.sceneMap !== undefined ? { sceneMap: d.sceneMap } : {}) }),
     ...searchTools({

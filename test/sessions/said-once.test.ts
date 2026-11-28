@@ -40,7 +40,8 @@ function refusing(refused: (path: string, change: FileOp) => boolean): { port: (
 
 test("a job whose session file the host refuses: said once for many appends, and the job ends failed with the shipped line in its report", async () => {
   const host = refusing((path) => path.endsWith(".jsonl") && !path.includes("transcripts/"));
-  const s = (open = await stage({ files: { ".agents/keeper.md": KEEPER }, filesPort: host.port, answers: [COUNT(1), COUNT(2), COUNT(3), { pieces: [{ text: "Seven bells." }] }] }));
+  // The host refuses the session's `.jsonl` file: the session in memory and its file, as before build 2.
+  const s = (open = await stage({ durable: false, files: { ".agents/keeper.md": KEEPER }, filesPort: host.port, answers: [COUNT(1), COUNT(2), COUNT(3), { pieces: [{ text: "Seven bells." }] }] }));
 
   const job = jobOf(await s.harness.jobs.start(request("t1").scope, { agent: "keeper", brief: "Count the bells." }));
   await s.trace.seen(() => s.trace.of("job").some((record) => record.event.job.state === "failed"));
@@ -63,7 +64,7 @@ test("a refusal that ends mid-run lands every held line in order, said once when
     refuse = false;
     return true;
   });
-  const s = (open = await stage({ filesPort: host.port, answers: [played(1)] }));
+  const s = (open = await stage({ durable: false, filesPort: host.port, answers: [played(1)] }));
 
   const { outcome } = await s.turn(turn("t1"));
 

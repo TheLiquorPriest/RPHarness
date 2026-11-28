@@ -1,0 +1,179 @@
+// The seat (build 2): a lead's turn run on pi durable's loop, through the agent runner as it is, on a
+// root session's database. A call that passes the gate, an instance of `task` on a conversation its
+// call owns, a fork of the lead's conversation at the answer that made the call, whose first
+// request is the lead's last byte for byte, and every request reported by part as the runner
+// reports it. Then the process is killed in the middle of a run, and the run goes on after the
+// database is opened again: the call that had run is not run again, the work is found as it stood,
+// and the request that was cut off is made again. The process killed is this file, run again as a
+// script (`SEAT_CHILD`). Every text is invented.
+import { afterEach, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { Message } from "@earendil-works/pi-ai";
+import type { ConversationRecord } from "@earendil-works/pi-durable";
+import type { LoopMaker } from "../../src/loop";
+import { Seat } from "../../src/durable/seat";
+import { rigAgent, said, tool, user } from "../loop/support";
+import { CHARACTER, CHAT, definition, type Stage, stage, textOf } from "../agents/support";
+
+/** A seat over `file`, with pi durable's own defaults for its pacing and limits, whose cut-off runs are taken up, as a job's are. */
+function open(file: string): Promise<Seat> {
+  return Seat.open({ file, restartLimit: 5, progressMs: 100, persistWithinMs: 1000, takenUp: () => true, report: () => undefined });
+}
+
+/** The agent of the run that is killed: a tool that counts its runs (and, where `hang`, never finishes), its brief, and the answers it is given. */
+function killedAgent(seatLoop: LoopMaker, answers: Parameters<typeof rigAgent>[1], runs: { count: number }, hang?: () => void) {
+  const tools = [tool("note_read", async () => {
+    runs.count += 1;
+    if (hang !== undefined) {
+      hang();
+      return new Promise(() => undefined);
+    }
+    return said("The lamp room is locked from the inside.");
+  })];
+  return rigAgent({ id: "lead-1", definition: "lead" }, answers, { tools, context: [user("Fixture brief: find out who locked the lamp room.")], loop: seatLoop });
+}
+
+if (process.env.SEAT_CHILD !== undefined) {
+  // The process that is killed: it runs the agent until its second request (or, `SEAT_CHILD_IN=tool`, into its tool), says so, and waits there.
+  const seat = await open(process.env.SEAT_CHILD);
+  const loop = await seat.loop(await seat.conversation("lead-1"), { fresh: true });
+  const inTool = process.env.SEAT_CHILD_IN === "tool";
+  const said = (): void => void process.stdout.write("asked\n");
+  const rig = killedAgent(loop, [{ pieces: [{ call: "note_read", args: { note: "lamp room" }, id: "n-1" }] }, () => {
+    said();
+    return new Promise(() => undefined);
+  }], { count: 0 }, inTool ? said : undefined);
+  rig.runner.start({ messages: [user("Who locked it?")] });
+} else {
+  let opened: Stage | undefined;
+  let seat: Seat | undefined;
+  let dir: string | undefined;
+  afterEach(async () => {
+    await opened?.close();
+    await seat?.close();
+    if (dir !== undefined) await rm(dir, { recursive: true, force: true });
+    opened = undefined;
+    seat = undefined;
+    dir = undefined;
+  });
+
+  const LEAD = definition("lead", { model: "lead-model", tools: ["task", "file_read"] }, "Fixture lead: you run the turn.");
+  const SCOUT = definition("scout", { model: "scout-model", tools: [] }, "Fixture scout: you look once.");
+  const LEDGE = "The far ledge is twenty feet off, wet basalt.\n";
+
+  test("a turn runs on a seat: a call through the gate, an instance on a conversation its call owns, a fork of the lead's conversation whose first request is the lead's last, and each request by part", async () => {
+    dir = await mkdtemp(join(tmpdir(), "rph-seat-"));
+    seat = await open(join(dir, "sessions", "s1", "rph.sqlite"));
+    const s = (opened = await stage({
+      seat,
+      files: { ".agents/lead.md": LEAD, ".agents/scout.md": SCOUT, [`chats/${CHARACTER}/${CHAT}/persistent-workspace/ledge.md`]: LEDGE },
+      models: {
+        "lead-model": [
+          { pieces: [{ call: "file_read", args: { path: "persistent-workspace/ledge.md" }, id: "r-1" }] },
+          { pieces: [{ text: "Two looks at it." }, { call: "task", args: { pieces: [{ brief: "Look at the ledge again, as if for the first time.", fork: true, name: "again" }, { brief: "Say how wet the basalt is.", agent: "scout", name: "wet" }] }, id: "t-1" }] },
+          { pieces: [{ text: "It is too far." }] },
+          { pieces: [{ text: "Settled." }] },
+        ],
+        "scout-model": [{ pieces: [{ text: "Soaked." }] }],
+      },
+    }));
+
+    const outcome = await (await s.play("She eyes the far ledge.")).done;
+
+    expect(outcome).toMatchObject({ status: "done", text: "Settled." });
+    // The read passed the gate and answered whole.
+    const read = s.trace.of("tool_ended").find((record) => record.event.callId === "r-1")!.event;
+    expect(read).toMatchObject({ tool: "file_read", clean: true });
+    expect(textOf(read.result)).toContain("wet basalt");
+    // The fork's first request is the lead's last, byte for byte, then the answer that made the call, its calls answered, and its brief.
+    const [, last, fork, after] = s.models["lead-model"]!.requests;
+    expect(JSON.stringify(fork!.messages.slice(0, last!.messages.length))).toBe(JSON.stringify(last!.messages));
+    expect(fork!.messages.slice(last!.messages.length).map((message: Message) => message.role)).toEqual(["assistant", "toolResult", "user"]);
+    expect(fork!.options.sessionId).toBe(last!.options.sessionId);
+    // The lead reads both receipts.
+    const receipts = textOf(after!.messages.at(-1)!);
+    expect(receipts).toContain("It is too far.");
+    expect(receipts).toContain("Soaked.");
+    // Each request by part, as the runner reports it: the lead's opening and tools, the player's message, its own calls and results.
+    for (const record of s.trace.of("call_started")) expect(record.event.parts!.length).toBeGreaterThan(0);
+    const leadId = s.trace.of("agent_started").find((record) => record.event.operation === "lead")!.agent!.id;
+    const leadParts = s.trace.of("call_started").filter((record) => record.agent?.id === leadId).map((record) => record.event.parts!.map((part) => part.part));
+    expect(leadParts[0]).toEqual(expect.arrayContaining(["opening", "tools"]));
+    expect(leadParts[1]).toEqual(expect.arrayContaining(["calls", "results"]));
+
+    // In the database: the lead's conversation, the instance's owned by the `task` call's task, and the fork of the lead's.
+    const conversations: readonly ConversationRecord[] = await seat.harness.commit(async (tx) => (await tx.scanConversations({}, 100)).items, BACKGROUND_CONTEXT);
+    const scene = await seat.conversation("s1");
+    const owned = conversations.filter((record) => record.owner?.conversationId === scene);
+    expect(owned.length).toBe(2);
+    const forked = owned.find((record) => record.parent !== undefined)!;
+    expect(forked.parent!.conversationId).toBe(scene);
+    const answer = (await (await seat.harness.conversation(scene, BACKGROUND_CONTEXT))!.entries({}, 100, undefined, BACKGROUND_CONTEXT)).items.find((entry) => entry.id === forked.parent!.at)!;
+    expect(answer.kind).toBe("pi.assistant");
+    expect(JSON.stringify(answer.model)).toContain("t-1");
+    const instance = owned.find((record) => record.parent === undefined)!;
+    expect(instance.owner!.taskId).toBe(forked.owner!.taskId);
+  });
+
+  test("a run killed in the middle goes on when its database is opened again: the call that ran is not run again, and the request cut off is made again from the work as it stood", async () => {
+    dir = await mkdtemp(join(tmpdir(), "rph-seat-"));
+    const file = join(dir, "sessions", "s1", "rph.sqlite");
+    expect(await killedAt(file, "request")).toContain("asked");
+
+    seat = await open(file);
+    const conversation = await seat.conversation("lead-1");
+    expect(await seat.live()).toContain(conversation);
+    const runs = { count: 0 };
+    const rig = killedAgent(await seat.loop(conversation, { fresh: false }), [{ pieces: [{ text: "The keeper did." }] }], runs);
+    expect(rig.runner.transcript.map((message) => message.role)).toEqual(["user", "assistant", "toolResult"]);
+
+    const outcome = await rig.runner.start({ resume: true }).done;
+
+    expect(outcome).toMatchObject({ status: "done", text: "The keeper did." });
+    expect(runs.count).toBe(0);
+    const [again] = rig.scripted.requests;
+    expect(again!.messages.map((message) => message.role)).toEqual(["system", "user", "user", "assistant", "toolResult"]);
+    expect(textOf(again!.messages.at(-1)!)).toContain("locked from the inside");
+    expect(rig.recorder.of("call_started")[0]!.event.parts!.map((part) => part.part)).toEqual(["tools", "brief", "calls", "results"]);
+  });
+
+  test("a tool killed while it ran is never run again when its database is opened again: its call is answered in the runner's words for a call cut off, ended so in the trace, and the run goes on", async () => {
+    dir = await mkdtemp(join(tmpdir(), "rph-seat-"));
+    const file = join(dir, "sessions", "s1", "rph.sqlite");
+    expect(await killedAt(file, "tool")).toContain("asked");
+
+    seat = await open(file);
+    const conversation = await seat.conversation("lead-1");
+    const runs = { count: 0 };
+    const rig = killedAgent(await seat.loop(conversation, { fresh: false }), [{ pieces: [{ text: "Nobody can say yet." }] }], runs);
+    expect(rig.runner.transcript.map((message) => message.role)).toEqual(["user", "assistant"]);
+
+    const outcome = await rig.runner.start({ resume: true }).done;
+
+    expect(outcome).toMatchObject({ status: "done", text: "Nobody can say yet." });
+    expect(runs.count).toBe(0);
+    const [again] = rig.scripted.requests;
+    expect(again!.messages.map((message) => message.role)).toEqual(["system", "user", "user", "assistant", "toolResult"]);
+    expect(textOf(again!.messages.at(-1)!)).toBe("Fixture: note_read did not finish.");
+    // The run taken up again ends the call in the trace, so a page that follows it shows it ended.
+    expect(rig.recorder.of("tool_ended").map((record) => [record.event.callId, record.event.tool, record.event.result.error, textOf(record.event.result)])).toEqual([["n-1", "note_read", true, "Fixture: note_read did not finish."]]);
+  });
+}
+
+/** Runs this file as the process that is killed, until it says it is where it waits, then kills it. */
+async function killedAt(file: string, where: "request" | "tool"): Promise<string> {
+  const child = Bun.spawn([process.execPath, import.meta.path], { env: { ...process.env, SEAT_CHILD: file, SEAT_CHILD_IN: where }, stdout: "pipe", stderr: "inherit" });
+  const reader = child.stdout.getReader();
+  let heard = "";
+  while (!heard.includes("asked")) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    heard += new TextDecoder().decode(value);
+  }
+  child.kill(9);
+  await child.exited;
+  return heard;
+}

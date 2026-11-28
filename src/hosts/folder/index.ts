@@ -40,9 +40,9 @@ import { folderApprovals } from "./approvals";
 import packageJson from "../../../package.json";
 import { fileLog, machineClock } from "./basics";
 import { folderChat } from "./chat";
-import { Appender, Serial, writeJson } from "./disk";
+import { Appender, safeId, Serial, sha256, writeJson } from "./disk";
 import { folderEvents, putBack } from "./events";
-import { NOTES_FOLDER } from "./view";
+import { JOBS_FOLDER, NOTES_FOLDER, SESSIONS_FOLDER } from "./view";
 import { folderFacts } from "./facts";
 import { folderFiles } from "./files";
 import { folderLore } from "./lore";
@@ -75,6 +75,8 @@ export interface FolderHostOptions {
   clock?: Clock;
   /** Lines of `host/log.jsonl` when absent. */
   log?: Log;
+  /** Runs the harness's agents on pi durable (build 2), as it does unless this is `false`: each root session's database is `sessions/<session>/rph.sqlite` in its chat's folder, or in the user's jobs folder for a job of no chat. `"read"`: every database is opened to read alone, for a host that only looks. `false`: every agent runs in memory and every session is its `.jsonl` file, as before build 2. */
+  durable?: boolean | "read";
 }
 
 export interface FolderHost extends Environment {
@@ -119,6 +121,19 @@ export async function createFolderHost(options: FolderHostOptions): Promise<Fold
     events: folderEvents(site, clock, fileSerial),
     clock,
     log,
+    // Each root session's database in its own folder (build 2), unless the host is made to run its agents in memory.
+    ...(options.durable !== false
+      ? {
+          durable: {
+            async file(owner: { user: string; chat?: string; session: string }) {
+              site.serves(owner);
+              const base = owner.chat !== undefined ? await site.chatFolder({ user: owner.user, chat: owner.chat, session: owner.session }) : join(site.files, JOBS_FOLDER, sha256(owner.user));
+              return join(base, SESSIONS_FOLDER, safeId("session", owner.session), "rph.sqlite");
+            },
+            ...(options.durable === "read" ? { readOnly: true as const } : {}),
+          },
+        }
+      : {}),
 
     async givePrompt(scope, prompt) {
       await site.chat(scope);

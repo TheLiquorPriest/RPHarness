@@ -1,0 +1,35 @@
+// What RPH's seat on pi durable is run with (build 2's design, §5), under `durable` in a config file:
+// how long a root session's database stays open with nothing at work, how many times in a row a task
+// may be cut off by a crash before it ends, whether a job cut off by a restart goes on by itself, how
+// often a piece of an answer being written is stored, and SQLite's own pacing and safety. Bounds of
+// the process: one database holds the work of many chats' agents in turn, so only the shipped and
+// global levels set them. A turn cut off by a restart is ended when its database is opened again:
+// no host can take a turn up yet, so there is no setting for it until there is.
+
+import { worded } from "./entry";
+import { DURABLE_WORDS } from "./durable-words";
+
+const PROCESS = ["shipped", "global"] as const;
+
+export const DURABLE = worded(
+  {
+    // Ten minutes: a scene played at its usual pace keeps its database open between turns.
+    idle: { key: "durable.idleSeconds", takes: { type: "whole", least: 0 }, default: 600, orNone: true, none: "kept open while RPH runs", perConnection: false, levels: PROCESS, at: "durable.idle", ms: true },
+    // pi durable's own: a task that kills the process each time it is resumed would otherwise keep the host from ever starting.
+    restartLimit: { key: "durable.restartLimit", takes: { type: "whole", least: 1 }, default: 5, orNone: true, none: "no limit", perConnection: false, levels: PROCESS, at: "durable.restartLimit" },
+    resumeJobs: { key: "durable.resumeJobs", takes: { type: "yesNo" }, default: true, perConnection: false, levels: PROCESS, at: "durable.resumeJobs" },
+    // `normal`, as SQLite's own WAL advice: a crash of the process loses nothing committed; a power loss or a crash of the machine may lose the last commits. `full` loses none of them, and every commit waits on the disk.
+    synchronous: { key: "durable.synchronous", takes: { type: "oneOf", values: ["normal", "full"] }, default: "normal", perConnection: false, levels: PROCESS, at: "durable.synchronous" },
+    // One process holds each database alone, so a statement waits only on its own process's work.
+    busyTimeout: { key: "durable.busyTimeoutMs", takes: { type: "whole", least: 0 }, default: 5000, orNone: true, none: "no limit", perConnection: false, levels: PROCESS, at: "durable.busyTimeout" },
+    // SQLite's own: a larger WAL makes fewer, longer folds into the file and a larger file beside it between them.
+    checkpointPages: { key: "durable.checkpointPages", takes: { type: "whole", least: 1 }, default: 1000, orNone: true, none: "only at close", perConnection: false, levels: PROCESS, at: "durable.checkpointPages" },
+    // pi durable's own pacing of what it stores of an answer and of a tool's output as they come.
+    progress: { key: "durable.progressMs", takes: { type: "whole", least: 0 }, default: 100, perConnection: false, levels: PROCESS, at: "durable.progressMs" },
+    // pi durable's own: about this much of an answer is what a crash may lose.
+    persistWithin: { key: "durable.persistWithinMs", takes: { type: "whole", least: 0 }, default: 1000, perConnection: false, levels: PROCESS, at: "durable.persistWithinMs" },
+    // A small page keeps a new database small: an empty one is about 34 KB at 1 KB a page, 120 KB at SQLite's 4 KB, and every job has one. SQLite takes powers of two from 512 to 65536.
+    pageBytes: { key: "durable.pageBytes", takes: { type: "whole", least: 512, most: 65536 }, default: 1024, perConnection: false, levels: PROCESS, at: "durable.pageBytes" },
+  },
+  DURABLE_WORDS,
+);

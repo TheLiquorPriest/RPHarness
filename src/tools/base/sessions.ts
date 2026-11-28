@@ -43,11 +43,20 @@ function termsOf(query: string): string[] {
   return [...new Set(query.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((t) => t !== ""))];
 }
 
-/** The chat's earlier sessions, over the host's files. */
+/** A session whose lines its root session's database keeps (build 2): its lines as its file would hold them, under the path its file would have. */
+export interface KeptSession {
+  session: string;
+  path: string;
+  text: string;
+}
+
+/** The chat's earlier sessions, over the host's files and, where there are any, the sessions a database keeps. */
 export class SessionsStore {
   constructor(
     private readonly files: Pick<FilesPort, "places" | "find" | "read">,
     private readonly words: Words,
+    /** The chat's sessions a database keeps, the scope's own left out; none: every session is its file. */
+    private readonly kept?: (scope: Scope) => Promise<KeptSession[]>,
   ) {}
 
   /** Its name and line, as `base-tools.md` gives them. */
@@ -75,20 +84,34 @@ export class SessionsStore {
     if (terms.length === 0) return [];
     const { folder, open } = await this.#where(scope);
     const pattern = terms.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+    const seated = (await this.kept?.(scope)) ?? [];
+    // A session a database keeps is read there, whatever its folder still holds of an earlier build's file.
+    const inDatabase = new Set(seated.map((one) => one.path));
     const found = await this.files.find(scope, { by: "grep", pattern, ignoreCase: true, glob: "*/*.jsonl", path: folder });
-    if (found.status !== "found") return [];
-    // The lines each earlier session's file holds the words at: read whole, so an entry's text is never one the grep cut.
-    const lines = new Map<string, Set<number>>();
-    for (const hit of found.hits) {
-      if (hit.path === open || hit.line === undefined || this.#isSessionFile(folder, hit.path) === undefined) continue;
-      lines.set(hit.path, (lines.get(hit.path) ?? new Set()).add(hit.line));
+    // The lines each earlier session holds the words at: read whole, so an entry's text is never one the grep cut.
+    const texts: { path: string; session: string; text: string; at: Set<number> }[] = [];
+    if (found.status === "found") {
+      const lines = new Map<string, Set<number>>();
+      for (const hit of found.hits) {
+        if (hit.path === open || inDatabase.has(hit.path) || hit.line === undefined || this.#isSessionFile(folder, hit.path) === undefined) continue;
+        lines.set(hit.path, (lines.get(hit.path) ?? new Set()).add(hit.line));
+      }
+      for (const [path, at] of lines) {
+        const read = await this.files.read(scope, path);
+        if (read.status === "read") texts.push({ path, session: this.#isSessionFile(folder, path) ?? "", text: read.text, at });
+      }
+    }
+    const match = new RegExp(pattern, "i");
+    for (const one of seated) {
+      const at = new Set<number>();
+      one.text.split("\n").forEach((line, i) => {
+        if (match.test(line)) at.add(i + 1);
+      });
+      if (at.size > 0) texts.push({ path: one.path, session: one.session, text: one.text, at });
     }
     const ranked: { hit: SearchHit; score: number; at: number }[] = [];
-    for (const [path, at] of lines) {
-      const read = await this.files.read(scope, path);
-      if (read.status !== "read") continue;
-      const session = this.#isSessionFile(folder, path) ?? "";
-      read.text.split("\n").forEach((line, i) => {
+    for (const { path, session, text, at } of texts) {
+      text.split("\n").forEach((line, i) => {
         if (!at.has(i + 1)) return;
         const said = saidOf(line);
         if (said === undefined) return;
@@ -115,7 +138,8 @@ export class SessionsStore {
     const { folder } = await this.#where(scope);
     const session = this.#isSessionFile(folder, path);
     if (session === undefined) return undefined;
-    const read = await this.files.read(scope, path);
+    const seated = (await this.kept?.(scope))?.find((one) => one.path === path);
+    const read = seated !== undefined ? { status: "read" as const, text: seated.text } : await this.files.read(scope, path);
     if (read.status !== "read") return undefined;
     for (const line of read.text.split("\n")) {
       const said = saidOf(line);

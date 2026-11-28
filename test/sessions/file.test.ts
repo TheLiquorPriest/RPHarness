@@ -28,7 +28,9 @@ async function sessionLines(s: Stage): Promise<Line[]> {
 }
 
 test("each turn's entries hang from the one before; a swipe branches from the entry before the turn it replaces; a turn that left is marked and kept; no thinking is written", async () => {
+  // The session file is read off its `.jsonl`: the session in memory and its file, as before build 2.
   const s = (open = await stage({
+    durable: false,
     files: { [TIDE]: "High water at nine.\n" },
     answers: [
       { pieces: [{ thinking: "FIXTURE-THINKING-ONE" }, { text: "<intent>Check the tide.</intent>" }, { call: "file_read", args: { path: "persistent-workspace/tide.md" } }] },

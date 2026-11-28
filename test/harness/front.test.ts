@@ -63,7 +63,9 @@ test("a tool guide switched off is named off", async () => {
 test("Apply now while the lead's run is going: that run's next request still carries the block it started with; the next turn's first request carries the new block and the definition's new tool list; after a restart the new block stands", async () => {
   let s: Stage | undefined;
   const read = { pieces: [{ call: "file_read", args: { path: "persistent-workspace/tide.md" } }] };
+  // What the session file keeps is read off its `.jsonl`: the session in memory and its file, as before build 2.
   s = open = await stage({
+    durable: false,
     files: { ".agents/lead.md": lead("the old words.") },
     answers: [
       read,

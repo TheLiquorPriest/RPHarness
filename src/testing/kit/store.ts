@@ -74,8 +74,8 @@ export function storeCases(ctx: KitContext<"store">): void {
   const ids = (jobs: JobView[]): string[] => jobs.map((j) => j.id);
 
   test("a job record is kept whole and read by its id, and the same id under two users is two records", async () => {
-    // Every member RPH writes, the purpose a job was started for and the names it left out of its definition's list among them: a store that keeps a record keeps all of it.
-    const mine = job("kit-chat-whole", "kit-job-a", 1_000, { report: "Mine.", wrote: [{ tool: "kit_stamp", lane: "engine", line: "stamped" }], attach: ["notes/a.md"], missing: ["notes/gone.md"], for: "kit-purpose", leave: ["notes/left.md"] });
+    // Every member RPH writes, the purpose a job was started for, the names it left out of its definition's list and what its start said becomes of it after a restart among them: a store that keeps a record keeps all of it.
+    const mine = job("kit-chat-whole", "kit-job-a", 1_000, { report: "Mine.", wrote: [{ tool: "kit_stamp", lane: "engine", line: "stamped" }], attach: ["notes/a.md"], missing: ["notes/gone.md"], for: "kit-purpose", leave: ["notes/left.md"], afterRestart: "interrupted" });
     await ctx.env.store.jobs.set(ctx.scope, mine);
     expect(await ctx.env.store.jobs.get(ctx.scope, "kit-job-a")).toEqual(mine);
     expect(await ctx.env.store.jobs.get(ctx.scope, "kit-job-none")).toBeUndefined();

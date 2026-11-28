@@ -56,6 +56,8 @@ import { keepMemory, keptOpening, memoryAt, type Opening, type Sessions, unsaid 
 import { agentLimits, callTerms, DEFAULT_SETTINGS, interruptFor, readSettings, type Settings } from "./settings";
 import type { UsageBook } from "./usage";
 import { leadPlaced, type LoreText, windowed, Windows } from "./window";
+import type { HeldSeat, Seats } from "../durable/seats";
+import { SeatHeld } from "../durable/sqlite";
 
 /** Where the released reply is kept, inside the turn's `output/` folder (§5.3). */
 export const RELEASED_FILE = "output/reply.md";
@@ -84,6 +86,8 @@ export interface TurnCore {
   external: External;
   /** The keepers of the values parts were rendered with (C17): each run's guidance is given one, and the harness waits for their writes as it closes. */
   fields: PartFields;
+  /** The root sessions' databases (build 2), where the host gives them a place: the turn's agents run on its session's seat. */
+  seats?: Seats;
 }
 
 function errorWords(error: unknown): string {
@@ -199,6 +203,8 @@ export class Turn {
   #hooked = "";
   /** The lead's runner, once made: what his after-release hooks add goes in with its next call. */
   #leadRunner: AgentRunner | undefined;
+  /** The seat of the turn's session, where the harness has seats: held while the turn's work goes on. */
+  #seat: HeldSeat | undefined;
   #intentWritten = false;
   /** Each agent's window this turn (series 1.2's plan, its section 7.2): what it holds, and what it let go of, kept whole in the turn's cache. */
   #windows: Windows | undefined;
@@ -281,6 +287,7 @@ export class Turn {
     const begun = this.#file?.log.turn(this.scope.turn);
     if (begun !== undefined) this.#file?.add({ type: "spent", parent: begun.id, turn: begun.turn, usage: { ...this.#budget.used }, rounds: this.#budget.rounds, ms: (this.#earlier?.ms ?? 0) + env.clock.now() - this.#startedAt });
     await this.#runs?.close();
+    this.#seat?.release();
     // Its own version of each scratch file the session carries becomes the standing one, as its work.
     await this.#keepScratch().catch((error: unknown) => env.log.error("The session's cache could not keep the turn's scratch files.", { turn: this.scope.turn, run: this.run, error: errorWords(error) }));
     await this.#settled();
@@ -327,6 +334,17 @@ export class Turn {
       (this.#holding = this.#c.book.hold(scope)).then((held) => held.file),
     ]);
     this.#settings = settings;
+    const seats = this.#c.seats;
+    if (seats !== undefined) {
+      this.#seat = await seats
+        .hold({ user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session }, settings.durable)
+        .catch((error: unknown) => {
+          // Another process has the session's database open: the turn is not played beside it, and says so in the refusal's own words.
+          if (error instanceof SeatHeld) throw error;
+          env.log.error("The session's database could not be opened; the turn's agents run in memory.", { turn: scope.turn, error: errorWords(error) });
+          return undefined;
+        });
+    }
     // How many sessions the harness keeps read between their turns, as this turn reads the setting.
     this.#c.book.held = settings.sessions.held;
     // The most the session files may hold unwritten, every session's, as this turn reads the setting.
@@ -484,6 +502,7 @@ export class Turn {
       receiptTokens: () => this.#settings.taskReceiptTokens,
       reader: () => this.#settings.reader ?? undefined,
       cache: () => ({ inPlay: this.#inPlay }),
+      ...(this.#seat !== undefined ? { loops: this.#seat.seat.teamLoops() } : {}),
     });
     this.#team = team;
     const registry = new Registry(this.#ownTools(texts, team, guidance), await env.tools.all(scope), await this.#c.external.tools(guidance, settings, this.#words));
@@ -798,7 +817,10 @@ export class Turn {
     // What the Author was told, as sent: what the session carried into the turn and the briefing (§5.3 l.489).
     if (places.turn !== undefined) await this.#writeBriefing(places.turn, sentMessages(messages));
 
-    const runner = new AgentRunner({ ...leadOptions, point });
+    // On the session's seat the lead's work is the session's conversation's, from this run's start.
+    const seat = this.#seat?.seat;
+    const loop = seat !== undefined ? await seat.loop(await seat.conversation(scope.session), { fresh: true }) : undefined;
+    const runner = new AgentRunner({ ...leadOptions, point, ...(loop !== undefined ? { loop } : {}) });
     this.#leadRunner = runner;
     let outcome: AgentOutcome | undefined;
     if (!this.#ended()) {
@@ -907,6 +929,7 @@ export class Turn {
       guidance,
       texts,
       settings: this.#settings,
+      keptSessions: (scope) => this.#c.book.seatedSessions(scope),
       words: (name, fields) => this.#words(name, fields),
       todos: this.#todos,
       todoChanged: (agent, items) => this.#trace.event(agent, this.#parents.get(agent.id), { kind: "todo", items: [...items] }),

@@ -64,6 +64,18 @@ export interface Places {
    * it does not find here. A refusal names them (§5.1: "a plain refusal that says where notes go").
    */
   writable: string[];
+  /**
+   * Asked for an agent (`places(scope, agent)`): that agent's own folder, ending in "/", which lasts
+   * from one turn and session to the next and is listed in `writable` too, so its writes there are
+   * taken. Absent: the agent has none.
+   */
+  own?: string;
+  /**
+   * Asked for an agent: where given, the only folders of the chat's level that agent's file tools
+   * reach, each ending in "/" (its own among them, where it has one). The other levels stay in reach
+   * as they are. Absent: the agent reaches the chat's level as every agent does.
+   */
+  reads?: string[];
 }
 
 /** Lines of a file to read: from `start` to `end`, both counted from 1 and both included. `end` absent: to the file's end. */
@@ -255,8 +267,11 @@ export interface FilesPort {
    * every chat shares, shipped then global, under the same mounts, and no other.
    */
   layers(scope: Scope | UserScope): Promise<Layer[]>;
-  /** The chat's notes, session and turn folders, and where agents of this scope may write; for a job of no chat (C-23), its session's folder at the user's level, and no chat's or turn's. */
-  places(scope: RunScope): Promise<Places>;
+  /**
+   * The chat's notes, session and turn folders, and where agents of this scope may write; for a job of no chat (C-23), its session's folder at the user's level, and no chat's or turn's.
+   * With `agent`, that agent's own places too (`own`, `reads`); a host that gives none answers as without it.
+   */
+  places(scope: RunScope, agent?: AgentRef): Promise<Places>;
   /**
    * Reads a file, or the lines `range` names. With a scope that names only the user, a path at a
    * character's or a chat's level (the root among them) is refused as `outside`, `writable` empty.

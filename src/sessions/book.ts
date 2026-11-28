@@ -1,14 +1,23 @@
 // Each session's file (§11), read when something works on it (a turn, a call of the sessions API)
 // and held in memory only while something does: once its lines are written and nothing holds it,
-// it is let go, and the next to ask reads it again, so the file on disk is what counts. It is
-// written through the host's files port as the writer "harness", into the session's folder: one
-// whole line per entry, in the order the entries are made. A write that fails is said once while it
+// it is let go, and the next to ask reads it again, so what is kept is what counts. Its lines are
+// kept in one of two places. Without a database for its root session they are a file, written
+// through the host's files port as the writer "harness", into the session's folder. With one
+// (build 2: the host's `DurablePort`) they are kept in that database, beside the work of the agents
+// of its root session (`SessionDatabase`), in the same lines. A file an earlier build wrote is only
+// ever read: the session's first new line carries it into the database whole, once, with its own
+// lines first, and the file stays as it was. Each time the session is read from its database, the
+// file is compared with what was carried: what the earlier build added to it since, whole lines past
+// the bytes carried, is taken in; a file changed in any other way is logged and said (`drift`), and
+// the database's lines stand. Either way, one whole line per entry, in the order the
+// entries are made. A write that fails is said once while it
 // lasts (at its first failure, and again when a write lands), and its lines are not lost: they go
 // out again, before anything newer, with the next append, and the file is kept in memory until they
 // are on disk. So no entry on disk ever names a parent the file lacks, and the turns after a failed
 // write still find the session whole. What is held is bounded by the user's `sessions.unwrittenMiB`:
 // past it, a run whose own file cannot be written ends failed (`over`), and what it held stays held.
-import type { FileRead, FilesPort, JsonValue, Log, RunScope } from "../contract";
+import { createHash } from "node:crypto";
+import type { FileRead, FilesPort, JsonValue, Log, RunScope, Scope } from "../contract";
 import { lineOf, parseSession, type SessionEntry, type SessionHeader, SessionLog } from "./file";
 
 /** A session's own scope within a run's: the user, the chat where there is one (none for a job of no chat, C-23), and the session. */
@@ -22,6 +31,80 @@ function chatOf(scope: RunScope): { chat?: string } {
 }
 
 type Unsaved<E> = E extends SessionEntry ? Omit<E, "id" | "at"> : never;
+
+/** The file of an earlier build a session's lines were read from, as a piece in a database names it: its path, and its size and hash as far as the database holds its lines. */
+export interface CarriedFile {
+  path: string;
+  bytes: number;
+  hash: string;
+}
+
+/** A piece of a session's lines as its root's database keeps it: whole lines; and for one taken from a file of an earlier build, that file as far as it was taken. */
+export interface SessionPiece {
+  lines: string;
+  carried?: CarriedFile;
+}
+
+/** A carried file that no longer holds what was carried from it: its size and hash now, against what the database holds of it. Its later lines are not taken in. */
+export interface CarriedDrift {
+  path: string;
+  carried: CarriedFile;
+  bytes: number;
+  hash: string;
+}
+
+/**
+ * Where the sessions of a root session keep their lines, in that root session's database (build 2):
+ * `src/durable/sessions.ts` keeps them there. A session's root is its own for a scene's session, a
+ * talk's or a job of no turn's; its turn's session for a sub-agent's or a job's run of a turn.
+ * Nothing here makes a database by reading: a root whose database is not there is passed over.
+ */
+export interface SessionDatabase {
+  /** The root a session's lines were first kept under, whose database is there; with no root kept, the session's own where it has one; none for a session no database keeps. */
+  rootOf(scope: RunScope): Promise<string | undefined>;
+  /** Each piece of a session's lines its root's database keeps, in order; none where that database is not there. */
+  read(scope: RunScope, root: string): Promise<SessionPiece[]>;
+  /** Keeps a piece of a session's lines after every other, and the session's root with it; `carried`, the file of an earlier build the piece is taken from, as far as it is. */
+  append(scope: RunScope, root: string, lines: string, carried?: CarriedFile): Promise<void>;
+  /** Every session of a user's chat whose lines a database that is there keeps. */
+  sessions(user: string, chat: string | undefined): Promise<string[]>;
+  /** Whether something works on the database the session's lines are kept in now, so its file must be left where it is. */
+  live(scope: RunScope): Promise<boolean>;
+}
+
+/** Where one session's lines go: its file, or its root session's database. */
+interface Backing {
+  /** Whether its lines are kept in a database. */
+  readonly seated: boolean;
+  append(text: string): Promise<{ written: true } | { written: false; status: string; reason: string }>;
+}
+
+/** A session's lines as its file, appended through the host's files port. */
+function fileBacking(files: FilesPort, scope: RunScope, path: string): Backing {
+  return {
+    seated: false,
+    async append(text) {
+      const done = await files.write(scope, path, { op: "append", text }, "harness");
+      return done.status === "written" ? { written: true } : { written: false, status: done.status, reason: done.reason };
+    },
+  };
+}
+
+/** A session's lines in its root session's database; `carry`, the file of an earlier build whose lines go in first, at the first append. */
+function seatBacking(database: SessionDatabase, scope: RunScope, root: string, carry: { file: CarriedFile; text: string } | undefined): Backing {
+  let carried = carry;
+  return {
+    seated: true,
+    async append(text) {
+      if (carried !== undefined) {
+        await database.append(scope, root, carried.text, carried.file);
+        carried = undefined;
+      }
+      await database.append(scope, root, text);
+      return { written: true };
+    },
+  };
+}
 
 /** An entry as it is asked for: everything but its id and when, which the file gives it. */
 export type NewEntry = Unsaved<SessionEntry>;
@@ -37,6 +120,8 @@ export interface BookDeps {
   now(): number;
   /** A file something changed was let go: what lists the chat's sessions is brought up to date. */
   changed?(file: SessionFile): void;
+  /** Where the root sessions' databases keep sessions' lines (build 2); none: every session is its file. */
+  database?: SessionDatabase;
 }
 
 /** What a file is made with: the book's, and where it tells the book of the bytes it holds and lets go. */
@@ -76,9 +161,14 @@ export class SessionFile {
    * goes on from what was read.
    */
   readonly unreadable: Unreadable | undefined;
+  /** Where its lines are in a database and the file of an earlier build they were carried from no longer holds what was carried: how it stands now. Logged as it is read; its later lines are not taken in. */
+  drift: CarriedDrift | undefined = undefined;
+  /** Where its lines go. */
+  readonly #backing: Backing;
 
-  constructor(d: FileDeps, scope: RunScope, path: string, header: SessionHeader | undefined, entries: readonly SessionEntry[], begun: boolean, cut: boolean, unreadable?: Unreadable) {
+  constructor(d: FileDeps, backing: Backing, scope: RunScope, path: string, header: SessionHeader | undefined, entries: readonly SessionEntry[], begun: boolean, cut: boolean, unreadable?: Unreadable) {
     this.#d = d;
+    this.#backing = backing;
     this.scope = scope;
     this.path = path;
     this.header = header;
@@ -86,6 +176,16 @@ export class SessionFile {
     this.#begun = begun;
     this.#cut = cut;
     this.unreadable = unreadable;
+  }
+
+  /** Whether its lines are kept in its root session's database (build 2), not in its file. */
+  get seated(): boolean {
+    return this.#backing.seated;
+  }
+
+  /** Its lines as its file would hold them: its first line, then each entry's, in the order they were made. */
+  text(): string {
+    return [...(this.header !== undefined ? [this.header] : []), ...this.log.entries].map(lineOf).join("");
   }
 
   /** Adds an entry: in the tree at once, on disk after every entry before it. The file is begun with its first line if it has none yet. */
@@ -161,7 +261,7 @@ export class SessionFile {
    * reason), not again while it lasts, and once more when a write lands (info, with how many lines went out late).
    */
   async #drain(): Promise<void> {
-    const { files, log } = this.#d;
+    const { log } = this.#d;
     try {
       while (this.#queued !== "") {
         const lines = this.#queued;
@@ -171,8 +271,8 @@ export class SessionFile {
         let failed: Record<string, JsonValue> | undefined;
         let reason = "";
         try {
-          const done = await files.write(this.scope, this.path, { op: "append", text }, "harness");
-          if (done.status !== "written") {
+          const done = await this.#backing.append(text);
+          if (!done.written) {
             reason = done.reason;
             failed = { status: done.status, reason };
           }
@@ -263,12 +363,16 @@ export class SessionBook {
     return { files: this.#files.size, chars };
   }
 
-  /** The file of the session a scope names, held until released: read from disk when nothing holds it, and the same file for all that hold it at once. */
-  async hold(scope: RunScope): Promise<HeldFile> {
+  /**
+   * The file of the session a scope names, held until released: read when nothing holds it, and the
+   * same file for all that hold it at once. `root` is the root session whose database keeps its lines
+   * where there is one (its own, when not given, or the root it was first kept under).
+   */
+  async hold(scope: RunScope, root?: string): Promise<HeldFile> {
     const key = JSON.stringify([scope.user, scope.chat ?? null, scope.session]);
     let kept = this.#files.get(key);
     if (kept === undefined) {
-      kept = { file: this.#read(sessionScope(scope, scope.session)), holds: 0 };
+      kept = { file: this.#read(sessionScope(scope, scope.session), root), holds: 0 };
       this.#files.set(key, kept);
     }
     this.#idle.delete(key);
@@ -303,6 +407,29 @@ export class SessionBook {
     } finally {
       release();
     }
+  }
+
+  /** Every session of a user's chat whose lines a database keeps; none without a database. */
+  databaseSessions(user: string, chat: string | undefined): Promise<string[]> {
+    return this.#d.database?.sessions(user, chat) ?? Promise.resolve([]);
+  }
+
+  /** Whether something works on the database the session's lines are kept in now; never without a database. */
+  live(scope: RunScope): Promise<boolean> {
+    return this.#d.database?.live(scope) ?? Promise.resolve(false);
+  }
+
+  /** The scope's chat's other sessions whose lines a database keeps, each with its lines as its file would hold them: what a search of earlier sessions reads there. */
+  async seatedSessions(scope: Scope): Promise<{ session: string; path: string; text: string }[]> {
+    const database = this.#d.database;
+    if (database === undefined) return [];
+    const out: { session: string; path: string; text: string }[] = [];
+    for (const session of await database.sessions(scope.user, scope.chat)) {
+      if (session === scope.session) continue;
+      const one = await this.with({ user: scope.user, chat: scope.chat, session }, (file) => (file.seated ? { session, path: file.path, text: file.text() } : undefined));
+      if (one !== undefined) out.push(one);
+    }
+    return out;
   }
 
   /**
@@ -344,10 +471,24 @@ export class SessionBook {
     await Promise.all(files.map((file) => (file.status === "fulfilled" ? file.value.flush() : undefined)));
   }
 
-  async #read(scope: RunScope): Promise<SessionFile> {
-    const { files, log } = this.#d;
+  async #read(scope: RunScope, root: string | undefined): Promise<SessionFile> {
+    const { files, log, database } = this.#d;
     const places = await files.places(scope);
     const path = `${places.session}${scope.session}.jsonl`;
+    // With a database for its root, the session's lines are there once it keeps any: else in a file an earlier build wrote, carried in at its first new line, or nowhere yet.
+    // A read never makes a database: only a session whose root the store names (its lines were kept) is read there; one with none is read from its file, and its first new line makes its root's.
+    const stored = database !== undefined ? await database.rootOf(scope) : undefined;
+    const rooted = database !== undefined ? (root ?? stored ?? scope.session) : undefined;
+    if (database !== undefined && stored !== undefined) {
+      const pieces = await database.read(scope, stored);
+      if (pieces.length > 0) {
+        const now = await this.#carriedNow(scope, stored, pieces);
+        const file = this.#parsed(scope, path, [...pieces.map((piece) => piece.lines), now.tail ?? ""].join(""), seatBacking(database, scope, stored, undefined));
+        file.drift = now.drift;
+        return file;
+      }
+    }
+    const backing = (carry?: { file: CarriedFile; text: string }): Backing => (database !== undefined && rooted !== undefined ? seatBacking(database, scope, rooted, carry) : fileBacking(files, scope, path));
     let read: FileRead;
     try {
       read = await files.read(scope, path);
@@ -355,17 +496,57 @@ export class SessionBook {
       // Nothing of it can be known: the session goes on from nothing, the turn is told, and what is added is put after whatever the file holds, on a line of its own.
       const reason = error instanceof Error ? error.message : String(error);
       log.error("The session file could not be read; nothing of its earlier turns is known.", { session: scope.session, path, error: reason });
-      return new SessionFile(this.#fileDeps, scope, path, undefined, [], true, true, { reason });
+      return new SessionFile(this.#fileDeps, backing(), scope, path, undefined, [], true, true, { reason });
     }
-    if (read.status === "missing") return new SessionFile(this.#fileDeps, scope, path, undefined, [], false, false);
+    if (read.status === "missing") return new SessionFile(this.#fileDeps, backing(), scope, path, undefined, [], false, false);
     if (read.status === "refused") {
       log.error("The session file could not be read; nothing of its earlier turns is known.", { session: scope.session, path, reason: read.reason });
-      return new SessionFile(this.#fileDeps, scope, path, undefined, [], true, true, { reason: read.reason });
+      return new SessionFile(this.#fileDeps, backing(), scope, path, undefined, [], true, true, { reason: read.reason });
     }
-    const parsed = parseSession(read.text);
-    if (parsed.unread.length > 0) log.warn("Lines of the session file could not be read and are passed over.", { session: scope.session, path, lines: parsed.unread });
-    const file = new SessionFile(this.#fileDeps, scope, path, parsed.header, parsed.entries, true, read.text !== "" && !read.text.endsWith("\n"), parsed.unread.length > 0 ? { lines: parsed.unread } : undefined);
-    file.chars = read.text.length;
+    const carry = { file: { path, bytes: Buffer.byteLength(read.text, "utf8"), hash: createHash("sha256").update(read.text, "utf8").digest("hex") }, text: read.text };
+    return this.#parsed(scope, path, read.text, backing(carry));
+  }
+
+  /**
+   * The file of an earlier build a session's database lines were carried from, against what was
+   * carried (its last piece that names it): whole lines the file gained past the bytes carried are
+   * kept in the database as a piece of their own, naming the file as far as they reach, and given
+   * back (`tail`); a file whose bytes up to there are not what was carried, or that is shorter, is
+   * logged and given back as `drift`. A file that is gone, or cannot be read, leaves the database's
+   * lines as they are. The file is never written.
+   */
+  async #carriedNow(scope: RunScope, root: string, pieces: readonly SessionPiece[]): Promise<{ tail?: string; drift?: CarriedDrift }> {
+    const { files, log, database } = this.#d;
+    const carried = pieces.findLast((piece) => piece.carried !== undefined)?.carried;
+    if (carried === undefined || database === undefined) return {};
+    let read: FileRead;
+    try {
+      read = await files.read(scope, carried.path);
+    } catch {
+      return {};
+    }
+    if (read.status !== "read") return {};
+    const bytes = Buffer.from(read.text, "utf8");
+    const hashOf = (upTo: number): string => createHash("sha256").update(bytes.subarray(0, upTo)).digest("hex");
+    if (bytes.length >= carried.bytes && hashOf(carried.bytes) === carried.hash) {
+      // Only whole lines: a line the earlier build is still writing waits for its end.
+      const end = bytes.lastIndexOf(0x0a);
+      if (end + 1 <= carried.bytes) return {};
+      const tail = bytes.subarray(carried.bytes, end + 1).toString("utf8");
+      await database.append(scope, root, tail, { path: carried.path, bytes: end + 1, hash: hashOf(end + 1) });
+      return { tail };
+    }
+    const drift: CarriedDrift = { path: carried.path, carried, bytes: bytes.length, hash: hashOf(bytes.length) };
+    log.warn("A session file of an earlier build changed after it was carried into its database; the database's lines stand and its change is not taken in.", { session: scope.session, path: carried.path, carriedBytes: carried.bytes, bytes: drift.bytes });
+    return { drift };
+  }
+
+  /** A session's file from its lines as read, its lines going to `backing` from then on. */
+  #parsed(scope: RunScope, path: string, text: string, backing: Backing): SessionFile {
+    const parsed = parseSession(text);
+    if (parsed.unread.length > 0) this.#d.log.warn("Lines of the session file could not be read and are passed over.", { session: scope.session, path, lines: parsed.unread });
+    const file = new SessionFile(this.#fileDeps, backing, scope, path, parsed.header, parsed.entries, true, text !== "" && !text.endsWith("\n"), parsed.unread.length > 0 ? { lines: parsed.unread } : undefined);
+    file.chars = text.length;
     return file;
   }
 }

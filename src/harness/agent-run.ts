@@ -66,8 +66,8 @@ export class AgentRuns {
     }
   }
 
-  /** An agent's run is a session of its own: a sub-agent's (`agent`), or a job's first agent (`job`); `by` the call that started it, none for a job the owner started. */
-  session(agent: AgentRef, kind: "agent" | "job", by: ParentCall | undefined): void {
+  /** An agent's run is a session of its own: a sub-agent's (`agent`), a job's first agent (`job`), or the agent the user talks with (`talk`); `by` the call that started it, none for a job the owner started or a talk. */
+  session(agent: AgentRef, kind: "agent" | "job" | "talk", by: ParentCall | undefined): void {
     this.#sessions?.open(agent, kind, by);
   }
 

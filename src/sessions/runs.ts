@@ -54,6 +54,8 @@ export interface RunSessionsDeps {
 interface Opened {
   scope: RunScope;
   held: Promise<HeldFile>;
+  /** A talk's thread: its run's end leaves it open. */
+  open?: true;
 }
 
 /** The sessions of one run's agents (a turn's sub-agents; a job's agent and its sub-agents). */
@@ -62,7 +64,7 @@ export class RunSessions {
   /** Each agent's session, by its id, as its start record names it: what a sub-agent's file names as the session it was started from. */
   readonly #sessions = new Map<string, string>();
   /** The runs that are sessions of their own, by agent id: what they are, until each begins. */
-  readonly #asked = new Map<string, { kind: "agent" | "job"; parent: SessionParent }>();
+  readonly #asked = new Map<string, { kind: "agent" | "job" | "talk"; parent: SessionParent }>();
   readonly #opened = new Map<string, Opened>();
   /** The turn their work is kept under: the run's turn, or the run itself where it has none. */
   readonly #turn: string;
@@ -78,11 +80,12 @@ export class RunSessions {
   }
 
   /**
-   * An agent's run is a session of its own: a sub-agent (`agent`), or a job's first agent (`job`).
-   * `by` is the call that started it, none for a job the owner started. Its file begins when its work
-   * does.
+   * An agent's run is a session of its own: a sub-agent (`agent`), a job's first agent (`job`), or
+   * the agent the user talks with (`talk`), whose thread stays open past its run, each message a turn
+   * of it. `by` is the call that started it, none for a job the owner started or a talk. Its file
+   * begins when its work does.
    */
-  open(agent: AgentRef, kind: "agent" | "job", by: ParentCall | undefined): void {
+  open(agent: AgentRef, kind: "agent" | "job" | "talk", by: ParentCall | undefined): void {
     const session = by === undefined ? undefined : this.#sessions.get(by.agent);
     const turn = this.#d.scope.turn;
     const parent: SessionParent = by === undefined ? { owner: true } : { agent: by.agent, call: by.call, ...(session !== undefined ? { session } : {}), ...(turn !== undefined ? { turn } : {}) };
@@ -109,7 +112,8 @@ export class RunSessions {
     const asked = this.#asked.get(agent.id);
     if (asked === undefined || this.#opened.has(agent.id)) return;
     const own = sessionScope(this.#d.scope, session);
-    const opened: Opened = { scope: own, held: this.#d.book.hold(own) };
+    // Its lines are kept with its run's root session, where a database keeps them: the turn's session, or a job's own.
+    const opened: Opened = { scope: own, held: this.#d.book.hold(own, this.#d.scope.session), ...(asked.kind === "talk" ? { open: true as const } : {}) };
     this.#opened.set(agent.id, opened);
     this.#on(opened, (file) => {
       file.begin({ kind: asked.kind, parent: asked.parent, agent: agent.definition });
@@ -141,18 +145,18 @@ export class RunSessions {
     this.#d.tell(this.#closed(opened).catch((error: unknown) => this.#d.log.error("An agent's session file could not be written.", { session: opened.scope.session, error: error instanceof Error ? error.message : String(error) })));
   }
 
-  /** The run ended: each of its sessions is closed as the work of its turn, and let go once written. */
+  /** The run ended: each of its sessions is closed as the work of its turn (a talk's thread stays open), and let go once written. */
   async close(): Promise<void> {
     const opened = [...this.#opened.values()];
     this.#opened.clear();
     await Promise.allSettled(opened.map((one) => this.#closed(one)));
   }
 
-  /** Closes one session as the work of its turn, and lets it go once written. */
+  /** Closes one session as the work of its turn, and lets it go once written; a talk's thread is only let go. */
   async #closed(one: Opened): Promise<void> {
     const { file, release } = await one.held;
     try {
-      if (file.log.entries.every((entry) => entry.type !== "closed")) file.add({ type: "closed", parent: file.log.tip(this.#turn) ?? file.log.leaf, turn: this.#turn });
+      if (one.open !== true && file.log.entries.every((entry) => entry.type !== "closed")) file.add({ type: "closed", parent: file.log.tip(this.#turn) ?? file.log.leaf, turn: this.#turn });
       await file.settled();
     } finally {
       release();

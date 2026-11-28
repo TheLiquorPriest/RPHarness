@@ -1,0 +1,215 @@
+// A root session's database on Bun's own SQLite (build 2's design, §3): chord's portable facade
+// (`SqliteDatabase`), which pi durable's `SqliteStorage` is built over, kept as chord's own Node
+// adapter keeps it: one connection, every operation in call order behind one queue, a transaction
+// holding the queue until it settles, prepared statements cached by their text, WAL with
+// `synchronous = NORMAL`, and a checkpoint of the WAL into the file at close. A database made now
+// is given its page size before anything is written to it, WAL included: SQLite fixes the size
+// with the first page it writes, and a database that is there keeps its own. Its WAL and shared
+// memory files are SQLite's own to remove when the last connection closes cleanly: the SQLite macOS
+// ships keeps them by default (persistent WAL), so that is turned off on every connection, and a
+// clean close leaves the database file alone.
+import { constants, Database, type Statement } from "bun:sqlite";
+import { existsSync, mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import type { SqliteDatabase, SqliteExecutor, SqliteValue } from "@earendil-works/pi-durable/storage/sqlite";
+
+/** How a database is opened: SQLite's own pacing and safety, as the user's `durable` settings give them. */
+export interface SqliteOptions {
+  /** The page size a database made now is given; none: SQLite's own. One that is there keeps its own. */
+  pageBytes?: number;
+  /** `synchronous`: `normal` may lose the last commits to a power loss or a crash of the machine (never to one of the process); `full` syncs each commit, slower. */
+  synchronous: "normal" | "full";
+  /** How long a statement waits for a lock another connection holds; none: no limit. */
+  busyTimeoutMs?: number;
+  /** How many pages the WAL grows to before SQLite folds it into the file; none: only at close. */
+  checkpointPages?: number;
+  /** Opened to read alone: nothing is made, written or locked against a writer. */
+  readOnly?: boolean;
+}
+
+/**
+ * A database another process has open (`code` `seat_held`): one process writes a root session's
+ * database at a time, and a second is refused at once rather than taking the first one's work.
+ */
+export class SeatHeld extends Error {
+  readonly code = "seat_held";
+  constructor(readonly path: string) {
+    super(`Another process has this session's database open, so it cannot be opened here as well: ${path}. Close the other process (an RPH running on the same folder) and try again.`);
+  }
+}
+
+function isBusy(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return code === "SQLITE_BUSY" || code === "SQLITE_LOCKED" || (error instanceof Error && /database is locked|SQLITE_BUSY/i.test(error.message));
+}
+
+/** Runs operations in call order: one waits for every operation before it, an asynchronous one until it settles. */
+class Line {
+  #tail: Promise<unknown> = Promise.resolve();
+  #pending = 0;
+
+  run<T>(operation: () => T | Promise<T>): Promise<T> {
+    if (this.#pending === 0) {
+      try {
+        const done = operation();
+        if (!(done instanceof Promise)) return Promise.resolve(done);
+        return this.#hold(done);
+      } catch (error) {
+        return Promise.reject(error);
+      }
+    }
+    this.#pending += 1;
+    const done = this.#tail.then(operation);
+    return this.#release(done);
+  }
+
+  #hold<T>(done: Promise<T>): Promise<T> {
+    this.#pending += 1;
+    return this.#release(done);
+  }
+
+  #release<T>(done: Promise<T>): Promise<T> {
+    const settled = done.finally(() => {
+      this.#pending -= 1;
+    });
+    this.#tail = settled.then(
+      () => undefined,
+      () => undefined,
+    );
+    return settled;
+  }
+}
+
+class Executor implements SqliteExecutor {
+  constructor(
+    protected readonly db: Database,
+    protected readonly statements: Map<string, Statement>,
+    private readonly gate: (operation: () => unknown) => Promise<unknown>,
+  ) {}
+
+  exec(sql: string): Promise<void> {
+    return this.gate(() => {
+      this.db.exec(sql);
+    }) as Promise<void>;
+  }
+
+  run(sql: string, ...params: SqliteValue[]): Promise<void> {
+    return this.gate(() => {
+      this.statement(sql).run(...params);
+    }) as Promise<void>;
+  }
+
+  runCounted(sql: string, ...params: SqliteValue[]): Promise<number> {
+    return this.gate(() => Number(this.statement(sql).run(...params).changes)) as Promise<number>;
+  }
+
+  get<T extends object>(sql: string, ...params: SqliteValue[]): Promise<T | undefined> {
+    return this.gate(() => (this.statement(sql).get(...params) as T | null) ?? undefined) as Promise<T | undefined>;
+  }
+
+  all<T extends object>(sql: string, ...params: SqliteValue[]): Promise<T[]> {
+    return this.gate(() => this.statement(sql).all(...params) as T[]) as Promise<T[]>;
+  }
+
+  protected statement(sql: string): Statement {
+    let statement = this.statements.get(sql);
+    if (statement === undefined) {
+      statement = this.db.prepare(sql);
+      this.statements.set(sql, statement);
+    }
+    return statement;
+  }
+}
+
+export class BunSqliteDatabase extends Executor implements SqliteDatabase {
+  readonly #line: Line;
+  #closed = false;
+  /** Whether nothing is changed from now on: a transaction then only reads, and takes no write lock. */
+  #queryOnly = false;
+
+  constructor(db: Database) {
+    const line = new Line();
+    super(db, new Map(), (operation) => line.run(operation));
+    this.#line = line;
+  }
+
+  /** Nothing of the database is changed from now on (`query_only`): a statement that would change it fails. */
+  queryOnly(): void {
+    this.db.exec("PRAGMA query_only = 1");
+    this.#queryOnly = true;
+  }
+
+  transaction<T>(callback: (transaction: SqliteExecutor) => Promise<T>): Promise<T> {
+    return this.#line.run(async () => {
+      this.db.exec(this.#queryOnly ? "BEGIN" : "BEGIN IMMEDIATE");
+      const scope = { active: true };
+      const inside = new Executor(this.db, this.statements, async (operation) => {
+        if (!scope.active) throw new Error("A transaction's handle was used after the transaction ended.");
+        return operation();
+      });
+      try {
+        const result = await callback(inside);
+        scope.active = false;
+        this.db.exec("COMMIT");
+        return result;
+      } catch (error) {
+        scope.active = false;
+        try {
+          this.db.exec("ROLLBACK");
+        } catch (rollback) {
+          throw new AggregateError([error, rollback], "A transaction failed and could not be rolled back.");
+        }
+        throw error;
+      }
+    });
+  }
+
+  close(): Promise<void> {
+    return this.#line.run(() => {
+      if (this.#closed) return;
+      this.#closed = true;
+      for (const statement of this.statements.values()) statement.finalize();
+      this.statements.clear();
+      try {
+        this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+      } finally {
+        this.db.close();
+      }
+    });
+  }
+}
+
+/**
+ * Opens (and makes, with its folder) the database at `path`, as pi durable's storage takes one; one
+ * made now has pages of `pageBytes`, where given. It is held alone for as long as it is open
+ * (`locking_mode = EXCLUSIVE`, taken at once): a second process's open is refused with `SeatHeld`.
+ * Opened `readOnly`, a database that is not there is not made; it is held alone the same, and one
+ * another process holds is refused the same. Its opener makes it `queryOnly` once pi durable's
+ * storage has opened it (which checks its schema in a transaction that changes nothing of a
+ * database of this pi durable). SQLite cannot open a WAL database it may not write to once its
+ * `-wal` and `-shm` are gone, as a clean close leaves it, so a reader opens it to write.
+ */
+export function openBunSqlite(path: string, options: SqliteOptions): BunSqliteDatabase {
+  const readOnly = options.readOnly === true;
+  if (!readOnly) mkdirSync(dirname(path), { recursive: true });
+  const made = !existsSync(path);
+  const db = new Database(path, { readwrite: true, create: !readOnly });
+  if (made && options.pageBytes !== undefined) db.exec(`PRAGMA page_size = ${Math.trunc(options.pageBytes)}`);
+  // SQLite removes `-wal` and `-shm` itself at the last clean close, once it holds the file alone; a crash leaves them, for the next open to recover from.
+  db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
+  // Held alone from the first statement that takes the lock until it closes; asked once, at once, so a second process is told now.
+  db.exec("PRAGMA busy_timeout = 0");
+  try {
+    db.exec("PRAGMA locking_mode = EXCLUSIVE");
+    if (!readOnly) db.exec("PRAGMA journal_mode = WAL");
+    db.exec("BEGIN EXCLUSIVE");
+    db.exec("COMMIT");
+  } catch (error) {
+    db.close();
+    throw isBusy(error) ? new SeatHeld(path) : error;
+  }
+  db.exec(`PRAGMA busy_timeout = ${options.busyTimeoutMs ?? 2_147_483_647}`);
+  db.exec(`PRAGMA synchronous = ${options.synchronous === "full" ? "FULL" : "NORMAL"}`);
+  db.exec(`PRAGMA wal_autocheckpoint = ${options.checkpointPages ?? 0}`);
+  return new BunSqliteDatabase(db);
+}

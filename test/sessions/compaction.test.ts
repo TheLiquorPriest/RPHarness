@@ -19,7 +19,9 @@ const TIGHT = "compaction:\n  reserveTokens: 63999\n  keepTurns: 2\n";
 const COMPACTION_WORDS = "Write what the lead must still have after the detail is gone";
 
 test("a first call that would not fit: the lead's call under the rule first, then one summary call written from the compaction part; the summary takes the older turns' place, the newest stay as they were, and the file keeps them all", async () => {
+  // The session file is read off its `.jsonl`: the session in memory and its file, as before build 2.
   const s = (open = await stage({
+    durable: false,
     config: TIGHT,
     files: { [SAVE_RULE]: SAVE },
     answers: [played(1), played(2), played(3), said("Saved."), said("Fixture summary one: the tide was checked."), played(4), said("Saved again."), said("Fixture summary two: the keeper was told."), played(5)],
@@ -79,7 +81,7 @@ test("with no rule at the moment before compaction, the summary call is the firs
 });
 
 test("a session whose first calls fit is never compacted, however many turns it has", async () => {
-  const s = (open = await stage({ files: { [SAVE_RULE]: SAVE }, answers: [1, 2, 3, 4, 5, 6].map(played) }));
+  const s = (open = await stage({ durable: false, files: { [SAVE_RULE]: SAVE }, answers: [1, 2, 3, 4, 5, 6].map(played) }));
   await play(s, ["t1", "t2", "t3", "t4", "t5", "t6"]);
   expect(s.model.requests).toHaveLength(6);
   expect(inOrder(carried(s.model.requests[5]!), ["Intent 1.", "Intent 2.", "Intent 3.", "Intent 4.", "Intent 5."])).toBe(true);

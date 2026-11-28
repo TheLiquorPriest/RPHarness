@@ -19,6 +19,7 @@ export class RunTrace {
   readonly hold: RunHold | undefined;
   readonly #watchers: ((record: AgentRecord) => void)[] = [];
   readonly #thinkers: ((agent: AgentRef, call: number, thinking: string) => void)[] = [];
+  readonly #writers: ((agent: AgentRef, call: number, text: string) => void)[] = [];
   #seq = 0;
 
   constructor(port: TracePort, scope: RunScope, run: string, clock: LoopClock, hold?: RunHold) {
@@ -39,6 +40,11 @@ export class RunTrace {
     this.#thinkers.push(watcher);
   }
 
+  /** Also gives every piece of an agent's text to `watcher`, after the port, as it streams: a talk's answer follows it. */
+  watchText(watcher: (agent: AgentRef, call: number, text: string) => void): void {
+    this.#writers.push(watcher);
+  }
+
   event(agent: AgentRef, parent: ParentCall | undefined, event: TraceEvent): void {
     this.#seq += 1;
     const record: AgentRecord = { seq: this.#seq, run: this.run, scope: this.scope, at: this.clock.now(), agent, ...(parent ? { parent } : {}), event };
@@ -49,5 +55,6 @@ export class RunTrace {
   delta(agent: AgentRef, call: number, piece: { text: string } | { thinking: string }): void {
     this.port.delta({ run: this.run, agent: agent.id, call, ...piece, at: this.clock.now() });
     if ("thinking" in piece) for (const watcher of this.#thinkers) watcher(agent, call, piece.thinking);
+    else for (const watcher of this.#writers) watcher(agent, call, piece.text);
   }
 }

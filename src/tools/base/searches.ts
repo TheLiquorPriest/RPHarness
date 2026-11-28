@@ -42,7 +42,7 @@ export function archiveSearch(deps: BaseToolsDeps, stores: StoresPort | undefine
       const { scope } = at;
       const given = fieldsOf(args);
       const words = await wordsOf(deps.guidance);
-      const sessions = new SessionsStore(deps.env.files, words);
+      const sessions = new SessionsStore(deps.env.files, words, deps.keptSessions);
       const ref = text(given, "ref")?.trim() || undefined;
       if (ref !== undefined) {
         const item = (await sessions.read(scope, ref)) ?? (await stores?.read(scope, ref));

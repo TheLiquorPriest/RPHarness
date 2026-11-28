@@ -31,6 +31,13 @@ with no chat application. It is also what RPH's own tests run on.
 `host/chats/<chat>/` also keeps each turn's given prompt (`turns/<turn>/`), what RPH told the host
 (`events.jsonl`) and its trace (`trace.jsonl`, each run's streamed text in `deltas/`).
 
+Each root session keeps its database in its own folder, `sessions/<session>/rph.sqlite` (a job of no
+chat under the user's jobs folder), and the harness runs its agents on pi durable there: a run is
+stored as it goes and goes on after the host starts again, and the session's lines are kept in it. A
+session an earlier build kept in `sessions/<session>/<session>.jsonl` is read from that file, which is
+never written again. Made with `durable: false`, the host runs every agent in memory and keeps each
+session in its `.jsonl` file, as before.
+
 The tools manifest is `{ "tools": [ { "name", "family", "tier": "read"|"write"|"external", "lane"?, "description" or "descriptionFile", "parameters" (an object schema), "command"? } ] }`.
 A tool with a `command` runs it as you with its arguments as JSON on stdin, once switched on; its JSON
 answer is the result. From the command line only such tools run (a program that embeds the folder

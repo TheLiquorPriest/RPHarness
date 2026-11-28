@@ -13,6 +13,7 @@ import { chatCases, loreCases } from "./chat";
 import type { KitArea, KitContext, KitFactory, KitHost, KitPartFactory, KitPorts } from "./context";
 import { KIT_AREAS } from "./context";
 import { factCases, toolCases } from "./facts";
+import { durableCases } from "./durable";
 import { fileCases } from "./files";
 import { modelCases, secretCases } from "./models";
 import { promptCases } from "./prompt";
@@ -38,11 +39,12 @@ const AREA_CASES: { [A in KitArea]: (ctx: KitContext<A>) => void } = {
   store: storeCases,
   trace: traceCases,
   models: modelCases,
+  durable: durableCases,
 };
 
 /** The ports of a whole host that the areas run against. */
 function portsOf(env: Environment): Pick<Environment, KitArea> {
-  return { files: env.files, chat: env.chat, lore: env.lore, prompt: env.prompt, facts: env.facts, tools: env.tools, store: env.store, trace: env.trace, models: env.models };
+  return { files: env.files, chat: env.chat, lore: env.lore, prompt: env.prompt, facts: env.facts, tools: env.tools, store: env.store, trace: env.trace, models: env.models, ...(env.durable !== undefined ? { durable: env.durable } : {}) };
 }
 
 /** Registers every area's cases for one whole host, under `name`. Each run makes the host over a new folder, and removes the folder after. */

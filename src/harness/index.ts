@@ -4,11 +4,11 @@
 // sessions when the host says so, and compacts one at a turn's start when the lead's first call
 // would not fit (or its provider refused it as too long) or the host asked; it runs the jobs agents
 // and the user start (§13.5); and it gives the pages their ways in: the live view, usage,
-// definitions, rules, models and jobs. It has no way to talk with an agent outside a turn. Each lead's
+// definitions, rules, models and jobs. Where the host gives each root session a database, the user talks with an agent outside a turn (`talk`). Each lead's
 // opening block is kept in the session's file, and what the rules remembered at each turn's end in
 // the host's store, so a restart, or a session open again after a close, goes on with both. A job a
 // restart cut off is found in the host's store.
-import type { Environment, Harness, HarnessOptions, JsonObject, Scope } from "../contract";
+import type { Environment, Harness, HarnessOptions, JsonObject, ReplySink, Scope } from "../contract";
 import { hookSettings, Hooks, type HookTrace, scopeJson } from "../external/hooks";
 import { listFacts, loadGuidance, PartFields, partsApi } from "../files";
 import { limitsWritten } from "../files/definitions";
@@ -21,6 +21,8 @@ import { External } from "../external";
 import { closingOf, type SessionChange, sessionsApi, viewOf } from "../sessions/api";
 import { SessionListing } from "../sessions/listing";
 import { SessionBook } from "../sessions/book";
+import { Seats } from "../durable/seats";
+import { sessionDatabase } from "../durable/sessions";
 import { LiveHub } from "./live";
 import { connectionOf, template } from "./means";
 import { leadOpening, openingOf } from "./opening";
@@ -29,8 +31,9 @@ import { keptOpening, type Opening, Sessions } from "./sessions";
 import { rebuildRequest } from "./requests";
 import { switchRule, testRule } from "./ruletest";
 import { questionsCannot } from "./judge";
-import { agentEffort, agentLimits, formFor, readModelSettings, readSettings } from "./settings";
+import { agentEffort, agentLimits, DEFAULT_SETTINGS, formFor, readModelSettings, readSettings } from "./settings";
 import { Turn, type TurnCore } from "./turn";
+import { Talks } from "./talk";
 import { Registry } from "../tools";
 import { UsageBook } from "./usage";
 
@@ -71,6 +74,8 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   const usage = new UsageBook({ store: env.store, clock: env.clock, log: env.log, files: env.files });
   // Each chat's index of its sessions, brought up to date whenever a session's file changes, so the Sessions page lists without reading them.
   const listing = new SessionListing(env.store, env.log);
+  // Where the host gives each root session a database, every agent runs on pi durable (build 2): a seat for each root session at work, and the sessions' lines kept there.
+  const seats = env.durable !== undefined ? new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable) : undefined;
   // A session of a chat is listed for its chat; a job's of no chat (C-23) is on no chat's list.
   const book = new SessionBook({
     files: env.files,
@@ -81,12 +86,15 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       const { scope } = file;
       if (scope.chat !== undefined) listing.keep(scope, viewOf(file, scope, env.clock.now()), file.log.leftTurns());
     },
+    ...(seats !== undefined && env.durable !== undefined ? { database: sessionDatabase(seats, env.durable, env.store, () => seats.latest) } : {}),
   });
   const external = new External({ files: env.files, switches: env.switches, secret: (user, name) => layer.toolSecret(user, name), log: env.log });
   // The values parts were rendered with are written a moment after the render; they are held here until they have landed.
   const fields = new PartFields();
-  const jobs = new Jobs({ env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, book, external, fields });
-  const core: TurnCore = { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, sessions: new Sessions(), book, jobs, external, fields };
+  const jobs = new Jobs({ env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, book, external, fields, ...(seats !== undefined ? { seats } : {}) });
+  const core: TurnCore = { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, sessions: new Sessions(), book, jobs, external, fields, ...(seats !== undefined ? { seats } : {}) };
+  // A talk with an agent keeps its thread in a database of its own, so there is one only where the host gives each root session a place for one.
+  const talks = seats !== undefined ? new Talks({ core: { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, book, jobs, external, fields, seats }, seats, starting: (user) => layer.turnStarting(user) }) : undefined;
   const turns = new Map<string, Turn>();
   const answering = new Set<Promise<unknown>>();
   // A change of a session made on the host's word, outside any agent's work, is a run of its own,
@@ -122,10 +130,14 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
         { name: "Live items waiting for a listener", count: live.waiting, chars: null },
         { name: "Jobs held in memory", count: jobsHeld.live, chars: null },
         { name: "Jobs waiting for a place", count: jobsHeld.queued, chars: null },
+        { name: "Session databases open", count: seats?.size ?? 0, chars: null },
+        { name: "Talks with a run going on", count: talks?.size ?? 0, chars: null },
       ];
     },
     external: { list: (scope) => external.list(scope) },
     parts: partsApi(env),
+    ...(talks !== undefined ? { talk: (scope: Scope, agent: string, message: string, sink: ReplySink, signal?: AbortSignal) => talks.talk(scope, agent, message, sink, signal) } : {}),
+
     async answer(req, sink, signal) {
       const turn = new Turn(core, req, sink);
       const key = turnKey(req.scope);
@@ -319,12 +331,14 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
 
     async close() {
       for (const turn of turns.values()) turn.stop();
-      await Promise.allSettled([...answering, jobs.close()]);
+      await Promise.allSettled([...answering, jobs.close(), talks?.settled()]);
       // What the turns and jobs rendered is still on its way to the store: a closed harness writes nothing more.
       await fields.settled();
       await external.close();
       await usage.settled();
       await book.settled();
+      // Every root session's database, once its work has ended and what the turns wrote of it is kept.
+      await seats?.close();
       // The chats' indexes of their sessions are written after their files: a process that ends lists them as they stand next time.
       await listing.settled();
       await env.trace.flush();

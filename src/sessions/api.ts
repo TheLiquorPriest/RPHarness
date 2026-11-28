@@ -114,6 +114,9 @@ function compactionsOf(log: SessionLog): CompactionView[] {
 export function sessionsApi(book: SessionBook, d: SessionsDeps): SessionsApi {
   const view = (file: SessionFile, scope: Scope): SessionView => viewOf(file, scope, d.now());
   const turnOf = (scope: Scope): { turn?: string } => (scope.turn !== undefined ? { turn: scope.turn } : {});
+  // A session whose database something works on now is live, so a prune leaves its file (build 2); read when asked, never kept in the index.
+  const lived = async (seen: SessionView): Promise<SessionView> => ((await book.live({ user: seen.user, chat: seen.chat, session: seen.id })) ? { ...seen, live: true } : seen);
+  const livedPage = async (listed: { sessions: SessionView[]; next?: string }): Promise<{ sessions: SessionView[]; next?: string }> => ({ ...listed, sessions: await Promise.all(listed.sessions.map(lived)) });
   // An agent's run is off the path with the turn it was played in (a swipe, a delete), as that turn's session says; its file is kept.
   const placed = async (seen: SessionView): Promise<SessionView> => {
     const parent = seen.parent;
@@ -224,29 +227,29 @@ export function sessionsApi(book: SessionBook, d: SessionsDeps): SessionsApi {
 
     get: async (scope) => {
       const seen = await book.with(scope, (file) => (file.header === undefined && file.log.entries.length === 0 ? undefined : view(file, scope)));
-      return seen === undefined ? undefined : placed(seen);
+      return seen === undefined ? undefined : lived(await placed(seen));
     },
 
     async list(user, chat, page) {
       const scope: Scope = { user, chat, session: ANY_SESSION };
       const limit = page?.limit ?? (await d.pageSize(scope));
       const indexed = await d.listing.all(user, chat);
-      if (indexed !== undefined) return pageOf(indexed, page?.after, limit);
-      // No index yet (or the store lost it): made again from the files, once, and listed from it.
+      if (indexed !== undefined) return livedPage(pageOf(indexed, page?.after, limit));
+      // No index yet (or the store lost it): made again from the files and the sessions a database keeps, once, and listed from it.
       const { files } = d;
       const folder = (await files.places(scope)).session.replace(/[^/]+\/$/, "");
       // Every session the chat has: a host's own cap on one find would cut the list short with no sign of it.
       const found = await files.find(scope, { by: "glob", pattern: "*/*.jsonl", limit: Number.MAX_SAFE_INTEGER, ...(folder !== "" ? { path: folder } : {}) });
-      if (found.status === "refused") return { sessions: [] };
-      const ids = found.hits.flatMap((hit) => {
+      const onDisk = found.status === "refused" ? [] : found.hits.flatMap((hit) => {
         const [session, name] = hit.path.slice(folder.length).split("/");
         return hit.type === "file" && session !== undefined && name === `${session}.jsonl` ? [session] : [];
       });
+      const ids = [...new Set([...onDisk, ...(await book.databaseSessions(user, chat))])];
       // One file at a time, each let go once its view is made: a chat's sessions are never in memory all at once.
       const made: { view: SessionView; left: string[] }[] = [];
       for (const session of ids) made.push(await book.with({ user, chat, session }, (file) => ({ view: view(file, { user, chat, session }), left: file.log.leftTurns() })));
       await d.listing.rebuild(user, chat, made);
-      return pageOf((await d.listing.all(user, chat)) ?? [], page?.after, limit);
+      return livedPage(pageOf((await d.listing.all(user, chat)) ?? [], page?.after, limit));
     },
 
     carried: (scope, carry) =>

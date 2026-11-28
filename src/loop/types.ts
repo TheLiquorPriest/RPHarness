@@ -1,5 +1,5 @@
 // What the agent runner takes and gives, beyond the contract's own types.
-import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
+import type { AgentEvent, AgentMessage, AgentOptions, AgentTool, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, Message, Model } from "@earendil-works/pi-ai";
 import type { AgentRef, AgentStatus, CallFailureKind, CallPermission, CallRefusal, Clock, JsonSchema, JsonValue, LimitHit, RequestPartKind, Sampling, ToolContent, ToolCtx, ToolResult, Usage } from "../contract";
 import type { RetryTerms } from "../model/failure";
@@ -8,6 +8,46 @@ import type { ParentCall } from "./trace";
 
 /** What the loop needs of the host's clock: the time, and timers. */
 export type LoopClock = Pick<Clock, "now" | "setTimeout" | "clearTimeout">;
+
+/**
+ * The loop an agent's work runs on, as the runner drives it: what it uses of pi-agent-core's
+ * `Agent`, which has this shape. A seat's loop (`src/durable/loop.ts`) runs the same work on a
+ * conversation pi durable keeps, with the same hooks and events.
+ */
+export interface AgentLoop {
+  readonly state: {
+    messages: AgentMessage[];
+    readonly model: Model<Api>;
+    readonly thinkingLevel: ThinkingLevel;
+    readonly isStreaming: boolean;
+    readonly pendingToolCalls: ReadonlySet<string>;
+  };
+  subscribe(listener: (event: AgentEvent) => void): () => void;
+  prompt(message: AgentMessage | AgentMessage[]): Promise<void>;
+  continue(): Promise<void>;
+  steer(message: AgentMessage): void;
+  followUp(message: AgentMessage): void;
+  abort(): void;
+}
+
+/**
+ * Makes the loop an agent runs on, from what the runner would make pi-agent-core's `Agent` with, the
+ * tools it holds, and the words it answers a call with that was cut off before it finished (its
+ * file's `unfinished`; none leaves the answer empty), which a seat's loop needs for a call a crash cut off.
+ */
+export type LoopMaker = (options: AgentOptions, tools: readonly AgentTool<any>[], unfinished: (tool: string) => string | undefined) => AgentLoop;
+
+/**
+ * What a loop marks the end of a call with (`tool_execution_end`'s `result.details`) when the call
+ * was cut off before it finished and is answered in the runner's words for that, which the loop gave
+ * it already: a crash cut it off, and the run taken up again ends it so in the trace.
+ */
+export const CUT_OFF = "rph.cutOff";
+
+/** Whether a call's end is one a loop marked as cut off (`CUT_OFF`). */
+export function isCutOff(details: unknown): boolean {
+  return typeof details === "object" && details !== null && (details as { [CUT_OFF]?: unknown })[CUT_OFF] === true;
+}
 
 /**
  * A tool as the runner takes it. A host's tool (`HostTool`) has this shape; so do RPH's own base

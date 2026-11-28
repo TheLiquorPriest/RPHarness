@@ -38,6 +38,7 @@ export { checkSettingValue } from "./harness/settings/check";
 export { DEFINITION_FIELDS } from "./files/api";
 export { parseDefinition } from "./files/definitions";
 export { OWNER_ONLY } from "./owner";
+export { SeatHeld } from "./durable/sqlite";
 export { placeOf } from "./model/place";
 export { runPattern, type PatternRun } from "./files/pattern";
 export { renderTemplate, templateOf, type TemplateRender } from "./files/template";

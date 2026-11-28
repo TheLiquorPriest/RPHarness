@@ -75,6 +75,8 @@ export interface JobView {
   more?: JobLimits;
   /** For a tag check (C-20): the connection it measures, by id. Its `agent` is `tag-check`, the part whose turns it plays. */
   check?: { connection: string };
+  /** What its start said becomes of it if RPH stops while it is under way and starts again (`JobStart.afterRestart`), kept as given. */
+  afterRestart?: "interrupted";
 }
 
 /**
@@ -147,6 +149,14 @@ export interface JobStart {
   for?: string;
   leave?: string[];
   limits?: JobLimits;
+  /**
+   * What becomes of the job if RPH stops while it is under way (queued, held, running or asking)
+   * and starts again. Absent: as the setting `durable.resumeJobs` says. `"interrupted"`: it never
+   * goes on or waits again by itself: it is listed as interrupted, with Resume, and its task in its
+   * database is ended, so nothing of it runs. For a host whose own record of the job, or what its
+   * tools need of it, does not outlast the process. Kept on the job (`JobView.afterRestart`).
+   */
+  afterRestart?: "interrupted";
 }
 
 /** The owner's two switches over all of his jobs (today's Jobs page): none may start; every job held. Kept in the host's store, so a restart keeps them. */
@@ -304,6 +314,8 @@ export interface SessionView {
   closedHow?: "user" | "turn" | "host" | "run" | "job";
   /** The session and turn it was forked from, for a branch (§10.10). */
   from?: { chat: string; session: string; turn: string };
+  /** Where its lines are kept in its root session's database (build 2): that database is open in this process (something works on it, or it waits out `durable.idleSeconds`, or it is closing), so the session's folder must be left where it is until it is no longer live. */
+  live?: true;
   /** Turns played in it. */
   turns: number;
   /** A compaction the host asked for (`compact`), waiting for the session's next turn. */
@@ -814,6 +826,8 @@ export interface Harness {
   turnShown(scope: Scope): Promise<void>;
   /**
    * The user talks with an agent (the assistant, or one kept alive past the reply, §13.4); its answer goes to `sink`.
+   * `scope.session` is the thread, which the host picks; the harness has `talk` where the host gives each root session
+   * a database (`Environment.durable`), which keeps the thread's work. A message to a thread at work goes into that work.
    * `talk` is absent until the harness has it: a host asks whether it is there and offers what
    * depends on it only then. Nothing stands in for a missing one.
    */

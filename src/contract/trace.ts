@@ -189,6 +189,13 @@ export type TraceEvent =
   /** A run began: a turn, a job's run, or a talk with an agent; `lead` is the definition it started with. */
   | { kind: "run_started"; run: "turn" | "job" | "talk"; turn?: TurnKind; lead: string }
   /**
+   * A run went on after RPH started again (build 2, a host that gives each root session a database):
+   * the work the process that stopped had under way, found where its database keeps it. `agents`:
+   * the handles of the agents whose work went on, each of which starts again with `agent_started`
+   * marked `resumed`.
+   */
+  | { kind: "resumed"; run: "turn" | "job" | "talk"; agents: string[]; after: "restart" }
+  /**
    * An agent began work, on its model, in its own session, with what it was given by name. `effort`:
    * the level its model is sent; `set`: the level it is set to (by its definition, a setting or its
    * connection), which differs where the model has no level so high and is sent the nearest it has,
@@ -200,10 +207,11 @@ export type TraceEvent =
    * calls are for; `for`: the purpose it works for, where one is known: the one its start named, or
    * since a message to it named one, that one (a job's agent whose start named none: the definition
    * it runs as); `sent`: each item it was handed, with its size and who chose it (`given` names them
-   * as it always did); `api`: the model layer's name for the API its connection's provider speaks. A
+   * as it always did); `api`: the model layer's name for the API its connection's provider speaks;
+   * `resumed`: its work went on after RPH started again, from where its database kept it (build 2). A
    * record made before RPH gave these has none of them.
    */
-  | { kind: "agent_started"; definition: string; connection: string; model: string; effort?: Effort; set?: Effort; session: string; given: string[]; tools?: { tokens: number; most: number }; judges?: { rule: string; agent: string }; operation?: AgentOperation; for?: string; sent?: SentItem[]; api?: string }
+  | { kind: "agent_started"; definition: string; connection: string; model: string; effort?: Effort; set?: Effort; session: string; given: string[]; tools?: { tokens: number; most: number }; judges?: { rule: string; agent: string }; operation?: AgentOperation; for?: string; sent?: SentItem[]; api?: string; resumed?: true }
   /**
    * A tool an agent's list names is not held (§6.8), told once a session and definition: its
    * definition lists a name nobody registered (`unregistered`); a host's tool takes a name of RPH's

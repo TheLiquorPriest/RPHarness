@@ -58,6 +58,12 @@ export interface Environment {
   /** What a person calls an agent, in the lines a person reads. Without it, an agent is named by its definition's name. */
   names?: NamesPort;
   /**
+   * Where each root session's database is kept (build 2): with it, RPH runs its agents on pi durable,
+   * each run stored as it goes and going on after RPH starts again. Without it, every agent runs in
+   * memory and each session is kept in its file alone, as before.
+   */
+  durable?: DurablePort;
+  /**
    * The host's own setting keys, as its `SettingDef.key` writes them (`turn.passConnection`), read from
    * the same config files as RPH's. A host's keys share groups with RPH's, so RPH, which logs each key
    * in a section of its own that names none of its settings, passes these over. Without it, every key
@@ -66,6 +72,19 @@ export interface Environment {
   readonly settingKeys?: readonly string[];
   clock: Clock;
   log: Log;
+}
+
+/**
+ * The place of a root session's database (build 2's design, §3): a scene's session, a talk thread, or
+ * a job started outside a turn. It holds that session's conversation and everything owned beneath it,
+ * the sub-agents, instances, forks and jobs its turns start among them, so a prune of the session's
+ * folder takes it whole.
+ */
+export interface DurablePort {
+  /** The absolute path of the database of root session `session` of `user` (in `chat`, or of no chat), inside that session's own folder; its folder need not exist. */
+  file(owner: { user: string; chat?: string; session: string }): Promise<string>;
+  /** Every database is opened to read alone (a host that only looks, such as a command line beside a running app): nothing is made or written, and one another process has open is refused with `seat_held`. */
+  readOnly?: true;
 }
 
 /**

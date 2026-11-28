@@ -84,18 +84,18 @@ export async function layFolderSeed(seed: KitSeed, place: string): Promise<void>
   await put(join(place, "host", "tools.json"), json(KIT_MANIFEST));
 }
 
-/** Makes a folder host over `place`, laying the seed there first when the place is empty. */
-export async function makeFolderHost(seed: KitSeed, place: string): Promise<FolderHost> {
+/** Makes a folder host over `place`, laying the seed there first when the place is empty; `durable`, with a place for each root session's database. */
+export async function makeFolderHost(seed: KitSeed, place: string, durable?: true): Promise<FolderHost> {
   const laid = await access(join(place, "files")).then(
     () => true,
     () => false,
   );
   if (!laid) await layFolderSeed(seed, place);
-  return createFolderHost({ dir: place, user: seed.scope.user, tools: KIT_HANDLERS });
+  return createFolderHost({ dir: place, user: seed.scope.user, tools: KIT_HANDLERS, ...(durable !== undefined ? { durable } : {}) });
 }
 
-/** The kit's factory for the folder host. */
+/** The kit's factory for the folder host, which gives a place for each root session's database. */
 export const folderKitFactory: KitFactory = async (seed, place) => {
-  const env = await makeFolderHost(seed, place);
+  const env = await makeFolderHost(seed, place, true);
   return { env, close: () => env.close() };
 };

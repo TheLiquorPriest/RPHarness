@@ -38,6 +38,7 @@ What it has:
 | `src/contract/` | What a host implements and what RPH offers it. A host imports only this, `createHarness` (with the members of `Harness`, `parts` among them), the pure helpers of `rp-harness/helpers`, and the entries `rp-harness/hosts/folder`, `rp-harness/testing/rig` and `rp-harness/testing/kit`. |
 | `src/harness/` | `createHarness`: a whole turn for the lead; the gate; settings; the judge. |
 | `src/loop/` | The agent runner on pi: limits, stop codes, rules in the loop, trace. |
+| `src/durable/` | The seat on pi durable: a root session's database, the loop the runner runs on there, and the record its work is found again by. |
 | `src/reply/` | The reply and its forms. |
 | `src/files/` | File tools; definitions, skills, rules and prompt parts loaded from files; the rule engine. |
 | `src/agents/` | Sub-agents and what each owns. |

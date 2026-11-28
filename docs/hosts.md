@@ -40,6 +40,7 @@ the user and its session.
 | `events` (`TurnEvents`) | `intent`, `attachments`, `consent`, `gapCheck`, `dropStaged`, `ruleFired`, `suggestion`, `released`, `ended`, `job` | What RPH tells the host as a turn runs: the lead's intent record, what a sub-agent is given (the host gives its own views' text; the moment names the purpose it was started for, marks a preview, whose list the host gives text for and keeps no record of, and, where the agent whose call named items plays a character, names that character in `handedBy`: the host then gives the call's names, those `from: "delegate"`, only where they are that character's own to hold), a consent grant, a gap check's results, an agent's writes to drop, a rule that fired, a suggestion to file, the reply released, the lead's run over, a job's change. |
 | `approvals` (`ApprovalsPort`, optional) | `permission`, `ask` | The user's Auto, Confirm or Never per lane, and his answer to a Confirm. Without it every lane is Auto. A Confirm holds every call of the same model message until it is answered. |
 | `switches` (`SwitchesPort`, optional) | `state` | Whether each thing that runs a command or calls out (a hook, a rule's command, a command or HTTP tool, an MCP server, a connection whose key was given for another place) is `on`, `off` or `waiting` for the user, asked by kind, name and exactly what it runs. Only the server's operator switches; a thing just written or changed waits. Without it, all are off. |
+| `durable` (`DurablePort`, optional) | `file` | The absolute path of each root session's database (a scene's session, a talk thread, a job started outside a turn), inside that session's own folder: `file({user, chat, session})`, the same every time it is asked. With it, RPH runs its agents on pi durable, each run stored as it goes and going on after RPH starts again; the database holds the session's conversation and everything owned beneath it, so a prune of the session's folder takes it whole. Without it, every agent runs in memory, as before. |
 | `clock`, `log` | | Time and timers (a test gives the rig's clock), and the host's log. |
 
 ## What a host calls
@@ -72,7 +73,7 @@ the user and its session.
 ## Checking a host: the kit
 
 `rp-harness/testing/kit` checks each port against what the contract asks, area by area (`files`,
-`chat`, `lore`, `prompt`, `facts`, `tools`, `store`, `trace`, `models`). Give it a factory that lays
+`chat`, `lore`, `prompt`, `facts`, `tools`, `store`, `trace`, `models`, `durable`; the last asks nothing of a host that gives no `durable` port). Give it a factory that lays
 the kit's seed (`KIT_SEED`: a user, a chat, its files, messages, lore) into a fresh place in your
 host's own way and makes the environment over it:
 

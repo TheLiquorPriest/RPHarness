@@ -268,3 +268,16 @@ words say after "`~`:".
 | `sessions.page` | whole ≥ 1 | 50 | all | **Sessions a page.** Sessions listed in one page of the Sessions page when it asks for no number. |
 | `sessions.carriedResultTokens` | whole ≥ 0, or `~` | 300 | all | **A call's answer, carried.** Tokens of one tool call's answer that a session carries into its later turns. A longer answer that a file holds whole is carried by its head, with how much that is of how much and that file; an answer no file holds, a failed call's answer, and every call's arguments and reports, are carried whole. At 0 it is carried by that line alone. `~`: each answer whole. |
 | `sessions.maxUnwrittenMiB` | whole ≥ 1 | 64 | shipped, global | **Most session lines held unwritten.** Mebibytes of session lines held in memory, every session's, while their files cannot be written (a full disk, a folder taken away, a host that refuses), to go out with the next write that lands. Past them, a turn or a job whose own session file cannot be written is stopped and ends failed, saying why; what is held stays held. |
+
+## `durable`
+
+Where a host gives a place for each root session's database (`Environment.durable`), RPH runs its agents on pi durable: each run is stored as it goes and goes on after RPH starts again. These are bounds of the process.
+
+| Key | Takes | Default | Levels | What it is |
+|---|---|---|---|---|
+| `durable.idleSeconds` | whole ≥ 0, or `~` | 600 | shipped, global | **A session's database kept open.** Seconds a session's database stays open after its last work ends, so its next turn opens nothing again. A session that is closed and has nothing at work is let go at once. None keeps every database open while RPH runs. `~`: kept open while RPH runs. |
+| `durable.restartLimit` | whole ≥ 1, or `~` | 5 | shipped, global | **Restarts a task may be cut off by.** How many times in a row a piece of stored work (a run, a tool call, a job) may be cut off by RPH stopping before it ends as failed instead of going on. A job that stops RPH each time it goes on would otherwise keep RPH from ever starting. None never ends one for it. `~`: no limit. |
+| `durable.resumeJobs` | yes or no | yes | shipped, global | **Jobs go on after a restart.** Whether a job at work when RPH stopped goes on by itself when RPH starts again. Off, it is listed as interrupted, with Resume. |
+| `durable.resumeTurns` | yes or no | no | shipped, global | **Turns go on after a restart.** Whether a turn at work when RPH stopped goes on when RPH starts again. Off, the turn ends as interrupted, as before. |
+| `durable.progressMs` | whole ≥ 0 | 100 | shipped, global | **Pace of what is stored as it comes.** Milliseconds between two stored pieces of an answer being written, or of a tool's output, as they come. |
+| `durable.persistWithinMs` | whole ≥ 0 | 1000 | shipped, global | **Longest an answer waits to be stored.** Milliseconds a piece of an answer being written may wait in memory before it is stored: about this much of an answer is what a crash may lose. |

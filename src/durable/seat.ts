@@ -249,6 +249,11 @@ export class Seat {
     return { conversation, work: work.slice(0, at + 1) };
   }
 
+  /** Lets go of every agent's loop: nothing holds the seat, so no agent's work on it goes on. */
+  forget(): void {
+    this.#loops.clear();
+  }
+
   /** Stops the work of a conversation and of everything owned beneath it. */
   abort(conversation: ConversationId): void {
     void this.#conversation(conversation)

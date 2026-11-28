@@ -21,7 +21,7 @@ export interface KitHost {
 export type KitFactory = (seed: KitSeed, place: string) => Promise<KitHost>;
 
 /** The areas of the kit, in the order a whole host runs them. Each is named for the one port of `Environment` it runs against. */
-export const KIT_AREAS = ["files", "chat", "lore", "prompt", "facts", "tools", "store", "trace", "models"] as const;
+export const KIT_AREAS = ["files", "chat", "lore", "prompt", "facts", "tools", "store", "trace", "models", "durable"] as const;
 
 export type KitArea = (typeof KIT_AREAS)[number];
 

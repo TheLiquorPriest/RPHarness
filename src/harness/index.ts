@@ -21,6 +21,7 @@ import { External } from "../external";
 import { closingOf, type SessionChange, sessionsApi, viewOf } from "../sessions/api";
 import { SessionListing } from "../sessions/listing";
 import { SessionBook } from "../sessions/book";
+import { Seats } from "../durable/seats";
 import { LiveHub } from "./live";
 import { connectionOf, template } from "./means";
 import { leadOpening, openingOf } from "./opening";
@@ -86,7 +87,9 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   // The values parts were rendered with are written a moment after the render; they are held here until they have landed.
   const fields = new PartFields();
   const jobs = new Jobs({ env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, book, external, fields });
-  const core: TurnCore = { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, sessions: new Sessions(), book, jobs, external, fields };
+  // Where the host gives each root session a database, every agent runs on pi durable (build 2): a seat for each root session at work.
+  const seats = env.durable !== undefined ? new Seats(env.durable, env.log) : undefined;
+  const core: TurnCore = { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, sessions: new Sessions(), book, jobs, external, fields, ...(seats !== undefined ? { seats } : {}) };
   const turns = new Map<string, Turn>();
   const answering = new Set<Promise<unknown>>();
   // A change of a session made on the host's word, outside any agent's work, is a run of its own,
@@ -122,6 +125,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
         { name: "Live items waiting for a listener", count: live.waiting, chars: null },
         { name: "Jobs held in memory", count: jobsHeld.live, chars: null },
         { name: "Jobs waiting for a place", count: jobsHeld.queued, chars: null },
+        { name: "Session databases open", count: seats?.size ?? 0, chars: null },
       ];
     },
     external: { list: (scope) => external.list(scope) },
@@ -325,6 +329,8 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       await external.close();
       await usage.settled();
       await book.settled();
+      // Every root session's database, once its work has ended and what the turns wrote of it is kept.
+      await seats?.close();
       // The chats' indexes of their sessions are written after their files: a process that ends lists them as they stand next time.
       await listing.settled();
       await env.trace.flush();

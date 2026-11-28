@@ -326,20 +326,37 @@ export class DurableLoop implements AgentLoop {
   }
 
   /**
-   * An answer (pi durable's `onYield`): the runner's `finishTurn`, then what was steered or followed
-   * up meanwhile; where there is any, the run goes on with it. The content pi durable writes for its
-   * record; the messages themselves are this work's own.
+   * An answer (pi durable's `onYield`), as pi-agent-core's loop ends a turn: the calls of an answer
+   * cut at its length limit are never run, each answered as not run (the runner words it); then the
+   * runner's `finishTurn`, then what was steered in. The run goes on after such calls, with what
+   * was steered or, where none was, followed up, or where the runner asked it to. The content pi
+   * durable writes for its record; the messages themselves are this work's own.
    */
   async onYield(answer: AssistantMessage): Promise<UserMessage["content"] | undefined> {
     const last = this.#messages.at(-1) ?? answer;
     const message = last.role === "assistant" ? last : answer;
-    const decision: AgentTurnDecision | undefined = (await this.#o.finishTurn?.({ message, toolResults: [], context: { messages: this.#messages, tools: this.#tools }, newMessages: this.#added })) ?? undefined;
-    this.#emit({ type: "turn_end", message, toolResults: [] });
+    const cut = message.stopReason === "length" ? message.content.filter((part): part is ToolCall => part.type === "toolCall") : [];
+    const results = cut.map((call) => this.#unrun(call));
+    const decision: AgentTurnDecision | undefined = (await this.#o.finishTurn?.({ message, toolResults: results, context: { messages: this.#messages, tools: this.#tools }, newMessages: this.#added })) ?? undefined;
+    this.#emit({ type: "turn_end", message, toolResults: results });
     if (decision?.action === "end" || this.#aborted) return undefined;
-    const queued = this.#steering.length > 0 ? this.#steering : this.#followUps;
-    const placed = this.#place(queued);
-    if (placed.length === 0) return undefined;
-    return placed.flatMap((message) => (message.role === "user" ? (typeof message.content === "string" ? [{ type: "text" as const, text: message.content }] : message.content) : []));
+    const steered = this.#place(this.#steering);
+    const placed = steered.length > 0 || results.length > 0 ? steered : this.#place(this.#followUps);
+    if (placed.length === 0 && results.length === 0 && decision?.action !== "continue") return undefined;
+    return placed.flatMap((one) => (one.role === "user" ? (typeof one.content === "string" ? [{ type: "text" as const, text: one.content }] : one.content) : []));
+  }
+
+  /** A call of an answer cut at its length limit: never run, and answered so, with pi-agent-core's events for it; the runner gives its words. */
+  #unrun(call: ToolCall): ToolResultMessage {
+    this.#emit({ type: "tool_execution_start", toolCallId: call.id, toolName: call.name, args: call.arguments });
+    const result: AgentToolResult<any> = { content: [], details: {} };
+    this.#emit({ type: "tool_execution_end", toolCallId: call.id, toolName: call.name, result, isError: true });
+    const message: ToolResultMessage = { role: "toolResult", toolCallId: call.id, toolName: call.name, content: result.content, details: result.details, isError: true, timestamp: Date.now() };
+    this.#messages.push(message);
+    this.#added.push(message);
+    this.#emit({ type: "message_start", message });
+    this.#emit({ type: "message_end", message });
+    return message;
   }
 
   /** Places what was queued into its work, every message at once (`steeringMode` and `followUpMode` "all"), as pi-agent-core places them. */

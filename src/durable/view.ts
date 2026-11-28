@@ -19,6 +19,14 @@ export const INPUT = "rph.input";
 export const VIEW = "rph.view";
 /** A start of no message of its own (the agent's whole input is its fixed context): a user message of no content, so pi durable finds something to answer. Not of its work. */
 export const START = "rph.start";
+/**
+ * A message given to an agent while it works (a steer, a follow-up: a person's message to a busy
+ * thread, `agent_message` to a kept agent at work), stored the moment it is given, with an id of its
+ * own, before any request carries it. Data only, so it is neither the conversation's context nor its
+ * natural order. Each record of the work names the ids of those it holds (`placed`); one no record
+ * names went into no request yet, and goes back into the work when the conversation is opened again.
+ */
+export const QUEUED = "rph.queued";
 
 /** One message of a record of the work: an entry's message at its place in it, or a message whole. */
 export type Item = { e: number; i: number } | { m: Message };
@@ -67,6 +75,30 @@ export function natural(entries: readonly EntryRecord[]): { message: Message; it
     }
   }
   return out;
+}
+
+/** The ids of the messages given at work that the last record of the work holds. */
+export function placedOf(entries: readonly EntryRecord[]): string[] {
+  const data = entries.findLast((entry) => entry.kind === VIEW)?.data;
+  const placed = typeof data === "object" && data !== null && !Array.isArray(data) ? (data as { placed?: unknown }).placed : undefined;
+  return Array.isArray(placed) ? placed.filter((id): id is string => typeof id === "string") : [];
+}
+
+/**
+ * The messages given to an agent at work that no request carried: those since its agent began
+ * afresh on the conversation (the last record marked `fresh`) that the last record does not name,
+ * in the order given.
+ */
+export function unplaced(entries: readonly EntryRecord[]): { id: string; message: AgentMessage }[] {
+  const placed = new Set(placedOf(entries));
+  const from = entries.findLastIndex((entry) => entry.kind === VIEW && typeof entry.data === "object" && entry.data !== null && !Array.isArray(entry.data) && (entry.data as { fresh?: unknown }).fresh === true);
+  return entries.slice(from + 1).flatMap((entry) => {
+    const data = entry.data;
+    if (entry.kind !== QUEUED || typeof data !== "object" || data === null || Array.isArray(data)) return [];
+    const { id, message } = data as { id?: unknown; message?: unknown };
+    if (typeof id !== "string" || placed.has(id)) return [];
+    return typeof message === "object" && message !== null && "role" in message ? [{ id, message: message as AgentMessage }] : [];
+  });
 }
 
 /** The work as it stood at the last record of it and every entry after: what an agent on this conversation goes on from. */

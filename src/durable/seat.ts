@@ -22,7 +22,7 @@ import type { LoopMaker } from "../loop/types";
 import { DurableLoop } from "./loop";
 import { openBunSqlite } from "./sqlite";
 import { keptLoop } from "./kept";
-import { entriesOf, INPUT, type Item, natural, rebuilt, START, VIEW } from "./view";
+import { entriesOf, INPUT, type Item, natural, placedOf, QUEUED, rebuilt, START, unplaced, VIEW } from "./view";
 
 /** What a seat is opened with: the database's path and the user's settings for pi durable's own pacing and limits. */
 export interface SeatOptions {
@@ -100,6 +100,8 @@ interface Record {
   base: Item[];
   /** The newest entry whose messages were found in its work. */
   scanned: number;
+  /** The ids of the messages given at work that its records have held (`rph.queued`). */
+  placed: string[];
 }
 
 export class Seat {
@@ -116,10 +118,16 @@ export class Seat {
   readonly #calls = new AsyncLocalStorage<Call>();
   /** Tasks of RPH's own the seat runs beside its agents' work (a job, a kept agent's anchor), by their names. */
   readonly #tasks = new Map<string, AnyTask>();
+  /** Each conversation's messages given while its agent worked, as their storing goes: one after another, in the order given. */
+  readonly #queued = new Map<ConversationId, Promise<void>>();
+  /** Each message given at work by its stored id, so a record names those it holds. */
+  readonly #given = new WeakMap<object, string>();
+  readonly #report: (report: Report) => void;
 
-  private constructor(harness: Harness, registry: Registry) {
+  private constructor(harness: Harness, registry: Registry, report: (report: Report) => void) {
     this.harness = harness;
     this.#registry = registry;
+    this.#report = report;
   }
 
   /** Opens the root session's database, made where there is none. Nothing runs until an agent's work asks for it (`run`). */
@@ -163,7 +171,7 @@ export class Seat {
       },
       context,
     );
-    const seat = new Seat(harness, registry);
+    const seat = new Seat(harness, registry, options.report);
     holder.stream = (streamOptions) => seat.#stream(streamOptions);
     seat.#install();
     return seat;
@@ -187,16 +195,21 @@ export class Seat {
   async loop(conversation: ConversationId, start: { fresh: true; view?: AgentMessage[] } | { fresh: false }): Promise<LoopMaker> {
     let view: AgentMessage[];
     let record: Record;
+    let queued: AgentMessage[] = [];
     if (start.fresh) {
       view = [...(start.view ?? [])];
-      record = { at: 0, base: [], scanned: 0 };
+      record = { at: 0, base: [], scanned: 0, placed: [] };
     } else {
       const entries = await entriesOf(await this.#conversation(conversation), context);
       view = rebuilt(entries);
+      // What was given to it while it worked and went into no request: placed again at its next.
+      const waiting = unplaced(entries);
+      for (const { id, message } of waiting) this.#given.set(message, id);
+      queued = waiting.map(({ message }) => message);
       const last = entries.findLast((entry) => entry.kind === VIEW);
       // What it rebuilt is found where it was read: the record's items as they stood, the entries after it by their places.
       const items = itemsOf(last);
-      record = { at: last?.id ?? 0, base: items, scanned: entries.at(-1)?.id ?? 0 };
+      record = { at: last?.id ?? 0, base: items, scanned: entries.at(-1)?.id ?? 0, placed: placedOf(entries) };
       const after = natural(entries.filter((entry) => entry.id > record.at));
       const from = view.length - after.length;
       after.forEach(({ item }, at) => {
@@ -210,13 +223,39 @@ export class Seat {
     }
     const initial = [...view];
     return (options: AgentOptions, tools: readonly AgentTool<any>[], unfinished: (tool: string) => string | undefined) => {
-      const loop = new DurableLoop(this, conversation, options, tools, view, unfinished);
+      const loop = new DurableLoop(this, conversation, options, tools, view, unfinished, queued);
       this.#loops.set(conversation, loop);
       this.#records.set(loop, record);
       this.#unfound.set(loop, { inputs: [], answers: [], results: new Map() });
       this.#ready.set(loop, this.#prepare(loop, start.fresh ? initial : undefined));
       return loop;
     };
+  }
+
+  /**
+   * Stores a message given to a loop's agent while it works (`rph.queued`), with an id of its own, at
+   * once and after any given before it: a crash before a request carries it leaves it to go into the
+   * next request after the storage is opened again. One that cannot be stored is reported, and is
+   * still given.
+   */
+  queue(loop: DurableLoop, message: AgentMessage): void {
+    const id = crypto.randomUUID();
+    this.#given.set(message, id);
+    const before = this.#queued.get(loop.conversation) ?? Promise.resolve();
+    const stored = before
+      .then(async () => {
+        await this.#ready.get(loop);
+        const handle = await this.#conversation(loop.conversation);
+        const entry = await handle.submit({ type: "write", entry: { kind: QUEUED, data: JSON.parse(JSON.stringify({ id, message })) as JsonObject } }, context);
+        await entry.status(context);
+      })
+      .catch((error: unknown) => this.#report({ kind: "storage_failed", error }));
+    this.#queued.set(loop.conversation, stored);
+  }
+
+  /** Settles once every message given to the conversation's agent so far is stored. */
+  async queued(conversation: ConversationId): Promise<void> {
+    await this.#queued.get(conversation);
   }
 
   /** The conversations of the seat with a run under way: what a reopen finds cut off, which their agents' loops go on with (`WorkInput.resume`). */
@@ -332,14 +371,18 @@ export class Seat {
       if (own !== undefined) this.#items.set(own, item);
     }
     for (const entry of entries) record.scanned = Math.max(record.scanned, entry.id);
-    const items: Item[] = (start ?? loop.state.messages).filter(isMessage).map((message) => this.#items.get(message) ?? { m: message });
+    const work = (start ?? loop.state.messages).filter(isMessage);
+    const items: Item[] = work.map((message) => this.#items.get(message) ?? { m: message });
     const now = JSON.stringify(items);
     if (start === undefined && now === JSON.stringify([...record.base, ...found.map(({ item }) => item)])) return;
-    const entry = await handle.submit({ type: "write", entry: { kind: VIEW, data: json({ items }) } }, context);
-    const placed = await entry.status(context);
-    record.at = "entry" in placed && typeof placed.entry === "number" ? placed.entry : ((await entriesOf(handle, context, record.at)).findLast((one) => one.kind === VIEW)?.id ?? record.at);
+    // The messages given at work that its work holds now, by their ids, with those an earlier record named: none of them goes in again after a reopen.
+    const placed = start !== undefined ? [] : [...new Set([...record.placed, ...work.flatMap((message) => this.#given.get(message) ?? [])])];
+    const entry = await handle.submit({ type: "write", entry: { kind: VIEW, data: json({ items, placed, ...(start !== undefined ? { fresh: true } : {}) }) } }, context);
+    const status = await entry.status(context);
+    record.at = "entry" in status && typeof status.entry === "number" ? status.entry : ((await entriesOf(handle, context, record.at)).findLast((one) => one.kind === VIEW)?.id ?? record.at);
     record.scanned = Math.max(record.scanned, record.at);
     record.base = items;
+    record.placed = placed;
   }
 
   /** Notes an answer of a loop's that ended whole: pi durable keeps it as an entry, which a record finds it by. */
@@ -482,7 +525,7 @@ function isItem(value: unknown): value is Item {
 }
 
 /** A record as pi durable stores it: JSON, which every message is. */
-function json(value: { items: Item[] }): JsonObject {
+function json(value: { items: Item[]; placed: string[]; fresh?: true }): JsonObject {
   const parsed: JsonObject = JSON.parse(JSON.stringify(value));
   return parsed;
 }

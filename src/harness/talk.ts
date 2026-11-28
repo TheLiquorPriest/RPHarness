@@ -29,6 +29,8 @@ export interface TalksDeps {
 /** A thread at work: a message for its run's first agent once it is made, and the run's end. */
 interface Thread {
   tell?(text: string): boolean;
+  /** Settles once every message given to its agent at work is stored, so a crash after cannot lose it. */
+  stored?(): Promise<void>;
   /** Settles once its agent is made, or once it could not be. */
   made: Promise<void>;
   done: Promise<void>;
@@ -64,7 +66,10 @@ export class Talks {
       const thread = this.#threads.get(key);
       if (thread === undefined) break;
       await thread.made;
-      if (this.#threads.get(key) === thread && thread.tell?.(message) === true) return;
+      if (this.#threads.get(key) === thread && thread.tell?.(message) === true) {
+        await thread.stored?.();
+        return;
+      }
       // Its work ended between: the message is a run of its own once that run is done.
       await thread.done;
     }
@@ -99,7 +104,9 @@ export class Talks {
     try {
       const { seat } = held;
       // Its agent's one conversation in the thread, its work as the conversation keeps it.
-      const loop = await seat.loop(await seat.conversation(`talk:${agent}`), { fresh: false });
+      const conversation = await seat.conversation(`talk:${agent}`);
+      const loop = await seat.loop(conversation, { fresh: false });
+      thread.stored = () => seat.queued(conversation);
       const id = core.ids();
       const prepared = await prepareJob(core, { id, scope, call: { agent, brief: "", attach: [] }, spend: await core.usage.spend(scope.user), talk: { loop, message } });
       if (!("run" in prepared)) {

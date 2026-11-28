@@ -54,13 +54,15 @@ export class DurableLoop implements AgentLoop {
   /** The runner's words for a call cut off before it finished. */
   readonly #unfinished: (tool: string) => string | undefined;
 
-  constructor(seat: Seat, conversation: ConversationId, options: AgentOptions, tools: readonly AgentTool<any>[], view: AgentMessage[], unfinished: (tool: string) => string | undefined) {
+  constructor(seat: Seat, conversation: ConversationId, options: AgentOptions, tools: readonly AgentTool<any>[], view: AgentMessage[], unfinished: (tool: string) => string | undefined, queued: readonly AgentMessage[] = []) {
     this.#seat = seat;
     this.conversation = conversation;
     this.#o = options;
     this.#tools = [...tools];
     this.#messages = view;
     this.#unfinished = unfinished;
+    // What was given to it while it worked and went into no request before its storage was opened again: placed at its next request, as a steer is.
+    this.#steering.push(...queued);
     const initial = options.initialState ?? {};
     if (initial.model === undefined) throw new Error("A seat's loop needs its agent's model.");
     this.#model = initial.model;
@@ -134,12 +136,15 @@ export class DurableLoop implements AgentLoop {
     await this.#run(undefined);
   }
 
+  /** A message for it while it works, stored at once (`rph.queued`), so a crash before a request carries it does not lose it. */
   steer(message: AgentMessage): void {
     this.#steering.push(message);
+    this.#seat.queue(this, message);
   }
 
   followUp(message: AgentMessage): void {
     this.#followUps.push(message);
+    this.#seat.queue(this, message);
   }
 
   abort(): void {
@@ -154,6 +159,9 @@ export class DurableLoop implements AgentLoop {
     this.#added = [];
     this.#emit({ type: "agent_start" });
     if (messages !== undefined) {
+      // What was given to it before this run and went into no request goes first, in the order it was given.
+      this.#place(this.#steering);
+      this.#place(this.#followUps);
       for (const message of messages) {
         this.#emit({ type: "message_start", message });
         this.#emit({ type: "message_end", message });

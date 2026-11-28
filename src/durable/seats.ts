@@ -47,6 +47,13 @@ export interface SeatOwner {
 export interface HeldSeat {
   seat: Seat;
   release(): void;
+  /**
+   * RPH stops with work on the seat that the next start takes up (a job's run, `durable.resumeJobs`):
+   * the seat is closed now, whatever else holds it, which stops what runs on it where it stands and
+   * leaves its tasks live in its database as a close leaves them (a close is not a crash). Resolves
+   * once it is closed. A `release` after does nothing more.
+   */
+  close(): Promise<void>;
 }
 
 interface Open {
@@ -125,7 +132,10 @@ export class Seats {
         takenUp: (kind) => settings.resumeJobs && kind === "rph.job",
         ended: (conversation, kind) => this.#log.warn("A run a restart cut off was ended when its database was opened again: nothing takes it up after a restart.", { file, conversation, ...(kind !== undefined ? { owner: kind } : {}) }),
         report: (report) => {
-          this.#log.warn("pi durable reported a failure in a session's database.", { file, kind: report.kind, error: report.error instanceof Error ? report.error.message : String(report.error) });
+          const error = report.error instanceof Error ? report.error.message : String(report.error);
+          // A model call RPH's stop cut off while the model answered is no failure of the database: the call is ended there, and the work goes on from what it holds.
+          if (report.kind === "task_interrupted" && report.reason === "interrupted") this.#log.info("A model call was cut off by RPH stopping while the model answered; the agent's work goes on from what its session's database holds.", { file, error });
+          else this.#log.warn("pi durable reported a failure in a session's database.", { file, kind: report.kind, error });
           // Its storage failed: pi durable closed it. It is let go now, so the next hold opens the database again.
           if (report.kind === "storage_failed") this.#drop(file, opening);
         },
@@ -163,6 +173,10 @@ export class Seats {
           this.#drop(file, held);
         }, settings.idle);
         held.timer.unref?.();
+      },
+      close: async () => {
+        this.#drop(file, held);
+        await CLOSING.get(file);
       },
     };
   }

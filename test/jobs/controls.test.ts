@@ -186,9 +186,9 @@ describe("a job that waits, held", () => {
     expect(await s.harness.jobs!.get(USER, waiting.id)).toMatchObject({ state: "done", report: "Counted nine." });
   });
 
-  test("a job held while it waits is held again after a restart", async () => {
+  test("a job held while it waits is held again after a restart (the job at work is kept as interrupted: durable.resumeJobs off)", async () => {
     const first = gate();
-    const s = (open = await stage({ config: "jobs:\n  atOnce: 1\n", files: FILES, answers: routed([], { [BRIEF]: [{ pieces: [{ hold: first }, { text: "Never written." }] }] }) }));
+    const s = (open = await stage({ config: "jobs:\n  atOnce: 1\ndurable:\n  resumeJobs: false\n", files: FILES, answers: routed([], { [BRIEF]: [{ pieces: [{ hold: first }, { text: "Never written." }] }] }) }));
     jobOf(await s.harness.jobs!.start(request("t1").scope, { agent: "keeper", brief: BRIEF }));
     const waiting = jobOf(await s.harness.jobs!.start(request("t1").scope, { agent: "keeper", brief: OTHER_BRIEF }));
     await s.harness.jobs!.hold(USER, waiting.id);

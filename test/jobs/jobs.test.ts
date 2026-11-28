@@ -401,9 +401,10 @@ describe("what stops a job", () => {
     ]);
   });
 
-  test("a restart: a job running when the harness closes is kept as interrupted with what it had done, and one a crash left under way is found interrupted and told", async () => {
+  test("a restart, with durable.resumeJobs off: a job running when the harness closes is kept as interrupted with what it had done, and one a crash left under way is found interrupted and told", async () => {
     const held = gate();
     const s = (open = await stage({
+      config: "durable:\n  resumeJobs: false\n",
       files: { ".agents/lead.md": LEAD, ".agents/keeper.md": KEEPER() },
       answers: routed([start("start-1"), reply("The tower is quiet.")], [{ pieces: [{ text: "Counted three so far." }, { call: "todo", args: { items: [{ text: "count the rest" }] } }] }, { pieces: [{ hold: held }, { text: "Never written." }] }]),
     }));

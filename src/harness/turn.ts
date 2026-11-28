@@ -926,6 +926,7 @@ export class Turn {
       guidance,
       texts,
       settings: this.#settings,
+      keptSessions: (scope) => this.#c.book.seatedSessions(scope),
       words: (name, fields) => this.#words(name, fields),
       todos: this.#todos,
       todoChanged: (agent, items) => this.#trace.event(agent, this.#parents.get(agent.id), { kind: "todo", items: [...items] }),

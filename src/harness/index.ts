@@ -22,6 +22,7 @@ import { closingOf, type SessionChange, sessionsApi, viewOf } from "../sessions/
 import { SessionListing } from "../sessions/listing";
 import { SessionBook } from "../sessions/book";
 import { Seats } from "../durable/seats";
+import { sessionDatabase } from "../durable/sessions";
 import { LiveHub } from "./live";
 import { connectionOf, template } from "./means";
 import { leadOpening, openingOf } from "./opening";
@@ -30,7 +31,7 @@ import { keptOpening, type Opening, Sessions } from "./sessions";
 import { rebuildRequest } from "./requests";
 import { switchRule, testRule } from "./ruletest";
 import { questionsCannot } from "./judge";
-import { agentEffort, agentLimits, formFor, readModelSettings, readSettings } from "./settings";
+import { agentEffort, agentLimits, DEFAULT_SETTINGS, formFor, readModelSettings, readSettings } from "./settings";
 import { Turn, type TurnCore } from "./turn";
 import { Registry } from "../tools";
 import { UsageBook } from "./usage";
@@ -72,6 +73,8 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   const usage = new UsageBook({ store: env.store, clock: env.clock, log: env.log, files: env.files });
   // Each chat's index of its sessions, brought up to date whenever a session's file changes, so the Sessions page lists without reading them.
   const listing = new SessionListing(env.store, env.log);
+  // Where the host gives each root session a database, every agent runs on pi durable (build 2): a seat for each root session at work, and the sessions' lines kept there.
+  const seats = env.durable !== undefined ? new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable) : undefined;
   // A session of a chat is listed for its chat; a job's of no chat (C-23) is on no chat's list.
   const book = new SessionBook({
     files: env.files,
@@ -82,12 +85,11 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       const { scope } = file;
       if (scope.chat !== undefined) listing.keep(scope, viewOf(file, scope, env.clock.now()), file.log.leftTurns());
     },
+    ...(seats !== undefined ? { database: sessionDatabase(seats, env.store, () => seats.latest) } : {}),
   });
   const external = new External({ files: env.files, switches: env.switches, secret: (user, name) => layer.toolSecret(user, name), log: env.log });
   // The values parts were rendered with are written a moment after the render; they are held here until they have landed.
   const fields = new PartFields();
-  // Where the host gives each root session a database, every agent runs on pi durable (build 2): a seat for each root session at work.
-  const seats = env.durable !== undefined ? new Seats(env.durable, env.log) : undefined;
   const jobs = new Jobs({ env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, book, external, fields, ...(seats !== undefined ? { seats } : {}) });
   const core: TurnCore = { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, sessions: new Sessions(), book, jobs, external, fields, ...(seats !== undefined ? { seats } : {}) };
   const turns = new Map<string, Turn>();

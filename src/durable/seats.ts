@@ -39,14 +39,23 @@ export class Seats {
   readonly #port: DurablePort;
   readonly #log: Log;
   readonly #open = new Map<string, Open>();
+  /** The settings the latest holder read, which what holds a seat with no run of its own (a session's lines, a page) is given. */
+  latest: SeatSettings;
 
-  constructor(port: DurablePort, log: Log) {
+  constructor(port: DurablePort, log: Log, settings: SeatSettings) {
     this.#port = port;
     this.#log = log;
+    this.latest = settings;
+  }
+
+  /** Whether something works on the root session's database now (a turn, a kept agent, a job): its file must be left where it is. */
+  async live(owner: SeatOwner): Promise<boolean> {
+    return (this.#open.get(await this.#port.file(owner))?.holds ?? 0) > 0;
   }
 
   /** The root session's seat, opened where it is not open, held until the answer's `release`. */
   async hold(owner: SeatOwner, settings: SeatSettings): Promise<HeldSeat> {
+    this.latest = settings;
     const file = await this.#port.file(owner);
     let open = this.#open.get(file);
     if (open === undefined) {

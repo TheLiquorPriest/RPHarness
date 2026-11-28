@@ -1,0 +1,94 @@
+// A session of an earlier build on the seat (build 2's design, §4): a chat whose scene's session an
+// earlier build kept in its file plays its next turn on a host that gives each root session a
+// database. The file is only read: byte for byte it stays as it was, through that turn and every
+// later one; the session's first new line carries it into the database whole, once, with its path,
+// size and hash; the session goes on there, its earlier turns among its own, and a harness started
+// again finds it there. Every text is invented.
+import { afterEach, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { Seat } from "../../src/durable/seat";
+import { SESSION_LINES } from "../../src/durable/sessions";
+import { entriesOf } from "../../src/durable/view";
+import { CHARACTER, CHAT, request, type Stage, stage, USER } from "../harness/support";
+
+let open: Stage | undefined;
+afterEach(async () => {
+  await open?.close();
+  open = undefined;
+});
+
+test("an earlier build's open session plays its next turns on the seat, its file byte for byte as it was, carried into the database once", async () => {
+  const s = (open = await stage({
+    durable: false,
+    answers: [{ pieces: [{ text: "<reply>The tide is out.</reply>" }] }, { pieces: [{ text: "<reply>The causeway is dry.</reply>" }] }, { pieces: [{ text: "<reply>She crosses to the island.</reply>" }] }],
+  }));
+  const scope = request("t1").scope;
+  const file = join(s.dir, "files", "chats", CHARACTER, CHAT, "sessions", "s1", "s1.jsonl");
+
+  // An earlier build plays the session's first turn and keeps it in its file.
+  expect((await s.turn(request("t1", { lead: "lead" }))).sink.text).toBe("The tide is out.");
+  await s.harness.close();
+  const before = await readFile(file);
+
+  // This build, with a database for the session, plays the next turn.
+  await s.restart(true);
+  expect((await s.turn(request("t2", { lead: "lead", carry: "continuing" }))).sink.text).toBe("The causeway is dry.");
+  expect((await s.harness.sessions.get(scope))?.turns).toBe(2);
+  expect((await s.harness.sessions.list(USER, CHAT)).sessions.map((one) => [one.id, one.turns])).toEqual([["s1", 2]]);
+  await s.harness.close();
+  expect(Buffer.compare(await readFile(file), before)).toBe(0);
+
+  // Started again, the harness finds the session in the database, and the file is still as it was.
+  await s.restart(true);
+  expect((await s.turn(request("t3", { lead: "lead", carry: "continuing" }))).sink.text).toBe("She crosses to the island.");
+  expect((await s.harness.sessions.get(scope))?.turns).toBe(3);
+  await s.harness.close();
+  expect(Buffer.compare(await readFile(file), before)).toBe(0);
+
+  // The database holds the file whole as the session's first piece, named with its path, size and hash, and the later lines after it.
+  const seat = await Seat.open({ file: join(s.dir, "files", "chats", CHARACTER, CHAT, "sessions", "s1", "rph.sqlite"), restartLimit: 5, progressMs: 100, persistWithinMs: 1000, report: () => undefined });
+  try {
+    const conversation = (await seat.harness.conversation(await seat.conversation("session:s1"), BACKGROUND_CONTEXT))!;
+    const pieces = (await entriesOf(conversation, BACKGROUND_CONTEXT)).filter((entry) => entry.kind === SESSION_LINES).map((entry) => entry.data as { lines: string; carried?: { path: string; bytes: number; hash: string } });
+    expect(pieces[0]!.lines).toBe(before.toString("utf8"));
+    expect(pieces[0]!.carried).toEqual({ path: "sessions/s1/s1.jsonl", bytes: before.length, hash: createHash("sha256").update(before).digest("hex") });
+    expect(pieces.filter((piece) => piece.carried !== undefined).length).toBe(1);
+    expect(pieces.slice(1).map((piece) => piece.lines).join("")).toContain("The causeway is dry.");
+    expect(pieces.slice(1).map((piece) => piece.lines).join("")).toContain("She crosses to the island.");
+  } finally {
+    await seat.close();
+  }
+});
+
+test("a session begun on the seat lives in its database alone, live while a turn works on it; the chat's next session lists it and finds its words with archive_search", async () => {
+  // What the Sessions page would show of the first session while its turn's model is asked.
+  let during: unknown;
+  const s: Stage = (open = await stage({
+    durable: true,
+    modelAsked: async (asked) => {
+      if (asked === 1) during = (await s.harness.sessions.get(request("t1").scope))?.live;
+    },
+    answers: [
+      { pieces: [{ text: "<reply>The causeway floods at dusk.</reply>" }] },
+      { pieces: [{ call: "archive_search", args: { query: "causeway" }, id: "find-1" }] },
+      { pieces: [{ text: "<reply>She remembers the flooding.</reply>" }] },
+    ],
+  }));
+  const folder = join(s.dir, "files", "chats", CHARACTER, CHAT, "sessions");
+  expect((await s.turn(request("t1", { lead: "lead" }))).sink.text).toBe("The causeway floods at dusk.");
+  const next = request("t2", { lead: "lead" });
+  expect((await s.turn({ ...next, scope: { ...next.scope, session: "s2" } })).sink.text).toBe("She remembers the flooding.");
+
+  expect(await Bun.file(join(folder, "s1", "s1.jsonl")).exists()).toBe(false);
+  expect(await Bun.file(join(folder, "s2", "s2.jsonl")).exists()).toBe(false);
+  const listed = (await s.harness.sessions.list(USER, CHAT)).sessions;
+  expect(listed.map((one) => one.id).sort()).toEqual(["s1", "s2"]);
+  expect(during).toBe(true);
+  expect(listed.map((one) => one.live)).toEqual([undefined, undefined]);
+  const answered = JSON.stringify(s.model.requests[2]!.messages);
+  expect(answered).toContain("sessions/s1/s1.jsonl#");
+  expect(answered).toContain("The causeway floods at dusk.");
+});

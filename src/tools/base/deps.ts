@@ -7,6 +7,7 @@ import type { Guidance } from "../../files/api";
 import type { LoopToolResult } from "../../loop/types";
 import { answer, type ToolText, type Words } from "../kit";
 import type { PullSizes } from "../pull";
+import type { KeptSession } from "./sessions";
 
 /** The prompt part that holds every line these tools answer with (`.prompts/base-tools.md`). */
 export const BASE_PART = "base-tools";
@@ -38,6 +39,8 @@ export interface BaseToolsDeps {
   sizes: PullSizes;
   /** Each lore entry an agent read in full, kept in the session's cache (§11, R-111); the turn keeps only what an agent that plays no character read. */
   keepLore?(ctx: ToolCtx, entry: LoreEntry): void;
+  /** The chat's earlier sessions whose lines a database keeps (build 2), for `archive_search`; none: every session is its file. */
+  keptSessions?(scope: Scope): Promise<KeptSession[]>;
 }
 
 /** A lines part's lines as the guidance has them; a line the file does not have is no words. */

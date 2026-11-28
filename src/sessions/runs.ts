@@ -109,7 +109,8 @@ export class RunSessions {
     const asked = this.#asked.get(agent.id);
     if (asked === undefined || this.#opened.has(agent.id)) return;
     const own = sessionScope(this.#d.scope, session);
-    const opened: Opened = { scope: own, held: this.#d.book.hold(own) };
+    // Its lines are kept with its run's root session, where a database keeps them: the turn's session, or a job's own.
+    const opened: Opened = { scope: own, held: this.#d.book.hold(own, this.#d.scope.session) };
     this.#opened.set(agent.id, opened);
     this.#on(opened, (file) => {
       file.begin({ kind: asked.kind, parent: asked.parent, agent: agent.definition });

@@ -175,6 +175,8 @@ export interface Stage {
   order: string[];
   /** Answers one turn and waits for the lead's run to end. */
   turn(req: TurnRequest, sink?: WatchedSink, signal?: AbortSignal): Promise<{ outcome: TurnOutcome; sink: WatchedSink }>;
+  /** Closes the harness and makes another over the same host, as a newer build started over the same folder would be: `durable`, with a place for each root session's database. Later turns go to it. */
+  restart(durable: boolean): Promise<Harness>;
   /** Every file of the agents' tree, as text: what a turn could have loaded. */
   files(): Promise<string[]>;
   close(): Promise<void>;
@@ -300,10 +302,13 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
     },
     ended: (_user: string, session: string) => options.ended?.(session),
   };
-  const harness = createHarness(env, { ...(options.fetch !== undefined ? { fetch: options.fetch } : { models: scripted }), ids: () => `id-${(next += 1)}` });
+  const made = (over: Environment) => createHarness(over, { ...(options.fetch !== undefined ? { fetch: options.fetch } : { models: scripted }), ids: () => `id-${(next += 1)}` });
+  let harness = made(env);
+  // A second host over the same folder, for its place of each root session's database alone.
+  let other: FolderHost | undefined;
 
   let closing: Promise<void> | undefined;
-  return {
+  const stage: Stage = {
     dir,
     host,
     env,
@@ -319,6 +324,18 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
       const outcome = await harness.answer(req, sink, signal);
       return { outcome, sink };
     },
+    async restart(on) {
+      await harness.close();
+      const { durable: _none, ...plain } = env;
+      let durable: Environment["durable"];
+      if (on) {
+        other ??= await createFolderHost({ dir, user: USER, clock, log: recordingLog(logged), tools: handlers, durable: true });
+        durable = other.durable;
+      }
+      harness = made({ ...plain, ...(durable !== undefined ? { durable } : {}) });
+      stage.harness = harness;
+      return harness;
+    },
     async files() {
       const texts: string[] = [];
       for await (const path of new Bun.Glob("**/*").scan({ cwd: files, dot: true, onlyFiles: true })) texts.push(await readFile(join(files, path), "utf8"));
@@ -328,6 +345,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
       closing ??= (async () => {
         try {
           await harness.close();
+          await other?.close();
           await host.close();
         } finally {
           await rm(dir, { recursive: true, force: true });
@@ -336,6 +354,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
       return closing;
     },
   };
+  return stage;
 }
 
 /** The reply contract in force on a stage, rendered by its own file for a form: what the lead's opening block holds. */

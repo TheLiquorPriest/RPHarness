@@ -62,6 +62,26 @@ export interface TeamLoops {
   fork(callId: string): Promise<LoopMaker | undefined>;
 }
 
+/** A batch of a `task` call as it ended: the handle of the agent that worked it, how its work ended, and how it came back. */
+export interface KeptBatch {
+  agent: string;
+  outcome: AgentOutcome;
+  result: LoopToolResult;
+}
+
+/**
+ * The batches of a run's `task` calls (build 2, a job on a seat): each piece's end is kept as it
+ * ends, by the batch it is (`key`) and the call it ended in, until that call is answered; after a
+ * restart cut a call off, a call that asks for the same batch again is given it as it ended.
+ */
+export interface Batches {
+  /** A batch that a call a restart cut off ended, taken for `call`; none where there is none. */
+  take(key: string, call: string): KeptBatch | undefined;
+  ended(key: string, call: string, batch: KeptBatch): void;
+  /** The call is answered: its batches are kept no more. */
+  settled(call: string): void;
+}
+
 /** What the turn gives its team. What the turn decides after making the team is asked for when it is needed. */
 export interface TeamDeps {
   env: Pick<Environment, "files" | "chat" | "lore" | "events" | "log">;
@@ -137,6 +157,8 @@ export interface TeamDeps {
    * the fork sees it. None, or an answer of none: each runs in memory, as without a seat.
    */
   loops?: TeamLoops;
+  /** Where the run is a job on a seat: each batch of its `task` calls kept as it ends, so that a batch that ended before a restart is not run again. None: nothing is kept. */
+  batches?: Batches;
   /** How many tokens of a piece's answer its receipt holds (`tools.taskReceiptTokens`); undefined: the whole. */
   receiptTokens?(): number | undefined;
   /** The definition whose agent answers a question a tool is asked with (`tools.reader`); undefined: none, and a question is answered with why not. */
@@ -223,7 +245,7 @@ interface Origin {
   hands?: Hands;
   /** The agent the user talks with (`Team.talker`): no brief, so no frame; what its definition gives it is its fixed context, and the user's messages its work. */
   talk?: true;
-  /** The loop its work runs on, where it is given one (a talk's, on its thread's seat); else a seat's child, or none. */
+  /** The loop its work runs on, where it is given one (a job's first agent on its seat, a talk's on its thread's); else a seat's child, or none. */
   loop?: LoopMaker;
 }
 
@@ -322,14 +344,20 @@ function questionFields(question: JsonValue | undefined): { question: string; se
   return { question: typeof text === "string" ? text : "", searched: typeof searched === "string" ? searched : "" };
 }
 
-/** A piece of a `task` call as it came out: its profile, and why it was not started, or the agent made for it, how its work ended and how it came back. */
+/** A piece of a `task` call as it came out: its profile, and why it was not started, or the agent made for it, how its work ended and how it came back; or, for a batch that ended before a restart, the handle of the agent that worked it. */
 interface Piece {
   piece: TaskPiece;
   agent: string;
   made?: Made;
+  handle?: string;
   why?: string;
   outcome?: AgentOutcome;
   result?: LoopToolResult;
+}
+
+/** Which batch a piece of a `task` call is: everything the call and the piece say of it. */
+function batchKey(call: TaskCall, piece: TaskPiece): string {
+  return JSON.stringify([call.agent ?? null, call.shared ?? null, call.together === true, piece]);
 }
 
 /** The fields a brief's frame lays out beside the task: what every piece is told, the notes file the pieces share, and what to send back. */
@@ -473,15 +501,25 @@ export class Team implements TeamWork {
     const alone = call.together === true && scratch === undefined;
     // Why each piece is not started is decided before anything more is awaited, and each that is
     // takes its count at once, so the pieces of one step cannot pass the limit on how many together.
+    // A batch that ended in a call a restart cut off is answered as it ended, and nobody is started for it; its handle stays its own.
     const decided = call.pieces.map((piece) => {
       const agent = piece.agent ?? profile;
+      const key = batchKey(call, piece);
+      const kept = d.batches?.take(key, ctx.callId);
+      if (kept !== undefined) {
+        const { definition: was } = kept.outcome.agent;
+        const number = Number(kept.agent.slice(was.length + 1));
+        if (kept.agent.startsWith(`${was}-`) && Number.isInteger(number)) this.#numbers.set(was, Math.max(this.#numbers.get(was) ?? 0, number));
+        return { piece, agent, key, kept };
+      }
       const why = this.#refusal(ctx, definition?.starts, agent, piece, agents, per, words);
       if (why === undefined) this.#started += 1;
-      return { piece, agent, why };
+      return { piece, agent, key, why };
     });
     const made = await Promise.all(
-      decided.map(async ({ piece, agent, why }): Promise<{ piece: TaskPiece; agent: string; made?: Made; why?: string }> => {
-        if (why !== undefined) return { piece, agent, why };
+      decided.map(async ({ piece, agent, key, why, kept }): Promise<Piece & { key: string }> => {
+        if (kept !== undefined) return { piece, agent, key, handle: kept.agent, outcome: kept.outcome, result: kept.result };
+        if (why !== undefined) return { piece, agent, key, why };
         const start: Start = {
           agent,
           brief: piece.brief,
@@ -496,14 +534,14 @@ export class Team implements TeamWork {
         try {
           const hands = await this.#hands(ctx.agent);
           const one = piece.fork === true ? await this.#fork(start, ctx, parent, loaded) : await this.#make(start, { agent: ctx.agent.id, parent, operation: "task", ...(piece.for !== undefined ? { purpose: piece.for } : {}), ...(hands !== undefined ? { hands } : {}) }, loaded);
-          if ("runner" in one) return { piece, agent, made: one };
+          if ("runner" in one) return { piece, agent, key, made: one };
           this.#started -= 1;
-          return { piece, agent, why: resultText(one) };
+          return { piece, agent, key, why: resultText(one) };
         } catch (error) {
           // One piece that could not be made is answered so; the rest go on.
           this.#started -= 1;
           d.env.log.warn("A piece of a task could not be made.", { agent, error: error instanceof Error ? error.message : String(error) });
-          return { piece, agent, why: words("failed", { agent, failure: "harness", harness: true }) ?? "" };
+          return { piece, agent, key, why: words("failed", { agent, failure: "harness", harness: true }) ?? "" };
         }
       }),
     );
@@ -525,11 +563,15 @@ export class Team implements TeamWork {
           this.#working(started);
           const begun = this.#begin(member, one.made.start ?? { messages: [] }, { parent, given: one.made.given, sent: one.made.sent, ...(one.piece.for !== undefined ? { for: one.piece.for } : {}) }, ctx.signal, free);
           const outcome = await this.#ended(member, begun, ctx.signal);
-          return { ...one, outcome, result: this.#result(member.ref, outcome, one.made.reports, loaded) };
+          const result = this.#result(member.ref, outcome, one.made.reports, loaded);
+          if (outcome.status === "done") d.batches?.ended(one.key, ctx.callId, { agent: member.ref.id, outcome, result });
+          return { ...one, outcome, result };
         }),
       ).finally(back),
     );
-    return this.#receipts(ended, ctx, folder, loaded, alone);
+    const answered = await this.#receipts(ended, ctx, folder, loaded, alone);
+    d.batches?.settled(ctx.callId);
+    return answered;
   }
 
   /**
@@ -669,11 +711,12 @@ export class Team implements TeamWork {
    * and how many hold for the agents it starts and not for it, and it has nobody above it to ask.
    * `by` is the agent whose call starts it and `parent` that call; neither when the user starts it.
    * `session` is its own session (the job's), which its work is kept in, and goes on in when the job
-   * is carried on or resumed. Gives it ready to start, or the answer that says why none can be made.
+   * is carried on or resumed; `loop`, the loop it runs on where it has one (its job's on a seat).
+   * Gives it ready to start, or the answer that says why none can be made.
    */
-  async first(call: DelegateCall, by: AgentRef | undefined, parent: ParentCall | undefined, session: string): Promise<FirstAgent | LoopToolResult> {
+  async first(call: DelegateCall, by: AgentRef | undefined, parent: ParentCall | undefined, session: string, loop?: LoopMaker): Promise<FirstAgent | LoopToolResult> {
     const hands = by === undefined ? undefined : await this.#hands(by);
-    const made = await this.#make(call, { ...(by !== undefined ? { agent: by.id } : {}), ...(parent !== undefined ? { parent } : {}), session, operation: "job", purpose: call.for ?? call.agent, ...(hands !== undefined ? { hands } : {}) }, await this.#load());
+    const made = await this.#make(call, { ...(by !== undefined ? { agent: by.id } : {}), ...(parent !== undefined ? { parent } : {}), session, operation: "job", purpose: call.for ?? call.agent, ...(hands !== undefined ? { hands } : {}), ...(loop !== undefined ? { loop } : {}) }, await this.#load());
     if (!("runner" in made)) return made;
     this.#d.gauge?.(made.ref, made.limits);
     this.#d.session?.(made.ref, "job", parent);
@@ -953,10 +996,11 @@ export class Team implements TeamWork {
     const ratio = d.terms(ctx.agent.definition).charsPerToken;
     const lines: string[] = [];
     const wholes = pieces.map((one) => {
-      if (one.result === undefined || one.made === undefined) return undefined;
+      const handle = one.made?.ref.id ?? one.handle;
+      if (one.result === undefined || handle === undefined) return undefined;
       const text = joined([resultText(one.result), ...(one.result.reports ?? [])]);
       if (lines.length > 0) lines.push("");
-      lines.push(words("piece_heading", { agent: one.made.ref.id, ...(one.piece.name !== undefined ? { name: one.piece.name } : {}) }) ?? one.made.ref.id, "");
+      lines.push(words("piece_heading", { agent: handle, ...(one.piece.name !== undefined ? { name: one.piece.name } : {}) }) ?? handle, "");
       const from = lines.length + 1;
       lines.push(...text.split("\n"));
       return { text, from, to: lines.length };
@@ -978,15 +1022,16 @@ export class Team implements TeamWork {
     const said: string[] = [words("task", { count: pieces.length, started }) ?? "", ...(alone ? [words("notes_none") ?? ""] : [])];
     pieces.forEach((one, at) => {
       const whole = wholes[at];
+      const handle = one.made?.ref.id ?? one.handle;
       const name = one.piece.name !== undefined ? { name: one.piece.name } : {};
-      if (whole === undefined || one.made === undefined || one.outcome === undefined) {
+      if (whole === undefined || handle === undefined || one.outcome === undefined) {
         said.push(one.why !== undefined ? (words("piece_not_started", { agent: one.agent, ...name, why: one.why }) ?? one.why) : (words("piece_stopped", { agent: one.agent, ...name }) ?? ""));
         return;
       }
       const shown = most === undefined ? whole.text : receiptOf(whole.text, most * ratio);
       const used = one.outcome.usage;
       const line = words("piece", {
-        agent: one.made.ref.id,
+        agent: handle,
         ...name,
         calls: used.calls,
         // What it sent holds what the provider's cache answered and kept of it (`Usage.input`): counted once.
@@ -1004,7 +1049,7 @@ export class Team implements TeamWork {
       ...(started === 0 ? { error: true as const } : {}),
       ...(asked ? { marks: [QUESTION_MARK] } : {}),
       ...(kept !== undefined ? { kept } : {}),
-      details: { task: pieces.map((one) => ({ agent: one.made?.ref.id ?? one.agent, ...(one.piece.name !== undefined ? { name: one.piece.name } : {}), status: one.outcome?.status ?? "not_started" })) },
+      details: { task: pieces.map((one) => ({ agent: one.made?.ref.id ?? one.handle ?? one.agent, ...(one.piece.name !== undefined ? { name: one.piece.name } : {}), status: one.outcome?.status ?? "not_started" })) },
     };
   }
 

@@ -299,6 +299,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     perCall: () => settings.perCall,
     terms: (definition) => callTerms(settings, definition),
     limits: (definition) => agentLimits(settings, definition),
+    skills: (definition) => settings.agents[definition]?.skills,
     track: (entry) => {
       working.add(entry);
       return () => working.delete(entry);
@@ -352,7 +353,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     // A job's run follows no lead's window: every activated entry is read whole.
     promptTool({ prompt, guidance, texts: own, env, reading: { sizes } }),
     promptMapWrite({ prompt, guidance, texts: own, env, reading: { sizes }, signatureHead: settings.signatureHead }),
-    ...baseTools({ env, guidance, texts: own, ids: () => core.ids(), gapHits: settings.gapHits, perCall: settings.perCall, sizes, ...(env.web !== undefined ? { web: env.web } : {}) }),
+    ...baseTools({ env, guidance, texts: own, skills: (definition) => settings.agents[definition]?.skills, ids: () => core.ids(), gapHits: settings.gapHits, perCall: settings.perCall, sizes, ...(env.web !== undefined ? { web: env.web } : {}) }),
     ...searchTools({
       reach: {
         of: async (agent) => {

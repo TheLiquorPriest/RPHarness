@@ -11,8 +11,8 @@
 // the first and cuts the second in two.
 
 import type { DefinitionLimitsView, Effort, FileText, ToolsAs } from "../contract/index";
-import type { AgentDefinition, DefinitionLimits, Fields, Problem, Replaced } from "./api";
-import { BODY_FIELDS, DEFINITION_FIELDS } from "./api";
+import type { AgentDefinition, DefinitionLimits, Fields, Problem, Replaced, SkillChoices, SkillMode } from "./api";
+import { BODY_FIELDS, DEFINITION_FIELDS, SKILL_MODES } from "./api";
 import type { At, Split } from "./header";
 import { fieldLine, isMapping, nameList, problemAt, splitHeader, unknownFields } from "./header";
 import { parseTemplate } from "./template";
@@ -30,6 +30,36 @@ const LISTS = ["tools", "out_of_reach", "reads", "given", "opening", "starts"] a
 export function limitsWritten(limits: DefinitionLimits): DefinitionLimitsView {
   const { time, callTime, ...rest } = limits;
   return { ...rest, ...(time !== undefined ? { time: time / 1000 } : {}), ...(callTime !== undefined ? { callTime: callTime / 1000 } : {}) };
+}
+
+/** How a skill stands before a definition's agents, and what says so: the setting `agents.<definition>.skills` or the header's `skills:`, by the skill's own entry or by `*`; or neither, and it is listed. */
+export interface SkillStanding {
+  mode: SkillMode;
+  from: "setting" | "header" | "default";
+  /** The entry that says so: the skill's name, or `*`. Absent for the default. */
+  entry?: string;
+}
+
+/** `*` in a header's or a setting's `skills:`: every skill it does not name. */
+export const EVERY_SKILL = "*";
+
+/**
+ * How a skill stands before a definition's agents (series 1.2.1's design of agents, item 5), in
+ * this order: the setting's entry for it, the header's, the setting's `*`, the header's `*`, and
+ * else `listed`, which is how every skill stood before there were modes.
+ */
+export function skillStanding(skill: string, header: SkillChoices | undefined, setting: SkillChoices | undefined): SkillStanding {
+  const order: [SkillStanding["from"], SkillChoices | undefined, string][] = [
+    ["setting", setting, skill],
+    ["header", header, skill],
+    ["setting", setting, EVERY_SKILL],
+    ["header", header, EVERY_SKILL],
+  ];
+  for (const [from, choices, entry] of order) {
+    const mode = choices !== undefined && Object.hasOwn(choices, entry) ? choices[entry] : undefined;
+    if (mode !== undefined) return { mode, from, entry };
+  }
+  return { mode: "listed", from: "default" };
 }
 
 /** A list field's line when its value is a bracketed list, up to and with its `[`. */
@@ -306,6 +336,20 @@ export function parseDefinition(file: FileText, name: string, replaces: Replaced
     }
   }
 
+  // How each skill stands before its agents, `*` for those it does not name; a mode none of the four is left out.
+  let skills: Record<string, SkillMode> | undefined;
+  if (h.skills !== undefined && h.skills !== null) {
+    if (!isMapping(h.skills)) problems.push(problemAt(at, line("skills"), `\`skills:\` maps skills, by their names, to how each stands before this agent, \`{ "*": listed, combat: always }\`: ${SKILL_MODES.join(", ")}; as written it is left out, and every skill is listed.`));
+    else {
+      skills = {};
+      for (const [skill, value] of Object.entries(h.skills)) {
+        const mode = SKILL_MODES.find((m) => m === value);
+        if (mode === undefined || skill.trim() === "") problems.push(problemAt(at, line("skills"), `\`skills:\` gives ${JSON.stringify(skill)} ${JSON.stringify(value)}, and a skill takes one of ${SKILL_MODES.join(", ")}; it is left out.`));
+        else skills[skill] = mode;
+      }
+    }
+  }
+
   // Who writes is in the definitions (§10.6): code names no writer of its own, so an agent whose header names none has none.
   let writer: string | undefined;
   if (typeof h.writer === "string" && h.writer.trim() !== "") {
@@ -340,6 +384,7 @@ export function parseDefinition(file: FileText, name: string, replaces: Replaced
       opening,
       ...(starts !== undefined ? { starts } : {}),
       limits,
+      ...(skills !== undefined ? { skills } : {}),
       ...(writer !== undefined ? { writer } : {}),
       instructions: body.template,
       source: { path: file.path, level: file.level, hash: file.hash },

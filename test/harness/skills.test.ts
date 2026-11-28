@@ -4,6 +4,9 @@
 // switched off is not shown, one replaced is shown as the nearer file has it, and a change in the
 // middle of a session reaches the lead in its next briefing.
 import { afterEach, expect, test } from "bun:test";
+import { join } from "node:path";
+import { parseTemplate } from "../../src/files";
+import { SHIPPED_GUIDANCE } from "../../src/harness/shipped";
 import { request, type Stage, stage, textOf } from "./support";
 
 let open: Stage | undefined;
@@ -93,4 +96,52 @@ test("a skill switched off in the middle of a session: the next briefing says th
   const after = briefing.slice(briefing.indexOf("The list as it stands now follows."));
   expect(after).toContain("- fixture-knots: Fixture - the chat's own knots.");
   expect(after).not.toContain("fixture-tides");
+});
+
+/** The skills part's body before there were modes: what every agent with no `skills:` and no setting was given, byte for byte. */
+const INDEX_BEFORE = "## Skills\n\nThese skills are in force. skill_load gives a skill's whole text by its name.\n\n{{#skills}}\n- {{name}}: {{description}}\n{{/skills}}\n";
+
+test("with no skills: header and no setting, the skills part lays the list out byte for byte as it did before there were modes, and gives no skill whole", async () => {
+  const shipped = await Bun.file(join(SHIPPED_GUIDANCE, ".prompts", "skills.md")).text();
+  const body = shipped.slice(shipped.indexOf("\n---\n", 4) + "\n---\n".length);
+  const at = { path: "@shipped/.prompts/skills.md", firstLine: 1 };
+  const now = parseTemplate(body, at).template!;
+  const before = parseTemplate(INDEX_BEFORE, at).template!;
+  const skills = [
+    { name: "fixture-tides", description: "Fixture - load it when the tide matters." },
+    { name: "fixture-knots", description: "Fixture - the chat's own knots." },
+  ];
+  expect(now.render({ listed: true, skills }).text).toBe(before.render({ skills }).text);
+
+  const s = (open = await stage({ files: FILES, answers: ANSWERS }));
+  await s.turn(request("t1", { lead: "chief" }));
+  const chief = instructionsBy(s)["chief"]!;
+  expect(chief.endsWith(before.render({ skills: [skills[1]!, skills[0]!] }).text.trimEnd()) || chief.endsWith(before.render({ skills }).text.trimEnd())).toBe(true);
+  expect(chief).not.toContain("## The skill");
+});
+
+test("each skill stands before an agent as the setting's entry, the header's, the setting's *, the header's * and else listed say, in that order: listed in the index, always whole after it (for an agent with no skill_load too), off and when neither", async () => {
+  const files = {
+    ...FILES,
+    // The chief's header makes every skill when; the setting lists the tides by name.
+    ".agents/chief.md": CHIEF.replace("given:", 'skills: { "*": when }\ngiven:'),
+    // The GM's header makes both always and the rest off; the setting's entry for the tides (when) stands over the header's, and the header's knots (always) over the setting's * (listed).
+    ".agents/gm.md": GM.replace("tools:", 'skills: { "*": off, fixture-tides: always, fixture-knots: always }\ntools:'),
+    // The scribe holds no skill_load; its header's tides (always) stand over the setting's * (off), and the setting's * over the header's *.
+    ".agents/scribe.md": SCRIBE.replace("tools:", 'skills: { "*": always, fixture-tides: always }\ntools:'),
+  };
+  const config = ["agents:", "  chief:", "    skills:", "      fixture-tides: listed", "  gm:", "    skills:", "      fixture-tides: when", '      "*": listed', "  scribe:", "    skills:", '      "*": off', ""].join("\n");
+  const s = (open = await stage({ files, config, answers: ANSWERS }));
+  await s.turn(request("t1", { lead: "chief" }));
+  const by = instructionsBy(s);
+
+  expect(by["chief"]).toContain("These skills are in force. skill_load gives a skill's whole text by its name.\n\n- fixture-tides: Fixture - load it when the tide matters.");
+  expect(by["chief"]).not.toContain("fixture-knots");
+  expect(by["chief"]).not.toContain("## The skill");
+
+  expect(by["gm"]).not.toContain("## Skills");
+  expect(by["gm"]).not.toContain("fixture-tides");
+  expect(by["gm"]).toContain("## The skill fixture-knots\n\nFixture body of fixture-knots.");
+
+  expect(by["scribe"]).toBe("Fixture scribe: write it down.\n\n## The skill fixture-tides\n\nFixture body of fixture-tides.");
 });

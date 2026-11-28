@@ -13,7 +13,7 @@
 // And how each skill stands before a definition's agents (`agents.<definition>.skills`, series
 // 1.2.1's design of agents, item 5): a mapping of skills' names, `*` for the rest, each to a mode.
 // The levels merge it skill by skill, so each skill's nearest level decides it; with none set, the
-// definition's `skills:` holds (`skillModes` in `src/files/definitions.ts` puts the two in order).
+// definition's `skills:` holds (`skillStanding` in `src/files/definitions.ts` puts the two in order).
 
 import type { Effort } from "../../contract";
 import { SKILL_MODES } from "../../files/api";

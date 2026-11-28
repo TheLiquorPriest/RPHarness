@@ -479,6 +479,7 @@ export class Turn {
       perCall: () => this.#settings.perCall,
       terms: (definition) => callTerms(this.#settings, definition),
       limits: (definition) => agentLimits(this.#settings, definition),
+      skills: (definition) => this.#settings.agents[definition]?.skills,
       track: (entry) => {
         this.#working.add(entry);
         return () => this.#working.delete(entry);
@@ -854,6 +855,7 @@ export class Turn {
       tools: registry?.hold(opening.tools).tools ?? [],
       isTool: (name) => registry?.has(name) ?? false,
       situations,
+      skills: this.#settings.agents[req.lead]?.skills,
       ...(contract !== undefined ? { contract: { part: contract, form: opening.form } } : {}),
     });
     // The briefing's own parts as the block lays them out: an instruction file without its header block.
@@ -1340,7 +1342,7 @@ export class Turn {
     // Its tools as its definition words them.
     const tools = await worded(held.tools, guidance.as(writer));
     // Its opening block is made as any agent's is, by the one builder (§10.6: an agent like the others).
-    const block = await openingOf({ guidance, agent: writer, definition, tools, isTool: (name) => this.#registry?.has(name) ?? false, fields: fieldsOf(ref), log: env.log });
+    const block = await openingOf({ guidance, agent: writer, definition, tools, isTool: (name) => this.#registry?.has(name) ?? false, skills: this.#settings.agents[writer]?.skills, fields: fieldsOf(ref), log: env.log });
     const connection = await this.#connection(definition);
     const model = await this.#c.models.agentModel(connection.choice);
     const parent: ParentCall = { agent: ctx.agent.id, run: this.run, call: ctx.callId };

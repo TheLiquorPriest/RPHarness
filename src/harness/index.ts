@@ -267,7 +267,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
         const [definition, contract] = await Promise.all([guidance.definition(agent), guidance.part("reply-contract")]);
         const lead = definition?.given.includes("briefing") === true ? template(contract) : undefined;
         const form = lead === undefined || definition === undefined ? undefined : formFor(settings, await connectionOf(layer.api, scope, definition, env.log, settings)).form;
-        const block = await openingOf({ guidance, agent, definition, tools: definition === undefined ? [] : registry.hold(definition.tools).tools, isTool: (name) => registry.has(name), ...(lead !== undefined && form !== undefined ? { contract: { part: lead, form } } : {}) });
+        const block = await openingOf({ guidance, agent, definition, tools: definition === undefined ? [] : registry.hold(definition.tools).tools, isTool: (name) => registry.has(name), skills: settings.agents[agent]?.skills, ...(lead !== undefined && form !== undefined ? { contract: { part: lead, form } } : {}) });
         return block.parts;
       },
       // "Apply now", at the press (R-119): each lead whose block the session holds has its block made

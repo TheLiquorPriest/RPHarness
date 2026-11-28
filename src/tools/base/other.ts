@@ -1,31 +1,45 @@
 // `skill_load` and `suggest` (§6.8, §5.1). `skill_load` gives a skill's text by its name, through the
-// guidance loader, from whichever level has it in force; `skillsIndex` lists the skills in force, by
-// name and description, for an agent that holds it (§5.4: only names and descriptions sit in the
-// prompt). `suggest` hands the user a proposed change to one of their files or to lore, with its
-// reason; the host keeps it for the user to accept, edit or dismiss, and nothing is changed by it. A
-// file is named as the agents' view has it.
+// guidance loader, from whichever level has it in force, but a skill that is off for the agent that
+// asks; `skillsIndex` lists the skills in force that are listed for an agent that can load them, by
+// name and description (§5.4: only names and descriptions sit in the prompt), and gives the whole
+// text of each that is always before it. How a skill stands before an agent is its definition's
+// `skills:` and the setting `agents.<definition>.skills` (`skillStanding`). `suggest` hands the user
+// a proposed change to one of their files or to lore, with its reason; the host keeps it for the user
+// to accept, edit or dismiss, and nothing is changed by it. A file is named as the agents' view has it.
 import type { Suggestion } from "../../contract";
-import type { Guidance } from "../../files/api";
+import type { Guidance, SkillMode } from "../../files/api";
+import { skillStanding } from "../../files/definitions";
 import { answer, argumentsOf, fieldsOf, type OwnTool, text } from "../kit";
 import { type BaseToolsDeps, inChat, noticesOf, textsOf, wordsOf } from "./deps";
 
 /** The tool that gives a skill's text by its name. */
 export const SKILL_LOAD = "skill_load";
 
-/** The part that lists the skills in force (`.prompts/skills.md`). */
+/** The part that lists the skills in force and lays out a skill's whole text (`.prompts/skills.md`). */
 export const SKILLS_PART = "skills";
 
+/** Each of the skills named that is in force, by its name, with its whole text: what the skills part's `loaded` block lays out. */
+async function loadedOf(guidance: Pick<Guidance, "skill">, names: readonly string[]): Promise<{ name: string; body: string }[]> {
+  const skills = await Promise.all(names.map((name) => guidance.skill(name)));
+  return skills.flatMap((skill) => (skill === undefined ? [] : [{ name: skill.name, body: skill.body.trim() }]));
+}
+
 /**
- * The skills in force, each by its name and the description its header gives, laid out by the
- * skills part, for an agent that can call `skill_load`, which loads them by those names: it holds
- * it, or it holds `tool_use` and the skills' family is in its reach (the caller says which). Empty
- * for any other agent, while no skill is in force, or when the part is not a template.
+ * The skills in force as they stand before an agent (`standing`), laid out by the skills part: each
+ * listed one by its name and the description its header gives, for an agent that can call
+ * `skill_load`, which loads them by those names (it holds it, or it holds `tool_use` and the skills'
+ * family is in its reach: the caller says which); then the whole text of each that is always before
+ * it, whether it can load them or not. Empty where it is given neither, while no skill is in force,
+ * or when the part is not a template.
  */
-export async function skillsIndex(guidance: Pick<Guidance, "part" | "skills">, canLoad: boolean): Promise<string> {
-  if (!canLoad) return "";
+export async function skillsIndex(guidance: Pick<Guidance, "part" | "skills" | "skill">, canLoad: boolean, standing: (skill: string) => SkillMode): Promise<string> {
   const [part, skills] = await Promise.all([guidance.part(SKILLS_PART), guidance.skills()]);
   if (part?.format !== "template" || skills.length === 0) return "";
-  return part.render({ skills: skills.map(({ name, description }) => ({ name, description })) }).text;
+  const listed = canLoad ? skills.filter((skill) => standing(skill.name) === "listed") : [];
+  const loaded = await loadedOf(guidance, skills.flatMap((skill) => (standing(skill.name) === "always" ? [skill.name] : [])));
+  if (listed.length === 0 && loaded.length === 0) return "";
+  // With nothing listed, the loaded block's opening blank line has nothing to stand after.
+  return part.render({ ...(listed.length > 0 ? { listed: true, skills: listed.map(({ name, description }) => ({ name, description })) } : {}), ...(loaded.length > 0 ? { loaded } : {}) }).text.replace(/^\n+/, "");
 }
 
 export function skillLoad(deps: BaseToolsDeps): OwnTool {
@@ -36,10 +50,12 @@ export function skillLoad(deps: BaseToolsDeps): OwnTool {
     tier: "read",
     description: own?.description ?? "",
     parameters: argumentsOf({ name: { type: "string" } }, ["name"], own),
-    async run(args) {
+    async run(args, ctx) {
       const name = (text(fieldsOf(args), "name") ?? "").trim();
-      const [words, skill] = await Promise.all([wordsOf(deps.guidance), name === "" ? undefined : deps.guidance.skill(name)]);
+      const [words, skill, definition] = await Promise.all([wordsOf(deps.guidance), name === "" ? undefined : deps.guidance.skill(name), deps.guidance.definition(ctx.agent.definition)]);
       if (skill === undefined) return answer(words("no_skill", { name }), true);
+      // A skill that is off for this agent is not given it.
+      if (skillStanding(skill.name, definition?.skills, deps.skills(ctx.agent.definition)).mode === "off") return answer((await noticesOf(deps.guidance))("skill_off", { name: skill.name }), true);
       return answer(skill.body);
     },
   };

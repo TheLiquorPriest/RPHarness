@@ -288,6 +288,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
       perCall: () => settings.perCall,
       terms: (definition) => callTerms(settings, definition),
       limits: (definition) => agentLimits(settings, definition),
+      skills: (definition) => settings.agents[definition]?.skills,
       track: (entry) => {
         working.add(entry);
         return () => working.delete(entry);

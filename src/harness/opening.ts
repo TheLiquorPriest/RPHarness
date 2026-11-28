@@ -4,14 +4,17 @@
 // rendered for its connection's form; the guide of each family of tools it holds (`.tools/<family>.md`,
 // R-66); each held tool's description, which its
 // declaration carries in the cached front; the skills' index, for an agent that can call
-// `skill_load`; what its definition's `opening:` names, as the host answered when the session opened;
+// `skill_load`, of the skills listed for it, then the whole text of each that is always before it
+// (its definition's `skills:` and the setting `agents.<definition>.skills` say how each stands);
+// what its definition's `opening:` names, as the host answered when the session opened;
 // and then what the briefing is handed, with the situations that add it. A pinned file is no part of
 // it: a run's start hands it, read whole then (R-174).
 import { createHash } from "node:crypto";
 import type { Wanted } from "../agents/attachments";
 import { attach, type Given, joined } from "../agents/attachments";
 import type { AgentRef, Environment, Log, Scope, StackPart } from "../contract";
-import type { AgentDefinition, Fields, FrontPart, Guidance, PromptPart, Stack, StackEntry, StackSnapshot, TemplatePart } from "../files/api";
+import type { AgentDefinition, Fields, FrontPart, Guidance, PromptPart, SkillChoices, Stack, StackEntry, StackSnapshot, TemplatePart } from "../files/api";
+import { skillStanding } from "../files/definitions";
 import { splitHeader } from "../files/header";
 import { changes, changesText, snapshot } from "../files/stack";
 import type { ReplyTags } from "../reply/tags";
@@ -54,6 +57,8 @@ export interface OpeningOf {
   tools: readonly HeldTool[];
   /** Whether a name is a tool's: a family of that name has no guide of its own. */
   isTool(name: string): boolean;
+  /** How skills stand before it as the user's settings say (`agents.<definition>.skills`), over its definition's `skills:`; none where they say nothing. */
+  skills: SkillChoices | undefined;
   /** A sub-agent's body fields (`fieldsOf`); none for a lead, whose block holds for the session. */
   fields?: Fields;
   /** For a lead: the reply contract, rendered for the form its connection's replies take. */
@@ -160,7 +165,7 @@ export async function openingOf(o: OpeningOf): Promise<OpeningBlock> {
     const file = await guidance.tool(tool.name);
     if (file !== undefined) fronted(filePart("description", `tools/${tool.name}`, file.source, toolTextOf(file)?.description ?? tool.description));
   }
-  const skills = await skillsIndex(guidance, canLoadSkills(o.tools, definition?.outOfReach ?? []));
+  const skills = await skillsIndex(guidance, canLoadSkills(o.tools, definition?.outOfReach ?? []), (skill) => skillStanding(skill, definition?.skills, o.skills).mode);
   const skillsPart = skills === "" ? undefined : await guidance.part(SKILLS_PART);
   if (skillsPart !== undefined) parts.push(filePart("skills", `prompts/${SKILLS_PART}`, skillsPart.source, skills));
   // What its definition's `opening:` names: given once, as the session opens (§8.2, R-163).
@@ -255,7 +260,7 @@ export async function leadOpening(o: LeadOpeningOf): Promise<Opening | "no-tags"
   const items = await attach({ env, scope: o.scope, lines: lines(delegation), most: settings.perCall, moment: { task: "" }, slice: o.slice }, o.lead, definition.opening.map((ref) => ({ ref, from: "opening" as const })));
   if (items.missing.length > 0) env.log.warn("What the lead's definition gives as its session opens could not be found.", { agent: definition.name, missing: items.missing });
   // The skills in the block stand as the session opened it, and the briefing says when the list no longer does.
-  const block = await openingOf({ guidance, agent: definition.name, definition, tools: held, isTool: (name) => registry.has(name), ...(contract !== undefined ? { contract: { part: contract, form } } : {}), items: { given: items, layout: template(layout) }, log: env.log });
+  const block = await openingOf({ guidance, agent: definition.name, definition, tools: held, isTool: (name) => registry.has(name), skills: settings.agents[definition.name]?.skills, ...(contract !== undefined ? { contract: { part: contract, form } } : {}), items: { given: items, layout: template(layout) }, log: env.log });
   // What `opening:` named that was found, as the block holds it: what the lead is handed of it.
   const opened = block.parts.flatMap((part) => (part.kind === "given" && part.where === "opening" && part.text !== undefined ? [{ name: part.part, chars: part.text.length }] : []));
   return {

@@ -142,7 +142,7 @@ export interface Template {
 // ---------------------------------------------------------------- agent definitions
 
 /** The header fields of an agent definition. Anything else in its header is reported. Frozen: a host reads a definition by this same list (`rp-harness/helpers`). */
-export const DEFINITION_FIELDS = Object.freeze(["name", "description", "model", "effort", "tools_as", "tools", "out_of_reach", "reads", "given", "purposes", "opening", "starts", "limits", "writer"] as const);
+export const DEFINITION_FIELDS = Object.freeze(["name", "description", "model", "effort", "tools_as", "tools", "out_of_reach", "reads", "given", "purposes", "opening", "starts", "limits", "skills", "writer"] as const);
 
 /** The fields a definition's body may name, each a field of the contract's `BodyFields`. Anything else it names is reported. */
 export const BODY_FIELDS = ["agent", "definition", "plays"] as const satisfies readonly (keyof BodyFields)[];
@@ -205,6 +205,8 @@ export interface AgentDefinition {
    */
   starts?: string[];
   limits: DefinitionLimits;
+  /** How each skill stands before its agents (`skills:`), by the skill's name, `*` for every skill it does not name. Absent where its header has no such line: every skill is listed, as the setting `agents.<definition>.skills` leaves it. */
+  skills?: SkillChoices;
   /** The definition `write_reply` hands the prose to when this agent calls it (§10.6), by name as its header writes it. Absent when its header names none: code names no writer of its own. */
   writer?: string;
   /** Its body: the agent's instructions, a template a sub-agent's run fills with `BODY_FIELDS` (`You are {{plays}}.`). */
@@ -227,6 +229,9 @@ export const SKILL_FIELDS = ["name", "description"] as const;
 export const SKILL_MODES = Object.freeze(["off", "listed", "always", "when"] as const);
 
 export type SkillMode = (typeof SKILL_MODES)[number];
+
+/** How skills stand before an agent, by a skill's name, `*` for every skill not named: a definition's `skills:`, or the setting `agents.<definition>.skills`. */
+export type SkillChoices = Readonly<Record<string, SkillMode>>;
 
 /** A skill as the prompt's index shows it (§5.4): its folder's name and what it is for. */
 export interface SkillEntry {

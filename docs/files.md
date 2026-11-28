@@ -105,6 +105,7 @@ You are the lead of this roleplay ...
 | `opening` | What it is handed once, when its session opens, by the same names. |
 | `starts` | The profiles its agent may start, by their definitions' names (`starts: [character]`): a start of another, by `delegate`, a piece of `task` or `job_start`, is answered with why. Left out, it may start any. |
 | `limits` | Its own limits: `calls`, `tokensIn`, `tokensOut`, `time` (s), `callTokensIn`, `callTokensOut`, `callTime` (s), `toolRounds`, `toolsPerAnswer`, `toolsAtOnce`, `messages`. Each setting `agents.<definition>.limits.<limit>` stands over the header's, `~` lifting it; the settings for `time` and `callTime` are `seconds` and `callSeconds` ([settings](settings.md)). |
+| `skills` | How each skill stands before its agents, by the skill's name, `"*"` (in quotes: YAML reads a bare `*` as something else) for every skill it does not name: `skills: { "*": listed, combat: always, sandbox: off, verse: when }` ([Skills](#skills-skillsnameskillmd)). Left out, every skill is listed. |
 | `writer` | The definition `write_reply` hands the prose to. |
 
 The body is a template ([Templates](#templates)); a sub-agent's may name `{{agent}}`, `{{definition}}`
@@ -224,8 +225,23 @@ Plain markdown at a level's root, no header, never filled in: `ALL-AGENTS.md`, `
 
 ## Skills (`<skills>/<name>/SKILL.md`)
 
-The Agent Skills shape: a header with `name` and `description`, and a body. Only the name and the
-description are in the prompt's index; an agent loads the body with `skill_load`.
+The Agent Skills shape: a header with `name` and `description`, and a body. Each skill stands before
+each agent in one of four ways:
+
+- `listed` (as before there were modes): its name and description are in the index of skills, for an
+  agent that can load it (it holds `skill_load`, or `tool_use` with `skills` not out of its reach),
+  and the agent loads the body with `skill_load`.
+- `always`: its whole text stands in the agent's opening, after the index, for an agent that cannot
+  load skills too (a narrator), in the cached front.
+- `off`: it is not listed, and `skill_load` answers with `tool-notices.md`'s `skill_off` line.
+- `when`: it is not listed, `skill_load` gives it by its name, and a rule that names it puts it before
+  the agent.
+
+What says how it stands, the first that names it: the setting `agents.<definition>.skills`'s entry
+for it ([settings](settings.md)), the definition's `skills:` entry for it, the setting's `"*"`, the
+header's `"*"`, else `listed`. With neither, every agent is given what it was before. The index and
+each skill's whole text are laid out by `.prompts/skills.md` (`listed` and `skills` for the index,
+`loaded` for the skills given whole).
 
 ## Rules (`<rules>/<name>.md`)
 

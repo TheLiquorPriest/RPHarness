@@ -16,6 +16,7 @@ import { defineDocFamily, defineTask, type ConversationId, type Task, type TaskI
 import type { DurablePort, Log } from "../contract";
 import type { Batches, KeptBatch, TeamLoops } from "../agents/team";
 import type { LoopMaker } from "../loop/types";
+import { keptLoop } from "./kept";
 import type { Seat } from "./seat";
 import type { HeldSeat, SeatOwner, Seats, SeatSettings } from "./seats";
 
@@ -299,7 +300,7 @@ export async function seatJob(seats: Seats, port: DurablePort, owner: SeatOwner,
     let done = false;
     return {
       loop,
-      loops: seat.teamLoops(),
+      loops: { ...seat.teamLoops(), kept: () => keptLoop(seat) },
       batches,
       resumed: found !== undefined,
       begin: () => {

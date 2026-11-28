@@ -154,8 +154,10 @@ the user and its session.
     meanwhile waits for the copy to end.
   - A store another process holds cannot be copied from outside it: the call is refused with
     `seat_held`. Ask the process that holds it to make the copy.
-- **At shutdown,** `harness.close()`: it stops every turn (its outcome `stopped`), waits for a
-  talk's run to end, and waits for what RPH keeps to be written. A running or asking job goes on at
+- **At shutdown,** `harness.close()`: it stops every turn (its outcome `stopped`) and every talk's
+  run where it stands, never waiting for an answer (the talk's sink is told `stopped`, what the run
+  had done stays, and its message reads `unanswered` until the thread's next message takes it up),
+  and waits for what RPH keeps to be written. A running or asking job goes on at
   the next start, as after a crash, where the host gives the `durable` port and `durable.resumeJobs`
   is on (its start not saying `afterRestart: "interrupted"`): its run is stopped where it stands, its
   database closed with its work in it, and its record left as it stood (`running`, or `asking` with

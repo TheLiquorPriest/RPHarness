@@ -223,6 +223,21 @@ describe("the lead's tools", () => {
     expect((await s.turn({ ...other, scope: { ...other.scope, session: "s2" } })).outcome.status).toBe("released");
     expect(warnings()).toEqual([["tide_chart"], ["tide_chart"]]);
   });
+
+  test("a tool the host names among every tool it gives, that this kind of run is not given, is not warned (the log has it at debug); a name nobody knows still is", async () => {
+    const lead = "---\nname: lead\ndescription: Fixture lead.\nmodel: default\ntools: [file_read, roll, tide_chart]\ngiven:\n  - briefing\n---\nFixture lead: you run the turn.\n";
+    const s = (open = await stage({
+      files: { ".agents/lead.md": lead },
+      // The host gives `roll` to other kinds of run, never this one.
+      around: (env) => ({ ...env, tools: { all: (scope) => env.tools.all(scope), known: async () => ["roll", "world_query"] } }),
+      answers: [{ pieces: [{ text: "<reply>Calm, for now.</reply>" }] }],
+    }));
+    expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
+    const of = (level: string, start: string): unknown[] => s.logged.filter((line) => line.level === level && line.message.startsWith(start)).map((line) => line.fields?.["tools"]);
+    expect(of("warn", "Tools the lead's definition lists are registered by nobody")).toEqual([["tide_chart"]]);
+    expect(of("debug", "Tools an agent's definition lists are not given to this kind of run")).toEqual([["roll"]]);
+    expect(s.model.requests[0]!.tools.map((tool) => tool.name)).not.toContain("roll");
+  });
 });
 
 describe("limits", () => {

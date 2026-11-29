@@ -15,6 +15,7 @@ import { AgentRuns } from "../harness/agent-run";
 import { Judges } from "../harness/judge";
 import type { LiveHub } from "../harness/live";
 import { connectionOf, lines, runnerTexts, runnerTextsOf, template } from "../harness/means";
+import { ABSENT_TOOLS, unheldTools } from "../harness/own";
 import { agentLimits, callTerms, interruptFor, readSettings, type Settings } from "../harness/settings";
 import type { DaySpend, UsageBook } from "../harness/usage";
 import { Windows } from "../harness/window";
@@ -298,7 +299,12 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     models: core.models,
     connection: (definition) => connectionOf(core.connections, scope, definition, env.log, settings),
     hold: (names) => registry?.hold(names) ?? { tools: [], missing: [...names] },
-    unregistered: (name, tools) => env.log.warn("Tools an agent's definition lists are registered by nobody; it holds the rest.", { agent: name, tools: [...tools] }),
+    // A name no registration knows is warned, as a misspelt one; one the host gives other kinds of run (`ToolsPort.known`), or RPH a turn, is no fault, logged at debug.
+    unregistered: (name, tools) =>
+      void unheldTools(env.tools, env.log, tools).then(({ unknown, absent }) => {
+        if (unknown.length > 0) env.log.warn("Tools an agent's definition lists are registered by nobody; it holds the rest.", { agent: name, tools: unknown });
+        if (absent.length > 0) env.log.debug(ABSENT_TOOLS, { agent: name, tools: absent });
+      }),
     gate: (agent, parent) => runs.gate(agent, parent),
     texts: (definition) => {
       if (definition === undefined) return texts;

@@ -39,7 +39,7 @@ import { answer, type OwnTool, Registry, TodoLists, type ToolText, toolTextOf, t
 import { worded } from "../tools/registry";
 import { type PullSizes, tokensOf as tokensIn } from "../tools/pull";
 import { changedText, DELEGATION_PART, GIVEN_PART, leadOpening, openingOf, ownFolderOf, pinsOf } from "./opening";
-import { ownTexts, ownTools } from "./own";
+import { ABSENT_TOOLS, ownTexts, ownTools, unheldTools } from "./own";
 import type { AgentReach } from "../tools/search";
 import type { GuidesGiven } from "../tools/search/tools";
 import type { JobsWork } from "../jobs/tool";
@@ -472,7 +472,7 @@ export class Turn {
       models: this.#c.models,
       connection: (definition) => this.#connection(definition),
       hold: (names) => this.#registry?.hold(names) ?? { tools: [], missing: [...names] },
-      unregistered: (name, tools) => this.#unheld("unregistered", name, tools, "Tools a sub-agent's definition lists are registered by nobody; it holds the rest."),
+      unregistered: (name, tools) => void this.#unregistered(name, tools, "Tools a sub-agent's definition lists are registered by nobody; it holds the rest."),
       gate: (agent, parent) => this.#agentRuns().gate(agent, parent),
       texts: (definition) => (definition === undefined ? this.#texts : this.#textsOf(definition)),
       rules: () => this.#rulesRun(),
@@ -553,7 +553,7 @@ export class Turn {
     this.#c.usage.gauge(scope, this.run, this.#lead.id, model.limits.contextWindow?.tokens ?? 0, model.limits.maxTokens?.tokens ?? 0);
     this.#inPlay = turnBefore !== undefined && model.cacheLong !== undefined && turnAt - turnBefore <= model.cacheLong;
     // The tools as the session declared them when it opened, each as it was declared then: a tool's file changed since waits for the next session, and one the host has withdrawn since stays declared and answers that it is gone (§6.8).
-    this.#unheld("unregistered", req.lead, opening.tools.filter((name) => !Object.hasOwn(opening.declared, name)), "Tools the lead's definition lists are registered by nobody; it holds the rest.");
+    await this.#unregistered(req.lead, opening.tools.filter((name) => !Object.hasOwn(opening.declared, name)), "Tools the lead's definition lists are registered by nobody; it holds the rest.");
     const held = registry.opened(opening.tools, opening.declared, async (tool) => answer(this.#words("withdrawn", { tool }), true));
     this.#unheld("withdrawn", req.lead, held.withdrawn, "Tools the lead's session declared as it opened are no longer offered by the host; each answers that it is gone.");
     const declared = held.tools;
@@ -1016,6 +1016,17 @@ export class Turn {
   }
 
   /**
+   * Tools a definition lists that the turn's registry does not hold: those no registration knows (a
+   * misspelt name) are told as `#unheld` tells them; those this kind of run is not given, which RPH
+   * or the host gives other runs (`ToolsPort.known`), are no fault, and the log has them at debug.
+   */
+  async #unregistered(definition: string, names: readonly string[], message: string): Promise<void> {
+    const { unknown, absent } = await unheldTools(this.#c.env.tools, this.#c.env.log, names);
+    this.#unheld("unregistered", definition, unknown, message);
+    if (absent.length > 0) this.#c.env.log.debug(ABSENT_TOOLS, { agent: definition, tools: absent });
+  }
+
+  /**
    * Tools an agent's list names that it does not hold (§6.8): its definition lists a name nobody
    * registered, a host's tool takes one of RPH's names, or the host withdrew one its session declared.
    * The log and the trace are told once in the session, when each is first found, and not every turn.
@@ -1423,7 +1434,7 @@ export class Turn {
     // A draft shows nothing, and the rules on the reply look at it as it is written all the same.
     const channel: TextChannel = shown ?? new SilentReply();
     if (!live) this.#say("writing");
-    this.#unheld("unregistered", writer, held.missing, "Tools the writer's definition lists are registered by nobody; it holds the rest.");
+    await this.#unregistered(writer, held.missing, "Tools the writer's definition lists are registered by nobody; it holds the rest.");
     // Its window holds what it is given as its own work, so its own calls' results are all it can let go of.
     const window = await this.#windows?.open(ref, { session, placed: { homes: [], things: [] }, ratio });
     const runner = new AgentRunner({

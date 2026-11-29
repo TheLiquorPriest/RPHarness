@@ -124,4 +124,13 @@ export interface ToolsPort {
    * offers is answered as withdrawn when it is called. The next session's list leaves it out.
    */
   all(scope: RunScope): Promise<HostTool[]>;
+  /**
+   * The name of every tool the host gives some run, whatever the run: those it gives only a run of
+   * a chat as well as those it gives every run. A name an agent's definition lists that this run's
+   * `all` leaves out, but that is here (or is one of RPH's own tools), is a tool this kind of run is
+   * not given: the agent holds the rest, as always, and nothing is warned (the log has it at debug).
+   * A name neither here nor RPH's is registered by nobody, a misspelt name in a definition, and is
+   * warned. Absent: every name `all` leaves out that is not RPH's own is warned so.
+   */
+  known?(): Promise<string[]>;
 }

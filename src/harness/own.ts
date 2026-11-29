@@ -1,7 +1,7 @@
 // RPH's own tools (§6), each described by its file in `.tools/`: made for a turn's agents, and made
 // for a page that lists what an agent holds (its stack on the Files page), where none of them runs.
 import { AGENT_TOOLS, agentDrop, agentMessage, askAuthor, delegate, task, type TeamWork } from "../agents";
-import type { Environment } from "../contract";
+import type { Environment, Log, ToolsPort } from "../contract";
 import type { Guidance } from "../files/api";
 import { JOB_START, jobStart, type JobsWork } from "../jobs/tool";
 import { JOB_SEARCHED, jobTools } from "../jobs/tools";
@@ -17,6 +17,26 @@ import type { Windows } from "./window";
 
 /** RPH's own tools a turn's agents may hold: the sub-agents', the base tools, tool search, `job_start`, the job tools behind the search, the prompt map's and the window among them. */
 export const OWN_TOOLS = ["file_read", "file_find", "file_write", "todo", "write_reply", "reply_release", ...AGENT_TOOLS, ...BASE_TOOLS, ...SEARCH_TOOLS, JOB_START, ...JOB_SEARCHED, ...PROMPT_TOOLS, WINDOW] as const;
+
+/**
+ * Of the tools an agent's definition lists that its run does not hold, those no registration knows
+ * (`unknown`): neither RPH's own, of any kind of run, nor one the host names among every tool it
+ * gives some run (`ToolsPort.known`). The rest (`absent`) are tools this kind of run is not given.
+ * Where the host cannot name its tools (it gives no `known`, or the call failed, logged), only RPH's
+ * own are known.
+ */
+export async function unheldTools(tools: ToolsPort, log: Log, missing: readonly string[]): Promise<{ unknown: string[]; absent: string[] }> {
+  if (missing.length === 0) return { unknown: [], absent: [] };
+  const host = await (tools.known?.() ?? Promise.resolve([])).catch((error: unknown) => {
+    log.error("The host could not name every tool it gives; the tools a definition lists that this run is not given are warned as registered by nobody.", { error: error instanceof Error ? error.message : String(error) });
+    return [] as string[];
+  });
+  const known = new Set<string>([...OWN_TOOLS, ...host]);
+  return { unknown: missing.filter((name) => !known.has(name)), absent: missing.filter((name) => known.has(name)) };
+}
+
+/** What the log says of tools a definition lists that this kind of run is not given: no fault, at debug. */
+export const ABSENT_TOOLS = "Tools an agent's definition lists are not given to this kind of run; it holds the rest.";
 
 /** Each own tool's file as it is in force, by the tool's name: a tool whose file is not there has none. */
 export async function ownTexts(guidance: Pick<Guidance, "tool">): Promise<Map<string, ToolText>> {

@@ -260,6 +260,37 @@ describe("the narrator", () => {
     const released = s.told.find((told) => told.kind === "released")?.payload;
     expect(released).toMatchObject({ form: "narrator-live", by: { definition: "narrator" }, length: "Not yet, Wren says.".length });
   });
+
+  test("live: a narrator that holds skill_load loads a skill its header lists and then writes; the line it wrote before the call never reaches the player, and the reply streams and is released whole", async () => {
+    const more = gate();
+    const narrator = "---\nname: narrator\ndescription: Fixture narrator.\nmodel: default\ntools: [skill_load]\nskills: { \"*\": listed }\ngiven:\n  - prompt:*\n  - brief\nlimits: { calls: 3 }\n---\nFixture narrator: you write the reply.\n";
+    const s = (open = await stage({
+      drafted: true,
+      files: { ".agents/narrator.md": narrator, ".skills/fixture-dialogue/SKILL.md": "---\nname: fixture-dialogue\ndescription: Fixture - how a character's words are set down.\n---\nFixture body: each line of speech on its own.\n" },
+      answers: [
+        { pieces: [{ call: "write_reply", args: { brief: BRIEF, live: true } }] },
+        { pieces: [{ text: "I will read the dialogue skill first." }, { call: "skill_load", args: { name: "fixture-dialogue" }, id: "s-1" }] },
+        { pieces: [{ text: "Not yet, Wren says. The tide is out. " }, { hold: more }, { text: "The boat is late." }] },
+        { pieces: [{ text: "Done." }] },
+      ],
+    }));
+    const sink = new WatchedSink(s.clock);
+
+    const turn = s.turn(request("t1"), sink);
+    await sink.until(() => sink.text !== "");
+    await s.clock.idle();
+    // Streamed: the reply's first sentences are with the player while the writer still writes.
+    expect(sink.text.startsWith("Not yet, Wren says.")).toBe(true);
+    more.open();
+    const { outcome } = await turn;
+
+    const reply = "Not yet, Wren says. The tide is out. The boat is late.";
+    expect(outcome).toMatchObject({ status: "released", form: "narrator-live", reply });
+    expect(sink.text).toBe(reply);
+    // Its opening lists the skill, and the call gave its text back before it wrote.
+    expect(s.model.requests[1]!.messages.some((message) => textOf(message).includes("fixture-dialogue"))).toBe(true);
+    expect(lastToolResult(s.model.requests[2]!.messages)).toContain("Fixture body: each line of speech on its own.");
+  });
 });
 
 describe("one reply per generation", () => {

@@ -2,10 +2,12 @@
 // does not keep to the tags, and the narrator's live reply.
 //
 // Shown whole: the text of a message that ends with no work left (it makes no tool call, and so ends
-// the run) is the reply, sent at the message's end; any other message's text was working
-// text, and nothing of it is shown. Streamed (the narrator live, or a two-step connection set to
-// stream anyway): the text goes out as it is written, held back by sentences while a rule that
-// interrupts covers it, as the tag form does, and the message's end releases it.
+// the run) is the reply, sent at the message's end; any other message's text was working text, and
+// nothing of it is shown. Streamed (the narrator live, or a two-step connection set to stream anyway):
+// the text goes out as it is written, held back by sentences while a rule that interrupts covers it
+// or its writer holds a tool, as the tag form does, and the message's end releases it. A message that
+// begins a tool call is working text from there: what is held of it is dropped, nothing more of it is
+// shown, and its end releases nothing; what was shown before stays, and the reply goes on from it.
 //
 // Once the reply went out, this way or another, a message's text is never shown: it is working text,
 // kept in the trace, as the tag form keeps text after its reply's closing tag, and nothing answers it,
@@ -106,6 +108,15 @@ export class MessageReply implements TextChannel {
     }
     // Shown whole, nothing of the message was shown: all of it is dropped.
     return this.#o.stream ? this.#release.drop() : written;
+  }
+
+  calling(): void {
+    if (this.#state === "released" || this.#state === "checking") return;
+    this.#unshown = true;
+    if (!this.#o.stream) return;
+    this.#release.drop();
+    // Nothing of the reply was shown: it has not begun.
+    if (this.#release.shown === "") this.#state = "none";
   }
 
   end(message: AssistantMessage): void {

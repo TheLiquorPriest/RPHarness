@@ -1078,8 +1078,11 @@ export class AgentRunner {
         const piece = event.assistantMessageEvent;
         if (piece.type === "text_delta") this.#onText(stint, piece.delta);
         else if (piece.type === "thinking_delta") this.#onThinking(stint, piece.delta);
-        // The moment the model began writing a tool call (§17.1: the floor takes the intent record's own time from it).
-        else if (piece.type === "toolcall_start" && stint.calling) stint.writing.set(piece.contentIndex, this.#clock.now());
+        // The moment the model began writing a tool call (§17.1: the floor takes the intent record's own time from it); the message's text is working text from here.
+        else if (piece.type === "toolcall_start") {
+          this.#o.channel?.calling?.();
+          if (stint.calling) stint.writing.set(piece.contentIndex, this.#clock.now());
+        }
         return;
       }
       case "message_end": {

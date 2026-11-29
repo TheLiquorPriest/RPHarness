@@ -1423,7 +1423,7 @@ export class Turn {
       ? new MessageReply({
           sink: this.#keep?.sink ?? this.#sink,
           stream: true,
-          heldSentences: heldSentences(streamRules, this.#settings.heldSentences),
+          heldSentences: heldSentences(streamRules, this.#settings.heldSentences, tools.length > 0),
           tailSentences: this.#settings.tailSentences,
           claim: () => this.#desk.claim("narrator-live"),
           onBegin: () => this.#say("writing"),

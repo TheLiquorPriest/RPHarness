@@ -10,9 +10,13 @@ import { HELD_WHOLE, Release, type ReleaseCheck } from "./release";
 import { lastSentences } from "./sentences";
 import { type ReplyTags, type TagPart, TagParser } from "./tags";
 
-/** How many sentences the reply is held back by: the setting while a rule that interrupts covers the reply, else none (§5.4, Appendix D.1). */
-export function heldSentences(rules: StreamRules | undefined, setting: number): number {
-  return rules?.coverReply === true ? setting : 0;
+/**
+ * How many sentences the reply is held back by: the setting while a rule that interrupts covers the
+ * reply, or while its writer holds a tool (`tools`: the text it writes before a tool call is working
+ * text, which what is held keeps from the chat), else none (§5.4, Appendix D.1).
+ */
+export function heldSentences(rules: StreamRules | undefined, setting: number, tools = false): number {
+  return rules?.coverReply === true || tools ? setting : 0;
 }
 
 export interface TagReplyOptions {

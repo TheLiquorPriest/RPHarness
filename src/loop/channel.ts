@@ -38,6 +38,12 @@ export interface TextChannel {
    */
   tail(): string;
   /**
+   * The message under way began a tool call (pi's `toolcall_start`): its text is working text, not
+   * the reply. What is still held of it is not shown, nor anything more of it, and its end releases
+   * nothing. Absent: the channel's end tells a message that calls a tool by itself.
+   */
+  calling?(): void;
+  /**
    * Once a message has ended: what the agent is to be told about it, each a text from a file (a
    * second reply that was not shown, §10.7, told once in the generation however often it comes), or
    * the reason his before-release hook kept the reply back with. It goes in with the agent's next

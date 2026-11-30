@@ -254,8 +254,11 @@ window the newest answer that holds a part whole (a `write_reply`, or a `reply_e
 `text`, whose own call holds it) goes by `reply:<part>`, and the list says how many changes
 `reply_edit` made to the part since; an older one is an earlier whole text. The trace tells each
 change of a part (`reply_part`), and a draft released names its parts (`Release.parts`). The fact
-`reply.parts` counts the draft's parts and names them. A turn gone on with reads the parts its folder
-holds back into its draft.
+`reply.parts` counts the draft's parts and names them. A turn gone on with (`TurnRequest.resume`)
+reads the parts its folder holds back into its draft, and the first `write_reply` after makes a writer
+given them as its own earlier text. Gone on with under `shown: "keep"`, where a live reply had begun to
+go out, the turn goes on from what was shown, in the lead's own reply; a draft never sent stays in the
+turn's folder and is not sent.
 
 A writer's own `limits:` count per stretch of its work, as a continued sub-agent's do, and the turn's
 limits count over all of them: each part a writer is asked for has its own.

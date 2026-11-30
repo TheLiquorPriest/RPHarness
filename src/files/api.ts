@@ -520,6 +520,8 @@ export interface RuleRun {
   answered(question: Question, yes: boolean): Promise<Answered | undefined>;
   /** Holds a rule's text for `agent`'s next briefing (`turnStart`): a question answered yes once the agent's work had ended. */
   hold(agent: AgentRef, fired: Fired): void;
+  /** The skills whose whole text a rule that fired has put before `agent` in this run, by name: `skill_load` answers for each that it is before it already. */
+  skillsGiven(agent: AgentRef): string[];
   /** The memory as it stands now, for the caller to keep with the session. */
   memory(): RuleMemory;
 }

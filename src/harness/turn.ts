@@ -963,6 +963,7 @@ export class Turn {
       guidesGiven: this.#guidesGiven(),
       ...(this.#windows !== undefined ? { windows: this.#windows } : {}),
       loreKept: (id) => this.#loreKept(id),
+      skillsGiven: (agent) => this.#rules?.skillsGiven(agent) ?? [],
     });
   }
 

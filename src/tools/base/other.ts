@@ -1,6 +1,7 @@
 // `skill_load` and `suggest` (§6.8, §5.1). `skill_load` gives a skill's text by its name, through the
 // guidance loader, from whichever level has it in force, but a skill that is off for the agent that
-// asks; `skillsIndex` lists the skills in force that are listed for an agent that can load them, by
+// asks, and one whose whole text already stands before it (always, or a rule put it there in this
+// run), which it says it does; `skillsIndex` lists the skills in force that are listed for an agent that can load them, by
 // name and description (§5.4: only names and descriptions sit in the prompt), and gives the whole
 // text of each that is always before it. How a skill stands before an agent is its definition's
 // `skills:` and the setting `agents.<definition>.skills` (`skillStanding`). `suggest` hands the user
@@ -9,7 +10,7 @@
 import type { SkillMode, Suggestion } from "../../contract";
 import type { Guidance } from "../../files/api";
 import { skillStanding } from "../../files/definitions";
-import { skillsLaidOut, skillsWhole } from "../../files/skills";
+import { SKILLS_PART, skillsLaidOut, skillsWhole } from "../../files/skills";
 import { answer, argumentsOf, fieldsOf, type OwnTool, text } from "../kit";
 import { type BaseToolsDeps, inChat, noticesOf, textsOf, wordsOf } from "./deps";
 
@@ -44,8 +45,12 @@ export function skillLoad(deps: BaseToolsDeps): OwnTool {
       const name = (text(fieldsOf(args), "name") ?? "").trim();
       const [words, skill, definition] = await Promise.all([wordsOf(deps.guidance), name === "" ? undefined : deps.guidance.skill(name), deps.guidance.definition(ctx.agent.definition)]);
       if (skill === undefined) return answer(words("no_skill", { name }), true);
+      const mode = skillStanding(skill.name, definition?.skills, deps.skills(ctx.agent.definition)).mode;
       // A skill that is off for this agent is not given it.
-      if (skillStanding(skill.name, definition?.skills, deps.skills(ctx.agent.definition)).mode === "off") return answer((await noticesOf(deps.guidance))("skill_off", { name: skill.name }), true);
+      if (mode === "off") return answer((await noticesOf(deps.guidance))("skill_off", { name: skill.name }), true);
+      // A skill whose whole text already stands before the agent is not given again: it is always before it, laid out in its opening by the skills part, or a rule put it there in this run.
+      const before = (mode === "always" && (await deps.guidance.part(SKILLS_PART))?.format === "template") || deps.skillsGiven?.(ctx.agent).includes(skill.name) === true;
+      if (before) return answer((await noticesOf(deps.guidance))("skill_before", { name: skill.name }));
       return answer(skill.body);
     },
   };

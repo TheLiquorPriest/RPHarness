@@ -237,6 +237,10 @@ each agent in one of four ways:
 - `when`: it is not listed, `skill_load` gives it by its name, and a rule that names it puts it before
   the agent.
 
+A skill whose whole text already stands before the agent, `always` for it or put there by a rule that
+fired for it in this turn, is not given again: `skill_load` answers with `tool-notices.md`'s
+`skill_before` line.
+
 What says how it stands, the first that names it: the setting `agents.<definition>.skills`'s entry
 for it ([settings](settings.md)), the definition's `skills:` entry for it, the setting's `"*"`, the
 header's `"*"`, else `listed`. With neither, every agent is given what it was before. The index and

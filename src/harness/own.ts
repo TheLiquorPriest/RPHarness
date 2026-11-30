@@ -80,6 +80,8 @@ export interface OwnToolsDeps {
   loreKept?: (id: string) => boolean | undefined;
   /** The chat's earlier sessions a database keeps (build 2), which `archive_search` searches with the files; none: every session is its file. */
   keptSessions?: NonNullable<BaseToolsDeps["keptSessions"]>;
+  /** The skills a rule that fired has put before an agent in this run, whole, which `skill_load` does not give again; none: no rule puts any. */
+  skillsGiven?: NonNullable<BaseToolsDeps["skillsGiven"]>;
 }
 
 export function ownTools(d: OwnToolsDeps): OwnTool[] {
@@ -103,7 +105,7 @@ export function ownTools(d: OwnToolsDeps): OwnTool[] {
     agentDrop(d.team, texts.get("agent_drop")),
     jobStart(d.jobs, texts.get(JOB_START), settings.jobs.perRun, d.team),
     ...jobTools(d.jobs, texts, settings.perCall),
-    ...baseTools({ env, guidance, texts, skills: (definition) => settings.agents[definition]?.skills, ids: () => d.ids(), gapHits: settings.gapHits, perCall: settings.perCall, sizes, ...(env.web !== undefined ? { web: env.web } : {}), ...(d.keepLore !== undefined ? { keepLore: d.keepLore } : {}), ...(d.keptSessions !== undefined ? { keptSessions: d.keptSessions } : {}) }),
+    ...baseTools({ env, guidance, texts, skills: (definition) => settings.agents[definition]?.skills, ids: () => d.ids(), gapHits: settings.gapHits, perCall: settings.perCall, sizes, ...(env.web !== undefined ? { web: env.web } : {}), ...(d.keepLore !== undefined ? { keepLore: d.keepLore } : {}), ...(d.keptSessions !== undefined ? { keptSessions: d.keptSessions } : {}), ...(d.skillsGiven !== undefined ? { skillsGiven: d.skillsGiven } : {}) }),
     promptTool({ prompt: () => d.prompt(), guidance, texts, env, reading }),
     promptMapWrite({ prompt: () => d.prompt(), guidance, texts, env, reading, signatureHead: settings.signatureHead, ...(d.sceneMap !== undefined ? { sceneMap: d.sceneMap } : {}) }),
     ...searchTools({

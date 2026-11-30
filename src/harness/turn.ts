@@ -49,7 +49,7 @@ import { AgentRuns } from "./agent-run";
 import { Judges } from "./judge";
 import { agentJson, hookSettings, Hooks, scopeJson } from "../external/hooks";
 import type { LiveHub } from "./live";
-import { type Connection, connectionOf, lines, runnerTextsOf, template } from "./means";
+import { type Connection, connectionOf, lines, refusalFallback, runnerTextsOf, template } from "./means";
 import { type NamedText, partsOf, sentOf } from "./parts";
 import { assistantMessage, promptMessages, promptText, type RoleMark, roleMark, systemMessage, userMessage } from "./prompt";
 import { type PointedFile, placed, sentMessages } from "./requests";
@@ -159,6 +159,8 @@ export class Turn {
   #toolPending = 0;
   /** The turn's agents named so far, by their definition and what they play, in the order they were first named: the second and later are numbered. */
   readonly #nths = new Map<string, string[]>();
+  /** The turn's agents whose calls went on the connection for refusals (`call_fallback`): one refused there too has none left. */
+  readonly #fellBack = new Set<string>();
   #words: Words = () => undefined;
   #texts: RunnerTexts = { continueAfterRule: () => "" };
   /** The runners' texts as each definition words them, read once a turn (`#textsOf`). */
@@ -471,6 +473,7 @@ export class Turn {
       ids: () => this.#c.ids(),
       models: this.#c.models,
       connection: (definition) => this.#connection(definition),
+      fallback: (definition) => this.#fallbackOf(definition).fallback,
       hold: (names) => this.#registry?.hold(names) ?? { tools: [], missing: [...names] },
       unregistered: (name, tools) => void this.#unregistered(name, tools, "Tools a sub-agent's definition lists are registered by nobody; it holds the rest."),
       gate: (agent, parent) => this.#agentRuns().gate(agent, parent),
@@ -800,6 +803,7 @@ export class Turn {
       gate: this.#agentRuns().gate(this.#lead, undefined),
       channel,
       ...this.#keeper(this.#lead),
+      ...this.#fallbackOf(definition),
       listSize,
       // His run-end hooks, once a stretch, at the moment its work would end.
       atRunEnd: () => hooks.atRunEnd(scope, { agent: this.#lead }),
@@ -928,6 +932,12 @@ export class Turn {
   /** The connection a definition names: `default` (or none) is the default connection; any other name is a connection's name or id. The effort is the one the settings and its header give an agent of it. */
   #connection(definition: AgentDefinition): Promise<Connection> {
     return connectionOf(this.#c.connections, this.scope, definition, this.#c.env.log, this.#settings);
+  }
+
+  /** Where an agent of `definition` goes on once a call of its was refused and its retries are spent (`calls.refusalFallback`), as the runner's option: none where the setting names no connection. */
+  #fallbackOf(definition: AgentDefinition): { fallback?: NonNullable<RunnerOptions["fallback"]> } {
+    const fallback = refusalFallback(this.#settings.model.refusalFallback, definition, (named) => this.#connection(named), this.#c.models);
+    return fallback === undefined ? {} : { fallback };
   }
 
   /** The texts the runners of an agent of `definition` send a model, as it words them. */
@@ -1459,6 +1469,7 @@ export class Turn {
       runStart: rules.runStart,
       ...(this.#judges !== undefined ? { questions: this.#judges } : {}),
       gate: this.#agentRuns().gate(ref, parent),
+      ...this.#fallbackOf(definition),
       channel,
       ...this.#keeper(ref),
       ...(this.#hooks !== undefined ? { atRunEnd: () => this.#hooks?.atRunEnd(this.scope, { agent: ref, parent }) ?? Promise.resolve(undefined) } : {}),
@@ -1630,6 +1641,12 @@ export class Turn {
         this.#thinking?.ended(record.agent, event.call);
         // A call made again: said in the progress file's words, with what broke it, the wait and the try it goes on to.
         if (event.retried) this.#say("retrying", { failure: event.failure, is: { [event.failure]: true }, ...((event.wait ?? 0) > 0 ? { wait: durationWords(event.wait ?? 0) } : {}), next: event.tries + 1, most: event.retries + 1 });
+        // A refused call whose tries are spent, with no connection for refusals left to go on: said now. Where one is left, its `call_fallback` says it.
+        else if (event.failure === "refused" && ((this.#settings.model.refusalFallback ?? "").trim() === "" || this.#fellBack.has(agent))) this.#say("refused", this.#named(record.agent));
+        return;
+      case "call_fallback":
+        if (event.to !== undefined) this.#fellBack.add(agent);
+        this.#say("refused", { ...this.#named(record.agent), ...(event.to !== undefined ? { fallback: event.to.connection } : {}) });
         return;
       case "call_ended": {
         this.#thinking?.ended(record.agent, event.call);

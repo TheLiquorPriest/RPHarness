@@ -14,7 +14,9 @@
 // an agent's run (the runner) does, counting each try as a call against its limits and going on
 // from what of the reply was shown, whenever in the call it broke. For it the layer makes the call
 // once and tells the run what it knew of the failure (`call_facts`: the status, that no server was
-// reached, that its answer went silent, that it was never sent). pi-ai's own retries stay off. As each
+// reached, that its answer went silent, that it was never sent, the provider's own stop reason, and
+// for a refusal on Anthropic's API the category its stream gave, which pi-ai drops: the stream's
+// pieces are held while the call is under way for that alone). pi-ai's own retries stay off. As each
 // request goes out, the run is told what it asked of the provider's cache (cache.ts).
 //
 // Every request carries everything it is about, so that what an agent was sent can be read back
@@ -69,7 +71,7 @@ import { limitsOf } from "./limits";
 import type { Refusals } from "./refusals";
 import type { AgentChoice, CacheSetting, LayerEvent, LayerOptions, ModelEffort, UserChoice } from "./source";
 import type { Hold, Throttle, Throttles } from "./throttle";
-import { askedWait, type FailureFacts, failureOf, retried, retryTermsOf, retryWait } from "./failure";
+import { askedWait, type FailureFacts, failureOf, retried, retriesOf, retryTermsOf, retryWait } from "./failure";
 import { promptTokens } from "./tokens";
 import type { ModelTexts } from "./texts";
 import { asText, refusesTools, withWrittenCalls } from "./tools-text";
@@ -435,10 +437,20 @@ interface Wire {
   redirected?: boolean;
   /** The wait a failed request's response asked for before the next try, in milliseconds. */
   asked?: number;
+  /**
+   * The pieces of the latest response as they came, held by reference while the call is under way
+   * (where the call asks it: Anthropic's API, whose refusal's category pi-ai drops): what the
+   * provider said of a refusal (`stop_details`) is read from them, and only for a refusal.
+   */
+  pieces?: Uint8Array[];
 }
 
-/** The fetch a call's client goes out through: it follows no redirect, notes on `wire` what each request met, and hands each piece of the response to `alive` as it passes. */
-function callFetch(fetch: typeof globalThis.fetch, wire: Wire, alive: () => void, now: () => number): typeof globalThis.fetch {
+/**
+ * The fetch a call's client goes out through: it follows no redirect, notes on `wire` what each
+ * request met, and hands each piece of the response to `alive` as it passes; where `held`, each piece
+ * of a response its server took is held on `wire` too (`Wire.pieces`).
+ */
+function callFetch(fetch: typeof globalThis.fetch, wire: Wire, alive: () => void, now: () => number, held = false): typeof globalThis.fetch {
   const watched = async (input: Parameters<typeof globalThis.fetch>[0], init?: Parameters<typeof globalThis.fetch>[1]): Promise<Response> => {
     let response: Response;
     try {
@@ -455,10 +467,13 @@ function callFetch(fetch: typeof globalThis.fetch, wire: Wire, alive: () => void
     const asked = response.status >= 400 ? askedWait(response.headers, now()) : undefined;
     if (asked !== undefined) wire.asked = asked;
     if (response.body === null) return response;
+    const pieces: Uint8Array[] | undefined = held && response.ok ? [] : undefined;
+    if (pieces !== undefined) wire.pieces = pieces;
     const body = response.body.pipeThrough(
       new TransformStream<Uint8Array, Uint8Array>({
         transform(piece, out) {
           alive();
+          pieces?.push(piece);
           out.enqueue(piece);
         },
       }),
@@ -466,6 +481,42 @@ function callFetch(fetch: typeof globalThis.fetch, wire: Wire, alive: () => void
     return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
   };
   return Object.assign(watched, { preconnect: fetch.preconnect });
+}
+
+/** Anthropic's event that ends an answer, which carries why it stopped. */
+const STOP_EVENT = '"message_delta"';
+const STOP_DETAILS = '"stop_details"';
+
+/**
+ * The category an Anthropic answer gave its refusal: from the `stop_details` of its `message_delta`
+ * event, read from the end of the response back to that event and no further; undefined where it
+ * gave none, or the event is not there to read.
+ */
+export function refusalCategory(pieces: readonly Uint8Array[]): string | undefined {
+  const decoder = new TextDecoder();
+  let tail = "";
+  for (let i = pieces.length - 1; i >= 0; i -= 1) {
+    const piece = pieces[i];
+    if (piece !== undefined) tail = decoder.decode(piece) + tail;
+    const at = tail.lastIndexOf(STOP_DETAILS);
+    if (at < 0) {
+      if (tail.includes(STOP_EVENT)) return undefined;
+      continue;
+    }
+    const start = tail.lastIndexOf("\n", at);
+    // Its line begins in an earlier piece.
+    if (start < 0 && i > 0) continue;
+    const end = tail.indexOf("\n", at);
+    const line = tail.slice(start + 1, end < 0 ? undefined : end).replace(/^data:\s*/, "");
+    try {
+      const event: unknown = JSON.parse(line);
+      const details = isRecord(event) && isRecord(event.delta) ? event.delta.stop_details : undefined;
+      return isRecord(details) && typeof details.category === "string" && details.category !== "" ? details.category : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
 }
 
 /** An answer that ended before anything of it came: the call couldn't be made, or was stopped first. */
@@ -518,18 +569,24 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
   /** What its latest request met; and whether a request went out at all, so a failure before one is a call never made. */
   const wire: Wire = {};
   let sending = false;
-  /** What the layer knew of the latest request's failure besides its words. */
-  const factsOf = (): FailureFacts => ({
-    ...(wire.status !== undefined ? { status: wire.status } : {}),
-    ...(wire.unreached === true ? { unreached: true } : {}),
-    ...(quiet.signal.aborted ? { silent: true } : {}),
-    ...(!sending || wire.redirected === true ? { unmade: true } : {}),
-    ...(wire.asked !== undefined ? { asked: wire.asked } : {}),
-    ...(connection.retries !== undefined ? { retries: connection.retries } : {}),
-  });
+  /** What the layer knew of the latest request's failure besides its words: with `ending`, the answer it ended in, its provider's stop reason, and for a refusal the category its provider gave. */
+  const factsOf = (ending?: AssistantMessage): FailureFacts => {
+    const stop = ending?.rawStopReason;
+    const category = stop === "refusal" && wire.pieces !== undefined ? refusalCategory(wire.pieces) : undefined;
+    return {
+      ...(wire.status !== undefined ? { status: wire.status } : {}),
+      ...(wire.unreached === true ? { unreached: true } : {}),
+      ...(quiet.signal.aborted ? { silent: true } : {}),
+      ...(!sending || wire.redirected === true ? { unmade: true } : {}),
+      ...(wire.asked !== undefined ? { asked: wire.asked } : {}),
+      ...(connection.retries !== undefined ? { retries: connection.retries } : {}),
+      ...(stop !== undefined ? { stop } : {}),
+      ...(category !== undefined ? { category } : {}),
+    };
+  };
   /** Just before its answer ends in a failure, the run is told what the layer knew of it (`call_facts`), so it can sort it and decide whether to make it again. */
   const report = (ending: AssistantMessage): void => {
-    if (ending.stopReason === "error") ask.heard?.({ kind: "call_facts", facts: factsOf() });
+    if (ending.stopReason === "error") ask.heard?.({ kind: "call_facts", facts: factsOf(ending) });
   };
   try {
     if (signal?.aborted === true) return endWith(out, emptyAnswer(model, "aborted", stopWords(signal), deps.now()));
@@ -611,7 +668,8 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       ...ask.carried,
       signal: ended,
       // Google's client takes no fetch but the process's own (pi-ai refuses another), which is why its connections take no address of their own: only pi-ai's events tell of its life.
-      ...(model.api === "google-generative-ai" ? {} : { fetch: callFetch(deps.fetch, wire, watching.alive, deps.now) }),
+      // Anthropic's API names a refusal's category in its stream, which pi-ai drops: its pieces are held for it while the call is under way.
+      ...(model.api === "google-generative-ai" ? {} : { fetch: callFetch(deps.fetch, wire, watching.alive, deps.now, model.api === "anthropic-messages") }),
       ...budget,
       ...(reasoning !== undefined ? { reasoning } : {}),
       ...(typeof temperature === "number" ? { temperature } : {}),
@@ -768,7 +826,6 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       return undefined;
     };
 
-    const retries = ask.retries ?? connection.retries ?? settings.retries;
     const again = retryTermsOf(settings);
     sending = true;
     for (let tried = 0; ; tried += 1) {
@@ -776,6 +833,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       delete wire.unreached;
       delete wire.asked;
       delete wire.redirected;
+      delete wire.pieces;
       const failed = await attempt();
       if (failed === undefined) return;
       // The try ended: the wait for its answer to begin ends with it, so nothing waits on a request no longer out; the next try starts its own.
@@ -797,8 +855,9 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
         continue;
       }
       // Google's client goes out through no fetch of the layer's: its status is the one its words lead with.
-      const broke = failureOf(failureWords(failed.errorMessage ?? ""), factsOf());
-      if (ended.aborted || !retried(again, broke, tried, retries)) {
+      const broke = failureOf(failureWords(failed.errorMessage ?? ""), factsOf(failed));
+      // A refusal is made again here as `calls.refusalRetries` says, any other as its connection's count says, else `calls.retries`; a run that makes it again itself said 0.
+      if (ended.aborted || !retried(again, broke, tried, ask.retries ?? retriesOf(again, broke, connection.retries))) {
         const ending = await failure(failed);
         report(ending);
         return endWith(out, ending);
@@ -817,6 +876,8 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     endWith(out, ending);
   } finally {
     watch?.stop();
+    // What was held of the answer goes with the call: a warm read set on its request outlives it.
+    delete wire.pieces;
     unhook?.();
     hold?.settle(spent);
     // A call that ended before its request went out was no call; its run hears so before it reads the end.

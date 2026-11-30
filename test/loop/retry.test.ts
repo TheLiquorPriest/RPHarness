@@ -6,7 +6,7 @@
 import { describe, expect, test } from "bun:test";
 import { callTerms, DEFAULT_SETTINGS, type Settings } from "../../src/harness/settings";
 import { TagReply } from "../../src/reply";
-import { type Reply, replyMissing, rigAgent, said, SinkRecorder, textOf, tool, user } from "./support";
+import { FakeClock, type Reply, replyMissing, rigAgent, said, scriptedModel, SinkRecorder, textOf, tool, user } from "./support";
 
 const author = { id: "author", definition: "author" };
 const tags = { reply: "reply", intent: "intent" };
@@ -109,5 +109,58 @@ describe("as the settings say", () => {
     const off = rigAgent(author, [cut, { pieces: [{ text: "Never." }] }], { terms: terms({ retryOn: { ...DEFAULT_SETTINGS.model.retryOn, connection: false } }) });
     const failed = await off.clock.settle(off.runner.start({ messages: [user("Go.")] }).done);
     expect([failed.status, off.scripted.requests.length]).toEqual(["failed", 1]);
+  });
+});
+
+describe("a request the provider refused under its own policy", () => {
+  // Invented words in the shape of a provider's.
+  const WORDS = "This request was blocked as it seems to violate the provider's Terms of Service. Fixture words.";
+  const refused: Reply = { pieces: [{ thinking: "Fixture thought." }], end: { error: WORDS, stop: "refusal" } };
+
+  test("is made again as it is once by default, whatever the other retry settings, then the work fails as refused, the request kept", async () => {
+    const kept: unknown[] = [];
+    const keep = (call: number, _messages: unknown, _opening: unknown, _tools: unknown, refusal?: unknown) => (refusal !== undefined ? (kept.push(refusal), `kept/refused-${call}.json`) : undefined);
+    const terms = callTerms({ ...DEFAULT_SETTINGS, model: { ...DEFAULT_SETTINGS.model, retries: 0, retryOn: { ...DEFAULT_SETTINGS.model.retryOn, other: false } } });
+    const { runner, clock, scripted, recorder } = rigAgent(author, [refused, refused, { pieces: [{ text: "Never." }] }], { terms, keep });
+
+    const outcome = await clock.settle(runner.start({ messages: [user("She enters the hall.")] }).done);
+
+    expect([outcome.status, outcome.error, outcome.broke, scripted.requests.length]).toEqual(["failed", WORDS, { failure: "refused", tries: 2, connection: "connection-a" }, 2]);
+    expect(recorder.of("call_failed").map((record) => [record.event.failure, record.event.tries, record.event.retries, record.event.retried, record.event.kept])).toEqual([
+      ["refused", 1, 1, true, "kept/refused-1.json"],
+      ["refused", 2, 1, false, "kept/refused-2.json"],
+    ]);
+    expect(kept).toEqual([0, 1].map(() => ({ words: WORDS, connection: "connection-a", model: scripted.model.id })));
+    // The same request went again, nothing of the refused answer in it.
+    expect(scripted.requests[1]?.messages).toEqual(scripted.requests[0]?.messages ?? []);
+  });
+
+  test("with its tries spent, goes on the connection for refusals, and every later call of the agent goes there", async () => {
+    const clock = new FakeClock();
+    const other = scriptedModel([{ pieces: [{ call: "lookup", args: { note: "hall" } }] }, { pieces: [{ text: "North." }] }], { clock, id: "model-b" });
+    const lookup = tool("lookup", async () => said("The hall is north."));
+    let asked = 0;
+    const fallback = async () => (asked++, { model: other.model, streamFn: other.streamFn, connection: "connection-b", thinkingLevel: "off" as const });
+    const { runner, scripted, recorder } = rigAgent(author, [refused, refused], { clock, fallback, tools: [lookup] });
+
+    const outcome = await clock.settle(runner.start({ messages: [user("Where is the hall?")] }).done);
+
+    expect([outcome.status, outcome.text, asked, scripted.requests.length, other.requests.length]).toEqual(["done", "North.", 1, 2, 2]);
+    expect(other.requests[0]?.messages).toEqual(scripted.requests[0]?.messages ?? []);
+    expect(recorder.of("call_fallback").map((record) => record.event)).toEqual([{ kind: "call_fallback", call: 2, failure: "refused", from: { connection: "connection-a", model: scripted.model.id }, to: { connection: "connection-b", model: "model-b" } }]);
+    expect(recorder.of("call_started").map((record) => record.event.connection)).toEqual(["connection-a", "connection-a", "connection-b", "connection-b"]);
+  });
+
+  test("refused there too, or with no connection to be had, the work fails as refused, counting every try", async () => {
+    const clock = new FakeClock();
+    const other = scriptedModel([refused, refused], { clock, id: "model-b" });
+    const again = rigAgent(author, [refused, refused], { clock, fallback: async () => ({ model: other.model, streamFn: other.streamFn, connection: "connection-b" }) });
+    const twice = await clock.settle(again.runner.start({ messages: [user("Go.")] }).done);
+    expect([twice.status, twice.broke]).toEqual(["failed", { failure: "refused", tries: 4, connection: "connection-b" }]);
+
+    const gone = rigAgent(author, [refused, refused], { fallback: async () => ({ error: "No such connection." }) });
+    const ended = await gone.clock.settle(gone.runner.start({ messages: [user("Go.")] }).done);
+    expect([ended.status, ended.broke?.failure]).toEqual(["failed", "refused"]);
+    expect(gone.recorder.of("call_fallback").map((record) => record.event)).toEqual([{ kind: "call_fallback", call: 2, failure: "refused", from: { connection: "connection-a", model: gone.scripted.model.id }, error: "No such connection." }]);
   });
 });

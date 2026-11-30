@@ -158,6 +158,7 @@ function everyKind(agent: AgentRef): { [K in TraceKind]: Extract<TraceEvent, { k
     call_started: { kind: "call_started", call: 1, connection: "kit-connection", model: "kit-model", sampling: { temperature: 0.7 }, maxTokens: 512, messages: 6, tools: 3, parts: [{ part: "opening", chars: 2_400, tokens: 600 }, { part: "prompt", name: "history", chars: 1_200, tokens: 300 }, { part: "results", name: "kit_tally", chars: 4, tokens: 1 }], sinceLast: 1_500 },
     call_ended: { kind: "call_ended", call: 1, model: "kit-model", text: "Wren nods.", toolCalls: [{ id: "kit-call-1", name: "kit_tally", args: { numbers: [1, 2] } }], stop: "tool_calls", usage: { ...NO_USAGE, calls: 1, input: 900, output: 40 }, ms: 812, cache: { asked: "short", marks: [{ at: "system", index: 0, lifetime: "short" }], cold: true, cause: "lapsed" } },
     call_failed: { kind: "call_failed", call: 1, failure: "connection", words: "The connection was closed or reset.", at: "shown", tries: 1, retries: 2, retried: true, wait: 1_000 },
+    call_fallback: { kind: "call_fallback", call: 1, failure: "refused", from: { connection: "kit-connection", model: "kit-model" }, to: { connection: "kit-other-connection", model: "kit-other-model" } },
     connection_wait: { kind: "connection_wait", connection: "kit-connection", for: "minute", ms: 1_500 },
     waiting: { kind: "waiting", for: "tool", callId: "kit-call-1", tool: "kit_tally", ms: 20 },
     connection_stand_in: { kind: "connection_stand_in", named: "kit-gone-connection", used: "kit-connection" },

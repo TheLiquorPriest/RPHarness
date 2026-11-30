@@ -105,6 +105,8 @@ export interface TeamDeps {
   models: ModelSource;
   /** The connection a definition names, found as the lead's is: the model layer's choice, and the name the trace gives it. */
   connection(definition: AgentDefinition): Promise<{ choice: UserChoice; label: string }>;
+  /** Where an agent of that definition goes on once a call of its was refused under its provider's policy and its retries are spent (`calls.refusalFallback`). None: such a call ends its work. */
+  fallback?(definition: AgentDefinition): RunnerOptions["fallback"];
   /** The tools an agent whose definition lists `names` holds: the turn's registry, which holds these three tools too. */
   hold(names: readonly string[]): Held;
   /** Tools a sub-agent's definition lists that nobody registered: the turn says so, once in its session. */
@@ -805,6 +807,7 @@ export class Team implements TeamWork {
     const brief = frame?.render({ ...fields, ...(ref.job !== undefined ? { job: true } : {}), task: call.brief, attachments, ...briefFields(call) }).text ?? joined([call.shared ?? "", call.brief, ...attachments.map((block) => block.text)]);
     const rules = d.rules();
     const keep = d.keep?.(ref);
+    const fallback = d.fallback?.(definition);
     const questions = d.questions?.();
     const session = origin.session ?? d.ids();
     // Its brief and what it was given go with each of its requests from pi's request hook, after its opening block (§10.2).
@@ -834,6 +837,7 @@ export class Team implements TeamWork {
       ...(questions !== undefined ? { questions } : {}),
       gate: d.gate(ref, origin.parent, tools),
       ...(keep !== undefined ? { keep } : {}),
+      ...(fallback !== undefined ? { fallback } : {}),
       ...(d.atRunEnd !== undefined ? { atRunEnd: () => d.atRunEnd?.(ref, origin.parent) ?? Promise.resolve(undefined) } : {}),
       // A run that goes on past an edit (a job's agent; one continued) is told what of its block no
       // longer stands, against its block made again from the files as they stand (R-128).

@@ -33,7 +33,7 @@
 import { Agent, runToolCall, type AfterToolCallContext, type AfterToolCallResult, type AgentEvent, type AgentMessage, type AgentOptions, type AgentRequestUpdate, type AgentTool, type AgentToolResult, type AgentTurnContext, type AgentTurnDecision, type BeforeToolCallContext, type BeforeToolCallResult, type StreamFn, type ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { contentText, createAssistantMessageEventStream, createInitialSystemMessage, getCurrentTools, isContextOverflow, toToolDeclaration, type Api, type AssistantMessage, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type SystemMessage, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
 import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonSchema, JsonValue, LimitHit, ReaderSource, RequestPart, RuleAction, SentItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
-import { failureOf, retried, retryWait, type FailureFacts } from "../model/failure";
+import { failureOf, retried, retriesOf, retryWait, type CallFailure, type FailureFacts } from "../model/failure";
 import type { CacheShape, LayerEvent, LayerOptions } from "../model/source";
 import { estimateOf, promptTokens, type ProviderCount, requestTokens, tokensOf } from "../model/tokens";
 import { addUsage, Budget, countLimit, emptyUsage, type Left, type Room } from "./budget";
@@ -42,7 +42,7 @@ import type { ChannelMarks, TextChannel } from "./channel";
 import type { Fired, Judged, Judgment, QuestionRules, RunEndRules, StreamFired, StreamRules } from "./rules";
 import { fit, type Misfit } from "./fit";
 import type { ParentCall, RunTrace } from "./trace";
-import type { AgentLimits, AgentLoop, AgentOutcome, Bounded, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, Joins, KeepRequest, LoopClock, LoopMaker, LoopTool, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, ToolGate } from "./types";
+import type { AgentLimits, AgentLoop, AgentOutcome, Bounded, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, Joins, KeepRequest, LoopClock, LoopMaker, LoopTool, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, ToolGate } from "./types";
 import { isCutOff } from "./types";
 
 /** Texts the runner sends a model. Each comes from a file; one that gives undefined leaves its answer empty. */
@@ -191,6 +191,13 @@ export interface RunnerOptions {
    * None: pi-agent-core's `Agent`, in memory.
    */
   loop?: LoopMaker;
+  /**
+   * What its calls go on once one was refused under its provider's policy and its retries are spent
+   * (`calls.refusalFallback`): another connection, its model, its effort; or why none could be had.
+   * Asked once in the agent's life: from then on every call of its goes there. None: a refused call
+   * whose retries are spent ends the work.
+   */
+  fallback?(): Promise<RunsOn | { error: string }>;
 }
 
 /** What a fork of an agent starts from (series 1.2's plan, its section 7.3). */
@@ -335,8 +342,10 @@ interface Stint {
   facts?: FailureFacts;
   /** How much of the reply had been shown when the call under way began. */
   shownAt: number;
-  /** What broke the call the work ended on, failed, and how many times that call was made. */
-  broke?: { failure: CallFailureKind; tries: number };
+  /** What broke the call the work ended on, failed, and how many times that call was made, on every connection it was made on. */
+  broke?: { failure: CallFailureKind; tries: number; category?: string; connection?: string };
+  /** How many times the call under way was made on a connection before the one it is made on now: the connection for refusals took it from there. */
+  before: number;
   /** The call under way ended before its request went out (the model layer's `call_unmade`): it was no call. */
   unmade: boolean;
   /** Its hooks at the work's end were asked this stretch. */
@@ -394,10 +403,15 @@ export class AgentRunner {
   #lastSent: { at: number; lifetime?: number } | undefined;
   /** When its last request ended, by the host's clock. */
   #lastEnded: number | undefined;
+  /** What its calls go on: what it was made with, until a refused call moved it to the connection for refusals (`#fallBack`). */
+  #on: RunsOn;
+  /** It moved to the connection for refusals, or was told none could be had: never again in its life. */
+  #fellBack = false;
 
   constructor(options: RunnerOptions) {
     this.agent = options.agent;
     this.#o = options;
+    this.#on = { model: options.model, streamFn: options.streamFn, connection: options.connection, ...(options.thinkingLevel !== undefined ? { thinkingLevel: options.thinkingLevel } : {}), ...(options.effortSet !== undefined ? { effortSet: options.effortSet } : {}) };
     this.#clock = options.trace.clock;
     this.#budget = this.#ownBudget();
     const atOnce = options.limits?.toolsAtOnce ?? options.terms.toolsAtOnce;
@@ -474,7 +488,9 @@ export class AgentRunner {
     const at = work.findIndex((message) => message.role === "assistant" && message.content.some((part) => part.type === "toolCall" && part.id === callId));
     const answer = work[at];
     if (answer?.role !== "assistant") return undefined;
-    return { options: this.#o, context: [...this.#context], work: work.slice(0, at + 1), calls: answer.content.flatMap((part) => (part.type === "toolCall" ? [{ id: part.id, tool: part.name }] : [])) };
+    // What it was made with, its model and connection as they stand now: a fork of an agent that moved to the connection for refusals goes on there too.
+    const { thinkingLevel: _thinkingLevel, effortSet: _effortSet, ...made } = this.#o;
+    return { options: { ...made, ...this.#on }, context: [...this.#context], work: work.slice(0, at + 1), calls: answer.content.flatMap((part) => (part.type === "toolCall" ? [{ id: part.id, tool: part.name }] : [])) };
   }
 
   /** Whether pi's loop has settled: nothing streaming, no tool running. */
@@ -542,21 +558,22 @@ export class AgentRunner {
       stopped: new AbortController(),
       resent: 0,
       retried: 0,
+      before: 0,
       shownAt: 0,
       unmade: false,
       hooked: false,
     };
     this.#stint = stint;
-    const effort = this.#pi.state.thinkingLevel;
-    const model = this.#pi.state.model;
+    const effort = this.#on.thinkingLevel ?? this.#pi.state.thinkingLevel;
+    const model = this.#on.model;
     const purpose = options.for ?? this.#o.purpose;
     this.#emit(stint, {
       kind: "agent_started",
       definition: this.agent.definition,
-      connection: this.#o.connection,
+      connection: this.#on.connection,
       model: model.id,
       effort,
-      ...(this.#o.effortSet !== undefined ? { set: this.#o.effortSet } : {}),
+      ...(this.#on.effortSet !== undefined ? { set: this.#on.effortSet } : {}),
       session: this.#o.session,
       given: options.given ?? [],
       ...(this.#o.listSize !== undefined ? { tools: this.#o.listSize } : {}),
@@ -714,9 +731,9 @@ export class AgentRunner {
       if (stint !== undefined && point !== undefined && stint.halt === undefined) await this.#atPoint(stint, point, undefined);
       // The rules on what it writes, as the files stand at the start of this call.
       await this.#o.stream?.fresh?.();
-      const settings = this.#o.settings?.({ agent: this.agent, call: this.#calls + 1, model: this.#o.model.id }) ?? {};
+      const settings = this.#o.settings?.({ agent: this.agent, call: this.#calls + 1, model: this.#on.model.id }) ?? {};
       this.#settings = settings;
-      return { context: { messages: this.#request(), tools: [...this.#tools.values()] }, model: settings.model ?? this.#o.model, thinkingLevel: settings.effort ?? this.#o.thinkingLevel ?? "off" };
+      return { context: { messages: this.#request(), tools: [...this.#tools.values()] }, model: settings.model ?? this.#on.model, thinkingLevel: settings.effort ?? this.#on.thinkingLevel ?? "off" };
     } catch (error) {
       if (stint !== undefined) stint.failure = error instanceof Error ? error.message : String(error);
       throw error;
@@ -830,7 +847,9 @@ export class AgentRunner {
    * out again, a call like any other against every limit. Where some of the reply had been shown, it
    * goes on from where that ends, under the line that says so, and what it writes is joined to it as
    * after a rule's cut; else it goes out as it was. A prompt too long for the model is the run's
-   * point's to make room for (`#resend`). Gives the work that sends it again.
+   * point's to make room for (`#resend`). A request the provider refused under its own policy is kept
+   * whole where the settings ask it, and once its own tries are spent goes on the connection for
+   * refusals where one is named (`#fallBack`). Gives the work that sends it again.
    */
   async #retry(stint: Stint): Promise<(() => Promise<void>) | undefined> {
     const terms = this.#o.terms.retry;
@@ -838,15 +857,19 @@ export class AgentRunner {
     const facts = stint.facts ?? {};
     stint.facts = undefined;
     if (terms === undefined || last?.stopReason !== "error" || isContextOverflow(last)) return undefined;
-    const failure = failureOf(last.errorMessage ?? "", facts);
-    const retries = facts.retries ?? terms.retries;
+    const words = last.errorMessage ?? "";
+    // The provider's stop reason, where the answer kept it: a seat's loop keeps the answer as the model layer gave it.
+    const failure = failureOf(words, last.rawStopReason !== undefined ? { ...facts, stop: last.rawStopReason } : facts);
+    const retries = retriesOf(terms, failure, facts.retries);
     const wait = retried(terms, failure, stint.retried, retries) ? retryWait(terms, stint.retried, failure.asked) : undefined;
     const tries = stint.retried + 1;
+    const refused = failure.kind === "refused" ? { words, ...(failure.category !== undefined ? { category: failure.category } : {}), connection: this.#on.connection, model: last.model } : undefined;
+    const kept = refused !== undefined ? this.#o.keep?.(this.#calls, stint.callSent, this.#opening, [...this.#tools.keys()], refused) : undefined;
     this.#emit(stint, {
       kind: "call_failed",
       call: this.#calls,
       failure: failure.kind,
-      words: last.errorMessage ?? "",
+      words,
       at: this.#brokeAt(stint, last),
       ...(failure.status !== undefined ? { status: failure.status } : {}),
       tries,
@@ -854,14 +877,27 @@ export class AgentRunner {
       retried: wait !== undefined,
       ...(wait !== undefined ? { wait } : {}),
       ...(failure.asked !== undefined ? { asked: failure.asked } : {}),
+      ...(failure.category !== undefined ? { category: failure.category } : {}),
+      ...(kept !== undefined ? { kept } : {}),
     });
     if (wait === undefined) {
-      stint.broke = { failure: failure.kind, tries };
+      if (refused !== undefined && (await this.#fallBack(stint, failure))) {
+        stint.before += tries;
+        stint.retried = 0;
+        this.#pi.state.messages = this.#pi.state.messages.slice(0, stint.callFrom);
+        return this.#again();
+      }
+      stint.broke = { failure: failure.kind, tries: stint.before + tries, ...(failure.category !== undefined ? { category: failure.category } : {}), ...(refused !== undefined ? { connection: refused.connection } : {}) };
       return undefined;
     }
     stint.retried = tries;
     this.#pi.state.messages = this.#pi.state.messages.slice(0, stint.callFrom);
     if (!(await this.#pause(stint, wait))) return undefined;
+    return this.#again();
+  }
+
+  /** The work that makes a broken call again: on from what of the reply was shown, under the line that says so; else as it was. */
+  #again(): () => Promise<void> {
     const shown = this.#o.channel?.tail() ?? "";
     const goOn = shown === "" ? "" : (this.#o.texts.continueAfterBreak?.({ shown, ...this.#o.channel?.marks }) ?? "");
     if (goOn !== "") {
@@ -870,6 +906,32 @@ export class AgentRunner {
     }
     // A first call has nothing of the agent's own to go on from.
     return this.#pi.state.messages.length === 0 ? () => this.#pi.prompt([]) : () => this.#pi.continue();
+  }
+
+  /**
+   * A refused call whose tries are spent, on an agent given a connection for refusals: once in its
+   * life it is moved there (`RunnerOptions.fallback`), and every call of its goes there from then on;
+   * told in the trace (`call_fallback`), with why where none could be had. Whether the call goes again.
+   */
+  async #fallBack(stint: Stint, failure: CallFailure): Promise<boolean> {
+    const fallback = this.#o.fallback;
+    if (fallback === undefined || this.#fellBack) return false;
+    this.#fellBack = true;
+    const from = { connection: this.#on.connection, model: (this.#settings.model ?? this.#on.model).id };
+    let found: RunsOn | { error: string } | undefined;
+    try {
+      found = await untilAborted(fallback(), stint.stopped.signal);
+    } catch (error) {
+      found = { error: error instanceof Error ? error.message : String(error) };
+    }
+    if (found === undefined || stint.halt !== undefined) return false;
+    if ("error" in found) {
+      this.#emit(stint, { kind: "call_fallback", call: this.#calls, failure: failure.kind, from, error: found.error });
+      return false;
+    }
+    this.#on = found;
+    this.#emit(stint, { kind: "call_fallback", call: this.#calls, failure: failure.kind, from, to: { connection: found.connection, model: found.model.id } });
+    return true;
   }
 
   /** Where a call that failed broke: after some of the reply was shown in it; else in the piece it was writing (thinking, a tool call, text); else before any of its answer came. */
@@ -966,7 +1028,7 @@ export class AgentRunner {
     this.#emit(stint, {
       kind: "call_started",
       call: this.#calls,
-      connection: this.#o.connection,
+      connection: this.#on.connection,
       model: model.id,
       ...(settings.sampling !== undefined ? { sampling: settings.sampling } : {}),
       ...(settings.maxTokens !== undefined ? { maxTokens: settings.maxTokens } : {}),
@@ -998,7 +1060,7 @@ export class AgentRunner {
         // A warm read of this request is made only while this stretch of the agent's work is still under way; it is this agent's own, whoever else sends under its session.
         cache: { ...this.#o.cache?.(), working: () => this.#stint === stint && stint.halt === undefined, by: this.agent.id },
       };
-      source = Promise.resolve(this.#o.streamFn(model, context, layered));
+      source = Promise.resolve(this.#on.streamFn(model, context, layered));
     } catch (error) {
       source = Promise.reject(error);
     }
@@ -1121,6 +1183,7 @@ export class AgentRunner {
           if (message.stopReason !== "error") {
             stint.resent = 0;
             stint.retried = 0;
+            stint.before = 0;
           }
           // A message the provider failed in the middle of did not end whole: what of it was held back
           // is dropped, as at a cut, and no reply is released on it (§10.7).
@@ -1762,8 +1825,8 @@ export class AgentRunner {
     const usage: Usage = { ...emptyUsage(), calls: 1, input: input + cacheRead + cacheWrite, cacheRead, cacheWrite, output };
     this.#budget.count({ ...usage, calls: 0 });
     const tell = (record: TraceEvent): void => this.#o.trace.event(ref, stint.parent, record);
-    tell({ kind: "agent_started", definition: this.agent.definition, connection: this.#o.connection, model: event.model, session: this.#o.session, given: [], operation: "warm" });
-    tell({ kind: "call_started", call: this.#warms, connection: this.#o.connection, model: event.model, messages: 0, tools: this.#tools.size, sinceLast: event.after });
+    tell({ kind: "agent_started", definition: this.agent.definition, connection: this.#on.connection, model: event.model, session: this.#o.session, given: [], operation: "warm" });
+    tell({ kind: "call_started", call: this.#warms, connection: this.#on.connection, model: event.model, messages: 0, tools: this.#tools.size, sinceLast: event.after });
     tell({ kind: "call_ended", call: this.#warms, model: event.model, text: "", toolCalls: [], stop: event.error !== undefined ? "error" : "stop", usage, ms: event.ms, ...(event.error !== undefined ? { error: event.error } : {}) });
     tell({ kind: "agent_ended", status: event.error !== undefined ? "failed" : "done", usage });
   }

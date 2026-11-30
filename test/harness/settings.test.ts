@@ -638,9 +638,11 @@ test("the exported check and readSettings take and refuse the same values for ev
   await holdsAgreement(GROUPS);
 });
 
-test("how a failed call is made again is read from the files into its terms: how many times, the wait, its growth, the longest, the provider's asked wait, each kind's switch", async () => {
-  const read = await settingsOf({ global: { calls: { retries: 4, retryWaitSeconds: 2, retryWaitGrowth: 3, maxRetryWaitSeconds: 10, retryWaitAsAsked: false, retryOn: { connection: false, other: false } } } });
+test("how a failed call is made again is read from the files into its terms: how many times, the wait, its growth, the longest, the provider's asked wait, each kind's switch, a refused call's own count", async () => {
+  const read = await settingsOf({ global: { calls: { retries: 4, retryWaitSeconds: 2, retryWaitGrowth: 3, maxRetryWaitSeconds: 10, retryWaitAsAsked: false, retryOn: { connection: false, other: false }, refusalRetries: 3 } } });
   expect(read.logged).toEqual([]);
-  expect(callTerms(read.settings).retry).toEqual({ retries: 4, wait: 2_000, growth: 3, most: 10_000, asked: false, kinds: ["timeout", "overloaded", "server"] });
-  expect(callTerms(DEFAULT_SETTINGS).retry).toEqual({ retries: 2, wait: 1_000, growth: 2, most: 60_000, asked: true, kinds: ["connection", "timeout", "overloaded", "server", "other"] });
+  expect(callTerms(read.settings).retry).toEqual({ retries: 4, wait: 2_000, growth: 3, most: 10_000, asked: false, kinds: ["timeout", "overloaded", "server"], refusals: 3 });
+  expect(callTerms(DEFAULT_SETTINGS).retry).toEqual({ retries: 2, wait: 1_000, growth: 2, most: 60_000, asked: true, kinds: ["connection", "timeout", "overloaded", "server", "other"], refusals: 1 });
+  expect(DEFAULT_SETTINGS.model.refusalFallback).toBeUndefined();
+  expect(DEFAULT_SETTINGS.keepRefused).toBe(true);
 });

@@ -74,9 +74,12 @@ export type AgentStatus = "done" | "asked" | "limit" | "stopped" | "failed";
  * again cannot help or is not the engine's to decide: `credit` (no credit or quota left), `key` (a
  * key or sign-in refused), `invalid` (a request the provider calls invalid), `too-long` (a prompt
  * past the model's window: the run's point makes room instead), `unmade` (the call was never sent:
- * no key, a switch not on, bigger than the connection's minute).
+ * no key, a switch not on, bigger than the connection's minute). `refused` (the provider refused
+ * the request under its own policy: Anthropic's stop reason `refusal`, a stop for content its
+ * filters flagged, or words that say so) has settings of its own: it is made again as it is
+ * `calls.refusalRetries` times, then, where `calls.refusalFallback` names a connection, on that one.
  */
-export type CallFailureKind = "connection" | "timeout" | "overloaded" | "server" | "other" | "credit" | "key" | "invalid" | "too-long" | "unmade";
+export type CallFailureKind = "connection" | "timeout" | "overloaded" | "server" | "other" | "credit" | "key" | "invalid" | "too-long" | "unmade" | "refused";
 
 /**
  * Where in a model call it broke: before any of its answer came (`before`); while it thought
@@ -248,9 +251,19 @@ export type TraceEvent =
    * `tries`: the times the call has been made, this one among them. Made again (`retried`): after
    * `wait` milliseconds, the provider's own asked-for wait being `asked` where it gave one, of
    * `retries` retries in all. Not made again (a kind no try can help, its switch off, or its retries
-   * used up): the work ends on this failure.
+   * used up): the work ends on this failure, or, for `refused`, goes on on the connection for
+   * refusals where one is named (`call_fallback`). For `refused`: `words` are the provider's own
+   * explanation, `category` the category it gave the refusal where one reached RPH, and `kept` the
+   * file of the turn's folder the refused request is kept in, whole (`trace.keepRefused`).
    */
-  | { kind: "call_failed"; call: number; failure: CallFailureKind; words: string; at: CallBreakPoint; status?: number; tries: number; retries: number; retried: boolean; wait?: number; asked?: number }
+  | { kind: "call_failed"; call: number; failure: CallFailureKind; words: string; at: CallBreakPoint; status?: number; tries: number; retries: number; retried: boolean; wait?: number; asked?: number; category?: string; kept?: string }
+  /**
+   * A call failed as `failure` (`refused`) and its tries are spent: it is made again on another
+   * connection (`to`, its name and model) in place of the one it was made on (`from`), and the rest
+   * of the agent's run goes on there. Thinking the other model wrote is not sent to this one. Where
+   * the connection named for it could not be had, `error` says why and the work ends on the failure.
+   */
+  | { kind: "call_fallback"; call: number; failure: CallFailureKind; from: { connection: string; model: string }; to?: { connection: string; model: string }; error?: string }
   /**
    * A call held by its connection's throttle (§13.2): `minute`, its requests or tokens over the last
    * minute; `place`, its calls at once. Told as the wait begins, and again with `ms`, how long it

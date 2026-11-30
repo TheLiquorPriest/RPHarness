@@ -1,7 +1,7 @@
 // What the agent runner takes and gives, beyond the contract's own types.
-import type { AgentEvent, AgentMessage, AgentOptions, AgentTool, ThinkingLevel } from "@earendil-works/pi-agent-core";
+import type { AgentEvent, AgentMessage, AgentOptions, AgentTool, StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, Message, Model } from "@earendil-works/pi-ai";
-import type { AgentRef, AgentStatus, CallFailureKind, CallPermission, CallRefusal, Clock, JsonSchema, JsonValue, LimitHit, RequestPartKind, Sampling, ToolContent, ToolCtx, ToolResult, Usage } from "../contract";
+import type { AgentRef, AgentStatus, CallFailureKind, CallPermission, CallRefusal, Clock, Effort, JsonSchema, JsonValue, LimitHit, RequestPartKind, Sampling, ToolContent, ToolCtx, ToolResult, Usage } from "../contract";
 import type { RetryTerms } from "../model/failure";
 import type { Fired } from "./rules";
 import type { ParentCall } from "./trace";
@@ -202,9 +202,28 @@ export interface CallRequest {
  * Keeps what a call is sent, where the user's setting asks for it (`trace.requests`): given the
  * call's number, its messages as sent, the agent's opening block among them (none when it has
  * none), and the names of the tools it declared, the path of the file they are kept in, which the
- * call's `call_started` names; undefined when this call's are not kept.
+ * call's `call_started` names; undefined when this call's are not kept. With `refused`, the call's
+ * request was refused under its provider's policy: it is kept whole, apart from the requests kept,
+ * where `trace.keepRefused` asks it, and the path names the file for the refusal's `call_failed`.
  */
-export type KeepRequest = (call: number, messages: readonly Message[], opening: Message | undefined, tools: readonly string[]) => string | undefined;
+export type KeepRequest = (call: number, messages: readonly Message[], opening: Message | undefined, tools: readonly string[], refused?: RefusedRequest) => string | undefined;
+
+/** What is known of a refused request, kept with it: the provider's words, the category it gave where one reached RPH, and the connection and model it was sent to. */
+export interface RefusedRequest {
+  words: string;
+  category?: string;
+  connection: string;
+  model: string;
+}
+
+/** What an agent's calls go on: its model, the stream function its calls go through, the connection's name for the trace, the effort its requests are made with, and the level that effort was set to, for the record. */
+export interface RunsOn {
+  model: Model<Api>;
+  streamFn: StreamFn;
+  connection: string;
+  thinkingLevel?: ThinkingLevel;
+  effortSet?: Effort;
+}
 
 /** A stretch of a request by the part it is (`call_started.parts`), before its tokens: its part, which one, and its characters. */
 export interface PartSize {
@@ -333,8 +352,12 @@ export interface AgentOutcome {
   error?: string;
   /** For `failed`: whether the model's provider failed, or RPH's own work around it. */
   failure?: "model" | "harness";
-  /** For a `failed` model: what broke its last call, and how many times that call was made, its retries among them. */
-  broke?: { failure: CallFailureKind; tries: number };
+  /**
+   * For a `failed` model: what broke its last call, and how many times that call was made in all, its
+   * retries and any on the connection for refusals among them; for `refused`, the category the
+   * provider gave where one reached RPH and the connection the last try was made on.
+   */
+  broke?: { failure: CallFailureKind; tries: number; category?: string; connection?: string };
   /** The text of its last message: a sub-agent's answer. Empty when it stopped first, or when its last call broke off. */
   text: string;
   /** For `limit` and `stopped`: what it had done by then: how many of its tool calls had finished, and the text of its last whole message (empty where it wrote none). */

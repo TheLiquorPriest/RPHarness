@@ -14,7 +14,7 @@ import type { RuleMemory } from "../files/api";
 import { AgentRuns } from "../harness/agent-run";
 import { Judges } from "../harness/judge";
 import type { LiveHub } from "../harness/live";
-import { connectionOf, lines, runnerTexts, runnerTextsOf, template } from "../harness/means";
+import { connectionOf, lines, refusalFallback, runnerTexts, runnerTextsOf, template } from "../harness/means";
 import { ABSENT_TOOLS, unheldTools } from "../harness/own";
 import { agentLimits, callTerms, interruptFor, readSettings, type Settings } from "../harness/settings";
 import type { DaySpend, UsageBook } from "../harness/usage";
@@ -298,6 +298,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     ids: () => core.ids(),
     models: core.models,
     connection: (definition) => connectionOf(core.connections, scope, definition, env.log, settings),
+    fallback: (definition) => refusalFallback(settings.model.refusalFallback, definition, (named) => connectionOf(core.connections, scope, named, env.log, settings), core.models),
     hold: (names) => registry?.hold(names) ?? { tools: [], missing: [...names] },
     // A name no registration knows is warned, as a misspelt one; one the host gives other kinds of run (`ToolsPort.known`), or RPH a turn, is no fault, logged at debug.
     unregistered: (name, tools) =>

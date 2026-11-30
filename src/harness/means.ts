@@ -1,12 +1,14 @@
 // What a turn's run and a job's run (§13.5) both make their agents with: a part of a given
 // format, the texts the runners send a model from the tool answers' file, as each definition reads
-// them, and the connection a definition names.
+// them, the connection a definition names, and the connection an agent of it goes on once a call of
+// its was refused under its provider's policy.
 import { joined } from "../agents/attachments";
 import type { Log, ModelsApi, RunScope } from "../contract";
 import type { AgentDefinition, Guidance, LinesPart, PromptPart, TemplatePart } from "../files/api";
-import type { RunnerTexts } from "../loop";
+import type { RunnerTexts, RunsOn } from "../loop";
 import { connectionNamed } from "../model/runs-on";
-import type { UserChoice } from "../model/source";
+import type { ModelSource, UserChoice } from "../model/source";
+import { errorWords } from "../model/words";
 import { invalidFields, type Words } from "../tools";
 import { agentEffort, type Settings } from "./settings";
 
@@ -83,5 +85,25 @@ export async function connectionOf(connections: ModelsApi, scope: RunScope, defi
     id: id ?? null,
     name,
     label: name ?? "default",
+  };
+}
+
+/**
+ * Where an agent of `definition` goes on once a call of its was refused under its provider's policy
+ * and its retries are spent (`calls.refusalFallback`, `named`): that connection, found as `connect`
+ * finds the one a definition names, so the effort is the one the settings give an agent of the
+ * definition on it, with that connection's own model; or the model layer's words for why it could
+ * not be had. None where the setting names none.
+ */
+export function refusalFallback(named: string | null | undefined, definition: AgentDefinition, connect: (definition: AgentDefinition) => Promise<Pick<Connection, "choice" | "label">>, models: Pick<ModelSource, "agentModel">): (() => Promise<RunsOn | { error: string }>) | undefined {
+  if (named === null || named === undefined || named.trim() === "") return undefined;
+  return async () => {
+    try {
+      const connection = await connect({ ...definition, model: named });
+      const model = await models.agentModel({ ...connection.choice, model: null });
+      return { model: model.model, streamFn: model.streamFn, connection: connection.label, thinkingLevel: model.thinkingLevel, ...(model.asked !== undefined ? { effortSet: model.asked } : {}) };
+    } catch (error) {
+      return { error: errorWords(error) };
+    }
   };
 }

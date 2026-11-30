@@ -179,9 +179,11 @@ export interface ReplyError {
   /**
    * For `provider`: what broke the lead's last call (`failure`, a kind of `CallFailureKind`) and how
    * many times that call was made, its retries among them (`tries`), where the harness sorted it. The
-   * host says it in its own words, with `detail`.
+   * host says it in its own words, with `detail`. For `refused`, `detail` is the provider's own
+   * explanation, `category` the category it gave where one reached RPH, and `connection` the
+   * connection the last try was made on (the one for refusals, where the call went on there).
    */
-  broke?: { failure: CallFailureKind; tries: number };
+  broke?: { failure: CallFailureKind; tries: number; category?: string; connection?: string };
 }
 
 /**

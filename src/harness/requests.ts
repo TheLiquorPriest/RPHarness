@@ -27,9 +27,15 @@
 //   - `brief`: a sub-agent's, a job's or the writer's brief.
 // A message of the run's own conversation (what the model and its tools said, a rule's text, a
 // reminder) carries no `block`. Nothing of the request itself changes for it, and the trace not at all.
+//
+// A request its provider refused under its own policy (`trace.keepRefused`) is kept apart, whole, to
+// find the refusal's cause later: `{"refused":{"words","category"?,"connection","model"},"messages":[…]}`,
+// its messages as pi-ai is handed them, the opening block with the tools it declares, thinking, tool
+// calls and pictures among them, and no pointers.
 import { createHash } from "node:crypto";
 import { contentText, getSystemMessageText, type Message } from "@earendil-works/pi-ai";
 import type { AgentRef, FilesPort, KeptMessage, RebuiltMessage, RebuiltRequest, Scope } from "../contract";
+import type { RefusedRequest } from "../loop/types";
 
 /** The folder of the turn's folder the transcripts and the requests are kept in (§5.3). */
 export const TRANSCRIPTS = "transcripts/";
@@ -67,6 +73,16 @@ export function sentMessages(messages: readonly Message[], opening?: Message): K
  */
 export function requestPath(turn: string, agent: AgentRef, call: number, kind: "call" | "save" = "call"): string {
   return `${turn}${TRANSCRIPTS}${agentFileName(agent)}.${kind}-${call}.json`;
+}
+
+/** Where a refused call's request is kept, whole: `transcripts/<definition>-<handle>.refused-<n>.json`, beside its kept requests; a lead's call before a compaction, `.save-refused-<n>.json`. */
+export function refusedPath(turn: string, agent: AgentRef, call: number, kind: "call" | "save" = "call"): string {
+  return `${turn}${TRANSCRIPTS}${agentFileName(agent)}.${kind === "save" ? "save-refused" : "refused"}-${call}.json`;
+}
+
+/** A refused request, whole (see the head of this file). */
+export function refusedForm(messages: readonly Message[], refused: RefusedRequest): string {
+  return JSON.stringify({ refused, messages });
 }
 
 /** A file of the turn's folder a kept request may point into: its name there, and its text as written. */

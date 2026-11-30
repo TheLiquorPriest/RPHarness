@@ -86,6 +86,13 @@ export class Release {
     return dropped;
   }
 
+  /** The reply was shown this far by an earlier run, which this one goes on from: nothing of it is sent again, and what is written next is joined to it. */
+  goOnFrom(shown: string): void {
+    this.#shown = shown;
+    this.#held = "";
+    this.#joining = shown !== "";
+  }
+
   /**
    * Joins what was written since a cut to what was shown (§5.4): a head that repeats the end of
    * what was shown, from the start of one of its sentences, is taken off, and so is the space after

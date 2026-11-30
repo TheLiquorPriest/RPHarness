@@ -1,8 +1,10 @@
 // The kit's cases for the place of each root session's database (build 2, `DurablePort`): where a
 // host gives one, the path is the host's own and absolute, one for each root session and the same
 // every time it is asked, a seat opened there keeps what it was given across a close, and a store a
-// seat holds is copied, for a backup, to a path the host names, the copy holding what was given. A
-// host that gives no such place runs every agent in memory, and these cases ask nothing of it.
+// seat holds is copied, for a backup, to a path the host names, the copy holding what was given.
+// Resumable: what going on with a turn reads from there (its lead's work, its ended batches) is
+// found again after a close. A host that gives no such place runs every agent in memory, and these
+// cases ask nothing of it.
 
 import { mkdtemp, rm } from "node:fs/promises";
 import { existsSync } from "node:fs";
@@ -13,6 +15,11 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { Seat } from "../../durable/seat";
 import { Seats } from "../../durable/seats";
 import type { KitContext } from "./context";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { KeptBatch } from "../../agents/team";
+import { turnBatches } from "../../durable/turns";
+import { INPUT } from "../../durable/view";
+import { emptyUsage } from "../../loop";
 
 function seatAt(file: string): Promise<Seat> {
   return Seat.open({ file, restartLimit: 5, progressMs: 100, persistWithinMs: 1000, report: () => undefined });
@@ -103,4 +110,51 @@ export function durableCases(ctx: KitContext<"durable">): void {
       await rm(folder, { recursive: true, force: true });
     }
   });
+
+  test("resumable: where the host gives that place, a lead's work kept there is found whole after the seat is closed and opened again, thinking and all, with no answer that failed in it", async () => {
+    const port = ctx.env.durable;
+    if (port === undefined) return;
+    const file = await port.file({ user: ctx.scope.user, chat: ctx.scope.chat, session: "kit-session-resume" });
+    const asked: AgentMessage = { role: "user", content: "Light the lamp.", timestamp: 1 };
+    const answer: AgentMessage = { role: "assistant", content: [{ type: "thinking", thinking: "The lamp is above the stair." }, { type: "toolCall", id: "kit-call-1", name: "kit_light", arguments: {} }], api: "kit", provider: "kit", model: "kit", usage: KIT_USAGE, stopReason: "toolUse", timestamp: 2 };
+    const result: AgentMessage = { role: "toolResult", toolCallId: "kit-call-1", toolName: "kit_light", content: [{ type: "text", text: "The lamp is lit." }], isError: false, timestamp: 3 };
+    const failed: AgentMessage = { ...answer, content: [], stopReason: "error", errorMessage: "Kit: the provider failed.", timestamp: 4 };
+    const first = await seatAt(file);
+    const made = await first.conversation("kit-lead");
+    await (await first.harness.conversation(made, BACKGROUND_CONTEXT))!.submit({ type: "write", entry: { kind: INPUT, model: [asked, answer, result, failed] } }, BACKGROUND_CONTEXT);
+    await first.close();
+    const again = await seatAt(file);
+    try {
+      expect(await again.work(made)).toEqual([asked, answer, result]);
+    } finally {
+      await again.close();
+    }
+  });
+
+  test("resumable: where the host gives that place, a turn's ended batches kept there are found after the seat is opened again by the run that goes on with it, and by no other", async () => {
+    const port = ctx.env.durable;
+    if (port === undefined) return;
+    const file = await port.file({ user: ctx.scope.user, chat: ctx.scope.chat, session: "kit-session-batches" });
+    const quiet = (): void => undefined;
+    const log = { debug: quiet, info: quiet, warn: quiet, error: quiet };
+    const batch: KeptBatch = { agent: "kit-piece", outcome: { agent: { id: "kit-piece", definition: "kit" }, status: "done", text: "Two lamps.", usage: KIT_USAGE_OUT }, result: { content: [{ type: "text", text: "Two lamps." }] } };
+    const first = await seatAt(file);
+    const kept = await turnBatches(first, "kit-turn", false, log);
+    kept.batches.ended("kit-batch-1", "kit-call-1", batch);
+    await kept.settled();
+    await first.close();
+    const again = await seatAt(file);
+    try {
+      expect((await turnBatches(again, "kit-turn", true, log)).batches.take("kit-batch-1", "kit-call-2")).toEqual(batch);
+      const fresh = await turnBatches(again, "kit-turn", false, log);
+      await fresh.settled();
+      expect((await turnBatches(again, "kit-turn", true, log)).batches.take("kit-batch-1", "kit-call-2")).toBeUndefined();
+    } finally {
+      await again.close();
+    }
+  });
 }
+
+/** A model call's usage, as pi gives it, and as RPH counts it. */
+const KIT_USAGE = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+const KIT_USAGE_OUT = emptyUsage();

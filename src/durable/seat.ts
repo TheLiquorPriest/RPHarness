@@ -266,6 +266,8 @@ export class Seat {
   /**
    * The loop of an agent on `conversation`: fresh (`fresh`, a new agent's work begins here, from
    * `view`), or the work the conversation holds, as a reopen finds it. Give it as the runner's `loop`.
+   * A fresh loop's `view` taken from `work` of the same conversation keeps its messages' places among
+   * the entries, so its first record names them and copies none.
    */
   async loop(conversation: ConversationId, start: { fresh: true; view?: AgentMessage[] } | { fresh: false }): Promise<LoopMaker> {
     let view: AgentMessage[];
@@ -274,28 +276,7 @@ export class Seat {
     if (start.fresh) {
       view = [...(start.view ?? [])];
       record = { at: 0, base: [], scanned: 0, placed: [] };
-    } else {
-      const entries = await entriesOf(await this.#conversation(conversation), context);
-      view = rebuilt(entries);
-      // What was given to it and went into no request (a message given at work, a message whose run never took it): placed first at its next run.
-      const waiting = unplaced(entries);
-      for (const { id, message } of waiting) this.#given.set(message, id);
-      queued = waiting.map(({ message }) => message);
-      const last = entries.findLast((entry) => entry.kind === VIEW);
-      // What it rebuilt is found where it was read: the record's items as they stood, the entries after it by their places.
-      const items = itemsOf(last);
-      record = { at: last?.id ?? 0, base: items, scanned: entries.at(-1)?.id ?? 0, placed: placedOf(entries) };
-      const after = natural(entries.filter((entry) => entry.id > record.at));
-      const from = view.length - after.length;
-      after.forEach(({ item }, at) => {
-        const message = view[from + at];
-        if (message !== undefined) this.#items.set(message, item);
-      });
-      items.forEach((item, at) => {
-        const message = view[at];
-        if (message !== undefined && "e" in item) this.#items.set(message, item);
-      });
-    }
+    } else ({ view, record, queued } = await this.#rebuild(conversation));
     const initial = [...view];
     return (options: AgentOptions, tools: readonly AgentTool<any>[], unfinished: (tool: string) => string | undefined) => {
       // A call pi durable ended itself as cut off (a crash, a stop, a run ended at an open) is answered in the runner's words for that, never in pi durable's.
@@ -312,6 +293,39 @@ export class Seat {
       this.#ready.set(loop, this.#prepare(loop, start.fresh ? initial : undefined));
       return loop;
     };
+  }
+
+  /**
+   * The work the conversation holds, as a reopen finds it (a loop with `fresh: false` starts from it),
+   * each message known by its place among the entries, without an answer that failed or was cut off
+   * (the call it was is made again): what a run that goes back to a point cuts, and begins a fresh loop from.
+   */
+  async work(conversation: ConversationId): Promise<AgentMessage[]> {
+    return (await this.#rebuild(conversation)).view.filter((message) => message.role !== "assistant" || (message.stopReason !== "error" && message.stopReason !== "aborted"));
+  }
+
+  /** The work the conversation holds, the record it was read from, and what was given to it that went into no request. */
+  async #rebuild(conversation: ConversationId): Promise<{ view: AgentMessage[]; record: Record; queued: AgentMessage[] }> {
+    const entries = await entriesOf(await this.#conversation(conversation), context);
+    const view = rebuilt(entries);
+    // What was given to it and went into no request (a message given at work, a message whose run never took it): placed first at its next run.
+    const waiting = unplaced(entries);
+    for (const { id, message } of waiting) this.#given.set(message, id);
+    const last = entries.findLast((entry) => entry.kind === VIEW);
+    // What it rebuilt is found where it was read: the record's items as they stood, the entries after it by their places.
+    const items = itemsOf(last);
+    const record: Record = { at: last?.id ?? 0, base: items, scanned: entries.at(-1)?.id ?? 0, placed: placedOf(entries) };
+    const after = natural(entries.filter((entry) => entry.id > record.at));
+    const from = view.length - after.length;
+    after.forEach(({ item }, at) => {
+      const message = view[from + at];
+      if (message !== undefined) this.#items.set(message, item);
+    });
+    items.forEach((item, at) => {
+      const message = view[at];
+      if (message !== undefined && "e" in item) this.#items.set(message, item);
+    });
+    return { view, record, queued: waiting.map(({ message }) => message) };
   }
 
   /**

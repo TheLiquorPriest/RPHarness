@@ -18,12 +18,12 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { attach, fieldsOf, Team, type TeamWork } from "../agents";
 import type { Wanted } from "../agents/attachments";
-import type { AgentRef, Environment, JsonObject, JsonValue, KeptMessage, LimitHit, LoreEntry, ModelsApi, Places, Release, ReleaseForm, ReplyError, ReplySink, RuleFiring, RuleThen, RunOutcome, SentItem, ToolCtx, TurnOutcome, TurnRequest, Usage, Writer } from "../contract";
+import type { AgentRef, Effort, Environment, HaltCause, JsonObject, JsonValue, KeptMessage, LimitHit, LoreEntry, ModelsApi, Places, Release, ReleaseForm, ReplyError, ReplySink, ResumeOptions, ResumeRefusal, RuleFiring, RuleThen, RunOutcome, SentItem, ToolCtx, TurnMore, TurnOutcome, TurnRequest, Usage, Writer } from "../contract";
 import { CACHE, type CacheDeps, cacheFiles, GUIDES_KEY, hostCached, keepCached, loreKey, PROMPT_MAP_KEY, readCached, standing } from "../sessions/cache";
 import { createFacts, loadGuidance, type PartFields } from "../files";
 import type { AgentDefinition, Facts, Fields, Guidance, LinesPart, OwnFactValues, PromptPart, RuleRun, TemplatePart } from "../files/api";
 import { factFields, factsNamed } from "../files/facts";
-import { type AgentOutcome, type AgentRecord, AgentRunner, Budget, type Judged, type KeepRequest, leftFact, type LoopTool, type LoopToolResult, type ParentCall, type RunnerOptions, type RunnerTexts, RunTrace, type TextChannel, type Work, type WorkInput } from "../loop";
+import { type AgentOutcome, type AgentRecord, AgentRunner, Budget, type Judged, type KeepRequest, leftFact, type LoopMaker, type LoopTool, type LoopToolResult, type ParentCall, type RunnerOptions, type RunnerTexts, RunTrace, type TextChannel, type Work, type WorkInput } from "../loop";
 import type { StreamRules } from "../loop/rules";
 import type { Window } from "../loop/window";
 import { promptTokens, tokensOf } from "../model/tokens";
@@ -53,7 +53,7 @@ import { AgentRuns } from "./agent-run";
 import { Judges } from "./judge";
 import { agentJson, hookSettings, Hooks, scopeJson } from "../external/hooks";
 import type { LiveHub } from "./live";
-import { type Connection, connectionOf, lines, runnerTextsOf, template } from "./means";
+import { type Connection, connectionOf, lines, refusalFallback, runnerTextsOf, template } from "./means";
 import { type NamedText, partsOf, sentOf } from "./parts";
 import { assistantMessage, promptMessages, promptText, type RoleMark, roleMark, systemMessage, userMessage } from "./prompt";
 import { type PointedFile, placed, sentMessages } from "./requests";
@@ -63,6 +63,13 @@ import type { UsageBook } from "./usage";
 import { briefPlaced, leadPlaced, type LoreText, type Placed, windowed, Windows } from "./window";
 import type { HeldSeat, Seats } from "../durable/seats";
 import { SeatHeld } from "../durable/sqlite";
+import type { Seat } from "../durable/seat";
+import type { ConversationId } from "@earendil-works/pi-durable";
+import type { SessionLog } from "../sessions/file";
+import { type TurnBatches, turnBatches } from "../durable/turns";
+import { connectionNamed } from "../model/runs-on";
+import { keptWork, workPoints } from "../sessions/work";
+import { answerUnanswered, cutAt, type HaltedRun, haltedRun, holdsCutOff, tooOld, writesIn } from "./resume";
 
 /** Where the released reply is kept, inside the turn's `output/` folder (§5.3). */
 export const RELEASED_FILE = "output/reply.md";
@@ -173,6 +180,20 @@ function plainPath(path: string): string {
   return parts.join("/");
 }
 
+/** Why a run ended unfinished, where it did and can be gone on with: a model's or RPH's own failure, a stop, one of the turn's limits; none for any other end. */
+function haltCauseOf(outcome: RunOutcome): Exclude<HaltCause, "restart"> | undefined {
+  if (outcome.status === "failed") return outcome.error?.code === "provider" || outcome.error?.code === "failed" ? "failed" : undefined;
+  if (outcome.status === "stopped") return "stopped";
+  return outcome.status === "limit" ? "limit" : undefined;
+}
+
+/** The turn's limits with what more a run that goes on with an earlier one is given added to each that is set (`ResumeOptions.more`); one not set stays none. `time` in milliseconds. */
+function withMore(turn: Settings["turn"], more: TurnMore | undefined): Settings["turn"] {
+  if (more === undefined) return turn;
+  const add = (limit: number | undefined, by: number | undefined): number | undefined => (limit === undefined || by === undefined ? limit : limit + by);
+  return { ...turn, calls: add(turn.calls, more.calls), tokensIn: add(turn.tokensIn, more.tokensIn), tokensOut: add(turn.tokensOut, more.tokensOut), toolRounds: add(turn.toolRounds, more.toolRounds), time: add(turn.time, more.seconds === undefined ? undefined : more.seconds * 1000) };
+}
+
 /** What the sink is told when the run ends without a reply released; where it ended with no reply, at a limit or stopped, the lead's last plain text outside any mark, where it wrote any. */
 function replyError(outcome: RunOutcome, lastText: string | undefined): ReplyError {
   if (outcome.status === "failed") return outcome.error ?? { code: "failed" };
@@ -219,6 +240,8 @@ export class Turn {
   #toolPending = 0;
   /** The turn's agents named so far, by their definition and what they play, in the order they were first named: the second and later are numbered. */
   readonly #nths = new Map<string, string[]>();
+  /** The turn's agents whose calls went on the connection for refusals (`call_fallback`): one refused there too has none left. */
+  readonly #fellBack = new Set<string>();
   #words: Words = () => undefined;
   #texts: RunnerTexts = { continueAfterRule: () => "" };
   /** The runners' texts as each definition words them, read once a turn (`#textsOf`). */
@@ -275,6 +298,20 @@ export class Turn {
   #leadRunner: AgentRunner | undefined;
   /** The seat of the turn's session, where the harness has seats: held while the turn's work goes on. */
   #seat: HeldSeat | undefined;
+  /** The run of this turn that ended unfinished, which this one goes on with (`TurnRequest.resume`). */
+  #resuming: HaltedRun | undefined;
+  /** The request's resume did not go on: nothing of the turn ran, and nothing of this run is written to the session file. */
+  #refusedResume = false;
+  /** What this run went on from, for its outcome. */
+  #resumed: TurnOutcome["resumed"];
+  /** The entry of the session file after which the lead's work this run goes on with began (`HaltedEntry.from`). */
+  #workFrom: string | undefined;
+  /** The connection, model and effort the lead runs on this run, for a mark that it ended unfinished. */
+  #leadOn: { connection: string; model: string; effort?: Effort } | undefined;
+  /** The channels the reply may be shown through this run: what of it the player was shown, for a mark that it ended unfinished. */
+  readonly #channels: TextChannel[] = [];
+  /** The turn's `task` batches on its seat, written as they end. */
+  #batches: TurnBatches | undefined;
   #intentWritten = false;
   /** Each agent's window this turn (series 1.2's plan, its section 7.2): what it holds, and what it let go of, kept whole in the turn's cache. */
   #windows: Windows | undefined;
@@ -355,7 +392,14 @@ export class Turn {
     if (this.#timer !== undefined) env.clock.clearTimeout(this.#timer);
     // What the turn's runs have spent, this run's added: a later run of the turn counts on from it (N-22).
     const begun = this.#file?.log.turn(this.scope.turn);
-    if (begun !== undefined) this.#file?.add({ type: "spent", parent: begun.id, turn: begun.turn, usage: { ...this.#budget.used }, rounds: this.#budget.rounds, ms: (this.#earlier?.ms ?? 0) + env.clock.now() - this.#startedAt });
+    if (begun !== undefined && !this.#refusedResume) this.#file?.add({ type: "spent", parent: begun.id, turn: begun.turn, usage: { ...this.#budget.used }, rounds: this.#budget.rounds, ms: (this.#earlier?.ms ?? 0) + env.clock.now() - this.#startedAt });
+    // A run that ended unfinished, its reply not released, is kept to be gone on with (`Harness.resumable`), as the settings say.
+    const cause = this.#desk.released ? undefined : haltCauseOf(outcome);
+    if (begun !== undefined && !this.#refusedResume && cause !== undefined && this.#settings.resume.turns && this.#workFrom !== undefined && this.#leadOn !== undefined) {
+      const shown = this.#channels.map((channel) => channel.shown).find((text) => text !== "") ?? "";
+      this.#file?.add({ type: "halted", parent: begun.id, turn: begun.turn, cause, ...(outcome.error !== undefined ? { error: outcome.error as unknown as JsonObject } : {}), ...(outcome.limit !== undefined ? { limit: outcome.limit as unknown as JsonObject } : {}), shown, lead: { definition: this.#req.lead, ...this.#leadOn }, from: this.#workFrom, whole: this.#seat !== undefined });
+    }
+    await this.#batches?.settled();
     await this.#runs?.close();
     this.#seat?.release();
     // Its own version of each scratch file the session carries becomes the standing one, as its work.
@@ -367,7 +411,7 @@ export class Turn {
     await this.#tell(env.events.ended(this.scope, outcome));
     usage.end(this.run);
     hub.ended(this.run);
-    return { ...outcome, reply: this.#released?.text ?? "", ...(this.#released !== undefined ? { form: this.#released.form } : {}) };
+    return { ...outcome, reply: this.#released?.text ?? "", ...(this.#released !== undefined ? { form: this.#released.form } : {}), ...(this.#resumed !== undefined ? { resumed: this.#resumed } : {}) };
   }
 
   /** Stops every agent of the turn where it stands (the signal, or the turn left the path), and nothing more of it starts. */
@@ -448,17 +492,30 @@ export class Turn {
       this.#unreadable = file.unreadable;
       this.#trace.event(this.#lead, undefined, { kind: "session", session: scope.session, change: "unreadable", turn: scope.turn, reason: "reason" in file.unreadable ? file.unreadable.reason : `lines ${file.unreadable.lines.join(", ")}` });
     }
-    const continued = req.kind === "continue" ? file.log.turn(scope.turn) : undefined;
+    // A request that goes on with the turn's run that ended unfinished: it must be the session's newest, its turn on the path, kept as the settings say; else nothing of it runs.
+    if (req.resume !== undefined) {
+      const refusal = await this.#resumeRefusal(file, req.resume, settings);
+      if (refusal !== undefined) {
+        this.#refusedResume = true;
+        return this.#outcome({ status: "failed", error: { code: "resume", resume: refusal } });
+      }
+    }
+    const resuming = this.#resuming;
+    // A continue, and a run that goes on with one that ended unfinished, is the same turn, extended (§10.10).
+    const continued = req.kind === "continue" || resuming !== undefined ? file.log.turn(scope.turn) : undefined;
     const begun = continued ?? file.add({ type: "turn", parent: file.log.anchor(req.parent), turn: scope.turn, kind: req.kind, lead: req.lead, ...(typeof req.parent === "string" ? { follows: req.parent } : {}) });
     // Where this run's work starts on the path: before the turn, or after what a continued turn did already. What the session carries and what the rules remembered are read there.
     const from = continued === undefined ? begun.parent : (file.log.tip(scope.turn) ?? continued.id);
+    // Where the lead's work this run goes on with began in the file: the earlier run's, where it goes on with one; else this run's own start.
+    this.#workFrom = resuming?.from ?? (continued === undefined ? begun.id : (from ?? continued.id));
     this.#sessionTurns = pathTurns(file.log, file.log.tip(scope.turn) ?? begun.id).length;
     // The scratch files the session carries, as they stand on this turn's path, put in its own scratch (R-111): a swipe starts from its parent's. A continue has its own already.
     if (continued === undefined) await this.#carryIn(file, from, places, settings.sessions.carried);
     this.#progress = lines(progress);
     const answers = lines(toolNotices);
     this.#words = (name, fields) => answers?.line(name, fields);
-    const { time: setTime, ...counted } = settings.turn;
+    // A run that goes on with one that ended unfinished counts on from what the turn spent, with what more of its limits the request gives added to them.
+    const { time: setTime, ...counted } = withMore(settings.turn, this.#resuming !== undefined ? req.resume?.more : undefined);
     // With no line to keep a silent turn alive, the chat application would end it after ten minutes of
     // silence: the turn's own time is held at the most the silence may be, and he is told by the trace
     // when the turn goes quiet (§10.7, READINGS R-124). Nothing is put in the file's place.
@@ -533,6 +590,8 @@ export class Turn {
     for (const [name, text] of texts) this.#doing.set(name, text.doing);
     // A `prompt:` name, given by `delegate` or a definition's `given:`, the lead's or a sub-agent's, read as the prompt tool reads it: `prompt:kind(lore)` as the lead keeps the lore.
     const slice = promptSlice(async () => this.#prompt, guidance, this.#reading());
+    // The turn's `task` batches, kept on its session's seat as each ends: a run that goes on with one that ended unfinished is given those it kept.
+    if (this.#seat !== undefined) this.#batches = await turnBatches(this.#seat.seat, scope.turn, this.#resuming !== undefined, env.log);
     const team = new Team({
       env: this.#env,
       trace: this.#trace,
@@ -540,6 +599,7 @@ export class Turn {
       ids: () => this.#c.ids(),
       models: this.#c.models,
       connection: (definition) => this.#connection(definition),
+      fallback: (definition) => this.#fallbackOf(definition).fallback,
       hold: (names) => this.#registry?.hold(names) ?? { tools: [], missing: [...names] },
       unregistered: (name, tools) => void this.#unregistered(name, tools, "Tools a sub-agent's definition lists are registered by nobody; it holds the rest."),
       gate: (agent, parent) => this.#agentRuns().gate(agent, parent),
@@ -575,6 +635,7 @@ export class Turn {
       reader: () => this.#settings.reader ?? undefined,
       cache: () => ({ inPlay: this.#inPlay }),
       ...(this.#seat !== undefined ? { loops: this.#seat.seat.teamLoops() } : {}),
+      ...(this.#batches !== undefined ? { batches: this.#batches.batches } : {}),
     });
     this.#team = team;
     const registry = new Registry(this.#ownTools(texts, team, guidance), await env.tools.all(scope), await this.#c.external.tools(guidance, settings, this.#words));
@@ -615,12 +676,18 @@ export class Turn {
     this.#texts = await this.#textsOf(req.lead);
 
     let model: AgentModel;
+    let leadOn: Connection = connection;
     try {
-      model = await this.#c.models.agentModel(connection.choice);
+      // A run that goes on on another connection, model or effort makes its lead's calls there for the rest of the run.
+      const on = this.#resuming !== undefined ? req.resume : undefined;
+      const leadConnection = on !== undefined && on.connection !== undefined ? await this.#connection({ ...definition, model: on.connection }) : connection;
+      leadOn = leadConnection;
+      model = await this.#c.models.agentModel({ ...leadConnection.choice, ...(on?.model !== undefined ? { model: on.model } : {}), ...(on?.effort !== undefined ? { effort: on.effort } : {}) });
     } catch (error) {
       return this.#outcome({ status: "failed", error: { code: "failed", detail: errorWords(error) } });
     }
     this.#c.usage.gauge(scope, this.run, this.#lead.id, model.limits.contextWindow?.tokens ?? 0, model.limits.maxTokens?.tokens ?? 0);
+    this.#leadOn = { connection: leadOn.label, model: model.model.id, ...(model.asked !== undefined ? { effort: model.asked } : {}) };
     this.#inPlay = turnBefore !== undefined && model.cacheLong !== undefined && turnAt - turnBefore <= model.cacheLong;
     // The tools as the session declared them when it opened, each as it was declared then: a tool's file changed since waits for the next session, and one the host has withdrawn since stays declared and answers that it is gone (§6.8).
     await this.#unregistered(req.lead, opening.tools.filter((name) => !Object.hasOwn(opening.declared, name)), "Tools the lead's definition lists are registered by nobody; it holds the rest.");
@@ -845,12 +912,13 @@ export class Turn {
             onReleased: (text) => this.#release(text, "message", this.#lead),
             ...(check !== undefined ? { beforeRelease: check } : {}),
           });
+    this.#channels.push(channel);
     const leadOptions: RunnerOptions = {
       agent: this.#lead,
       trace: this.#trace,
       model: model.model,
       streamFn: model.streamFn,
-      connection: connection.label,
+      connection: leadOn.label,
       session: scope.session,
       thinkingLevel: model.thinkingLevel,
       ...(model.asked !== undefined ? { effortSet: model.asked } : {}),
@@ -870,6 +938,7 @@ export class Turn {
       gate: this.#agentRuns().gate(this.#lead, undefined),
       channel,
       ...this.#keeper(this.#lead),
+      ...this.#fallbackOf(definition),
       listSize,
       // His run-end hooks, once a stretch, at the moment its work would end.
       atRunEnd: () => hooks.atRunEnd(scope, { agent: this.#lead }),
@@ -890,14 +959,18 @@ export class Turn {
     // What the Author was told, as sent: what the session carried into the turn and the briefing (§5.3 l.489).
     if (places.turn !== undefined) await this.#writeBriefing(places.turn, sentMessages(messages));
 
-    // On the session's seat the lead's work is the session's conversation's, from this run's start.
+    // On the session's seat the lead's work is the session's conversation's, from this run's start; a run that goes on with one that ended unfinished starts from that run's work, as the conversation, or else the session file, keeps it.
     const seat = this.#seat?.seat;
-    const loop = seat !== undefined ? await seat.loop(await seat.conversation(scope.session), { fresh: true }) : undefined;
+    const conversation = seat !== undefined ? await seat.conversation(scope.session) : undefined;
+    let loop: LoopMaker | undefined;
+    let first: AgentMessage[] = [];
+    if (resuming === undefined || req.resume === undefined) loop = seat !== undefined && conversation !== undefined ? await seat.loop(conversation, { fresh: true }) : undefined;
+    else ({ loop, messages: first } = await this.#goingOn(resuming, req.resume, { seat, conversation, log: file.log, model: model.model, notices: lines(notices), connection: leadOn.label, channel }));
     const runner = new AgentRunner({ ...leadOptions, point, ...(loop !== undefined ? { loop } : {}) });
     this.#leadRunner = runner;
     let outcome: AgentOutcome | undefined;
     if (!this.#ended()) {
-      const work = runner.start({ messages: [] }, { given: handed, sent });
+      const work = runner.start({ messages: first }, { given: handed, sent, ...(resuming !== undefined ? { resumed: true } : {}) });
       const entry = { runner, work };
       this.#working.add(entry);
       outcome = await work.done;
@@ -998,6 +1071,84 @@ export class Turn {
   /** The connection a definition names: `default` (or none) is the default connection; any other name is a connection's name or id. The effort is the one the settings and its header give an agent of it. */
   #connection(definition: AgentDefinition): Promise<Connection> {
     return connectionOf(this.#c.connections, this.scope, definition, this.#c.env.log, this.#settings);
+  }
+
+  /** Where an agent of `definition` goes on once a call of its was refused and its retries are spent (`calls.refusalFallback`), as the runner's option: none where the setting names no connection. */
+  #fallbackOf(definition: AgentDefinition): { fallback?: NonNullable<RunnerOptions["fallback"]> } {
+    const fallback = refusalFallback(this.#settings.model.refusalFallback, definition, (named) => this.#connection(named), this.#c.models);
+    return fallback === undefined ? {} : { fallback };
+  }
+
+  /**
+   * Why the request's resume cannot go on, or none, in which case the run it goes on with is kept
+   * (`#resuming`): it must be the session's newest run, of this turn, on the path, ended unfinished,
+   * within `resume.keepHours`, its work whole or `resume.fromRebuilt` on; a point it names must be one
+   * of its work's, and a connection one of his.
+   */
+  async #resumeRefusal(file: { log: SessionLog }, options: ResumeOptions, settings: Settings): Promise<ResumeRefusal | undefined> {
+    if (!settings.resume.turns) return { refused: "none" };
+    const run = haltedRun(file.log, this.scope.turn);
+    if ("refused" in run) return run;
+    if (tooOld(run.at, settings.resume.keepHours, this.#c.env.clock.now())) return { refused: "left" };
+    if (!((run.halted?.whole ?? true) && this.#seat !== undefined) && !settings.resume.fromRebuilt) return { refused: "none" };
+    if (options.from !== undefined) {
+      const { points } = workPoints(file.log, run.turn, run.from);
+      if (!Number.isInteger(options.from) || options.from < 1 || options.from > points.length) return { refused: "point", call: options.from };
+    }
+    if (options.connection !== undefined) {
+      const list = await this.#c.connections.list(this.scope.user).catch(() => undefined);
+      if (list === undefined || connectionNamed(list, options.connection) === undefined) return { refused: "connection", connection: options.connection };
+    }
+    this.#resuming = run;
+    return undefined;
+  }
+
+  /**
+   * A run that goes on with one that ended unfinished: the lead's work as it stood (on the seat, as
+   * the session's conversation holds it, thinking and all; else as the session file keeps it, without
+   * its thinking), cut back to a point where the request names one, and the line it goes on under
+   * (`.prompts/notices.md` `resumed_turn`); where the host keeps the reply the player was shown, the
+   * lead goes on from the break under `continue-after-break`, its channel going on from that text.
+   * Told to the trace (`resumed`) and the chat (`resuming`). Gives the lead's loop and its first messages.
+   */
+  async #goingOn(run: HaltedRun, options: ResumeOptions, d: { seat: Seat | undefined; conversation: ConversationId | undefined; log: SessionLog; model: AgentModel["model"]; notices: LinesPart | undefined; connection: string; channel: TextChannel }): Promise<{ loop?: LoopMaker; messages: AgentMessage[] }> {
+    const unfinished = (tool: string): string | undefined => this.#texts.unfinished?.({ tool });
+    const { seat, conversation } = d;
+    const onSeat = seat !== undefined && conversation !== undefined ? { seat, conversation } : undefined;
+    const whole = (run.halted?.whole ?? true) && onSeat !== undefined;
+    const work = whole && onSeat !== undefined ? await onSeat.seat.work(onSeat.conversation) : keptWork(d.log, run.turn, d.model, unfinished, run.from);
+    let kept = work;
+    let back: { call: number; writes: number } | undefined;
+    if (options.from !== undefined) {
+      const cut = cutAt(work, options.from);
+      if (cut === undefined) this.#c.env.log.warn("A turn that went back to one of its lead's calls could not find it in the lead's work; it goes on from where it stood.", { turn: this.scope.turn, call: options.from });
+      else {
+        const writing = new Set((this.#registry?.all() ?? []).flatMap((tool) => (tool.tier === "write" ? [tool.name] : [])));
+        kept = cut.kept;
+        back = { call: options.from, writes: writesIn(cut.dropped, (tool) => writing.has(tool)) };
+      }
+    }
+    // A call under way when the run was stopped has no answer in the conversation: it is answered as cut off.
+    kept = answerUnanswered(kept);
+    const cutOff = holdsCutOff(kept, unfinished);
+    const changed = options.connection !== undefined || options.model !== undefined || options.effort !== undefined ? { connection: d.connection, ...(options.model !== undefined ? { model: options.model } : {}), ...(options.effort !== undefined ? { effort: options.effort } : {}) } : undefined;
+    const line = d.notices?.line("resumed_turn", { is: { [run.cause]: true }, ...(changed !== undefined ? { changed } : {}), ...(back !== undefined ? { back } : {}), ...(cutOff ? { cutOff: true } : {}), ...(whole ? {} : { lossy: true }) });
+    const now = this.#c.env.clock.now();
+    const going: AgentMessage[] = line !== undefined && line.trim() !== "" ? [userMessage(line.trimEnd(), now)] : [];
+    // The reply the player was shown before the run ended, where the host adds to the message that holds it: the lead goes on from the break, as after a call that broke off.
+    const shown = run.halted?.shown ?? "";
+    if (options.shown === "keep" && shown !== "" && d.channel.goOn !== undefined) {
+      d.channel.goOn(shown);
+      const goOn = this.#texts.continueAfterBreak?.({ shown: d.channel.tail(), ...d.channel.marks }) ?? "";
+      if (goOn !== "") going.push(userMessage(goOn, now));
+    }
+    this.#trace.event(this.#lead, undefined, { kind: "resumed", run: "turn", agents: [this.#lead.id], after: run.cause, ...(changed !== undefined ? { changed } : {}), ...(back !== undefined ? { back } : {}), ...(whole ? {} : { whole: false as const }) });
+    this.#say("resuming", changed !== undefined ? { changed: { connection: d.connection } } : {});
+    this.#resumed = { after: run.cause, ...(back !== undefined ? { back } : {}) };
+    // On the seat the work begins afresh from what the conversation holds, cut where the run went back, its messages known by their places there, so nothing of it is copied; off it, the session file's work goes in as the run's first messages.
+    if (whole && onSeat !== undefined) return { loop: await onSeat.seat.loop(onSeat.conversation, { fresh: true, view: kept }), messages: going };
+    const loop = onSeat !== undefined ? await onSeat.seat.loop(onSeat.conversation, { fresh: true }) : undefined;
+    return { ...(loop !== undefined ? { loop } : {}), messages: [...kept, ...going] };
   }
 
   /** The texts the runners of an agent of `definition` send a model, as it words them. */
@@ -1501,6 +1652,8 @@ export class Turn {
       : undefined;
     // A part shows nothing, and the rules on the reply look at it as it is written all the same.
     writer.channel.to = shown ?? new SilentReply();
+    // What of a live reply the player was shown, for a mark that the run ended unfinished.
+    if (shown !== undefined) this.#channels.push(shown);
     writer.live = call.live;
     if (!call.live) this.#say("writing");
     if (kept === undefined) {
@@ -1641,6 +1794,7 @@ export class Turn {
       runStart: rules.runStart,
       ...(this.#judges !== undefined ? { questions: this.#judges } : {}),
       gate: this.#agentRuns().gate(ref, parent),
+      ...this.#fallbackOf(definition),
       channel,
       ...this.#keeper(ref),
       ...(this.#hooks !== undefined ? { atRunEnd: () => this.#hooks?.atRunEnd(this.scope, { agent: ref, parent: this.#parents.get(ref.id) ?? parent }) ?? Promise.resolve(undefined) } : {}),
@@ -1884,6 +2038,12 @@ export class Turn {
         this.#thinking?.ended(record.agent, event.call);
         // A call made again: said in the progress file's words, with what broke it, the wait and the try it goes on to.
         if (event.retried) this.#say("retrying", { failure: event.failure, is: { [event.failure]: true }, ...((event.wait ?? 0) > 0 ? { wait: durationWords(event.wait ?? 0) } : {}), next: event.tries + 1, most: event.retries + 1 });
+        // A refused call whose tries are spent, with no connection for refusals left to go on: said now. Where one is left, its `call_fallback` says it.
+        else if (event.failure === "refused" && ((this.#settings.model.refusalFallback ?? "").trim() === "" || this.#fellBack.has(agent))) this.#say("refused", this.#named(record.agent));
+        return;
+      case "call_fallback":
+        if (event.to !== undefined) this.#fellBack.add(agent);
+        this.#say("refused", { ...this.#named(record.agent), ...(event.to !== undefined ? { fallback: event.to.connection } : {}) });
         return;
       case "call_ended": {
         this.#thinking?.ended(record.agent, event.call);

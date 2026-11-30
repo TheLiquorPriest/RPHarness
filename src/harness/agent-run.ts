@@ -12,7 +12,7 @@ import type { HeldTool } from "../tools/registry";
 import type { Words } from "../tools/kit";
 import { FailingWrites } from "./failing";
 import { TurnGate } from "./gate";
-import { type PointedFile, pointerForm, requestPath, sentMessages } from "./requests";
+import { type PointedFile, pointerForm, refusedForm, refusedPath, requestPath, sentMessages } from "./requests";
 import type { Settings } from "./settings";
 import { Transcripts } from "./transcripts";
 import { RunSessions } from "../sessions/runs";
@@ -27,8 +27,8 @@ export interface AgentRunDeps {
   places: Places;
   /** The guidance of the run: where each of RPH's own tools' descriptions comes from. */
   guidance: Pick<Guidance, "tool">;
-  /** The run's settings: which requests are kept (`trace.requests`) and the bound on one call (`results.clipChars`). */
-  settings(): Pick<Settings, "requests" | "clipChars">;
+  /** The run's settings: which requests are kept (`trace.requests`), whether a refused one is kept whole (`trace.keepRefused`), and the bound on one call (`results.clipChars`). */
+  settings(): Pick<Settings, "requests" | "keepRefused" | "clipChars">;
   rules(): RuleRun;
   words: Words;
   /** Every tool an agent of the run may reach, so a tool found by `tool_use` is gated by its own tier and lane. */
@@ -129,23 +129,18 @@ export class AgentRuns {
    * Keeps what an agent's calls are sent, as `trace.requests` names them, in the turn's folder beside
    * the transcripts, in the pointer form (`requests.ts`), with each declared tool and the file its
    * description came from; none for a run with no turn. A lead's call before a compaction is kept as
-   * `save`, apart from its run's own calls.
+   * `save`, apart from its run's own calls. A request its provider refused is kept whole, apart from
+   * them, where `trace.keepRefused` asks it, whatever `trace.requests` says.
    */
   keep(agent: AgentRef, kind: "call" | "save" = "call"): KeepRequest | undefined {
     const d = this.#d;
-    const which = d.settings().requests;
+    const { requests: which, keepRefused } = d.settings();
     const turn = d.places.turn;
-    if (which === "none" || turn === undefined) return undefined;
+    if ((which === "none" && !keepRefused) || turn === undefined) return undefined;
     const { env } = d;
-    return (call, messages, opening, declared) => {
-      if (which === "first" && call !== 1) return undefined;
-      const path = requestPath(turn, agent, call, kind);
-      const sent = sentMessages(messages, opening);
-      const kept = (async () => {
-        const own = new Set(d.tools().flatMap((tool) => (tool.from === "rph" ? [tool.name] : [])));
-        const [sources, tools] = await Promise.all([d.sources?.() ?? [], Promise.all(declared.map(async (name) => ({ name, ...(own.has(name) ? await describedBy(d.guidance, name) : {}) })))]);
-        return env.files.write(d.scope, path, { op: "write", text: pointerForm(sent, sources, tools) }, "harness");
-      })();
+    /** Writes a kept file, the harness waiting for the write as it closes; what could not be written is logged. */
+    const write = (call: number, path: string, text: () => Promise<string> | string): void => {
+      const kept = (async () => env.files.write(d.scope, path, { op: "write", text: await text() }, "harness"))();
       d.tell(
         kept.then(
           (done) => {
@@ -154,6 +149,22 @@ export class AgentRuns {
           (error: unknown) => env.log.warn("What a model call was sent could not be kept.", { agent: agent.id, call, path, error: error instanceof Error ? error.message : String(error) }),
         ),
       );
+    };
+    return (call, messages, opening, declared, refused) => {
+      if (refused !== undefined) {
+        if (!keepRefused) return undefined;
+        const path = refusedPath(turn, agent, call, kind);
+        write(call, path, () => refusedForm(messages, refused));
+        return path;
+      }
+      if (which === "none" || (which === "first" && call !== 1)) return undefined;
+      const path = requestPath(turn, agent, call, kind);
+      const sent = sentMessages(messages, opening);
+      write(call, path, async () => {
+        const own = new Set(d.tools().flatMap((tool) => (tool.from === "rph" ? [tool.name] : [])));
+        const [sources, tools] = await Promise.all([d.sources?.() ?? [], Promise.all(declared.map(async (name) => ({ name, ...(own.has(name) ? await describedBy(d.guidance, name) : {}) })))]);
+        return pointerForm(sent, sources, tools);
+      });
       return path;
     };
   }

@@ -11,6 +11,7 @@
 // loop is rebuilt from what its conversation holds, and the run that was cut off goes on. A job the
 // process still works on (another harness of this process over the same storage) is never taken for
 // one a restart cut off.
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { defineDocFamily, defineTask, type ConversationId, type Task, type TaskId } from "@earendil-works/pi-durable";
 import type { DurablePort, Log } from "../contract";
@@ -22,8 +23,8 @@ import type { HeldSeat, SeatOwner, Seats, SeatSettings } from "./seats";
 
 const context: Context = BACKGROUND_CONTEXT;
 
-/** A batch as the job's task keeps it: which batch (`key`), the call it ended in, and how it ended. */
-interface StoredBatch extends KeptBatch {
+/** A batch as the job's task, or a turn's record of its batches, keeps it: which batch (`key`), the call it ended in, and how it ended. */
+export interface StoredBatch extends KeptBatch {
   key: string;
   call: string;
 }
@@ -176,14 +177,17 @@ function keyOf(owner: SeatOwner): string {
   return JSON.stringify([owner.user, owner.chat ?? null, owner.session]);
 }
 
-/** The batches of a job's run: those of calls a restart cut off, to be answered as they ended; those of its calls under way, kept as each ends. */
-class JobBatches implements Batches {
+/**
+ * The batches of a job's or a turn's run: those of calls a restart or a stop cut off, to be answered
+ * as they ended; those of its calls under way, kept as each ends, through `kept`'s checkpoint.
+ */
+export class JobBatches implements Batches {
   #all: StoredBatch[];
   /** The calls a restart cut off, whose batches a call again finds. */
   readonly #cut: Set<string>;
-  readonly #anchor: Anchor;
+  readonly #anchor: Pick<Anchor, "checkpoint">;
 
-  constructor(kept: StoredBatch[], anchor: Anchor) {
+  constructor(kept: StoredBatch[], anchor: Pick<Anchor, "checkpoint">) {
     // Copies: what the database gave is frozen, and a batch taken changes the call it is of.
     this.#all = kept.map((batch) => ({ ...batch }));
     this.#cut = new Set(kept.map((batch) => batch.call));
@@ -219,6 +223,12 @@ export interface SeatedJob {
   batches: Batches;
   /** Its run went on after a restart: its agent's work goes on where the conversation holds it. */
   resumed: boolean;
+  /**
+   * Where the run goes on with the job's earlier run at the owner's press (`seatJob`'s `goesOn`): that
+   * run's first agent's work as its own conversation holds it, thinking and all, which this run's
+   * fresh conversation starts from. None where no earlier conversation is kept, or it could not be read.
+   */
+  earlier?: AgentMessage[];
   /** The run begins: its task's phase holds from now. */
   begin(): void;
   /** The run ended, or ends without having begun (refused, cancelled while it waited): its task ends with it, and then the seat is let go. Once; a later call does nothing. */
@@ -288,7 +298,7 @@ export async function endJob(seats: Seats, port: DurablePort, owner: SeatOwner, 
  * fresh, its task and its first agent's conversation made now (a task an earlier start of the same
  * job left live, that never ran or was cut off, is stopped first).
  */
-export async function seatJob(seats: Seats, port: DurablePort, owner: SeatOwner, settings: SeatSettings, job: string, log: Log, found?: FoundJob): Promise<SeatedJob> {
+export async function seatJob(seats: Seats, port: DurablePort, owner: SeatOwner, settings: SeatSettings, job: string, log: Log, found?: FoundJob, goesOn = false): Promise<SeatedJob> {
   const held = found?.held ?? (await seats.hold(owner, settings));
   const key = keyOf(owner);
   const working = WORKING.get(port) ?? new Set<string>();
@@ -301,11 +311,15 @@ export async function seatJob(seats: Seats, port: DurablePort, owner: SeatOwner,
     let task: number;
     let conversation: number;
     let loop: LoopMaker;
+    let priorWork: AgentMessage[] | undefined;
     if (found !== undefined) {
       ({ task, conversation } = found);
       loop = await seat.loop(conversation as ConversationId, { fresh: false });
     } else {
       const earlier = await harness.snapshot(JOBS, job, context);
+      // The job goes on with an earlier run of its own at the owner's press: that run's work, read before anything of this run is made.
+      const before = goesOn && earlier !== undefined ? await seat.work(earlier.conversation as ConversationId).catch((error: unknown) => void log.warn("A job's earlier work could not be read from its database; it goes on from its session file.", { job, error: error instanceof Error ? error.message : String(error) })) : undefined;
+      if (before !== undefined) priorWork = before;
       if (earlier !== undefined) await stop(seat, earlier.task, log);
       const anchor = await harness.conversation(await seat.conversation(`job:${job}`), context);
       if (anchor === undefined) throw new Error(`The seat holds no conversation for job ${job}.`);
@@ -328,6 +342,7 @@ export async function seatJob(seats: Seats, port: DurablePort, owner: SeatOwner,
       loops: { ...seat.teamLoops(), kept: () => keptLoop(seat) },
       batches,
       resumed: found !== undefined,
+      ...(priorWork !== undefined ? { earlier: priorWork } : {}),
       begin: () => {
         begun = true;
         anchors.register(task, anchor);
@@ -383,7 +398,7 @@ async function stop(seat: Seat, task: number, log: Log): Promise<void> {
 }
 
 /** The batches a checkpoint holds; none where it holds none, or none of this shape. */
-function batchesOf(checkpoint: unknown): StoredBatch[] {
+export function batchesOf(checkpoint: unknown): StoredBatch[] {
   if (typeof checkpoint !== "object" || checkpoint === null || !("batches" in checkpoint) || !Array.isArray(checkpoint.batches)) return [];
   return checkpoint.batches.filter((batch: unknown): batch is StoredBatch => typeof batch === "object" && batch !== null && "key" in batch && typeof batch.key === "string" && "call" in batch && typeof batch.call === "string" && "agent" in batch && typeof batch.agent === "string" && "outcome" in batch && "result" in batch);
 }

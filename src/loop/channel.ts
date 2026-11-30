@@ -38,6 +38,12 @@ export interface TextChannel {
    */
   tail(): string;
   /**
+   * A run that goes on with an earlier one whose reply was partly shown, where the host adds to the
+   * message that holds it (`ResumeOptions.shown: "keep"`): the reply begins as `shown`, and what the
+   * agent writes next is joined to it, as after a cut. Absent: the channel cannot.
+   */
+  goOn?(shown: string): void;
+  /**
    * The message under way began a tool call (pi's `toolcall_start`): its text is working text, not
    * the reply. What is still held of it is not shown, nor anything more of it, and its end releases
    * nothing. Absent: the channel's end tells a message that calls a tool by itself.

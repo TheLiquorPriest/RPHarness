@@ -12,7 +12,7 @@ import type { Embedded } from "../contract";
 import { MODELS } from "../harness/settings/models";
 import type { Connection } from "./book";
 import { type CallDeps, throttleOf } from "./call";
-import { askedWait, type FailureFacts, failureOf, retried, retryTermsOf, retryWait } from "./failure";
+import { askedWait, type FailureFacts, failureOf, retried, retriesOf, retryTermsOf, retryWait } from "./failure";
 import { isRecord } from "../contract/json";
 import { KINDS, type ProviderKind, kindOf } from "./kinds";
 import { REDIRECT_REFUSED, REDIRECT_WORDS, durationWords, errorWords, failureWords, redact, settingWords } from "./words";
@@ -164,7 +164,6 @@ export async function embed(deps: CallDeps, texts: readonly string[], signal?: A
   };
 
   const vectors: number[][] = [];
-  const retries = connection.retries ?? settings.retries;
   const terms = retryTermsOf(settings);
   const forever = new AbortController().signal;
   for (let from = 0; from < texts.length; from += set.batch) {
@@ -184,7 +183,7 @@ export async function embed(deps: CallDeps, texts: readonly string[], signal?: A
           break;
         }
         const failure = sent.again !== undefined ? failureOf(sent.failed, sent.again) : undefined;
-        if (failure === undefined || !retried(terms, failure, tried, retries)) return failed(`The connection "${connection.name}" made no embeddings: ${sent.failed}`);
+        if (failure === undefined || !retried(terms, failure, tried, retriesOf(terms, failure, connection.retries))) return failed(`The connection "${connection.name}" made no embeddings: ${sent.failed}`);
         if (!(await pause(deps, retryWait(terms, tried, failure.asked), signal))) return failed(STOPPED);
       }
     } finally {

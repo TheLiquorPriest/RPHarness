@@ -22,7 +22,7 @@
 // the lines of `.prompts/delegation.md`, and a message past its count in `.prompts/tool-notices.md`.
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ToolResultMessage } from "@earendil-works/pi-ai";
-import type { AgentRef, AttachMoment, BodyFields, ConsentGrant, Environment, JsonValue, LimitHit, Log, ModelLimits, SentItem, ToolCtx } from "../contract";
+import type { AgentRef, AttachMoment, BodyFields, ConsentGrant, Effort, Environment, JsonValue, LimitHit, Log, ModelLimits, SentItem, ToolCtx } from "../contract";
 import { givenFor, loadGuidance, purposeFields } from "../files";
 import type { AgentDefinition, DefinitionLimits, Fields, Guidance, LinesPart, PromptPart, RuleRun, SkillChoices, TemplatePart } from "../files/api";
 import { userMessage } from "../harness/prompt";
@@ -105,6 +105,8 @@ export interface TeamDeps {
   models: ModelSource;
   /** The connection a definition names, found as the lead's is: the model layer's choice, and the name the trace gives it. */
   connection(definition: AgentDefinition): Promise<{ choice: UserChoice; label: string }>;
+  /** Where an agent of that definition goes on once a call of its was refused under its provider's policy and its retries are spent (`calls.refusalFallback`). None: such a call ends its work. */
+  fallback?(definition: AgentDefinition): RunnerOptions["fallback"];
   /** The tools an agent whose definition lists `names` holds: the turn's registry, which holds these three tools too. */
   hold(names: readonly string[]): Held;
   /** Tools a sub-agent's definition lists that nobody registered: the turn says so, once in its session. */
@@ -269,6 +271,8 @@ interface Origin {
   talk?: true;
   /** The loop its work runs on, where it is given one (a job's first agent on its seat, a talk's on its thread's); else a seat's child, or none. */
   loop?: LoopMaker;
+  /** Where a run that goes on with an earlier one at the owner's press puts it (`JobResumeOptions`): another connection, model or effort than its definition gives. */
+  on?: { connection?: string; model?: string; effort?: Effort };
 }
 
 /** A start as the team makes it: a `delegate` call, or a piece of a `task` call with what every piece is told and the notes file they share, or a reader's, with the texts it is handed as they are. */
@@ -595,7 +599,8 @@ export class Team implements TeamWork {
       ).finally(back),
     );
     const answered = await this.#receipts(ended, ctx, folder, loaded, alone);
-    d.batches?.settled(ctx.callId);
+    // A call the work's stop cut off is not answered: its batches stay kept, for a run that goes on with the work.
+    if (!ctx.signal.aborted) d.batches?.settled(ctx.callId);
     return answered;
   }
 
@@ -739,9 +744,9 @@ export class Team implements TeamWork {
    * is carried on or resumed; `loop`, the loop it runs on where it has one (its job's on a seat).
    * Gives it ready to start, or the answer that says why none can be made.
    */
-  async first(call: DelegateCall, by: AgentRef | undefined, parent: ParentCall | undefined, session: string, loop?: LoopMaker): Promise<FirstAgent | LoopToolResult> {
+  async first(call: DelegateCall, by: AgentRef | undefined, parent: ParentCall | undefined, session: string, loop?: LoopMaker, on?: Origin["on"]): Promise<FirstAgent | LoopToolResult> {
     const hands = by === undefined ? undefined : await this.#hands(by);
-    const made = await this.#make(call, { ...(by !== undefined ? { agent: by.id } : {}), ...(parent !== undefined ? { parent } : {}), session, operation: "job", purpose: call.for ?? call.agent, ...(hands !== undefined ? { hands } : {}), ...(loop !== undefined ? { loop } : {}) }, await this.#load());
+    const made = await this.#make(call, { ...(by !== undefined ? { agent: by.id } : {}), ...(parent !== undefined ? { parent } : {}), session, operation: "job", purpose: call.for ?? call.agent, ...(hands !== undefined ? { hands } : {}), ...(loop !== undefined ? { loop } : {}), ...(on !== undefined ? { on } : {}) }, await this.#load());
     if (!("runner" in made)) return made;
     this.#d.gauge?.(made.ref, made.limits);
     this.#d.session?.(made.ref, "job", parent);
@@ -767,10 +772,11 @@ export class Team implements TeamWork {
     const d = this.#d;
     const definition = await d.guidance.definition(call.agent);
     if (definition === undefined) return answer(loaded.words("no_agent", { agent: call.agent }), true);
-    const connection = await d.connection(definition);
+    const on = origin.on;
+    const connection = await d.connection(on?.connection !== undefined ? { ...definition, model: on.connection } : definition);
     let model: AgentModel;
     try {
-      model = await d.models.agentModel(connection.choice);
+      model = await d.models.agentModel({ ...connection.choice, ...(on?.model !== undefined ? { model: on.model } : {}), ...(on?.effort !== undefined ? { effort: on.effort } : {}) });
     } catch (error) {
       // The model layer's words are for whoever runs the host, not for a model.
       d.env.log.warn("A sub-agent has no model to run on.", { agent: definition.name, error: error instanceof Error ? error.message : String(error) });
@@ -809,6 +815,7 @@ export class Team implements TeamWork {
     const brief = frame?.render({ ...fields, ...(ref.job !== undefined ? { job: true } : {}), task: call.brief, attachments, ...briefFields(call) }).text ?? joined([call.shared ?? "", call.brief, ...attachments.map((block) => block.text)]);
     const rules = d.rules();
     const keep = d.keep?.(ref);
+    const fallback = d.fallback?.(definition);
     const questions = d.questions?.();
     const session = origin.session ?? d.ids();
     // Its brief and what it was given go with each of its requests from pi's request hook, after its opening block (§10.2).
@@ -838,6 +845,7 @@ export class Team implements TeamWork {
       ...(questions !== undefined ? { questions } : {}),
       gate: d.gate(ref, origin.parent, tools),
       ...(keep !== undefined ? { keep } : {}),
+      ...(fallback !== undefined ? { fallback } : {}),
       ...(d.atRunEnd !== undefined ? { atRunEnd: () => d.atRunEnd?.(ref, origin.parent) ?? Promise.resolve(undefined) } : {}),
       // A run that goes on past an edit (a job's agent; one continued) is told what of its block no
       // longer stands, against its block made again from the files as they stand (R-128).

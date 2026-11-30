@@ -137,7 +137,9 @@ words say after "`~`:".
 | `calls.retryOn.timeout` | true or false | true | shipped, global | **Retry when a call times out.** A call that timed out, or whose answer went silent for longer than a silent answer may, is made again. |
 | `calls.retryOn.overloaded` | true or false | true | shipped, global | **Retry when the provider is busy.** A call the provider turned away as overloaded or asked to slow down is made again. |
 | `calls.retryOn.server` | true or false | true | shipped, global | **Retry when the provider's server fails.** A call that met a fault of the provider's server is made again. |
-| `calls.retryOn.other` | true or false | true | shipped, global | **Retry on any other failure.** A call that failed in a way none of the kinds above names is made again. No credit, a key refused, a request the provider calls invalid or too long, and a call never sent are never made again. |
+| `calls.retryOn.other` | true or false | true | shipped, global | **Retry on any other failure.** A call that failed in a way none of the kinds above names is made again. No credit, a key refused, a request the provider calls invalid or too long, and a call never sent are never made again; a request the provider refused under its own policy is made again as the retries of a refused call say. |
+| `calls.refusalRetries` | whole ≥ 0 | 1 | shipped, global | **Retries of a refused call.** Times a call whose request the provider refused under its own policy is made again as it is, whatever the other retry settings say; each try counts as a call against every limit. Then the run goes on on the connection for refused calls, where one is named, or ends on the refusal. |
+| `calls.refusalFallback` | text | none: the run ends on the refusal | shipped, global | **Connection for refused calls.** The connection, by its name or id, a call is made on once the provider refused its request under its own policy and its retries are spent; the rest of that agent's run goes on there, with that connection's own model, and the thinking the first model wrote is not sent to it. None: the run ends on the refusal. |
 | `calls.cacheRetention` | none \\| short \\| long \\| auto | auto | shipped, global | **Prompt cache retention.** How long a provider is asked to keep a prompt in its cache: none, short, long or auto. Auto asks the long lifetime of the front that turns share while the chat is in play (its last two turns began within that lifetime of each other) and the short one otherwise, and the short one of what changes each turn; on an API that takes one lifetime for the whole request, the long one while the chat is in play. |
 | `calls.cacheFront` | true or false | true | shipped, global | **Cache mark at the shared front.** A turn's request carries a cache mark at the end of what it shares with the request the session's previous turn sent, so that the next turn reads that front from the provider's cache and does not write it again. On the APIs that take such marks. |
 | `calls.cacheWarm` | true or false | true | shipped, global | **Warm read before the cache lapses.** An agent's request is read once more, asked for one token, when its call has run, or it has waited on others, to within the margin of the cache's lifetime: its next call then still reads the cache. The read is traced and counted as its own operation, warm. |
@@ -239,6 +241,7 @@ words say after "`~`:".
 | Key | Takes | Default | Levels | What it is |
 |---|---|---|---|---|
 | `trace.requests` | first \\| all \\| none | first | all | **Requests kept.** Which model calls have what they were sent kept in the turn's folder: each agent's first, all of them, or none. |
+| `trace.keepRefused` | true or false | true | all | **Refused requests kept.** A request the provider refused under its own policy is kept whole in the turn's folder, beside the requests kept, under a name that says which call of which agent it was: its messages as sent, thinking and tool calls among them, and its tools as declared. The trace's record of the refusal names the file. |
 
 ## `live`
 
@@ -288,6 +291,16 @@ Where a host gives a place for each root session's database (`Environment.durabl
 | `durable.progressMs` | whole ≥ 0 | 100 | shipped, global | **Pace of what is stored as it comes.** Milliseconds between two stored pieces of an answer being written, or of a tool's output, as they come. |
 | `durable.persistWithinMs` | whole ≥ 0 | 1000 | shipped, global | **Longest an answer waits to be stored.** Milliseconds a piece of an answer being written may wait in memory before it is stored: about this much of an answer is what a crash may lose. |
 | `durable.pageBytes` | whole from 512 to 65536 | 1024 | shipped, global | **Page size of a new session's database.** Bytes in each page of a session's database, set when the database is made; one made before keeps its own. A smaller page keeps a database that holds little small: every job has one of its own. SQLite takes a power of two from 512 to 65536. |
+
+## `resume`
+
+Going on with a turn whose run ended unfinished (`harness.resumable`, `TurnRequest.resume`): from where it stood, nothing it finished done again.
+
+| Key | Takes | Default | Levels | What it is |
+|---|---|---|---|---|
+| `resume.turns` | yes or no | yes | all | **Turns can be gone on with.** A turn's run that ended without finishing (its model call failed after its tries, it was stopped, it reached one of the turn's limits, or a restart cut it off) is kept so that it can be gone on with from where it stood, on your press: nothing it finished is done again. Off: such a turn can only be played again. |
+| `resume.keepHours` | whole ≥ 1, or `~` | none | all | **Keep a turn to go on with for.** Hours a turn's run that ended unfinished can still be gone on with. Without it, until the session's next run, or until the turn is swiped away or deleted. Letting it go deletes nothing. `~`: until the session's next run, or the turn leaves the path. |
+| `resume.fromRebuilt` | yes or no | yes | all | **Go on without the thinking.** Where no session database holds a run's work, it can still be gone on with from the session file: its calls, their answers and its text as they were, its thinking lost. Off: such a run can only be played again. |
 
 ## `talk`
 

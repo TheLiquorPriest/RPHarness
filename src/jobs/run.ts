@@ -8,13 +8,13 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { AGENT_TOOLS, agentDrop, agentMessage, askAuthor, delegate, task, Team } from "../agents";
 import type { DelegateCall } from "../agents/tools";
-import type { AgentRef, Environment, JobLimits, JobWrite, JsonValue, LimitHit, ModelsApi, RunScope, ToolCtx, Usage } from "../contract";
+import type { AgentRef, Environment, JobLimits, JobResumeOptions, JobWrite, JsonValue, LimitHit, ModelsApi, RunScope, ToolCtx, Usage } from "../contract";
 import { createFacts, loadGuidance, type PartFields } from "../files";
 import type { RuleMemory } from "../files/api";
 import { AgentRuns } from "../harness/agent-run";
 import { Judges } from "../harness/judge";
 import type { LiveHub } from "../harness/live";
-import { connectionOf, lines, runnerTexts, runnerTextsOf, template } from "../harness/means";
+import { connectionOf, lines, refusalFallback, runnerTexts, runnerTextsOf, template } from "../harness/means";
 import { ABSENT_TOOLS, unheldTools } from "../harness/own";
 import { agentLimits, callTerms, interruptFor, readSettings, type Settings } from "../harness/settings";
 import type { DaySpend, UsageBook } from "../harness/usage";
@@ -24,6 +24,7 @@ import { agentJson, hookSettings, Hooks, scopeJson } from "../external/hooks";
 import { joined } from "../agents/attachments";
 import { type HeldFile, MIB, type SessionBook, sessionScope } from "../sessions/book";
 import { keptWork } from "../sessions/work";
+import { answerUnanswered, cutAt, holdsCutOff, writesIn } from "../harness/resume";
 import { userMessage } from "../harness/prompt";
 import { type AgentOutcome, type AgentRunner, Budget, emptyUsage, leftFact, type LoopMaker, type LoopTool, type LoopToolResult, type ParentCall, type RunnerTexts, RunTrace, type Work } from "../loop";
 import type { ModelSource } from "../model/source";
@@ -62,6 +63,12 @@ export interface JobCore {
   seats?: Seats;
 }
 
+/** A job the owner went on with after it failed, was cancelled or was cut off by a restart (`JobsApi.resume`): what cut it off, and his options. */
+export interface JobResume {
+  cause: "failed" | "cancelled" | "restart";
+  options: JobResumeOptions;
+}
+
 /** What a job is asked: its run's id, where it runs, its definition and brief as `delegate` takes them, and who started it with which call. */
 export interface JobAsk {
   id: string;
@@ -80,9 +87,13 @@ export interface JobAsk {
    * A job that goes on (§13.5): carried on with more after it stopped at one of its limits, or
    * resumed after a restart cut it off. Its agent starts from its own work as its session kept it,
    * then `line` (`.prompts/jobs.md`'s words); its limits count on from what it had spent (`used`),
-   * with what the owner gave it beyond them (`more`) added to each.
+   * with what the owner gave it beyond them (`more`) added to each. `resume`: the owner went on with
+   * it after it failed, was cancelled or was cut off by a restart, as `options` say: its agent starts
+   * from its earlier work as its own conversation holds it where it ran on a seat (else as its
+   * session kept it, without its thinking), cut back to a point where they name one, then the line
+   * `resumed_after`; its first agent runs on the connection, model and effort they name.
    */
-  goOn?: { used: Usage; more?: JobLimits; line?: string };
+  goOn?: { used: Usage; more?: JobLimits; line?: string; resume?: JobResume };
   /**
    * A run of a talk, not of a job (§13.4, build 2): its thread `scope.session`, with the agent
    * `call.agent` names. Its agent has no brief; it works on `loop`, its thread's conversation, which
@@ -298,6 +309,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     ids: () => core.ids(),
     models: core.models,
     connection: (definition) => connectionOf(core.connections, scope, definition, env.log, settings),
+    fallback: (definition) => refusalFallback(settings.model.refusalFallback, definition, (named) => connectionOf(core.connections, scope, named, env.log, settings), core.models),
     hold: (names) => registry?.hold(names) ?? { tools: [], missing: [...names] },
     // A name no registration knows is warned, as a misspelt one; one the host gives other kinds of run (`ToolsPort.known`), or RPH a turn, is no fault, logged at debug.
     unregistered: (name, tools) =>
@@ -410,7 +422,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
   // Where the host gives each root session a database, the job's run is a task of its own session's (build 2), its first agent's work stored as it goes; a database that cannot be opened leaves it in memory. A talk's run works on its thread's conversation, which it is given.
   if (ask.talk === undefined && core.seats !== undefined && env.durable !== undefined) {
     const owner = { user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session };
-    seated = await seatJob(core.seats, env.durable, owner, settings.durable, ask.id, env.log, ask.resume).catch((error: unknown) => {
+    seated = await seatJob(core.seats, env.durable, owner, settings.durable, ask.id, env.log, ask.resume, ask.goOn?.resume !== undefined).catch((error: unknown) => {
       env.log.error("The job's database could not be opened; its agents run in memory.", { job: ask.id, error: error instanceof Error ? error.message : String(error) });
       return undefined;
     });
@@ -419,7 +431,8 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
   let connection: { id: string | null; name: string | null };
   try {
     // Its agent's own session is the job's: its work is kept there, and a job that goes on reads it back. A talk's agent's is its thread.
-    made = ask.talk !== undefined ? await team.talker(ask.call.agent, scope.session, ask.talk.loop) : await team.first(call, ask.by, ask.parent, scope.session, seated?.loop);
+    const on = ask.goOn?.resume?.options;
+    made = ask.talk !== undefined ? await team.talker(ask.call.agent, scope.session, ask.talk.loop) : await team.first(call, ask.by, ask.parent, scope.session, seated?.loop, on !== undefined && (on.connection !== undefined || on.model !== undefined || on.effort !== undefined) ? { ...(on.connection !== undefined ? { connection: on.connection } : {}), ...(on.model !== undefined ? { model: on.model } : {}), ...(on.effort !== undefined ? { effort: on.effort } : {}) } : undefined);
     if (!("runner" in made)) {
       await seated?.end();
       return made;
@@ -521,16 +534,38 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
       const resumed = seated?.resumed === true;
       let messages: AgentMessage[] = [];
       if (ask.goOn !== undefined && !resumed) {
-        try {
-          messages = await core.book.with(sessionScope(scope, scope.session), (file) => keptWork(file.log, scope.turn ?? ask.id, first.model, (tool) => texts.unfinished?.({ tool })));
-        } catch (error) {
-          env.log.warn("A job's own session could not be read back; it goes on from its brief.", { job: ask.id, error: error instanceof Error ? error.message : String(error) });
+        const going = ask.goOn.resume;
+        const unfinished = (tool: string): string | undefined => texts.unfinished?.({ tool });
+        // Gone on with at the owner's press, on a seat: its earlier work as its own conversation held it, thinking and all.
+        const whole = going !== undefined && seated?.earlier !== undefined;
+        if (whole && seated?.earlier !== undefined) messages = [...seated.earlier];
+        else {
+          try {
+            messages = await core.book.with(sessionScope(scope, scope.session), (file) => keptWork(file.log, scope.turn ?? ask.id, first.model, unfinished));
+          } catch (error) {
+            env.log.warn("A job's own session could not be read back; it goes on from its brief.", { job: ask.id, error: error instanceof Error ? error.message : String(error) });
+          }
         }
-        if (ask.goOn.line !== undefined) messages.push(userMessage(ask.goOn.line.trimEnd(), env.clock.now()));
+        if (going !== undefined) {
+          const { options } = going;
+          let back: { call: number; writes: number } | undefined;
+          const cut = options.from === undefined ? undefined : cutAt(messages, options.from);
+          if (cut !== undefined && options.from !== undefined) {
+            const writing = new Set((registry?.all() ?? []).flatMap((tool) => (tool.tier === "write" ? [tool.name] : [])));
+            messages = cut.kept;
+            back = { call: options.from, writes: writesIn(cut.dropped, (tool) => writing.has(tool)) };
+          }
+          messages = answerUnanswered(messages);
+          const cutOff = holdsCutOff(messages, unfinished);
+          const changed = options.connection !== undefined || options.model !== undefined || options.effort !== undefined ? { connection: options.connection ?? connection.name ?? "default", ...(options.model !== undefined ? { model: options.model } : {}), ...(options.effort !== undefined ? { effort: options.effort } : {}) } : undefined;
+          const line = lines(await guidance.part("jobs"))?.line("resumed_after", { is: { [going.cause]: true }, ...(changed !== undefined ? { changed } : {}), ...(back !== undefined ? { back } : {}), ...(cutOff ? { cutOff: true } : {}), ...(whole ? {} : { lossy: true }) });
+          if (line !== undefined && line.trim() !== "") messages.push(userMessage(line.trimEnd(), env.clock.now()));
+          trace.event(ref, ask.parent, { kind: "resumed", run: "job", agents: [ref.id], after: going.cause, ...(changed !== undefined ? { changed } : {}), ...(back !== undefined ? { back } : {}), ...(whole ? {} : { whole: false as const }) });
+        } else if (ask.goOn.line !== undefined) messages.push(userMessage(ask.goOn.line.trimEnd(), env.clock.now()));
       }
       seated?.begin();
       if (resumed) trace.event(ref, ask.parent, { kind: "resumed", run: "job", agents: [ref.id], after: "restart" });
-      const work = runner.start(resumed ? { resume: true } : { messages }, { ...(ask.parent !== undefined ? { parent: ask.parent } : {}), given: first.given, sent: first.sent });
+      const work = runner.start(resumed ? { resume: true } : { messages }, { ...(ask.parent !== undefined ? { parent: ask.parent } : {}), given: first.given, sent: first.sent, ...(ask.goOn?.resume !== undefined ? { resumed: true } : {}) });
       const entry = { runner, work };
       working.add(entry);
       signal.addEventListener("abort", stop, { once: true });

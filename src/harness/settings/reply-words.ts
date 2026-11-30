@@ -6,6 +6,7 @@ export const REPLY_WORDS = {
   "reply.streamAnyway": { name: "Two-step connections that stream", about: "Two-step connections whose replies are shown as they are written, not when their message ends." },
   "reply.heldSentences": { name: "Sentences held back", about: "Sentences the reply is held back by while a rule that interrupts covers it, or while the writer of a live reply holds a tool, so a line it writes before calling one does not reach the chat." },
   "reply.tailSentences": { name: "Sentences shown again", about: "Sentences of what was already shown that go with the line an agent goes on under after a rule stopped it." },
+  "reply.partsJoin": { name: "Blank lines between parts", about: "Blank lines between two parts of a reply written a part at a time, when its draft is sent as one reply or handed to an agent whole (reply:*); 0 puts each part on the line after the last." },
   "reply.leadSampling": { name: "The lead's sampling", about: "Whether the lead samples as its own model does, or as the chat's preset says." },
   "progress.show": { name: "Progress lines", about: "All the progress lines in the chat's thinking block, or the least: only the line that keeps a silent turn alive." },
   "progress.silenceSeconds": { name: "Silence before a progress line", about: "Seconds of nothing shown before a progress line goes to the chat's thinking block.", above: "Lumiverse ends a generation that has shown nothing for ten minutes: past nine, a silent turn may be cut off before its progress line comes." },

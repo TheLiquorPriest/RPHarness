@@ -333,6 +333,14 @@ export type TraceEvent =
   /** The reply was released (§10.7). */
   | { kind: "released"; release: Release }
   /**
+   * A part of the turn's reply draft changed (RPH 1.2.1.3.05): `part`, its name, at its place
+   * `order` (from 1); `written` by the writer for the first time, `rewritten` by it in its place, or
+   * `edited` by `reply_edit`. `by` wrote or changed it, under the call `callId` (`write_reply`, the
+   * `agent_message` whose stretch wrote it, or `reply_edit`). `length`: the part's length after, in
+   * UTF-16 code units. `file`: the file of the turn's folder that holds it whole, in the agents' view.
+   */
+  | { kind: "reply_part"; part: string; order: number; op: "written" | "rewritten" | "edited"; by: AgentRef; callId: string; length: number; file?: string }
+  /**
    * The turn went quiet and the chat's progress file has no line to send (§10.7, READINGS R-124):
    * nothing keeps it alive, so its limit on wall time was held at `time` milliseconds, under the ten
    * minutes after which the chat application ends a generation that shows nothing. Once in a turn.

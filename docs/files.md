@@ -106,7 +106,7 @@ You are the lead of this roleplay ...
 | `starts` | The profiles its agent may start, by their definitions' names (`starts: [character]`): a start of another, by `delegate`, a piece of `task` or `job_start`, is answered with why. Left out, it may start any. |
 | `limits` | Its own limits: `calls`, `tokensIn`, `tokensOut`, `time` (s), `callTokensIn`, `callTokensOut`, `callTime` (s), `toolRounds`, `toolsPerAnswer`, `toolsAtOnce`, `messages`. Each setting `agents.<definition>.limits.<limit>` stands over the header's, `~` lifting it; the settings for `time` and `callTime` are `seconds` and `callSeconds` ([settings](settings.md)). |
 | `skills` | How each skill stands before its agents, by the skill's name, `"*"` (in quotes: YAML reads a bare `*` as something else) for every skill it does not name: `skills: { "*": listed, combat: always, sandbox: off, verse: when }` ([Skills](#skills-skillsnameskillmd)). Left out, every skill is listed. |
-| `writer` | The definition `write_reply` hands the prose to. The writer is an agent like the others: it holds the tools its own `tools:` lists, `skill_load` among them, and its opening lists its skills as `skills:` says, so it may load a skill and read before it writes. Its reply is the text of its message that calls no tool. Live, the reply streams as it is written; a message that begins a tool call is working text from there, and what it held back of that message (`reply.heldSentences`) is dropped, so a line it writes before a call does not reach the chat. |
+| `writer` | The definition `write_reply` hands the prose to. The writer is an agent like the others: it holds the tools its own `tools:` lists, `skill_load` among them, and its opening lists its skills as `skills:` says, so it may load a skill and read before it writes. Its reply, or the part of it a call asks for, is the text of its message that calls no tool. Live, the reply streams as it is written; a message that begins a tool call is working text from there, and what it held back of that message (`reply.heldSentences`) is dropped, so a line it writes before a call does not reach the chat. One writer serves a turn ([The reply draft](#the-reply-draft)). |
 
 The body is a template ([Templates](#templates)); a sub-agent's may name `{{agent}}`, `{{definition}}`
 and `{{plays}}`. A body that names `{{plays}}` or `{{agent}}` gives each instance an opening of its
@@ -116,7 +116,8 @@ a body need not.
 Names `given:`, `purposes:` and `opening:` take: `prompt:<name>` (`prompt:*` the whole prompt;
 `prompt:history[-30:]`; `prompt:lore[e-112]`; `prompt:message[3]`; a slice by its marker),
 `session:carry` (what the session carries from earlier turns), `briefing`, `file:<path>`,
-`chat:history[scene]`, `chat:history[-30:]`, `chat:history[#120..#179]`, `lore:<id>`. Any other
+`chat:history[scene]`, `chat:history[-30:]`, `chat:history[#120..#179]`, `lore:<id>`, `reply:<part>` and
+`reply:*` (a part of the turn's reply draft, and the whole draft, as they stand). Any other
 name is a view the host offers. `prompt:kind(lore)`, handed to an agent of a turn, holds the entries
 the lead keeps whole in its window and, for each it let go, its line (`.prompts/prompt-map.md`,
 `entry_line`: its size and the `lore_read` call that reads it whole). An entry the lead's window found
@@ -196,7 +197,9 @@ opening block and its tools, which always stay. Each thing in it has a name: `pr
 of the prompt, `lore:<id>` an entry that activated where its text stands in the prompt,
 `briefing:<block>` each of the host's blocks of the briefing (`briefing:rest` what is left of it),
 `given:<name>` an item given by name, `carry` what the session carries, `call:<id>` the result of one
-of its calls, and `work:<id>..<id>` a stretch of its own work from one call to the results of another.
+of its calls, and `work:<id>..<id>` a stretch of its own work from one call to the results of another;
+`reply:<part>` is the newest of its calls' answers that holds a part of the reply draft whole
+([The reply draft](#the-reply-draft)).
 `window` with nothing asked lists them, each with its size in tokens, its age in calls and where it
 stands. A thing let go is one line in its place (`.prompts/window.md`, `line`; with the agent's note,
 `note_line`); a lore entry's line also names the `lore_read` call that reads it whole and the line the
@@ -217,6 +220,45 @@ it as it was: let go still, a handoff it made in place of its work up to the cal
 what came after standing as it stood, and a thing it brought back after the work where it came back.
 A rule reads the agent's window by the facts `window.tokens` (its whole next request) and
 `window.resultTokens` (the results of its calls in it).
+
+### The reply draft
+
+One writer serves a turn. The first `write_reply` makes it, from the definition the caller's `writer:`
+names; every later call goes on with it, and it still holds what it wrote. Its session's cache is let
+go when it ends: at the reply, as any sub-agent not kept, or at the turn's end. `part` names the part a
+call writes (letters, digits, `-` and `_`); the writer's text is kept in the turn's reply draft under
+it, in the order each part was first asked for, and in the turn's folder as
+`output/draft/<nn>-<part>.md` (`nn` its place, from `01`). A part asked for again is written in its
+place. A reply written in one piece is one part, named `reply`. The answer gives the part's name, its
+place, its file, the writer's handle and the part's text (`tool-notices.md`, `part_written`). `attach`
+takes what `delegate` takes; each item is a `given:<name>` thing of the writer's window, which it can
+let go, and one handed before with the same text is not handed again. What the writer is sent around
+the brief is laid out by `.prompts/reply-part.md`: the draft as it stands for a writer made anew (a
+turn gone on with), what was changed in the draft since it last saw it, and the part. `reply_edit`
+mends a part in place, a passage (`old`, `new`, `all`) or the whole (`text`), and answers short
+(`part_edited`, `part_replaced`): the change where it stands, the part's size and its file, never the
+part. `reply_release` with nothing asked sends the parts in their order, `reply.partsJoin` blank lines
+between each two ([settings](settings.md)). `live` writes a whole reply on the same writer, and the
+draft is not sent.
+
+In a turn in which no `write_reply` named a part, every stretch of the writer, `agent_message` among
+them, makes its text the reply's one part, as the writer's last draft was before parts, so a user's
+own guidance written for that goes on working. Once a call has named a part, a message to the writer
+is a talk and writes no part, but the stretch that answers the writer's own question writes the part
+that question left owed. A message to the writer is shown, before its own text, what was changed in
+the draft since the writer last saw it.
+
+`reply:<part>` and `reply:*` (the whole draft, as `reply_release` would send it) are names `attach`
+takes on `delegate`, `task` and `write_reply`; they give the draft as it stands. In the caller's
+window the newest answer that holds a part whole (a `write_reply`, or a `reply_edit` that gave
+`text`, whose own call holds it) goes by `reply:<part>`, and the list says how many changes
+`reply_edit` made to the part since; an older one is an earlier whole text. The trace tells each
+change of a part (`reply_part`), and a draft released names its parts (`Release.parts`). The fact
+`reply.parts` counts the draft's parts and names them. A turn gone on with reads the parts its folder
+holds back into its draft.
+
+A writer's own `limits:` count per stretch of its work, as a continued sub-agent's do, and the turn's
+limits count over all of them: each part a writer is asked for has its own.
 
 ## Instruction files (`<NAME>.md`)
 

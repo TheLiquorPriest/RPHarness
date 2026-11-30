@@ -6,7 +6,7 @@ import type { Guidance } from "../files/api";
 import { JOB_START, jobStart, type JobsWork } from "../jobs/tool";
 import { JOB_SEARCHED, jobTools } from "../jobs/tools";
 import { PROMPT_TOOLS, promptMapWrite, promptTool, type SceneMap, type TurnPrompt } from "../prompt";
-import { fileFind, fileRead, type FileToolsDeps, fileWrite, type OwnTool, replyRelease, type ReplyWork, todo, type TodoDeps, TodoLists, type ToolText, toolTextOf, type Words, writeReply } from "../tools";
+import { fileFind, fileRead, type FileToolsDeps, fileWrite, type OwnTool, replyEdit, replyRelease, type ReplyWork, todo, type TodoDeps, TodoLists, type ToolText, toolTextOf, type Words, writeReply } from "../tools";
 import { BASE_TOOLS, baseTools } from "../tools/base";
 import type { BaseToolsDeps } from "../tools/base/deps";
 import { SEARCH_TOOLS, searchTools, type ToolReach } from "../tools/search";
@@ -16,7 +16,7 @@ import type { Settings } from "./settings";
 import type { Windows } from "./window";
 
 /** RPH's own tools a turn's agents may hold: the sub-agents', the base tools, tool search, `job_start`, the job tools behind the search, the prompt map's and the window among them. */
-export const OWN_TOOLS = ["file_read", "file_find", "file_write", "todo", "write_reply", "reply_release", ...AGENT_TOOLS, ...BASE_TOOLS, ...SEARCH_TOOLS, JOB_START, ...JOB_SEARCHED, ...PROMPT_TOOLS, WINDOW] as const;
+export const OWN_TOOLS = ["file_read", "file_find", "file_write", "todo", "write_reply", "reply_edit", "reply_release", ...AGENT_TOOLS, ...BASE_TOOLS, ...SEARCH_TOOLS, JOB_START, ...JOB_SEARCHED, ...PROMPT_TOOLS, WINDOW] as const;
 
 /**
  * Of the tools an agent's definition lists that its run does not hold, those no registration knows
@@ -97,6 +97,7 @@ export function ownTools(d: OwnToolsDeps): OwnTool[] {
     fileWrite(fileDeps),
     todo({ lists: d.todos, words: d.words, text: texts.get("todo"), changed: d.todoChanged }),
     writeReply(d.reply, texts.get("write_reply")),
+    replyEdit(d.reply, texts.get("reply_edit")),
     replyRelease(d.reply, texts.get("reply_release")),
     delegate(d.team, texts.get("delegate")),
     task(d.team, texts.get("task")),
@@ -146,7 +147,7 @@ export function listedTools(env: Environment, guidance: Guidance, texts: Readonl
     todos: new TodoLists(),
     todoChanged: () => undefined,
     written: async () => undefined,
-    reply: { write: never, release: never },
+    reply: { write: never, edit: never, release: never },
     team: { delegate: never, task: never, preview: never, ask: never, message: never, drop: never },
     jobs,
     ids: never,

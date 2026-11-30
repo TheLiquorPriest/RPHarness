@@ -23,7 +23,9 @@ import { CACHE, type CacheDeps, cacheFiles, GUIDES_KEY, hostCached, keepCached, 
 import { createFacts, loadGuidance, type PartFields } from "../files";
 import type { AgentDefinition, Facts, Fields, Guidance, LinesPart, OwnFactValues, PromptPart, RuleRun, TemplatePart } from "../files/api";
 import { factFields, factsNamed } from "../files/facts";
-import { type AgentOutcome, type AgentRecord, AgentRunner, Budget, type Judged, type KeepRequest, leftFact, type LoopTool, type LoopToolResult, type ParentCall, type RunnerOptions, type RunnerTexts, RunTrace, type TextChannel, type Work } from "../loop";
+import { type AgentOutcome, type AgentRecord, AgentRunner, Budget, type Judged, type KeepRequest, leftFact, type LoopTool, type LoopToolResult, type ParentCall, type RunnerOptions, type RunnerTexts, RunTrace, type TextChannel, type Work, type WorkInput } from "../loop";
+import type { StreamRules } from "../loop/rules";
+import type { Window } from "../loop/window";
 import { promptTokens, tokensOf } from "../model/tokens";
 import { durationWords } from "../model/words";
 import type { AgentModel, ModelSource } from "../model/source";
@@ -31,11 +33,13 @@ import { heldSentences, KeepAlive, MessageReply, outsideTags, ReplyDesk, TagRepl
 import { SILENCE_MOST_MS } from "../reply/progress";
 import type { ReleaseCheck } from "../reply/release";
 import { SilentReply } from "../reply/silent";
+import { isPartName, type PartEdit, readDraft, ReplyDraft, WHOLE_PART } from "../reply/draft";
+import { SwitchedReply } from "../reply/switched";
 import { type HeldFile, MIB, type SessionBook, type SessionFile, type Unreadable } from "../sessions/book";
 import { type CarriedInput, carriedFields, compactionAt, compactionMaterial, materialFields, pathTurns, recordsTokens } from "../sessions/carry";
 import { Compactor, type EarlierTurns, saveBeforeCompaction } from "../sessions/compact";
 import { entryOf } from "../sessions/runs";
-import { answer, type OwnTool, Registry, TodoLists, type ToolText, toolTextOf, type Words } from "../tools";
+import { answer, type EditCall, type OwnTool, Registry, TodoLists, type ToolText, toolTextOf, type Words, type WriteCall } from "../tools";
 import { worded } from "../tools/registry";
 import { type PullSizes, tokensOf as tokensIn } from "../tools/pull";
 import { changedText, DELEGATION_PART, GIVEN_PART, leadOpening, openingOf, ownFolderOf, pinsOf } from "./opening";
@@ -56,7 +60,7 @@ import { type PointedFile, placed, sentMessages } from "./requests";
 import { keepMemory, keptOpening, memoryAt, type Opening, type Sessions, unsaid } from "./sessions";
 import { agentLimits, callTerms, DEFAULT_SETTINGS, interruptFor, readSettings, type Settings } from "./settings";
 import type { UsageBook } from "./usage";
-import { leadPlaced, type LoreText, windowed, Windows } from "./window";
+import { briefPlaced, leadPlaced, type LoreText, type Placed, windowed, Windows } from "./window";
 import type { HeldSeat, Seats } from "../durable/seats";
 import { SeatHeld } from "../durable/sqlite";
 
@@ -67,6 +71,62 @@ const BRIEFING_FILE = "briefing.md";
 
 /** The name a writer's definition gives the brief `write_reply` hands it (`given: [prompt:*, brief]`): its own block, placed as itself. */
 const WRITER_BRIEF = "brief";
+
+/** How a call of `write_reply` is laid out for the writer (`.prompts/reply-part.md`). */
+const REPLY_PART = "reply-part";
+
+/** The turn's one writer (RPH 1.2.1.3.05), made at the first `write_reply` and gone on with at every later one. */
+interface TurnWriter {
+  ref: AgentRef;
+  runner: AgentRunner;
+  /** Where its text goes: each stretch sets a part of the draft, which shows nothing, or the reply live. */
+  channel: SwitchedReply;
+  /** The rules on what it writes. */
+  stream: StreamRules;
+  /** Its own session with its model, let go when it ends. */
+  session: string;
+  window: Window | undefined;
+  /** How many tools it holds: a live reply is held back by `reply.heldSentences` while it holds any. */
+  tools: number;
+  /** How a call to it is laid out, as read when it was made. */
+  layout: TemplatePart | undefined;
+  /** Each item it was handed by name, with the text it was handed. */
+  handed: Map<string, string>;
+  /** Whether its definition names the brief among what it is given, for its start records. */
+  briefGiven: boolean;
+  /** The stretch under way, or the last, went live. */
+  live: boolean;
+}
+
+/** What was changed in the draft as `.prompts/reply-part.md` lays it out: each change, a passage and what replaced it or a part's whole new text, in the parts' order. */
+function changeFields(changed: readonly { part: string; edits: readonly PartEdit[] }[]): JsonObject[] {
+  return changed.flatMap(({ part, edits }) => edits.map((edit): JsonObject => ("text" in edit ? { part, whole: true, text: edit.text } : { part, old: edit.old, new: edit.new, ...(edit.all ? { all: true } : {}) })));
+}
+
+/**
+ * What the writer is sent for a call of `write_reply` (`.prompts/reply-part.md`): for a writer made
+ * anew, the draft as it stands, as what it has written; what was changed in it since the writer last
+ * saw it; the part, and whether it is written already; and the brief. Without the part, the brief as
+ * it is.
+ */
+function partBrief(layout: TemplatePart | undefined, fields: { brief: string; part?: string; again?: boolean; changed: readonly { part: string; edits: readonly PartEdit[] }[]; written: readonly { name: string; text: string }[] }): string {
+  if (layout === undefined) return fields.brief;
+  const edits = changeFields(fields.changed);
+  return layout
+    .render({
+      brief: fields.brief,
+      ...(fields.part !== undefined ? { part: fields.part, ...(fields.again === true ? { again: true } : {}) } : {}),
+      ...(edits.length > 0 ? { changed: true, edits } : {}),
+      ...(fields.written.length > 0 ? { draft: true, parts: fields.written.map(({ name, text }) => ({ name, text })) } : {}),
+    })
+    .text.trim();
+}
+
+/** What goes before a message `agent_message` sends the writer: what was changed in the draft since it last saw it, laid out by `.prompts/reply-part.md`; empty where nothing was. */
+function changesText(layout: TemplatePart | undefined, changed: readonly { part: string; edits: readonly PartEdit[] }[]): string {
+  const edits = changeFields(changed);
+  return layout === undefined || edits.length === 0 ? "" : layout.render({ brief: "", changed: true, edits }).text.trim();
+}
 
 /** What every turn of a harness shares. */
 export interface TurnCore {
@@ -194,7 +254,14 @@ export class Turn {
   #unreadable: Unreadable | undefined;
   /** Why the session's file could not be written when the lines held passed `sessions.maxUnwrittenMiB` and the turn was stopped, where they did. */
   #full: string | undefined;
-  #draft: { text: string; by: AgentRef } | undefined;
+  /** The turn's reply draft (RPH 1.2.1.3.05), once the turn's folder is known: what an earlier run of the turn left in that folder, read back. */
+  #draft: ReplyDraft | undefined;
+  /** The turn's one writer, once `write_reply` made it: every later call goes on with it. */
+  #writer: TurnWriter | undefined;
+  /** A `write_reply` of this turn named a part: from then on a message to the writer writes no part but the one its own question left owed. */
+  #parted = false;
+  /** The part a stretch of the writer's work left owed by ending on its question: the stretch that answers it writes that part. */
+  #owed: string | undefined;
   #released: { text: string; form: ReleaseForm } | undefined;
   /** The judging model of the `question:` rules, once the turn's rules are loaded. */
   #judges: Judges | undefined;
@@ -352,6 +419,8 @@ export class Turn {
     this.#c.book.heldMost = settings.sessions.unwrittenMost * MIB;
     this.#roleMark = roleMark(roleNote);
     this.#places = places;
+    // The reply draft, with what an earlier run of this turn left in its folder (a turn gone on with).
+    this.#draft = new ReplyDraft({ files: env.files, scope, turn: places.turn, log: env.log, track: (write) => void this.#tell(write) }, places.turn === undefined ? [] : await readDraft(env.files, scope, places.turn));
     const hooks = new Hooks({ hooks: () => guidance.hooks(), switches: env.switches, user: scope.user, settings: hookSettings(settings), trace: this.#trace, log: env.log });
     const windows = new Windows({ files: env.files, scope, places: async () => places, guidance, trace: this.#trace, weights: () => ({ cached: this.#settings.cachedWeight, write: this.#settings.cacheWriteWeight }), track: (write) => void this.#tell(write), log: env.log });
     this.#windows = windows;
@@ -496,6 +565,7 @@ export class Turn {
       atRunEnd: (agent, parent) => hooks.atRunEnd(scope, { agent, ...(parent !== undefined ? { parent } : {}) }),
       hooks,
       slice,
+      draft: (name) => this.#draftText(name),
       numbers: session.handles,
       end: (agent) => this.#agentRuns().end(agent),
       windows,
@@ -952,7 +1022,7 @@ export class Turn {
       todos: this.#todos,
       todoChanged: (agent, items) => this.#trace.event(agent, this.#parents.get(agent.id), { kind: "todo", items: [...items] }),
       written: (_scope, by, done) => this.#written(by, done.path),
-      reply: { write: (brief, live, ctx) => this.#write(brief, live, ctx), release: (path, ctx) => this.#releaseReply(path, ctx) },
+      reply: { write: (call, ctx) => this.#write(call, ctx), edit: (call, ctx) => this.#editPart(call, ctx), release: (path, ctx) => this.#releaseReply(path, ctx) },
       team,
       jobs: this.#c.jobs,
       ids: () => this.#c.ids(),
@@ -1058,6 +1128,7 @@ export class Turn {
       "reply.released": { count: this.#desk.released ? 1 : 0 },
       // What the request says (§10.7) less what was released: a fact for the rules, which changes nothing of how a run ends.
       "reply.owed": { count: this.#req.owesReply !== false && !this.#desk.released ? 1 : 0 },
+      "reply.parts": { count: this.#draft?.parts().length ?? 0, names: this.#draft?.parts().map((part) => part.name) ?? [] },
       "todo.open": { count: open.length, names: open.map((item) => item.text) },
       "prompt.notices": { count: this.#notices },
       "session.turns": { count: this.#sessionTurns },
@@ -1295,12 +1366,12 @@ export class Turn {
    * The reply went out: the sink is finished, the host and the trace are told at once, the reply is
    * kept in the turn's folder, and each question rule on the reply is put now, in every form (§5.4).
    */
-  #release(text: string, form: ReleaseForm, by: AgentRef, path?: string): void {
+  #release(text: string, form: ReleaseForm, by: AgentRef, path?: string, parts?: string[]): void {
     const { env } = this.#c;
     this.#desk.out();
     this.#released = { text, form };
     this.#keep?.sink.finish({ ...this.#budget.used });
-    const release: Release = { by, form, ...(path !== undefined ? { path } : {}), length: text.length };
+    const release: Release = { by, form, ...(path !== undefined ? { path } : {}), ...(parts !== undefined ? { parts } : {}), length: text.length };
     this.#trace.event(by, this.#parents.get(by.id), { kind: "released", release });
     this.#tell(env.events.released(this.scope, release));
     const turn = this.#places?.turn;
@@ -1340,44 +1411,171 @@ export class Turn {
     this.#trace.event(agent, this.#parents.get(agent.id), { kind: "rule_fired", firing: { ...judged.fired.firing, agent, action: "briefing" } });
   }
 
-  /** `write_reply`: the writer's one call (§10.6), on the prompt exactly as it was sent, with the preset's sampling and prefill, and the brief. */
-  async #write(brief: string, live: boolean, ctx: ToolCtx): Promise<LoopToolResult> {
+  /**
+   * `write_reply` (§10.6; RPH 1.2.1.3.05, the reply written a part at a time): the turn's one writer,
+   * made at the turn's first call on the prompt exactly as it was sent, with the preset's sampling and
+   * prefill, and gone on with at every later one, writes the reply or one part of it from the brief
+   * and what the call attaches. Its text is kept in the turn's reply draft under the part's name
+   * (`reply` for a reply in one piece) and comes back to the caller with the part's name; live, it
+   * goes out as it is written and no part is kept.
+   */
+  async #write(call: WriteCall, ctx: ToolCtx): Promise<LoopToolResult> {
     const { env } = this.#c;
-    const req = this.#req;
     const words = this.#words;
     if (this.#desk.taken) return answer(words("second_reply"), true);
+    if (call.part !== undefined && !isPartName(call.part)) return answer(words("part_name", { part: call.part }), true);
     const guidance = this.#guidance;
-    // Who writes is in the definitions (§10.6): the writer the caller's own definition names; code names none of its own.
-    const writer = guidance === undefined ? undefined : (await guidance.definition(ctx.agent.definition))?.writer;
-    const definition = writer === undefined || guidance === undefined ? undefined : await guidance.definition(writer);
-    if (writer === undefined || guidance === undefined || definition === undefined) {
-      // Why there is none, for the file's line to say: none is named, or the one named is missing, switched off or broken.
-      const left = writer === undefined || guidance === undefined ? undefined : (await guidance.stack(writer)).entries.find((entry) => entry.kind === "definition")?.left;
-      return answer(words("no_writer", { ...(writer !== undefined ? { writer } : {}), ...(left !== undefined ? { [left]: true } : {}) }), true);
+    const draft = this.#draft;
+    const part = call.part ?? WHOLE_PART;
+    // The turn's writer, where one was made and has not ended: a stretch of its work under way is not set going again.
+    const kept = this.#writer !== undefined && this.#team?.gone(this.#writer.ref.id) !== true ? this.#writer : undefined;
+    if (kept?.runner.working === true) return answer(words("writer_busy", { writer: kept.ref.definition }), true);
+    let ref: AgentRef;
+    let fresh: AgentDefinition | undefined;
+    if (kept !== undefined) ref = kept.ref;
+    else {
+      // Who writes is in the definitions (§10.6): the writer the caller's own definition names; code names none of its own.
+      const writer = guidance === undefined ? undefined : (await guidance.definition(ctx.agent.definition))?.writer;
+      const definition = writer === undefined || guidance === undefined ? undefined : await guidance.definition(writer);
+      if (writer === undefined || guidance === undefined || definition === undefined) {
+        // Why there is none, for the file's line to say: none is named, or the one named is missing, switched off or broken.
+        const left = writer === undefined || guidance === undefined ? undefined : (await guidance.stack(writer)).entries.find((entry) => entry.kind === "definition")?.left;
+        return answer(words("no_writer", { ...(writer !== undefined ? { writer } : {}), ...(left !== undefined ? { [left]: true } : {}) }), true);
+      }
+      ref = { id: this.#c.ids(), definition: writer, parent: ctx.agent.id };
+      fresh = definition;
     }
-    const ref: AgentRef = { id: this.#c.ids(), definition: writer, parent: ctx.agent.id };
-    // The writer's session is its own, as a sub-agent's is: never the lead's cached front or thread (§10.2, §11). It is let go each time its run ends.
+    // From the first call that names a part, a message to the writer writes no part but the one its own question left owed.
+    if (call.part !== undefined && !call.live) this.#parted = true;
+    const layout = kept?.layout ?? template(await guidance?.part(REPLY_PART));
+    const handed = kept?.handed ?? new Map<string, string>();
+    const attached = await this.#attached(ref, handed, call, ctx);
+    // What was changed in the draft since the writer last saw it; a writer made anew is given the draft as it stands, as what it has written.
+    const changed = draft?.seen() ?? [];
+    const written = kept === undefined ? (draft?.parts().map(({ name, text }) => ({ name, text })) ?? []) : [];
+    const brief = partBrief(layout, { brief: call.brief, ...(call.part !== undefined ? { part: call.part, again: draft?.part(part) !== undefined } : {}), changed: kept === undefined ? [] : changed, written });
+    const text = joined([brief, attached.text]);
+    const message = placed(userMessage(text, env.clock.now()), WRITER_BRIEF);
+    // Each item attached is a thing of the writer's window, which it can let go once its part stands.
+    const things = briefPlaced(message, attached.found);
+    const parent: ParentCall = { agent: ctx.agent.id, run: this.run, call: ctx.callId };
+    this.#parents.set(ref.id, parent);
+    let writer: TurnWriter;
+    let input: WorkInput;
+    const given: string[] = [];
+    const sent: SentItem[] = [];
+    if (kept === undefined && fresh !== undefined && guidance !== undefined) {
+      const made = await this.#makeWriter(ref, fresh, guidance, parent, { brief: message, things, attached: attached.found, layout, handed });
+      writer = made.writer;
+      input = { messages: made.messages };
+      given.push(...made.given);
+      sent.push(...made.sent);
+    } else if (kept !== undefined) {
+      writer = kept;
+      this.#team?.parented(ref.id, parent);
+      // The answer to its own question goes as that answer; anything else is a message of its own, whose items its window holds.
+      if (kept.runner.asking) input = { message: text };
+      else {
+        kept.window?.place(things.homes, things.things);
+        input = { messages: [message] };
+      }
+    } else throw new Error("write_reply found neither the turn's writer nor a definition to make one from.");
+    given.push(...attached.found.map((item) => item.name));
+    sent.push(...attached.sent);
+    if (writer.briefGiven) {
+      given.push(WRITER_BRIEF);
+      sent.push({ name: WRITER_BRIEF, tokens: tokensOf(call.brief, this.#settings.tokens.charsPerToken), from: "definition" });
+    }
+    const check = call.live ? await this.#releaseCheck(ref, "narrator-live") : undefined;
+    const shown = call.live
+      ? new MessageReply({
+          sink: this.#keep?.sink ?? this.#sink,
+          stream: true,
+          heldSentences: heldSentences(writer.stream, this.#settings.heldSentences, writer.tools > 0),
+          tailSentences: this.#settings.tailSentences,
+          claim: () => this.#desk.claim("narrator-live"),
+          onBegin: () => this.#say("writing"),
+          onReleased: (text) => this.#release(text, "narrator-live", ref),
+          ...(check !== undefined ? { beforeRelease: check } : {}),
+        })
+      : undefined;
+    // A part shows nothing, and the rules on the reply look at it as it is written all the same.
+    writer.channel.to = shown ?? new SilentReply();
+    writer.live = call.live;
+    if (!call.live) this.#say("writing");
+    if (kept === undefined) {
+      // The writer stands in the team as a sub-agent does: the user's limits hold for it and for what it
+      // starts, and its question comes back as this call's answer, for the agent that called to answer.
+      // Its session's cache is kept until it ends, so a later part does not pay for the prompt again.
+      const refused = await this.#team?.enlist(ref, writer.runner, parent, ctx, { session: writer.session, ended: (outcome, by) => this.#stretchEnded(writer, outcome, by), before: () => changesText(writer.layout, this.#draft?.seen() ?? []) });
+      if (refused !== undefined) return refused;
+      this.#writer = writer;
+    }
+    // A stop that came while the writer was being made fired before any listener was on it: from here
+    // on nothing is awaited until the writer's work is tracked and listening, so this is the last look.
+    if (ctx.signal.aborted || this.#stopped) return { content: [] };
+    this.#owed = undefined;
+    const work = writer.runner.start(input, { parent, given, sent });
+    const entry = { runner: writer.runner, work };
+    this.#working.add(entry);
+    const stop = (): void => work.stop();
+    ctx.signal.addEventListener("abort", stop, { once: true });
+    let outcome: AgentOutcome;
+    try {
+      outcome = await work.done;
+    } finally {
+      this.#working.delete(entry);
+      ctx.signal.removeEventListener("abort", stop);
+    }
+    if (outcome.status === "asked" && this.#team !== undefined) {
+      // The part waits for the answer: the stretch that answers the question writes it.
+      if (!call.live) this.#owed = part;
+      return this.#team.asked(ref, outcome);
+    }
+    // Why there is no reply is the file's to say, by how the writer's work ended; the error's own words are the model layer's or the provider's, for whoever runs the host.
+    if (outcome.error !== undefined && outcome.error !== "") env.log.warn("The writer's work ended in an error.", { writer: ref.definition, status: outcome.status, error: outcome.error });
+    const hit = outcome.limit;
+    const floor: JsonObject = hit?.floor !== undefined ? { floor: hit.floor, left: hit.max - hit.value } : {};
+    const failedWords = { writer: ref.definition, ...(outcome.status === "failed" || outcome.status === "limit" || outcome.status === "stopped" ? { [outcome.status]: true } : {}), ...(hit !== undefined ? { hit: { limit: hit.limit, is: { [hit.limit]: true }, per: hit.per, max: hit.max, value: hit.value, ...floor } } : {}) };
+    // Stopped by the least room for an answer, with the limit not passed: its own line says what was left, and that its call was not made for it.
+    const unwritten = outcome.status === "limit" && hit?.floor !== undefined ? "not_written_floor" : "not_written";
+    if (shown !== undefined) return shown.released ? { content: [{ type: "text", text: shown.shown }] } : answer(words(unwritten, failedWords), true);
+    if (outcome.status !== "done" || outcome.text.trim() === "") return answer(words(unwritten, failedWords), true);
+    const stood = this.#keepPart(part, outcome.text, ref, parent);
+    const head = words("part_written", { writer: ref.definition, agent: ref.id, part, order: stood.order, count: stood.count, ...(stood.file !== undefined ? { file: stood.file } : {}), ...(stood.again ? { again: true } : {}) });
+    return { content: [{ type: "text", text: joined([head ?? "", outcome.text, ...attached.reports]) }] };
+  }
+
+  /**
+   * The turn's writer, made as any agent is (§10.6): its tools as its definition words them, its
+   * opening block by the one builder, the prompt as it was sent, what its definition's `given:` names
+   * and the files pinned for it, then the brief, and the prefilled start at the very end; its window
+   * over the brief and the items attached to it, and its runner, whose channel each stretch sets.
+   * Its session is its own, as a sub-agent's is: never the lead's cached front or thread (§10.2, §11).
+   */
+  async #makeWriter(ref: AgentRef, definition: AgentDefinition, guidance: Guidance, parent: ParentCall, start: { brief: AgentMessage; things: Placed; attached: readonly NamedText[]; layout: TemplatePart | undefined; handed: Map<string, string> }): Promise<{ writer: TurnWriter; messages: AgentMessage[]; given: string[]; sent: SentItem[] }> {
+    const { env } = this.#c;
+    const req = this.#req;
+    const name = definition.name;
     const session = this.#c.ids();
     const held = this.#registry?.hold(definition.tools) ?? { tools: [], missing: [] };
     // Its tools as its definition words them.
-    const tools = await worded(held.tools, guidance.as(writer));
+    const tools = await worded(held.tools, guidance.as(name));
     // Its opening block is made as any agent's is, by the one builder (§10.6: an agent like the others), naming its own folder where its host gives it one.
     const own = await ownFolderOf(this.#env.files, this.scope, ref, tools);
-    const block = await openingOf({ guidance, agent: writer, definition, tools, isTool: (name) => this.#registry?.has(name) ?? false, skills: this.#settings.agents[writer]?.skills, fields: fieldsOf(ref), log: env.log, ...(own !== undefined ? { own } : {}) });
+    const block = await openingOf({ guidance, agent: name, definition, tools, isTool: (tool) => this.#registry?.has(tool) ?? false, skills: this.#settings.agents[name]?.skills, fields: fieldsOf(ref), log: env.log, ...(own !== undefined ? { own } : {}) });
     const connection = await this.#connection(definition);
     const model = await this.#c.models.agentModel(connection.choice);
-    const parent: ParentCall = { agent: ctx.agent.id, run: this.run, call: ctx.callId };
-    this.#parents.set(ref.id, parent);
     this.#c.usage.gauge(this.scope, this.run, ref.id, model.limits.contextWindow?.tokens ?? 0, model.limits.maxTokens?.tokens ?? 0);
     const at = env.clock.now();
     const messages: AgentMessage[] = [];
     // What it is handed, by name, as its start record names it: only what its request holds; and each with its size and who chose it.
-    const handed: string[] = [];
+    const given: string[] = [];
     const sent: SentItem[] = [];
     const ratio = this.#settings.tokens.charsPerToken;
     // The prompt's messages by their places in it, for each request's parts.
     const promptAt = new Map<AgentMessage, number>();
-    const givesPrompt = definition.given.some((given) => given.startsWith("prompt:*"));
+    const givesPrompt = definition.given.some((item) => item.startsWith("prompt:*"));
     const prefilled = givesPrompt && req.prefill !== undefined && req.prefill !== "";
     if (givesPrompt) {
       // A prefilled start is the prompt's last message; it is kept for the very end, where the writer goes on from it.
@@ -1388,56 +1586,39 @@ export class Turn {
       converted.messages.forEach((message, index) => promptAt.set(message, index));
       messages.push(...converted.messages.map((message) => placed(message, "prompt")));
       if (req.prompt.length > 0) {
-        const refs = definition.given.filter((given) => given.startsWith("prompt:*"));
-        handed.push(...refs);
+        const refs = definition.given.filter((item) => item.startsWith("prompt:*"));
+        given.push(...refs);
         const tokens = promptTokens(converted.messages, ratio) + (prefilled ? tokensOf(req.prefill ?? "", ratio) : 0);
-        sent.push(...refs.map((name) => ({ name, tokens, from: "definition" as const })));
+        sent.push(...refs.map((ref_) => ({ name: ref_, tokens, from: "definition" as const })));
       }
     }
     if (block.text !== "") messages.push(placed(systemMessage(block.text, at), "opening"));
     // Everything else its definition's `given:` names but its own blocks (the prompt, the brief), and
     // each file pinned for it, read whole now, as a sub-agent's run is handed them (R-174).
-    const wanted: Wanted[] = [...definition.given.filter((given) => !given.startsWith("prompt:*") && given !== WRITER_BRIEF).map((given) => ({ ref: given, from: "definition" as const })), ...(await pinsOf(guidance, writer, env.log))];
+    const wanted: Wanted[] = [...definition.given.filter((item) => !item.startsWith("prompt:*") && item !== WRITER_BRIEF).map((item) => ({ ref: item, from: "definition" as const })), ...(await pinsOf(guidance, name, env.log))];
     let givenFound: readonly NamedText[] = [];
     if (wanted.length > 0) {
-      const given = await this.#given(guidance, ref, wanted, promptSlice(async () => this.#prompt, guidance, this.#reading()));
-      if (given.text !== "") messages.push(placed(systemMessage(given.text, at), wanted.map((item) => item.ref).join(", ")));
-      handed.push(...given.handed);
-      givenFound = given.found;
-      sent.push(...sentOf(given.found, wanted, ratio));
+      const found = await this.#given(guidance, ref, wanted, promptSlice(async () => this.#prompt, guidance, this.#reading()));
+      if (found.text !== "") messages.push(placed(systemMessage(found.text, at), wanted.map((item) => item.ref).join(", ")));
+      given.push(...found.handed);
+      givenFound = found.found;
+      sent.push(...sentOf(found.found, wanted, ratio));
     }
-    messages.push(placed(userMessage(brief, at), WRITER_BRIEF));
-    if (definition.given.includes(WRITER_BRIEF)) {
-      handed.push(WRITER_BRIEF);
-      sent.push({ name: WRITER_BRIEF, tokens: tokensOf(brief, ratio), from: "definition" });
-    }
+    messages.push(start.brief);
     if (prefilled) {
-      const start = placed(assistantMessage(req.prefill ?? "", model.model, at), "prompt");
+      const prefill = placed(assistantMessage(req.prefill ?? "", model.model, at), "prompt");
       // In the prompt's place of its last message, where that message was the prefilled start.
-      if (promptAt.size < req.prompt.length) promptAt.set(start, req.prompt.length - 1);
-      messages.push(start);
+      if (promptAt.size < req.prompt.length) promptAt.set(prefill, req.prompt.length - 1);
+      messages.push(prefill);
     }
     const rules = this.#rulesRun();
-    const streamRules = rules.stream(ref);
-    const check = live ? await this.#releaseCheck(ref, "narrator-live") : undefined;
-    const shown = live
-      ? new MessageReply({
-          sink: this.#keep?.sink ?? this.#sink,
-          stream: true,
-          heldSentences: heldSentences(streamRules, this.#settings.heldSentences, tools.length > 0),
-          tailSentences: this.#settings.tailSentences,
-          claim: () => this.#desk.claim("narrator-live"),
-          onBegin: () => this.#say("writing"),
-          onReleased: (text) => this.#release(text, "narrator-live", ref),
-          ...(check !== undefined ? { beforeRelease: check } : {}),
-        })
-      : undefined;
-    // A draft shows nothing, and the rules on the reply look at it as it is written all the same.
-    const channel: TextChannel = shown ?? new SilentReply();
-    if (!live) this.#say("writing");
-    await this.#unregistered(writer, held.missing, "Tools the writer's definition lists are registered by nobody; it holds the rest.");
-    // Its window holds what it is given as its own work, so its own calls' results are all it can let go of.
-    const window = await this.#windows?.open(ref, { session, placed: { homes: [], things: [] }, ratio });
+    const stream = rules.stream(ref);
+    // Each stretch says where its text goes: a part of the draft, which shows nothing, or the reply live.
+    const channel = new SwitchedReply(new SilentReply());
+    await this.#unregistered(name, held.missing, "Tools the writer's definition lists are registered by nobody; it holds the rest.");
+    // Its window holds the prompt and the brief as its own work: what it can let go of is what it was handed by name and the results of its own calls.
+    const window = await this.#windows?.open(ref, { session, placed: start.things, ratio });
+    const parts = partsOf({ prompt: { at: promptAt, turn: this.#prompt }, given: [...givenFound, ...start.attached] });
     const runner = new AgentRunner({
       agent: ref,
       trace: this.#trace,
@@ -1450,11 +1631,11 @@ export class Turn {
       // The preset's sampling comes by its settings; a writer has none of its own.
       terms: callTerms(this.#settings),
       tools,
-      texts: await this.#textsOf(writer),
+      texts: await this.#textsOf(name),
       settings: () => ({ ...(req.presetSampling !== undefined ? { sampling: req.presetSampling } : {}), ...(req.replyMaxTokens !== undefined ? { maxTokens: req.replyMaxTokens } : {}) }),
       limits: agentLimits(this.#settings, definition),
       turn: this.#budget,
-      stream: streamRules,
+      stream,
       runEnd: rules.runEnd,
       afterMessage: rules.afterMessage,
       runStart: rules.runStart,
@@ -1462,57 +1643,126 @@ export class Turn {
       gate: this.#agentRuns().gate(ref, parent),
       channel,
       ...this.#keeper(ref),
-      ...(this.#hooks !== undefined ? { atRunEnd: () => this.#hooks?.atRunEnd(this.scope, { agent: ref, parent }) ?? Promise.resolve(undefined) } : {}),
+      ...(this.#hooks !== undefined ? { atRunEnd: () => this.#hooks?.atRunEnd(this.scope, { agent: ref, parent: this.#parents.get(ref.id) ?? parent }) ?? Promise.resolve(undefined) } : {}),
       operation: "writer",
       reader: async (ctx, question, sources) => (await this.#team?.reader(question, sources, ctx)) ?? { content: [] },
-      describe: partsOf({ prompt: { at: promptAt, turn: this.#prompt }, given: givenFound }),
+      describe: window !== undefined ? windowed(window, parts) : parts,
       ...(window !== undefined ? { point: window.point() } : {}),
     });
-    // Each later stretch of the writer's work, which a message sets going, ends its run as well: its draft is kept, and its session let go.
-    const stretchEnded = (ended: AgentOutcome): void => {
-      if (!live) this.#drafted(ref, ended);
-      this.#c.models.ended?.(this.scope.user, session);
-    };
-    // The writer stands in the team as a sub-agent does: the user's limits hold for it and for what it
-    // starts, and its question comes back as this call's answer, for the agent that called to answer.
-    const refused = await this.#team?.enlist(ref, runner, parent, ctx, stretchEnded);
-    if (refused !== undefined) return refused;
-    // A stop that came while the writer was being made fired before any listener was on it: from here
-    // on nothing is awaited until the writer's work is tracked and listening, so this is the last look.
-    if (ctx.signal.aborted || this.#stopped) return { content: [] };
-    const work = runner.start({ messages }, { parent, given: handed, sent });
-    const entry = { runner, work };
-    this.#working.add(entry);
-    const stop = (): void => work.stop();
-    ctx.signal.addEventListener("abort", stop, { once: true });
-    let outcome: AgentOutcome;
-    try {
-      outcome = await work.done;
-    } finally {
-      this.#working.delete(entry);
-      ctx.signal.removeEventListener("abort", stop);
-      this.#c.models.ended?.(this.scope.user, session);
+    const writer: TurnWriter = { ref, runner, channel, stream, session, window, tools: tools.length, layout: start.layout, handed: start.handed, briefGiven: definition.given.includes(WRITER_BRIEF), live: false };
+    return { writer, messages, given, sent };
+  }
+
+  /**
+   * What `write_reply` attaches (`attach`), found as `delegate` finds it: the caller's own window
+   * among it, whole even where let go, and the draft (`reply:<part>`, `reply:*`) as it stands. Each
+   * item the writer was handed before with the same text is not handed again; one whose text changed
+   * is handed again, marked so. Laid out by the given part; each name nobody could give is a line of
+   * the call's answer, as `delegate` says it.
+   */
+  async #attached(ref: AgentRef, handed: Map<string, string>, call: WriteCall, ctx: ToolCtx): Promise<{ text: string; found: NamedText[]; sent: SentItem[]; reports: string[] }> {
+    const guidance = this.#guidance;
+    if (call.attach.length === 0 || guidance === undefined) return { text: "", found: [], sent: [], reports: [] };
+    const [layout, delegation] = await Promise.all([guidance.part(GIVEN_PART), guidance.part(DELEGATION_PART)]);
+    const said = lines(delegation);
+    const wanted: Wanted[] = call.attach.map((name) => ({ ref: name, from: "delegate" }));
+    const callers = this.#windows?.of(ctx.agent);
+    const slice = promptSlice(async () => this.#prompt, guidance, this.#reading());
+    const given = await attach({ env: this.#env, scope: this.scope, lines: said, most: this.#settings.perCall, moment: { task: call.brief }, slice, draft: (name) => this.#draftText(name), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}) }, ref, wanted);
+    const fresh = given.blocks.filter((block) => handed.get(block.name) !== block.text).map((block) => ({ name: block.name, text: block.text, had: handed.has(block.name) }));
+    for (const block of fresh) handed.set(block.name, block.text);
+    const found = fresh.map(({ name, text }) => ({ name, text }));
+    const part = template(layout);
+    // Without the given part, what is handed goes as it is, one after another.
+    const text = fresh.length === 0 ? "" : (part?.render({ attachments: fresh.map(({ name, text: body, had }) => ({ name, text: body, ...(had ? { changed: true } : {}) })) }).text ?? joined(found.map((item) => item.text)));
+    const reports = given.missing.flatMap((name) => said?.line("missing", { ...fieldsOf(ref), ref: name }) ?? []);
+    return { text: joined([text]), found, sent: sentOf(found, wanted, this.#settings.tokens.charsPerToken), reports };
+  }
+
+  /** A part of the reply draft by the name it is attached by (`reply:<part>`), or the whole draft (`reply:*`), as it stands now; none where the draft holds no such part. */
+  #draftText(name: string): string | undefined {
+    const draft = this.#draft;
+    const part = name.slice("reply:".length);
+    if (part !== "*") return draft?.part(part)?.text;
+    return draft === undefined || draft.parts().length === 0 ? undefined : draft.joined("\n".repeat(this.#settings.partsJoin + 1));
+  }
+
+  /**
+   * A stretch of the writer's work that a message set going ended (`agent_message`). In a turn in
+   * which no `write_reply` named a part, its text is the reply's one part, as the writer's last draft
+   * was before parts; once one has, a message to the writer is a talk and writes no part, but the
+   * stretch that answers the writer's own question writes the part that question left owed.
+   */
+  #stretchEnded(writer: TurnWriter, outcome: AgentOutcome, parent: ParentCall): void {
+    if (writer.live || outcome.status !== "done" || outcome.text.trim() === "") return;
+    const part = this.#parted ? this.#owed : WHOLE_PART;
+    if (part === undefined) return;
+    this.#owed = undefined;
+    this.#keepPart(part, outcome.text, writer.ref, parent);
+  }
+
+  /**
+   * The writer's text kept in the draft as a part, under the call `parent` names: written, or written
+   * again in its place; the trace told; and the call's answer, which holds the part whole, named
+   * `reply:<part>` in the caller's window.
+   */
+  #keepPart(name: string, text: string, by: AgentRef, parent: ParentCall): { order: number; count: number; file?: string; again: boolean } {
+    const draft = this.#draft;
+    if (draft === undefined) return { order: 0, count: 0, again: false };
+    const { part, again } = draft.write(name, text, by);
+    const file = draft.file(part);
+    this.#trace.event(by, this.#parents.get(by.id), { kind: "reply_part", part: name, order: part.order, op: again ? "rewritten" : "written", by, callId: parent.call, length: text.length, ...(file !== undefined ? { file } : {}) });
+    this.#wholeIn(parent.agent, name, `call:${parent.call}`);
+    return { order: part.order, count: draft.parts().length, ...(file !== undefined ? { file } : {}), again };
+  }
+
+  /**
+   * The newest thing of an agent's window that holds a part whole goes by `reply:<part>` there, and
+   * says how many changes were made to the part since; the one before is an earlier whole text.
+   */
+  #wholeIn(agent: string, part: string, thing: string): void {
+    const since = this.#draft?.part(part)?.edits ?? 0;
+    this.#windows?.of({ id: agent })?.name(
+      `reply:${part}`,
+      thing,
+      () => {
+        const edits = (this.#draft?.part(part)?.edits ?? since) - since;
+        return { part, ...(edits > 0 ? { edits } : {}) };
+      },
+      { part, earlier: true },
+    );
+  }
+
+  /**
+   * `reply_edit` (RPH 1.2.1.3.05): a part of the draft mended in place, a passage or the whole; the
+   * writer is shown the change the next time it is asked for anything. Its answer is short, the
+   * change where it now stands, the part's size and the file that holds it whole, so that many small
+   * edits add no copies of the part to the caller's window.
+   */
+  async #editPart(call: EditCall, ctx: ToolCtx): Promise<LoopToolResult> {
+    const words = this.#words;
+    if (this.#desk.taken) return answer(words("second_reply"), true);
+    if (!isPartName(call.part)) return answer(words("part_name", { part: call.part }), true);
+    const draft = this.#draft;
+    const names = draft?.parts().map((part) => part.name) ?? [];
+    if (draft === undefined || draft.part(call.part) === undefined) return answer(words("no_part", { part: call.part, ...(names.length > 0 ? { parts: names } : {}) }), true);
+    const edit: PartEdit | undefined = call.text !== undefined ? { text: call.text } : call.old !== undefined && call.new !== undefined ? { old: call.old, new: call.new, all: call.all } : undefined;
+    if (edit === undefined) return answer(words("part_unasked", { part: call.part }), true);
+    const edited = draft.edit(call.part, edit);
+    if (!edited.ok) return answer(words(edited.why === "ambiguous" ? "part_several" : "part_unmatched", { part: call.part, ...(edited.times !== undefined ? { times: edited.times } : {}) }), true);
+    const { part } = edited;
+    const file = draft.file(part);
+    this.#trace.event(ctx.agent, this.#parents.get(ctx.agent.id), { kind: "reply_part", part: part.name, order: part.order, op: "edited", by: ctx.agent, callId: ctx.callId, length: part.text.length, ...(file !== undefined ? { file } : {}) });
+    const fields = { part: part.name, chars: part.text.length, ...(file !== undefined ? { file } : {}) };
+    // The whole text the caller gave stands in its own call: that is the part's newest whole text in its window.
+    if ("text" in edit) {
+      this.#wholeIn(ctx.agent.id, part.name, `work:${ctx.callId}..${ctx.callId}`);
+      return answer(words("part_replaced", fields));
     }
-    if (outcome.status === "asked" && this.#team !== undefined) return this.#team.asked(ref, outcome);
-    // Why there is no reply is the file's to say, by how the writer's work ended; the error's own words are the model layer's or the provider's, for whoever runs the host.
-    if (outcome.error !== undefined && outcome.error !== "") env.log.warn("The writer's work ended in an error.", { writer, status: outcome.status, error: outcome.error });
-    const hit = outcome.limit;
-    const floor: JsonObject = hit?.floor !== undefined ? { floor: hit.floor, left: hit.max - hit.value } : {};
-    const failedWords = { writer, ...(outcome.status === "failed" || outcome.status === "limit" || outcome.status === "stopped" ? { [outcome.status]: true } : {}), ...(hit !== undefined ? { hit: { limit: hit.limit, is: { [hit.limit]: true }, per: hit.per, max: hit.max, value: hit.value, ...floor } } : {}) };
-    // Stopped by the least room for an answer, with the limit not passed: its own line says what was left, and that its call was not made for it.
-    const unwritten = outcome.status === "limit" && hit?.floor !== undefined ? "not_written_floor" : "not_written";
-    if (shown !== undefined) return shown.released ? { content: [{ type: "text", text: shown.shown }] } : answer(words(unwritten, failedWords), true);
-    if (outcome.status !== "done" || outcome.text.trim() === "") return answer(words(unwritten, failedWords), true);
-    this.#drafted(ref, outcome);
-    return { content: [{ type: "text", text: outcome.text }] };
+    return answer(words("part_edited", { ...fields, ...(edited.times > 1 ? { times: edited.times } : {}), at: edited.at ?? "" }));
   }
 
-  /** The writer's draft (§10.6), once a stretch of its work ended with one: what `reply_release` sends. */
-  #drafted(ref: AgentRef, outcome: AgentOutcome): void {
-    if (outcome.status === "done" && outcome.text.trim() !== "") this.#draft = { text: outcome.text, by: ref };
-  }
-
-  /** `reply_release`: the last draft, or a file's text, sent whole (§10.7). */
+  /** `reply_release`: the draft's parts in their order as one reply, or a file's text, sent whole (§10.7). */
   async #releaseReply(path: string | undefined, ctx: ToolCtx): Promise<LoopToolResult> {
     const words = this.#words;
     if (this.#desk.taken) return answer(words("second_reply"), true);
@@ -1530,14 +1780,17 @@ export class Turn {
       this.#release(read.text, "file", ctx.agent, read.path);
       return answer(words("released"));
     }
-    const draft = this.#draft;
-    if (draft === undefined) return answer(words("no_draft"), true);
-    const kept = await this.#heldBack(draft.text, "narrator", draft.by);
+    const parts = this.#draft?.parts() ?? [];
+    const text = this.#draft?.joined("\n".repeat(this.#settings.partsJoin + 1)) ?? "";
+    if (parts.length === 0 || text.trim() === "") return answer(words("no_draft"), true);
+    // Its writer, by the part written last; a part read back from the folder has none, and then its writer is the turn's, or whoever sends it.
+    const by = parts.findLast((part) => part.by !== undefined)?.by ?? this.#writer?.ref ?? ctx.agent;
+    const kept = await this.#heldBack(text, "narrator", by);
     if (ctx.signal.aborted || this.#stopped) return { content: [] };
     if (kept !== undefined) return answer(kept, true);
     if (!this.#desk.claim("narrator")) return answer(words("second_reply"), true);
-    this.#keep?.sink.content(draft.text);
-    this.#release(draft.text, "narrator", draft.by);
+    this.#keep?.sink.content(text);
+    this.#release(text, "narrator", by, undefined, parts.map((part) => part.name));
     return answer(words("released"));
   }
 

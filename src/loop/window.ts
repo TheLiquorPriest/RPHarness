@@ -179,6 +179,8 @@ interface Home {
   things: Thing[];
   /** A message of the window's own making: a handoff's fresh window (`handoff`), or what brings a thing back after the work (`back`). Its builder placed every other. */
   made?: "handoff" | "back";
+  /** Placed by its builder after the agent's work began (`place`): what stands after it is the agent's own work all the same. */
+  later?: true;
   /** For what brings a thing back after the work: the call whose results it came after, none where it came first. */
   after?: string;
 }
@@ -377,34 +379,78 @@ export class Window {
   #inner: RequestPoint | undefined;
   /** The handoff made, and the call it was asked in: what a run that goes on after a restart puts in place again first. */
   #handedAfter: KeptWindow["handoff"];
+  /** Other names of things (`reply:<part>`), each with the thing it names now. */
+  readonly #aliases = new Map<string, string>();
+  /** By a thing's own name: the other name it goes by now, where it does, and what its ledger row and line say beside its own. */
+  readonly #named = new Map<string, { alias?: string; what: () => JsonObject }>();
 
   constructor(deps: WindowDeps, homes: readonly PlacedHome[], things: readonly PlacedThing[], kept?: KeptWindow) {
     this.#d = deps;
-    for (const placed of homes) this.#homes.push({ placed: placed.message, current: placed.message, part: placed.part, ...(placed.name !== undefined ? { partName: placed.name } : {}), things: [] });
+    this.#placeAll(homes, things, 0, false);
+    if (kept !== undefined) this.#restore(kept);
+  }
+
+  /**
+   * Messages its builder placed after the agent's work began (what a later stretch of the turn's
+   * writer is given by name), with the things each holds: things of the window from the call they
+   * came at, as those placed first are. The agent's own work is what stands after the first ones.
+   */
+  place(homes: readonly PlacedHome[], things: readonly PlacedThing[]): void {
+    this.#placeAll(homes, things, this.#last?.call ?? 0, true);
+  }
+
+  #placeAll(homes: readonly PlacedHome[], things: readonly PlacedThing[], since: number, later: boolean): void {
+    const added = homes.map((placed): Home => ({ placed: placed.message, current: placed.message, part: placed.part, ...(placed.name !== undefined ? { partName: placed.name } : {}), things: [], ...(later ? { later: true as const } : {}) }));
+    this.#homes.push(...added);
     for (const declared of things) {
       if (this.#things.has(declared.name)) continue;
       const places = declared.places.flatMap((place) => {
-        const home = this.#homes.find((candidate) => candidate.placed === place.message);
+        const home = added.find((candidate) => candidate.placed === place.message);
         return home === undefined || place.ranges.length === 0 ? [] : [{ home, ranges: place.ranges }];
       });
       if (places.length === 0) continue;
       const text = places
         .flatMap((place) => place.ranges.map(([start, end]) => textOf(place.home.placed).slice(start, end)))
         .join("\n\n");
-      const thing: Thing = { name: declared.name, kind: declared.kind, what: declared.what ?? {}, since: 0, text, tokens: tokensOf(text, deps.ratio), state: "carried", places, ...(declared.piece !== undefined ? { piece: declared.piece } : {}) };
+      const thing: Thing = { name: declared.name, kind: declared.kind, what: declared.what ?? {}, since, text, tokens: tokensOf(text, this.#d.ratio), state: "carried", places, ...(declared.piece !== undefined ? { piece: declared.piece } : {}) };
       this.#things.set(thing.name, thing);
       for (const place of places) place.home.things.push(thing);
     }
     // A thing whose text stands inside another's, in the same message, goes with it: it is let go
     // with it, and its own size counts in it. Of two with the very same text, the later one is inside.
-    for (const home of this.#homes) {
+    for (const home of added) {
       home.things.forEach((thing, index) => {
         const own = this.#rangesIn(thing, home);
         const same = (start: number, end: number): boolean => own.every(([s, e]) => s === start && e === end);
         thing.outer ??= home.things.find((other, at) => other !== thing && this.#rangesIn(other, home).some(([start, end]) => own.every(([s, e]) => start <= s && e <= end) && (at < index || !same(start, end))));
       });
     }
-    if (kept !== undefined) this.#restore(kept);
+  }
+
+  /**
+   * Gives a thing of the window another name (`reply:<part>`: the newest answer that holds a part of
+   * the reply's draft whole), by which every change, its line and its ledger row go from now on, and
+   * what its row and line say beside what it is; the thing that bore the name before goes by its own
+   * name again, and says `earlier` beside what it is. A thing not yet in the window (an answer before
+   * the next request) takes the name when it comes.
+   */
+  name(alias: string, target: string, what: () => JsonObject, earlier: JsonObject): void {
+    const before = this.#aliases.get(alias);
+    if (before !== undefined && before !== target) this.#named.set(before, { what: () => earlier });
+    this.#aliases.set(alias, target);
+    this.#named.set(target, { alias, what });
+  }
+
+  /** The thing a name names: another name's thing, else the name itself. */
+  #resolve(name: string): string {
+    const trimmed = name.trim();
+    return this.#aliases.get(trimmed) ?? trimmed;
+  }
+
+  /** What a thing is, with what its other name says beside it. */
+  #whatOf(thing: Pick<Thing, "name" | "what">): JsonObject {
+    const named = this.#named.get(thing.name);
+    return named === undefined ? thing.what : { ...thing.what, ...named.what() };
   }
 
   #rangesIn(thing: Thing, home: Home): readonly (readonly [number, number])[] {
@@ -420,7 +466,7 @@ export class Window {
   #ownFrom(work: readonly AgentMessage[]): number {
     let from = 0;
     for (const home of this.#homes) {
-      if (home.made !== undefined) continue;
+      if (home.made !== undefined || home.later === true) continue;
       const at = work.indexOf(home.current);
       if (at >= from) from = at + 1;
     }
@@ -582,9 +628,9 @@ export class Window {
       // What stands inside a thing let go, a stretch of work or the text that holds its own, is not in the request, whatever its own state.
       const inside = within.get(thing) ?? this.#letGoAround(thing);
       rows.push({
-        name: thing.name,
+        name: this.#named.get(thing.name)?.alias ?? thing.name,
         kind: thing.kind,
-        what: thing.what,
+        what: this.#whatOf(thing),
         tokens: thing.tokens,
         age: Math.max(0, calls - thing.since),
         state: inside !== undefined ? "inside" : thing.state,
@@ -613,7 +659,7 @@ export class Window {
 
   /** A thing's text whole, as it came into the window, whatever stands in its place now: what a start the agent makes can be handed by its name. */
   text(name: string): string | undefined {
-    const thing = this.#things.get(name.trim());
+    const thing = this.#things.get(this.#resolve(name));
     if (thing !== undefined) return thing.text;
     const stretch = stretchOf(name);
     const work = this.#last?.messages.slice(this.#last.context.to);
@@ -629,7 +675,7 @@ export class Window {
    * other things it keeps too.
    */
   carried(name: string): AgentMessage | undefined {
-    const thing = this.#things.get(name);
+    const thing = this.#things.get(this.#resolve(name));
     const home = thing?.places?.[0]?.home;
     return thing?.state === "carried" && home !== undefined && home.made === undefined && home.current === home.placed ? home.current : undefined;
   }
@@ -642,7 +688,7 @@ export class Window {
    * not whole there where nothing of the prompt the agent was given is: false then.
    */
   keeps(name: string): boolean | undefined {
-    const thing = this.#things.get(name.trim());
+    const thing = this.#things.get(this.#resolve(name));
     if (thing === undefined) {
       const slices = [...this.#things.values()].filter((other) => other.kind === "prompt");
       return name.trim().startsWith("lore:") && slices.length > 0 && slices.every((slice) => this.keeps(slice.name) === false) ? false : undefined;
@@ -742,8 +788,10 @@ export class Window {
         return done;
       };
       for (const { name: written, note } of asked.letGo) {
-        const name = written.trim();
-        const refused = (why: Refusal, within?: string): void => void changes.push({ op: "let_go", name, ok: false, why, ...(within !== undefined ? { within } : {}) });
+        // What is asked by another name (`reply:<part>`) is the thing that name names now, and is answered by the name asked.
+        const shown = written.trim();
+        const name = this.#resolve(shown);
+        const refused = (why: Refusal, within?: string): void => void changes.push({ op: "let_go", name: shown, ok: false, why, ...(within !== undefined ? { within } : {}) });
         if (pending.has(name)) {
           refused("twice");
           continue;
@@ -781,11 +829,12 @@ export class Window {
           refused("unknown");
           continue;
         }
-        changes.push({ op: "let_go", name, ok: true, tokens: done.spared + lineTokens(letGo, note), spared: done.spared, ...(note !== undefined ? { note: true as const } : {}) });
+        changes.push({ op: "let_go", name: shown, ok: true, tokens: done.spared + lineTokens(letGo, note), spared: done.spared, ...(note !== undefined ? { note: true as const } : {}) });
       }
       for (const written of asked.bringBack) {
-        const name = written.trim();
-        const refused = (why: Refusal, within?: string): void => void changes.push({ op: "bring_back", name, ok: false, why, ...(within !== undefined ? { within } : {}) });
+        const shown = written.trim();
+        const name = this.#resolve(shown);
+        const refused = (why: Refusal, within?: string): void => void changes.push({ op: "bring_back", name: shown, ok: false, why, ...(within !== undefined ? { within } : {}) });
         const thing = this.#things.get(name);
         if (pending.has(name)) {
           refused("twice");
@@ -814,14 +863,14 @@ export class Window {
           refused("unknown");
           continue;
         }
-        changes.push({ op: "bring_back", name, ok: true, tokens: after ? tokens : line - done.spared, spared: done.spared, ...(after ? { after: true as const } : {}), ...(still.length > 0 ? { still } : {}) });
+        changes.push({ op: "bring_back", name: shown, ok: true, tokens: after ? tokens : line - done.spared, spared: done.spared, ...(after ? { after: true as const } : {}), ...(still.length > 0 ? { still } : {}) });
       }
       if (asked.handoff !== undefined) {
         const keep = [...new Set(asked.handoff.keep.map((name) => name.trim()))];
         // A name is kept where the window can give its text whole: a thing of it, or a stretch of the agent's own work.
         const known = keep.filter((name) => this.text(name) !== undefined);
         handoff = { keep: known, unknown: keep.filter((name) => !known.includes(name)) };
-        tried({ op: "handoff", note: asked.handoff.note, keep: known, after: callId });
+        tried({ op: "handoff", note: asked.handoff.note, keep: known.map((name) => this.#resolve(name)), after: callId });
       }
     } finally {
       restore();
@@ -939,7 +988,7 @@ export class Window {
 
   /** The line that stands in a thing's place while it is let go: what it was, its size and the call that brings it back, or with the agent's note. */
   #line(words: WindowWords, thing: Pick<Thing, "name" | "kind" | "what" | "tokens">, note: string | undefined): string {
-    const fields: JsonObject = { name: thing.name, tokens: thing.tokens, ...thing.what, [thing.kind]: true, ...(note !== undefined ? { note } : {}) };
+    const fields: JsonObject = { name: this.#named.get(thing.name)?.alias ?? thing.name, tokens: thing.tokens, ...this.#whatOf(thing), [thing.kind]: true, ...(note !== undefined ? { note } : {}) };
     return words.line(note !== undefined ? "note_line" : "line", fields) ?? "";
   }
 

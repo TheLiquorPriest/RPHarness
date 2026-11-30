@@ -179,9 +179,9 @@ describe("the narrator", () => {
     expect(narrator.options).toMatchObject({ temperature: 0.9, maxTokens: 600, samplingParams: { top_p: 0.95, stop: ["\nPlayer:"] } });
     // The lead's own calls keep its own sampling.
     expect(s.model.requests[0]!.options.temperature).toBeUndefined();
-    // The lead read the draft.
-    expect(lastToolResult(s.model.requests[2]!.messages)).toBe(" has not come, Wren says, and turns back to the brass.");
+    // The lead read the draft: the reply in one piece is the draft's one part, `reply`, kept in the turn's folder, and the answer names it.
     const narratorStarted = s.trace.of("agent_started").find((record) => record.agent?.definition === "narrator");
+    expect(lastToolResult(s.model.requests[2]!.messages)).toBe(`narrator, which agent_message reaches as ${narratorStarted?.agent?.id}, wrote the part reply: part 1 of 1 of this turn's reply draft, kept whole in sessions/s1/turns/t1/output/draft/01-reply.md. It reads:\n\n has not come, Wren says, and turns back to the brass.`);
     expect(narratorStarted?.parent).toEqual({ agent: s.trace.of("run_started")[0]!.agent!.id, run: s.trace.of("run_started")[0]?.run, call: "call_1_1" });
   });
 
@@ -210,7 +210,7 @@ describe("the narrator", () => {
     expect(s.trace.of("rule_fired").map((record) => [record.agent?.definition, record.event.firing.rule, record.event.firing.action, record.event.firing.dropped])).toEqual([["narrator", "fixture-shiver", "cut", "Wren turns. A shiver down her spine"]]);
     // Nothing of the draft had been shown, so the narrator goes on under the rule's text alone.
     expect(textOf(s.model.requests[2]!.messages.at(-1)!)).toBe(rule);
-    expect(lastToolResult(s.model.requests[3]!.messages)).toBe("Wren turns and says it plainly.");
+    expect(lastToolResult(s.model.requests[3]!.messages)).toEndWith("It reads:\n\nWren turns and says it plainly.");
   });
 
   test("draft first, when the narrator's call fails: the lead is told, in the file's line for a failed call, that it gave no reply; the error's own words go to the log; and the turn goes on", async () => {

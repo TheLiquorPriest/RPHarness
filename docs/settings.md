@@ -175,6 +175,7 @@ words say after "`~`:".
 | `reply.streamAnyway` | names | none | all | **Two-step connections that stream.** Two-step connections whose replies are shown as they are written, not when their message ends. |
 | `reply.heldSentences` | whole ≥ 0 | 1 | all | **Sentences held back.** Sentences the reply is held back by while a rule that interrupts covers it, or while the writer of a live reply holds a tool, so a line it writes before calling one does not reach the chat. |
 | `reply.tailSentences` | whole ≥ 0 | 3 | all | **Sentences shown again.** Sentences of what was already shown that go with the line an agent goes on under after a rule stopped it. |
+| `reply.partsJoin` | whole ≥ 0 | 1 | all | **Blank lines between parts.** Blank lines between two parts of a reply written a part at a time, when its draft is sent as one reply or handed to an agent whole (reply:*); 0 puts each part on the line after the last. |
 | `reply.leadSampling` | own \\| preset | own | all | **The lead's sampling.** Whether the lead samples as its own model does, or as the chat's preset says. |
 
 ## `progress`

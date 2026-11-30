@@ -26,6 +26,7 @@ export const BASE_TOOL_NAMES = [
   "ask_author",
   "prompt_map_write",
   "write_reply",
+  "reply_edit",
   "reply_release",
   "file_read",
   "file_find",

@@ -58,6 +58,15 @@ bad_pattern: {{pattern}} is not a pattern that can be searched for.
 todo: {{open}} open, {{done}} done.
 no_writer: No reply was written: {{^writer}}your definition names no agent to write it{{/writer}}{{#writer}}{{writer}}, the agent your definition names to write it, {{#missing}}has no definition{{/missing}}{{#off}}is switched off{{/off}}{{#broken}}has a definition that does not load{{/broken}}{{^missing}}{{^off}}{{^broken}}cannot be used{{/broken}}{{/off}}{{/missing}}{{/writer}}.
 no_draft: There is no draft to release yet.
+part_written: {{writer}}, which agent_message reaches as {{agent}}, wrote the part {{part}}{{#again}} again, in its place{{/again}}: part {{order}} of {{count}} of this turn's reply draft{{#file}}, kept whole in {{file}}{{/file}}. It reads:
+part_edited: Changed the part {{part}}{{#times}} in {{times}} places{{/times}}: {{chars}} characters now{{#file}}, whole in {{file}}{{/file}}. Where the change stands, it reads: {{at}}
+part_replaced: The part {{part}} now holds the text you gave: {{chars}} characters{{#file}}, whole in {{file}}{{/file}}.
+part_unmatched: The part {{part}} is not changed: the passage in old does not stand in it as written.
+part_several: The passage in old stands in the part {{part}} {{times}} times. Give more of the text around it, or replace them all.
+part_unasked: The part {{part}} is not changed: give old and new, or text.
+no_part: There is no part {{part}} in this turn's reply draft{{#parts}}; its parts are {{parts}}{{/parts}}{{^parts}}; it has none yet{{/parts}}.
+part_name: {{part}} cannot name a part of the reply: a part's name is letters, digits, - and _.
+writer_busy: {{writer}} is still at work on what it was last asked; what it writes comes back to that call.
 second_reply: The reply for this turn has already gone out. Nothing more goes to the chat.
 released: The reply went out.
 not_written: {{writer}} gave no reply{{#failed}}: a call to its model failed{{/failed}}{{#limit}}: it reached its limit on {{hit.limit}} per {{hit.per}}, {{hit.value}} against {{hit.max}}{{/limit}}{{#stopped}}: it was stopped{{/stopped}}.

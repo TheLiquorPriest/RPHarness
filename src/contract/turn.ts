@@ -114,6 +114,8 @@ export interface Release {
   path?: string;
   /** The reply's length, in UTF-16 code units. */
   length: number;
+  /** For the reply draft released (form `narrator`, RPH 1.2.1.3.05): its parts' names, in the order they were sent. */
+  parts?: string[];
 }
 
 /**

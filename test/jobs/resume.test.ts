@@ -85,7 +85,7 @@ test("a job cancelled while a call was under way goes on with that call answered
   const held = gate();
   const s = (open = await stage({
     files: { ".agents/keeper.md": KEEPER.replace("tools: [todo]", "tools: [world_query]") },
-    tools: { world_query: { tier: "read", lane: "engine", description: "Fixture: reads the tower's records.", run: async () => (await held, said("never")) } },
+    tools: { world_query: { tier: "read", lane: "engine", description: "Fixture: reads the tower's records.", run: async () => (await held.opened, said("never")) } },
     answers: [{ pieces: [{ call: "world_query", args: {}, id: "c-1" }] }, { pieces: [{ text: "Seven bells." }] }],
   }));
   const job = jobOf(await s.harness.jobs.start(request("t1").scope, { agent: "keeper", brief: "Count the bells." }));
@@ -100,4 +100,5 @@ test("a job cancelled while a call was under way goes on with that call answered
   const line = textOf(again.at(-1)!);
   expect(line).toContain("It was cut off when the player cancelled it.");
   expect(line).toContain("A call that was under way when the work was cut off is answered as cut off");
+  held.open();
 });

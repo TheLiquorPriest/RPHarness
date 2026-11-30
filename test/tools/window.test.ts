@@ -1,7 +1,8 @@
 // The `window` tool in whole turns (series 1.2's plan, its section 7.2), in RPH's shipped words: a
 // lead lets go of a lore entry, a section of the briefing and a result in one call, and its next
 // request holds their lines; it lists its window, brings a thing back whole and hands off; a
-// sub-agent lets go of an item it was given; a lead hands a thing of its window to a sub-agent by
+// sub-agent lets go of an item it was given; a writer lets go of its own calls' results, and of
+// nothing it was started with; a lead hands a thing of its window to a sub-agent by
 // its name; a host asks a turn to start with things let go; and the session's compaction still
 // works after a thing was let go. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
@@ -447,4 +448,37 @@ test("with window-kept switched off, a handoff keeps what it names: the fresh wi
   expect(JSON.stringify(s.trace.of("tool_ended").find((record) => record.event.callId === "w1")?.event.result)).toContain("From your next call you go on in a fresh window: your opening instructions, your tools and your note, with call:c1 whole.");
   expect(answerTo(fourth!, "w2")).toMatch(/\ncall:c1: the result of tide_table, \d+ tokens, age \d+, carried\./);
   expect(s.trace.of("window").map((record) => [record.event.action, record.event.items.map((item) => item.id)])).toEqual([["handoff", ["call:c1"]]]);
+});
+
+test("a writer whose definition lists window holds it: it lists the results of its own calls, lets one go, and cannot let go of the prompt or its brief, which it holds as its own work", async () => {
+  const LEAD = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [write_reply, reply_release]\ngiven: [prompt:*, briefing]\nwriter: scribe\n---\nFixture chief: you run the turn.\n";
+  const WRITER = "---\nname: scribe\ndescription: Fixture writer.\nmodel: default\ntools: [tide_table, window]\ngiven: [prompt:*, brief]\n---\nFixture scribe: you write the reply.\n";
+  const s = (open = await stage({
+    files: { ".agents/chief.md": LEAD, ".agents/scribe.md": WRITER },
+    tools: TOOLS,
+    answers: [
+      call("write_reply", "r1", { brief: "Fixture brief: the boat is late." }),
+      call("tide_table", "c1"),
+      call("window", "w1"),
+      call("window", "w2", { let_go: [{ name: "call:c1", note: "Fixture: high water at six." }, { name: "brief" }] }),
+      { pieces: [{ text: "No boat tonight." }] },
+      call("reply_release", "r2"),
+      { pieces: [{ text: "Released." }] },
+    ],
+  }));
+
+  const outcome = await played(s, request("t1", { lead: "chief" }));
+
+  expect(outcome.status).toBe("released");
+  // The lead's first call, then the writer's: its first, after its tide table, after its list, and after its change, where it writes.
+  const [, , , listed, written] = s.model.requests;
+  // Its window lists the result of its own call, and nothing it was started with.
+  expect(answerTo(listed!, "w1")).toContain("call:c1: the result of tide_table");
+  expect(answerTo(listed!, "w1")).not.toContain("prompt:");
+  // The result goes, the note in its place; the brief is no thing of its window.
+  expect(answerTo(written!, "w2")).toContain("call:c1 is let go from your next call, your note in its place");
+  expect(answerTo(written!, "w2")).toContain("brief is not in your window as of your last request");
+  expect(all(written!)).not.toContain(TIDES);
+  expect(all(written!)).toContain("Your note: Fixture: high water at six.");
+  expect(all(written!)).toContain("Fixture brief: the boat is late.");
 });

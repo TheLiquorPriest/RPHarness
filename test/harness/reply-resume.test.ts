@@ -97,12 +97,15 @@ test("where a live reply had begun to go out and a draft stands unsent, a turn g
   const shown = offered?.shown ?? "";
   expect(shown).toStartWith("The boat is gone.");
 
-  const { outcome } = await s.turn(request("t1", { lead: "chief", resume: { shown: "keep" } }));
+  const { outcome, sink } = await s.turn(request("t1", { lead: "chief", resume: { shown: "keep" } }));
 
   expect(outcome).toMatchObject({ status: "released", form: "tags", resumed: { after: "failed" } });
   expect(outcome.reply).toStartWith(shown);
   expect(outcome.reply).toEndWith("The rope floats loose.");
   expect(outcome.reply).not.toContain("Wren reaches the quay.");
+  // The host already holds what was shown: the run gone on with sends only what follows it, and reading the draft at its start sends nothing.
+  expect(sink.text).toBe(" floats loose.");
+  expect(sink.pieces.some((piece) => piece.text.includes("The boat is gone.") || piece.text.includes("Wren reaches the quay."))).toBe(false);
   // The draft was never sent: it stays in the turn's folder, and the release names no parts.
   expect(s.trace.of("released").at(-1)?.event.release.parts).toBeUndefined();
   expect(await partFile(s, "01-arrival.md")).toBe("Wren reaches the quay.");

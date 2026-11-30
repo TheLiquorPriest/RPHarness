@@ -229,6 +229,8 @@ export interface WorkOptions {
   sent?: SentItem[];
   /** The purpose this work is for, where it is not the one the agent was started for (a message that named one), for the trace (`agent_started.for`). */
   for?: string;
+  /** The work goes on with work that ended unfinished, from messages that rebuild it or a line that goes on under it (a turn's or a job's run the host went on with): its start record says `resumed`. */
+  resumed?: boolean;
 }
 
 export interface Work {
@@ -582,8 +584,8 @@ export class AgentRunner {
       ...(purpose !== undefined ? { for: purpose } : {}),
       ...(options.sent !== undefined ? { sent: options.sent } : {}),
       api: model.api,
-      // Its work goes on where its database kept it, after RPH started again (build 2).
-      ...("resume" in input ? { resumed: true as const } : {}),
+      // Its work goes on where its database kept it, after RPH started again (build 2), or where a run the host went on with left it.
+      ...("resume" in input || options.resumed === true ? { resumed: true as const } : {}),
     });
     const time = this.#o.limits?.time;
     if (time !== undefined) {

@@ -19,7 +19,7 @@
 // not ended, once its tokens reach it: its agents wait at their next call, in the session they have,
 // until he answers.
 import type { DelegateCall } from "../agents/tools";
-import type { JobAnswer, JobDayCount, JobLimits, JobPage, JobQuery, JobRefusal, JobsApi, JobStart, JobState, JobStopper, JobSwitches, JobView, JsonValue, LimitHit, RunScope, Scope, TagCheck, ToolCtx, Usage, UserScope } from "../contract";
+import type { JobAnswer, JobDayCount, JobLimits, JobPage, JobQuery, JobRefusal, JobResumeOptions, JobsApi, JobStart, JobState, JobStopper, JobSwitches, JobView, JsonValue, LimitHit, ResumePoint, RunScope, Scope, TagCheck, ToolCtx, Usage, UserScope } from "../contract";
 import { givenFor, loadGuidance, purposeFields } from "../files";
 import type { Fields, LinesPart } from "../files/api";
 import { lines } from "../harness/means";
@@ -28,7 +28,10 @@ import type { JobCount } from "../harness/usage";
 import { Budget, emptyUsage, type LoopToolResult } from "../loop";
 import { answer } from "../tools";
 import { joined, startedRef } from "../agents/attachments";
-import { type JobAsk, type JobCore, type JobHooked, type PreparedJob, prepareJob } from "./run";
+import { type JobAsk, type JobCore, type JobHooked, type JobResume, type PreparedJob, prepareJob } from "./run";
+import { connectionNamed } from "../model/runs-on";
+import { sessionScope } from "../sessions/book";
+import { workPoints } from "../sessions/work";
 import { prepareTagCheck, TAG_CHECK, tagChecks } from "./tagcheck";
 import type { JobCall, JobsWork, RunJobs } from "./tool";
 import { endJob, liveJob } from "../durable/jobs";
@@ -412,12 +415,46 @@ export class Jobs implements JobsApi, JobsWork {
     return this.#goOn({ ...old, more: added(old.more, more) }, "carried_on", { limit: old.limit.limit, ...more });
   }
 
-  /** An interrupted job goes on from the last call its own session holds, with what it had done and spent; its agent is told it was cut off (`.prompts/jobs.md` `resumed`). */
-  async resume(user: string, id: string): Promise<JobView | JobRefusal> {
+  /**
+   * A job that was interrupted, failed or was cancelled goes on from the last call its own session
+   * holds, with what it had done and spent. One interrupted and gone on with as it stood is told it
+   * was cut off (`.prompts/jobs.md` `resumed`); any other is told what cut it off and what the
+   * owner's options changed (`resumed_after`), its first agent on the connection, model and effort
+   * they name, its work cut back to the point they name, with more of the limits they name.
+   */
+  async resume(user: string, id: string, options: JobResumeOptions = {}): Promise<JobView | JobRefusal> {
     const old = await this.get(user, id);
     if (old === undefined) return { refused: "no-job", id };
-    if (old.state !== "interrupted") return { refused: "state", id, state: old.state, applies: ["interrupted"] };
-    return this.#goOn(old, "resumed", {});
+    if (!AGAIN.includes(old.state)) return { refused: "state", id, state: old.state, applies: [...AGAIN] };
+    const bad = badLimit(options.more);
+    if (bad !== undefined) return bad;
+    const plain = options.connection === undefined && options.model === undefined && options.effort === undefined && options.from === undefined && options.more === undefined;
+    if (old.state === "interrupted" && plain) return this.#goOn(old, "resumed", {});
+    if (options.from !== undefined) {
+      const { points } = await this.#pointsOf(old);
+      if (!Number.isInteger(options.from) || options.from < 1 || options.from > points.length) return { refused: "point", id, call: options.from };
+    }
+    if (options.connection !== undefined) {
+      const list = await this.#core.connections.list(user).catch(() => undefined);
+      if (list === undefined || connectionNamed(list, options.connection) === undefined) return { refused: "connection", connection: options.connection };
+    }
+    const cause = old.state === "failed" ? "failed" : old.state === "cancelled" ? "cancelled" : "restart";
+    return this.#goOn(options.more !== undefined ? { ...old, more: added(old.more, options.more) } : old, "", {}, { cause, options });
+  }
+
+  /** What of a job that was interrupted, failed or was cancelled can be gone on with: its first agent's whole answers, and whether its work is whole (on a seat, thinking and all). */
+  async resumable(user: string, id: string): Promise<{ points: ResumePoint[]; whole: boolean } | JobRefusal> {
+    const view = await this.get(user, id);
+    if (view === undefined) return { refused: "no-job", id };
+    if (!AGAIN.includes(view.state)) return { refused: "state", id, state: view.state, applies: [...AGAIN] };
+    const { points } = await this.#pointsOf(view);
+    return { points, whole: this.#core.seats !== undefined && this.#core.env.durable !== undefined && view.check === undefined };
+  }
+
+  /** A job's first agent's work as its session file keeps it, as points to go back to. */
+  #pointsOf(view: JobView): Promise<{ points: ResumePoint[] }> {
+    const { scope } = view;
+    return this.#core.book.with(sessionScope(scope, scope.session), (file) => workPoints(file.log, scope.turn ?? view.id));
   }
 
   /**
@@ -425,7 +462,7 @@ export class Jobs implements JobsApi, JobsWork {
    * on from what it had, it is not counted again among the day's jobs, and none goes on past the day's
    * tokens or while jobs are switched off.
    */
-  async #goOn(view: JobView, line: string, fields: Fields): Promise<JobView | JobRefusal> {
+  async #goOn(view: JobView, line: string, fields: Fields, resume?: JobResume): Promise<JobView | JobRefusal> {
     const core = this.#core;
     const { scope } = view;
     if (this.#switchesOf(scope.user).off) return { refused: "off" };
@@ -438,7 +475,7 @@ export class Jobs implements JobsApi, JobsWork {
       prepared = check;
     } else {
       const part = lines(await loadGuidance(core.env.files, scope).part(LINES_PART));
-      const said = part?.line(line, fields);
+      const said = resume === undefined ? part?.line(line, fields) : undefined;
       prepared = await prepareJob(
         { ...core, jobs: this },
         {
@@ -448,7 +485,7 @@ export class Jobs implements JobsApi, JobsWork {
           ...(view.startedBy !== "user" ? { by: view.startedBy } : {}),
           spend,
           ...(view.limits !== undefined ? { limits: view.limits } : {}),
-          goOn: { used: view.usage, ...(view.more !== undefined ? { more: view.more } : {}), ...(said !== undefined ? { line: said } : {}) },
+          goOn: { used: view.usage, ...(view.more !== undefined ? { more: view.more } : {}), ...(said !== undefined ? { line: said } : {}), ...(resume !== undefined ? { resume } : {}) },
         },
       );
     }

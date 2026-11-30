@@ -9,7 +9,7 @@ import type { JobView } from "./harness";
 import type { JsonValue } from "./json";
 import type { PromptNotice } from "./prompt";
 import type { ToolResult } from "./tools";
-import type { LimitHit, Release, RunOutcome, Sampling, TurnKind } from "./turn";
+import type { HaltCause, LimitHit, Release, RunOutcome, Sampling, TurnKind } from "./turn";
 import type { ApprovalAnswer, LanePermission } from "./approvals";
 import type { Switchable, SwitchState } from "./switches";
 
@@ -192,12 +192,15 @@ export type TraceEvent =
   /** A run began: a turn, a job's run, or a talk with an agent; `lead` is the definition it started with. */
   | { kind: "run_started"; run: "turn" | "job" | "talk"; turn?: TurnKind; lead: string }
   /**
-   * A run went on after RPH started again (build 2, a host that gives each root session a database):
-   * the work the process that stopped had under way, found where its database keeps it. `agents`:
-   * the handles of the agents whose work went on, each of which starts again with `agent_started`
-   * marked `resumed`.
+   * A run went on with work that ended unfinished: after RPH started again (`after: "restart"`, build
+   * 2, a host that gives each root session a database, the work the process that stopped had under
+   * way); or at the host's press, after a turn's or a job's run failed, was stopped or cancelled, or
+   * reached a limit. `agents`: the handles of the agents whose work went on, each of which starts
+   * again with `agent_started` marked `resumed`. `changed`: what the press changed for the run's main
+   * agent; `back`: the point of its work it went back to, and how many writes of tools after it
+   * stand; `whole: false`: the work was rebuilt without its thinking.
    */
-  | { kind: "resumed"; run: "turn" | "job" | "talk"; agents: string[]; after: "restart" }
+  | { kind: "resumed"; run: "turn" | "job" | "talk"; agents: string[]; after: "restart" | HaltCause | "cancelled"; changed?: { connection?: string; model?: string; effort?: Effort }; back?: { call: number; writes: number }; whole?: false }
   /**
    * An agent began work, on its model, in its own session, with what it was given by name. `effort`:
    * the level its model is sent; `set`: the level it is set to (by its definition, a setting or its

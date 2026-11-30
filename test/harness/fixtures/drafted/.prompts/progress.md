@@ -11,3 +11,4 @@ question: {{agent}} has a question.
 rule: A rule of yours fired: {{rule}}.
 writing: Writing.
 still: Still working ({{elapsed}}).
+resuming: Going on with the turn from where it stopped{{#changed}}, on {{connection}}{{/changed}}.

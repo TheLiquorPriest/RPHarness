@@ -9,7 +9,7 @@ import type { LayerLevel, SkillMode } from "./files";
 import type { ModelsApi, ToolsAs } from "./models";
 import type { AgentOperation, TraceDelta, TraceRecord } from "./trace";
 import type { JobPage, JobQuery } from "./store";
-import type { Carry, LimitHit, ReplySink, TurnOutcome, TurnRequest } from "./turn";
+import type { Carry, LimitHit, ReplySink, ResumableTurn, ResumePoint, TurnOutcome, TurnRequest } from "./turn";
 import type { ListedFact } from "./facts";
 import type { JsonObject, JsonSchema, JsonValue } from "./json";
 import type { PromptMapApi } from "./prompt";
@@ -188,6 +188,15 @@ export interface JobDayCount {
 /** The owner's answer to a job that asks: go on, with the point it asks at next (none: it asks no more), or end it with what it has. */
 export type JobAnswer = { go: "on"; askAt?: number } | { go: "end" };
 
+/** How a job that is gone on with goes on (`JobsApi.resume`), each absent as it stood: its first agent's connection, model and effort for the rest of its run, a point of its work to go back to (`ResumePoint.call`), and more of its limits, added to what it had. */
+export interface JobResumeOptions {
+  connection?: string;
+  model?: string;
+  effort?: Effort;
+  from?: number;
+  more?: JobLimits;
+}
+
 /**
  * Why no job was started, or why a control did nothing (§3.4: no sentence of RPH's own reaches a
  * person): the fact with its numbers, which the host words from its own file.
@@ -211,10 +220,12 @@ export type JobRefusal =
   | { refused: "not-at-limit"; id: string }
   /** His job-start hook kept the job from starting (§5.4 "Hooks"): the hook, and its reason in its own words. */
   | { refused: "hook"; hook: string; reason: string }
-  /** A tag check named none of his connections. */
+  /** A tag check, or a job gone on with (`resume`), named none of his connections. */
   | { refused: "connection"; connection: string }
   /** A tag check's part is missing, switched off or not as it needs: `tag-check` holds no turn, or `reply-contract` names no tags. */
-  | { refused: "part"; part: "tag-check" | "reply-contract" };
+  | { refused: "part"; part: "tag-check" | "reply-contract" }
+  /** A job gone on with named a point its work does not hold (`JobResumeOptions.from`). */
+  | { refused: "point"; id: string; call: number };
 
 /**
  * The Jobs page's way to the jobs (§13.5). Each member names the user it acts for, and a job is found
@@ -266,8 +277,16 @@ export interface JobsApi {
    * owner talks with, on his word in a talk (C-24).
    */
   carryOn(user: string, id: string, more: JobLimits): Promise<JobView | JobRefusal>;
-  /** An interrupted job goes on from the last call its own session holds, with what it had done and spent. Owner's presses only, or the agent the owner talks with, on his word in a talk (C-24). */
-  resume(user: string, id: string): Promise<JobView | JobRefusal>;
+  /**
+   * A job that was interrupted, failed or was cancelled goes on from the last call its own session
+   * holds, the same job, with what it had done and spent: on another connection, model or effort for
+   * its first agent, from an earlier point of its work (what its tools wrote after it stands), or
+   * with more of its limits, as `options` say. Owner's presses only, or the agent the owner talks
+   * with, on his word in a talk (C-24).
+   */
+  resume(user: string, id: string, options?: JobResumeOptions): Promise<JobView | JobRefusal>;
+  /** What of a job that was interrupted, failed or was cancelled can be gone on with: its first agent's whole answers as points, and whether its work is whole (false: rebuilt without its thinking). A read. */
+  resumable(user: string, id: string): Promise<{ points: ResumePoint[]; whole: boolean } | JobRefusal>;
   /** The owner's answer to a job that asks: it goes on in its own session, or ends with what it has. Owner's presses only, or the agent the owner talks with, on his word in a talk (C-24). */
   answer(user: string, id: string, answer: JobAnswer): Promise<JobView | JobRefusal>;
   /**
@@ -914,6 +933,14 @@ export interface Harness {
    * stops every agent of the turn.
    */
   answer(req: TurnRequest, sink: ReplySink, signal: AbortSignal): Promise<TurnOutcome>;
+  /**
+   * The newest run of the scope's session (`scope.session`) when it ended unfinished (failed after its
+   * tries, stopped, at one of the turn's limits, cut off by a restart) and can be gone on with
+   * (`TurnRequest.resume`); none when it cannot (`resume.turns` off, its turn left the path, a later
+   * run of the session let it go, a run of the session is under way, older than `resume.keepHours`).
+   * A read: it changes nothing, and nothing goes on by itself.
+   */
+  resumable(scope: Scope): Promise<ResumableTurn | undefined>;
   /**
    * The host: this turn is off the path (swiped away, deleted, or dropped by the host because it kept
    * nothing of it: a stop before the reply's first word, a failure). Its work is cancelled, its jobs

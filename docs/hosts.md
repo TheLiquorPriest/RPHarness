@@ -65,6 +65,18 @@ the user and its session.
   `progress` lines apart) and ends with `finish` or `error`. Give the prompt to the prompt port first.
 - `harness.turnLeft(scope)` when a turn leaves the path (a swipe, a delete, or a turn you dropped
   because it kept nothing); `harness.turnShown(scope)` when an earlier attempt is shown again.
+- **A turn that ended unfinished** (failed after its tries, stopped, at one of the turn's limits, or
+  cut off by a restart) with no reply released is kept to go on with, while `resume.turns` is on:
+  keep its attempt on the path rather than dropping it. `harness.resumable(scope)` gives it
+  (`ResumableTurn`: why it ended, its error or limit, when, its calls and spend, the reply shown,
+  its lead's connection, model and effort, its lead's whole answers as points to go back to, and
+  `whole`: false where its work comes back from the session file, without its thinking), or nothing.
+  Show Resume on it, with the connection, model, effort, point and more of the turn's limits to
+  choose; go on with `harness.answer` as for the turn, its request carrying `resume`
+  (`ResumeOptions`; `shown: "keep"` goes on from the break of a reply already shown, where your
+  writer adds to its message). The outcome says `resumed`; a resume that cannot be gone on with
+  ends `failed` with `code: "resume"` and why (`resume`). The session's next run, `turnLeft` and
+  `turnShown` of its turn, and `resume.keepHours` let it go; nothing is deleted.
 - `harness.talk(scope, agent, message, sink, signal)`, there only where you give the `durable` port:
   the user's message to the agent `agent` names, outside any turn (the Assistant). `scope.session`
   is the thread, an id you pick; its first message opens it as a talk session, which stays open. A
@@ -130,8 +142,10 @@ the user and its session.
   interrupted and told; one that only waited is queued again, and one that was asking still asks,
   its question kept, with no call until it is answered. A job started with
   `JobStart.afterRestart: "interrupted"` (for a host whose own record of it does not outlast the
-  process) is always kept as interrupted, with Resume, and nothing of it runs. Every other run a
-  restart cut off (a turn's, a talk's) is ended when its database is next opened, and logged.
+  process) is always kept as interrupted, with Resume, and nothing of it runs. A job that failed or
+  was cancelled can be gone on with too (`harness.jobs.resume(user, id, options)`, its points from
+  `harness.jobs.resumable(user, id)`), beside Again. Every other run a restart cut off (a turn's, a
+  talk's) is ended when its database is next opened, and logged; a turn's is kept to go on with.
 - **One process to a folder.** A session's database is held by the process that opened it: a second
   process's open is refused at once with an error whose `code` is `seat_held` (`SeatHeld`), whose
   words say so, to show the user. A host that only looks gives a port with `readOnly: true`, which
@@ -168,7 +182,7 @@ the user and its session.
 ## Checking a host: the kit
 
 `rp-harness/testing/kit` checks each port against what the contract asks, area by area (`files`,
-`chat`, `lore`, `prompt`, `facts`, `tools`, `store`, `trace`, `models`, `durable`; the last asks nothing of a host that gives no `durable` port). Give it a factory that lays
+`chat`, `lore`, `prompt`, `facts`, `tools`, `store`, `trace`, `models`, `durable`; the last asks nothing of a host that gives no `durable` port, and holds the resumable cases: a lead's work and a turn's ended batches found again after a close). Give it a factory that lays
 the kit's seed (`KIT_SEED`: a user, a chat, its files, messages, lore) into a fresh place in your
 host's own way and makes the environment over it:
 

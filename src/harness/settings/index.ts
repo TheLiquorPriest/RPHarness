@@ -41,13 +41,14 @@ import { PROMPT } from "./prompt";
 import { REPLY } from "./reply";
 import { RULES } from "./rules";
 import { TOOLS } from "./tools";
+import { RESUME } from "./resume";
 import { SESSIONS } from "./sessions";
 import { TALK } from "./talk";
 import { TRACE, TRACE_GONE } from "./trace";
 import { USAGE } from "./usage";
 
 /** The groups of settings RPH reads, in the order the list gives them. A new group is one line here. */
-export const GROUPS = [LIMITS, AGENTS, USAGE, JOBS, MODELS, CALLS, REPLY, TOOLS, MCP, HOOKS, RULES, TRACE, PROMPT, COMPACTION, SESSIONS, DURABLE, TALK] as const;
+export const GROUPS = [LIMITS, AGENTS, USAGE, JOBS, MODELS, CALLS, REPLY, TOOLS, MCP, HOOKS, RULES, TRACE, PROMPT, COMPACTION, SESSIONS, RESUME, DURABLE, TALK] as const;
 
 /** Keys the harness once read and reads no longer, each with what holds in its place. */
 const GONE: Readonly<Record<string, string>> = { ...TRACE_GONE };

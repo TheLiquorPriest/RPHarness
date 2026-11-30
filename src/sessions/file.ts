@@ -6,7 +6,7 @@
 //
 // Which entries are on the path is worked out from the file alone, by reading it in order, so a
 // harness that starts again finds the session as it stood.
-import type { JsonObject, JsonValue, SessionParent, TurnKind, Usage } from "../contract";
+import type { Effort, HaltCause, JsonObject, JsonValue, SessionParent, TurnKind, Usage } from "../contract";
 import { isMapping } from "../files/header";
 
 /**
@@ -233,7 +233,31 @@ export interface SpentEntry extends EntryBase {
   ms: number;
 }
 
-export type SessionEntry = OpeningEntry | OpenedEntry | OpensWithEntry | TurnEntry | IntentEntry | MessageEntry | CallEntry | ResultEntry | CachedEntry | ClosedEntry | ReopenedEntry | LeftEntry | ShownEntry | CompactedEntry | UncompactedEntry | CompactEntry | AppliedEntry | SpentEntry;
+/**
+ * A run of a turn ended unfinished and was kept to be gone on with (`Harness.resumable`): why
+ * (`cause`), the turn's error or limit as given, the reply text the player was shown, the lead's
+ * definition and what it ran on, the entry after which the lead's work this run went on with began
+ * (`from`: the run's own start, or, for a run that went on with an earlier one, that one's), and
+ * whether a session database held the work (`whole`). Written after the run's `spent`. A run that
+ * ends with nothing after its entries but this mark can be gone on with; one a restart cut off has
+ * neither. A mark: it is never the leaf, nor its turn's tip.
+ */
+export interface HaltedEntry extends EntryBase {
+  type: "halted";
+  turn: string;
+  cause: Exclude<HaltCause, "restart">;
+  error?: JsonObject;
+  limit?: JsonObject;
+  shown: string;
+  lead: { definition: string; connection: string; model: string; effort?: Effort };
+  from: string;
+  whole: boolean;
+}
+
+export type SessionEntry = OpeningEntry | OpenedEntry | OpensWithEntry | TurnEntry | IntentEntry | MessageEntry | CallEntry | ResultEntry | CachedEntry | ClosedEntry | ReopenedEntry | LeftEntry | ShownEntry | CompactedEntry | UncompactedEntry | CompactEntry | AppliedEntry | SpentEntry | HaltedEntry;
+
+/** The entries of a turn's runs as they work, by which the newest run of a session is found, and what it ended with. */
+const WORKED: Readonly<Record<string, true>> = { turn: true, intent: true, message: true, call: true, result: true, compacted: true, spent: true, halted: true };
 
 /** One line of the file, as written. */
 export function lineOf(item: SessionHeader | SessionEntry): string {
@@ -294,6 +318,10 @@ function isEntry(v: Record<string, unknown>): boolean {
       const usage = v["usage"];
       return str(v["turn"]) && isMapping(usage) && USAGE_FIELDS.every((field) => typeof usage[field] === "number") && (v["rounds"] === undefined || typeof v["rounds"] === "number") && typeof v["ms"] === "number";
     }
+    case "halted": {
+      const lead = v["lead"];
+      return str(v["turn"]) && (v["cause"] === "failed" || v["cause"] === "stopped" || v["cause"] === "limit") && str(v["shown"]) && str(v["from"]) && typeof v["whole"] === "boolean" && isMapping(lead) && str(lead["definition"]) && str(lead["connection"]) && str(lead["model"]) && optional(v["error"], isMapping) && optional(v["limit"], isMapping);
+    }
     default:
       return false;
   }
@@ -351,7 +379,7 @@ export function parseSession(text: string): ParsedSession {
  *   owner's "Apply now" mark, in the order of the file, wherever either stands; neither mark is ever
  *   the leaf;
  * - what a turn's runs spent stands from its mark until a newer one for that turn is written; the
- *   mark is never the leaf, nor its turn's tip;
+ *   mark is never the leaf, nor its turn's tip; nor is a run's mark that it ended unfinished;
  * - the owner's undo of his close takes that closing back wherever it stands; the mark is never the
  *   leaf.
  *
@@ -379,6 +407,9 @@ export class SessionLog {
   readonly #openings = new Map<string, OpeningEntry>();
   /** What each turn's runs spent, the newest mark of each, in the order of the file. */
   readonly #spent = new Map<string, SpentEntry>();
+  /** Each turn's newest entry of its runs' work (`WORKED`), and the newest of them all: the session's newest run. */
+  readonly #worked = new Map<string, SessionEntry>();
+  #newest: SessionEntry | undefined;
   /** The owner's undo of each closing he took back, by the closing. */
   readonly #reopened = new Map<string, ReopenedEntry>();
   /** The summaries the owner undid, by the summary. */
@@ -395,6 +426,7 @@ export class SessionLog {
     this.#places.set(entry.id, this.entries.length);
     this.entries.push(entry);
     this.#byId.set(entry.id, entry);
+    this.#work(entry);
     switch (entry.type) {
       case "opened":
         this.#opened ??= entry;
@@ -443,6 +475,8 @@ export class SessionLog {
         return;
       case "spent":
         this.#spent.set(entry.turn, entry);
+        return;
+      case "halted":
         return;
       case "reopened":
         if (!this.#reopened.has(entry.closing)) this.#reopened.set(entry.closing, entry);
@@ -498,6 +532,23 @@ export class SessionLog {
   /** What a turn's runs have spent so far: its newest mark, in the order of the file. */
   spent(turn: string): SpentEntry | undefined {
     return this.#spent.get(turn);
+  }
+
+  /** The turn of the session's newest run: the turn whose runs wrote last. */
+  get newestRun(): string | undefined {
+    const newest = this.#newest;
+    return newest !== undefined && "turn" in newest ? newest.turn : undefined;
+  }
+
+  /** A turn's newest entry of its runs' work: a `halted` mark when its last run ended unfinished, a `spent` when it ended so, anything else when a run of it was cut off (or works now). */
+  lastWorked(turn: string): SessionEntry | undefined {
+    return this.#worked.get(turn);
+  }
+
+  #work(entry: SessionEntry): void {
+    if (!Object.hasOwn(WORKED, entry.type) || !("turn" in entry) || entry.turn === undefined) return;
+    this.#worked.set(entry.turn, entry);
+    this.#newest = entry;
   }
 
   /** The owner's undo that took back the closing `id`, if he took it back. */

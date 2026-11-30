@@ -34,6 +34,7 @@ import { questionsCannot } from "./judge";
 import { agentEffort, agentLimits, DEFAULT_SETTINGS, formFor, readModelSettings, readSettings } from "./settings";
 import { definitionSkills } from "./skills";
 import { Turn, type TurnCore } from "./turn";
+import { haltedRun, resumableOf, tooOld } from "./resume";
 import { Talks } from "./talk";
 import { Registry } from "../tools";
 import { worded } from "../tools/registry";
@@ -54,6 +55,11 @@ export interface CreateHarnessOptions extends HarnessOptions {
 
 function turnKey(scope: Scope): string {
   return JSON.stringify([scope.user, scope.chat, scope.turn ?? null]);
+}
+
+/** Whether two scopes are of one session: a run of it under way keeps an earlier one of it from being gone on with. */
+function sameSession(a: Scope, b: Scope): boolean {
+  return a.user === b.user && a.chat === b.chat && a.session === b.session;
 }
 
 export function createHarness(env: Environment, options: CreateHarnessOptions = {}): Harness {
@@ -141,6 +147,12 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     ...(talks !== undefined ? { talk: (scope: RunScope, agent: string, message: string, sink: ReplySink, signal?: AbortSignal) => talks.talk(scope, agent, message, sink, signal), talks: talks.api } : {}),
 
     async answer(req, sink, signal) {
+      // A request that would go on with the turn's earlier run, while a run of its session is under way, does not: nothing of it runs.
+      if (req.resume !== undefined && [...turns.values()].some((turn) => sameSession(turn.scope, req.scope))) {
+        const error = { code: "resume" as const, resume: { refused: "running" as const } };
+        sink.error(error);
+        return { status: "failed", released: false, error, usage: { calls: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, reply: "" };
+      }
       const turn = new Turn(core, req, sink);
       const key = turnKey(req.scope);
       turns.set(key, turn);
@@ -155,6 +167,28 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
         answering.delete(answered);
         if (turns.get(key) === turn) turns.delete(key);
       }
+    },
+
+    async resumable(scope) {
+      const guidance = loadGuidance(env.files, scope);
+      const settings = await readSettings(guidance, env, scope);
+      if (!settings.resume.turns || [...turns.values()].some((turn) => sameSession(turn.scope, scope))) return undefined;
+      return book.with(scope, async (file) => {
+        const run = haltedRun(file.log);
+        if ("refused" in run || tooOld(run.at, settings.resume.keepHours, env.clock.now())) return undefined;
+        const whole = (run.halted?.whole ?? true) && seats !== undefined;
+        if (!whole && !settings.resume.fromRebuilt) return undefined;
+        // A run a restart cut off left no mark of what its lead ran on: its definition's connection as it stands now.
+        let lead = run.halted?.lead;
+        if (lead === undefined) {
+          const name = file.log.turn(run.turn)?.lead ?? "";
+          const definition = await guidance.definition(name);
+          const list = await layer.api.list(scope.user).catch(() => undefined);
+          const view = list === undefined ? undefined : connectionNamed(list, definition?.model);
+          lead = { definition: name, connection: view?.name ?? definition?.model ?? "default", model: view?.model ?? "" };
+        }
+        return resumableOf(file.log, scope, run, lead, whole);
+      });
     },
 
     async turnLeft(scope) {

@@ -291,6 +291,16 @@ Where a host gives a place for each root session's database (`Environment.durabl
 | `durable.persistWithinMs` | whole ≥ 0 | 1000 | shipped, global | **Longest an answer waits to be stored.** Milliseconds a piece of an answer being written may wait in memory before it is stored: about this much of an answer is what a crash may lose. |
 | `durable.pageBytes` | whole from 512 to 65536 | 1024 | shipped, global | **Page size of a new session's database.** Bytes in each page of a session's database, set when the database is made; one made before keeps its own. A smaller page keeps a database that holds little small: every job has one of its own. SQLite takes a power of two from 512 to 65536. |
 
+## `resume`
+
+Going on with a turn whose run ended unfinished (`harness.resumable`, `TurnRequest.resume`): from where it stood, nothing it finished done again.
+
+| Key | Takes | Default | Levels | What it is |
+|---|---|---|---|---|
+| `resume.turns` | yes or no | yes | all | **Turns can be gone on with.** A turn's run that ended without finishing (its model call failed after its tries, it was stopped, it reached one of the turn's limits, or a restart cut it off) is kept so that it can be gone on with from where it stood, on your press: nothing it finished is done again. Off: such a turn can only be played again. |
+| `resume.keepHours` | whole ≥ 1, or `~` | none | all | **Keep a turn to go on with for.** Hours a turn's run that ended unfinished can still be gone on with. Without it, until the session's next run, or until the turn is swiped away or deleted. Letting it go deletes nothing. `~`: until the session's next run, or the turn leaves the path. |
+| `resume.fromRebuilt` | yes or no | yes | all | **Go on without the thinking.** Where no session database holds a run's work, it can still be gone on with from the session file: its calls, their answers and its text as they were, its thinking lost. Off: such a run can only be played again. |
+
 ## `talk`
 
 How the user talks with an agent outside a turn (`harness.talk`, `harness.talks`): the Assistant's threads. A thread of no chat reads the shipped and global levels.

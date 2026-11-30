@@ -110,6 +110,13 @@ export class MessageReply implements TextChannel {
     return this.#o.stream ? this.#release.drop() : written;
   }
 
+  goOn(shown: string): void {
+    // Shown whole, a reply is sent only at its message's end: nothing of an earlier one was shown to go on from.
+    if (shown === "" || !this.#o.stream || !this.#claim()) return;
+    this.#release.goOnFrom(shown);
+    this.#state = "open";
+  }
+
   calling(): void {
     if (this.#state === "released" || this.#state === "checking") return;
     this.#unshown = true;

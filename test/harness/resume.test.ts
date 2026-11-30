@@ -8,7 +8,7 @@
 // its thinking, and said so. Invented words and tools only.
 import { expect, test } from "bun:test";
 import type { Answer } from "../../src/testing/rig";
-import { gate, request, said, stage, textOf, WatchedSink } from "./support";
+import { CHARACTER, CHAT, gate, request, said, stage, textOf, WatchedSink } from "./support";
 
 const WHOLE = process.env.RPH_TEST_DURABLE !== "0";
 // Invented words in the shape of a provider's.
@@ -102,7 +102,7 @@ test("a run stopped in the middle of a tool call goes on with that call answered
   const s = await stage({
     drafted: true,
     config: CONFIG,
-    tools: { world_query: { tier: "read", lane: "engine", description: "Fixture: reads the world.", run: async () => (await held, said("never")) } },
+    tools: { world_query: { tier: "read", lane: "engine", description: "Fixture: reads the world.", run: async () => (await held.opened, said("never")) } },
     answers: [{ pieces: [{ call: "world_query", args: {} }] }, REPLY],
   });
   const stop = new AbortController();
@@ -117,6 +117,81 @@ test("a run stopped in the middle of a tool call goes on with that call answered
   const line = lastText(s.model.requests[1]?.messages ?? []);
   expect(line).toContain("It was cut off when the player stopped it.");
   expect(line).toContain("A call that was under way when the work was cut off is answered as cut off: make it again if you still need what it was for.");
+  held.open();
+});
+
+const RESET = "The connection was closed or reset: The socket connection was closed unexpectedly.";
+/** No try again of a broken call, so the first break ends the run. */
+const NO_RETRY = "calls:\n  retries: 0\n  retryWaitSeconds: 0\n";
+const BROKE: Answer = { pieces: [{ text: "<intent>Calm first.</intent><reply>The hall is dark. Her candle gutters. Something " }], end: { error: RESET } };
+
+test("a run whose call broke while its reply went out goes on, under keep, from the break: the sink is given only what follows, and the reply is the shown text and the new together, once", async () => {
+  const s = await stage({ config: NO_RETRY, answers: [BROKE, { pieces: [{ text: "<reply>Her candle gutters. Something moves.</reply>" }] }] });
+
+  const first = await s.turn(request("t1", { lead: "lead" }));
+  expect(first.outcome.status).toBe("failed");
+  const shown = first.sink.text;
+  expect(shown).toBe("The hall is dark. Her candle gutters. Something ");
+  expect(await s.harness.resumable(request("t1").scope)).toMatchObject({ cause: "failed", shown });
+
+  const { outcome, sink } = await s.turn(request("t1", { lead: "lead", resume: { shown: "keep" } }));
+  expect(outcome).toMatchObject({ status: "released", reply: "The hall is dark. Her candle gutters. Something moves.", resumed: { after: "failed" } });
+  expect(sink.text).toBe("moves.");
+  expect(await Bun.file(`${s.dir}/files/chats/${CHARACTER}/${CHAT}/sessions/s1/turns/t1/output/reply.md`).text()).toBe("The hall is dark. Her candle gutters. Something moves.");
+  // The lead was told where the reply broke, after the line it goes on under.
+  const again = s.model.requests[1]!.messages;
+  expect(textOf(again.at(-2)!)).toStartWith("Your work on this turn was cut off");
+  expect(textOf(again.at(-1)!)).toContain("Something");
+});
+
+test("the same run gone on with under drop (the default) writes its reply whole again", async () => {
+  const s = await stage({ config: NO_RETRY, answers: [BROKE, { pieces: [{ text: "<reply>The hall is dark. Something moves.</reply>" }] }] });
+  await s.turn(request("t1", { lead: "lead" }));
+
+  const { outcome, sink } = await s.turn(request("t1", { lead: "lead", resume: {} }));
+  expect(outcome).toMatchObject({ status: "released", reply: "The hall is dark. Something moves." });
+  expect(sink.text).toBe("The hall is dark. Something moves.");
+  expect(await Bun.file(`${s.dir}/files/chats/${CHARACTER}/${CHAT}/sessions/s1/turns/t1/output/reply.md`).text()).toBe("The hall is dark. Something moves.");
+  // Its last message is the line it goes on under: nothing tells it of a break.
+  expect(lastText(s.model.requests[1]!.messages)).toStartWith("Your work on this turn was cut off");
+});
+
+const BOSS = "---\nname: boss\ndescription: Fixture keeper of the lighthouse's log.\nmodel: default\ntools: [task]\n---\nFixture boss: you split the log among pieces, then answer between <reply> and </reply>.\n";
+const BATCHES = ["the north lamp", "the south lamp", "the fog bell"];
+
+test.skipIf(!WHOLE)("a turn stopped while some of its task's pieces had ended goes on: asked for the same batches, the ended ones are answered as they ended, and only the rest run", async () => {
+  const held = gate();
+  const asked = [0, 0, 0];
+  /** The batch a request is a piece of, counted from 1; 0 for the lead. */
+  const batchOf = (messages: readonly { role: string; content: unknown }[]): number => BATCHES.findIndex((_, at) => messages.some((message) => message.role === "user" && textOf(message).includes(`Batch ${at + 1}:`))) + 1;
+  const route: Answer = async (req) => {
+    const batch = batchOf(req.messages);
+    if (batch === 0) {
+      const answered = req.messages.some((message) => message.role === "toolResult" && message.toolName === "task" && !message.isError);
+      if (answered) return { pieces: [{ text: "<reply>Every lamp is logged.</reply>" }] };
+      const again = req.messages.some((message) => message.role === "toolResult" && message.toolName === "task");
+      return { pieces: [{ call: "task", args: { pieces: BATCHES.map((entry, at) => ({ brief: `Batch ${at + 1}: log ${entry}.`, name: `batch ${at + 1}` })) }, id: again ? "t-2" : "t-1" }] };
+    }
+    asked[batch - 1]! += 1;
+    if (batch === 3 && !held.isOpen) await held.opened;
+    return { pieces: [{ text: `Batch ${batch} logged.` }] };
+  };
+  const s = await stage({ config: CONFIG, files: { ".agents/boss.md": BOSS }, answers: Array.from({ length: 8 }, () => route) });
+  const stop = new AbortController();
+  const turn = s.turn(request("t1", { lead: "boss" }), new WatchedSink(s.clock), stop.signal);
+  await s.trace.seen(() => s.trace.of("agent_ended").filter((record) => record.event.status === "done").length >= 2 && asked[2] === 1);
+  stop.abort();
+  expect((await turn).outcome.status).toBe("stopped");
+  held.open();
+  expect(asked).toEqual([1, 1, 1]);
+
+  const { outcome } = await s.turn(request("t1", { lead: "boss", resume: {} }));
+  expect(outcome).toMatchObject({ status: "released", reply: "Every lamp is logged.", resumed: { after: "stopped" } });
+  // Batches 1 and 2 were answered as they ended; only batch 3 ran again.
+  expect(asked).toEqual([1, 1, 2]);
+  const answer = s.trace.of("tool_ended").find((record) => record.event.callId === "t-2")?.event.result;
+  const text = answer === undefined ? "" : textOf(answer);
+  for (const at of [1, 2, 3]) expect(text).toContain(`Batch ${at} logged.`);
 });
 
 test("a later turn of the session, the turn leaving the path, and the setting switched off each let it go", async () => {

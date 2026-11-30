@@ -1,10 +1,13 @@
 // What broke a model call that failed (§13.2), and whether and when it is made again. A call is
 // sorted by what its layer knew of it (the HTTP status its server answered with, that no server was
-// reached, that its answer went silent, that it was never sent) and, where that says nothing, by
-// its words: the plain words the layer gives a broken connection (words.ts) and the provider's own.
-// What making it again can help is made again as the settings say; what it cannot help (no credit,
-// a key refused, a request the provider calls invalid, a prompt past the model's window, a call
-// never sent) never is. A stop and a limit are no failures: the work ends where it stands.
+// reached, that its answer went silent, that it was never sent, the provider's own stop reason) and,
+// where that says nothing, by its words: the plain words the layer gives a broken connection
+// (words.ts) and the provider's own. What making it again can help is made again as the settings
+// say; what it cannot help (no credit, a key refused, a request the provider calls invalid, a prompt
+// past the model's window, a call never sent) never is. A request the provider refused under its own
+// policy (`refused`) is made again as it is as many times as `calls.refusalRetries` says, whatever
+// the other settings say: its run then goes on on the connection for refusals where one is named.
+// A stop and a limit are no failures: the work ends where it stands.
 //
 // The wait before each try starts at `calls.retryWaitSeconds` and grows as the settings say, never
 // past the longest they allow; a provider that asks for a wait (a `Retry-After` header, or "try
@@ -29,13 +32,18 @@ export interface FailureFacts {
   asked?: number;
   /** Its connection's own count of retries, where the connection sets one. */
   retries?: number;
+  /** The provider's own reason its answer stopped (pi-ai's `rawStopReason`), where its answer gave one. */
+  stop?: string;
+  /** The category the provider gave a refusal, where its answer named one. */
+  category?: string;
 }
 
-/** What broke a call: its kind, the HTTP status where there was one, and the wait its provider asked for where it asked one, in milliseconds. */
+/** What broke a call: its kind, the HTTP status where there was one, the wait its provider asked for where it asked one, in milliseconds, and the category a provider gave its refusal. */
 export interface CallFailure {
   kind: CallFailureKind;
   status?: number;
   asked?: number;
+  category?: string;
 }
 
 /** A status at the head of the layer's words ("529: Overloaded"). */
@@ -47,6 +55,14 @@ const OVERLOADED = /overloaded|rate[_ ]limit|too many requests|slow down|at capa
 const CONNECTION = /closed or reset|connection was refused|was refused|could not be resolved|\bE(?:CONNRESET|CONNABORTED|CONNREFUSED|PIPE|NOTFOUND|AI_AGAIN)\b|socket|stream ended|ended before|premature|fetch failed|network|terminated/i;
 const TIMEOUT = /timed out|timeout|went silent|gave no answer/i;
 const SERVER = /internal server error|server error|bad gateway|service unavailable|\bapi_error\b/i;
+/**
+ * A provider's stop reasons for a request it refused under its own policy, as pi-ai keeps them
+ * (`rawStopReason`): Anthropic's refusal and its stop for content its filters flagged, OpenAI's
+ * content filter, and Google's stops for safety, prohibited content, its blocklist and personal data.
+ */
+const REFUSING_STOPS: Readonly<Record<string, true>> = { refusal: true, sensitive: true, content_filter: true, SAFETY: true, PROHIBITED_CONTENT: true, BLOCKLIST: true, SPII: true, IMAGE_SAFETY: true, IMAGE_PROHIBITED_CONTENT: true };
+/** A refusal in the words pi-ai or a provider gives it, where no stop reason reached the layer: Anthropic's explanations, pi-ai's own words for each such stop, Google's prompt blocked. */
+const REFUSED = /request was blocked|violat\w* (?:\S+ ){0,4}?(?:terms of service|usage polic|acceptable use)|refused to complete the request|content filtering policy|Provider stopped with: (?:sensitive|SAFETY|PROHIBITED_CONTENT|BLOCKLIST|SPII|IMAGE_SAFETY|IMAGE_PROHIBITED_CONTENT)\b|Provider finish_reason: content_filter|prompt blocked:/i;
 /** A wait a provider asks for in its words: "Please try again in 6.124s", "retry after 20 seconds". */
 const ASKED = /(?:try again|retry)(?: (?:in|after))? (\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?)\b/i;
 
@@ -84,13 +100,18 @@ function byStatus(status: number, words: string): CallFailureKind {
   return TOO_LONG.test(words) ? "too-long" : "invalid";
 }
 
-/** What broke a call, by what the layer knew of it and else by its words. */
+/**
+ * What broke a call, by what the layer knew of it and else by its words. A refusal is known by the
+ * provider's stop reason first; by its words only where its server answered no status, or 400.
+ */
 export function failureOf(words: string, facts: FailureFacts = {}): CallFailure {
   const said = Number(STATUS.exec(words.trim())?.[1]);
   const status = facts.status !== undefined && facts.status >= 400 ? facts.status : said >= 400 && said <= 599 ? said : undefined;
   const asked = facts.asked ?? askedIn(words);
-  const kind: CallFailureKind =
-    status !== undefined
+  const refused = (facts.stop !== undefined && Object.hasOwn(REFUSING_STOPS, facts.stop)) || ((status === undefined || status === 400) && REFUSED.test(words));
+  const kind: CallFailureKind = refused
+    ? "refused"
+    : status !== undefined
       ? byStatus(status, words)
       : facts.unmade === true
         ? "unmade"
@@ -111,7 +132,7 @@ export function failureOf(words: string, facts: FailureFacts = {}): CallFailure 
                       : SERVER.test(words)
                         ? "server"
                         : "other";
-  return { kind, ...(status !== undefined ? { status } : {}), ...(asked !== undefined ? { asked } : {}) };
+  return { kind, ...(status !== undefined ? { status } : {}), ...(asked !== undefined ? { asked } : {}), ...(refused && facts.category !== undefined ? { category: facts.category } : {}) };
 }
 
 /** How a failed call is made again, as the settings say. */
@@ -128,6 +149,8 @@ export interface RetryTerms {
   asked: boolean;
   /** The kinds of failure that are made again (`calls.retryOn.<kind>`): never one a try cannot help. */
   kinds: readonly CallFailureKind[];
+  /** Times a request the provider refused is made again as it is (`calls.refusalRetries`), whatever its connection's count. */
+  refusals: number;
 }
 
 /** The model layer's retry settings, as `calls.*` gives them (times in milliseconds). */
@@ -138,16 +161,27 @@ export interface RetrySettings {
   retryMost: number;
   retryAsked: boolean;
   retryOn: Readonly<Record<(typeof RETRIED_KINDS)[number], boolean>>;
+  refusalRetries: number;
 }
 
 /** The terms a failed call is made again under, from the settings. */
 export function retryTermsOf(settings: RetrySettings): RetryTerms {
-  return { retries: settings.retries, wait: settings.retryWait, growth: settings.retryGrowth, most: settings.retryMost, asked: settings.retryAsked, kinds: RETRIED_KINDS.filter((kind) => settings.retryOn[kind]) };
+  return { retries: settings.retries, wait: settings.retryWait, growth: settings.retryGrowth, most: settings.retryMost, asked: settings.retryAsked, kinds: RETRIED_KINDS.filter((kind) => settings.retryOn[kind]), refusals: settings.refusalRetries };
 }
 
-/** Whether a failure is made again under the terms, its kind's switch on and a try left: `tried` is how many tries it was made again already. */
-export function retried(terms: RetryTerms, failure: CallFailure, tried: number, retries = terms.retries): boolean {
-  return tried < retries && (RETRIED_KINDS as readonly CallFailureKind[]).includes(failure.kind) && terms.kinds.includes(failure.kind);
+/** How many times a failure is made again in all: a refusal, as `calls.refusalRetries` says; any other, its connection's own count (`own`) where it sets one, else `calls.retries`. */
+export function retriesOf(terms: RetryTerms, failure: CallFailure, own?: number): number {
+  return failure.kind === "refused" ? terms.refusals : (own ?? terms.retries);
+}
+
+/**
+ * Whether a failure is made again under the terms, a try left (`tried` is how many tries it was made
+ * again already, of `retries`): a refusal, whatever the switches; any other, where its kind is one a
+ * try can help and its switch is on.
+ */
+export function retried(terms: RetryTerms, failure: CallFailure, tried: number, retries = retriesOf(terms, failure)): boolean {
+  if (tried >= retries) return false;
+  return failure.kind === "refused" || ((RETRIED_KINDS as readonly CallFailureKind[]).includes(failure.kind) && terms.kinds.includes(failure.kind));
 }
 
 /** The wait before a try, in milliseconds: `tried` tries made again before it, the wait grown that many times, the provider's asked wait where it is kept to, never past the longest. */

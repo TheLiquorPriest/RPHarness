@@ -131,6 +131,12 @@ export class TagReply implements TextChannel {
     return this.#release.drop();
   }
 
+  goOn(shown: string): void {
+    if (shown === "" || !this.#claim()) return;
+    this.#release.goOnFrom(shown);
+    this.#state = "open";
+  }
+
   end(_message: AssistantMessage): void {
     const inIntent = this.#parser.inside === "intent";
     for (const part of this.#parser.end()) this.#take(part);

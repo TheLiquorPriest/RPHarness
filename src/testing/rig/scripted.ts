@@ -61,10 +61,10 @@ export interface Reply {
   /**
    * How the answer ends, after its pieces: as the model finished ("stop", or "toolUse" for an answer
    * that calls a tool, which is what it ends with when this is left out), at its length limit
-   * ("length"), with a provider's error in its words, or "cut": the stream stops there, as one that
-   * drops does.
+   * ("length"), with a provider's error in its words (and the provider's own stop reason, `stop`,
+   * as pi-ai keeps it), or "cut": the stream stops there, as one that drops does.
    */
-  end?: "stop" | "toolUse" | "length" | "cut" | { error: string };
+  end?: "stop" | "toolUse" | "length" | "cut" | { error: string; stop?: string };
   /** The call's signal is ignored: the pieces keep coming after it ends. */
   ignoreAbort?: boolean;
 }
@@ -296,6 +296,7 @@ export function scriptedModel(answers: readonly Answer[], options: ScriptedOptio
         // A provider's stream that breaks leaves its open block as it was.
         message.stopReason = "error";
         message.errorMessage = end === "cut" ? CUT_WORDS : end.error;
+        if (typeof end === "object" && end.stop !== undefined) message.rawStopReason = end.stop;
         out.push({ type: "error", reason: "error", error: message });
         return;
       }

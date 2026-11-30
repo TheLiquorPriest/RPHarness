@@ -9,7 +9,7 @@ import type { JobView } from "./harness";
 import type { JsonValue } from "./json";
 import type { PromptNotice } from "./prompt";
 import type { ToolResult } from "./tools";
-import type { LimitHit, Release, RunOutcome, Sampling, TurnKind } from "./turn";
+import type { HaltCause, LimitHit, Release, RunOutcome, Sampling, TurnKind } from "./turn";
 import type { ApprovalAnswer, LanePermission } from "./approvals";
 import type { Switchable, SwitchState } from "./switches";
 
@@ -74,9 +74,12 @@ export type AgentStatus = "done" | "asked" | "limit" | "stopped" | "failed";
  * again cannot help or is not the engine's to decide: `credit` (no credit or quota left), `key` (a
  * key or sign-in refused), `invalid` (a request the provider calls invalid), `too-long` (a prompt
  * past the model's window: the run's point makes room instead), `unmade` (the call was never sent:
- * no key, a switch not on, bigger than the connection's minute).
+ * no key, a switch not on, bigger than the connection's minute). `refused` (the provider refused
+ * the request under its own policy: Anthropic's stop reason `refusal`, a stop for content its
+ * filters flagged, or words that say so) has settings of its own: it is made again as it is
+ * `calls.refusalRetries` times, then, where `calls.refusalFallback` names a connection, on that one.
  */
-export type CallFailureKind = "connection" | "timeout" | "overloaded" | "server" | "other" | "credit" | "key" | "invalid" | "too-long" | "unmade";
+export type CallFailureKind = "connection" | "timeout" | "overloaded" | "server" | "other" | "credit" | "key" | "invalid" | "too-long" | "unmade" | "refused";
 
 /**
  * Where in a model call it broke: before any of its answer came (`before`); while it thought
@@ -189,12 +192,15 @@ export type TraceEvent =
   /** A run began: a turn, a job's run, or a talk with an agent; `lead` is the definition it started with. */
   | { kind: "run_started"; run: "turn" | "job" | "talk"; turn?: TurnKind; lead: string }
   /**
-   * A run went on after RPH started again (build 2, a host that gives each root session a database):
-   * the work the process that stopped had under way, found where its database keeps it. `agents`:
-   * the handles of the agents whose work went on, each of which starts again with `agent_started`
-   * marked `resumed`.
+   * A run went on with work that ended unfinished: after RPH started again (`after: "restart"`, build
+   * 2, a host that gives each root session a database, the work the process that stopped had under
+   * way); or at the host's press, after a turn's or a job's run failed, was stopped or cancelled, or
+   * reached a limit. `agents`: the handles of the agents whose work went on, each of which starts
+   * again with `agent_started` marked `resumed`. `changed`: what the press changed for the run's main
+   * agent; `back`: the point of its work it went back to, and how many writes of tools after it
+   * stand; `whole: false`: the work was rebuilt without its thinking.
    */
-  | { kind: "resumed"; run: "turn" | "job" | "talk"; agents: string[]; after: "restart" }
+  | { kind: "resumed"; run: "turn" | "job" | "talk"; agents: string[]; after: "restart" | HaltCause | "cancelled"; changed?: { connection?: string; model?: string; effort?: Effort }; back?: { call: number; writes: number }; whole?: false }
   /**
    * An agent began work, on its model, in its own session, with what it was given by name. `effort`:
    * the level its model is sent; `set`: the level it is set to (by its definition, a setting or its
@@ -248,9 +254,19 @@ export type TraceEvent =
    * `tries`: the times the call has been made, this one among them. Made again (`retried`): after
    * `wait` milliseconds, the provider's own asked-for wait being `asked` where it gave one, of
    * `retries` retries in all. Not made again (a kind no try can help, its switch off, or its retries
-   * used up): the work ends on this failure.
+   * used up): the work ends on this failure, or, for `refused`, goes on on the connection for
+   * refusals where one is named (`call_fallback`). For `refused`: `words` are the provider's own
+   * explanation, `category` the category it gave the refusal where one reached RPH, and `kept` the
+   * file of the turn's folder the refused request is kept in, whole (`trace.keepRefused`).
    */
-  | { kind: "call_failed"; call: number; failure: CallFailureKind; words: string; at: CallBreakPoint; status?: number; tries: number; retries: number; retried: boolean; wait?: number; asked?: number }
+  | { kind: "call_failed"; call: number; failure: CallFailureKind; words: string; at: CallBreakPoint; status?: number; tries: number; retries: number; retried: boolean; wait?: number; asked?: number; category?: string; kept?: string }
+  /**
+   * A call failed as `failure` (`refused`) and its tries are spent: it is made again on another
+   * connection (`to`, its name and model) in place of the one it was made on (`from`), and the rest
+   * of the agent's run goes on there. Thinking the other model wrote is not sent to this one. Where
+   * the connection named for it could not be had, `error` says why and the work ends on the failure.
+   */
+  | { kind: "call_fallback"; call: number; failure: CallFailureKind; from: { connection: string; model: string }; to?: { connection: string; model: string }; error?: string }
   /**
    * A call held by its connection's throttle (§13.2): `minute`, its requests or tokens over the last
    * minute; `place`, its calls at once. Told as the wait begins, and again with `ms`, how long it
@@ -332,6 +348,14 @@ export type TraceEvent =
   | { kind: "said"; call: number; text: string }
   /** The reply was released (§10.7). */
   | { kind: "released"; release: Release }
+  /**
+   * A part of the turn's reply draft changed (RPH 1.2.1.3.05): `part`, its name, at its place
+   * `order` (from 1); `written` by the writer for the first time, `rewritten` by it in its place, or
+   * `edited` by `reply_edit`. `by` wrote or changed it, under the call `callId` (`write_reply`, the
+   * `agent_message` whose stretch wrote it, or `reply_edit`). `length`: the part's length after, in
+   * UTF-16 code units. `file`: the file of the turn's folder that holds it whole, in the agents' view.
+   */
+  | { kind: "reply_part"; part: string; order: number; op: "written" | "rewritten" | "edited"; by: AgentRef; callId: string; length: number; file?: string }
   /**
    * The turn went quiet and the chat's progress file has no line to send (§10.7, READINGS R-124):
    * nothing keeps it alive, so its limit on wall time was held at `time` milliseconds, under the ten

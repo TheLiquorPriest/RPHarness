@@ -60,6 +60,10 @@ export const MODELS = worded(
     retryOnOverloaded: { key: "calls.retryOn.overloaded", takes: { type: "yesNo" }, default: true, perConnection: false, levels: SHARED, at: "model.retryOn.overloaded" },
     retryOnServer: { key: "calls.retryOn.server", takes: { type: "yesNo" }, default: true, perConnection: false, levels: SHARED, at: "model.retryOn.server" },
     retryOnOther: { key: "calls.retryOn.other", takes: { type: "yesNo" }, default: true, perConnection: false, levels: SHARED, at: "model.retryOn.other" },
+    // The owner's word on a refused turn: a provider's refusal of a request under its own policy is no failure to throw an hour's turn away on. One plain try again, since one refused chain of three passed on its first, and each try can cost minutes of a long call.
+    refusalRetries: { key: "calls.refusalRetries", takes: { type: "whole", least: 0 }, default: 1, perConnection: false, levels: SHARED, at: "model.refusalRetries" },
+    // None until he names one: a refused call's run goes on on this connection, by its name or id, with its own model, once the tries above are spent.
+    refusalFallback: { key: "calls.refusalFallback", takes: { type: "text" }, default: null, orNone: true, none: "none: the run ends on the refusal", perConnection: false, levels: SHARED, at: "model.refusalFallback" },
     // Series 1.2 (its plan's section 5.1): `auto` asks the long lifetime of what turns share while the chat is in play and the short one of the rest; each other value asks one lifetime of everything.
     cacheRetention: { key: "calls.cacheRetention", takes: { type: "oneOf", values: ["none", "short", "long", "auto"] }, default: "auto", perConnection: false, levels: SHARED, at: "model.cacheRetention" },
     // A connection's own, by its name or id, over `calls.cacheRetention`; an agent's definition's own stands over both (`agents.ts`).

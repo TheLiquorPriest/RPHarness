@@ -3,7 +3,8 @@
 // and then each skill's whole text, laid out by the skills part's `loaded` block, go in with the
 // agent's first call, after what starts it; the opening a provider's cache holds is untouched. Its
 // `fact:` is tested as `turn-start`'s is. A skill that is `when` for the agent is not listed, and the
-// rule is what puts it before the agent. Every text is invented.
+// rule is what puts it before the agent. `skill_load` asked for a skill such a rule put before the
+// agent, or one that is `always` for it, gives nothing and says it is there. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import type { Message } from "@earendil-works/pi-ai";
 import type { RuleFiring } from "../../src/contract";
@@ -82,4 +83,35 @@ test("a run-start rule with skills and a fact gives a job's agent the tides whol
   expect(after(sent)).not.toContain("fixture-knots");
   // A job's firings are in the trace: no turn tells the host of them.
   expect(s.trace.of("rule_fired").map((record) => [record.event.firing.rule, record.event.firing.moment, record.event.firing.agent.definition, record.event.firing.fact?.name])).toEqual([["keeper-tides", "run-start", "keeper", "todo.open"]]);
+});
+
+test("skill_load asked for a skill already set out whole before the agent, always for it or put before it by a rule in this run, answers that it is and gives nothing; one only listed or when is given whole", async () => {
+  const OWN = '---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [skill_load]\nskills: { "*": when, fixture-knots: always, fixture-ropes: listed }\ngiven: [prompt:*, briefing]\n---\nFixture chief: you run the turn.\n';
+  const skill = (name: string): string => `---\nname: ${name}\ndescription: Fixture - load it for ${name}.\n---\nFixture body of ${name}.\n`;
+  const s = (open = await stage({
+    files: { ".agents/chief.md": OWN, ".skills/fixture-tides/SKILL.md": TIDES, ".skills/fixture-knots/SKILL.md": skill("fixture-knots"), ".skills/fixture-ropes/SKILL.md": skill("fixture-ropes"), ".skills/fixture-sails/SKILL.md": skill("fixture-sails"), ".rules/tides-at-start.md": AT_START },
+    answers: [
+      {
+        pieces: [
+          { call: "skill_load", args: { name: "fixture-tides" }, id: "k-1" },
+          { call: "skill_load", args: { name: "fixture-knots" }, id: "k-2" },
+          { call: "skill_load", args: { name: "fixture-ropes" }, id: "k-3" },
+          { call: "skill_load", args: { name: "fixture-sails" }, id: "k-4" },
+        ],
+      },
+      { pieces: [{ text: "<reply>The tide is turning.</reply>" }] },
+    ],
+  }));
+
+  const { outcome } = await s.turn(request("t1", { lead: "chief" }));
+
+  expect(outcome.status).toBe("released");
+  const answered = (id: string): string => {
+    const found = s.model.requests[1]!.messages.find((message) => message.role === "toolResult" && message.toolCallId === id);
+    return found === undefined ? "" : textOf(found);
+  };
+  expect(answered("k-1")).toBe("skill_load loaded nothing: the skill fixture-tides is already set out whole before you. Work by it.");
+  expect(answered("k-2")).toBe("skill_load loaded nothing: the skill fixture-knots is already set out whole before you. Work by it.");
+  expect(answered("k-3")).toBe("Fixture body of fixture-ropes.\n");
+  expect(answered("k-4")).toBe("Fixture body of fixture-sails.\n");
 });

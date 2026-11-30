@@ -2,7 +2,7 @@
 // answer in: the lines of the prompt part `base-tools`, read through the turn's guidance when a tool
 // is called. Each tool's description and its arguments' are its own file in `.tools/`, read by the
 // harness with its other tools' files (`BASE_TOOLS`).
-import type { Environment, JsonValue, LoreEntry, Scope, ToolCtx, WebSearchPort } from "../../contract";
+import type { AgentRef, Environment, JsonValue, LoreEntry, Scope, ToolCtx, WebSearchPort } from "../../contract";
 import type { Guidance, SkillChoices } from "../../files/api";
 import type { LoopToolResult } from "../../loop/types";
 import { answer, type ToolText, type Words } from "../kit";
@@ -23,6 +23,8 @@ export interface BaseToolsDeps {
   guidance: Pick<Guidance, "part" | "skill" | "definition">;
   /** How skills stand before a definition's agents as the user's settings say (`agents.<definition>.skills`); none where they say nothing. */
   skills(definition: string): SkillChoices | undefined;
+  /** The skills a rule that fired has put before an agent, whole, in this run (`RuleRun.skillsGiven`); none: no rule puts any before it. */
+  skillsGiven?(agent: AgentRef): readonly string[];
   /** Each tool's file, by tool name. */
   texts: ReadonlyMap<string, ToolText>;
   /** Makes a gap check's id. */

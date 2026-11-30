@@ -10,6 +10,8 @@ export const TRACE = worded(
   {
     // What the floor test and the Turn page read (§17.1: the Author's first request), at one file per agent a turn.
     requests: { key: "trace.requests", takes: { type: "oneOf", values: ["first", "all", "none"] }, default: "first", perConnection: false, at: "requests" },
+    // For finding the cause of a refusal later; a refusal is rare, and its request is the one thing that tells why.
+    keepRefused: { key: "trace.keepRefused", takes: { type: "yesNo" }, default: true, perConnection: false, at: "keepRefused" },
     // A page that has left more of one run's items untaken than this is cut off and told so (§14, the live view), so no run waits on it; each run reads it for itself.
     liveBacklog: { key: "live.backlog", takes: { type: "whole", least: 1 }, default: 5000, perConnection: false, at: "liveBacklog" },
   },

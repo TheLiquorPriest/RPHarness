@@ -359,7 +359,7 @@ export const RULE_FIELDS = ["description", "title", "agents", "needs", "turns", 
 // ---------------------------------------------------------------- facts
 
 /** RPH's own facts. */
-export type OwnFactName = "todo.open" | "reply.released" | "reply.owed" | "prompt.notices" | "session.turns" | "window.tokens" | "window.resultTokens" | "limits.left";
+export type OwnFactName = "todo.open" | "reply.released" | "reply.owed" | "reply.parts" | "prompt.notices" | "session.turns" | "window.tokens" | "window.resultTokens" | "limits.left";
 
 /** RPH's own facts' values at a moment, given by whoever keeps them (the todo list, the reply, the prompt's notices). Absent: unknown, and a rule that tests it does not fire. */
 export type OwnFactValues = Partial<Record<OwnFactName, FactValue>>;
@@ -520,6 +520,8 @@ export interface RuleRun {
   answered(question: Question, yes: boolean): Promise<Answered | undefined>;
   /** Holds a rule's text for `agent`'s next briefing (`turnStart`): a question answered yes once the agent's work had ended. */
   hold(agent: AgentRef, fired: Fired): void;
+  /** The skills whose whole text a rule that fired has put before `agent` in this run, by name: `skill_load` answers for each that it is before it already. */
+  skillsGiven(agent: AgentRef): string[];
   /** The memory as it stands now, for the caller to keep with the session. */
   memory(): RuleMemory;
 }

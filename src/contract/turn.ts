@@ -1,7 +1,7 @@
 // One request to answer (§10.1, §10.2), where its reply goes (§10.7), and how the lead's run ended.
 
 import type { HistoryRange } from "./chat";
-import type { AgentRef, Scope, Usage } from "./common";
+import type { AgentRef, Effort, Scope, Usage } from "./common";
 import type { ContextBlock } from "./events";
 import type { PromptMessage } from "./prompt";
 import type { CallFailureKind } from "./trace";
@@ -100,7 +100,78 @@ export interface TurnRequest {
    * activate) is passed over.
    */
   letGo?: string[];
+  /**
+   * The request goes on with the turn's last run, as it stood when it ended unfinished
+   * (`Harness.resumable`), in place of starting the turn afresh: `scope.turn` names that turn, and
+   * `kind` is the kind it was asked as. The fixed context is this request's, as the host sends it now.
+   */
+  resume?: ResumeOptions;
 }
+
+/** Why a turn's run ended without finishing its work: a failure after its tries, a stop, one of the turn's limits, a restart that cut it off. */
+export type HaltCause = "failed" | "stopped" | "limit" | "restart";
+
+/** A whole answer of the lead's in the work a resume goes on with: a point the work can go back to. `call` counts the lead's whole answers in that work, from 1; `tools`, what the answer called. */
+export interface ResumePoint {
+  call: number;
+  at: number;
+  tools: string[];
+}
+
+/** More of the turn's own limits for the run that goes on (`limits.turn.*`), added to what they are. */
+export interface TurnMore {
+  calls?: number;
+  tokensIn?: number;
+  tokensOut?: number;
+  toolRounds?: number;
+  seconds?: number;
+}
+
+/** A turn's run that ended unfinished and can be gone on with. */
+export interface ResumableTurn {
+  scope: Scope & { turn: string };
+  cause: HaltCause;
+  /** For `failed`: the turn's error as it was given (for a refusal, `broke.failure` is `refused`). */
+  error?: ReplyError;
+  /** For `limit`: which. */
+  limit?: LimitHit;
+  /** When it ended; for `restart`, when it last wrote. */
+  at: number;
+  /** The lead's model calls in the work it goes on with, failed tries among them. */
+  calls: number;
+  /** What the turn's runs spent, every run of it, and their wall time in milliseconds. */
+  usage: Usage;
+  ms: number;
+  /** The reply text the player was shown before it ended, "" for none. A resumable run never released its reply. */
+  shown: string;
+  /** The lead's definition, and the connection, model and effort its last run ran on. */
+  lead: { definition: string; connection: string; model: string; effort?: Effort };
+  /** Oldest first; the work goes on after the last of them unless a resume names another. */
+  points: ResumePoint[];
+  /** False: no session database holds the work, and it is rebuilt from the session file, without the lead's thinking. */
+  whole: boolean;
+}
+
+/** How a resumed run goes on. Each absent: as it stood. */
+export interface ResumeOptions {
+  /** The connection, by name or id, the lead's calls go on for the rest of the run, with that connection's model unless `model` names one. */
+  connection?: string;
+  /** A model on the lead's connection (or on `connection`). */
+  model?: string;
+  effort?: Effort;
+  /** A point's `call`: the work goes back to just after that answer and its tools' results. What tools wrote after it stands. */
+  from?: number;
+  more?: TurnMore;
+  /**
+   * What the host does with the reply text the player was shown before the run ended: `keep`, its
+   * sink adds to the message that holds it, and the lead goes on from the break as a retry within a
+   * run does; `drop` (absent), the reply is written whole again.
+   */
+  shown?: "keep" | "drop";
+}
+
+/** Why a resume did not go on: nothing of the turn can be gone on with; it left the path or a later run of its session let it go; a run of its session is under way; no such point; a connection named none of his. */
+export type ResumeRefusal = { refused: "none" } | { refused: "left" } | { refused: "running" } | { refused: "point"; call: number } | { refused: "connection"; connection: string };
 
 /** Which ways a reply was released (§10.6, §10.7): the lead's own text in the reply tag; the plain text of a message of its own (the two-step form); the narrator's draft, or the narrator live; a finished file. */
 export type ReleaseForm = "tags" | "message" | "narrator" | "narrator-live" | "file";
@@ -114,6 +185,8 @@ export interface Release {
   path?: string;
   /** The reply's length, in UTF-16 code units. */
   length: number;
+  /** For the reply draft released (form `narrator`, RPH 1.2.1.3.05): its parts' names, in the order they were sent. */
+  parts?: string[];
 }
 
 /**
@@ -155,7 +228,9 @@ export interface LimitHit {
  * by tags and no reply contract in force names them (`no-tags`). The host says it in its own words.
  */
 export interface ReplyError {
-  code: "no-reply" | "limit" | "provider" | "stopped" | "failed" | "no-definition" | "no-tags" | "hook";
+  code: "no-reply" | "limit" | "provider" | "stopped" | "failed" | "no-definition" | "no-tags" | "hook" | "resume";
+  /** For `resume`: why the request's resume did not go on. Nothing of the turn ran. */
+  resume?: ResumeRefusal;
   /** For `hook`: the turn-start hook that blocked the turn (§5.4 "Hooks"); `detail` is its reason, in its own words. */
   hook?: string;
   limit?: LimitHit;
@@ -179,9 +254,11 @@ export interface ReplyError {
   /**
    * For `provider`: what broke the lead's last call (`failure`, a kind of `CallFailureKind`) and how
    * many times that call was made, its retries among them (`tries`), where the harness sorted it. The
-   * host says it in its own words, with `detail`.
+   * host says it in its own words, with `detail`. For `refused`, `detail` is the provider's own
+   * explanation, `category` the category it gave where one reached RPH, and `connection` the
+   * connection the last try was made on (the one for refusals, where the call went on there).
    */
-  broke?: { failure: CallFailureKind; tries: number };
+  broke?: { failure: CallFailureKind; tries: number; category?: string; connection?: string };
 }
 
 /**
@@ -231,4 +308,6 @@ export interface RunOutcome {
 export interface TurnOutcome extends RunOutcome {
   reply: string;
   form?: ReleaseForm;
+  /** For a request that went on with the turn's last run (`TurnRequest.resume`): what it went on from, and, where it went back to a point, the point and how many writes of tools after it stand. */
+  resumed?: { after: HaltCause; back?: { call: number; writes: number } };
 }

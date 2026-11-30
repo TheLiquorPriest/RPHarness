@@ -22,7 +22,7 @@
 // the lines of `.prompts/delegation.md`, and a message past its count in `.prompts/tool-notices.md`.
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ToolResultMessage } from "@earendil-works/pi-ai";
-import type { AgentRef, AttachMoment, BodyFields, ConsentGrant, Environment, JsonValue, LimitHit, Log, ModelLimits, SentItem, ToolCtx } from "../contract";
+import type { AgentRef, AttachMoment, BodyFields, ConsentGrant, Effort, Environment, JsonValue, LimitHit, Log, ModelLimits, SentItem, ToolCtx } from "../contract";
 import { givenFor, loadGuidance, purposeFields } from "../files";
 import type { AgentDefinition, DefinitionLimits, Fields, Guidance, LinesPart, PromptPart, RuleRun, SkillChoices, TemplatePart } from "../files/api";
 import { userMessage } from "../harness/prompt";
@@ -105,6 +105,8 @@ export interface TeamDeps {
   models: ModelSource;
   /** The connection a definition names, found as the lead's is: the model layer's choice, and the name the trace gives it. */
   connection(definition: AgentDefinition): Promise<{ choice: UserChoice; label: string }>;
+  /** Where an agent of that definition goes on once a call of its was refused under its provider's policy and its retries are spent (`calls.refusalFallback`). None: such a call ends its work. */
+  fallback?(definition: AgentDefinition): RunnerOptions["fallback"];
   /** The tools an agent whose definition lists `names` holds: the turn's registry, which holds these three tools too. */
   hold(names: readonly string[]): Held;
   /** Tools a sub-agent's definition lists that nobody registered: the turn says so, once in its session. */
@@ -140,6 +142,8 @@ export interface TeamDeps {
   progress?(name: string, fields: Fields, about?: AgentRef): void;
   /** A slice of the prompt by its name as written (`prompt:persona`), from the prompt map. Without it, such a name is not found. */
   slice?(ref: string, reader: AgentRef): Promise<string | undefined>;
+  /** A part of the turn's reply draft (`reply:<part>`), or the whole draft (`reply:*`), as it stands now. Without it, such a name is not found. */
+  draft?(name: string): string | undefined;
   /** What keeps a sub-agent's requests, as the user's setting asks (`trace.requests`); `save`, its save call's at the moment before compaction; none keeps nothing. */
   keep?(agent: AgentRef, kind?: "call" | "save"): KeepRequest | undefined;
   /** The run's compaction settings (§11): each agent the team makes is compacted at any call that would not fit, as the lead is. None: its requests go out as set. */
@@ -186,8 +190,10 @@ interface Member {
   level: number;
   /** The call its latest work hangs under. */
   parent: ParentCall;
-  /** Hears how each stretch of its work that a message set going ended. */
-  ended?(outcome: AgentOutcome): void;
+  /** Hears how each stretch of its work that a message set going ended, and the call it hung under. */
+  ended?(outcome: AgentOutcome, parent: ParentCall): void;
+  /** For the turn's writer: what goes before a message's own text when one continues it (what was changed in the reply's draft since it last saw it); empty where nothing does. */
+  before?(): string;
   /** Its definition's count of messages after its first answer (`limits.messages`); absent, none. */
   most?: number;
   /** The messages it was sent after its first answer. */
@@ -265,6 +271,8 @@ interface Origin {
   talk?: true;
   /** The loop its work runs on, where it is given one (a job's first agent on its seat, a talk's on its thread's); else a seat's child, or none. */
   loop?: LoopMaker;
+  /** Where a run that goes on with an earlier one at the owner's press puts it (`JobResumeOptions`): another connection, model or effort than its definition gives. */
+  on?: { connection?: string; model?: string; effort?: Effort };
 }
 
 /** A start as the team makes it: a `delegate` call, or a piece of a `task` call with what every piece is told and the notes file they share, or a reader's, with the texts it is handed as they are. */
@@ -591,7 +599,8 @@ export class Team implements TeamWork {
       ).finally(back),
     );
     const answered = await this.#receipts(ended, ctx, folder, loaded, alone);
-    d.batches?.settled(ctx.callId);
+    // A call the work's stop cut off is not answered: its batches stay kept, for a run that goes on with the work.
+    if (!ctx.signal.aborted) d.batches?.settled(ctx.callId);
     return answered;
   }
 
@@ -735,9 +744,9 @@ export class Team implements TeamWork {
    * is carried on or resumed; `loop`, the loop it runs on where it has one (its job's on a seat).
    * Gives it ready to start, or the answer that says why none can be made.
    */
-  async first(call: DelegateCall, by: AgentRef | undefined, parent: ParentCall | undefined, session: string, loop?: LoopMaker): Promise<FirstAgent | LoopToolResult> {
+  async first(call: DelegateCall, by: AgentRef | undefined, parent: ParentCall | undefined, session: string, loop?: LoopMaker, on?: Origin["on"]): Promise<FirstAgent | LoopToolResult> {
     const hands = by === undefined ? undefined : await this.#hands(by);
-    const made = await this.#make(call, { ...(by !== undefined ? { agent: by.id } : {}), ...(parent !== undefined ? { parent } : {}), session, operation: "job", purpose: call.for ?? call.agent, ...(hands !== undefined ? { hands } : {}), ...(loop !== undefined ? { loop } : {}) }, await this.#load());
+    const made = await this.#make(call, { ...(by !== undefined ? { agent: by.id } : {}), ...(parent !== undefined ? { parent } : {}), session, operation: "job", purpose: call.for ?? call.agent, ...(hands !== undefined ? { hands } : {}), ...(loop !== undefined ? { loop } : {}), ...(on !== undefined ? { on } : {}) }, await this.#load());
     if (!("runner" in made)) return made;
     this.#d.gauge?.(made.ref, made.limits);
     this.#d.session?.(made.ref, "job", parent);
@@ -763,10 +772,11 @@ export class Team implements TeamWork {
     const d = this.#d;
     const definition = await d.guidance.definition(call.agent);
     if (definition === undefined) return answer(loaded.words("no_agent", { agent: call.agent }), true);
-    const connection = await d.connection(definition);
+    const on = origin.on;
+    const connection = await d.connection(on?.connection !== undefined ? { ...definition, model: on.connection } : definition);
     let model: AgentModel;
     try {
-      model = await d.models.agentModel(connection.choice);
+      model = await d.models.agentModel({ ...connection.choice, ...(on?.model !== undefined ? { model: on.model } : {}), ...(on?.effort !== undefined ? { effort: on.effort } : {}) });
     } catch (error) {
       // The model layer's words are for whoever runs the host, not for a model.
       d.env.log.warn("A sub-agent has no model to run on.", { agent: definition.name, error: error instanceof Error ? error.message : String(error) });
@@ -792,7 +802,7 @@ export class Team implements TeamWork {
     const slice = d.slice?.bind(d);
     // A name of the caller's own window (`call:<id>`, `briefing:<section>`, …) is handed over as the caller's window holds it.
     const callers = origin.agent === undefined ? undefined : d.windows?.of({ id: origin.agent });
-    const given = await attach({ env: d.env, scope: d.trace.scope, lines: own.lines, most: d.perCall(), moment: momentOf(call), ...(slice !== undefined ? { slice } : {}), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(origin.hands !== undefined ? { hands: origin.hands } : {}) }, ref, wanted.list);
+    const given = await attach({ env: d.env, scope: d.trace.scope, lines: own.lines, most: d.perCall(), moment: momentOf(call), ...(slice !== undefined ? { slice } : {}), ...this.#draft(), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(origin.hands !== undefined ? { hands: origin.hands } : {}) }, ref, wanted.list);
     // After them, the texts a tool hands a reader as they are.
     const sources = (call.sources ?? []).map(({ name, text }) => ({ name, text }));
     const attachments = [...given.blocks.map((block) => ({ name: block.name, text: block.text })), ...sources];
@@ -805,6 +815,7 @@ export class Team implements TeamWork {
     const brief = frame?.render({ ...fields, ...(ref.job !== undefined ? { job: true } : {}), task: call.brief, attachments, ...briefFields(call) }).text ?? joined([call.shared ?? "", call.brief, ...attachments.map((block) => block.text)]);
     const rules = d.rules();
     const keep = d.keep?.(ref);
+    const fallback = d.fallback?.(definition);
     const questions = d.questions?.();
     const session = origin.session ?? d.ids();
     // Its brief and what it was given go with each of its requests from pi's request hook, after its opening block (§10.2).
@@ -834,6 +845,7 @@ export class Team implements TeamWork {
       ...(questions !== undefined ? { questions } : {}),
       gate: d.gate(ref, origin.parent, tools),
       ...(keep !== undefined ? { keep } : {}),
+      ...(fallback !== undefined ? { fallback } : {}),
       ...(d.atRunEnd !== undefined ? { atRunEnd: () => d.atRunEnd?.(ref, origin.parent) ?? Promise.resolve(undefined) } : {}),
       // A run that goes on past an edit (a job's agent; one continued) is told what of its block no
       // longer stands, against its block made again from the files as they stand (R-128).
@@ -951,7 +963,7 @@ export class Team implements TeamWork {
     const slice = d.slice?.bind(d);
     const callers = d.windows?.of({ id: ctx.agent.id });
     const hands = await this.#hands(ctx.agent);
-    const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: momentOf(start), ...(slice !== undefined ? { slice } : {}), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(hands !== undefined ? { hands } : {}) }, ref, wanted);
+    const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: momentOf(start), ...(slice !== undefined ? { slice } : {}), ...this.#draft(), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(hands !== undefined ? { hands } : {}) }, ref, wanted);
     const attachments = given.blocks.map((block) => ({ name: block.name, text: block.text }));
     const found: NamedText[] = [...attachments];
     const brief = loaded.brief?.render({ ...fields, fork: true, task: start.brief, attachments, ...briefFields(start) }).text ?? joined([start.shared ?? "", start.brief, ...given.blocks.map((block) => block.text)]);
@@ -1105,7 +1117,7 @@ export class Team implements TeamWork {
     const hands = await this.#hands(ctx.agent);
     // A name of the caller's own window is measured as a start hands it over: as the caller's window holds it.
     const callers = d.windows?.of({ id: ctx.agent.id });
-    const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: { ...momentOf(call), preview: true }, ...(slice !== undefined ? { slice } : {}), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(hands !== undefined ? { hands } : {}) }, ref, wanted.list);
+    const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: { ...momentOf(call), preview: true }, ...(slice !== undefined ? { slice } : {}), ...this.#draft(), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(hands !== undefined ? { hands } : {}) }, ref, wanted.list);
     const ratio = d.terms(definition.name).charsPerToken;
     // Each name once, as a start hands it: one named twice, under whoever named it first.
     const seen = new Set<string>();
@@ -1199,7 +1211,7 @@ export class Team implements TeamWork {
       member.messages -= 1;
       return said("");
     }
-    const work = this.#begin(member, { message: joined([again.text, call.message]) }, { parent, sent: again.sent, ...(member.for !== undefined ? { for: member.for } : {}) }, signal, free);
+    const work = this.#begin(member, { message: joined([member.before?.() ?? "", again.text, call.message]) }, { parent, sent: again.sent, ...(member.for !== undefined ? { for: member.for } : {}) }, signal, free);
     if (call.consent !== undefined) await this.#consent(member, call.consent, ctx);
     return this.#end(member, work, signal, again.reports, loaded);
   }
@@ -1232,7 +1244,7 @@ export class Team implements TeamWork {
     const slice = d.slice?.bind(d);
     const asked: Wanted[] = names.map((ref) => ({ ref, from: member.again.has(ref) ? ("again" as const) : ("definition" as const) }));
     const moment: AttachMoment = { task: member.task, message: call.message, ...(member.for !== undefined ? { purpose: member.for } : {}) };
-    const given = await attach({ env: d.env, scope: d.trace.scope, lines: own.lines, most: d.perCall(), moment, ...(slice !== undefined ? { slice } : {}) }, member.ref, asked);
+    const given = await attach({ env: d.env, scope: d.trace.scope, lines: own.lines, most: d.perCall(), moment, ...(slice !== undefined ? { slice } : {}), ...this.#draft() }, member.ref, asked);
     const before = member.again;
     const handed = given.blocks.filter((block) => before.get(block.name) !== block.text).map((block) => ({ name: block.name, text: block.text, had: before.get(block.name) !== undefined }));
     // What it holds from now on: each name of its list, with its text as last given.
@@ -1261,6 +1273,17 @@ export class Team implements TeamWork {
   /** The definition of an agent this team made, by its handle; none for a handle it did not make (the turn's lead is the harness's own). */
   definitionOf(id: string): string | undefined {
     return this.#definitions.get(id);
+  }
+
+  /** Whether a member has ended (its session closed), so a message to it is answered with the `ended` line; false for a handle the team did not make. */
+  gone(id: string): boolean {
+    return this.#members.get(id)?.over === true;
+  }
+
+  /** A member's work goes on under another call than the team set it going under (the turn's writer, asked again by `write_reply`): what it starts and waits for hangs under that call. */
+  parented(id: string, parent: ParentCall): void {
+    const member = this.#members.get(id);
+    if (member !== undefined) member.parent = parent;
   }
 
   /** The turn's work is over once every agent of it has ended (§13.4): waits for each member's work still going, then ends every member, and waits for what holds a kept one on a seat to end. */
@@ -1306,6 +1329,12 @@ export class Team implements TeamWork {
       return answer(words("not_dropped", fieldsOf(member.ref)), true);
     }
     return answer(words("dropped", fieldsOf(member.ref)));
+  }
+
+  /** How an item named `reply:<part>` or `reply:*` is found: in the turn's draft, where the team was given it. */
+  #draft(): { draft?: (name: string) => string | undefined } {
+    const draft = this.#d.draft;
+    return draft === undefined ? {} : { draft: (name) => draft.call(this.#d, name) };
   }
 
   /** What the team reads, as `definition` words it (`Guidance.as`), or the general files where none is named. */
@@ -1376,7 +1405,7 @@ export class Team implements TeamWork {
       begun.untrack();
       signal.removeEventListener("abort", begun.stop);
     }
-    member.ended?.(outcome);
+    member.ended?.(outcome, member.parent);
     if (member.ending) this.#finish(member);
     if (outcome.status === "asked") this.#d.progress?.("question", {}, member.ref);
     if (outcome.status === "failed") this.#d.env.log.warn("A sub-agent's work failed.", { agent: member.ref.id, failure: outcome.failure ?? "harness", error: outcome.error ?? "" });
@@ -1387,10 +1416,11 @@ export class Team implements TeamWork {
    * Takes the writer `write_reply` starts into the team (§10.6), as `delegate` takes a sub-agent: one
    * deeper than the agent that called, and counted among the turn's agents, so the user's limits hold
    * for it and for whatever it starts, and it may ask the agent that called, which answers it with
-   * `agent_message`. `ended` hears how each later stretch of its work ended. Gives the answer that
-   * says why it cannot start, or undefined once it is a member.
+   * `agent_message`. `writer.ended` hears how each later stretch of its work ended, `writer.before`
+   * gives what goes before a message to it, and `writer.session`, its own session with its model, is
+   * let go when it ends. Gives the answer that says why it cannot start, or undefined once it is a member.
    */
-  async enlist(ref: AgentRef, runner: AgentRunner, parent: ParentCall, ctx: ToolCtx, ended?: (outcome: AgentOutcome) => void): Promise<LoopToolResult | undefined> {
+  async enlist(ref: AgentRef, runner: AgentRunner, parent: ParentCall, ctx: ToolCtx, writer?: { session: string; ended(outcome: AgentOutcome, parent: ParentCall): void; before(): string }): Promise<LoopToolResult | undefined> {
     const level = (this.#members.get(ctx.agent.id)?.level ?? 0) + 1;
     const { depth, agents } = this.#d.settings();
     const per = this.#d.job !== undefined ? "job" : "turn";
@@ -1398,7 +1428,7 @@ export class Team implements TeamWork {
     const hit: LimitHit | undefined = level > depth ? { limit: "depth", per, max: depth, value: level } : agents !== undefined && this.#started >= agents ? { limit: "agents", per, max: agents, value: this.#started } : undefined;
     if (hit === undefined) {
       this.#started += 1;
-      this.#members.set(ref.id, { ref, runner, level, parent, messages: 0, waiting: false, kept: false, ending: false, over: false, away: 0, owed: false, task: "", again: new Map(), found: [], ...(ended !== undefined ? { ended } : {}) });
+      this.#members.set(ref.id, { ref, runner, level, parent, messages: 0, waiting: false, kept: false, ending: false, over: false, away: 0, owed: false, task: "", again: new Map(), found: [], ...(writer !== undefined ? { session: writer.session, ended: writer.ended, before: writer.before } : {}) });
       return undefined;
     }
     const { words } = await this.#load();

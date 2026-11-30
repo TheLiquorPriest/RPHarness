@@ -217,6 +217,8 @@ class Run implements RuleRun {
   readonly #thisRun = new Set<string>();
   /** `<rule> <agent id> <call>`: what fired on one model call's text. */
   readonly #inCall = new Set<string>();
+  /** By agent id: the skills whose whole text a rule that fired has put before that agent in this run (`skillsGiven`). */
+  readonly #skillsGiven = new Map<string, Set<string>>();
   /** Each question put, by its id: the name of the rule that asked it, which the answer finds as it reads then. */
   readonly #asked = new Map<string, string>();
   #questions = 0;
@@ -314,6 +316,18 @@ class Run implements RuleRun {
     if (!this.#memory.session.fired.includes(key)) this.#memory.session.fired.push(key);
   }
 
+  /** A fired rule's text is put before `agent` now: the skills it carries whole are before it from here on in this run. */
+  #gave(rule: Pick<Rule, "skills" | "loaded"> | undefined, agent: AgentRef): void {
+    if (rule === undefined || rule.loaded === undefined || rule.loaded === "" || rule.skills.length === 0) return;
+    const given = this.#skillsGiven.get(agent.id) ?? new Set<string>();
+    for (const name of rule.skills) given.add(name);
+    this.#skillsGiven.set(agent.id, given);
+  }
+
+  skillsGiven(agent: AgentRef): string[] {
+    return [...(this.#skillsGiven.get(agent.id) ?? [])];
+  }
+
   /**
    * The facts the rules name, as the host and RPH give them now. Facts that cannot be read are none:
    * a rule that tests one does not fire, a text that shows one shows it empty, each rule says so in
@@ -368,6 +382,7 @@ class Run implements RuleRun {
       // Asked again: another moment of the same agent may have fired it while the facts were read.
       if (!this.#may(rule, agent)) continue;
       this.#mark(rule, agent);
+      this.#gave(rule, agent);
       out.push({
         firing: { ...firedRule(rule), moment, ...(test !== undefined && value !== undefined ? { fact: { name: test.name, value } } : {}), ...(command !== undefined ? { matched: "yes" } : {}) },
         text: withSkills(rule.text.render(factFields(values, test)).text, rule.loaded),
@@ -416,6 +431,8 @@ class Run implements RuleRun {
       if (rule.when.trigger === "interval" && turns % rule.when.every === 0) return "interval";
       return undefined;
     });
+    // A text held from the last turn carries the skills its rule names, as that rule reads now.
+    for (const h of held) this.#gave(this.#rules.find((rule) => rule.name === h.firing.rule), agent);
     return [...held.map((h): BriefingFired => ({ firing: h.firing, text: h.text, carried: true })), ...due];
   }
 
@@ -457,6 +474,7 @@ class Run implements RuleRun {
         if (matched === undefined) continue;
         this.#inCall.add(callKey);
         this.#mark(rule, agent);
+        this.#gave(rule, agent);
         // On a connection set to remind, a rule that would stop the call fires as `interrupt: never` does, and says why.
         const reminded = rule.when.interrupt && !stops;
         return {
@@ -485,7 +503,10 @@ class Run implements RuleRun {
     await this.#now();
     const matches = this.#toolMatches(agent, "arguments", call.tool, JSON.stringify(call.args) ?? "");
     // Marked before any later wait, so a call running beside this one cannot fire the same rule again.
-    for (const { rule } of matches) this.#mark(rule, agent);
+    for (const { rule } of matches) {
+      this.#mark(rule, agent);
+      this.#gave(rule, agent);
+    }
     const fired: { fired: Fired; hold: boolean }[] = [];
     for (const { rule, matched, hold } of matches) {
       const text = await this.#fill(rule, agent, { matched, tool: call.tool });
@@ -498,7 +519,10 @@ class Run implements RuleRun {
   async toolResult(agent: AgentRef, call: { id: string; tool: string }, result: ToolResult): Promise<Fired[]> {
     await this.#now();
     const matches = this.#toolMatches(agent, "result", call.tool, resultText(result));
-    for (const { rule } of matches) this.#mark(rule, agent);
+    for (const { rule } of matches) {
+      this.#mark(rule, agent);
+      this.#gave(rule, agent);
+    }
     const out: Fired[] = [];
     for (const { rule, matched } of matches) {
       const text = await this.#fill(rule, agent, { matched, tool: call.tool });
@@ -542,7 +566,10 @@ class Run implements RuleRun {
     const text = await this.#fill(rule, question.agent, {});
     // The judging model's answer is what a question rule "matched" (`RuleFiring.matched`).
     const fired: Fired = { firing: { ...firedRule(rule), moment: "after-message", watched: question.watched, matched: "yes" }, text };
-    if (question.watched !== "reply") return { fired, deliver: "now" };
+    if (question.watched !== "reply") {
+      this.#gave(rule, question.agent);
+      return { fired, deliver: "now" };
+    }
     this.#memory.held.push({ agent: question.agent.definition, firing: fired.firing, text });
     return { fired, deliver: "briefing" };
   }

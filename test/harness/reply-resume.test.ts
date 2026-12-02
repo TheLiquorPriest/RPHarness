@@ -76,6 +76,32 @@ test("a turn refused after two parts were written is gone on with at another eff
   expect(await partFile(s, "03-close.md")).toBe("Night falls.");
 });
 
+test("a turn gone on with names the parts of the draft it reads back as the stopped run did: reply:<part> in the lead's window, with the changes made since", async () => {
+  const chief = CHIEF.replace("tools: [write_reply", "tools: [window, write_reply");
+  const s = (open = await stage({
+    config: CONFIG,
+    files: { ...FILES, ".agents/chief.md": chief },
+    answers: [
+      call("write_reply", "w1", { part: "arrival", brief: "Fixture brief: Wren reaches the quay." }),
+      says("Wren reaches the quay."),
+      call("reply_edit", "e1", { part: "arrival", old: "the quay", new: "the bare quay" }),
+      REFUSED,
+      call("window", "l1"),
+      call("window", "g1", { let_go: [{ name: "reply:arrival" }] }),
+      call("reply_release", "r1"),
+      says("Done."),
+    ],
+  }));
+  await s.turn(request("t1", { lead: "chief" }));
+
+  const { outcome } = await s.turn(request("t1", { lead: "chief", resume: {} }));
+
+  expect(outcome).toMatchObject({ status: "released", reply: "Wren reaches the bare quay." });
+  const answerTo = (id: string): string => textOf(s.trace.of("tool_ended").find((record) => record.event.callId === id)!.event.result);
+  expect(answerTo("l1")).toContain("reply:arrival: the result of write_reply, the part arrival of the reply draft whole as it stood before reply_edit changed it (changes since: 1),");
+  expect(answerTo("g1")).toContain("reply:arrival is let go from your next call");
+});
+
 test("where a live reply had begun to go out and a draft stands unsent, a turn gone on with under keep goes on from what was shown, and the unsent draft stays in the turn's folder", async () => {
   const s = (open = await stage({
     config: CONFIG,

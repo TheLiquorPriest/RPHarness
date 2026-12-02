@@ -835,6 +835,8 @@ export class Turn {
         ...(givenMessage !== undefined ? { given: { message: givenMessage, found: givenFound } } : {}),
       }),
     });
+    // The parts of a draft read back from the turn's folder go by `reply:<part>` again, each naming the thing of the lead's work that held it whole.
+    for (const part of this.#draft?.parts() ?? []) if (part.held !== undefined) this.#nameIn(this.#lead.id, part.name, part.held.thing, part.held.edits);
     if (req.letGo !== undefined && req.letGo.length > 0) messages.splice(0, messages.length, ...(await leadWindow.start(req.letGo, messages)));
     // Compaction at the point before each of the lead's requests (§11): the session's earlier turns
     // first, then the run's own older calls. It is asked here first, before the first call, for the
@@ -1888,10 +1890,16 @@ export class Turn {
 
   /**
    * The newest thing of an agent's window that holds a part whole goes by `reply:<part>` there, and
-   * says how many changes were made to the part since; the one before is an earlier whole text.
+   * says how many changes were made to the part since; the one before is an earlier whole text. The
+   * lead's is kept with the draft, so that a run that goes on with the turn names it again.
    */
   #wholeIn(agent: string, part: string, thing: string): void {
-    const since = this.#draft?.part(part)?.edits ?? 0;
+    if (agent === this.#lead.id) this.#draft?.hold(part, thing);
+    this.#nameIn(agent, part, thing, this.#draft?.part(part)?.edits ?? 0);
+  }
+
+  /** `reply:<part>` in an agent's window names `thing`, which held the part whole when it had had `since` edits. */
+  #nameIn(agent: string, part: string, thing: string, since: number): void {
     this.#windows?.of({ id: agent })?.name(
       `reply:${part}`,
       thing,

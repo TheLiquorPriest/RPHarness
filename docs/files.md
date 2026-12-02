@@ -233,7 +233,9 @@ go when it ends: at the reply, as any sub-agent not kept, or at the turn's end. 
 call writes (letters, digits, `-` and `_`); the writer's text is kept in the turn's reply draft under
 it, in the order each part was first asked for, and in the turn's folder as
 `output/draft/<nn>-<part>.md` (`nn` its place, from `01`). A part asked for again is written in its
-place. A reply written in one piece is one part, named `reply`. The answer gives the part's name, its
+place. A reply written in one piece is one part, named `reply`. Beside them, `cache/draft.json` in the
+turn's folder keeps each part's edits and which answer in the lead's work holds it whole, so that a
+turn gone on with names each part `reply:<part>` in the lead's window again. The answer gives the part's name, its
 place, its file, the writer's handle and the part's text (`tool-notices.md`, `part_written`). `attach`
 takes what `delegate` takes; each item is a `given:<name>` thing of the writer's window, which it can
 let go, and one handed before with the same text is not handed again. What the writer is sent around

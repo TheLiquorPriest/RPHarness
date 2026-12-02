@@ -1,12 +1,14 @@
 // `skill_load` and `suggest` (§6.8, §5.1). `skill_load` gives a skill's text by its name, through the
 // guidance loader, from whichever level has it in force, but a skill that is off for the agent that
 // asks, and one whose whole text already stands before it (always, or a rule put it there in this
-// run), which it says it does; `skillsIndex` lists the skills in force that are listed for an agent that can load them, by
-// name and description (§5.4: only names and descriptions sit in the prompt), and gives the whole
-// text of each that is always before it. How a skill stands before an agent is its definition's
-// `skills:` and the setting `agents.<definition>.skills` (`skillStanding`). `suggest` hands the user
-// a proposed change to one of their files or to lore, with its reason; the host keeps it for the user
-// to accept, edit or dismiss, and nothing is changed by it. A file is named as the agents' view has it.
+// run), which it says it does; a skill in brief it gives whole, as it gives a listed one. `skillsIndex`
+// lists the skills in force that are listed for an agent that can load them, by name and description
+// (§5.4: only names and descriptions sit in the prompt), lays out each in brief by its brief, and gives
+// the whole text of each that is always before it. How a skill stands before an agent is its
+// definition's `skills:` and the setting `agents.<definition>.skills` (`skillStanding`). `suggest`
+// hands the user a proposed change to one of their files or to lore, with its reason; the host keeps
+// it for the user to accept, edit or dismiss, and nothing is changed by it. A file is named as the
+// agents' view has it.
 import type { SkillMode, Suggestion } from "../../contract";
 import type { Guidance } from "../../files/api";
 import { skillStanding } from "../../files/definitions";
@@ -21,16 +23,22 @@ export const SKILL_LOAD = "skill_load";
  * The skills in force as they stand before an agent (`standing`), laid out by the skills part: each
  * listed one by its name and the description its header gives, for an agent that can call
  * `skill_load`, which loads them by those names (it holds it, or it holds `tool_use` and the skills'
- * family is in its reach: the caller says which); then the whole text of each that is always before
- * it, whether it can load them or not. Empty where it is given neither, while no skill is in force,
- * or when the part is not a template.
+ * family is in its reach: the caller says which); then each in brief by its name and its brief (its
+ * description where it has none), with `load` for an agent that can load it whole; then the whole text
+ * of each that is always before it, whether it can load them or not. Empty where it is given none of
+ * these, while no skill is in force, or when the part is not a template.
  */
 export async function skillsIndex(guidance: Pick<Guidance, "part" | "skills" | "skill">, canLoad: boolean, standing: (skill: string) => SkillMode): Promise<string> {
   const skills = await guidance.skills();
   const listed = canLoad ? skills.filter((skill) => standing(skill.name) === "listed") : [];
+  const briefed = skills.flatMap((skill) => (standing(skill.name) === "brief" ? [{ name: skill.name, brief: skill.brief ?? skill.description, ...(canLoad ? { load: true as const } : {}) }] : []));
   const loaded = await skillsWhole(guidance, skills.flatMap((skill) => (standing(skill.name) === "always" ? [skill.name] : [])));
-  if (listed.length === 0 && loaded.length === 0) return "";
-  return skillsLaidOut(guidance, { ...(listed.length > 0 ? { listed: true as const, skills: listed.map(({ name, description }) => ({ name, description })) } : {}), ...(loaded.length > 0 ? { loaded } : {}) });
+  if (listed.length === 0 && briefed.length === 0 && loaded.length === 0) return "";
+  return skillsLaidOut(guidance, {
+    ...(listed.length > 0 ? { listed: true as const, skills: listed.map(({ name, description }) => ({ name, description })) } : {}),
+    ...(briefed.length > 0 ? { briefed } : {}),
+    ...(loaded.length > 0 ? { loaded } : {}),
+  });
 }
 
 export function skillLoad(deps: BaseToolsDeps): OwnTool {

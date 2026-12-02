@@ -442,7 +442,7 @@ test("an agent's skills are merged skill by skill across the levels, the nearest
   const passed = await settingsOf({ global, chat: { agents: { lantern: { skills: wrong } } } });
   expect(passed.settings.agents["lantern"]?.skills).toEqual({ "*": "off", ropes: "when", knots: "always" });
   const check = checkSettingValue(SETTINGS.find((def) => def.key === "agents.<definition>.skills")!, wrong, "lantern");
-  expect(check).toEqual({ ok: false, why: 'agents.lantern.skills takes a mapping of names, each one of off, listed, always, when, and "tides": "sometimes", " ": "off" are not.', kept: { knots: "always" } });
+  expect(check).toEqual({ ok: false, why: 'agents.lantern.skills takes a mapping of names, each one of off, listed, brief, always, when, and "tides": "sometimes", " ": "off" are not.', kept: { knots: "always" } });
   expect(passed.said.map(({ message, setting, file, why }) => ({ message, setting, file, why }))).toEqual([{ message: "A setting's mapping has entries it does not take; they are passed over, and the rest is read.", setting: "agents.lantern.skills", file: CHAT_FILE, why: check.ok ? null : check.why }]);
 });
 

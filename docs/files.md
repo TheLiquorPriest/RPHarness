@@ -288,14 +288,17 @@ Plain markdown at a level's root, no header, never filled in: `ALL-AGENTS.md`, `
 
 ## Skills (`<skills>/<name>/SKILL.md`)
 
-The Agent Skills shape: a header with `name` and `description`, and a body. Each skill stands before
-each agent in one of four ways:
+The Agent Skills shape: a header with `name`, `description` and, where it has one, `brief` (a few lines
+of what the skill holds and when to load it whole), and a body. Each skill stands before each agent in
+one of five ways:
 
 - `listed` (as before there were modes): its name and description are in the index of skills, for an
   agent that can load it (it holds `skill_load`, or `tool_use` with `skills` not out of its reach),
   and the agent loads the body with `skill_load`.
 - `always`: its whole text stands in the agent's opening, after the index, for an agent that cannot
   load skills too (a narrator), in the cached front.
+- `brief`: its name and its brief (its description where it has none) stand in the agent's opening,
+  after the index, in every call; for an agent that can load skills, `skill_load` gives it whole.
 - `off`: it is not listed, and `skill_load` answers with `tool-notices.md`'s `skill_off` line.
 - `when`: it is not listed, `skill_load` gives it by its name, and a rule that names it puts it before
   the agent.
@@ -308,6 +311,7 @@ What says how it stands, the first that names it: the setting `agents.<definitio
 for it ([settings](settings.md)), the definition's `skills:` entry for it, the setting's `"*"`, the
 header's `"*"`, else `listed`. With neither, every agent is given what it was before. The index and
 each skill's whole text are laid out by `.prompts/skills.md` (`listed` and `skills` for the index,
+`briefed` for the skills in brief, each with `name`, `brief` and `load` where the agent can load it,
 `loaded` for the skills given whole).
 
 ## Workflows (`<workflows>/<name>.md`)

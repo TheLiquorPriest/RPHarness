@@ -28,9 +28,10 @@ export type GuidanceKind = "agents" | "skills" | "rules" | "hooks" | "prompts" |
  * How a skill stands before an agent (series 1.2.1's design of agents, item 5): `listed` in its index
  * of skills, for an agent that can load one; `always` its whole text in the agent's opening; `off`
  * neither, and not to be loaded; `when` not listed, loaded by name, and put before the agent by a
- * rule that names it. A definition's `skills:` and the setting `agents.<definition>.skills` say which.
+ * rule that names it; `brief` a few lines of the skill (its `brief:`) in every call of the agent, its
+ * whole text on load. A definition's `skills:` and the setting `agents.<definition>.skills` say which.
  */
-export type SkillMode = "off" | "listed" | "always" | "when";
+export type SkillMode = "off" | "listed" | "always" | "when" | "brief";
 
 /** One level of the tree, where guidance is loaded from. */
 export interface Layer {

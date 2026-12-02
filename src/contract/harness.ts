@@ -679,6 +679,11 @@ export interface DefinitionView {
   starts?: string[];
   /** The definition its `write_reply` hands the prose to, as its header names it (§10.6, C8). Absent when it names none: code names no writer of its own. */
   writer?: string;
+  /** Its tier and lane as its header names them (`tier:`, `lane:`); absent where it names none. Code refuses nothing by either. */
+  tier?: string;
+  lane?: string;
+  /** The families of tools its search does not reach (`out_of_reach:`). */
+  outOfReach: string[];
 }
 
 /**
@@ -774,10 +779,11 @@ export type StackLeft = "missing" | "off" | "empty" | "broken" | "needs";
 /**
  * What a part of an agent's opening block is (§5.2, §10.2): its definition; an instruction file; an
  * always-on rule; the reply contract (a lead's); the guide of a family of tools it holds; a held
- * tool's description, which its declaration carries in the cached front; the skills' index; or what
- * its definition's `opening:` names, as the host answered when the session opened.
+ * tool's description, which its declaration carries in the cached front; the skills' index; what
+ * its definition's `opening:` names, as the host answered when the session opened; the workflows'
+ * index; or a workflow the briefing is handed whole for a situation that holds.
  */
-export type StackPartKind = "definition" | "instruction" | "rule" | "contract" | "guide" | "description" | "skills" | "given";
+export type StackPartKind = "definition" | "instruction" | "rule" | "contract" | "guide" | "description" | "skills" | "given" | "workflows" | "workflow";
 
 /**
  * One part of what an agent gets (§5.2): which part, the file it came from, and whether it sits in the
@@ -787,7 +793,7 @@ export type StackPartKind = "definition" | "instruction" | "rule" | "contract" |
  */
 export interface StackPart {
   kind: StackPartKind;
-  /** Its name as `stack.off` lists name it: `agents/<name>`, an instruction file's name (`TURN`), `rules/<name>`, `prompts/reply-contract`, `tools/<family or tool>`, `prompts/skills`; for `given`, the item as `opening:` writes it. */
+  /** Its name as `stack.off` lists name it: `agents/<name>`, an instruction file's name (`TURN`), `rules/<name>`, `prompts/reply-contract`, `tools/<family or tool>`, `prompts/skills`, `workflows/<name>`; for `given`, the item as `opening:` writes it. */
   part: string;
   /** The file it came from; for a part left out as `missing`, where it would be; for `given`, the definition that names it. */
   path: string;
@@ -800,8 +806,68 @@ export interface StackPart {
   left?: StackLeft;
   /** Its text as the agent gets it (a held tool's description as declared); absent when left out, and for `given` outside a session. */
   text?: string;
-  /** For a part the briefing is handed: the situations that add it (`swipe`, `regenerate`; an always-on rule's `turns:`). */
+  /** For a part the briefing is handed: the situations that add it (`swipe`, `regenerate`; an always-on rule's `turns:`; a workflow's `situations:`). */
   situations?: string[];
+}
+
+/** A phase of a workflow (its header's `phases:`): its name, its one line, and the skills it gives whole when it is entered. */
+export interface WorkflowPhase {
+  name: string;
+  line: string;
+  /** The skills the phase gives whole when it is entered. */
+  skills?: string[];
+}
+
+/** A workflow in force for a scope (its file `<workflows>/<name>.md`, the nearest of its name), as `definitions.workflows` gives it. */
+export interface WorkflowView {
+  /** Its file's name. */
+  name: string;
+  path: string;
+  level: LayerLevel;
+  /** The farther files of the same name it replaces. */
+  replaces: { level: LayerLevel; path: string }[];
+  /** When it fits: listed in the index, chosen by the agent. Absent: never listed. */
+  when?: string;
+  /** The situations that hand it to the briefing whole. Absent: none. */
+  situations?: string[];
+  phases: WorkflowPhase[];
+  /** Every field of its header as written, a host's own among them (`modes:`). */
+  header: JsonObject;
+}
+
+/** One part of what an agent is handed (`Handed.opening.parts`), counted. */
+export interface HandedPart {
+  kind: StackPartKind;
+  part: string;
+  path: string;
+  level: LayerLevel;
+  where: "opening" | "briefing";
+  /** For a part the briefing is handed: the situations that add it. Such a part is not counted in the opening. */
+  situations?: string[];
+  chars: number;
+  tokens: number;
+}
+
+/** One tool of an agent's fixed list, counted. */
+export interface HandedTool {
+  name: string;
+  family: string;
+  /** Its declaration (name, description, schema) as JSON. */
+  chars: number;
+  tokens: number;
+}
+
+/** What an agent is handed before it does anything, as a run starting now would hand it, counted as the runner counts a call. */
+export interface Handed {
+  agent: string;
+  /** Each part of the opening block in order, and the block whole as `call_started.openingTokens` counts it. */
+  opening: { parts: HandedPart[]; chars: number; tokens: number };
+  /** The fixed list as declared now, each tool and the whole as `call_started.toolTokens` counts it; `most` is `tools.fixedTokens`. */
+  tools: { list: HandedTool[]; chars: number; tokens: number; most: number };
+  /** opening.tokens + tools.tokens. */
+  total: number;
+  /** For a lead whose session in the scope is open: what its kept opening block and declared list come to, which its runs send until Apply now or a new session. */
+  kept?: { opening: number; tools: number };
 }
 
 export interface DefinitionsApi {
@@ -832,6 +898,10 @@ export interface DefinitionsApi {
    * force for that definition that name the skill. What the Agents page draws its grid from. A read.
    */
   skills(scope: Scope): Promise<DefinitionSkill[]>;
+  /** Every workflow in force for a scope, by name. A read. */
+  workflows(scope: Scope): Promise<WorkflowView[]>;
+  /** What `agent` is handed before it does anything, for a scope, counted. A read. */
+  handed(scope: Scope, agent: string): Promise<Handed>;
 }
 
 /** How one skill stands before one definition's agents at a scope, as a run reads it. */
@@ -849,6 +919,8 @@ export interface DefinitionSkill {
   from: { by: "setting"; entry: string; level: LayerLevel; path: string } | { by: "header"; entry: string; level: LayerLevel; path: string } | { by: "default" };
   /** The rules in force for the definition whose `skills:` names the skill: each puts it before the agent when it fires, whatever its mode. */
   rules: { name: string; path: string; level: LayerLevel; trigger: RuleTrigger }[];
+  /** For a definition whose fixed list holds `workflow`: the phases of workflows in force that give the skill whole. */
+  phases: { workflow: string; phase: string; path: string; level: LayerLevel }[];
 }
 
 // ---------------------------------------------------------------- what a model call was sent

@@ -38,12 +38,12 @@ test("definitions.list gives each definition's resolved connection, model and ef
   const listed = await s.harness.definitions.list(request("t1").scope);
   const runsOn = Object.fromEntries(listed.filter((d) => ["lead", "scribe", "keeper", "drifter", "climber"].includes(d.name)).map((d) => [d.name, d.runsOn]));
   expect(runsOn).toEqual({
-    lead: { connection: { id: floor.id, name: "Floor" }, model: "floor-model", effort: "low", sent: "low" },
-    scribe: { connection: { id: harbour.id, name: "Harbour" }, model: "harbour-model", effort: "high", sent: "high" },
-    keeper: { connection: { id: floor.id, name: "Floor" }, model: "floor-model", effort: "medium", sent: "medium" },
-    drifter: { connection: null, model: null, effort: "high", sent: null },
+    lead: { connection: { id: floor.id, name: "Floor" }, model: "floor-model", effort: "low", sent: "low", from: { connection: { by: "definition" }, model: { by: "connection" }, effort: { by: "definition" } }, profile: null },
+    scribe: { connection: { id: harbour.id, name: "Harbour" }, model: "harbour-model", effort: "high", sent: "high", from: { connection: { by: "default" }, model: { by: "connection" }, effort: { by: "connection" } }, profile: null },
+    keeper: { connection: { id: floor.id, name: "Floor" }, model: "floor-model", effort: "medium", sent: "medium", from: { connection: { by: "definition" }, model: { by: "connection" }, effort: { by: "connection" } }, profile: null },
+    drifter: { connection: null, model: null, effort: "high", sent: null, from: { connection: { by: "definition" }, model: { by: "connection" }, effort: { by: "definition" } }, profile: null },
     // Set to max, on a model with no level so high: it is sent the nearest it has.
-    climber: { connection: { id: harbour.id, name: "Harbour" }, model: "harbour-model", effort: "max", sent: "high" },
+    climber: { connection: { id: harbour.id, name: "Harbour" }, model: "harbour-model", effort: "max", sent: "high", from: { connection: { by: "default" }, model: { by: "connection" }, effort: { by: "definition" } }, profile: null },
   });
   // Every definition listed says what it runs on.
   for (const d of listed) expect({ name: d.name, runsOn: d.runsOn !== undefined }).toEqual({ name: d.name, runsOn: true });

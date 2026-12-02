@@ -29,7 +29,7 @@ export type ListedSetting = SettingDef & SettingWords;
  * every value by its entry and the type of what it reads follows from the entries.
  */
 export interface Landing {
-  /** The path of field names, dotted; `<connection>` or `<definition>` where a setting set per connection or per agent definition names it. A value that is none is left out. */
+  /** The path of field names, dotted; a named part (`<connection>`, `<definition>`, `<profile>`, `<selector>`) where the key has it, each in the key's order. A value that is none is left out. */
   readonly at: string;
   /** A number of seconds, kept as milliseconds. */
   readonly ms?: true;
@@ -45,9 +45,30 @@ export const CONNECTION = "<connection>";
 /** Where the key of a setting set per agent definition names the definition. */
 export const DEFINITION = "<definition>";
 
-/** Whether a part of a key stands for a name a file chooses: a connection's or a definition's. */
+/** Where the key of a setting set per profile names the profile (`profiles.<profile>.<selector>.effort`). */
+export const PROFILE = "<profile>";
+
+/** Where the key of a profile's setting names what its row is for: a definition's name, `lane:<lane>`, `tier:<tier>` or `*`. */
+export const SELECTOR = "<selector>";
+
+/** Whether a part of a key stands for a name a file chooses: a connection's, a definition's, a profile's or a profile row's. */
 export function isNamed(part: string | undefined): boolean {
-  return part === CONNECTION || part === DEFINITION;
+  return part === CONNECTION || part === DEFINITION || part === PROFILE || part === SELECTOR;
+}
+
+/**
+ * A key's parts with the names a file sets it under in place of its named parts, in order: one name
+ * stands for every named part (a connection's key has one), a list for each in turn (a profile's row
+ * has two). Without names, the key's own parts.
+ */
+export function keyParts(key: string, names?: string | readonly string[]): string[] {
+  let at = 0;
+  return key.split(".").map((part) => {
+    if (!isNamed(part) || names === undefined) return part;
+    const name = typeof names === "string" ? names : names[at];
+    at += 1;
+    return name ?? part;
+  });
 }
 
 /**

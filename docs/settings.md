@@ -5,7 +5,9 @@ dotted key is nested YAML (`limits.turn.calls: 40` is `limits:\n  turn:\n    cal
 level's value stands over a farther one's. `~` sets none where a setting takes it. A value a setting
 does not take is logged and its default holds; a key RPH does not read, in a section where it reads
 others, is logged, but the host's own (`Environment.settingKeys`). `<connection>` stands for a
-connection's name or id, `<definition>` for an agent definition's name.
+connection's name or id, `<definition>` for an agent definition's name, `<profile>` for a profile's
+name and `<selector>` for what a profile's row is for (a definition's name, `lane:<lane>`,
+`tier:<tier>` or `*`).
 
 Every key follows one convention. Its first part is its group, the section it is shown in. Every part
 is lowerCamel. A time or a size ends with its unit (`Ms`, `Seconds`, `Minutes`, `Hours`, `Days`,
@@ -13,7 +15,8 @@ is lowerCamel. A time or a size ends with its unit (`Ms`, `Seconds`, `Minutes`, 
 beside the number; under `limits` the names are the things limited (`limits.turn.seconds`). A count
 names what it counts. A ceiling is `max<Thing>`, a floor `min<Thing>`; how many run at the same time
 is `atOnce`. A value set for one connection is `connections.<connection>.` and the key it stands for
-there; one set for one agent, `agents.<definition>.` and its key.
+there; one set for one agent, `agents.<definition>.` and its key; one set in a profile's row,
+`profiles.<profile>.<selector>.` and its key.
 
 A host lists these from `rp-harness/helpers` (`SETTINGS`: each key, what it takes, its default, its
 name and what it is for) and checks a value with `checkSettingValue`; RPE shows them on its Settings
@@ -52,7 +55,9 @@ words say after "`~`:".
 
 | Key | Takes | Default | Levels | What it is |
 |---|---|---|---|---|
-| `agents.<definition>.effort` | off \\| minimal \\| low \\| medium \\| high \\| xhigh \\| max | as its definition says | all | **Effort.** How hard this agent's model reasons, in place of its definition's effort: off to max; a level its model does not have is the nearest it has. `~`: its connection's. |
+| `agents.<definition>.connection` | text | as the profile in force, else its definition, says | all | **Connection.** The connection this agent runs on, by its name or id, in place of the profile's and its definition's; default for your default connection. `~`: as the profile in force, else its definition, says. |
+| `agents.<definition>.model` | text | as the profile in force, else its connection's own | all | **Model.** The model this agent is sent on its connection, by the model's id, in place of the profile's and the connection's own. `~`: its connection's own. |
+| `agents.<definition>.effort` | off \\| minimal \\| low \\| medium \\| high \\| xhigh \\| max | as the profile in force, its connection's effort setting, else its definition, says | all | **Effort.** How hard this agent's model reasons, in place of the profile's and its definition's effort: off to max; a level its model does not have is the nearest it has. `~`: its connection's. |
 | `agents.<definition>.cacheRetention` | none \\| short \\| long \\| auto | as its connection's, else calls.cacheRetention | all | **Prompt cache retention of an agent.** How long a provider is asked to keep the prompts of this agent's calls (none, short, long or auto), in place of its connection's setting and calls.cacheRetention. Without it, those hold. |
 | `agents.<definition>.skills` | names, each off \\| listed \\| always \\| when, or `~` | as its definition says | all | **Skills.** How each skill stands before this agent, by the skill's name, * for every skill not named: off (not shown, not loaded), listed (in its list of skills), always (its whole text in the agent's opening) or when (loaded by name, or put before it by a rule). Each skill not set here is as its definition says. The levels merge it skill by skill: the nearest that names a skill decides it, and an entry none of the four is passed over. `~`: every skill as its definition says, whatever a farther level sets. |
 | `agents.<definition>.limits.calls` | whole ≥ 0 | as its definition says | all | **Calls.** Model calls this agent may make in one stretch of its work; past it its work ends at this limit. `~`: no limit. Below 1: At 0 this agent makes no call: its work ends as it starts. |
@@ -73,11 +78,44 @@ words say after "`~`:".
 | `agents.<definition>.sampling.presencePenalty` | number | the provider's own | all | **Presence penalty.** The presence penalty every call of this agent is made with, where its provider takes one; unset, its provider's own. Below -2: Most providers take a presence penalty from -2 to 2; one that takes less refuses the call. Above 2: Most providers take a presence penalty from -2 to 2; one that takes less refuses the call. |
 | `agents.<definition>.sampling.repetitionPenalty` | number ≥ 0 | the provider's own | all | **Repetition penalty.** The repetition penalty every call of this agent is made with, where its provider takes one; unset, its provider's own. |
 
+## `profile` and `profiles`
+
+A profile is a named table of rows, each for the agents its selector names, each setting any of an
+agent's connection, model and effort; `profile` names the one in force, in the global file for every
+chat or in a chat's for that chat alone. Each of the three is resolved on its own, nearest first:
+
+- connection: `agents.<definition>.connection`; the profile in force, its nearest row that names one
+  (the definition's own row, then `lane:<lane>`, `tier:<tier>`, `*`); the definition's `model:`; your
+  default connection.
+- model: `agents.<definition>.model`; the profile's nearest row that names one; the connection's own.
+- effort: `agents.<definition>.effort`; the profile's nearest row that names one;
+  `connections.<connection>.effort`; the definition's `effort:`; the connection's own.
+
+A row that leaves a field unset, or sets it to `~`, hands it to the next row. A `profile` that names
+no table is no profile. A definition whose header has no lane or tier is selected by no `lane:` or
+`tier:` row. A connection a run is given outright (a resume's, `calls.refusalFallback`) stands over
+all of these, with its own model. `definitions.list` gives, for each definition, the three as they
+resolve with where each comes from (`DefinitionRun.from`) and the profile in force
+(`DefinitionRun.profile`).
+
+A host keeps profiles as it keeps any setting, in the config files: it lists them as the keys under
+`profiles` in the global file; writes a row's field at `profiles.<profile>.<selector>.<field>`;
+copies one by writing its table under another name; renames one by moving its table and writing the
+new name wherever `profile` names the old; and removes one by deleting its table, whereupon a
+`profile` still naming it is no profile.
+
+| Key | Takes | Default | Levels | What it is |
+|---|---|---|---|---|
+| `profile` | text | no profile | all | **Profile.** The profile your agents run by: their connection, model and effort, as its table sets them. Set in your global file for every chat, or in a chat's for that chat alone; a name no profile has is no profile. `~`: no profile. |
+| `profiles.<profile>.<selector>.connection` | text | as the profile's next row says | global | **Connection of a profile's row.** The connection, by its name or id, the agents this row is for run on while the profile is in force (default for your default connection); an agent's own setting stands over it. A row is for an agent definition by its name, lane:<lane>, tier:<tier> or * for every agent; the nearest row that sets it holds: the definition's, its lane's, its tier's, then *. |
+| `profiles.<profile>.<selector>.model` | text | as the profile's next row says | global | **Model of a profile's row.** The model, by its id, the agents this row is for are sent on their connection while the profile is in force, in place of the connection's own; an agent's own setting stands over it. |
+| `profiles.<profile>.<selector>.effort` | off \\| minimal \\| low \\| medium \\| high \\| xhigh \\| max | as the profile's next row says | global | **Effort of a profile's row.** How hard the agents this row is for reason while the profile is in force, off to max, over their connection's effort setting and their definition's effort; an agent's own setting stands over it. |
+
 ## `connections`
 
 | Key | Takes | Default | Levels | What it is |
 |---|---|---|---|---|
-| `connections.<connection>.effort` | off \\| minimal \\| low \\| medium \\| high \\| xhigh \\| max | as each agent's definition says | all | **Effort on a connection.** How hard every agent on this connection reasons, in place of its definition's effort; an agent's own effort setting stands over it. |
+| `connections.<connection>.effort` | off \\| minimal \\| low \\| medium \\| high \\| xhigh \\| max | as each agent's definition says | all | **Effort on a connection.** How hard every agent on this connection reasons, in place of its definition's effort; an agent's own effort setting and the profile in force stand over it. |
 | `connections.<connection>.jobs.atOnce` | whole ≥ 1 | no limit of its own | all | **Jobs at once on a connection.** Jobs on this connection that run at the same time. |
 | `connections.<connection>.jobs.perDay` | whole ≥ 0 | no limit of its own | all | **Jobs in a day on a connection.** Jobs on this connection that may be started in a day. Below 1: At 0 no job starts on this connection. |
 | `connections.<connection>.throttles.requestsPerMinute` | whole ≥ 1 | no limit | shipped, global | **Requests a minute on a connection.** Calls sent on this connection over any minute, across every agent, turn and job; one past it waits for room. |

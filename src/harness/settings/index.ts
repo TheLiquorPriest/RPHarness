@@ -31,12 +31,13 @@ import { checkSettingValue, valueWords } from "./check";
 import { CALLS } from "./calls";
 import { COMPACTION } from "./compaction";
 import { DURABLE } from "./durable";
-import { CONNECTION, DEFINITION, frozen, type Group, isNamed, type ListedSetting, type SettingEntry } from "./entry";
+import { CONNECTION, DEFINITION, frozen, type Group, isNamed, keyParts, type ListedSetting, PROFILE, SELECTOR, type SettingEntry } from "./entry";
 import { HOOKS } from "./hooks";
 import { JOBS } from "./jobs";
 import { LIMITS } from "./limits";
 import { MCP } from "./mcp";
 import { MODELS } from "./models";
+import { PROFILES } from "./profiles";
 import { PROMPT } from "./prompt";
 import { REPLY } from "./reply";
 import { RULES } from "./rules";
@@ -47,8 +48,10 @@ import { TALK } from "./talk";
 import { TRACE, TRACE_GONE } from "./trace";
 import { USAGE } from "./usage";
 
+export { agentConnection, agentEffort, agentModel, isConnectionOwn, profileInForce, type RunConnection, type RunOf, type Sourced } from "./profiles";
+
 /** The groups of settings RPH reads, in the order the list gives them. A new group is one line here. */
-export const GROUPS = [LIMITS, AGENTS, USAGE, JOBS, MODELS, CALLS, REPLY, TOOLS, MCP, HOOKS, RULES, TRACE, PROMPT, COMPACTION, SESSIONS, RESUME, DURABLE, TALK] as const;
+export const GROUPS = [LIMITS, AGENTS, PROFILES, USAGE, JOBS, MODELS, CALLS, REPLY, TOOLS, MCP, HOOKS, RULES, TRACE, PROMPT, COMPACTION, SESSIONS, RESUME, DURABLE, TALK] as const;
 
 /** Keys the harness once read and reads no longer, each with what holds in its place. */
 const GONE: Readonly<Record<string, string>> = { ...TRACE_GONE };
@@ -72,10 +75,13 @@ type Taken<D extends SettingEntry> = TakenBy<D["takes"]> | (D extends { readonly
 /** A setting's value: one a level sets, or its default, which is one it takes or none (null). */
 type ValueOf<D extends SettingEntry> = Taken<D> | (null extends D["default"] ? null : never);
 
-/** Where a value lands at the path `P` of `Settings`: none leaves the field out, so a field that may be none is optional, where it is not kept (`K`, the entry's `noneKept`) as null; connections and definitions are keyed by name, as the files write them. */
-type Land<P extends string, V, K extends boolean = false> = P extends `${typeof CONNECTION | typeof DEFINITION}.${infer Rest}`
+/** The named parts of a key: a connection's, a definition's, a profile's or a profile row's name. */
+type Named = typeof CONNECTION | typeof DEFINITION | typeof PROFILE | typeof SELECTOR;
+
+/** Where a value lands at the path `P` of `Settings`: none leaves the field out, so a field that may be none is optional, where it is not kept (`K`, the entry's `noneKept`) as null; connections, definitions, profiles and a profile's rows are keyed by name, as the files write them. */
+type Land<P extends string, V, K extends boolean = false> = P extends `${Named}.${infer Rest}`
   ? Readonly<Record<string, Land<Rest, V, K>>>
-  : P extends typeof CONNECTION | typeof DEFINITION
+  : P extends Named
     ? Readonly<Record<string, Exclude<V, null>>>
     : P extends `${infer Head}.${infer Rest}`
       ? { readonly [F in Head]: Land<Rest, V, K> }
@@ -179,7 +185,7 @@ function decides(config: JsonObject, path: readonly string[]): boolean {
   return true;
 }
 
-/** Each value a config sets at a key's path, with the path it is set at: one for each connection or definition it names, where the key has `<connection>` or `<definition>`. */
+/** Each value a config sets at a key's path, with the path it is set at: one for each name it sets, where the key has named parts (`<connection>`, `<definition>`, `<profile>`, `<selector>`). */
 function valuesAt(config: JsonValue, parts: readonly string[], path: readonly string[] = []): { path: string[]; value: JsonValue }[] {
   if (parts.length === 0) return [{ path: [...path], value: config }];
   if (!isMapping(config)) return [];
@@ -212,12 +218,12 @@ export class SettingsRead {
     this.#log = log;
   }
 
-  /** The value a level sets for the setting, where the setting takes it; undefined where no level sets one, or where the one set is passed over. */
-  taken<D extends SettingEntry>(def: D, connection?: string): Taken<D> | undefined {
+  /** The value a level sets for the setting, where the setting takes it; undefined where no level sets one, or where the one set is passed over. `names` are what the key is set under, where it has named parts (`keyParts`). */
+  taken<D extends SettingEntry>(def: D, names?: string | readonly string[]): Taken<D> | undefined {
     this.#unread(def);
     const { levels, config } = this.#merged(def);
-    // The key as the path of mappings a config file holds it at; a connection's or a definition's name stays whole, dots and all.
-    const path = def.key.split(".").map((part) => (isNamed(part) && connection !== undefined ? connection : part));
+    // The key as the path of mappings a config file holds it at; a connection's, a definition's or a profile's name stays whole, dots and all.
+    const path = keyParts(def.key, names);
     let at: JsonValue = config;
     for (const [i, part] of path.entries()) {
       if (!isMapping(at)) {
@@ -228,7 +234,7 @@ export class SettingsRead {
       if (next === undefined) return undefined;
       at = next;
     }
-    return this.#take(def, at, path, levels, connection) as Taken<D> | undefined;
+    return this.#take(def, at, path, levels, names) as Taken<D> | undefined;
   }
 
   /** The setting's value: the one a level sets, where the setting takes it; else its default. */
@@ -239,48 +245,40 @@ export class SettingsRead {
   }
 
   /**
-   * The names or ids a setting set per connection (or per definition) is set under, as the files
-   * write them. Where its key goes on past the name, only those whose value holds the mappings down
-   * to the setting's own (`connections.<connection>.jobs` for `connections.<connection>.jobs.atOnce`):
-   * a name that holds none of them is another setting's, and another value on the way is passed over.
+   * The names a setting with named parts is set under, as the files write them: for each value set,
+   * one name for each named part in the key's order (a connection's name or id; a profile's name and
+   * its row's). Where its key goes on past a name, only those whose value holds the mappings down to
+   * the setting's own (`connections.<connection>.jobs` for `connections.<connection>.jobs.atOnce`): a
+   * name that holds none of them is another setting's, and another value on the way is passed over.
    */
-  named(def: SettingEntry): string[] {
+  named(def: SettingEntry): string[][] {
     this.#unread(def);
     const { levels, config } = this.#merged(def);
     const parts = def.key.split(".");
-    const before = parts.slice(0, parts.findIndex(isNamed));
-    const down = parts.slice(before.length + 1, -1);
-    const more = parts.length > before.length + 1;
-    let at: JsonValue = config;
-    for (const [i, part] of before.entries()) {
+    const out: string[][] = [];
+    // `at` is what the config holds at the key's first `i` parts, as `path` names them.
+    const walk = (at: JsonValue, i: number, path: readonly string[], names: readonly string[]): void => {
       if (!isMapping(at)) {
-        this.#notMapping(before.slice(0, i), at, levels);
-        return [];
+        this.#notMapping(path, at, levels);
+        return;
       }
-      const next: JsonValue | undefined = at[part];
-      if (next === undefined) return [];
-      at = next;
-    }
-    if (!isMapping(at)) {
-      this.#notMapping(before, at, levels);
-      return [];
-    }
-    const named = at;
-    return Object.keys(named).filter((name) => {
-      if (!more) return true;
-      let held: JsonValue = named[name]!;
-      const path = [...before, name];
-      for (const part of down) {
-        if (!isMapping(held)) break;
-        const next: JsonValue | undefined = held[part];
-        if (next === undefined) return false;
-        held = next;
-        path.push(part);
+      const part = parts[i]!;
+      if (i === parts.length - 1 && !isNamed(part)) {
+        out.push([...names]);
+        return;
       }
-      if (isMapping(held)) return true;
-      this.#notMapping(path, held, levels);
-      return false;
-    });
+      if (!isNamed(part)) {
+        const next: JsonValue | undefined = at[part];
+        if (next !== undefined) walk(next, i + 1, [...path, part], names);
+        return;
+      }
+      for (const [name, next] of Object.entries(at)) {
+        if (i === parts.length - 1) out.push([...names, name]);
+        else walk(next, i + 1, [...path, name], [...names, name]);
+      }
+    };
+    walk(config, 0, [], []);
+    return out;
   }
 
   #merged(def: SettingEntry): { levels: readonly LevelConfig[]; config: JsonObject } {
@@ -294,8 +292,8 @@ export class SettingsRead {
     return merged;
   }
 
-  #take(def: SettingEntry, value: JsonValue, path: readonly string[], levels: readonly LevelConfig[], connection: string | undefined): JsonValue | undefined {
-    const check = checkSettingValue(def, value, connection);
+  #take(def: SettingEntry, value: JsonValue, path: readonly string[], levels: readonly LevelConfig[], names: string | readonly string[] | undefined): JsonValue | undefined {
+    const check = checkSettingValue(def, value, names);
     if (check.ok) return check.value;
     const key = path.join(".");
     const fields = { setting: key, value, file: this.#fileOf(levels, path), why: check.why };
@@ -404,11 +402,11 @@ interface Judged {
 function settingsFrom<const G extends readonly Group[]>(groups: G, levels: readonly LevelConfig[], log?: Log, judged?: Judged): SettingsOf<G> {
   const read = new SettingsRead(levels, log);
   const out: Record<string, unknown> = {};
-  /** The mapping at `path` of what is put together, made empty where it is not there yet, so a group of fields is there with none of its fields set. */
-  const holder = (path: readonly string[]): Record<string, unknown> => {
+  /** The mapping at `path` of what is put together, made empty where it is not there yet, so a group of fields is there with none of its fields set; one that holds names (its part in `shape` is followed by a named part) is made with nothing inherited. */
+  const holder = (path: readonly string[], shape?: readonly string[]): Record<string, unknown> => {
     let at = out;
-    for (const field of path) {
-      if (!Object.hasOwn(at, field)) own(at, field, {});
+    for (const [i, field] of path.entries()) {
+      if (!Object.hasOwn(at, field)) own(at, field, isNamed(shape?.[i + 1]) ? Object.create(null) : {});
       at = at[field] as Record<string, unknown>;
     }
     return at;
@@ -425,15 +423,16 @@ function settingsFrom<const G extends readonly Group[]>(groups: G, levels: reado
         if (value !== null) land(path, value);
         continue;
       }
-      // The connections' own mapping is there with no connection set; a connection the files name with a mapping is kept, a limit set or not.
-      // It holds connections' names alone, with nothing inherited, so a connection named `constructor` or `toString` finds its own value or none.
+      // Each mapping of names is there with no name set; a name the files set with a mapping is kept, a limit set or not.
+      // It holds names alone, with nothing inherited, so a connection named `constructor` or `toString` finds its own value or none.
       const connections = path.slice(0, named);
       const parent = holder(connections.slice(0, -1));
       if (!Object.hasOwn(parent, connections.at(-1)!)) own(parent, connections.at(-1)!, Object.create(null));
-      for (const connection of read.named(entry)) {
-        const to = [...path.slice(0, named), connection, ...path.slice(named + 1)];
-        holder(to.slice(0, -1));
-        const value = read.taken(entry, connection);
+      for (const names of read.named(entry)) {
+        let at = 0;
+        const to = path.map((part) => (isNamed(part) ? names[at++]! : part));
+        holder(to.slice(0, -1), path);
+        const value = read.taken(entry, names);
         // None set at a level is left out, but where it stands over another source (`noneKept`): there it lands as null.
         if (value !== undefined && (value !== null || entry.noneKept === true)) land(to, value);
       }
@@ -526,21 +525,6 @@ export function agentLimits(settings: Pick<Settings, "agents">, definition: Pick
     else if (value !== undefined) out[limit] = value;
   }
   return Object.keys(out).length > 0 ? out : undefined;
-}
-
-/**
- * The effort an agent of a definition thinks at, as far as the settings and its header say
- * (§2.1 point 5; plan §20, `connections.<connection>.effort`): a level's `agents.<definition>.effort` stands over
- * everything, its `~` leaving the agent to its connection's; else the effort set for the connection
- * it runs on, by the connection's id or name; else the header's `effort:`. Undefined: its connection's
- * own.
- */
-export function agentEffort(settings: Pick<Settings, "agents" | "efforts">, definition: Pick<AgentDefinition, "effort"> & { name?: string }, connection: { id: string | null; name: string | null } | undefined): Effort | undefined {
-  const keys = connection === undefined ? [] : [connection.id, connection.name].filter((key): key is string => key !== null);
-  const onConnection = keys.map((key) => (Object.hasOwn(settings.efforts, key) ? settings.efforts[key] : undefined)).find((effort) => effort !== undefined);
-  const own = definition.name !== undefined && Object.hasOwn(settings.agents, definition.name) ? settings.agents[definition.name] : undefined;
-  if (own !== undefined && Object.hasOwn(own, "effort")) return own.effort ?? onConnection;
-  return onConnection ?? definition.effort;
 }
 
 /** The user's counts for the jobs on one connection, under the setting's key that names it (its name or its id). */

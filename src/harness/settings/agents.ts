@@ -1,14 +1,19 @@
-// Each agent's effort and limits, by its definition (§2.1 point 5, 17 Nov: "each agent's effort and
-// limits included"), under `agents.<definition>` in a config file, read at every level. A value a
-// level sets stands over the definition's own header (`effort:`, `limits:`), `~` included: `~` lifts
-// the header's limit, and for the effort leaves the agent at its connection's. With none set, the
-// header's holds. `seconds` and `callSeconds` stand for the header's `time` and `callTime`, in seconds
-// as the header writes them.
+// Each agent's connection, model, effort and limits, by its definition (§2.1 point 5, 17 Nov: "each
+// agent's effort and limits included"; Q5: its connection and model read as its effort is), under
+// `agents.<definition>` in a config file, read at every level. A value a level sets stands over the
+// profile in force (`profiles.ts`) and the definition's own header (`model:`, `effort:`, `limits:`).
+// `~` lifts what farther levels set: for the connection the agent is then as the profile, else its
+// header, says; for the model and the effort it is at its connection's (the effort set for its
+// connection, else the connection's own), the profile's and the header's lifted; for a limit, the
+// header's is lifted. With none set, the profile's, then the header's, holds. `seconds` and
+// `callSeconds` stand for the header's `time` and `callTime`, in seconds as the header writes them.
+// The order is put together in `profiles.ts` (`agentConnection`, `agentModel`, `agentEffort`).
 //
 // Beside them, the effort every agent on a connection thinks at, by the connection's name or id
 // (`connections.<connection>.effort`; plan §20: "low effort on the floor model, set per connection,
 // the shipped definitions unchanged"): it stands over each definition's `effort:`, and an agent's own
-// setting stands over it. Not under `models`: a host keeps the model layer's connections there.
+// setting and the profile in force stand over it. Not under `models`: a host keeps the model layer's
+// connections there.
 //
 // And how each skill stands before a definition's agents (`agents.<definition>.skills`, series
 // 1.2.1's design of agents, item 5): a mapping of skills' names, `*` for the rest, each to a mode.
@@ -20,8 +25,8 @@ import { SKILL_MODES } from "../../files/api";
 import { AGENTS_WORDS } from "./agents-words";
 import { CONNECTION, DEFINITION, worded } from "./entry";
 
-/** Every effort a definition's `effort:` takes, which the setting takes too. */
-const EFFORTS: Record<Effort, true> = { off: true, minimal: true, low: true, medium: true, high: true, xhigh: true, max: true };
+/** Every effort a definition's `effort:` takes, which the settings take too. */
+export const EFFORTS: Record<Effort, true> = { off: true, minimal: true, low: true, medium: true, high: true, xhigh: true, max: true };
 
 const OWN = `agents.${DEFINITION}` as const;
 const LIMIT = `${OWN}.limits` as const;
@@ -30,7 +35,11 @@ const AS_ITS_DEFINITION = "as its definition says";
 
 export const AGENTS = worded(
   {
-    effort: { key: `${OWN}.effort`, takes: { type: "oneOf", values: Object.keys(EFFORTS) as Effort[] }, default: null, orNone: true, none: "its connection's", unset: AS_ITS_DEFINITION, perConnection: false, at: `${OWN}.effort`, noneKept: true },
+    // Q5: the connection, by its name or id (`default`, the user's default), over the profile's and the header's `model:`; `~` takes back what farther levels set, the profile's then holding.
+    runsOn: { key: `${OWN}.connection`, takes: { type: "text" }, default: null, orNone: true, none: "as the profile in force, else its definition, says", perConnection: false, at: `${OWN}.connection` },
+    // Q5: the model on that connection, over the profile's; `~` leaves it at its connection's own, whatever the profile names.
+    model: { key: `${OWN}.model`, takes: { type: "text" }, default: null, orNone: true, none: "its connection's own", unset: "as the profile in force, else its connection's own", perConnection: false, at: `${OWN}.model`, noneKept: true },
+    effort: { key: `${OWN}.effort`, takes: { type: "oneOf", values: Object.keys(EFFORTS) as Effort[] }, default: null, orNone: true, none: "its connection's", unset: "as the profile in force, its connection's effort setting, else its definition, says", perConnection: false, at: `${OWN}.effort`, noneKept: true },
     connection: { key: `connections.${CONNECTION}.effort`, takes: { type: "oneOf", values: Object.keys(EFFORTS) as Effort[] }, default: null, orNone: true, none: "as each agent's definition says", perConnection: true, at: `efforts.${CONNECTION}` },
     // Series 1.2 (its plan's section 5.1): the lifetime asked of the cache for this definition's agents, over its connection's and `calls.cacheRetention` (`models.ts`); none follows them.
     cacheRetention: { key: `${OWN}.cacheRetention`, takes: { type: "oneOf", values: ["none", "short", "long", "auto"] }, default: null, orNone: true, none: "as its connection's, else calls.cacheRetention", perConnection: false, at: `${OWN}.cacheRetention` },

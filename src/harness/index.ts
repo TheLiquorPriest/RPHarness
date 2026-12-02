@@ -12,7 +12,7 @@ import type { Environment, Harness, HarnessOptions, JsonObject, ReplySink, RunSc
 import { hookSettings, Hooks, type HookTrace, scopeJson } from "../external/hooks";
 import { listFacts, loadGuidance, PartFields, partsApi } from "../files";
 import { limitsWritten } from "../files/definitions";
-import { connectionNamed, createModelLayer, modelTexts, runOf } from "../model";
+import { createModelLayer, modelTexts } from "../model";
 import type { ModelSource } from "../model/source";
 import { tokensOf } from "../model/tokens";
 import { keptPrompt, promptMapApi, promptSlice, type TurnPrompt } from "../prompt";
@@ -24,14 +24,14 @@ import { SessionBook } from "../sessions/book";
 import { Seats } from "../durable/seats";
 import { sessionDatabase } from "../durable/sessions";
 import { LiveHub } from "./live";
-import { connectionOf, template } from "./means";
+import { connectionOf, definitionRun, template } from "./means";
 import { leadOpening, openingOf, ownFolderOf } from "./opening";
 import { listedTools, ownTexts } from "./own";
 import { keptOpening, type Opening, Sessions } from "./sessions";
 import { rebuildRequest } from "./requests";
 import { switchRule, testRule } from "./ruletest";
 import { questionsCannot } from "./judge";
-import { agentEffort, agentLimits, DEFAULT_SETTINGS, formFor, readModelSettings, readSettings } from "./settings";
+import { agentConnection, agentLimits, DEFAULT_SETTINGS, formFor, isConnectionOwn, readModelSettings, readSettings } from "./settings";
 import { definitionSkills } from "./skills";
 import { Turn, type TurnCore } from "./turn";
 import { haltedRun, resumableOf, tooOld } from "./resume";
@@ -178,14 +178,14 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
         if ("refused" in run || tooOld(run.at, settings.resume.keepHours, env.clock.now())) return undefined;
         const whole = (run.halted?.whole ?? true) && seats !== undefined;
         if (!whole && !settings.resume.fromRebuilt) return undefined;
-        // A run a restart cut off left no mark of what its lead ran on: its definition's connection as it stands now.
+        // A run a restart cut off left no mark of what its lead ran on: its connection and model as they resolve now.
         let lead = run.halted?.lead;
         if (lead === undefined) {
           const name = file.log.turn(run.turn)?.lead ?? "";
-          const definition = await guidance.definition(name);
+          const definition = (await guidance.definition(name)) ?? { name };
           const list = await layer.api.list(scope.user).catch(() => undefined);
-          const view = list === undefined ? undefined : connectionNamed(list, definition?.model);
-          lead = { definition: name, connection: view?.name ?? definition?.model ?? "default", model: view?.model ?? "" };
+          const now = list === undefined ? undefined : definitionRun(list, settings, definition);
+          lead = { definition: name, connection: now?.connection?.name ?? agentConnection(settings, definition).value ?? "default", model: now?.model ?? "" };
         }
         return resumableOf(file.log, scope, run, lead, whole);
       });
@@ -277,7 +277,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     jobs,
 
     definitions: {
-      // Each with what it runs on and is held to at the scope: the settings set for it (`agents.<definition>`, `connections.<connection>.effort`) over its header.
+      // Each with what it runs on and is held to at the scope, as a run of it resolves them (`definitionRun`): its own settings, the profile in force, its connection's effort setting, its header; with where each comes from.
       list: async (scope) => {
         const guidance = loadGuidance(env.files, scope);
         const [views, connections, settings] = await Promise.all([guidance.definitions(), layer.api.list(scope.user), readSettings(guidance, env, scope)]);
@@ -285,11 +285,9 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
           views.map(async (view) => {
             const definition = await guidance.definition(view.name);
             const limits = definition === undefined ? undefined : agentLimits(settings, definition);
-            const on = connectionNamed(connections, view.model);
-            const effort = agentEffort(settings, view, on === undefined ? undefined : { id: on.id, name: on.name });
-            const run = runOf(connections, { ...(view.model !== undefined ? { model: view.model } : {}), ...(effort !== undefined ? { effort } : {}) });
+            const run = definitionRun(connections, settings, view);
             // The level its model is really sent: the nearest it has where it has none as high as the one set.
-            const sent = run.connection === null || run.effort === null ? null : await layer.sentEffort({ user: scope.user, scope, connectionId: run.connection.id, model: null, effort: run.effort });
+            const sent = run.connection === null || run.effort === null ? null : await layer.sentEffort({ user: scope.user, scope, connectionId: run.connection.id, model: isConnectionOwn(run.from.model) ? null : run.model, effort: run.effort });
             return { ...view, runsOn: { ...run, sent, ...(limits !== undefined ? { limits: limitsWritten(limits) } : {}) } };
           }),
         );

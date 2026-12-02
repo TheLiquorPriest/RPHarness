@@ -155,7 +155,14 @@ The answer is a receipt for each piece: what it used, the lines of `cache/task/<
 its whole answer, and its answer cut to `tools.taskReceiptTokens` (the lines of `.prompts/delegation.md`).
 While an agent waits for the agents it started, by `task`, `delegate` or `agent_message`, its place
 among the agents at once (`limits.turn.agentsAtOnce`) is another's; it takes one again, in line, as the
-wait ends.
+wait ends. Each piece's answer is kept as it ends, until its call is answered: on the session's seat,
+or, for a turn with no seat, in `cache/batches.json` of the turn's folder, so that a run that goes on
+with a stopped turn answers again only the pieces that had not ended. A lead with no seat also keeps
+its thinking there, a line for each of its messages in `cache/thinking.jsonl`, which that run puts
+back. Each sub-agent the lead starts by `delegate` is named in `cache/delegated.jsonl` (the call, its
+handle and its session): a run that goes on with a turn a break cut off while one worked makes it
+again under its handle, from its own work as its session's file kept it, and the lead's call is
+answered as it ends, with nothing cut off.
 
 Work over a list (entries to index, a stretch of history to read, a backlog) is one `task` call: each
 piece is one batch, its brief naming that batch alone, with the brief every batch shares in `shared`
@@ -218,9 +225,13 @@ thing, what each later call is spared (the size the trace's `window` record give
 change costs once (`limits.cachedWeight`, `limits.cacheWriteWeight`). A trace `window` record tells
 each change. What is let go, and what the window holds in a message of its own making (a handoff's
 fresh window, a thing brought back after the work), is kept whole in `cache/window/<session>.json` in
-the turn's folder (the session's for a run with no turn), so a job that goes on after a restart finds
-it as it was: let go still, a handoff it made in place of its work up to the call that asked it with
-what came after standing as it stood, and a thing it brought back after the work where it came back.
+the turn's folder (the session's for a run with no turn), so a job that goes on after a restart, and
+a turn's run that goes on with one that ended unfinished, finds it as it was: let go still, a handoff
+it made in place of its work up to the call that asked it with what came after standing as it stood,
+and a thing it brought back after the work where it came back. A turn's lead's file also names the
+point of its work it was written at (`at`, how many whole answers the work held) and the points a
+copy of it was kept at (`points`), each copy in `cache/window/<session>@<point>.json`: a run that goes
+back to a point finds the window as it stood there.
 A rule reads the agent's window by the facts `window.tokens` (its whole next request) and
 `window.resultTokens` (the results of its calls in it).
 
@@ -232,7 +243,9 @@ go when it ends: at the reply, as any sub-agent not kept, or at the turn's end. 
 call writes (letters, digits, `-` and `_`); the writer's text is kept in the turn's reply draft under
 it, in the order each part was first asked for, and in the turn's folder as
 `output/draft/<nn>-<part>.md` (`nn` its place, from `01`). A part asked for again is written in its
-place. A reply written in one piece is one part, named `reply`. The answer gives the part's name, its
+place. A reply written in one piece is one part, named `reply`. Beside them, `cache/draft.json` in the
+turn's folder keeps each part's edits and which answer in the lead's work holds it whole, so that a
+turn gone on with names each part `reply:<part>` in the lead's window again. The answer gives the part's name, its
 place, its file, the writer's handle and the part's text (`tool-notices.md`, `part_written`). `attach`
 takes what `delegate` takes; each item is a `given:<name>` thing of the writer's window, which it can
 let go, and one handed before with the same text is not handed again. What the writer is sent around

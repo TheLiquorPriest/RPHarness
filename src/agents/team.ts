@@ -152,6 +152,8 @@ export interface TeamDeps {
   compaction?(): { reserveTokens: number; overflowTries: number; keepRecentTokens: number; saveCalls: number };
   /** An agent the team made is a session of its own (§13.4): a sub-agent (`agent`), a job's first agent (`job`), or the agent the user talks with (`talk`); `by` the call that started it, none for a job the owner started or a talk. None: no file is kept. */
   session?(agent: AgentRef, kind: "agent" | "job" | "talk", by: ParentCall | undefined): void;
+  /** A `delegate` call started a sub-agent: the call, its handle and its session, which a run that goes on with the turn makes it again from (`Team.goOn`). */
+  delegated?(parent: ParentCall, started: { call: DelegateCall; id: string; session: string }): void;
   /** A summary of such an agent's own older calls (§11), kept in its session's file as its run's compaction. */
   compacted?(agent: AgentRef, summary: string, facts: CompactFacts): void;
   /** The job this team's run is, when it is one: every agent the team makes carries it (`AgentRef.job`), so the host keeps their writes as the job's. */
@@ -264,6 +266,8 @@ interface Origin {
   parent?: ParentCall;
   /** Its own session with its model, where it has one already (a job's, which goes on in it). */
   session?: string;
+  /** Its handle, where it is made again under the one it had (a sub-agent a stop cut off, `Team.goOn`). */
+  id?: string;
   /** What its calls are for: a sub-agent's work, a piece of a task, a job's, a reader's answer, or the lead of a talk's run; and the purpose it was started for, where one is known (the start's `for`; for a job that names none, its kind: the definition it runs as). */
   operation: "sub" | "task" | "job" | "reader" | "lead";
   purpose?: string;
@@ -509,9 +513,41 @@ export class Team implements TeamWork {
       return said("");
     }
     const member = this.#member(made, level, parent, call.brief, call.keep === true, call.for);
+    this.#d.delegated?.(parent, { call, id: made.ref.id, session: made.session });
     this.#working(1);
     const work = this.#begin(member, { messages: [] }, { parent: member.parent, given: made.given, sent: made.sent }, ctx.signal, free);
     return this.#hold(this.#end(member, work, ctx.signal, made.reports, loaded).finally(back));
+  }
+
+  /**
+   * A sub-agent that a stop, a failure or a restart cut off mid-stretch, made again as a run that
+   * goes on with the turn begins: under the handle it had, in its own session (its window as that
+   * session kept it), from its own work as `work` reads it back on the model it is made on, marked
+   * `resumed`. Its stretch goes on where it stood, and the call that started it (`parent`, of the
+   * lead `by`) is answered as `delegate` answers it. None where it cannot be made again (its
+   * definition or model is gone), or the run was stopped before it could start: the call stays cut off.
+   */
+  async goOn(call: DelegateCall, was: { id: string; session: string }, by: AgentRef, parent: ParentCall, signal: AbortSignal, work: (model: Made["model"]) => Promise<AgentMessage[]>): Promise<LoopToolResult | undefined> {
+    const loaded = await this.#load(by.definition);
+    this.#started += 1;
+    const hands = await this.#hands(by);
+    const made = await this.#make(call, { agent: by.id, parent, operation: "sub", session: was.session, id: was.id, ...(call.for !== undefined ? { purpose: call.for } : {}), ...(hands !== undefined ? { hands } : {}) }, loaded);
+    if (!("runner" in made)) {
+      this.#started -= 1;
+      return undefined;
+    }
+    const messages = await work(made.model);
+    const free = await this.#place({ agent: by, callId: parent.call, signal }, "delegate");
+    if (free === undefined || signal.aborted) {
+      free?.();
+      this.#started -= 1;
+      return undefined;
+    }
+    const member = this.#member(made, 1, parent, call.brief, call.keep === true, call.for);
+    this.#d.delegated?.(parent, { call, id: made.ref.id, session: made.session });
+    this.#working(1);
+    const begun = this.#begin(member, { messages }, { parent, given: made.given, sent: made.sent, resumed: true }, signal, free);
+    return this.#hold(this.#end(member, begun, signal, made.reports, loaded));
   }
 
   /**
@@ -814,8 +850,8 @@ export class Team implements TeamWork {
       return answer(loaded.words("no_model", { agent: definition.name, definition: definition.name }), true);
     }
     const number = (this.#numbers.get(definition.name) ?? 0) + 1;
-    this.#numbers.set(definition.name, number);
-    const ref: AgentRef = { id: `${definition.name}-${number}`, definition: definition.name, ...(origin.agent !== undefined ? { parent: origin.agent } : {}), ...(d.job !== undefined ? { job: d.job } : {}), ...(call.plays !== undefined ? { plays: call.plays } : {}) };
+    if (origin.id === undefined) this.#numbers.set(definition.name, number);
+    const ref: AgentRef = { id: origin.id ?? `${definition.name}-${number}`, definition: definition.name, ...(origin.agent !== undefined ? { parent: origin.agent } : {}), ...(d.job !== undefined ? { job: d.job } : {}), ...(call.plays !== undefined ? { plays: call.plays } : {}) };
     this.#definitions.set(ref.id, definition.name);
     const fields = fieldsOf(ref);
     // Its tools as its definition words them, its block and its brief's frame as well (`Guidance.as`).
@@ -1393,7 +1429,7 @@ export class Team implements TeamWork {
    * the trace of the agent that called is told of as it begins and ends; undefined where `signal`
    * (its call's stop, or for work past its call the turn's) took it out of the line.
    */
-  async #place(ctx: ToolCtx, tool: string, signal: AbortSignal = ctx.signal): Promise<(() => void) | undefined> {
+  async #place(ctx: Pick<ToolCtx, "agent" | "callId" | "signal">, tool: string, signal: AbortSignal = ctx.signal): Promise<(() => void) | undefined> {
     const d = this.#d;
     const line = (this.#line ??= new PlaceLine(d.settings().agentsAtOnce));
     const parent = this.#members.get(ctx.agent.id)?.parent;

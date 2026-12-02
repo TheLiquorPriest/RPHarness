@@ -554,7 +554,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
           if (cut !== undefined && options.from !== undefined) {
             const writing = new Set((registry?.all() ?? []).flatMap((tool) => (tool.tier === "write" ? [tool.name] : [])));
             messages = cut.kept;
-            back = { call: options.from, writes: writesIn(cut.dropped, (tool) => writing.has(tool)) };
+            back = { call: options.from, writes: writesIn(cut.dropped, (tool) => writing.has(tool)).length };
           }
           messages = answerUnanswered(messages);
           const cutOff = holdsCutOff(messages, unfinished);

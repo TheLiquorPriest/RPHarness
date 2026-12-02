@@ -1,10 +1,11 @@
 // The reply draft in a turn gone on with (RPH 1.2.1.3.05, its two parts joined): a turn whose lead's
 // call was refused after two parts were written is offered to go on with; gone on with at another
 // effort, the lead holds its work, the draft its parts, the first write_reply makes a writer given the
-// draft as its own earlier text, and reply_release sends every part as one reply. Where a live reply
-// had begun to go out and a draft stands unsent, a turn gone on with under `shown: "keep"` goes on
-// from what was shown, in the lead's reply, and the unsent draft stays in the turn's folder. On a seat
-// and with `RPH_TEST_DURABLE=0` alike. Every text is invented.
+// draft as its own earlier text, and reply_release sends every part as one reply; the parts go by
+// `reply:<part>` in the lead's window again. Where a live reply had begun to go out and a draft stands
+// unsent, a turn gone on with under `shown: "keep"` goes on from the draft, the reply in hand, and says
+// so; a run that ends without sending it names it as its own. On a seat and with
+// `RPH_TEST_DURABLE=0` alike. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -76,8 +77,35 @@ test("a turn refused after two parts were written is gone on with at another eff
   expect(await partFile(s, "03-close.md")).toBe("Night falls.");
 });
 
-test("where a live reply had begun to go out and a draft stands unsent, a turn gone on with under keep goes on from what was shown, and the unsent draft stays in the turn's folder", async () => {
+test("a turn gone on with names the parts of the draft it reads back as the stopped run did: reply:<part> in the lead's window, with the changes made since", async () => {
+  const chief = CHIEF.replace("tools: [write_reply", "tools: [window, write_reply");
   const s = (open = await stage({
+    config: CONFIG,
+    files: { ...FILES, ".agents/chief.md": chief },
+    answers: [
+      call("write_reply", "w1", { part: "arrival", brief: "Fixture brief: Wren reaches the quay." }),
+      says("Wren reaches the quay."),
+      call("reply_edit", "e1", { part: "arrival", old: "the quay", new: "the bare quay" }),
+      REFUSED,
+      call("window", "l1"),
+      call("window", "g1", { let_go: [{ name: "reply:arrival" }] }),
+      call("reply_release", "r1"),
+      says("Done."),
+    ],
+  }));
+  await s.turn(request("t1", { lead: "chief" }));
+
+  const { outcome } = await s.turn(request("t1", { lead: "chief", resume: {} }));
+
+  expect(outcome).toMatchObject({ status: "released", reply: "Wren reaches the bare quay." });
+  const answerTo = (id: string): string => textOf(s.trace.of("tool_ended").find((record) => record.event.callId === id)!.event.result);
+  expect(answerTo("l1")).toContain("reply:arrival: the result of write_reply, the part arrival of the reply draft whole as it stood before reply_edit changed it (changes since: 1),");
+  expect(answerTo("g1")).toContain("reply:arrival is let go from your next call");
+});
+
+/** A part written to the draft, then a live reply that broke after it began to go out, then a refusal; then `after`, the resumed run's answers. */
+function brokeLive(after: Answer[]): Promise<Stage> {
+  return stage({
     config: CONFIG,
     files: FILES,
     answers: [
@@ -86,27 +114,34 @@ test("where a live reply had begun to go out and a draft stands unsent, a turn g
       call("write_reply", "w2", { brief: "Fixture brief: all of it, live.", live: true }),
       { pieces: [{ text: "The boat is gone. The tide is high. The water is grey. The rope" }], end: { error: "400: Fixture: the request was refused." } },
       REFUSED,
-      // The lead goes on from the break, in its own reply's marks, as the line it goes on under asks.
-      says("<reply> floats loose.</reply>"),
+      ...after,
     ],
-  }));
+  });
+}
 
+test("where a live reply had begun to go out and a draft stands unsent, a turn gone on with under keep goes on from the draft, the reply in hand, and sends it whole", async () => {
+  const s = (open = await brokeLive([call("reply_release", "r1"), says("Done.")]));
   const first = await s.turn(request("t1", { lead: "chief" }));
   expect(first.outcome.status).toBe("failed");
-  const offered = await s.harness.resumable(request("t1").scope);
-  const shown = offered?.shown ?? "";
-  expect(shown).toStartWith("The boat is gone.");
+  expect((await s.harness.resumable(request("t1").scope))?.shown).toStartWith("The boat is gone.");
 
   const { outcome, sink } = await s.turn(request("t1", { lead: "chief", resume: { shown: "keep" } }));
 
-  expect(outcome).toMatchObject({ status: "released", form: "tags", resumed: { after: "failed" } });
-  expect(outcome.reply).toStartWith(shown);
-  expect(outcome.reply).toEndWith("The rope floats loose.");
-  expect(outcome.reply).not.toContain("Wren reaches the quay.");
-  // The host already holds what was shown: the run gone on with sends only what follows it, and reading the draft at its start sends nothing.
-  expect(sink.text).toBe(" floats loose.");
-  expect(sink.pieces.some((piece) => piece.text.includes("The boat is gone.") || piece.text.includes("Wren reaches the quay."))).toBe(false);
-  // The draft was never sent: it stays in the turn's folder, and the release names no parts.
-  expect(s.trace.of("released").at(-1)?.event.release.parts).toBeUndefined();
+  expect(outcome).toMatchObject({ status: "released", form: "narrator", reply: "Wren reaches the quay.", resumed: { after: "failed", from: "draft" } });
+  expect(outcome.resumed?.draft).toBeUndefined();
+  // The lead was told the draft is the reply in hand, and not to go on from the break.
+  const line = textOf(s.model.requests[5]!.messages.at(-1)!);
+  expect(line).toContain("The reply's draft stands unsent and is the reply in hand; you go on from it, not from what the player was shown. Its parts: arrival.");
+  expect(sink.text).toBe("Wren reaches the quay.");
+  expect(s.trace.of("released").at(-1)?.event.release.parts).toEqual(["arrival"]);
+});
+
+test("a turn gone on with from its draft that ends without sending it names the draft as its own, still in the turn's folder", async () => {
+  const s = (open = await brokeLive([says("<reply>The rope floats loose.</reply>")]));
+  await s.turn(request("t1", { lead: "chief" }));
+
+  const { outcome } = await s.turn(request("t1", { lead: "chief", resume: { shown: "keep" } }));
+
+  expect(outcome).toMatchObject({ status: "released", form: "tags", reply: "The rope floats loose.", resumed: { after: "failed", from: "draft", draft: ["arrival"] } });
   expect(await partFile(s, "01-arrival.md")).toBe("Wren reaches the quay.");
 });

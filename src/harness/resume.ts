@@ -96,15 +96,25 @@ export function cutAt(work: readonly AgentMessage[], call: number): { kept: Agen
   return undefined;
 }
 
-/** The calls of `dropped` whose tool writes (`writes(tool)`) and that ended without an error: the writes a run that went back to a point leaves standing. */
-export function writesIn(dropped: readonly AgentMessage[], writes: (tool: string) => boolean): number {
-  const failed = new Set(dropped.flatMap((message) => (message.role === "toolResult" && message.isError ? [message.toolCallId] : [])));
-  let count = 0;
+/**
+ * The calls of `dropped` whose tool writes (`writes(tool)`) and that ended without an error: the
+ * writes a run that went back to a point leaves standing, each its tool and what came back to it
+ * (`receipt`; none where nothing did).
+ */
+export function writesIn(dropped: readonly AgentMessage[], writes: (tool: string) => boolean): { tool: string; receipt?: string }[] {
+  const results = new Map(dropped.flatMap((message) => (message.role === "toolResult" ? [[message.toolCallId, message] as const] : [])));
+  const stood: { tool: string; receipt?: string }[] = [];
   for (const message of dropped) {
     if (message.role !== "assistant") continue;
-    for (const part of message.content) if (part.type === "toolCall" && writes(part.name) && !failed.has(part.id)) count += 1;
+    for (const part of message.content) {
+      if (part.type !== "toolCall" || !writes(part.name)) continue;
+      const result = results.get(part.id);
+      if (result?.isError === true) continue;
+      const receipt = result?.content.flatMap((piece) => (piece.type === "text" ? [piece.text] : [])).join("\n");
+      stood.push({ tool: part.name, ...(receipt !== undefined && receipt !== "" ? { receipt } : {}) });
+    }
   }
-  return count;
+  return stood;
 }
 
 /** Whether the work holds a call that was under way when it was cut off, answered as cut off: by its database at a stop or a restart, or in the runner's words for it (`unfinished`). */

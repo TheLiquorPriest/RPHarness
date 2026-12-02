@@ -4,8 +4,10 @@
 // piece is one part, named `reply`. The turn holds the draft, and every change is written through to
 // the turn's folder (`output/draft/<nn>-<part>.md`, `nn` the part's place from 01, fixed when it is
 // first asked for), so what survives the run (a stop, a failure, a restart) is in the folder, and a
-// turn gone on with reads it back (`readDraft`). What was changed by someone other than the writer
-// since the writer last saw a part is kept with it, for the writer's next call to be shown.
+// turn gone on with reads it back (`readDraft`), with what the draft keeps of each part beside its
+// text (`cache/draft.json`: its edits, and the thing of the lead's window that holds it whole, so
+// `reply:<part>` names it again). What was changed by someone other than the writer since the
+// writer last saw a part is kept with it, for the writer's next call to be shown.
 import type { AgentRef, FilesPort, Log, Scope } from "../contract";
 
 /** The name of the part of a reply written in one piece: what guidance, rules and `reply:<part>` call it. */
@@ -13,6 +15,15 @@ export const WHOLE_PART = "reply";
 
 /** Where the draft's parts are kept, inside the turn's folder. */
 export const DRAFT_FOLDER = "output/draft/";
+
+/** Where what the draft keeps of its parts beside their text is, inside the turn's folder: what a turn gone on with needs to name them again. */
+const DRAFT_STATE = "cache/draft.json";
+
+/** What the draft's state file keeps of a part: its edits, and the thing of the lead's window that holds it whole, with the part's edits when it did. */
+interface PartState {
+  edits: number;
+  held?: { thing: string; edits: number };
+}
 
 /** A part's name: letters, digits, `-` and `_`. */
 const PART_NAME = /^[A-Za-z0-9_-]+$/;
@@ -39,6 +50,8 @@ export interface DraftPart {
   since: PartEdit[];
   /** Every change made to it by `reply_edit` since it was first written, counted. */
   edits: number;
+  /** The thing of the lead's window that holds it whole (`reply:<part>` there), and its edits when it did. */
+  held?: { thing: string; edits: number };
 }
 
 /** What an edit came to: the part as it now stands, how many places changed, and the line that holds the first change; or why nothing changed. */
@@ -75,9 +88,17 @@ export class ReplyDraft {
   readonly #writes = new Map<string, Promise<void>>();
 
   /** A draft, with what a turn gone on with read back from its folder (`readDraft`). */
-  constructor(deps: DraftDeps, read: readonly { name: string; order: number; text: string }[] = []) {
+  constructor(deps: DraftDeps, read: readonly ReadPart[] = []) {
     this.#d = deps;
-    for (const part of [...read].sort((a, b) => a.order - b.order)) this.#parts.push({ name: part.name, order: part.order, text: part.text, since: [], edits: 0 });
+    for (const part of [...read].sort((a, b) => a.order - b.order)) this.#parts.push({ name: part.name, order: part.order, text: part.text, since: [], edits: part.edits ?? 0, ...(part.held !== undefined ? { held: part.held } : {}) });
+  }
+
+  /** The thing of the lead's window that holds a part whole now, kept so that a turn gone on with names it again. */
+  hold(name: string, thing: string): void {
+    const part = this.part(name);
+    if (part === undefined) return;
+    part.held = { thing, edits: part.edits };
+    this.#keepState();
   }
 
   /** The parts, in their order. */
@@ -141,14 +162,27 @@ export class ReplyDraft {
       .join(between);
   }
 
-  /** Writes a part's file, after its write before; a write that fails is logged, and the draft goes on. */
+  /** Writes a part's file, and the draft's state, after their writes before; a write that fails is logged, and the draft goes on. */
   #keep(part: DraftPart): void {
     const path = this.file(part);
     if (path === undefined) return;
+    this.#write(path, part.text);
+    this.#keepState();
+  }
+
+  /** Writes what the draft keeps of its parts beside their text (`cache/draft.json`). */
+  #keepState(): void {
+    if (this.#d.turn === undefined) return;
+    const parts: Record<string, PartState> = {};
+    for (const part of this.#parts) parts[part.name] = { edits: part.edits, ...(part.held !== undefined ? { held: part.held } : {}) };
+    this.#write(`${this.#d.turn}${DRAFT_STATE}`, JSON.stringify({ parts }));
+  }
+
+  #write(path: string, text: string): void {
     const { files, scope, log } = this.#d;
     const failed = "A part of the reply's draft could not be written to the turn's folder; the turn holds it while it runs.";
     const write = (this.#writes.get(path) ?? Promise.resolve()).then(() =>
-      files.write(scope, path, { op: "write", text: part.text }, "harness").then(
+      files.write(scope, path, { op: "write", text }, "harness").then(
         (written) => {
           if (written.status !== "written") log.warn(failed, { path, status: written.status });
         },
@@ -160,20 +194,55 @@ export class ReplyDraft {
   }
 }
 
+/** A part as a turn gone on with reads it back: its place, name and text, and what the draft's state file kept of it. */
+export interface ReadPart {
+  name: string;
+  order: number;
+  text: string;
+  /** `reply_edit`s made to it since it was first written. */
+  edits?: number;
+  /** The thing of the lead's window that held it whole, and the part's edits when it did. */
+  held?: { thing: string; edits: number };
+}
+
+/** The draft's state file's text read back: what it keeps of each part, by name (each checked as it is read); none where it is not one. */
+function keptStates(text: string): Record<string, Partial<PartState>> {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return {};
+  }
+  if (typeof value !== "object" || value === null || !("parts" in value)) return {};
+  const { parts } = value;
+  return typeof parts === "object" && parts !== null && !Array.isArray(parts) ? { ...parts } : {};
+}
+
 /**
  * The parts a turn's folder holds (`output/draft/`), as a turn gone on with finds them: each part's
- * place, name and text, in order. None where the folder holds none, or cannot be read.
+ * place, name and text, in order, with what the draft's state file (`cache/draft.json`) kept of it.
+ * None where the folder holds none, or cannot be read.
  */
-export async function readDraft(files: Pick<FilesPort, "find" | "read">, scope: Scope, turn: string): Promise<{ name: string; order: number; text: string }[]> {
+export async function readDraft(files: Pick<FilesPort, "find" | "read">, scope: Scope, turn: string): Promise<ReadPart[]> {
   const folder = `${turn}${DRAFT_FOLDER}`;
   const found = await files.find(scope, { by: "glob", pattern: "*.md", path: folder }).catch(() => undefined);
   if (found?.status !== "found") return [];
-  const parts: { name: string; order: number; text: string }[] = [];
+  const state = await files.read(scope, `${turn}${DRAFT_STATE}`).catch(() => undefined);
+  const states = state?.status === "read" ? keptStates(state.text) : {};
+  const parts: ReadPart[] = [];
   for (const hit of found.hits) {
     const named = PART_FILE.exec(hit.path.slice(hit.path.lastIndexOf("/") + 1));
     if (named?.[1] === undefined || named[2] === undefined) continue;
     const read = await files.read(scope, hit.path).catch(() => undefined);
-    if (read?.status === "read") parts.push({ order: Number(named[1]), name: named[2], text: read.text });
+    if (read?.status !== "read") continue;
+    const kept = Object.hasOwn(states, named[2]) ? states[named[2]] : undefined;
+    parts.push({
+      order: Number(named[1]),
+      name: named[2],
+      text: read.text,
+      ...(typeof kept?.edits === "number" ? { edits: kept.edits } : {}),
+      ...(typeof kept?.held?.thing === "string" && typeof kept.held.edits === "number" ? { held: { thing: kept.held.thing, edits: kept.held.edits } } : {}),
+    });
   }
   return parts.sort((a, b) => a.order - b.order);
 }

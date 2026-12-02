@@ -23,13 +23,13 @@ export const AGENTS_WORKSPACE = "workspace/agents";
 const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 /** The guidance folders of the global and shipped levels (§5). */
-const GLOBAL_FOLDERS = { agents: ".agents", skills: ".skills", rules: ".rules", hooks: ".hooks", prompts: ".prompts", tools: ".tools" } as const;
-/** The guidance folders of a character level (§5: `AGENTS.md, rules/, agents/, skills/`). Its other folders are chats, outside the view. */
-const CHARACTER_FOLDERS = { agents: "agents", rules: "rules", skills: "skills" } as const;
+const GLOBAL_FOLDERS = { agents: ".agents", skills: ".skills", rules: ".rules", hooks: ".hooks", prompts: ".prompts", tools: ".tools", workflows: ".workflows" } as const;
+/** The guidance folders of a character level (§5: `AGENTS.md, rules/, agents/, skills/`, and its workflows). Its other folders are chats, outside the view. */
+const CHARACTER_FOLDERS = { agents: "agents", rules: "rules", skills: "skills", workflows: "workflows" } as const;
 /** The folder names of `CHARACTER_FOLDERS`, for a lookup by name. */
-const CHARACTER_FOLDER_NAMES: Record<string, true> = { agents: true, rules: true, skills: true };
+const CHARACTER_FOLDER_NAMES: Record<string, true> = { agents: true, rules: true, skills: true, workflows: true };
 /** The guidance folders of a chat (§5). */
-const CHAT_FOLDERS = { agents: "agents", rules: "rules", skills: "skills", hooks: "hooks" } as const;
+const CHAT_FOLDERS = { agents: "agents", rules: "rules", skills: "skills", hooks: "hooks", workflows: "workflows" } as const;
 /** The generated files at the top of a chat's folder (§5.1). */
 const GENERATED_FILES: Record<string, true> = { "LORE-INDEX.md": true, "PROMPT-MAP.md": true };
 /** The folders of a turn agents may write in (§5.1). */

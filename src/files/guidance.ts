@@ -5,7 +5,7 @@
 // and parsed once.
 
 import type { DefinitionView, FileRead, FileText, FilesPort, Found as FoundFiles, LayerLevel, Refused, RuleView, Scope, StackLeft, SwitchesPort, UserScope } from "../contract/index";
-import type { AgentDefinition, Fields, Guidance, GuidanceOptions, LoadGuidance, ManifestRead, PartKind, Problem, PromptPart, Replaced, RuleRun, RuleRunOptions, Skill, SkillEntry, Stack, StackEntry, ToolManifest } from "./api";
+import type { AgentDefinition, Fields, Guidance, GuidanceOptions, LoadGuidance, ManifestRead, PartKind, Problem, PromptPart, Replaced, RuleRun, RuleRunOptions, Skill, SkillEntry, Stack, StackEntry, ToolManifest, Workflow, WorkflowEntry } from "./api";
 import { limitsWritten, parseDefinition } from "./definitions";
 import { createRuleRun } from "./engine";
 import type { HookEntry } from "../external/hooks";
@@ -21,6 +21,7 @@ import { parseSkill, skillsText, withSkills } from "./skills";
 import { holdsNothing } from "./stack";
 import type { FileRef, InstructionsList, Listing } from "./tree";
 import { itemKey, LEVEL_ORDER, stoppedWhy, Tree, writtenKey } from "./tree";
+import { parseWorkflow, workflowText } from "./workflows";
 
 /** The name a definition's `reads:` gives the always-on rules it is named in (§5.2 part 2): `reads: [ALL-AGENTS, rules, …]`. */
 const RULES = "rules";
@@ -181,6 +182,21 @@ class TreeGuidance implements Guidance {
     });
   }
 
+  #workflow(name: string): Promise<Found<Workflow> | undefined> {
+    return this.#found("workflows", name, (file, replaces) => {
+      const { workflow, problems } = parseWorkflow(file, name, replaces);
+      return { item: workflow, problems };
+    });
+  }
+
+  /** Every workflow in force, by name, each with its body. */
+  #workflowsInForce(): Promise<Workflow[]> {
+    return this.#once("workflows", async () => {
+      const names = [...(await this.#tree.found("workflows")).keys()].sort();
+      return (await Promise.all(names.map((n) => this.#workflow(n)))).flatMap((found) => (found === undefined || found.off || found.item === undefined ? [] : [found.item]));
+    });
+  }
+
   #part(kind: PartKind, name: string): Promise<Found<PromptPart> | undefined> {
     const rendered = this.#options.rendered;
     return this.#found(kind, name, (file, replaces) => {
@@ -263,7 +279,7 @@ class TreeGuidance implements Guidance {
     }
     const kind = key.slice(0, slash);
     const name = key.slice(slash + 1);
-    const found = kind === "agents" ? await this.#definition(name) : kind === "skills" ? await this.#skill(name) : kind === "prompts" || kind === "tools" ? await this.#part(kind, name) : undefined;
+    const found = kind === "agents" ? await this.#definition(name) : kind === "skills" ? await this.#skill(name) : kind === "workflows" ? await this.#workflow(name) : kind === "prompts" || kind === "tools" ? await this.#part(kind, name) : undefined;
     return found === undefined ? undefined : found.item !== undefined && !found.off;
   }
 
@@ -319,7 +335,7 @@ class TreeGuidance implements Guidance {
   }
 
   async problems(): Promise<Problem[]> {
-    const [lists, config] = await Promise.all([Promise.all((["instructions", "agents", "skills", "prompts", "tools", "examples", "manifests"] as const).map(async (l) => [l, [...(await this.#tree.found(l)).keys()]] as const)), this.#tree.config()]);
+    const [lists, config] = await Promise.all([Promise.all((["instructions", "agents", "skills", "prompts", "tools", "examples", "manifests", "workflows"] as const).map(async (l) => [l, [...(await this.#tree.found(l)).keys()]] as const)), this.#tree.config()]);
     const loads: Promise<unknown>[] = [this.#ruleStates(), this.#mappedToNobody(), this.#pinned(), this.hooks()];
     for (const [listing, names] of lists) {
       for (const name of names) {
@@ -327,6 +343,7 @@ class TreeGuidance implements Guidance {
         else if (listing === "agents") loads.push(this.#definition(name));
         else if (listing === "skills") loads.push(this.#skill(name));
         else if (listing === "examples") loads.push(this.#rule("examples", name));
+        else if (listing === "workflows") loads.push(this.#workflow(name));
         else if (listing === "manifests") loads.push(name === MCP ? this.#mcp() : this.#manifest(name));
         else loads.push(this.#part(listing, name));
       }
@@ -415,6 +432,9 @@ class TreeGuidance implements Guidance {
         ...(d.purposes !== undefined ? { purposes: Object.fromEntries(Object.entries(d.purposes).map(([purpose, names]) => [purpose, [...names]])) } : {}),
         ...(d.starts !== undefined ? { starts: [...d.starts] } : {}),
         ...(d.writer !== undefined ? { writer: d.writer } : {}),
+        ...(d.tier !== undefined ? { tier: d.tier } : {}),
+        ...(d.lane !== undefined ? { lane: d.lane } : {}),
+        outOfReach: [...d.outOfReach],
       });
     }
     return out;
@@ -631,6 +651,12 @@ class TreeGuidance implements Guidance {
           for (const name of names) added.set(name, [...(added.get(name) ?? []), situation]);
         }
         for (const [name, situations] of added) entries.push(...(await this.#instructionEntries(name, "briefing")).map((e) => ({ ...e, situations })));
+        // Each workflow in force whose `situations:` names a situation at hand, its body whole; with none asked, each that names any, with those it names.
+        for (const workflow of await this.#workflowsInForce()) {
+          const these = wanted === undefined ? workflow.situations : workflow.situations?.filter((s) => wanted.includes(s));
+          if (these === undefined || these.length === 0) continue;
+          entries.push({ part: itemKey("workflows", workflow.name), kind: "workflow", where: "briefing", path: workflow.source.path, level: workflow.source.level, hash: workflow.source.hash, replaces: workflow.replaces, text: workflowText(workflow), situations: these });
+        }
         entries.push(...(await this.#ruleEntries(agent, "briefing", wanted)));
       }
     }
@@ -649,6 +675,15 @@ class TreeGuidance implements Guidance {
 
   async skill(name: string): Promise<Skill | undefined> {
     const found = await this.#skill(name);
+    return found === undefined || found.off ? undefined : found.item;
+  }
+
+  async workflows(): Promise<WorkflowEntry[]> {
+    return (await this.#workflowsInForce()).map(({ body: _, ...entry }) => entry);
+  }
+
+  async workflow(name: string): Promise<Workflow | undefined> {
+    const found = await this.#workflow(name);
     return found === undefined || found.off ? undefined : found.item;
   }
 

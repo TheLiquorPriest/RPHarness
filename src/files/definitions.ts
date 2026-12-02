@@ -12,7 +12,7 @@
 
 import type { DefinitionLimitsView, Effort, FileText, SkillMode, ToolsAs } from "../contract/index";
 import type { AgentDefinition, DefinitionLimits, Fields, Problem, Replaced, SkillChoices } from "./api";
-import { BODY_FIELDS, DEFINITION_FIELDS, SKILL_MODES } from "./api";
+import { BODY_FIELDS, DEFINITION_FIELDS, NAME, SKILL_MODES } from "./api";
 import type { At, Split } from "./header";
 import { fieldLine, isMapping, nameList, problemAt, splitHeader, unknownFields } from "./header";
 import { parseTemplate } from "./template";
@@ -359,6 +359,17 @@ export function parseDefinition(file: FileText, name: string, replaces: Replaced
     problems.push(problemAt(at, line("writer"), "`writer:` names the agent `write_reply` hands the prose to, by its file's name, as one word; as written it is left out."));
   }
 
+  // Its tier and its lane, each a name, which a profile's rows select it by; code refuses nothing by either.
+  const named = (key: "tier" | "lane"): string | undefined => {
+    const value = h[key];
+    if (value === undefined || value === null) return undefined;
+    if (typeof value === "string" && NAME.test(value.trim())) return value.trim();
+    problems.push(problemAt(at, line(key), `\`${key}:\` is one name, lower-case words joined by "-" (\`${key === "tier" ? "head" : "record"}\`, \`none\`); ${JSON.stringify(value)} is not, so it is left out and no profile's \`${key}:\` row selects this agent.`));
+    return undefined;
+  };
+  const tier = named("tier");
+  const lane = named("lane");
+
   const body = parseTemplate(split.body, { ...at, firstLine: split.bodyLine });
   problems.push(...body.problems);
   if (body.template === undefined) return { problems };
@@ -386,6 +397,8 @@ export function parseDefinition(file: FileText, name: string, replaces: Replaced
       limits,
       ...(skills !== undefined ? { skills } : {}),
       ...(writer !== undefined ? { writer } : {}),
+      ...(tier !== undefined ? { tier } : {}),
+      ...(lane !== undefined ? { lane } : {}),
       instructions: body.template,
       source: { path: file.path, level: file.level, hash: file.hash },
       replaces,

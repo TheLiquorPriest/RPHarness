@@ -8,10 +8,11 @@
 // opening block is kept in the session's file, and what the rules remembered at each turn's end in
 // the host's store, so a restart, or a session open again after a close, goes on with both. A job a
 // restart cut off is found in the host's store.
-import type { Environment, Harness, HarnessOptions, JsonObject, ReplySink, RunScope, Scope } from "../contract";
+import type { Environment, HandedPart, Harness, HarnessOptions, JsonObject, JsonSchema, ReplySink, RunScope, Scope } from "../contract";
 import { hookSettings, Hooks, type HookTrace, scopeJson } from "../external/hooks";
 import { listFacts, loadGuidance, PartFields, partsApi } from "../files";
 import { limitsWritten } from "../files/definitions";
+import { workflowView } from "../files/workflows";
 import { createModelLayer, modelTexts } from "../model";
 import type { ModelSource } from "../model/source";
 import { tokensOf } from "../model/tokens";
@@ -121,6 +122,24 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     const [settings, texts] = await Promise.all([readSettings(guidance, env, scope), ownTexts(guidance)]);
     return { guidance, settings, registry: new Registry(listedTools(env, guidance, texts, settings, jobs), await env.tools.all(scope), await external.tools(guidance, settings, () => undefined)) };
   };
+  // An agent's opening block as the one builder makes it for a run starting now, for the pages: its stack, for a lead (the agent given
+  // the briefing) the reply contract in the form its connection's replies take, its tools as its definition words them, each family
+  // guide and held tool's description, the skills' index, and the briefing's parts with the situations that add them.
+  const blockFor = async (scope: Scope, agent: string) => {
+    const { guidance, settings, registry } = await registryOf(scope);
+    const [definition, contract] = await Promise.all([guidance.definition(agent), guidance.part("reply-contract")]);
+    const lead = definition?.given.includes("briefing") === true ? template(contract) : undefined;
+    const form = lead === undefined || definition === undefined ? undefined : formFor(settings, await connectionOf(layer.api, scope, definition, env.log, settings)).form;
+    const tools = definition === undefined ? [] : await worded(registry.hold(definition.tools).tools, guidance.as(agent));
+    // Its own folder as its host gives an agent of the definition that plays no one.
+    const own = await ownFolderOf(env.files, scope, { id: agent, definition: agent }, tools);
+    const block = await openingOf({ guidance, agent, definition, tools, isTool: (name) => registry.has(name), skills: settings.agents[agent]?.skills, ...(lead !== undefined && form !== undefined ? { contract: { part: lead, form } } : {}), ...(own !== undefined ? { own } : {}) });
+    return { block, tools, settings, registry };
+  };
+  // A lead's opening as its session holds it, where the session in the scope is open: what its runs send until Apply now or a new session.
+  const openedOf = async (scope: Scope, agent: string): Promise<Opening | undefined> => core.sessions.of(scope).openings.get(agent) ?? (await book.with(scope, (file) => keptOpening(file.log, agent)));
+  // A tool as a request declares it: what `toolTokens` counts.
+  const declarationOf = (tool: { name: string; description: string; parameters: JsonSchema }) => ({ name: tool.name, description: tool.description, parameters: tool.parameters });
 
   return {
     kept() {
@@ -292,21 +311,8 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
           }),
         );
       },
-      // Every part of what the agent gets, as the one builder makes it for a run: its stack, for a lead
-      // (the agent given the briefing) the reply contract in the form its connection's replies take,
-      // each family guide and held tool's description, the skills' index, and the briefing's parts
-      // with the situations that add them.
-      stack: async (scope, agent) => {
-        const { guidance, settings, registry } = await registryOf(scope);
-        const [definition, contract] = await Promise.all([guidance.definition(agent), guidance.part("reply-contract")]);
-        const lead = definition?.given.includes("briefing") === true ? template(contract) : undefined;
-        const form = lead === undefined || definition === undefined ? undefined : formFor(settings, await connectionOf(layer.api, scope, definition, env.log, settings)).form;
-        const tools = definition === undefined ? [] : registry.hold(definition.tools).tools;
-        // Its own folder as its host gives an agent of the definition that plays no one.
-        const own = await ownFolderOf(env.files, scope, { id: agent, definition: agent }, tools);
-        const block = await openingOf({ guidance, agent, definition, tools, isTool: (name) => registry.has(name), skills: settings.agents[agent]?.skills, ...(lead !== undefined && form !== undefined ? { contract: { part: lead, form } } : {}), ...(own !== undefined ? { own } : {}) });
-        return block.parts;
-      },
+      // Every part of what the agent gets, as the one builder makes it for a run.
+      stack: async (scope, agent) => (await blockFor(scope, agent)).block.parts,
       // "Apply now", at the press (R-119): each lead whose block the session holds has its block made
       // afresh now, from the files as they stand (its definition's tool list and `given:` included),
       // and kept in the session file as its newest, so the first run of it that starts after the press
@@ -342,9 +348,9 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       // What an agent's requests carry as its fixed list, as a run declares it: a lead's as its session opened it, else its definition's as the registry holds it now, worded as its definition words it; with its size.
       declared: async (scope, agent) => {
         const { guidance, settings, registry } = await registryOf(scope);
-        const opening = core.sessions.of(scope).openings.get(agent) ?? (await book.with(scope, (file) => keptOpening(file.log, agent)));
+        const opening = await openedOf(scope, agent);
         const held = opening !== undefined ? registry.opened(opening.tools, opening.declared, async () => ({ content: [], error: true })).tools : await worded(registry.hold((await guidance.definition(agent))?.tools ?? []).tools, guidance.as(agent));
-        const tools = held.map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters }));
+        const tools = held.map(declarationOf);
         return { tools, tokens: tokensOf(JSON.stringify(tools), settings.tokens.charsPerToken), most: settings.fixedTokens };
       },
       tools: async (scope) => {
@@ -356,6 +362,27 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       },
       // How each skill stands before each definition's agents, for the Agents page's grid.
       skills: (scope) => definitionSkills(env, scope),
+      workflows: async (scope) => (await loadGuidance(env.files, scope).workflows()).map(workflowView),
+      // What an agent is handed before it does anything, counted as the runner counts a call: each part of its opening by its text (a
+      // held tool's description is its declaration's, counted with its tool; what `opening:` names is counted as the open session holds
+      // it, and outside one has no text yet), the block whole as `openingTokens` counts it; each declared tool and the list whole as
+      // `toolTokens` counts it. A part the briefing is handed for a situation is listed with its situations and counted in neither.
+      handed: async (scope, agent) => {
+        const [{ block, tools, settings, registry }, opened] = await Promise.all([blockFor(scope, agent), openedOf(scope, agent)]);
+        const per = settings.tokens.charsPerToken;
+        const sized = (text: string) => ({ chars: text.length, tokens: tokensOf(text, per) });
+        const parts = block.parts.flatMap((part): HandedPart[] => {
+          if (part.left !== undefined || part.kind === "description") return [];
+          const chars = part.text?.length ?? (part.kind === "given" ? (opened?.items?.find((item) => item.name === part.part)?.chars ?? 0) : 0);
+          return [{ kind: part.kind, part: part.part, path: part.path, level: part.level, where: part.where, ...(part.situations !== undefined ? { situations: [...part.situations] } : {}), chars, tokens: Math.ceil(chars / per) }];
+        });
+        const declarations = tools.map(declarationOf);
+        const list = tools.map((tool, i) => ({ name: tool.name, family: tool.family, ...sized(JSON.stringify(declarations[i])) }));
+        const opening = { parts, ...sized(block.text) };
+        const whole = sized(JSON.stringify(declarations));
+        const kept = opened === undefined ? undefined : { opening: tokensOf(opened.text, per), tools: tokensOf(JSON.stringify(registry.opened(opened.tools, opened.declared, async () => ({ content: [], error: true })).tools.map(declarationOf)), per) };
+        return { agent, opening, tools: { list, ...whole, most: settings.fixedTokens }, total: opening.tokens + whole.tokens, ...(kept !== undefined ? { kept } : {}) };
+      },
     },
 
     models: layer.api,

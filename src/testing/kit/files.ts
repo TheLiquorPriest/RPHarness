@@ -8,6 +8,7 @@ import type { AgentRef, FileOp, LayerLevel, Scope, UserScope, Writer } from "../
 import type { KitContext } from "./context";
 import { foundOf, hitsOf, KIT_OTHER_USER, landed, mountOf, sha256, unlessRefused, viewPicture } from "./context";
 import { definitionSkills } from "../../harness/skills";
+import { loadGuidance } from "../../files";
 
 const ORDER: LayerLevel[] = ["shipped", "global", "character", "chat"];
 
@@ -401,6 +402,29 @@ export function fileCases(ctx: KitContext<"files">): void {
       mode: "when",
       from: { by: "header", entry: "kit-tides", level: "global", path: "@global/.agents/kit-keeper.md" },
       rules: [{ name: "kit-tides-start", path: "@global/.rules/kit-tides-start.md", level: "global", trigger: "moment" }],
+      phases: [],
     });
+  });
+
+  test("a workflow written at a level whose layer gives the folder is found by RPH, with what its header says and its body", async () => {
+    const layers = await ctx.env.files.layers(ctx.scope);
+    expect(layers.find((l) => l.level === "global")?.folders.workflows).toBeDefined();
+    const guidance = loadGuidance(ctx.env.files, ctx.scope);
+    const workflow = await guidance.workflow("kit-night-watch");
+    expect(workflow).toMatchObject({
+      name: "kit-night-watch",
+      when: "the lamp is kept through a night of weather",
+      situations: ["kit-storm"],
+      phases: [
+        { name: "trim", line: "Trim the wick and fill the oil." },
+        { name: "watch", line: "Watch the harbor until dawn.", skills: ["kit-tides"] },
+      ],
+      // A host's own field is kept, never read.
+      header: { modes: ["quiet"] },
+      source: { level: "global" },
+    });
+    expect(workflow?.body.trim()).toBe("Keep the lamp lit until the sun is up.");
+    expect((await guidance.workflows()).map((w) => w.name)).toContain("kit-night-watch");
+    expect((await guidance.problems()).filter((p) => p.path === workflow?.source.path)).toEqual([]);
   });
 }

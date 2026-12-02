@@ -17,8 +17,12 @@ import type { AgentRef, RunScope, Scope, UserScope } from "./common";
 /** A level of the tree, farthest first: shipped < global < character < chat (§5.2). The nearer level wins a conflict. */
 export type LayerLevel = "shipped" | "global" | "character" | "chat";
 
-/** The kinds of guidance that live in folders of their own at each level (§5.4). */
-export type GuidanceKind = "agents" | "skills" | "rules" | "hooks" | "prompts" | "tools";
+/**
+ * The kinds of guidance that live in folders of their own at each level (§5.4). `workflows`: a
+ * workflow per file (`<workflows>/<name>.md`), which an agent chooses from its index and follows,
+ * or which the briefing is handed whole when a situation it names holds.
+ */
+export type GuidanceKind = "agents" | "skills" | "rules" | "hooks" | "prompts" | "tools" | "workflows";
 
 /**
  * How a skill stands before an agent (series 1.2.1's design of agents, item 5): `listed` in its index

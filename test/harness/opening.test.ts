@@ -9,6 +9,7 @@ import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { joined } from "../../src/agents/attachments";
 import type { AttachmentRef, StackPart } from "../../src/contract";
+import { DEFAULT_SETTINGS } from "../../src/harness";
 import { request, type Stage, stage, textOf } from "./support";
 
 let open: Stage | undefined;
@@ -157,6 +158,46 @@ test("a definition whose reads: names SWIPE: its opening block holds no SWIPE.md
   expect(sent[0]).not.toContain(SWIPE);
   expect(sent.join("\n").split(SWIPE)).toHaveLength(2);
   expect(sent.find((text) => text.includes(SWIPE))).toStartWith("# Briefing for this turn");
+});
+
+const AFTER_SWIPE = "Fixture workflow: look again at what the swiped reply missed.";
+const WORKFLOW = `---\nsituations: [swipe]\nmodes: [fixture]\n---\n${AFTER_SWIPE}\n`;
+
+test("a workflow whose situations hold is handed to the lead's briefing whole, without its header; on another turn it is not", async () => {
+  const s = (open = await stage({ files: { ...TREE, ".workflows/after-swipe.md": WORKFLOW }, answers: [RELEASE, RELEASE] }));
+  expect((await s.turn(request("t1", { lead: "chief", kind: "swipe" }))).outcome.status).toBe("released");
+  expect((await s.turn(request("t2", { lead: "chief" }))).outcome.status).toBe("released");
+  const [swiped, plain] = s.model.requests.map((call) => call.messages.map((message) => textOf(message)));
+  expect(swiped![0]).not.toContain(AFTER_SWIPE);
+  expect(swiped!.find((text) => text.includes(AFTER_SWIPE))).toStartWith("# Briefing for this turn");
+  expect(swiped!.join("\n")).not.toContain("modes:");
+  expect(plain!.join("\n")).not.toContain(AFTER_SWIPE);
+});
+
+test("what an agent is handed is counted as its requests carry it: the opening part by part and whole, each declared tool and the list, a briefing's parts listed with their situations and not counted; with its session open, what the kept block and list come to", async () => {
+  const s = (open = await stage({ files: { ...TREE, ".workflows/after-swipe.md": WORKFLOW }, answers: [RELEASE] }));
+  const scope = request("t1").scope;
+  const perToken = DEFAULT_SETTINGS.tokens.charsPerToken;
+  const [handed, stack, declared] = await Promise.all([s.harness.definitions.handed(scope, "chief"), s.harness.definitions.stack(scope, "chief"), s.harness.definitions.declared(scope, "chief")]);
+  const opening = openingText(stack);
+  expect(handed.opening.chars).toBe(opening.length);
+  expect(handed.opening.tokens).toBe(Math.ceil(opening.length / perToken));
+  // A held tool's description is counted with its tool, not in the opening.
+  expect(handed.opening.parts.some((part) => part.kind === "description")).toBe(false);
+  expect(handed.opening.parts.find((part) => part.part === "agents/chief")).toMatchObject({ where: "opening", chars: stack.find((part) => part.part === "agents/chief")!.text!.length });
+  expect(handed.opening.parts.filter((part) => part.where === "briefing").map((part) => [part.kind, part.part, part.situations])).toEqual([
+    ["instruction", "SWIPE", ["swipe", "regenerate"]],
+    ["workflow", "workflows/after-swipe", ["swipe"]],
+  ]);
+  expect(handed.tools.list.map((tool) => tool.name)).toEqual(declared.tools.map((tool) => tool.name));
+  expect(handed.tools.list.find((tool) => tool.name === "file_read")).toMatchObject({ family: "files", chars: JSON.stringify(declared.tools.find((tool) => tool.name === "file_read")).length });
+  expect(handed.tools).toMatchObject({ tokens: declared.tokens, most: declared.most });
+  expect(handed.total).toBe(handed.opening.tokens + handed.tools.tokens);
+  expect(handed.kept).toBeUndefined();
+
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  const sent = s.model.requests[0]!;
+  expect((await s.harness.definitions.handed(scope, "chief")).kept).toEqual({ opening: Math.ceil(textOf(sent.messages[0]!).length / perToken), tools: (await s.harness.definitions.declared(scope, "chief")).tokens });
 });
 
 test("a given item marked for the opening is in the Author's opening block once; later turns do not ask the host for it again", async () => {

@@ -30,6 +30,7 @@ import type { AgentOutcome } from "../loop";
 import type { RuleMemory } from "../files/api";
 import type { Joins } from "../loop/types";
 import { closingOf } from "../sessions/api";
+import type { OpeningMark } from "./opening";
 import { readSettings } from "./settings";
 import { userMessage } from "./prompt";
 import { chatSegment, idOfSegment, keySegment } from "../keys";
@@ -72,6 +73,8 @@ type TalkRecord = {
   first: string;
   /** What its rules remembered after its last message (a `RuleMemory`, as the store keeps it): each message is a turn of the thread to them, so `repeat: once per session` and `after N turns` hold across its messages. */
   rules?: JsonObject;
+  /** What each agent's opening block was made from at the last message a request of it carried (an `OpeningMark` by the agent, as the store keeps it): the next message's run tells the agent when that changed. */
+  openings?: Record<string, JsonObject>;
 };
 
 /** Where the store keeps the user's threads, by chat (`_` for those of no chat). */
@@ -90,11 +93,20 @@ function threadKey(scope: RunScope): string {
 /** A thread's record as the store keeps it; undefined where there is none, or what is there is not one. */
 function recordOf(value: JsonValue | undefined): TalkRecord | undefined {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
-  const { agent, agents, opened, last, state, first, rules } = value;
+  const { agent, agents, opened, last, state, first, rules, openings } = value;
   if (typeof agent !== "string" || !Array.isArray(agents) || typeof opened !== "number" || typeof last !== "number" || (state !== "open" && state !== "closed") || typeof first !== "string") return undefined;
   // Its rules' memory is written only by the rules' own `memory()`: taken as it was written, where it is there.
   const memory = typeof rules === "object" && rules !== null && !Array.isArray(rules) && typeof rules["turns"] === "number" ? rules : undefined;
-  return { agent, agents: agents.filter((one): one is string => typeof one === "string"), opened, last, state, first, ...(memory !== undefined ? { rules: memory } : {}) };
+  // Its agents' openings, each kept whole as its run made it: those that hold a snapshot.
+  const marks = typeof openings === "object" && openings !== null && !Array.isArray(openings) ? Object.fromEntries(Object.entries(openings).flatMap(([name, mark]) => (isMark(mark) ? [[name, mark] as const] : []))) : undefined;
+  return { agent, agents: agents.filter((one): one is string => typeof one === "string"), opened, last, state, first, ...(memory !== undefined ? { rules: memory } : {}), ...(marks !== undefined ? { openings: marks } : {}) };
+}
+
+/** Whether what a thread's record keeps of an agent's opening is one a run can compare with: a snapshot of parts, and the skills' index where it held one. */
+function isMark(value: JsonValue | undefined): value is JsonObject {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const { snapshot, skills } = value;
+  return typeof snapshot === "object" && snapshot !== null && !Array.isArray(snapshot) && Array.isArray(snapshot["parts"]) && (skills === undefined || typeof skills === "string");
 }
 
 /** A thread's scope from its user, its chat and its session. */
@@ -238,9 +250,19 @@ export class Talks {
     const loop = await seat.loop(conversation, { fresh: false });
     const id = core.ids();
     // Its rules go on from what they remembered after the thread's last message, this message one more turn of it.
-    const kept = (await this.#record(scope))?.rules as unknown as RuleMemory | undefined;
+    const record = await this.#record(scope);
+    const kept = record?.rules as unknown as RuleMemory | undefined;
     const memory: RuleMemory = kept !== undefined ? { ...kept, turns: kept.turns + 1 } : { turns: 1, fired: {}, held: [] };
-    const prepared = await prepareJob(core, { id, scope, call: { agent, brief: "", attach: [] }, spend: await core.usage.spend(scope.user), talk: { loop, memory } });
+    // Its agent is told where what its opening block is made from changed since the thread's last message, and what it is made from now is kept for the next.
+    const last = record?.openings?.[agent] as unknown as OpeningMark | undefined;
+    const opening: { now?: OpeningMark } = {};
+    const opened = {
+      ...(last !== undefined ? { last } : {}),
+      made: (now: OpeningMark): void => {
+        opening.now = now;
+      },
+    };
+    const prepared = await prepareJob(core, { id, scope, call: { agent, brief: "", attach: [] }, spend: await core.usage.spend(scope.user), talk: { loop, memory, opened } });
     if (!("run" in prepared)) {
       const said = "content" in prepared ? prepared.content.map((part) => (part.type === "text" ? part.text : "")).join("") : prepared.blocked.reason;
       sink.error({ code: "failed", detail: said });
@@ -273,18 +295,23 @@ export class Talks {
       sink.thinking({ agent: lead, text, first });
     });
     let worked = false;
+    let called = false;
     try {
       const end = await prepared.run(thread.stop.signal, { text: () => undefined, spent: () => undefined, wrote: () => undefined });
       told(sink, lead, end.outcome, end.usage);
-      worked = end.usage.calls > 0 && end.outcome.status !== "failed" && end.outcome.status !== "stopped";
+      called = end.usage.calls > 0;
+      worked = called && end.outcome.status !== "failed" && end.outcome.status !== "stopped";
     } finally {
       thread.tell = undefined;
       thread.run = undefined;
       const remembered = prepared.ruleMemory?.();
-      if (remembered !== undefined) {
+      // What its opening was made from is kept once a request carried it: a run that made no call told the agent nothing, and the next tells it again.
+      const now = called ? opening.now : undefined;
+      if (remembered !== undefined || now !== undefined) {
         await core.env.store.update({ user: scope.user }, recordKey(scope), (current) => {
           const record = recordOf(current);
-          return record !== undefined ? { ...record, rules: remembered as unknown as JsonObject } : current;
+          if (record === undefined) return current;
+          return { ...record, ...(remembered !== undefined ? { rules: remembered as unknown as JsonObject } : {}), ...(now !== undefined ? { openings: { ...record.openings, [agent]: now as unknown as JsonObject } } : {}) };
         });
       }
     }

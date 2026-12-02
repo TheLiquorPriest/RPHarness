@@ -224,6 +224,12 @@ export function changedText(made: { snapshot: StackSnapshot; skills?: string }, 
   return joined([files, line ?? "", now.skills]);
 }
 
+/** What a block made earlier is compared by: what each of its parts held, and the skills' index it held (none: it held none). Plain JSON, kept with what it was made for. */
+export interface OpeningMark {
+  snapshot: StackSnapshot;
+  skills?: string;
+}
+
 /**
  * What of a block made earlier no longer stands as the files stand now (§5.2, §10.2), by name: each
  * file changed or now given that was not (`changed`), each no longer given (`off`), and whether the
@@ -236,7 +242,7 @@ export interface GuidanceChange {
 }
 
 /** What changed between a block made earlier and the same agent's block made now from the files as they stand; none where all of it stands. */
-export function guidanceChange(made: { snapshot: StackSnapshot; skills?: string }, now: OpeningBlock): GuidanceChange | undefined {
+export function guidanceChange(made: OpeningMark, now: OpeningBlock): GuidanceChange | undefined {
   const files = changes(made.snapshot, now.front);
   const skills = now.skills !== (made.skills ?? "");
   if (files.length === 0 && !skills) return undefined;

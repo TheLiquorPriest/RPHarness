@@ -6,4 +6,4 @@ arguments:
   limit: The most tools to give.
   guide: A tool's name or a family's, for its guide whole; words may then be left out.
 ---
-Finds the tools you can call through tool_use beyond your own, by words in their names, families and descriptions. Each tool found comes with its name, its family, a line on what it does, and the arguments it takes. With guide, it gives that guide whole: all a tool's description leaves out, or how a family's tools are called. Read a tool's guide before your first call of it.
+Finds the tools you can call through tool_use beyond your own, by words in their names, families and descriptions. Each tool found comes with its name, its family, a line on what it does, and the arguments it takes. With `guide`, it gives that guide whole: everything a tool's description leaves out, or how a family's tools are called. A description that names its guide leaves things out: read the guide before a call that needs what the description does not say.

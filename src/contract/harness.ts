@@ -125,7 +125,7 @@ export interface JobLimits {
   tokensOut?: number;
   /**
    * Tokens sent and written together, counted as the day's job tokens are: a token read again from
-   * a provider's cache at the weight the setting `jobs.cachedWeight` gives (a tenth of one by
+   * a provider's cache at the weight the setting `limits.cachedWeight` gives (a tenth of one by
    * default), every other token in full. The record of a job it stopped gives that count.
    */
   tokens?: number;
@@ -225,7 +225,9 @@ export type JobRefusal =
   /** A tag check's part is missing, switched off or not as it needs: `tag-check` holds no turn, or `reply-contract` names no tags. */
   | { refused: "part"; part: "tag-check" | "reply-contract" }
   /** A job gone on with named a point its work does not hold (`JobResumeOptions.from`). */
-  | { refused: "point"; id: string; call: number };
+  | { refused: "point"; id: string; call: number }
+  /** The lead's start is larger than its model's window less the room kept for the answer: the two sizes in tokens. */
+  | { refused: "too-large"; agent: string; start: number; room: number };
 
 /**
  * The Jobs page's way to the jobs (§13.5). Each member names the user it acts for, and a job is found
@@ -680,21 +682,47 @@ export interface DefinitionView {
 }
 
 /**
+ * Where one of what an agent runs on comes from (Q5): its own setting, the profile in force and the row that named it, its
+ * connection's effort setting, its definition's header, the user's default connection, the connection's own, or the provider's own.
+ */
+export type RunSource =
+  /** `agents.<definition>.connection`, `.model` or `.effort`, at the nearest level that sets it. */
+  | { by: "setting" }
+  /** The profile in force (`profile`), by the row of its table that named it (`profiles.<profile>.<selector>`): the definition's name, `lane:<lane>`, `tier:<tier>` or `*`. */
+  | { by: "profile"; profile: string; selector: string }
+  /** `connections.<connection>.effort` (effort only). */
+  | { by: "connection-setting" }
+  /** The definition's header: its `model:` or `effort:`. */
+  | { by: "definition" }
+  /** The user's default connection, where nothing names one (connection only). */
+  | { by: "default" }
+  /** The connection's own model or effort. */
+  | { by: "connection" }
+  /** Nothing set anywhere: the provider's own (effort only). */
+  | { by: "provider" };
+
+/**
  * What a definition runs on, resolved among the user's connections for the scope it is listed for
- * (C28), as the Agents page shows it, with what the settings at that scope set for it
- * (`agents.<definition>`, `connections.<connection>.effort`) standing over its header.
+ * (C28), as the Agents page shows it, each of the three field by field: the definition's own settings
+ * at that scope (`agents.<definition>.connection`, `.model`, `.effort`), over the profile in force,
+ * over `connections.<connection>.effort` (effort only), over its header, over the user's default
+ * connection and the connection's own.
  */
 export interface DefinitionRun {
-  /** The connection its header names, by name or id; `default`, or none named, his default. Null where none is there. */
+  /** The connection it runs on, by name or id; `default`, or none named, his default. Null where none is there. */
   connection: { id: string; name: string } | null;
-  /** That connection's model; null where no connection resolves, or it names none. */
+  /** The model it is sent on that connection: one a setting or the profile names, else the connection's own; null where neither names one, or no connection resolves and none is named. */
   model: string | null;
-  /** The effort it thinks at: the settings' for its definition, else the settings' for its connection (`connections.<connection>.effort`), else its definition's, else its connection's own; null for its provider's own default. */
+  /** The effort it thinks at: its setting's, else the profile's, else its connection's setting (`connections.<connection>.effort`), else its definition's, else its connection's own; null for its provider's own default. */
   effort: Effort | null;
   /** The level its model is sent for `effort`: the same, or the nearest the model has where it has none so high (a model with no `max` is sent `high`); null where the provider's own default stands, or no connection resolves. */
   sent: Effort | null;
   /** The limits it is held to: its header's, each one the settings set for it standing over it (`~` lifting it); absent where none holds. */
   limits?: DefinitionLimitsView;
+  /** Where each of the three comes from. */
+  from: { connection: RunSource; model: RunSource; effort: RunSource };
+  /** The profile in force for the scope it is listed for; null where none is named, or the name is no profile. */
+  profile: string | null;
 }
 
 /** A definition in force for a scope, as `definitions.list` gives it: with what it runs on. */

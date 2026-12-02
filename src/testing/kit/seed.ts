@@ -96,6 +96,8 @@ export const KIT_SEED: KitSeed = {
     { level: "global", path: ".skills/kit-tides/SKILL.md", text: "---\nname: kit-tides\ndescription: How the tides of Vell are reckoned.\n---\nHigh water comes twice a day.\n" },
     { level: "global", path: ".agents/kit-keeper.md", text: '---\nname: kit-keeper\ndescription: Keeps the lighthouse log.\nskills: { "*": off, kit-tides: when }\n---\nThe kit keeper.\n' },
     { level: "global", path: ".rules/kit-tides-start.md", text: "---\ndescription: The tides before each of the keeper's runs.\nagents: [kit-keeper]\nat: run-start\nskills: [kit-tides]\n---\n" },
+    // A workflow at a level whose layer gives the folder: what its header says, a host's own field among it, and its body.
+    { level: "global", path: ".workflows/kit-night-watch.md", text: "---\nwhen: the lamp is kept through a night of weather\nphases:\n  trim: Trim the wick and fill the oil.\n  watch: { line: Watch the harbor until dawn., skills: [kit-tides] }\nsituations: [kit-storm]\nmodes: [quiet]\n---\nKeep the lamp lit until the sun is up.\n" },
     { level: "character", path: "AGENTS.md", text: "Wren speaks little and notices the weather.\n" },
     { level: "chat", path: "AGENTS.md", text: "This chat is played slowly.\n" },
     {

@@ -8,8 +8,8 @@ import { CONFIG_KEYS, CONFIG_SECTION } from "./api";
 import type { At } from "./header";
 import { blockOf, fieldLine, isMapping, nameList, normalized, parseYaml, problemAt, valuesOf, WrittenItems } from "./header";
 
-/** What a listing looks for: instruction files at each level's root, or the files of one kind of guidance (`examples`: the rules under `<rules>/examples/`; `manifests`: the owner's tools' manifests, `<tools>/<name>.json`). */
-export type Listing = "instructions" | "agents" | "rules" | "examples" | "skills" | "prompts" | "tools" | "manifests";
+/** What a listing looks for: instruction files at each level's root, or the files of one kind of guidance (`examples`: the rules under `<rules>/examples/`; `manifests`: the owner's tools' manifests, `<tools>/<name>.json`, and `mcp.json`, read at the shipped and global levels only). */
+export type Listing = "instructions" | "agents" | "rules" | "examples" | "skills" | "prompts" | "tools" | "manifests" | "workflows";
 
 /** A file found at one level, by the name it goes by. */
 export interface FileRef {
@@ -62,7 +62,13 @@ interface Listed {
   others: Map<string, FileRef[]>;
 }
 
-const KINDS: readonly GuidanceKind[] = ["agents", "skills", "rules", "hooks", "prompts", "tools"];
+const KINDS: readonly GuidanceKind[] = ["agents", "skills", "rules", "hooks", "prompts", "tools", "workflows"];
+
+/**
+ * The levels a tool's manifest and `mcp.json` are read at: what runs a command or calls out is the
+ * owner's own and every chat's, so a character's or a chat's tools folder holds descriptions alone.
+ */
+const MANIFEST_LEVELS: readonly LayerLevel[] = ["shipped", "global"];
 
 /** The levels' order, farthest first. */
 export const LEVEL_ORDER: readonly LayerLevel[] = ["shipped", "global", "character", "chat"];
@@ -198,11 +204,14 @@ export class Tree {
         // Every file is loaded (R-183): a listing the host cut is said, never taken as the whole.
         if (found.stopped !== undefined) this.problems.push({ path, level: layer.level, message: `The host stopped listing this folder ${stoppedWhy(found.stopped)}, so the files past where it stopped are not loaded.` });
         const prefix = path === "" || path.endsWith("/") ? path : `${path}/`;
-        return found.hits.flatMap((hit) => {
+        const refs = found.hits.flatMap((hit) => {
           if (hit.type !== "file" || !hit.path.startsWith(prefix)) return [];
           const name = nameOf(listing, hit.path.slice(prefix.length));
           return name === undefined ? [] : [{ ref: { name, path: hit.path, level: layer.level }, yours: hit.kind === "yours" }];
         });
+        if (listing !== "manifests" || MANIFEST_LEVELS.includes(layer.level)) return refs;
+        for (const { ref } of refs) this.problems.push({ path: ref.path, level: ref.level, message: "A tool that runs a command or calls out (a `.json` manifest, or `mcp.json`) is read at the shipped and global levels only, so this file is not read. A tool's description (`.md`) is read here." });
+        return [];
       }),
     );
     const listed: Listed = { yours: new Map(), others: new Map() };

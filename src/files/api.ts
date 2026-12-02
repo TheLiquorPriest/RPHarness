@@ -24,6 +24,12 @@
 //   listed and never in force.
 // - Prompt parts, `<prompts>/<name>.md`, and tool descriptions, `<tools>/<name>.md`: an optional
 //   header (any fields; `description` and `format` are read) and a body that is a template.
+// - Workflows, `<workflows>/<name>.md`: a header (WORKFLOW_FIELDS are read; any other field is kept for
+//   a host's controls, never reported and never sent) and a body, the instructions an agent is sent.
+//   `when:` lists it in an agent's index of workflows, to choose; `situations:` hands it to the
+//   briefing whole when one of them holds; `phases:` are its phases in order, each a name and one
+//   line, or `{ line, skills }` where the phase gives skills whole. An agent chooses and follows a
+//   workflow; code runs no step of one.
 // - Config, the file each level names (`Layer.config`): `stack.off`, `stack.layered`, `stack.added`, `stack.instructions` and `stack.pins` are read (CONFIG_SECTION, CONFIG_KEYS).
 //
 // Levels. Files are read through the host's `FilesPort`: shipped, then global, then character, then
@@ -60,7 +66,7 @@
 // `{{stage.unperceived.names}}` the names it counts). A name is looked for in the innermost block's
 // item first, then outwards; a prompt part's own header fields are the outermost.
 
-import type { AgentRef, BodyFields, DefinitionView, Effort, FactDef, FactsPort, FactValue, FileProblem, FilesPort, JsonObject, JsonValue, Layer, LayerLevel, RuleView, RunScope, Scope, SkillMode, StackLeft, StackPart, SwitchesPort, ToolResult, ToolsAs, UserScope } from "../contract/index";
+import type { AgentRef, BodyFields, DefinitionView, Effort, FactDef, FactsPort, FactValue, FileProblem, FilesPort, JsonObject, JsonValue, Layer, LayerLevel, RuleView, RunScope, Scope, SkillMode, StackLeft, StackPart, SwitchesPort, ToolResult, ToolsAs, UserScope, WorkflowPhase } from "../contract/index";
 import type { Fired, RunEndRules, StreamRules } from "../loop/rules";
 import type { HookEntry } from "../external/hooks";
 import type { McpRead } from "./mcp";
@@ -239,6 +245,33 @@ export interface Skill extends SkillEntry {
   body: string;
 }
 
+// ---------------------------------------------------------------- workflows
+
+/** The header fields of a workflow that RPH reads. Any other field is a host's (`modes:`): kept, never reported, never sent. */
+export const WORKFLOW_FIELDS = ["when", "situations", "phases"] as const;
+
+/** A name as a header writes one (a phase's, a tier's, a lane's): lower-case letters and digits, words joined by "-". */
+export const NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+/** A workflow in force (§ "A workflow, as a file"): its file's name, what its header says, and where it is. */
+export interface WorkflowEntry {
+  name: string;
+  /** When it fits: listed in the index, chosen by an agent. Absent: never listed. */
+  when?: string;
+  /** The situations that hand it to the briefing whole. Absent: none. */
+  situations?: string[];
+  phases: WorkflowPhase[];
+  /** Every field of its header as written, a host's own among them. */
+  header: JsonObject;
+  source: Source;
+  replaces: Replaced[];
+}
+
+/** A workflow with its body: the instructions an agent is sent, without its header. */
+export interface Workflow extends WorkflowEntry {
+  body: string;
+}
+
 // ---------------------------------------------------------------- prompt parts and tool descriptions
 
 /** Where a part lives: `.prompts/` for prompt parts, `.tools/` for tool descriptions (each level's own folder of that kind). */
@@ -287,7 +320,7 @@ export type PromptPart = TemplatePart | LinesPart;
  * would be. Its `text` is its whole text as written (the definition's body unfilled).
  */
 export interface StackEntry extends StackPart {
-  kind: "definition" | "instruction" | "rule";
+  kind: "definition" | "instruction" | "rule" | "workflow";
   replaces: Replaced[];
   /** For an instruction file named in `stack.layered`: this is one level's file of several; its part is told apart from the others' by its level. */
   layered?: true;
@@ -302,8 +335,8 @@ export interface StackEntry extends StackPart {
  * `reads` names are there; a `stack.layered` instruction file is one entry per level that has it, farther
  * first; a file is given once however often it is named, and the definition only as part 5. Then
  * what the briefing is handed, when its definition is given `briefing`: the files the config's
- * `stack.added` table names for the situations at hand, and the always-on rules whose `turns:` name one
- * of them. Every entry its definition or a config names is here, given or left out. `problems`: those
+ * `stack.added` table names for the situations at hand, the workflows whose `situations:` name one of
+ * them, and the always-on rules whose `turns:` name one of them. Every entry its definition or a config names is here, given or left out. `problems`: those
  * of its entries' files, of the `stack.instructions` entries that reach it, and of the pins for its agent.
  */
 export interface Stack {
@@ -590,6 +623,11 @@ export interface Guidance {
   /** The skills' index: every skill in force, by name. */
   skills(): Promise<SkillEntry[]>;
   skill(name: string): Promise<Skill | undefined>;
+
+  /** Every workflow in force (the nearest file of each name, those `stack.off` names left out, broken ones left out), by name. */
+  workflows(): Promise<WorkflowEntry[]>;
+  /** A workflow in force, with its body; undefined when there is none, it is off, or it is broken. */
+  workflow(name: string): Promise<Workflow | undefined>;
 
   /** A prompt part in force, from the prompts folders. */
   part(name: string): Promise<PromptPart | undefined>;

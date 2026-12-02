@@ -54,10 +54,10 @@ test("a long answer to delegate and to agent_message is kept whole in a file, an
     const { text, kept: file } = answered(s, id);
     expect(file).toMatch(new RegExp(`cache/answers/${id}\\.md$`));
     const escaped = file!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    expect(text).toMatch(new RegExp(`^gm-1 answered:\\n\\ngm-1 made 1 model calls, sent \\d+ tokens and wrote \\d+\\. Its whole answer is lines 1 to 31 of ${escaped}, \\d+ tokens; only its first \\d+ follow here, cut\\. Read the rest with file_read from line (\\d+)\\.\\n\\nThe tide tables were read end to end\\.`));
+    expect(text).toMatch(new RegExp(`^gm-1 answered:\\n\\ngm-1 made 1 model calls, sent \\d+ tokens and wrote \\d+\\. Its whole answer is lines 1 to 31 of ${escaped}, \\d+ tokens in all\\. Only the first \\d+ tokens of it follow here; file_read gives the rest, from line (\\d+)\\.\\n\\nThe tide tables were read end to end\\.`));
     // The line it reads on from is the first line it was not shown.
     const next = Number(/from line (\d+)\./.exec(text)![1]);
-    const shown = text.split("cut. Read the rest")[1]!.split("\n\n").slice(1).join("\n\n");
+    const shown = text.split("file_read gives the rest")[1]!.split("\n\n").slice(1).join("\n\n");
     expect(shown.split("\n")).toHaveLength(next - 1);
     expect(text).not.toContain("Line 30 of the tide tables.");
     expect(await kept(s, file!)).toBe(`${LONG}\n`);

@@ -3,7 +3,7 @@ description: The words an agent is told about the agents it starts with delegate
 format: lines
 ---
 answered: {{agent}} answered:
-receipt: {{agent}} made {{calls}} model calls, sent {{sent}} tokens and wrote {{written}}. Its whole answer is lines {{from}} to {{to}} of {{file}}, {{tokens}} tokens; only its first {{shown}} follow here, cut. Read the rest with file_read from line {{next}}.
+receipt: {{agent}} made {{calls}} model calls, sent {{sent}} tokens and wrote {{written}}. Its whole answer is lines {{from}} to {{to}} of {{file}}, {{tokens}} tokens in all. Only the first {{shown}} tokens of it follow here; file_read gives the rest, from line {{next}}.
 stopped: {{agent}} was stopped before it answered. By then it had made {{calls}} model calls and {{tools}} tool calls.{{#wrote}} What it last wrote: {{wrote}}{{/wrote}}
 limit: {{agent}} reached its limit on {{limit}} per {{per}} before it answered: {{value}}, against {{max}}{{#is.time}} (milliseconds){{/is.time}}{{#is.callTime}} (milliseconds){{/is.callTime}}. By then it had made {{calls}} model calls and {{tools}} tool calls.{{#wrote}} What it last wrote: {{wrote}}{{/wrote}}
 limit_floor: {{agent}} stopped before it answered: of its limit of {{max}} on {{limit}} per {{per}}, {{left}} was left{{#is.tokens}} once its next call's prompt was counted{{/is.tokens}}, less than the least room an answer is given ({{floor}} tokens), so that call was not made. By then it had made {{calls}} model calls and {{tools}} tool calls.{{#wrote}} What it last wrote: {{wrote}}{{/wrote}}

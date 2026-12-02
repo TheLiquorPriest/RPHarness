@@ -4,4 +4,4 @@ doing: reading up on a skill
 arguments:
   name: The skill's name, as the list of skills or a skill in brief gives it.
 ---
-Gives the full text of a skill, a skill set before you in brief among them.
+Gives the full text of a skill: one from the list of skills, or one you were given in brief.

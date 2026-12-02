@@ -285,7 +285,7 @@ export class Turn {
   #parted = false;
   /** The part a stretch of the writer's work left owed by ending on its question: the stretch that answers it writes that part. */
   #owed: string | undefined;
-  #released: { text: string; form: ReleaseForm } | undefined;
+  #released: { text: string; form: ReleaseForm; parts?: string[] } | undefined;
   /** The judging model of the `question:` rules, once the turn's rules are loaded. */
   #judges: Judges | undefined;
   /** The facts the turn's rules test, which the briefing names too. */
@@ -415,7 +415,10 @@ export class Turn {
     await this.#tell(env.events.ended(this.scope, outcome));
     usage.end(this.run);
     hub.ended(this.run);
-    return { ...outcome, reply: this.#released?.text ?? "", ...(this.#released !== undefined ? { form: this.#released.form } : {}), ...(this.#resumed !== undefined ? { resumed: this.#resumed } : {}) };
+    // A run that went on with the turn and ended without sending its draft keeps it as its own, named in what it went on from.
+    const unsent = this.#released?.parts === undefined ? (this.#draft?.parts().map((part) => part.name) ?? []) : [];
+    const resumed = this.#resumed === undefined ? undefined : { ...this.#resumed, ...(unsent.length > 0 ? { draft: unsent } : {}) };
+    return { ...outcome, reply: this.#released?.text ?? "", ...(this.#released !== undefined ? { form: this.#released.form } : {}), ...(resumed !== undefined ? { resumed } : {}) };
   }
 
   /** Stops every agent of the turn where it stands (the signal, or the turn left the path), and nothing more of it starts. */
@@ -1137,32 +1140,44 @@ export class Turn {
     const work = whole && onSeat !== undefined ? await onSeat.seat.work(onSeat.conversation) : keptWork(d.log, run.turn, d.model, unfinished, run.from);
     let kept = work;
     let back: { call: number; writes: number } | undefined;
+    let stood: { tool: string; receipt?: string }[] = [];
     if (options.from !== undefined) {
       const cut = cutAt(work, options.from);
       if (cut === undefined) this.#c.env.log.warn("A turn that went back to one of its lead's calls could not find it in the lead's work; it goes on from where it stood.", { turn: this.scope.turn, call: options.from });
       else {
         const writing = new Set((this.#registry?.all() ?? []).flatMap((tool) => (tool.tier === "write" ? [tool.name] : [])));
         kept = cut.kept;
-        back = { call: options.from, writes: writesIn(cut.dropped, (tool) => writing.has(tool)) };
+        stood = writesIn(cut.dropped, (tool) => writing.has(tool));
+        back = { call: options.from, writes: stood.length };
       }
     }
     // A call under way when the run was stopped has no answer in the conversation: it is answered as cut off.
     kept = answerUnanswered(kept);
     const cutOff = holdsCutOff(kept, unfinished);
     const changed = options.connection !== undefined || options.model !== undefined || options.effort !== undefined ? { connection: d.connection, ...(options.model !== undefined ? { model: options.model } : {}), ...(options.effort !== undefined ? { effort: options.effort } : {}) } : undefined;
-    const line = d.notices?.line("resumed_turn", { is: { [run.cause]: true }, ...(changed !== undefined ? { changed } : {}), ...(back !== undefined ? { back } : {}), ...(cutOff ? { cutOff: true } : {}), ...(whole ? {} : { lossy: true }) });
+    // The reply the player was shown before the run ended, where the host adds to the message that holds it: the lead goes on from the break, as after a call that broke off;
+    // but where the turn's reply draft stands unsent in its folder, the draft is the reply in hand, and the lead goes on from it.
+    const shown = run.halted?.shown ?? "";
+    const draft = this.#draft?.parts().map((part) => part.name) ?? [];
+    const from = options.shown !== "keep" || shown === "" ? undefined : draft.length > 0 ? ("draft" as const) : d.channel.goOn !== undefined ? ("shown" as const) : undefined;
+    const line = d.notices?.line("resumed_turn", {
+      is: { [run.cause]: true },
+      ...(changed !== undefined ? { changed } : {}),
+      ...(back !== undefined ? { back: { ...back, tools: stood } } : {}),
+      ...(cutOff ? { cutOff: true } : {}),
+      ...(whole ? {} : { lossy: true }),
+      ...(from === "draft" ? { draft: { parts: draft.map((part) => ({ part })) } } : {}),
+    });
     const now = this.#c.env.clock.now();
     const going: AgentMessage[] = line !== undefined && line.trim() !== "" ? [userMessage(line.trimEnd(), now)] : [];
-    // The reply the player was shown before the run ended, where the host adds to the message that holds it: the lead goes on from the break, as after a call that broke off.
-    const shown = run.halted?.shown ?? "";
-    if (options.shown === "keep" && shown !== "" && d.channel.goOn !== undefined) {
+    if (from === "shown" && d.channel.goOn !== undefined) {
       d.channel.goOn(shown);
       const goOn = this.#texts.continueAfterBreak?.({ shown: d.channel.tail(), ...d.channel.marks }) ?? "";
       if (goOn !== "") going.push(userMessage(goOn, now));
     }
     this.#trace.event(this.#lead, undefined, { kind: "resumed", run: "turn", agents: [this.#lead.id], after: run.cause, ...(changed !== undefined ? { changed } : {}), ...(back !== undefined ? { back } : {}), ...(whole ? {} : { whole: false as const }) });
     this.#say("resuming", changed !== undefined ? { changed: { connection: d.connection } } : {});
-    this.#resumed = { after: run.cause, ...(back !== undefined ? { back } : {}) };
+    this.#resumed = { after: run.cause, ...(back !== undefined ? { back } : {}), ...(from !== undefined ? { from } : {}) };
     // On the seat the work begins afresh from what the conversation holds, cut where the run went back, its messages known by their places there, so nothing of it is copied; off it, the session file's work goes in as the run's first messages.
     if (whole && onSeat !== undefined) return { loop: await onSeat.seat.loop(onSeat.conversation, { fresh: true, view: kept }), messages: going };
     const loop = onSeat !== undefined ? await onSeat.seat.loop(onSeat.conversation, { fresh: true }) : undefined;
@@ -1538,7 +1553,7 @@ export class Turn {
   #release(text: string, form: ReleaseForm, by: AgentRef, path?: string, parts?: string[]): void {
     const { env } = this.#c;
     this.#desk.out();
-    this.#released = { text, form };
+    this.#released = { text, form, ...(parts !== undefined ? { parts } : {}) };
     this.#keep?.sink.finish({ ...this.#budget.used });
     const release: Release = { by, form, ...(path !== undefined ? { path } : {}), ...(parts !== undefined ? { parts } : {}), length: text.length };
     this.#trace.event(by, this.#parents.get(by.id), { kind: "released", release });

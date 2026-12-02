@@ -90,6 +90,14 @@ test("going back to a point leaves what tools wrote after it standing, counts it
   expect(own[0]?.event.kind).toBe("run_started");
 });
 
+test("a lead that goes back to a point is told, in the shipped words, each write of a tool after it that stands and what came back to it", async () => {
+  const clerk = "---\nname: clerk\ndescription: Fixture clerk of the hall.\nmodel: default\ntools: [world_apply]\n---\nFixture clerk: you record changes, then answer between <reply> and </reply>.\n";
+  const s = await stage({ config: CONFIG, tools: counted().tools, files: { ".agents/clerk.md": clerk }, answers: [APPLY, APPLY, REFUSED, REPLY] });
+  await s.turn(request("t1", { lead: "clerk" }));
+  await s.turn(request("t1", { lead: "clerk", resume: { from: 1 } }));
+  expect(lastText(s.model.requests[3]?.messages ?? [])).toContain("what your tools wrote in them stands, 1 writes in all, and is already done: world_apply (it answered: recorded); none of it is to be written again.");
+});
+
 const TIDES = `Fixture tide table: ${"high water at six, low water at noon; ".repeat(12)}`.trim();
 const KEEPER = "---\nname: keeper\ndescription: Fixture keeper of the tide log.\nmodel: default\ntools: [tide_table, window]\n---\nFixture keeper: you read the tides, then answer between <reply> and </reply>.\n";
 const TIDE_TOOL = { tide_table: { tier: "read" as const, lane: "engine", description: "Fixture: gives the tide table.", run: async () => said(TIDES) } };

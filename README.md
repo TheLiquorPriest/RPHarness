@@ -8,7 +8,7 @@ How a turn is run is not in this code. It is in markdown files the user owns: ag
 
 ## Status
 
-Working, and young. One host embeds it today: [LumiRPEngine](https://github.com/TheLiquorPriest/LumiRPEngine), a roleplay engine for Lumiverse. A second, small host ships here (`src/hosts/folder/`): point it at a folder and it runs. The contract between a host and RPH (`src/contract/`) is frozen: it changes only with the lead's sign-off, recorded with its date and the plan's line, and with both hosts' suites passing the kit.
+Working, and young. One host embeds it today: RPE, a roleplay engine for Lumiverse, whose source is [TheLiquorPriest/RPEngine](https://github.com/TheLiquorPriest/RPEngine) and which is installed from its install repository, [LumiRPEngine](https://github.com/TheLiquorPriest/LumiRPEngine). A second, small host ships here (`src/hosts/folder/`): point it at a folder and it runs. The contract between a host and RPH (`src/contract/`) is frozen: it changes only with the lead's sign-off and with both hosts' suites passing the kit. Each change and its sign-off are recorded, with the date, in the project's build files, which are kept outside this repository.
 
 What it has:
 
@@ -47,9 +47,11 @@ What it has:
 | `src/jobs/` | Background runs. |
 | `src/prompt/` | The prompt map. |
 | `src/model/` | The model layer on `pi-ai`: connections, limits read from pi, token counts, each connection's throttle, a key held to the place it was given for, requests passed through. |
+| `src/external/` | The owner's own tools and commands, as the harness uses them: command, HTTP and MCP tools, a rule's command, hooks, and the list of what runs a command or calls out with where each stands. All of it waits on the host's switches. |
+| `src/owner.ts` | The members of the harness's API that only the owner's own presses may call, as the list the helpers module exports. |
 | `src/hosts/folder/` | A second host: point it at a directory and a tools manifest and it runs. |
 | `src/testing/` | The scripted-model rig and the kit any host must pass. |
-| `guidance/` | The files RPH ships: its tools' descriptions, its prompt parts, one rule. A host's own files replace any of them by name. |
+| `guidance/` | The files RPH ships: its tools' descriptions, its prompt parts, one rule, and examples of rules (`.rules/examples/`) and of hooks (`.hooks/examples/`) that are never in force. A host's own files replace any of them by name. |
 
 ## Use it from a host
 
@@ -106,7 +108,7 @@ goes on, `swipe` plays the turn again. The first command lays RPH's shipped file
 ```sh
 bun install
 bun run typecheck
-bun test
+bun run test
 ```
 
 Bun 1.4 or newer.

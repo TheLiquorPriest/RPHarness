@@ -24,8 +24,9 @@ with its own file's header.
 
 ## The contract and how it changes
 
-The contract is frozen. It changes only with the lead's sign-off, recorded with its date and the
-plan's line, and with both hosts' suites passing the kit. Each member's own comment in `src/contract/`
+The contract is frozen. It changes only with the lead's sign-off and with both hosts' suites passing the
+kit; each change and its sign-off are recorded, with the date, in the project's build files, which are kept
+outside this repository. Each member's own comment in `src/contract/`
 is its exact duty; this page is the map.
 
 ## The ports

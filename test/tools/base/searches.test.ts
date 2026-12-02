@@ -1,9 +1,10 @@
 // `archive_search` and `web_search`: each held only while the host offers a searcher for it; the
-// host's other stores searched and read in full by a hit's ref; the web searched under the
-// player's own setting for what acts outside. The stores and the web here are invented.
+// host's other stores searched, and read by a hit's ref in full or as much as the call asks for; the
+// web searched under the player's own setting for what acts outside. The stores and the web here are invented.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { ApprovalsPort, StoreItem, StoresPort, WebSearchPort } from "../../../src/contract";
-import { type Bench, bench, type Extra, LEAD, textOf, turnGate } from "./support";
+import type { Fields } from "../../../src/files/api";
+import { type Bench, bench, type Extra, LEAD, SIZES, textOf, turnGate } from "./support";
 
 let b: Bench;
 beforeAll(async () => {
@@ -86,6 +87,32 @@ describe("archive_search", () => {
 
     expect(result.error).toBe(true);
     expect(textOf(result)).toContain("memory/arc-99");
+  });
+
+  test("a ref reads as much as the call asks for: the whole when it asks for nothing, a part by lines, or the first line for a gist, each said with how much it is of how much", async () => {
+    const lines = Array.from({ length: 12 }, (_, i) => `Ledger line ${i + 1}: a barrel of salt cod goes to the winter store.`);
+    const ledger: StoreItem = { ref: "databank/ledger", store: "databank", title: "The harbor ledger", text: lines.join("\n") };
+    const stores: StoresPort = { ...STORES, read: async (scope, ref) => (ref === ledger.ref ? ledger : STORES.read(scope, ref)) };
+    const read = async (ref: string, how: Record<string, string | number> = {}): Promise<string> => textOf(await b.call("archive_search", { ref, ...how }, { extra: { env: { ...b.host, stores } } }));
+    const notices = await b.guidance.part("tool-notices");
+    const worded = (name: string, fields: Fields): string => {
+      const said = notices?.format === "lines" ? notices.line(name, fields) : undefined;
+      if (said === undefined || said === "") throw new Error(`The tool answers' file has no line ${name}.`);
+      return said;
+    };
+    const size = Math.ceil(ledger.text.length / SIZES.charsPerToken);
+    const head = "The harbor ledger (databank, databank/ledger)";
+
+    expect(await read(ledger.ref)).toBe(`${head}\n${ledger.text}`);
+    expect(await read(ledger.ref, { how: "whole" })).toBe(`${head}\n${ledger.text}`);
+    expect(await read(ledger.ref, { how: "gist" })).toBe([head, lines[0], worded("pull_no_gist", { tool: "archive_search", lines: 12, tokens: size })].join("\n"));
+    const shown = lines.slice(2, 5).join("\n");
+    expect(await read(ledger.ref, { how: "part", start: 3, end: 5 })).toBe([head, shown, worded("pull_part", { tool: "archive_search", from: 3, to: 5, lines: 12, shown: Math.ceil(shown.length / SIZES.charsPerToken), tokens: size })].join("\n"));
+    // A part that is all of it is it; lines past its end are none, and the line says how long it is.
+    expect(await read(ledger.ref, { how: "part", start: 1, end: 12 })).toBe(`${head}\n${ledger.text}`);
+    expect(await read(ledger.ref, { how: "part", start: 40 })).toBe([head, worded("pull_past", { tool: "archive_search", lines: 12, tokens: size })].join("\n"));
+    // A thing of one line has no shorter form: its gist is the thing.
+    expect(await read(ITEMS[1]!.ref, { how: "gist" })).toBe(await read(ITEMS[1]!.ref));
   });
 });
 

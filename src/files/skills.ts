@@ -1,7 +1,8 @@
-// Skills (§5.4): the Agent Skills shape, a folder with `SKILL.md` holding a name, a description and
-// a body. Only the name and description go in the prompt's index; the body is given when asked for,
-// and whole where a skill is always before an agent or a rule names it, laid out by the skills part's
-// `loaded` block.
+// Skills (§5.4): the Agent Skills shape, a folder with `SKILL.md` holding a name, a description, a
+// brief where it has one, and a body. Only the name and description go in the prompt's index; a skill
+// in brief before an agent is laid out by its brief (its description where it has none); the body is
+// given when asked for, and whole where a skill is always before an agent or a rule names it, laid out
+// by the skills part's `loaded` block.
 
 import type { FileText } from "../contract/index";
 import type { Guidance, Problem, Replaced, Skill } from "./api";
@@ -21,7 +22,10 @@ export async function skillsWhole(guidance: Pick<Guidance, "skill">, names: read
  * The skills part rendered with `fields`, its `loaded` block's opening blank line taken off where it
  * has nothing to stand after; empty where the part is not a template.
  */
-export async function skillsLaidOut(guidance: Pick<Guidance, "part">, fields: { listed?: true; skills?: { name: string; description: string }[]; loaded?: { name: string; body: string }[] }): Promise<string> {
+export async function skillsLaidOut(
+  guidance: Pick<Guidance, "part">,
+  fields: { listed?: true; skills?: { name: string; description: string }[]; briefed?: { name: string; brief: string; load?: true }[]; loaded?: { name: string; body: string }[] },
+): Promise<string> {
   const part = await guidance.part(SKILLS_PART);
   return part?.format === "template" ? part.render(fields).text.replace(/^\n+/, "") : "";
 }
@@ -57,5 +61,9 @@ export function parseSkill(file: FileText, name: string, replaces: Replaced[]): 
     problems.push(problemAt(at, fieldLine(split.lines, "description") ?? 2, "It needs a description: the one line the skills' index shows, which is how an agent knows when to load it. Until it has one it is not in the index."));
     return { problems };
   }
-  return { skill: { name, description: h.description.trim(), body: split.body, source: { path: file.path, level: file.level, hash: file.hash }, replaces }, problems };
+  const brief = typeof h.brief === "string" && h.brief.trim() !== "" ? h.brief.trim() : undefined;
+  if (h.brief !== undefined && h.brief !== null && brief === undefined) {
+    problems.push(problemAt(at, fieldLine(split.lines, "brief") ?? 2, "`brief:` is a few lines of text: what the skill holds and when to load it whole. As written it is left out, and an agent it stands before in brief is given its description."));
+  }
+  return { skill: { name, description: h.description.trim(), ...(brief !== undefined ? { brief } : {}), body: split.body, source: { path: file.path, level: file.level, hash: file.hash }, replaces }, problems };
 }

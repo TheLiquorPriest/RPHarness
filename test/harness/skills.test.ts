@@ -142,3 +142,29 @@ test("each skill stands before an agent as the setting's entry, the header's, th
 
   expect(by["scribe"]).toBe("Fixture scribe: write it down.\n\n## The skill fixture-tides\n\nFixture body of fixture-tides.");
 });
+
+test("a skill in brief is laid out by its brief after the list, from the header or the setting, with the load line only for an agent that holds skill_load; one with no brief is laid out by its description", async () => {
+  const files = {
+    ...FILES,
+    ".skills/fixture-charts/SKILL.md": "---\nname: fixture-charts\ndescription: Fixture - load it when a chart is read.\nbrief: Fixture brief - the reef's charts; load them whole to plot a course.\n---\nFixture body of fixture-charts.\n",
+    // The GM's header puts the charts in brief; the setting puts the tides, which have no brief, in brief too.
+    ".agents/gm.md": GM.replace("tools:", "skills: { fixture-charts: brief }\ntools:"),
+    // The scribe holds no skill_load: its brief has no load line.
+    ".agents/scribe.md": SCRIBE.replace("tools:", 'skills: { "*": off, fixture-charts: brief }\ntools:'),
+  };
+  const config = ["agents:", "  gm:", "    skills:", "      fixture-tides: brief", ""].join("\n");
+  const s = (open = await stage({ files, config, answers: ANSWERS }));
+  await s.turn(request("t1", { lead: "chief" }));
+  const by = instructionsBy(s);
+
+  expect(by["gm"]).toContain(
+    "- fixture-knots: Fixture - the chat's own knots.\n\n## The skill fixture-charts, in brief\n\nFixture brief - the reef's charts; load them whole to plot a course.\n\nskill_load gives the skill fixture-charts whole.\n\n## The skill fixture-tides, in brief\n\nFixture - load it when the tide matters.\n\nskill_load gives the skill fixture-tides whole.",
+  );
+  expect(by["gm"]).not.toContain("- fixture-charts:");
+  expect(by["gm"]).not.toContain("Fixture body of");
+  // The lead's charts are listed as before.
+  expect(by["chief"]).toContain("- fixture-charts: Fixture - load it when a chart is read.");
+  expect(by["chief"]).not.toContain("in brief");
+
+  expect(by["scribe"]).toBe("Fixture scribe: write it down.\n\n## The skill fixture-charts, in brief\n\nFixture brief - the reef's charts; load them whole to plot a course.");
+});

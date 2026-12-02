@@ -669,7 +669,7 @@ class TreeGuidance implements Guidance {
     const names = [...(await this.#tree.found("skills")).keys()].sort();
     return (await Promise.all(names.map((n) => this.#skill(n)))).flatMap((found) => {
       const skill = found?.item;
-      return found === undefined || skill === undefined || found.off ? [] : [{ name: skill.name, description: skill.description, source: skill.source, replaces: skill.replaces }];
+      return found === undefined || skill === undefined || found.off ? [] : [{ name: skill.name, description: skill.description, ...(skill.brief !== undefined ? { brief: skill.brief } : {}), source: skill.source, replaces: skill.replaces }];
     });
   }
 

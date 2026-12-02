@@ -336,7 +336,7 @@ export function parseDefinition(file: FileText, name: string, replaces: Replaced
     }
   }
 
-  // How each skill stands before its agents, `*` for those it does not name; a mode none of the four is left out.
+  // How each skill stands before its agents, `*` for those it does not name; a mode none of the five is left out.
   let skills: Record<string, SkillMode> | undefined;
   if (h.skills !== undefined && h.skills !== null) {
     if (!isMapping(h.skills)) problems.push(problemAt(at, line("skills"), `\`skills:\` maps skills, by their names, to how each stands before this agent, \`{ "*": listed, combat: always }\`: ${SKILL_MODES.join(", ")}; as written it is left out, and every skill is listed.`));

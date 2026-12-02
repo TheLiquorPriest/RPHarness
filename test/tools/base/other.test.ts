@@ -51,6 +51,13 @@ describe("skill_load", () => {
     const other = await b.call("skill_load", { name: "tide-tables" }, { agent: { id: "gm-1", definition: "gm" }, extra: { skills: (definition) => (definition === "lead" ? { "*": "off" } : undefined) } });
     expect(textOf(other).trim()).toBe(SKILL_BODY);
   });
+
+  test("a skill in brief for the agent that asks is given whole, as a listed one is", async () => {
+    const brief = await b.call("skill_load", { name: "tide-tables" }, { extra: { skills: () => ({ "*": "off", "tide-tables": "brief" }) } });
+
+    expect(brief.error).toBeUndefined();
+    expect(textOf(brief).trim()).toBe(SKILL_BODY);
+  });
 });
 
 describe("suggest", () => {

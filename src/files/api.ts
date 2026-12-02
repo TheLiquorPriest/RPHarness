@@ -19,7 +19,7 @@
 // - Instruction files: plain markdown at a level's root, named by a definition's `reads`
 //   (`TURN` is `TURN.md`). No header. Never filled in.
 // - Agent definitions, `<agents>/<name>.md`: a header (DEFINITION_FIELDS) and a body, a template that may name BODY_FIELDS.
-// - Skills, `<skills>/<name>/SKILL.md`: a header and a body (SKILL_FIELDS).
+// - Skills, `<skills>/<name>/SKILL.md`: a header and a body (SKILL_FIELDS); its `brief:`, where it has one, stands for it before an agent it is in brief for.
 // - Rules, `<rules>/<name>.md`: a header and a body (RULE_FIELDS). Under `<rules>/examples/` a rule is
 //   listed and never in force.
 // - Prompt parts, `<prompts>/<name>.md`, and tool descriptions, `<tools>/<name>.md`: an optional
@@ -227,10 +227,10 @@ export interface AgentDefinition {
 // ---------------------------------------------------------------- skills
 
 /** The header fields of a skill. Anything else in its header is reported. */
-export const SKILL_FIELDS = ["name", "description"] as const;
+export const SKILL_FIELDS = ["name", "description", "brief"] as const;
 
 /** Every mode a skill takes before an agent (the contract's `SkillMode`), in the order a page shows them. Frozen: the setting `agents.<definition>.skills` takes these. */
-export const SKILL_MODES = Object.freeze(["off", "listed", "always", "when"] as const satisfies readonly SkillMode[]);
+export const SKILL_MODES = Object.freeze(["off", "listed", "brief", "always", "when"] as const satisfies readonly SkillMode[]);
 
 /** How skills stand before an agent, by a skill's name, `*` for every skill not named: a definition's `skills:`, or the setting `agents.<definition>.skills`. */
 export type SkillChoices = Readonly<Record<string, SkillMode>>;
@@ -239,6 +239,8 @@ export type SkillChoices = Readonly<Record<string, SkillMode>>;
 export interface SkillEntry {
   name: string;
   description: string;
+  /** Its header's `brief:`: a few lines of what it holds and when to load it whole, laid out for an agent it stands before in brief. Absent: it has none, and stands in brief by its description. */
+  brief?: string;
   source: Source;
   replaces: Replaced[];
 }

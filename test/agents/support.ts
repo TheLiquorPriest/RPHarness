@@ -304,6 +304,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
       ...(options.compaction !== undefined ? { compaction: options.compaction } : {}),
       runnerOf: (agent) => (leadRunner?.agent.id === agent.id ? leadRunner : undefined),
       receiptTokens: () => settings.taskReceiptTokens,
+      answerReceiptTokens: () => settings.answerReceiptTokens,
       reader: () => settings.reader ?? undefined,
       ...(options.seat !== undefined ? { loops: options.seat.teamLoops() } : {}),
     });

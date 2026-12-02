@@ -16,7 +16,8 @@ afterEach(async () => {
   open = undefined;
 });
 
-const LEAD = definition("lead", { model: "lead-model", tools: ["task", "delegate", "agent_message"] }, "Fixture lead: you run the turn.");
+// It reads files, so a receipt may be cut to the file that keeps its piece's whole answer.
+const LEAD = definition("lead", { model: "lead-model", tools: ["task", "delegate", "agent_message", "file_read"] }, "Fixture lead: you run the turn.");
 
 /** The text of the message an agent starts from: the player's for the lead, the brief for a piece. */
 function first(request: RecordedRequest): string {

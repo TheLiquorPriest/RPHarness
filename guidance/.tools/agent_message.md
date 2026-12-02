@@ -8,4 +8,4 @@ arguments:
   keep: true keeps the agent past this turn's reply, false lets it end when the reply goes out; left out, it stays as it was.
   for: A purpose of its definition to go on for - what its definition names for that purpose comes with the message, each item it does not have or whose text changed.
 ---
-Sends a message to an agent started this turn. It goes on from where it stopped, with everything it had; if it asked a question, the message is the answer. What it says next comes back as the answer to this call.
+Sends a message to an agent started this turn. It goes on from where it stopped, with everything it had; if it asked a question, the message is the answer. What it says next comes back as the answer to this call; a long answer comes back as a receipt, with its start, and the whole in a file the receipt names.

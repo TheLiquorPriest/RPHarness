@@ -746,6 +746,7 @@ export class Turn {
       // A fork of the lead starts from the lead's own work; a sub-agent's, the team keeps.
       runnerOf: (agent) => (agent.id === this.#lead.id ? this.#leadRunner : undefined),
       receiptTokens: () => this.#settings.taskReceiptTokens,
+      answerReceiptTokens: () => this.#settings.answerReceiptTokens,
       reader: () => this.#settings.reader ?? undefined,
       cache: () => ({ inPlay: this.#inPlay }),
       ...(this.#seat !== undefined ? { loops: this.#seat.seat.teamLoops() } : {}),

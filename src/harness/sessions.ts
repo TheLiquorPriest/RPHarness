@@ -24,16 +24,17 @@ export interface Opening {
   snapshot: StackSnapshot;
   /** The list of skills it holds, as the skills part laid it out (§5.4); absent when it holds none. A run's start that finds the list another makes the block afresh. */
   skills?: string;
-  /** The tools its definition listed, and what it was given: the front of the cached prompt, fixed for the session (§6.8). */
+  /** The tools its definition listed, and what it was given: the front of the cached prompt, holding while the block does (§6.8). */
   tools: string[];
   given: string[];
   /** What its definition's `opening:` named that was found as the session opened, each as the block holds it, by its characters: what each start record says the lead was handed of it. Absent in a block kept before RPH kept it, and where the definition names nothing. */
   items?: { name: string; chars: number }[];
-  /** The families of tools its definition kept out of a search's reach, which hold for the session as its tools do (§6.8). */
+  /** The families of tools its definition kept out of a search's reach, which hold while the block does, as its tools do (§6.8). */
   outOfReach: string[];
   /**
-   * Each tool it held when the session opened, by name, as it was declared then: a change to a
-   * tool's file waits for the next session, as the definition's own list does (§5.2, §6.8).
+   * Each tool it held when the block was made, by name, as it was declared then: a change to the
+   * file of one of RPH's tools has the block made afresh at the next run's start, and with it the
+   * tools declared again; a host's tool's own wording waits until the block is next made (§5.2, §6.8).
    */
   declared: Record<string, { description: string; parameters: JsonSchema }>;
   /** The form its reply takes, whether a two-step reply streams anyway, and what the contract it was told names. */

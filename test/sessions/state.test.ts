@@ -2,7 +2,7 @@
 // rules remembered of each turn, the replies that went out with no intent record) is not kept for
 // the life of the process: the host closing the session lets it go, and a turn keeps the rules'
 // memory there only of the turns a later turn can still follow. The session file keeps the opening
-// block, so a session open again goes on with its own.
+// block, so a session open again goes on with its own while the files it was made from stand.
 import { afterEach, expect, test } from "bun:test";
 import { join } from "node:path";
 import type { RuleMemory } from "../../src/files/api";
@@ -19,22 +19,31 @@ afterEach(async () => {
 
 const lead = (words: string) => `---\nname: lead\ndescription: Fixture lead.\nmodel: default\ntools: [todo]\ngiven:\n  - prompt:*\n  - session:carry\n  - briefing\n---\nFixture lead: ${words}\n`;
 
-test("a session closed and opened again by its closing turn leaving the path goes on with its own opening block", async () => {
-  const s = (open = await stage({ files: { ".agents/lead.md": lead("first words.") }, answers: [played(1), played(2), played(3)] }));
+test("a session closed and opened again by its closing turn leaving the path goes on with its own opening block while its files stand, and makes it afresh where one changed in between", async () => {
+  const s = (open = await stage({ files: { ".agents/lead.md": lead("first words.") }, answers: [played(1), played(2), played(3), played(4)] }));
   expect((await s.turn(turn("t1"))).outcome.status).toBe("released");
   expect((await s.turn(turn("t2", { parent: "t1" }))).outcome.status).toBe("released");
   expect(await s.harness.sessions!.close({ ...S1, turn: "t2" })).toMatchObject({ state: "closed" });
-
-  await Bun.write(join(s.dir, "files", ".agents", "lead.md"), lead("second words."));
   await s.harness.turnLeft({ ...S1, turn: "t2" });
   expect((await s.turn(turn("t2b", { kind: "swipe", parent: "t1" }))).outcome.status).toBe("released");
 
   const opening = (n: number) => textOf(s.model.requests[n]!.messages[0]!);
+  const briefing = (n: number) => textOf(s.model.requests[n]!.messages.at(-1)!);
+  // Nothing changed: the block and the tools hold, byte for byte.
   expect(opening(2)).toBe(opening(1));
   expect(opening(2)).toContain("Fixture lead: first words.");
-  expect(s.model.requests[2]!.tools).toEqual(s.model.requests[1]!.tools);
-  // The edit reaches the briefing as a changed file.
-  expect(textOf(s.model.requests[2]!.messages.at(-1)!)).toContain("Fixture lead: second words.");
+  expect(JSON.stringify(s.model.requests[2]!.tools)).toBe(JSON.stringify(s.model.requests[1]!.tools));
+  expect(briefing(2)).not.toContain("Changed:");
+
+  expect(await s.harness.sessions!.close({ ...S1, turn: "t2b" })).toMatchObject({ state: "closed" });
+  await Bun.write(join(s.dir, "files", ".agents", "lead.md"), lead("second words."));
+  await s.harness.turnLeft({ ...S1, turn: "t2b" });
+  expect((await s.turn(turn("t2c", { kind: "swipe", parent: "t1" }))).outcome.status).toBe("released");
+  // Its definition changed: the block is made afresh from it, and the briefing names the file in place of its text.
+  expect(opening(3)).toContain("Fixture lead: second words.");
+  expect(opening(3)).not.toContain("Fixture lead: first words.");
+  expect(briefing(3)).toContain("Changed: @global/.agents/lead.md.");
+  expect(briefing(3)).not.toContain("Fixture lead: second words.");
 });
 
 test("the rules' memory is kept in memory for the turns given, and a turn that follows one let go, which the store does not hold either, starts from the nearest kept before it", async () => {

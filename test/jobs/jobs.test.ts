@@ -335,6 +335,17 @@ describe("a job the player starts", () => {
     expect(brief).toContain(BRIEF);
     expect(brief).not.toContain("working for the lead");
   });
+
+  test("a start whose agent's start would not fit its model's window less the room kept for the answer is refused as too large, with both sizes", async () => {
+    // The scripted model's window is 64,000 tokens: past this reserve, one token of room is left.
+    const s = (open = await stage({ config: "compaction:\n  reserveTokens: 63999\n", files: { ".agents/keeper.md": KEEPER() }, answers: [] }));
+
+    const refused = await s.harness.jobs!.start(request("t1").scope, { agent: "keeper", brief: BRIEF });
+
+    expect(refused).toEqual({ refused: "too-large", agent: "keeper", start: expect.any(Number), room: 1 });
+    expect("start" in refused && refused.start > 1).toBe(true);
+    expect(s.model.requests).toHaveLength(0);
+  });
 });
 
 describe("who works in a job", () => {

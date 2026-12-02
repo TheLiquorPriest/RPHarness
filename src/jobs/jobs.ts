@@ -97,6 +97,13 @@ function added(had: JobLimits | undefined, more: JobLimits): JobLimits {
   return sum;
 }
 
+/** Why a job's first agent could not be made, as the refusal its start is given: its start larger than its model's window less the room kept for the answer, with both sizes (the team's answer carries them); else no definition or no model. */
+function unmade(result: LoopToolResult, agent: string): JobRefusal {
+  const large = isObject(result.details) ? result.details["tooLarge"] : undefined;
+  if (isObject(large) && typeof large["start"] === "number" && typeof large["room"] === "number") return { refused: "too-large", agent, start: large["start"], room: large["room"] };
+  return { refused: "agent", agent };
+}
+
 /** A kept job's start as a call again: its agent, brief, attachments, purpose and what it left out of its list, and the character its agent plays. */
 function startOf(view: JobView): DelegateCall {
   return { agent: view.agent, brief: view.brief, attach: view.attach ?? [], ...(view.for !== undefined ? { for: view.for } : {}), ...(view.leave !== undefined ? { leave: view.leave } : {}), ...(view.plays !== undefined ? { plays: view.plays } : {}) };
@@ -342,7 +349,7 @@ export class Jobs implements JobsApi, JobsWork {
       if (hit.limit === "tokens") return { refused: "day-tokens", max: hit.max, value: hit.value };
       return { refused: "day-count", max: hit.max, value: hit.value, ...(hit.connection !== undefined ? { connection: hit.connection } : {}) };
     }
-    return { refused: "agent", agent };
+    return unmade(begun, agent);
   }
 
   async cancel(user: string, id: string): Promise<JobView | undefined> {
@@ -490,7 +497,7 @@ export class Jobs implements JobsApi, JobsWork {
       );
     }
     if ("blocked" in prepared) return { refused: "hook", hook: prepared.blocked.hook, reason: prepared.blocked.reason };
-    if (!("run" in prepared)) return { refused: "agent", agent: view.agent };
+    if (!("run" in prepared)) return unmade(prepared, view.agent);
     const hit = prepared.day.reached(prepared.agent)[0];
     if (hit !== undefined) {
       await prepared.release();

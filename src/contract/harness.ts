@@ -225,7 +225,9 @@ export type JobRefusal =
   /** A tag check's part is missing, switched off or not as it needs: `tag-check` holds no turn, or `reply-contract` names no tags. */
   | { refused: "part"; part: "tag-check" | "reply-contract" }
   /** A job gone on with named a point its work does not hold (`JobResumeOptions.from`). */
-  | { refused: "point"; id: string; call: number };
+  | { refused: "point"; id: string; call: number }
+  /** The lead's start is larger than its model's window less the room kept for the answer: the two sizes in tokens. */
+  | { refused: "too-large"; agent: string; start: number; room: number };
 
 /**
  * The Jobs page's way to the jobs (§13.5). Each member names the user it acts for, and a job is found

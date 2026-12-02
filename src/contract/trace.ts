@@ -189,8 +189,12 @@ export interface WindowItem {
 
 /** What RPH did. Each kind's fields are the facts of it; every record carries who did it (`TraceRecord`). */
 export type TraceEvent =
-  /** A run began: a turn, a job's run, or a talk with an agent; `lead` is the definition it started with. */
-  | { kind: "run_started"; run: "turn" | "job" | "talk"; turn?: TurnKind; lead: string }
+  /**
+   * A run began: a turn, a job's run, or a talk with an agent; `lead` is the definition it started with.
+   * `resumes`: the run goes on with a turn's run that ended unfinished (`TurnRequest.resume`): why that
+   * one had stopped, and the lead's call it goes back to where the request named one (`ResumeOptions.from`).
+   */
+  | { kind: "run_started"; run: "turn" | "job" | "talk"; turn?: TurnKind; lead: string; resumes?: { after: HaltCause; from?: number } }
   /**
    * A run went on with work that ended unfinished: after RPH started again (`after: "restart"`, build
    * 2, a host that gives each root session a database, the work the process that stopped had under

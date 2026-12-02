@@ -6,10 +6,11 @@
 // and the call that was cut off is answered as cut off. Any other run of the turn starts with none.
 // A job keeps its batches in its task's checkpoint instead (`jobs.ts`); a turn has no task that
 // outlives its run, so its record is a document of the database's own, which a stop and a restart
-// both leave as it was last written.
+// both leave as it was last written. A turn with no seat keeps the same record as a file of its own
+// folder (`cache/batches.json`), which its run writes as each batch ends.
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { defineDocFamily, type JsonObject } from "@earendil-works/pi-durable";
-import type { Log } from "../contract";
+import type { FilesPort, Log, Scope } from "../contract";
 import type { Batches } from "../agents/team";
 import { batchesOf, JobBatches, type StoredBatch } from "./jobs";
 import type { Seat } from "./seat";
@@ -51,4 +52,40 @@ export async function turnBatches(seat: Seat, turn: string, goesOn: boolean, log
   };
   if (!goesOn) write([]);
   return { batches: new JobBatches(kept, { checkpoint: write }), settled: () => chain };
+}
+
+/** Where a turn with no seat keeps its batches, inside its folder. */
+const BATCHES_FILE = "cache/batches.json";
+
+/**
+ * The batches of a turn's run with no seat, kept in the turn's folder (`turn`, ending in "/"): those a
+ * run of the turn that ended unfinished kept, where this run goes on with it (`goesOn`); else none,
+ * and a record an earlier run of the turn left is emptied first.
+ */
+export async function folderBatches(files: Pick<FilesPort, "read" | "write">, scope: Scope, turn: string, log: Log, goesOn: boolean): Promise<TurnBatches> {
+  const path = `${turn}${BATCHES_FILE}`;
+  const read = await files.read(scope, path).catch(() => undefined);
+  let found: StoredBatch[] = [];
+  if (read?.status === "read") {
+    try {
+      found = batchesOf(JSON.parse(read.text));
+    } catch {
+      found = [];
+    }
+  }
+  let chain: Promise<void> = Promise.resolve();
+  const failed = "A turn's batches could not be kept in its folder; going on with the turn may run them again.";
+  const write = (batches: StoredBatch[]): void => {
+    const text = JSON.stringify({ batches });
+    chain = chain
+      .then(() => files.write(scope, path, { op: "write", text }, "harness"))
+      .then(
+        (written) => {
+          if (written.status !== "written") log.warn(failed, { path, status: written.status });
+        },
+        (error: unknown) => log.warn(failed, { path, error: error instanceof Error ? error.message : String(error) }),
+      );
+  };
+  if (!goesOn && found.length > 0) write([]);
+  return { batches: new JobBatches(goesOn ? found : [], { checkpoint: write }), settled: () => chain };
 }

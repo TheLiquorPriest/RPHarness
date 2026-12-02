@@ -21,6 +21,8 @@ export const TOOLS = worded(
     partTokens: { key: "tools.partTokens", takes: { type: "whole", least: 1 }, default: 2_000, perConnection: false, at: "partTokens" },
     // Series 1.2 (its plan's section 7.3): what an agent reads of each piece's answer to its task, the whole kept in a file; `~` gives each whole.
     taskReceipt: { key: "tools.taskReceiptTokens", takes: { type: "whole", least: 0 }, default: 1_500, orNone: true, none: "whole", perConnection: false, at: "taskReceiptTokens" },
+    // The same share as a piece's receipt: an agent reads as much of any answer handed back to it; `~` gives each whole.
+    answerReceipt: { key: "tools.answerReceiptTokens", takes: { type: "whole", least: 0 }, default: 1_500, orNone: true, none: "whole", perConnection: false, at: "answerReceiptTokens" },
     // Series 1.2 (its plan's section 7.4): the definition whose agent answers a question a reading tool is asked with; `~`: no reader, and a question is answered with why not.
     reader: { key: "tools.reader", takes: { type: "text" }, default: "reader", orNone: true, none: "no reader", perConnection: false, at: "reader" },
     // About 190 tokens: the schema of a tool of two or three arguments with their descriptions, as RPH's

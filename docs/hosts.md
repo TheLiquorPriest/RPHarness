@@ -75,7 +75,12 @@ the user and its session.
   Show Resume on it, with the connection, model, effort, point and more of the turn's limits to
   choose; go on with `harness.answer` as for the turn, its request carrying `resume`
   (`ResumeOptions`; `shown: "keep"` goes on from the break of a reply already shown, where your
-  writer adds to its message). The outcome says `resumed`; a resume that cannot be gone on with
+  writer adds to its message, unless the turn's reply draft stands unsent: then the draft is the
+  reply in hand, the run goes on from it, and its reply is whole, not added to what was shown). The
+  outcome says `resumed` (under keep, `from`: `shown` or `draft`; `draft`: the parts of a draft the
+  run ended without sending, kept in the turn's folder), and the run's first trace record,
+  `run_started`, says `resumes` (why the run it goes on with had stopped, and the call it goes back
+  to where one was named); a resume that cannot be gone on with
   ends `failed` with `code: "resume"` and why (`resume`). The session's next run, `turnLeft` and
   `turnShown` of its turn, and `resume.keepHours` let it go; nothing is deleted.
 - `harness.talk(scope, agent, message, sink, signal)`, there only where you give the `durable` port:

@@ -308,6 +308,13 @@ export interface RunOutcome {
 export interface TurnOutcome extends RunOutcome {
   reply: string;
   form?: ReleaseForm;
-  /** For a request that went on with the turn's last run (`TurnRequest.resume`): what it went on from, and, where it went back to a point, the point and how many writes of tools after it stand. */
-  resumed?: { after: HaltCause; back?: { call: number; writes: number } };
+  /**
+   * For a request that went on with the turn's last run (`TurnRequest.resume`): what it went on from,
+   * and, where it went back to a point, the point and how many writes of tools after it stand. `from`,
+   * where the request kept what was shown (`shown: "keep"`): `shown`, it went on from the break of the
+   * reply the player was shown; `draft`, from the turn's unsent reply draft, the reply in hand, so the
+   * shown text is not added to. `draft`: the parts of the turn's draft the run ended without sending,
+   * kept in the turn's folder as the run's own draft.
+   */
+  resumed?: { after: HaltCause; back?: { call: number; writes: number }; from?: "shown" | "draft"; draft?: string[] };
 }

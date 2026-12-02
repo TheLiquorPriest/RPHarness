@@ -15,7 +15,7 @@ afterEach(async () => {
 
 const keeper = (words: string) => `---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [todo]\n---\nFixture keeper: ${words}\n`;
 const THREAD: RunScope = { user: USER, chat: CHAT, session: "talk-1" };
-const TOLD = "was made afresh from the files as they stand now. Changed: @global/.agents/keeper.md.";
+const TOLD = "was made again from them as they stand now. Changed: @global/.agents/keeper.md.";
 
 test("a thread's agent whose definition changed since its last message answers under the new one and is told what changed, once", async () => {
   const s = (open = await stage({

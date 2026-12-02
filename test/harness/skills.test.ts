@@ -84,7 +84,7 @@ test("a skill switched off in the middle of a session: the next turn's opening b
   await s.turn(request("t1", { lead: "chief" }));
   const opening = textOf(s.model.requests[0]!.messages[0]!);
   expect(opening).toContain("fixture-tides");
-  expect(textOf(s.model.requests[0]!.messages.at(-1)!)).not.toContain("The list of skills is another.");
+  expect(textOf(s.model.requests[0]!.messages.at(-1)!)).not.toContain("The list of skills changed too.");
 
   await Bun.write(`${s.dir}/files/config.yml`, "stack:\n  off:\n    - skills/fixture-tides\n");
   await s.turn(request("t2", { lead: "chief", parent: "t1" }));
@@ -92,7 +92,7 @@ test("a skill switched off in the middle of a session: the next turn's opening b
   const made = textOf(s.model.requests[1]!.messages[0]!);
   expect(made).toContain("- fixture-knots: Fixture - the chat's own knots.");
   expect(made).not.toContain("fixture-tides");
-  expect(textOf(s.model.requests[1]!.messages.at(-1)!)).toContain("The list of skills is another.");
+  expect(textOf(s.model.requests[1]!.messages.at(-1)!)).toContain("The list of skills changed too.");
 });
 
 /** The skills part's body before there were modes: what every agent with no `skills:` and no setting was given, byte for byte. */

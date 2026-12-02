@@ -95,7 +95,7 @@ test("a lead that goes back to a point is told, in the shipped words, each write
   const s = await stage({ config: CONFIG, tools: counted().tools, files: { ".agents/clerk.md": clerk }, answers: [APPLY, APPLY, REFUSED, REPLY] });
   await s.turn(request("t1", { lead: "clerk" }));
   await s.turn(request("t1", { lead: "clerk", resume: { from: 1 } }));
-  expect(lastText(s.model.requests[3]?.messages ?? [])).toContain("what your tools wrote in them stands, 1 writes in all, and is already done: world_apply (it answered: recorded); none of it is to be written again.");
+  expect(lastText(s.model.requests[3]?.messages ?? [])).toContain("The player chose to go on from your call 1, so the calls you made after it are no longer in your work above. What those calls wrote still stands, 1 writes in all: world_apply (it answered: recorded); none of it is to be written a second time.");
 });
 
 test("a lead goes on with its thinking, on a seat or off one, and is not told it was lost", async () => {

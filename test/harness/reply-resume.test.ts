@@ -2,10 +2,11 @@
 // call was refused after two parts were written is offered to go on with; gone on with at another
 // effort, the lead holds its work, the draft its parts, the first write_reply makes a writer given the
 // draft as its own earlier text, and reply_release sends every part as one reply; the parts go by
-// `reply:<part>` in the lead's window again. Where a live reply had begun to go out and a draft stands
-// unsent, a turn gone on with under `shown: "keep"` goes on from the draft, the reply in hand, and says
-// so; a run that ends without sending it names it as its own. On a seat and with
-// `RPH_TEST_DURABLE=0` alike. Every text is invented.
+// `reply:<part>` in the lead's window again. Where a reply had begun to go out (a live writer's in a
+// streaming chat, the lead's own in a two-step chat that streams) and a draft stands unsent, a turn
+// gone on with under `shown: "keep"` goes on from what was shown: the sink is given only what follows
+// it, the draft is not sent over it, and the run names the draft as its own. With nothing shown, the
+// draft goes out whole. On a seat and with `RPH_TEST_DURABLE=0` alike. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -119,29 +120,77 @@ function brokeLive(after: Answer[]): Promise<Stage> {
   });
 }
 
-test("where a live reply had begun to go out and a draft stands unsent, a turn gone on with under keep goes on from the draft, the reply in hand, and sends it whole", async () => {
-  const s = (open = await brokeLive([call("reply_release", "r1"), says("Done.")]));
-  const first = await s.turn(request("t1", { lead: "chief" }));
-  expect(first.outcome.status).toBe("failed");
-  expect((await s.harness.resumable(request("t1").scope))?.shown).toStartWith("The boat is gone.");
+/** What the sink was given holds none of what the player was shown before the break, nor the unsent draft. */
+function nothingAgain(sink: { pieces: readonly { text: string }[] }): void {
+  expect(sink.pieces.some((piece) => piece.text.includes("The boat is gone.") || piece.text.includes("Wren reaches the quay."))).toBe(false);
+}
+
+test("in a streaming chat, where a live reply had begun to go out and a draft stands unsent, a keep resume goes on from what was shown: the sink is given only what follows it, the draft is not sent over it, and the run names the draft as its own", async () => {
+  const s = (open = await brokeLive([call("reply_release", "r1"), says("<reply> floats loose.</reply>")]));
+  await s.turn(request("t1", { lead: "chief" }));
+  const shown = (await s.harness.resumable(request("t1").scope))?.shown ?? "";
+  expect(shown).toStartWith("The boat is gone.");
 
   const { outcome, sink } = await s.turn(request("t1", { lead: "chief", resume: { shown: "keep" } }));
 
-  expect(outcome).toMatchObject({ status: "released", form: "narrator", reply: "Wren reaches the quay.", resumed: { after: "failed", from: "draft" } });
-  expect(outcome.resumed?.draft).toBeUndefined();
-  // The lead was told the draft is the reply in hand, and not to go on from the break.
-  const line = textOf(s.model.requests[5]!.messages.at(-1)!);
-  expect(line).toContain("The reply's draft stands unsent and is the reply in hand; you go on from it, not from what the player was shown. Its parts: arrival.");
-  expect(sink.text).toBe("Wren reaches the quay.");
-  expect(s.trace.of("released").at(-1)?.event.release.parts).toEqual(["arrival"]);
+  expect(outcome).toMatchObject({ status: "released", form: "tags", reply: `${shown} floats loose.`, resumed: { after: "failed", from: "shown", draft: ["arrival"] } });
+  expect(sink.text).toBe(" floats loose.");
+  nothingAgain(sink);
+  // The lead was told the draft stands unsent and is not sent now; asked to send it, it was not.
+  expect(textOf(s.model.requests[5]!.messages.at(-2)!)).toContain("The player was already shown the start of the reply, up to where it broke, and what you send now follows that text in the chat. The draft you had not sent stays in the turn's folder and is not sent over what was shown. Its parts: arrival.");
+  expect(s.trace.of("released").map((record) => record.event.release.parts)).toEqual([undefined]);
+  expect(await partFile(s, "01-arrival.md")).toBe("Wren reaches the quay.");
 });
 
-test("a turn gone on with from its draft that ends without sending it names the draft as its own, still in the turn's folder", async () => {
-  const s = (open = await brokeLive([says("<reply>The rope floats loose.</reply>")]));
+test("in a streaming chat, a keep resume whose lead writes its reply again from the start sends the sink none of what was shown again", async () => {
+  const s = (open = await brokeLive([says("<reply>The boat is gone. The tide is high. The water is grey. The rope floats loose.</reply>")]));
   await s.turn(request("t1", { lead: "chief" }));
 
-  const { outcome } = await s.turn(request("t1", { lead: "chief", resume: { shown: "keep" } }));
+  const { outcome, sink } = await s.turn(request("t1", { lead: "chief", resume: { shown: "keep" } }));
 
-  expect(outcome).toMatchObject({ status: "released", form: "tags", reply: "The rope floats loose.", resumed: { after: "failed", from: "draft", draft: ["arrival"] } });
-  expect(await partFile(s, "01-arrival.md")).toBe("Wren reaches the quay.");
+  expect(outcome).toMatchObject({ status: "released", reply: "The boat is gone. The tide is high. The water is grey. The rope floats loose.", resumed: { from: "shown" } });
+  expect(sink.text).toBe(" floats loose.");
+  nothingAgain(sink);
+});
+
+/** A two-step chat (streaming anyway where `streams`): a part written to the draft, then the lead's own reply broken off after some of it was written, on a connection with no tags. */
+function brokeTwoStep(streams: boolean, after: Answer[]): Promise<Stage> {
+  return stage({
+    config: `calls:\n  retries: 0\n  retryWaitSeconds: 0\nconnections:\n  slow-link:\n    reply:\n      form: two-step\n${streams ? "reply:\n  streamAnyway: [slow-link]\n" : ""}`,
+    files: { ...FILES, ".agents/chief.md": CHIEF.replace("model: default", "model: slow-link") },
+    answers: [
+      call("write_reply", "w1", { part: "arrival", brief: "Fixture brief: Wren reaches the quay." }),
+      says("Wren reaches the quay."),
+      { pieces: [{ text: "The boat is gone. The tide is high. The water is grey. The rope" }], end: { error: "The connection was closed or reset: Fixture." } },
+      ...after,
+    ],
+  });
+}
+
+test("in a two-step chat that streams, a keep resume with an unsent draft sends the sink only what follows what was shown", async () => {
+  const s = (open = await brokeTwoStep(true, [says(" floats loose.")]));
+  await s.turn(request("t1", { lead: "chief" }));
+  const shown = (await s.harness.resumable(request("t1").scope))?.shown ?? "";
+  expect(shown).toStartWith("The boat is gone.");
+
+  const { outcome, sink } = await s.turn(request("t1", { lead: "chief", resume: { shown: "keep" } }));
+
+  expect(outcome).toMatchObject({ status: "released", reply: `${shown} floats loose.`, resumed: { after: "failed", from: "shown", draft: ["arrival"] } });
+  expect(sink.text).toBe(" floats loose.");
+  nothingAgain(sink);
+});
+
+test("in a two-step chat that does not stream, nothing was shown: a keep resume sends the draft whole when the lead releases it", async () => {
+  const s = (open = await brokeTwoStep(false, [call("reply_release", "r1"), says("Done.")]));
+  await s.turn(request("t1", { lead: "chief" }));
+  expect((await s.harness.resumable(request("t1").scope))?.shown).toBe("");
+
+  const { outcome, sink } = await s.turn(request("t1", { lead: "chief", resume: { shown: "keep" } }));
+
+  expect(outcome).toMatchObject({ status: "released", form: "narrator", reply: "Wren reaches the quay.", resumed: { after: "failed" } });
+  expect(outcome.resumed?.from).toBe("draft");
+  expect(outcome.resumed?.draft).toBeUndefined();
+  expect(sink.text).toBe("Wren reaches the quay.");
+  // The lead was told the draft is the reply in hand.
+  expect(textOf(s.model.requests[3]!.messages.at(-1)!)).toContain("The reply's draft was not sent and is still the reply in hand. You go on from it. Its parts: arrival.");
 });

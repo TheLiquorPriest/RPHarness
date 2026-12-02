@@ -1280,18 +1280,19 @@ export class Turn {
     this.#say("resuming", changed !== undefined ? { changed: { connection: d.connection } } : {});
     kept = await this.#delegatesGoOn(kept, going, unfinished);
     const cutOff = holdsCutOff(kept, unfinished);
-    // The reply the player was shown before the run ended, where the host adds to the message that holds it: the lead goes on from the break, as after a call that broke off;
-    // but where the turn's reply draft stands unsent in its folder, the draft is the reply in hand, and the lead goes on from it.
+    // The reply the player was shown before the run ended, where the host adds to the message that holds it: the lead goes on from the break, as after a call that broke off,
+    // and everything the run sends follows what was shown. Its reply holds the turn's place from the start, so an unsent draft in the turn's folder is not sent over it:
+    // the lead is told the draft stands unsent, and the run names it as its own as it ends.
     const shown = run.halted?.shown ?? "";
     const draft = this.#draft?.parts().map((part) => part.name) ?? [];
-    const from = options.shown !== "keep" || shown === "" ? undefined : draft.length > 0 ? ("draft" as const) : d.channel.goOn !== undefined ? ("shown" as const) : undefined;
+    const from = options.shown === "keep" && shown !== "" && d.channel.goOn !== undefined ? ("shown" as const) : undefined;
     const line = d.notices?.line("resumed_turn", {
       is: { [run.cause]: true },
       ...(changed !== undefined ? { changed } : {}),
       ...(back !== undefined ? { back: { ...back, tools: stood } } : {}),
       ...(cutOff ? { cutOff: true } : {}),
       ...(lossy ? { lossy: true } : {}),
-      ...(from === "draft" ? { draft: { parts: draft.map((part) => ({ part })) } } : {}),
+      ...(from === "shown" && draft.length > 0 ? { draft: { parts: draft.map((part) => ({ part })) } } : {}),
     });
     const now = this.#c.env.clock.now();
     const after: AgentMessage[] = line !== undefined && line.trim() !== "" ? [userMessage(line.trimEnd(), now)] : [];

@@ -120,9 +120,12 @@ Names `given:`, `purposes:` and `opening:` take: `prompt:<name>` (`prompt:*` the
 `reply:*` (a part of the turn's reply draft, and the whole draft, as they stand). Any other
 name is a view the host offers. `prompt:kind(lore)`, handed to an agent of a turn, holds the entries
 the lead keeps whole in its window and, for each it let go, its line (`.prompts/prompt-map.md`,
-`entry_line`: its size and the `lore_read` call that reads it whole). An entry the lead's window found
-no place for in the prompt is whole while the lead holds any of the prompt, and its line once it holds
-none of it. `prompt:lore[<id>]` is the entry whole whatever the lead did. The `prompt` tool reads names
+`entry_line`: its size, the `lore_read` call that reads it whole, and the lead's note where it wrote
+one, on the entry or on the part of the prompt it let go that holds it). An entry the lead's window
+found no place for in the prompt (the host gave no text the prompt carries, and its text as read is
+not in it as it stands) is as the slice that holds the most of its lines is: its line where the lead
+let that slice go; else whole while the lead holds any of the prompt, and its line once it holds none
+of it. `prompt:lore[<id>]` is the entry whole whatever the lead did. The `prompt` tool reads names
 the same way, and its map gives each part its size in tokens and says of each activated entry whether
 the lead keeps it whole or let it go.
 

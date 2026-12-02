@@ -319,6 +319,8 @@ export class Turn {
   #windows: Windows | undefined;
   /** The keeps of lore in the session's cache, one after another (series 1.2's plan, its section 6.2). */
   #loreKeeping: Promise<void> = Promise.resolve();
+  /** The text of each lore entry that activated this turn, as read for the lead, by its id: where an entry its window found no place for is looked for (`#loreAround`). */
+  #loreRead = new Map<string, string>();
   /** The lead's last message that ended whole with any text outside every mark, that text, trimmed: what a run with no reply hands the host. */
   #lastText: string | undefined;
   #notices = 0;
@@ -803,6 +805,7 @@ export class Turn {
           });
     this.#keepActivated(read);
     const readById = new Map(read.map((entry) => [entry.id, entry] as const));
+    for (const entry of read) this.#loreRead.set(entry.id, entry.text);
     const lore: LoreText[] =
       promptAt.size === 0
         ? []
@@ -1202,14 +1205,60 @@ export class Turn {
     });
   }
 
-  /** Whether the lead keeps an activated lore entry whole in its window (series 1.2's plan, its section 6.2): `Window.keeps` of `lore:<id>`, so false also where its window found no place for the entry and it holds none of the prompt; undefined where its window holds no such entry otherwise, or it has none yet. */
+  /**
+   * Whether the lead keeps an activated lore entry whole in its window (series 1.2's plan, its
+   * section 6.2): `Window.keeps` of `lore:<id>`, so false also where its window found no place for
+   * the entry and it holds none of the prompt. An entry its window found no place for (the host gave
+   * no text the prompt carries, and its text as read is not in the prompt as it stands) is as the
+   * slice of the prompt that holds it is: false where the lead let that go. Undefined where its
+   * window holds no such entry otherwise, or it has none yet.
+   */
   #loreKept(id: string): boolean | undefined {
-    return this.#windows?.of(this.#lead)?.keeps(`lore:${id}`);
+    const window = this.#windows?.of(this.#lead);
+    if (window === undefined) return undefined;
+    const kept = window.keeps(`lore:${id}`);
+    if (kept !== undefined) return kept;
+    const around = this.#loreAround(id);
+    return around !== undefined && window.keeps(around) === false ? false : undefined;
   }
 
-  /** How a `prompt:` name is read for an agent of this turn: the lore as the lead keeps it, each size at the turn's ratio. */
+  /**
+   * The slice of the prompt, by its name in the lead's window, that holds an activated entry its
+   * window found no place for: the one in which the most of the entry's lines as read stand as they
+   * are, counted by their characters, where the prompt carries the rest of it worded otherwise. None
+   * where no line of it stands in any, or two slices hold as much.
+   */
+  #loreAround(id: string): string | undefined {
+    const prompt = this.#prompt;
+    const text = this.#loreRead.get(id);
+    if (prompt === undefined || text === undefined) return undefined;
+    const lines = text.split("\n").flatMap((line) => (line.trim() === "" ? [] : [line.trim()]));
+    let best: { name: string; chars: number } | undefined;
+    let tied = false;
+    for (const slice of prompt.slices) {
+      if (slice.marker === "") continue;
+      const held = prompt.text(slice);
+      const chars = lines.reduce((sum, line) => (held.includes(line) ? sum + line.length : sum), 0);
+      if (chars === 0 || (best !== undefined && chars < best.chars)) continue;
+      tied = best !== undefined && chars === best.chars;
+      if (!tied) best = { name: `prompt:${slice.marker}`, chars };
+    }
+    return tied ? undefined : best?.name;
+  }
+
+  /** The lead's note on an activated lore entry it let go: the note it let the entry go with, or the one on what it let go that holds it. None where it wrote none. */
+  #loreNote(id: string): string | undefined {
+    const window = this.#windows?.of(this.#lead);
+    if (window === undefined) return undefined;
+    const rows = new Map(window.ledger().rows.map((row) => [row.name, row] as const));
+    const own = rows.get(`lore:${id}`) ?? rows.get(this.#loreAround(id) ?? "");
+    if (own === undefined) return undefined;
+    return own.state === "let_go" ? own.note : own.within !== undefined ? rows.get(own.within)?.note : undefined;
+  }
+
+  /** How a `prompt:` name is read for an agent of this turn: the lore as the lead keeps it, with its note on what it let go, each size at the turn's ratio. */
   #reading(): Reading {
-    return { kept: (id) => this.#loreKept(id), sizes: this.#sizes() };
+    return { kept: (id) => this.#loreKept(id), note: (id) => this.#loreNote(id), sizes: this.#sizes() };
   }
 
   /** How much a part of a text holds, and the ratio a size is told at (`tools.partTokens`, `tokens.charsPerToken`). */

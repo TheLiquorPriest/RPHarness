@@ -96,8 +96,8 @@ export function laid(items: readonly Item[], words: Words): string {
           ...(knowing?.by === "characters" ? { known_by: knowing.names } : {}),
           ...(knowing?.by === "gate" ? { gate: { name: knowing.gate, ...(knowing.open ? { open: true } : {}) } } : {}),
         };
-        // An entry the lead let go is its line, with its size and the call that reads it whole; a file with no such line gives it whole.
-        const line = item.letGo === undefined ? undefined : words("entry_line", { ...marks, tokens: item.letGo.tokens, ...(entry.gist !== undefined ? { gist: entry.gist } : {}) });
+        // An entry the lead let go is its line, with its size, the call that reads it whole and the lead's note on it; a file with no such line gives it whole.
+        const line = item.letGo === undefined ? undefined : words("entry_line", { ...marks, tokens: item.letGo.tokens, ...(entry.gist !== undefined ? { gist: entry.gist } : {}), ...(item.letGo.note !== undefined ? { note: item.letGo.note } : {}) });
         text = line !== undefined && line !== "" ? line : lines([words("entry_head", marks), entry.text]);
         break;
       }

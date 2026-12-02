@@ -23,8 +23,10 @@ import type { Slice, TurnPrompt } from "./prompt";
  * read whole.
  */
 export interface Reading {
-  /** Whether the lead keeps an entry whole: false where it let it go, or where its window found no place for the entry and the lead holds none of the prompt it was given; undefined where its window holds no such entry otherwise. Absent: no lead's window is followed. */
+  /** Whether the lead keeps an entry whole: false where it let it go, or where its window found no place for the entry and the lead holds none of the prompt it was given, or none of the prompt's lore; undefined where its window holds no such entry otherwise. Absent: no lead's window is followed. */
   kept?(id: string): boolean | undefined;
+  /** The lead's note on an entry it let go, where it wrote one: on the entry, or on what it let go that holds it. */
+  note?(id: string): string | undefined;
   /** The ratio a size is told at (`tokens.charsPerToken`). */
   sizes: PullSizes;
 }
@@ -35,8 +37,8 @@ export type Item =
   | { type: "message"; index: number; role: PromptRole; length: number; images?: number }
   /** A slice, or the part of it in one message; its text exactly as it stands in the prompt. */
   | { type: "slice"; slice: Slice; text: string }
-  /** A lore entry, as the reader may read it; one the lead let go (`kind(lore)`), as its line with its size in tokens. */
-  | { type: "entry"; entry: LoreEntry; letGo?: { tokens: number } }
+  /** A lore entry, as the reader may read it; one the lead let go (`kind(lore)`), as its line with its size in tokens and the lead's note on it. */
+  | { type: "entry"; entry: LoreEntry; letGo?: { tokens: number; note?: string } }
   /** A piece of the raw layout: a free piece (a block of the breakdown, a loose stretch) with its whole text (§4.8 L363), history and lore by name and length alone. */
   | { type: "piece"; piece: Piece; length: number; block?: { name: string; type: string }; text?: string };
 
@@ -163,7 +165,11 @@ function historyItems(prompt: TurnPrompt, range: string | undefined): Item[] | u
 
 /** Entries that activated for this prompt, in the order named, as the reader may read them: each the lead let go, as `reading` has it, to be laid out as its line. */
 async function entries(prompt: TurnPrompt, ids: readonly string[], reader: AgentRef, reading: Reading | undefined): Promise<Item[]> {
-  return (await activatedEntries(prompt, ids, reader)).map((entry) => (reading?.kept?.(entry.id) === false ? { type: "entry" as const, entry, letGo: { tokens: tokensOf(entry.text.length, reading.sizes) } } : { type: "entry" as const, entry }));
+  return (await activatedEntries(prompt, ids, reader)).map((entry) => {
+    if (reading?.kept?.(entry.id) !== false) return { type: "entry" as const, entry };
+    const note = reading.note?.(entry.id);
+    return { type: "entry" as const, entry, letGo: { tokens: tokensOf(entry.text.length, reading.sizes), ...(note !== undefined ? { note } : {}) } };
+  });
 }
 
 /** The entries of `ids` that activated for this prompt, in the order named, as the reader may read them: one it may not read, or the host does not know, is left out. */

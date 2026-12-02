@@ -79,23 +79,20 @@ test("a skill switched off is listed for no agent", async () => {
   }
 });
 
-test("a skill switched off in the middle of a session: the next briefing says the opening block's list no longer stands, and gives the list as it stands", async () => {
+test("a skill switched off in the middle of a session: the next turn's opening block is made afresh with the list as it stands, and its briefing says the list is another", async () => {
   const s = (open = await stage({ files: FILES, answers: [{ pieces: [{ text: "<reply>Calm.</reply>" }] }, { pieces: [{ text: "<reply>Still calm.</reply>" }] }] }));
   await s.turn(request("t1", { lead: "chief" }));
   const opening = textOf(s.model.requests[0]!.messages[0]!);
   expect(opening).toContain("fixture-tides");
-  expect(textOf(s.model.requests[0]!.messages.at(-1)!)).not.toContain("no longer stands");
+  expect(textOf(s.model.requests[0]!.messages.at(-1)!)).not.toContain("The list of skills is another.");
 
   await Bun.write(`${s.dir}/files/config.yml`, "stack:\n  off:\n    - skills/fixture-tides\n");
   await s.turn(request("t2", { lead: "chief", parent: "t1" }));
 
-  // The opening block holds still for the session; the briefing carries the change.
-  expect(textOf(s.model.requests[1]!.messages[0]!)).toBe(opening);
-  const briefing = textOf(s.model.requests[1]!.messages.at(-1)!);
-  expect(briefing).toContain("The list of skills in the opening block no longer stands. The list as it stands now follows.");
-  const after = briefing.slice(briefing.indexOf("The list as it stands now follows."));
-  expect(after).toContain("- fixture-knots: Fixture - the chat's own knots.");
-  expect(after).not.toContain("fixture-tides");
+  const made = textOf(s.model.requests[1]!.messages[0]!);
+  expect(made).toContain("- fixture-knots: Fixture - the chat's own knots.");
+  expect(made).not.toContain("fixture-tides");
+  expect(textOf(s.model.requests[1]!.messages.at(-1)!)).toContain("The list of skills is another.");
 });
 
 /** The skills part's body before there were modes: what every agent with no `skills:` and no setting was given, byte for byte. */

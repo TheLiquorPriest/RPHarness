@@ -38,7 +38,7 @@ import { keptPrompt, PROMPT_TOOLS, promptMapWrite, promptSlice, promptTool, type
 import type { Seats } from "../durable/seats";
 import { type FoundJob, type SeatedJob, seatJob } from "../durable/jobs";
 import type { Joins } from "../loop/types";
-import type { FirstAgent, KeptBatch } from "../agents/team";
+import type { FirstAgent, KeptBatch, TalkOpened } from "../agents/team";
 
 /** RPH's own tools a job's agents may hold, each described by its file in `.tools/`. */
 const JOB_TOOLS = ["file_read", "file_find", "file_write", "todo", ...AGENT_TOOLS, ...BASE_TOOLS, ...SEARCH_TOOLS, JOB_START, ...JOB_SEARCHED, ...PROMPT_TOOLS, WINDOW] as const;
@@ -101,10 +101,11 @@ export interface JobAsk {
    * and no run took: the user's message, stored there before the run (`Seat.give`), and any given
    * at work that an earlier run ended before taking. `memory`: what the thread's rules remembered
    * after its last run, each run counting as a turn of the thread, so `repeat: once per session` and
-   * `after N turns` hold across its messages. It is no job: no job's hooks run for it, and its
-   * agents' writes are no job's.
+   * `after N turns` hold across its messages. `opened`: what its agent's opening block was made from
+   * at the thread's last message, and where the one it is made from now is told (`Team.talker`). It
+   * is no job: no job's hooks run for it, and its agents' writes are no job's.
    */
-  talk?: { loop: LoopMaker; memory?: RuleMemory };
+  talk?: { loop: LoopMaker; memory?: RuleMemory; opened?: TalkOpened };
   /**
    * A job a restart cut off, found live in its root session's database (build 2): its agent's work
    * goes on there as it stood, the call the restart cut off answered as cut off, and its run counts
@@ -432,7 +433,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
   try {
     // Its agent's own session is the job's: its work is kept there, and a job that goes on reads it back. A talk's agent's is its thread.
     const on = ask.goOn?.resume?.options;
-    made = ask.talk !== undefined ? await team.talker(ask.call.agent, scope.session, ask.talk.loop) : await team.first(call, ask.by, ask.parent, scope.session, seated?.loop, on !== undefined && (on.connection !== undefined || on.model !== undefined || on.effort !== undefined) ? { ...(on.connection !== undefined ? { connection: on.connection } : {}), ...(on.model !== undefined ? { model: on.model } : {}), ...(on.effort !== undefined ? { effort: on.effort } : {}) } : undefined);
+    made = ask.talk !== undefined ? await team.talker(ask.call.agent, scope.session, ask.talk.loop, ask.talk.opened) : await team.first(call, ask.by, ask.parent, scope.session, seated?.loop, on !== undefined && (on.connection !== undefined || on.model !== undefined || on.effort !== undefined) ? { ...(on.connection !== undefined ? { connection: on.connection } : {}), ...(on.model !== undefined ? { model: on.model } : {}), ...(on.effort !== undefined ? { effort: on.effort } : {}) } : undefined);
     if (!("runner" in made)) {
       await seated?.end();
       return made;
@@ -532,7 +533,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
       // A job that goes on starts from its own work as its session kept it, then the line it goes on under; one whose session cannot be read starts from that line alone.
       // One a restart cut off goes on where its database keeps its work, as it stood. A talk's agent goes on in its thread's conversation, from what it was given there.
       const resumed = seated?.resumed === true;
-      let messages: AgentMessage[] = [];
+      let messages: AgentMessage[] = first.told !== undefined ? [first.told] : [];
       if (ask.goOn !== undefined && !resumed) {
         const going = ask.goOn.resume;
         const unfinished = (tool: string): string | undefined => texts.unfinished?.({ tool });

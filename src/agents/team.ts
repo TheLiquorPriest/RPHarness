@@ -37,7 +37,8 @@ import type { AgentModel, ModelSource, UserChoice } from "../model/source";
 import { answer, type Held, type HeldTool, type Words } from "../tools";
 import { worded } from "../tools/registry";
 import { keptReaches } from "../tools/files";
-import { changedText, openingOf, ownFolderOf, pinsOf } from "../harness/opening";
+import { changedText, guidanceChange, guidanceChangedLine, type OpeningBlock, type OpeningMark, openingOf, ownFolderOf, pinsOf } from "../harness/opening";
+import { lines } from "../harness/means";
 import { attach, type Hands, joined, type Wanted } from "./attachments";
 import { onConnection } from "../harness/means";
 import { briefPlaced, windowed, type Windows } from "../harness/window";
@@ -274,6 +275,8 @@ interface Origin {
   loop?: LoopMaker;
   /** Where a run that goes on with an earlier one at the owner's press puts it (`JobResumeOptions`): another connection, model or effort than its definition gives. */
   on?: { connection?: string; model?: string; effort?: Effort };
+  /** Told the opening block it is made with, once made: a talk's agent's, which its thread compares with the one of its next message. */
+  opening?(block: OpeningBlock): void;
 }
 
 /** A start as the team makes it: a `delegate` call, or a piece of a `task` call with what every piece is told and the notes file they share, or a reader's, with the texts it is handed as they are. */
@@ -295,6 +298,18 @@ export interface FirstAgent {
   sent: SentItem[];
   /** The model it runs on. */
   model: AgentModel["model"];
+  /** A talk's agent's first message after the user's, where what its opening block is made from changed since the thread's last message (`guidance_changed`). */
+  told?: AgentMessage;
+}
+
+/**
+ * What a talk's agent was made with at the thread's last message (`last`; none at its first, or in a
+ * thread kept before RPH kept it), and where the one it is made with now is told (`made`), for its
+ * thread to keep for the next.
+ */
+export interface TalkOpened {
+  last?: OpeningMark;
+  made(now: OpeningMark): void;
 }
 
 /** What the team reads once a turn, the first time it is asked to do anything. */
@@ -758,14 +773,29 @@ export class Team implements TeamWork {
    * The agent the user talks with (a talk, §13.4), the first agent of its run: made from its
    * definition with no brief, so what its definition gives it is its fixed context and the user's
    * messages are its work, on `loop` (its thread's conversation on its seat), which keeps that work
-   * from one message to the next. `session` is the thread's. It stands where a turn's lead does.
+   * from one message to the next. `session` is the thread's. It stands where a turn's lead does. Its
+   * opening block is made at each run from the files as they stand; where `opened` says what it was
+   * made from at the thread's last message and that changed, its work is told so after the user's
+   * message, as a lead's briefing tells it (`guidance_changed`).
    */
-  async talker(agent: string, session: string, loop: LoopMaker): Promise<FirstAgent | LoopToolResult> {
-    const made = await this.#make({ agent, brief: "", attach: [] }, { session, operation: "lead", talk: true, loop }, await this.#load());
+  async talker(agent: string, session: string, loop: LoopMaker, opened?: TalkOpened): Promise<FirstAgent | LoopToolResult> {
+    const seen: { block?: OpeningBlock } = {};
+    const opening = (block: OpeningBlock): void => {
+      seen.block = block;
+    };
+    const made = await this.#make({ agent, brief: "", attach: [] }, { session, operation: "lead", talk: true, loop, opening }, await this.#load());
     if (!("runner" in made)) return made;
     this.#d.gauge?.(made.ref, made.limits);
     this.#d.session?.(made.ref, "talk", undefined);
-    return { ref: made.ref, runner: made.runner, given: made.given, missing: made.missing, sent: made.sent, model: made.model };
+    let told: AgentMessage | undefined;
+    const { block } = seen;
+    if (opened !== undefined && block !== undefined) {
+      const change = opened.last === undefined ? undefined : guidanceChange(opened.last, block);
+      const line = change === undefined ? "" : guidanceChangedLine(change, lines(await this.#d.guidance.as(made.ref.definition).part("notices")));
+      if (line !== "") told = userMessage(line, this.#d.trace.clock.now());
+      opened.made({ snapshot: block.snapshot, ...(block.skills !== "" ? { skills: block.skills } : {}) });
+    }
+    return { ref: made.ref, runner: made.runner, given: made.given, missing: made.missing, sent: made.sent, model: made.model, ...(told !== undefined ? { told } : {}) };
   }
 
   /** An agent made from its definition and ready to start, or the answer that says why none can be. */
@@ -797,6 +827,7 @@ export class Team implements TeamWork {
     // Its opening block, made as every agent's is (§5.2), by the one builder, naming its own folder where its host gives it one.
     const ownFolder = await ownFolderOf(d.env.files, d.trace.scope, ref, tools);
     const block = await openingOf({ guidance: d.guidance, agent: definition.name, definition, tools, isTool: (name) => d.hold([name]).tools.length > 0, skills: d.skills(definition.name), fields, log: d.env.log, ...(ownFolder !== undefined ? { own: ownFolder } : {}) });
+    origin.opening?.(block);
     const instructions = block.text;
     // What its definition names for the purpose the call names, less what the call leaves out; what the call attaches; and each file pinned for it, read whole now (R-174).
     const wanted = await this.#wanted(definition, call);

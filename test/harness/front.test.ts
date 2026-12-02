@@ -1,9 +1,10 @@
 // A change to any part of an opening block reaches the session (§5.2, §10.2, R-119, R-128): the
-// lead's next briefing gives each changed part's whole current text (the reply contract as rendered
-// for the session's form, never the copy the block was made with) or says it is off; "Apply now"
+// lead's next run makes its block afresh from the files as they stand (the reply contract as
+// rendered for the session's form) and its briefing names what changed or is off; "Apply now"
 // makes the block afresh for the first run that starts after the press, while a run already going
-// keeps its own, and the block made afresh stands over a restart; and an agent that goes on past an
-// edit of a file it reads is told the new text in its next message. Everything here is invented.
+// keeps its own, and the block made afresh stands over a restart until a file it was made from
+// changes; and an agent that goes on past an edit of a file it reads is told the new text in its
+// next message. Everything here is invented.
 import { afterEach, expect, test } from "bun:test";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -37,30 +38,32 @@ async function twoTurns(files: Record<string, string>, between: (dir: string) =>
   return { first: s.model.requests[0]!, second: s.model.requests[1]! };
 }
 
-test("a reply contract edited mid-session: the next briefing gives its new text and says the block's copy no longer stands, and never repeats the old one", async () => {
+test("a reply contract edited mid-session: the next turn's opening block is made afresh with its new text, and the briefing names it as changed", async () => {
   const shipped = (await Bun.file(join(SHIPPED_GUIDANCE, ".prompts", "reply-contract.md")).text()).trimEnd();
-  const { second } = await twoTurns({ ".agents/lead.md": lead("you run the turn."), ".prompts/reply-contract.md": `${shipped}\nFixture old contract line.\n` }, async (dir) => {
+  const { first, second } = await twoTurns({ ".agents/lead.md": lead("you run the turn."), ".prompts/reply-contract.md": `${shipped}\nFixture old contract line.\n` }, async (dir) => {
     await writeFile(join(dir, ".prompts/reply-contract.md"), `${shipped}\nFixture new contract line.\n`);
   });
 
-  // The opening block holds still for the session: the cached front keeps the contract it was made with.
-  expect(textOf(second.messages[0]!)).toContain("Fixture old contract line.");
+  expect(textOf(first.messages[0]!)).toContain("Fixture old contract line.");
+  expect(textOf(second.messages[0]!)).toContain("Fixture new contract line.");
+  expect(second.messages.map((message) => textOf(message)).some((text) => text.includes("Fixture old contract line."))).toBe(false);
   const briefing = textOf(second.messages.at(-1)!);
-  expect(briefing).toContain("@global/.prompts/reply-contract.md was changed since this session opened. The copy in the opening block no longer stands.");
-  expect(briefing).toContain("Fixture new contract line.");
-  expect(briefing).not.toContain("Fixture old contract line.");
+  expect(briefing).toContain("so the opening block above was made afresh from the files as they stand now. Changed: @global/.prompts/reply-contract.md.");
+  // The changed file's text is in the block, not laid again after it.
+  expect(briefing).not.toContain("was changed since this session opened");
 });
 
-test("a tool guide switched off is named off", async () => {
+test("a tool guide switched off is named off, and the block made afresh holds it no longer", async () => {
   const { first, second } = await twoTurns({ ".agents/lead.md": lead("you run the turn."), ".tools/files.md": "---\ndescription: Fixture guide to the file tools.\n---\nFixture files guide.\n" }, async (dir) => {
     await writeFile(join(dir, CHAT_DIR, "config.yml"), "stack: { off: [tools/files] }\n");
   });
 
   expect(textOf(first.messages[0]!)).toContain("Fixture files guide.");
-  expect(textOf(second.messages.at(-1)!)).toContain("@global/.tools/files.md has been switched off since this session opened.");
+  expect(textOf(second.messages[0]!)).not.toContain("Fixture files guide.");
+  expect(textOf(second.messages.at(-1)!)).toContain("Switched off: @global/.tools/files.md.");
 });
 
-test("Apply now while the lead's run is going: that run's next request still carries the block it started with; the next turn's first request carries the new block and the definition's new tool list; after a restart the new block stands", async () => {
+test("Apply now while the lead's run is going: that run's next request still carries the block it started with; the next turn's first request carries the new block and the definition's new tool list; after a restart the new block stands until its definition changes", async () => {
   let s: Stage | undefined;
   const read = { pieces: [{ call: "file_read", args: { path: "persistent-workspace/tide.md" } }] };
   // What the session file keeps is read off its `.jsonl`: the session in memory and its file, as before build 2.
@@ -100,21 +103,26 @@ test("Apply now while the lead's run is going: that run's next request still car
     .map((line) => JSON.parse(line) as { type: string });
   expect(entries.map((entry) => entry.type).filter((type) => type === "opening" || type === "applied")).toEqual(["opening", "applied", "opening"]);
 
-  // A restart goes on with the block made afresh, not with the files as they stand since.
+  // A restart goes on with the block made afresh while its files stand as they were.
+  const restart = async (at: string): Promise<string> => {
+    const model = scriptedModel([REPLY], { clock: s.clock });
+    let id = 0;
+    const again = createHarness(s.env, { models: { agentModel: async () => model.agentModel() }, ids: () => `again-${at}-${(id += 1)}` });
+    try {
+      const req = turn(at, "t2");
+      await s.host.givePrompt(req.scope, { messages: req.prompt });
+      expect((await again.answer(req, new WatchedSink(s.clock), new AbortController().signal)).status).toBe("released");
+    } finally {
+      await again.close();
+    }
+    return textOf(model.requests[0]!.messages[0]!);
+  };
+  expect(await restart("t3")).toContain("the new words.");
+  // Its definition changed since: the block is made afresh from the files as they stand.
   await writeFile(join(s.dir, "files", ".agents/lead.md"), lead("the newest words."));
-  const model = scriptedModel([REPLY], { clock: s.clock });
-  let id = 0;
-  const again = createHarness(s.env, { models: { agentModel: async () => model.agentModel() }, ids: () => `again-${(id += 1)}` });
-  try {
-    const req = turn("t3", "t2");
-    await s.host.givePrompt(req.scope, { messages: req.prompt });
-    expect((await again.answer(req, new WatchedSink(s.clock), new AbortController().signal)).status).toBe("released");
-  } finally {
-    await again.close();
-  }
-  const restarted = textOf(model.requests[0]!.messages[0]!);
-  expect(restarted).toContain("the new words.");
-  expect(restarted).not.toContain("the newest words.");
+  const restarted = await restart("t4");
+  expect(restarted).toContain("the newest words.");
+  expect(restarted).not.toContain("the new words.");
 });
 
 test("an agent whose work spans an edit of a file it reads is told the file's new text in its next message, as the lead is in its next briefing", async () => {

@@ -42,7 +42,7 @@ import { entryOf } from "../sessions/runs";
 import { answer, type EditCall, type OwnTool, Registry, TodoLists, type ToolText, toolTextOf, type Words, type WriteCall } from "../tools";
 import { worded } from "../tools/registry";
 import { type PullSizes, tokensOf as tokensIn } from "../tools/pull";
-import { changedText, DELEGATION_PART, GIVEN_PART, leadOpening, openingOf, ownFolderOf, pinsOf } from "./opening";
+import { DELEGATION_PART, GIVEN_PART, guidanceChange, guidanceChangedLine, leadOpening, type OpeningBlock, openingOf, ownFolderOf, pinsOf } from "./opening";
 import { ABSENT_TOOLS, ownTexts, ownTools, unheldTools } from "./own";
 import type { AgentReach } from "../tools/search";
 import type { GuidesGiven } from "../tools/search/tools";
@@ -294,6 +294,8 @@ export class Turn {
   #hooks: Hooks | undefined;
   /** What his turn-start hooks added, for the briefing. */
   #hooked = "";
+  /** What the lead is told of its opening made afresh at this run's start, a file it was made from having changed (`guidance_changed`): for the briefing. */
+  #guidanceChanged = "";
   /** The lead's runner, once made: what his after-release hooks add goes in with its next call. */
   #leadRunner: AgentRunner | undefined;
   /** The seat of the turn's session, where the harness has seats: held while the turn's work goes on. */
@@ -317,6 +319,8 @@ export class Turn {
   #windows: Windows | undefined;
   /** The keeps of lore in the session's cache, one after another (series 1.2's plan, its section 6.2). */
   #loreKeeping: Promise<void> = Promise.resolve();
+  /** The text of each lore entry that activated this turn, as read for the lead, by its id: where an entry its window found no place for is looked for (`#loreAround`). */
+  #loreRead = new Map<string, string>();
   /** The lead's last message that ended whole with any text outside every mark, that text, trimmed: what a run with no reply hands the host. */
   #lastText: string | undefined;
   #notices = 0;
@@ -665,12 +669,15 @@ export class Turn {
     this.#judges = judges;
     // The block the session opened with: as memory holds it, or, after a restart or once the session is open again after a close, as its file keeps it. Made afresh, it is kept in the file.
     let opening = session.openings.get(req.lead) ?? keptOpening(file.log, req.lead);
-    if (opening === undefined) {
+    // Where a file it was made from changed since (its definition, an instruction, the contract, a tool's guide or description, the skills' index), it is made afresh as well, its tools declared again, and the lead is told what changed.
+    const change = opening === undefined ? undefined : guidanceChange(opening, await this.#leadBlock(guidance, definition, template(contract), opening));
+    if (opening === undefined || change !== undefined) {
       const opened = await leadOpening({ env: this.#env, scope, lead: this.#lead, guidance, definition, registry, settings, connection, contract: template(contract), slice });
       if (typeof opened === "string") return this.#outcome({ status: "failed", error: { code: opened, agent: req.lead } });
       opening = opened;
       file.add({ type: "opening", parent: begun.id, lead: req.lead, opening: opening as unknown as JsonObject });
     }
+    if (change !== undefined) this.#guidanceChanged = guidanceChangedLine(change, lines(notices));
     session.openings.set(req.lead, opening);
     this.#opening = opening;
     this.#texts = await this.#textsOf(req.lead);
@@ -759,7 +766,7 @@ export class Turn {
     }
     let briefingMessage: AgentMessage | undefined;
     if (opening.given.includes("briefing")) {
-      const text = await this.#briefing(guidance, definition, template(contract), template(briefing), notices, opening, due.map((fired) => fired.text), places);
+      const text = await this.#briefing(guidance, definition, template(contract), template(briefing), opening, due.map((fired) => fired.text), places);
       if (text !== undefined) {
         const briefed = joined([text]);
         briefingMessage = placed(systemMessage(briefed, at), "briefing");
@@ -798,6 +805,7 @@ export class Turn {
           });
     this.#keepActivated(read);
     const readById = new Map(read.map((entry) => [entry.id, entry] as const));
+    for (const entry of read) this.#loreRead.set(entry.id, entry.text);
     const lore: LoreText[] =
       promptAt.size === 0
         ? []
@@ -985,33 +993,20 @@ export class Turn {
   }
 
   /**
-   * The briefing (§10.2 block 4), laid out by its template, or undefined when it holds nothing. What
-   * of the opening block no longer stands is found against the block made now from the files as they
-   * stand, its tools the session's list with their descriptions as they now read (§6.8); its reply
-   * contract is the briefing's `reply_contract`, never the copy the block was made with.
+   * The briefing (§10.2 block 4), laid out by its template, or undefined when it holds nothing. Its
+   * parts of the instruction stack are those of the block made now from the files as they stand; an
+   * opening made afresh at this run's start because a file it was made from changed is told as
+   * `guidance_changed`; its reply contract is the briefing's `reply_contract`, never the copy the
+   * block was made with.
    */
-  async #briefing(guidance: Guidance, definition: AgentDefinition, contract: TemplatePart | undefined, layout: TemplatePart | undefined, notices: PromptPart | undefined, opening: Opening, due: string[], places: Places): Promise<string | undefined> {
+  async #briefing(guidance: Guidance, definition: AgentDefinition, contract: TemplatePart | undefined, layout: TemplatePart | undefined, opening: Opening, due: string[], places: Places): Promise<string | undefined> {
     if (layout === undefined) return undefined;
     const req = this.#req;
     const situations = [...new Set([req.kind, ...req.since.map((item) => item.kind)])];
-    const registry = this.#registry;
-    const tools = registry?.hold(opening.tools).tools ?? [];
-    // Its own folder, as the block the session opened with names it.
-    const own = await ownFolderOf(this.#env.files, this.scope, this.#lead, tools);
-    const block = await openingOf({
-      guidance,
-      agent: req.lead,
-      definition,
-      tools,
-      isTool: (name) => registry?.has(name) ?? false,
-      situations,
-      skills: this.#settings.agents[req.lead]?.skills,
-      ...(contract !== undefined ? { contract: { part: contract, form: opening.form } } : {}),
-      ...(own !== undefined ? { own } : {}),
-    });
+    const block = await this.#leadBlock(guidance, definition, contract, opening, situations);
     // The briefing's own parts as the block lays them out: an instruction file without its header block.
     const added = joined(block.parts.flatMap((part) => (part.where === "briefing" && part.left === undefined && part.text !== undefined ? [part.text] : [])));
-    const changed = changedText(opening, block, notices);
+    const changed = this.#guidanceChanged;
     const rulesDue = joined(due);
     const noticesText = this.#prompt === undefined ? [] : noticeLines(this.#prompt, await noticeWords(guidance));
     // The host's parts by name, and by the same name with "-" as "_", as a template names a field.
@@ -1049,6 +1044,28 @@ export class Turn {
     };
     const text = layout.render(fields).text;
     return text.trim() === "" ? undefined : text;
+  }
+
+  /**
+   * The lead's block as it would be made now from the files as they stand, with its briefing's parts
+   * for `situations` (none: every situation's): its tools the session's list with their descriptions
+   * as they now read (§6.8), its own folder as the block the session opened with names it.
+   */
+  async #leadBlock(guidance: Guidance, definition: AgentDefinition, contract: TemplatePart | undefined, opening: Opening, situations?: readonly string[]): Promise<OpeningBlock> {
+    const registry = this.#registry;
+    const tools = registry?.hold(opening.tools).tools ?? [];
+    const own = await ownFolderOf(this.#env.files, this.scope, this.#lead, tools);
+    return openingOf({
+      guidance,
+      agent: this.#req.lead,
+      definition,
+      tools,
+      isTool: (name) => registry?.has(name) ?? false,
+      ...(situations !== undefined ? { situations } : {}),
+      skills: this.#settings.agents[this.#req.lead]?.skills,
+      ...(contract !== undefined ? { contract: { part: contract, form: opening.form } } : {}),
+      ...(own !== undefined ? { own } : {}),
+    });
   }
 
   /**
@@ -1188,14 +1205,60 @@ export class Turn {
     });
   }
 
-  /** Whether the lead keeps an activated lore entry whole in its window (series 1.2's plan, its section 6.2): `Window.keeps` of `lore:<id>`, so false also where its window found no place for the entry and it holds none of the prompt; undefined where its window holds no such entry otherwise, or it has none yet. */
+  /**
+   * Whether the lead keeps an activated lore entry whole in its window (series 1.2's plan, its
+   * section 6.2): `Window.keeps` of `lore:<id>`, so false also where its window found no place for
+   * the entry and it holds none of the prompt. An entry its window found no place for (the host gave
+   * no text the prompt carries, and its text as read is not in the prompt as it stands) is as the
+   * slice of the prompt that holds it is: false where the lead let that go. Undefined where its
+   * window holds no such entry otherwise, or it has none yet.
+   */
   #loreKept(id: string): boolean | undefined {
-    return this.#windows?.of(this.#lead)?.keeps(`lore:${id}`);
+    const window = this.#windows?.of(this.#lead);
+    if (window === undefined) return undefined;
+    const kept = window.keeps(`lore:${id}`);
+    if (kept !== undefined) return kept;
+    const around = this.#loreAround(id);
+    return around !== undefined && window.keeps(around) === false ? false : undefined;
   }
 
-  /** How a `prompt:` name is read for an agent of this turn: the lore as the lead keeps it, each size at the turn's ratio. */
+  /**
+   * The slice of the prompt, by its name in the lead's window, that holds an activated entry its
+   * window found no place for: the one in which the most of the entry's lines as read stand as they
+   * are, counted by their characters, where the prompt carries the rest of it worded otherwise. None
+   * where no line of it stands in any, or two slices hold as much.
+   */
+  #loreAround(id: string): string | undefined {
+    const prompt = this.#prompt;
+    const text = this.#loreRead.get(id);
+    if (prompt === undefined || text === undefined) return undefined;
+    const lines = text.split("\n").flatMap((line) => (line.trim() === "" ? [] : [line.trim()]));
+    let best: { name: string; chars: number } | undefined;
+    let tied = false;
+    for (const slice of prompt.slices) {
+      if (slice.marker === "") continue;
+      const held = prompt.text(slice);
+      const chars = lines.reduce((sum, line) => (held.includes(line) ? sum + line.length : sum), 0);
+      if (chars === 0 || (best !== undefined && chars < best.chars)) continue;
+      tied = best !== undefined && chars === best.chars;
+      if (!tied) best = { name: `prompt:${slice.marker}`, chars };
+    }
+    return tied ? undefined : best?.name;
+  }
+
+  /** The lead's note on an activated lore entry it let go: the note it let the entry go with, or the one on what it let go that holds it. None where it wrote none. */
+  #loreNote(id: string): string | undefined {
+    const window = this.#windows?.of(this.#lead);
+    if (window === undefined) return undefined;
+    const rows = new Map(window.ledger().rows.map((row) => [row.name, row] as const));
+    const own = rows.get(`lore:${id}`) ?? rows.get(this.#loreAround(id) ?? "");
+    if (own === undefined) return undefined;
+    return own.state === "let_go" ? own.note : own.within !== undefined ? rows.get(own.within)?.note : undefined;
+  }
+
+  /** How a `prompt:` name is read for an agent of this turn: the lore as the lead keeps it, with its note on what it let go, each size at the turn's ratio. */
   #reading(): Reading {
-    return { kept: (id) => this.#loreKept(id), sizes: this.#sizes() };
+    return { kept: (id) => this.#loreKept(id), note: (id) => this.#loreNote(id), sizes: this.#sizes() };
   }
 
   /** How much a part of a text holds, and the ratio a size is told at (`tools.partTokens`, `tokens.charsPerToken`). */

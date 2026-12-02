@@ -1,6 +1,7 @@
 // What the harness keeps of a session between its turns (§5.2, §10.2): each lead's opening block,
-// fixed when the session opened, with the tools it held and the snapshot of its stack that later
-// briefings are compared with; and what the user's rules remember, as each turn left it, so that a
+// as the session opened it or as it was last made afresh, with the tools it held and the snapshot of
+// its stack that each run's start compares with the files as they stand (a block a changed file was
+// made from is made afresh); and what the user's rules remember, as each turn left it, so that a
 // swipe starts from its parent's and not from the attempt it replaces (§6.3, §10.10). Both outlive
 // the process: the opening block is kept in the session file, where a turn that finds none in memory
 // (after a restart, or its session open again after a close) takes it back; the rules' memory is
@@ -19,9 +20,9 @@ import type { ReplyFormSetting } from "./settings";
 export interface Opening {
   /** Its text: the definition, the instruction stack, the reply contract, the tool guide and the list of skills. */
   text: string;
-  /** What each of its parts held (the stack's files, the reply contract as rendered, each tool guide and description), for the briefing's "changed since this block was made". */
+  /** What each of its parts held (the stack's files, the reply contract as rendered, each tool guide and description): a run's start whose files no longer hold the same makes the block afresh. */
   snapshot: StackSnapshot;
-  /** The list of skills it holds, as the skills part laid it out (§5.4); absent when it holds none. The briefing says when the list as it stands is another. */
+  /** The list of skills it holds, as the skills part laid it out (§5.4); absent when it holds none. A run's start that finds the list another makes the block afresh. */
   skills?: string;
   /** The tools its definition listed, and what it was given: the front of the cached prompt, fixed for the session (§6.8). */
   tools: string[];

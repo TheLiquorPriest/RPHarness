@@ -2,10 +2,11 @@
 // call was refused after two parts were written is offered to go on with; gone on with at another
 // effort, the lead holds its work, the draft its parts, the first write_reply makes a writer given the
 // draft as its own earlier text, and reply_release sends every part as one reply; the parts go by
-// `reply:<part>` in the lead's window again. Where a live reply had begun to go out and a draft stands
-// unsent, a turn gone on with under `shown: "keep"` goes on from the draft, the reply in hand, and says
-// so; a run that ends without sending it names it as its own. On a seat and with
-// `RPH_TEST_DURABLE=0` alike. Every text is invented.
+// `reply:<part>` in the lead's window again. Where a reply had begun to go out (a live writer's in a
+// streaming chat, the lead's own in a two-step chat that streams) and a draft stands unsent, a turn
+// gone on with under `shown: "keep"` goes on from what was shown: the sink is given only what follows
+// it, the draft is not sent over it, and the run names the draft as its own. With nothing shown, the
+// draft goes out whole. On a seat and with `RPH_TEST_DURABLE=0` alike. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";

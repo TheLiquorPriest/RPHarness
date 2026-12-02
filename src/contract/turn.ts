@@ -86,6 +86,12 @@ export interface TurnRequest {
   asked?: string[];
   /** What happened since the last turn. */
   since: SinceItem[];
+  /**
+   * Situations the host names for this turn beside its kind and what happened since (RPE names `group`, `request`, `prefill`,
+   * `no-premise`, `base-older`, `growth`). Each is a situation as the turn's kind and each since item's kind are: matched against
+   * the config's `stack.added`, an always-on rule's `turns:`, and a workflow's `situations:`.
+   */
+  situations?: string[];
   /** The preset's prefill: the start of the reply the chat application puts in front of it (§10.2 "A prefilled start"). */
   prefill?: string;
   /** The preset's sampling, applied exactly to a narrator's call (§10.2). */

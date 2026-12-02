@@ -342,6 +342,23 @@ export type TraceEvent =
   | { kind: "prompt_notices"; notices: PromptNotice[]; pictures?: { message: number; count: number }[] }
   /** An agent's `todo` list as it now stands (§6.8). */
   | { kind: "todo"; items: TodoItem[] }
+  /**
+   * A workflow (§ "A workflow, as a file"): one the agent chose with the `workflow` tool, and each phase of it the agent
+   * entered, which it marks itself (`by: "chosen"`); or one the briefing was handed whole for a situation of the turn
+   * (`by: "situation"`). Code runs no step of a workflow: this says what the agent chose and marked.
+   */
+  | {
+      kind: "workflow";
+      /** The workflow, by name. */
+      workflow: string;
+      /** The agent chose it with `workflow` (and, with `phase`, entered that phase); or the briefing was handed it for a situation. */
+      by: "chosen" | "situation";
+      phase?: string;
+      /** For `by: "situation"`: the situations of the turn that hold it. */
+      situations?: string[];
+      /** For a phase: the skills it gave whole. */
+      skills?: string[];
+    }
   /** A limit was reached (§10.11). */
   | { kind: "limit"; hit: LimitHit }
   /** The owner held the run (§14, C-19): this agent waits, before its call number `call`'s request, until the run is let go. */

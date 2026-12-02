@@ -8,6 +8,7 @@ import type { LoopToolResult } from "../../loop/types";
 import { answer, type ToolText, type Words } from "../kit";
 import type { PullSizes } from "../pull";
 import type { KeptSession } from "./sessions";
+import type { WorkflowDeps } from "./workflow";
 
 /** The prompt part that holds every line these tools answer with (`.prompts/base-tools.md`). */
 export const BASE_PART = "base-tools";
@@ -19,12 +20,14 @@ const NOTICES_PART = "tool-notices";
 export interface BaseToolsDeps {
   /** The host's ports they work over. */
   env: Pick<Environment, "chat" | "lore" | "searchers" | "stores" | "files" | "events" | "log">;
-  /** The guidance of the scope the tools serve: the answers' lines, the skills `skill_load` gives, and the definition of the agent that asks for one. */
-  guidance: Pick<Guidance, "part" | "skill" | "definition">;
+  /** The guidance of the scope the tools serve: the answers' lines, the skills `skill_load` gives, the workflows `workflow` gives, and the definition of the agent that asks for one. */
+  guidance: Pick<Guidance, "part" | "skill" | "definition" | "workflow" | "workflows">;
   /** How skills stand before a definition's agents as the user's settings say (`agents.<definition>.skills`); none where they say nothing. */
   skills(definition: string): SkillChoices | undefined;
   /** The skills a rule that fired has put before an agent, whole, in this run (`RuleRun.skillsGiven`); none: no rule puts any before it. */
   skillsGiven?(agent: AgentRef): readonly string[];
+  /** What `workflow` keeps of each agent's run, where it records each choice and phase, and what a briefing was handed; none: it keeps each run's choice for as long as these tools are, and records nothing. */
+  workflows?: WorkflowDeps;
   /** Each tool's file, by tool name. */
   texts: ReadonlyMap<string, ToolText>;
   /** Makes a gap check's id. */
@@ -48,7 +51,7 @@ export interface BaseToolsDeps {
 }
 
 /** A lines part's lines as the guidance has them; a line the file does not have is no words. */
-async function linesOf(guidance: Pick<Guidance, "part">, name: string): Promise<Words> {
+export async function linesOf(guidance: Pick<Guidance, "part">, name: string): Promise<Words> {
   const part = await guidance.part(name);
   const lines = part?.format === "lines" ? part : undefined;
   return (line, fields) => lines?.line(line, fields);

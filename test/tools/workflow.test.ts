@@ -1,0 +1,103 @@
+// The workflow tool (§ "A workflow, as a file"): an agent chooses a workflow by its name and marks
+// each phase as it enters it; a phase gives its skills whole, each once a run, and `skill_load` then
+// says the skill is before the agent; each choice and each phase is traced. A name not in force, a
+// phase the workflow does not list, and a phase before any workflow is chosen are answered with the
+// names there are, and nothing is traced. Everything here is invented.
+import { afterEach, expect, test } from "bun:test";
+import type { TraceEvent } from "../../src/contract";
+import { request, type Stage, stage, textOf } from "../harness/support";
+
+let open: Stage | undefined;
+afterEach(async () => {
+  await open?.close();
+  open = undefined;
+});
+
+const CHIEF = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [workflow, skill_load]\ngiven: [prompt:*, briefing]\n---\nFixture chief: you run the turn.\n";
+const TIDES_BODY = "Fixture body of fixture-tides: the spring tide runs high.";
+const TIDES = `---\nname: fixture-tides\ndescription: Fixture - load it when the tide matters.\n---\n${TIDES_BODY}\n`;
+const WATCH_BODY = "Fixture night watch: keep the lamp lit until dawn.";
+const WATCH = `---\nwhen: the lamp is kept through a night of weather\nphases:\n  trim: Trim the wick and fill the oil.\n  watch: { line: Watch the harbor until dawn., skills: [fixture-tides] }\n  log: { line: Write the night into the log., skills: [fixture-tides] }\n---\n${WATCH_BODY}\n`;
+const FILES = { ".agents/chief.md": CHIEF, ".skills/fixture-tides/SKILL.md": TIDES, ".workflows/night-watch.md": WATCH };
+const RELEASE = { pieces: [{ text: "<reply>The lamp burns on.</reply>" }] };
+
+/** The answer a call got, as the model read it in the request after it. */
+function answerTo(s: Stage, callId: string): { text: string; error: boolean } {
+  for (const req of s.model.requests) {
+    const found = req.messages.find((message) => message.role === "toolResult" && message.toolCallId === callId);
+    if (found !== undefined && found.role === "toolResult") return { text: textOf(found), error: found.isError };
+  }
+  return { text: "", error: false };
+}
+
+/** The workflow records of the trace, in order, without their kind. */
+function traced(s: Stage): Omit<Extract<TraceEvent, { kind: "workflow" }>, "kind">[] {
+  return s.trace.records.flatMap((record) => (record.event.kind === "workflow" ? [(({ kind: _, ...rest }) => rest)(record.event)] : []));
+}
+
+test("a lead chooses a workflow and enters its phases: the body and its phases, then each phase's line, a phase's skill given whole once and skill_load saying it is before the lead; each choice and phase traced", async () => {
+  const s = (open = await stage({
+    files: FILES,
+    answers: [
+      { pieces: [{ call: "workflow", args: { name: "night-watch" }, id: "w-1" }] },
+      { pieces: [{ call: "workflow", args: { phase: "watch" }, id: "w-2" }] },
+      { pieces: [{ call: "workflow", args: { phase: "log" }, id: "w-3" }] },
+      { pieces: [{ call: "skill_load", args: { name: "fixture-tides" }, id: "w-4" }] },
+      RELEASE,
+    ],
+  }));
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+
+  const loaded = answerTo(s, "w-1");
+  expect(loaded.error).toBe(false);
+  expect(loaded.text).toContain(WATCH_BODY);
+  expect(loaded.text).not.toContain("when:");
+  for (const line of ["Trim the wick and fill the oil.", "Watch the harbor until dawn.", "Write the night into the log."]) expect(loaded.text).toContain(line);
+  expect(loaded.text).not.toContain(TIDES_BODY);
+
+  const watch = answerTo(s, "w-2");
+  expect(watch.text).toContain("Watch the harbor until dawn.");
+  expect(watch.text.split(TIDES_BODY)).toHaveLength(2);
+  // The same skill named by a later phase stands before the lead already, and is not given again.
+  const log = answerTo(s, "w-3");
+  expect(log.text).toContain("Write the night into the log.");
+  expect(log.text).not.toContain(TIDES_BODY);
+  expect(answerTo(s, "w-4").text).not.toContain(TIDES_BODY);
+
+  expect(traced(s)).toEqual([{ workflow: "night-watch", by: "chosen" }, { workflow: "night-watch", by: "chosen", phase: "watch", skills: ["fixture-tides"] }, { workflow: "night-watch", by: "chosen", phase: "log" }]);
+});
+
+test("a name and a phase in one call choose the workflow and enter the phase; a workflow named again in the run is said to be before the lead, not given again", async () => {
+  const s = (open = await stage({
+    files: FILES,
+    answers: [{ pieces: [{ call: "workflow", args: { name: "night-watch", phase: "trim" }, id: "w-1" }] }, { pieces: [{ call: "workflow", args: { name: "night-watch" }, id: "w-2" }] }, RELEASE],
+  }));
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  const both = answerTo(s, "w-1").text;
+  expect(both).toContain(WATCH_BODY);
+  expect(both).toContain("Trim the wick and fill the oil.");
+  expect(answerTo(s, "w-2").text).not.toContain(WATCH_BODY);
+  expect(traced(s)).toEqual([{ workflow: "night-watch", by: "chosen" }, { workflow: "night-watch", by: "chosen", phase: "trim" }, { workflow: "night-watch", by: "chosen" }]);
+});
+
+test("a phase before any workflow is chosen, a name not in force and a phase the workflow does not list are answered with the names there are, and nothing is traced", async () => {
+  const s = (open = await stage({
+    files: FILES,
+    answers: [
+      { pieces: [{ call: "workflow", args: { phase: "watch" }, id: "w-1" }] },
+      { pieces: [{ call: "workflow", args: { name: "day-watch" }, id: "w-2" }] },
+      { pieces: [{ call: "workflow", args: { name: "night-watch", phase: "sleep" }, id: "w-3" }] },
+      RELEASE,
+    ],
+  }));
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  for (const id of ["w-1", "w-2"]) {
+    const said = answerTo(s, id);
+    expect(said.error).toBe(true);
+    expect(said.text).toContain("night-watch");
+  }
+  const phase = answerTo(s, "w-3");
+  expect(phase.error).toBe(true);
+  expect(phase.text).toContain("trim, watch, log");
+  expect(traced(s)).toEqual([]);
+});

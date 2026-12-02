@@ -48,6 +48,8 @@ import { DELEGATION_PART, GIVEN_PART, guidanceChange, guidanceChangedLine, leadO
 import { ABSENT_TOOLS, ownTexts, ownTools, unheldTools } from "./own";
 import type { AgentReach } from "../tools/search";
 import type { GuidesGiven } from "../tools/search/tools";
+import { type WorkflowEvent, WorkflowRuns } from "../tools/base/workflow";
+import { workflowsChangedText } from "./opening";
 import type { JobsWork } from "../jobs/tool";
 import type { External } from "../external";
 import { frontTexts, noticeLines, noticeWords, type PromptView, promptSlice, promptTurn, promptViews, type Reading, type SceneMap, type TurnPrompt, type ViewWrites, writeViews } from "../prompt";
@@ -298,6 +300,10 @@ export class Turn {
   /** The families whose guide a tool search gave each agent of the turn but the lead (the lead's are the session's, in its cache). */
   readonly #guides = new Map<string, Set<string>>();
   readonly #todos = new TodoLists();
+  /** What the workflow tool keeps of each agent's run in this turn: the workflow it chose, and the skills its phases gave. */
+  readonly #workflowRuns = new WorkflowRuns();
+  /** The workflows the lead's briefing was handed whole for a situation of the turn, by name. */
+  #workflowsHanded: string[] = [];
   /** Every agent's work in flight, with its runner, so a stop or the turn's time reaches each. */
   readonly #working = new Set<{ runner: AgentRunner; work: Work }>();
   /** What the host is being told, and what is being written for the turn, until it settles. */
@@ -1122,11 +1128,12 @@ export class Turn {
   async #briefing(guidance: Guidance, definition: AgentDefinition, contract: TemplatePart | undefined, layout: TemplatePart | undefined, opening: Opening, due: string[], places: Places): Promise<string | undefined> {
     if (layout === undefined) return undefined;
     const req = this.#req;
-    const situations = [...new Set([req.kind, ...req.since.map((item) => item.kind)])];
+    const situations = this.#situations();
     const block = await this.#leadBlock(guidance, definition, contract, opening, situations);
     // The briefing's own parts as the block lays them out: an instruction file without its header block.
     const added = joined(block.parts.flatMap((part) => (part.where === "briefing" && part.left === undefined && part.text !== undefined ? [part.text] : [])));
-    const changed = this.#guidanceChanged;
+    this.#handedWorkflows(block);
+    const changed = joined([this.#guidanceChanged, workflowsChangedText(opening.workflows, block.workflows, await guidance.part("notices"))]);
     const rulesDue = joined(due);
     const noticesText = this.#prompt === undefined ? [] : noticeLines(this.#prompt, await noticeWords(guidance));
     // The host's parts by name, and by the same name with "-" as "_", as a template names a field.
@@ -1164,6 +1171,23 @@ export class Turn {
     };
     const text = layout.render(fields).text;
     return text.trim() === "" ? undefined : text;
+  }
+
+  /**
+   * The turn's situations, each once: its kind, the kind of each item that happened since, and each
+   * the host names for it (`TurnRequest.situations`). They are matched against the config's
+   * `stack.added`, an always-on rule's `turns:` and a workflow's `situations:`.
+   */
+  #situations(): string[] {
+    const req = this.#req;
+    return [...new Set([req.kind, ...req.since.map((item) => item.kind), ...(req.situations ?? [])])];
+  }
+
+  /** Each workflow the lead's briefing is handed whole for a situation of the turn: kept for the workflow tool, which says it is before the lead already, and recorded on the lead's trace with the situations that hold it. */
+  #handedWorkflows(block: OpeningBlock): void {
+    const handed = block.parts.filter((part) => part.kind === "workflow" && part.where === "briefing" && part.left === undefined && part.text !== undefined);
+    this.#workflowsHanded = handed.map((part) => part.part.slice(part.part.indexOf("/") + 1));
+    for (const [at, part] of handed.entries()) this.#trace.event(this.#lead, undefined, { kind: "workflow", workflow: this.#workflowsHanded[at]!, by: "situation", ...(part.situations !== undefined ? { situations: [...part.situations] } : {}) });
   }
 
   /**
@@ -1383,6 +1407,11 @@ export class Turn {
       ...(this.#windows !== undefined ? { windows: this.#windows } : {}),
       loreKept: (id) => this.#loreKept(id),
       skillsGiven: (agent) => this.#rules?.skillsGiven(agent) ?? [],
+      workflows: {
+        runs: this.#workflowRuns,
+        traced: (agent: AgentRef, event: WorkflowEvent) => this.#trace.event(agent, this.#parents.get(agent.id), event),
+        handed: (agent: AgentRef) => (agent.id === this.#lead.id ? this.#workflowsHanded : []),
+      },
     });
   }
 

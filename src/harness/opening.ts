@@ -6,9 +6,10 @@
 // declaration carries in the cached front; the skills' index, for an agent that can call
 // `skill_load`, of the skills listed for it, then the whole text of each that is always before it
 // (its definition's `skills:` and the setting `agents.<definition>.skills` say how each stands);
-// what its definition's `opening:` names, as the host answered when the session opened;
-// and then what the briefing is handed, with the situations that add it. A pinned file is no part of
-// it: a run's start hands it, read whole then (R-174).
+// the workflows' index, for an agent whose fixed list holds `workflow`, of the workflows in force
+// that say when they fit; what its definition's `opening:` names, as the host answered when the
+// session opened; and then what the briefing is handed, with the situations that add it. A pinned
+// file is no part of it: a run's start hands it, read whole then (R-174).
 import { createHash } from "node:crypto";
 import type { Wanted } from "../agents/attachments";
 import { attach, type Given, joined } from "../agents/attachments";
@@ -20,6 +21,7 @@ import { changes, changesText, snapshot } from "../files/stack";
 import type { ReplyTags } from "../reply/tags";
 import { SKILLS_PART } from "../files/skills";
 import { SKILL_LOAD, skillsIndex } from "../tools/base/other";
+import { WORKFLOW, WORKFLOWS_PART, workflowsIndex } from "../tools/base/workflow";
 import { type HeldTool, type Registry, worded } from "../tools/registry";
 import { toolTextOf } from "../tools/kit";
 import { TOOL_USE } from "../tools/search";
@@ -104,6 +106,8 @@ export interface OpeningBlock {
   snapshot: StackSnapshot;
   /** The skills' index it holds; empty when it holds none. */
   skills: string;
+  /** The workflows' index it holds, for an agent whose fixed list holds `workflow`; empty when it holds none. */
+  workflows: string;
   /** The reply contract as it holds it (a lead's). */
   contract?: string;
 }
@@ -191,6 +195,10 @@ export async function openingOf(o: OpeningOf): Promise<OpeningBlock> {
   const skills = await skillsIndex(guidance, canLoadSkills(o.tools, definition?.outOfReach ?? []), (skill) => skillStanding(skill, definition?.skills, o.skills).mode);
   const skillsPart = skills === "" ? undefined : await guidance.part(SKILLS_PART);
   if (skillsPart !== undefined) parts.push(filePart("skills", `prompts/${SKILLS_PART}`, skillsPart.source, skills));
+  // The workflows that say when they fit, for an agent whose fixed list holds the tool that loads one: after the skills, as the session opens.
+  const workflows = o.tools.some((tool) => tool.name === WORKFLOW) ? await workflowsIndex(guidance) : "";
+  const workflowsPart = workflows === "" ? undefined : await guidance.part(WORKFLOWS_PART);
+  if (workflowsPart !== undefined) parts.push(filePart("workflows", `prompts/${WORKFLOWS_PART}`, workflowsPart.source, workflows));
   // What its definition's `opening:` names: given once, as the session opens (§8.2, R-163).
   for (const ref of definition?.opening ?? []) {
     const at = { kind: "given" as const, part: ref, path: definition?.source.path ?? "", level: definition?.source.level ?? "chat", where: "opening" as const };
@@ -208,20 +216,33 @@ export async function openingOf(o: OpeningOf): Promise<OpeningBlock> {
   }
   for (const entry of stack.entries) if (entry.where === "briefing") parts.push(partOf(entry, entry.text));
   const text = joined(parts.flatMap((part) => (part.where === "opening" && part.kind !== "description" && part.left === undefined && part.text !== undefined ? [part.text] : [])));
-  return { text, parts, stack, front, snapshot: snapshot(o.agent, front), skills, ...(contract !== undefined ? { contract } : {}) };
+  return { text, parts, stack, front, snapshot: snapshot(o.agent, front), skills, workflows, ...(contract !== undefined ? { contract } : {}) };
 }
 
 /**
  * What of a block made earlier no longer stands, given the same agent's block made now from the files
  * as they stand (§5.2, §10.2): each part changed, with its whole current text, or off, in the
  * `notices` part's `file_changed` and `file_off` lines; then, when the skills' index is another, its
- * `skills_changed` line and the index as it stands. Empty when all of it stands.
+ * `skills_changed` line and the index as it stands; then the same of the workflows' index. Empty when
+ * all of it stands.
  */
-export function changedText(made: { snapshot: StackSnapshot; skills?: string }, now: OpeningBlock, notices: PromptPart | undefined): string {
+export function changedText(made: { snapshot: StackSnapshot; skills?: string; workflows?: string }, now: OpeningBlock, notices: PromptPart | undefined): string {
   const files = changesText(changes(made.snapshot, now.front), notices);
-  if (now.skills === (made.skills ?? "")) return files;
+  const workflows = workflowsChangedText(made.workflows, now.workflows, notices);
+  if (now.skills === (made.skills ?? "")) return joined([files, workflows]);
   const line = notices?.format === "lines" ? notices.line("skills_changed", now.skills !== "" ? { listed: true } : {}) : undefined;
-  return joined([files, line ?? "", now.skills]);
+  return joined([files, line ?? "", now.skills, workflows]);
+}
+
+/**
+ * The workflows' index a block made earlier holds no longer standing, as a session's lead holds it
+ * still (`Opening.workflows`): the `notices` part's `workflows_changed` line, then the index as it
+ * stands now. Empty when the index made then is the index made now.
+ */
+export function workflowsChangedText(made: string | undefined, now: string, notices: PromptPart | undefined): string {
+  if (now === (made ?? "")) return "";
+  const line = notices?.format === "lines" ? notices.line("workflows_changed", now !== "" ? { listed: true } : {}) : undefined;
+  return joined([line ?? "", now]);
 }
 
 /** What a block made earlier is compared by: what each of its parts held, and the skills' index it held (none: it held none). Plain JSON, kept with what it was made for. */
@@ -316,7 +337,7 @@ export async function leadOpening(o: LeadOpeningOf): Promise<Opening | "no-tags"
   const [layout, delegation] = await Promise.all([guidance.as(definition.name).part(GIVEN_PART), guidance.as(definition.name).part(DELEGATION_PART)]);
   const items = await attach({ env, scope: o.scope, lines: lines(delegation), most: settings.perCall, moment: { task: "" }, slice: o.slice }, o.lead, definition.opening.map((ref) => ({ ref, from: "opening" as const })));
   if (items.missing.length > 0) env.log.warn("What the lead's definition gives as its session opens could not be found.", { agent: definition.name, missing: items.missing });
-  // The skills in the block stand as the session opened it, and the briefing says when the list no longer does. Its own folder is named where its host gives it one.
+  // The skills and the workflows in the block stand as the session opened it, and the briefing says when either list no longer does. Its own folder is named where its host gives it one.
   const own = await ownFolderOf(env.files, o.scope, o.lead, held);
   const block = await openingOf({ guidance, agent: definition.name, definition, tools: held, isTool: (name) => registry.has(name), skills: settings.agents[definition.name]?.skills, ...(contract !== undefined ? { contract: { part: contract, form } } : {}), items: { given: items, layout: template(layout) }, log: env.log, ...(own !== undefined ? { own } : {}) });
   // What `opening:` named that was found, as the block holds it: what the lead is handed of it.
@@ -325,6 +346,7 @@ export async function leadOpening(o: LeadOpeningOf): Promise<Opening | "no-tags"
     text: block.text,
     snapshot: block.snapshot,
     ...(block.skills !== "" ? { skills: block.skills } : {}),
+    ...(block.workflows !== "" ? { workflows: block.workflows } : {}),
     tools: [...definition.tools],
     given: [...definition.given],
     ...(opened.length > 0 ? { items: opened } : {}),

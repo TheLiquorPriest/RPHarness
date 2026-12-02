@@ -175,6 +175,7 @@ function everyKind(agent: AgentRef): { [K in TraceKind]: Extract<TraceEvent, { k
     approval_answered: { kind: "approval_answered", callId: "kit-call-2", tool: "kit_tally", lane: "engine", answer: { go: false, reason: "Not now." } },
     prompt_notices: { kind: "prompt_notices", notices: [{ kind: "gone", marker: "card" }] },
     todo: { kind: "todo", items: [{ text: "Answer Tamsin.", done: false }] },
+    workflow: { kind: "workflow", workflow: "kit-night-watch", by: "chosen", phase: "watch", skills: ["kit-tides"] },
     limit: { kind: "limit", hit: { limit: "calls", per: "turn", max: 40, value: 40 } },
     paused: { kind: "paused", call: 2 },
     resumed: { kind: "resumed", call: 2, ms: 4_000 },

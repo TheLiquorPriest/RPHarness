@@ -29,7 +29,7 @@ import { userMessage } from "../harness/prompt";
 import { type AgentOutcome, type AgentRunner, Budget, emptyUsage, leftFact, type LoopMaker, type LoopTool, type LoopToolResult, type ParentCall, type RunnerTexts, RunTrace, type Work } from "../loop";
 import type { ModelSource } from "../model/source";
 import { fileFind, fileRead, fileWrite, type OwnTool, Registry, todo, TodoLists, type ToolText, toolTextOf, type Words } from "../tools";
-import { BASE_TOOLS, baseTools } from "../tools/base";
+import { BASE_TOOLS, baseTools, WorkflowRuns } from "../tools/base";
 import { SEARCH_TOOLS, searchTools } from "../tools/search";
 import { WINDOW, windowTool } from "../tools/window";
 import { JOB_START, jobStart, type JobsWork } from "./tool";
@@ -393,7 +393,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     // A job's run follows no lead's window: every activated entry is read whole.
     promptTool({ prompt, guidance, texts: own, env, reading: { sizes } }),
     promptMapWrite({ prompt, guidance, texts: own, env, reading: { sizes }, signatureHead: settings.signatureHead }),
-    ...baseTools({ env, guidance, texts: own, skills: (definition) => settings.agents[definition]?.skills, skillsGiven: (agent) => rules.skillsGiven(agent), ids: () => core.ids(), gapHits: settings.gapHits, perCall: settings.perCall, sizes, ...(env.web !== undefined ? { web: env.web } : {}) }),
+    ...baseTools({ env, guidance, texts: own, skills: (definition) => settings.agents[definition]?.skills, skillsGiven: (agent) => rules.skillsGiven(agent), workflows: { runs: new WorkflowRuns(), traced: (agent, event) => trace.event(agent, undefined, event) }, ids: () => core.ids(), gapHits: settings.gapHits, perCall: settings.perCall, sizes, ...(env.web !== undefined ? { web: env.web } : {}) }),
     ...searchTools({
       reach: {
         of: async (agent) => {

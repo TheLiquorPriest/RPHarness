@@ -1,0 +1,4 @@
+# The shipped files of RPH's guidance that an update moves: a user's own copy of a file named under
+# `from` is offered carried to its new name under `to`, at his press. Paths are below the shipped
+# level. RPH lists here each shipped file it moves; it has moved none.
+moves: []

@@ -71,6 +71,14 @@ interface Live {
 /** What came of making a job: the job, as it stands once it had its chance at a place; the user's limit it would pass; why none may be made; or the answer that says why none could be made. */
 type Begun = { view: JobView } | { hit: LimitHit } | { refusal: JobRefusal } | JobHooked | LoopToolResult;
 
+/** What making a job is asked (`#begin`): a job's ask, the job it starts again and what becomes of it at a restart; and its id where it was made at the start's entry (the owner's own start). */
+type BeginAsk = Omit<JobAsk, "id" | "spend"> & { id?: string; repeats?: string; afterRestart?: "interrupted" };
+
+/** A user and a chat (none: his jobs of no chat) as one key. */
+function chatKey(user: string, chat: string | undefined): string {
+  return JSON.stringify([user, chat ?? null]);
+}
+
 function isObject(value: JsonValue | undefined): value is { [key: string]: JsonValue } {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -97,6 +105,13 @@ function added(had: JobLimits | undefined, more: JobLimits): JobLimits {
   return sum;
 }
 
+/** Why a job's first agent could not be made, as the refusal its start is given: its start larger than its model's window less the room kept for the answer, with both sizes (the team's answer carries them); else no definition or no model. */
+function unmade(result: LoopToolResult, agent: string): JobRefusal {
+  const large = isObject(result.details) ? result.details["tooLarge"] : undefined;
+  if (isObject(large) && typeof large["start"] === "number" && typeof large["room"] === "number") return { refused: "too-large", agent, start: large["start"], room: large["room"] };
+  return { refused: "agent", agent };
+}
+
 /** A kept job's start as a call again: its agent, brief, attachments, purpose and what it left out of its list, and the character its agent plays. */
 function startOf(view: JobView): DelegateCall {
   return { agent: view.agent, brief: view.brief, attach: view.attach ?? [], ...(view.for !== undefined ? { for: view.for } : {}), ...(view.leave !== undefined ? { leave: view.leave } : {}), ...(view.plays !== undefined ? { plays: view.plays } : {}) };
@@ -117,6 +132,12 @@ export class Jobs implements JobsApi, JobsWork {
   readonly #made = new Set<string>();
   /** The owner's switches over all of each user's jobs, as read from the store at his first call. */
   readonly #switches = new Map<string, JobSwitches>();
+  /**
+   * The owner's starts whose jobs are being built, by user and chat (`chatKey`): from a start's entry
+   * until its job's run is built, an agent's start in the same user and chat waits before building its
+   * own, so the first new job of no turn the host sees there is his (E3).
+   */
+  readonly #building = new Map<string, Set<Promise<Begun>>>();
 
   constructor(core: Omit<JobCore, "jobs">) {
     this.#core = core;
@@ -156,6 +177,8 @@ export class Jobs implements JobsApi, JobsWork {
       const { limits } = found;
       // A name of the starting turn's folder is kept by its whole path: the job runs in a session of its own, whose turn folder is another.
       const asked: DelegateCall = { ...found.asked, attach: await Promise.all(found.asked.attach.map((ref) => startedRef(this.#core.env.files, scope, ref))) };
+      // His own starts in this chat built first: no job of an agent's is built in the instant his is.
+      await this.#ownBuilt(scope.user, scope.chat);
       begun = await this.#begin({
         // A job started in a job of no chat is of no chat too (C-23); else of the caller's chat, tied to its turn.
         scope: scope.chat === undefined ? { user: scope.user, session: this.#core.ids() } : { user: scope.user, chat: scope.chat, session: this.#core.ids(), ...(scope.turn !== undefined ? { turn: scope.turn } : {}) },
@@ -328,7 +351,7 @@ export class Jobs implements JobsApi, JobsWork {
       ...(start.leave !== undefined && start.leave.length > 0 ? { leave: [...start.leave] } : {}),
       ...(start.plays !== undefined ? { plays: start.plays } : {}),
     };
-    const begun = await this.#begin({ scope: this.#ownScope(scope.user, "chat" in scope ? scope.chat : undefined), call, ...(start.limits !== undefined ? { limits: start.limits } : {}), ...(start.afterRestart !== undefined ? { afterRestart: start.afterRestart } : {}) });
+    const begun = await this.#ownStart(scope.user, "chat" in scope ? scope.chat : undefined, { call, ...(start.limits !== undefined ? { limits: start.limits } : {}), ...(start.afterRestart !== undefined ? { afterRestart: start.afterRestart } : {}) });
     return this.#started(begun, start.agent);
   }
 
@@ -342,7 +365,7 @@ export class Jobs implements JobsApi, JobsWork {
       if (hit.limit === "tokens") return { refused: "day-tokens", max: hit.max, value: hit.value };
       return { refused: "day-count", max: hit.max, value: hit.value, ...(hit.connection !== undefined ? { connection: hit.connection } : {}) };
     }
-    return { refused: "agent", agent };
+    return unmade(begun, agent);
   }
 
   async cancel(user: string, id: string): Promise<JobView | undefined> {
@@ -396,7 +419,7 @@ export class Jobs implements JobsApi, JobsWork {
     if (!AGAIN.includes(old.state)) return { refused: "state", id, state: old.state, applies: [...AGAIN] };
     // A tag check is started again as a check of the same connection, all its turns played afresh.
     if (old.check !== undefined) return this.tagCheck(user, old.check.connection);
-    const begun = await this.#begin({ scope: this.#ownScope(user, old.scope.chat), call: startOf(old), ...(old.limits !== undefined ? { limits: old.limits } : {}), repeats: id, ...(old.afterRestart !== undefined ? { afterRestart: old.afterRestart } : {}) });
+    const begun = await this.#ownStart(user, old.scope.chat, { call: startOf(old), ...(old.limits !== undefined ? { limits: old.limits } : {}), repeats: id, ...(old.afterRestart !== undefined ? { afterRestart: old.afterRestart } : {}) });
     return this.#started(begun, old.agent);
   }
 
@@ -490,7 +513,7 @@ export class Jobs implements JobsApi, JobsWork {
       );
     }
     if ("blocked" in prepared) return { refused: "hook", hook: prepared.blocked.hook, reason: prepared.blocked.reason };
-    if (!("run" in prepared)) return { refused: "agent", agent: view.agent };
+    if (!("run" in prepared)) return unmade(prepared, view.agent);
     const hit = prepared.day.reached(prepared.agent)[0];
     if (hit !== undefined) {
       await prepared.release();
@@ -624,19 +647,45 @@ export class Jobs implements JobsApi, JobsWork {
   }
 
   /**
+   * The owner's own start of a job (his press, tied to no turn): its scope, its session and its id are
+   * made now, at its entry, and carried into the job as it is built; until its run is built, an
+   * agent's start in his user and chat waits (`#ownBuilt`).
+   */
+  async #ownStart(user: string, chat: string | undefined, ask: Omit<BeginAsk, "scope" | "id">): Promise<Begun> {
+    const scope = this.#ownScope(user, chat);
+    const begun = this.#begin({ ...ask, scope, id: this.#core.ids() });
+    const key = chatKey(user, chat);
+    const building = this.#building.get(key) ?? new Set<Promise<Begun>>();
+    this.#building.set(key, building);
+    building.add(begun);
+    try {
+      return await begun;
+    } finally {
+      building.delete(begun);
+      if (building.size === 0 && this.#building.get(key) === building) this.#building.delete(key);
+    }
+  }
+
+  /** Settles once no start of the owner's in this user and chat is being built, however it ends. */
+  async #ownBuilt(user: string, chat: string | undefined): Promise<void> {
+    const key = chatKey(user, chat);
+    for (let building = this.#building.get(key); building !== undefined; building = this.#building.get(key)) await Promise.allSettled([...building]);
+  }
+
+  /**
    * Makes a job and counts it in the user's day: its view, the limit it would pass, or the answer that
    * says why none can be made. `over` is the budget of the job whose agent started it. No job is
    * started once the user's jobs have spent the day's tokens, and none such is counted among the
    * day's jobs. The user's job records older than `jobs.keepDays` are removed as a job starts.
    */
-  async #begin(ask: Omit<JobAsk, "id" | "spend"> & { repeats?: string; afterRestart?: "interrupted" }): Promise<Begun> {
+  async #begin(ask: BeginAsk): Promise<Begun> {
     const { scope, call, by, parent } = ask;
     const core = this.#core;
     // What a restart cut off of the user's is kept as interrupted first, so no job of this process is taken for one.
     await this.#recovery(scope.user);
     // Jobs switched off by the owner: none may start, by an agent or by him.
     if (this.#switchesOf(scope.user).off) return { refusal: { refused: "off" } };
-    const id = core.ids();
+    const id = ask.id ?? core.ids();
     const spend = await core.usage.spend(scope.user);
     const prepared = await prepareJob({ ...core, jobs: this }, { ...ask, id, spend });
     if (!("run" in prepared)) return prepared;

@@ -6,7 +6,7 @@
 // and the host's word that cuts it off; and a restart that finds a job interrupted.
 // Everything here is invented.
 import { afterEach, describe, expect, test } from "bun:test";
-import type { AgentRef, JobView, JsonValue, StorePort, TraceRecord } from "../../src/contract";
+import type { AgentRef, JobView, JsonValue, RunScope, StorePort, TraceRecord } from "../../src/contract";
 import { createHarness } from "../../src/index";
 import { type Answer, memoryJobs, type Reply, scriptedModel } from "../../src/testing/rig";
 import { CHARACTER, CHAT, gate, request, said, type Stage, stage, textOf, USER, WatchedSink } from "../harness/support";
@@ -334,6 +334,77 @@ describe("a job the player starts", () => {
     expect(brief).toStartWith("You are working on a job the player started.");
     expect(brief).toContain(BRIEF);
     expect(brief).not.toContain("working for the lead");
+  });
+
+  test("a start whose agent's start would not fit its model's window less the room kept for the answer is refused as too large, with both sizes", async () => {
+    // The scripted model's window is 64,000 tokens: past this reserve, one token of room is left.
+    const s = (open = await stage({ config: "compaction:\n  reserveTokens: 63999\n", files: { ".agents/keeper.md": KEEPER() }, answers: [] }));
+
+    const refused = await s.harness.jobs!.start(request("t1").scope, { agent: "keeper", brief: BRIEF });
+
+    expect(refused).toEqual({ refused: "too-large", agent: "keeper", start: expect.any(Number), room: 1 });
+    expect("start" in refused && refused.start > 1).toBe(true);
+    expect(s.model.requests).toHaveLength(0);
+  });
+
+  test("his start and an agent's job_start in the same chat in one instant: the agent's job is built only once his is, so the first new job the host's tools see there is his", async () => {
+    const s = (open = await stage({ files: { ".agents/keeper.md": KEEPER(), ".agents/starter.md": "---\nname: starter\ndescription: Fixture starter.\nmodel: default\ntools: [job_start]\n---\nFixture starter: you start counts.\n" }, answers: [] }));
+    const go = gate();
+    const route: Answer = (req) => {
+      const brief = req.messages.filter((message) => message.role === "user").map(textOf).join("\n");
+      if (!brief.includes("Start a count.")) return { pieces: [{ text: "Counted." }] };
+      if (req.messages.some((message) => message.role === "toolResult")) return { pieces: [{ text: "Started." }] };
+      return { pieces: [{ hold: go }, { call: "job_start", args: { agent: "keeper", brief: "The agent's count." }, id: "j-1" }] };
+    };
+    // The host's tools, as each session first asks for them: entered and answered, in order. The first new session after `armed` is held until `release`.
+    const seen: string[] = [];
+    const order: string[] = [];
+    let armed = false;
+    let held: string | undefined;
+    const release = gate();
+    const first = Promise.withResolvers<void>();
+    const second = Promise.withResolvers<void>();
+    const tools = {
+      ...s.env.tools,
+      all: async (scope: RunScope) => {
+        const fresh = !seen.includes(scope.session);
+        if (fresh) seen.push(scope.session);
+        if (fresh && armed) {
+          order.push(`enter ${scope.session}`);
+          if (held === undefined) {
+            held = scope.session;
+            first.resolve();
+            await release.opened;
+          } else second.resolve();
+          order.push(`answer ${scope.session}`);
+        }
+        return s.env.tools.all(scope);
+      },
+    };
+    const { harness } = userHarness(s, { "": scriptedModel(Array.from({ length: 6 }, () => route), { clock: s.clock }) }, { tools });
+    try {
+      await harness.jobs!.start(request("t1").scope, { agent: "starter", brief: "Start a count." });
+      await s.trace.seen((record) => record.event.kind === "call_started");
+      armed = true;
+      // His start is under way, held where the host first sees its session; then the agent's job_start comes.
+      const his = harness.jobs!.start(request("t1").scope, { agent: "keeper", brief: "His own count." });
+      await first.promise;
+      go.open();
+      await s.trace.seen((record) => record.event.kind === "tool_started" && record.event.tool === "job_start");
+      // A real, bounded wait: what is shown is that nothing happens (the agent's job is not built while his is held), and an absence sends no signal to await.
+      await Promise.race([second.promise, Bun.sleep(50)]);
+      release.open();
+      const view = jobOf(await his);
+      await s.trace.seen((record) => record.event.kind === "tool_ended" && record.event.callId === "j-1");
+
+      expect(held).toBe(view.scope.session);
+      const agents = seen.at(-1)!;
+      expect(agents).not.toBe(view.scope.session);
+      expect(order).toEqual([`enter ${view.scope.session}`, `answer ${view.scope.session}`, `enter ${agents}`, `answer ${agents}`]);
+    } finally {
+      release.open();
+      await harness.close();
+    }
   });
 });
 

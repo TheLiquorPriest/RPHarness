@@ -18,6 +18,7 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ThinkingContent } from "@earendil-works/pi-ai";
 import { attach, fieldsOf, Team, type TeamWork } from "../agents";
+import type { DelegateCall } from "../agents/tools";
 import type { Wanted } from "../agents/attachments";
 import type { AgentRef, Effort, Environment, HaltCause, JsonObject, JsonValue, KeptMessage, LimitHit, LoreEntry, ModelsApi, Places, Release, ReleaseForm, ReplyError, ReplySink, ResumeOptions, ResumeRefusal, RuleFiring, RuleThen, RunOutcome, SentItem, ToolCtx, TurnMore, TurnOutcome, TurnRequest, Usage, Writer } from "../contract";
 import { CACHE, type CacheDeps, cacheFiles, GUIDES_KEY, hostCached, keepCached, loreKey, PROMPT_MAP_KEY, readCached, standing } from "../sessions/cache";
@@ -36,7 +37,7 @@ import type { ReleaseCheck } from "../reply/release";
 import { SilentReply } from "../reply/silent";
 import { isPartName, type PartEdit, readDraft, ReplyDraft, WHOLE_PART } from "../reply/draft";
 import { SwitchedReply } from "../reply/switched";
-import { type HeldFile, MIB, type SessionBook, type SessionFile, type Unreadable } from "../sessions/book";
+import { type HeldFile, MIB, type SessionBook, type SessionFile, sessionScope, type Unreadable } from "../sessions/book";
 import { type CarriedInput, carriedFields, compactionAt, compactionMaterial, materialFields, pathTurns, recordsTokens } from "../sessions/carry";
 import { Compactor, type EarlierTurns, saveBeforeCompaction } from "../sessions/compact";
 import { entryOf } from "../sessions/runs";
@@ -78,6 +79,39 @@ export const RELEASED_FILE = "output/reply.md";
 const BRIEFING_FILE = "briefing.md";
 /** Where a lead with no seat keeps its thinking, a line for each of its messages, inside the turn's folder: what a run that goes on with the turn puts back. */
 const THINKING_FILE = "cache/thinking.jsonl";
+
+/** Where the sub-agents the lead starts by `delegate` are named, a line for each, inside the turn's folder: what a run that goes on with the turn makes one a break cut off again from. */
+const DELEGATED_FILE = "cache/delegated.jsonl";
+
+/** A sub-agent the lead started by `delegate`: the call's id and the call, its handle and its session. */
+interface Delegated {
+  callId: string;
+  call: DelegateCall;
+  id: string;
+  session: string;
+}
+
+/** The sub-agents the turn's folder names (`cache/delegated.jsonl`), by the call that started each, the newest line for a call; a line that is not one is passed over. */
+function delegatedOf(text: string): Map<string, Delegated> {
+  const byCall = new Map<string, Delegated>();
+  for (const line of text.split("\n")) {
+    if (line.trim() === "") continue;
+    let value: unknown;
+    try {
+      value = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (typeof value !== "object" || value === null || !("callId" in value) || !("call" in value) || !("id" in value) || !("session" in value)) continue;
+    const { callId, call, id, session } = value;
+    if (typeof callId !== "string" || typeof id !== "string" || typeof session !== "string" || typeof call !== "object" || call === null || !("agent" in call) || !("brief" in call) || typeof call.agent !== "string" || typeof call.brief !== "string") continue;
+    const attach = "attach" in call && Array.isArray(call.attach) ? call.attach.filter((name: unknown): name is string => typeof name === "string") : [];
+    // The call as the team wrote it: its other fields are read as they stand, the team having checked them as it was made.
+    const written = call as DelegateCall;
+    byCall.set(callId, { callId, call: { ...written, agent: call.agent, brief: call.brief, attach }, id, session });
+  }
+  return byCall;
+}
 
 /** `channel`, each message that ends whole shown to `ended` before it. */
 function endsWatched(channel: TextChannel, ended: (message: AssistantMessage) => void): TextChannel {
@@ -379,6 +413,8 @@ export class Turn {
   #inPlay = false;
   #front: string[] = [];
   #stopped = false;
+  /** Fires as the turn is stopped: what stops work the turn starts outside a tool call (a sub-agent made again as the run goes on). */
+  readonly #halt = new AbortController();
   #timer: unknown;
   /** The turn's own time ran out, at this limit: nothing of the turn starts after it (§10.11). */
   #timeUp: LimitHit | undefined;
@@ -477,6 +513,7 @@ export class Turn {
   /** Stops every agent of the turn where it stands (the signal, or the turn left the path), and nothing more of it starts. */
   stop(): void {
     this.#stopped = true;
+    this.#halt.abort();
     for (const { work } of this.#working) work.stop();
   }
 
@@ -689,6 +726,10 @@ export class Turn {
       progress: (name, fields, about) => this.#say(name, about === undefined ? fields : { ...fields, ...this.#named(about) }),
       keep: (agent, kind) => this.#keeper(agent, kind).keep,
       session: (agent, kind, by) => this.#agentRuns().session(agent, kind, by),
+      // Each sub-agent the lead starts by `delegate`, kept in the turn's folder by the call that started it: a run that goes on with the turn makes one a stop cut off again.
+      delegated: (parent, started) => {
+        if (parent.agent === this.#lead.id && places.turn !== undefined) this.#tell(env.files.write(scope, `${places.turn}${DELEGATED_FILE}`, { op: "append", text: `${JSON.stringify({ callId: parent.call, ...started })}\n` }, "harness"));
+      },
       compacted: (agent, summary, facts) => this.#agentRuns().compacted(agent, summary, facts),
       compaction: () => this.#settings.compaction,
       atRunEnd: (agent, parent) => hooks.atRunEnd(scope, { agent, ...(parent !== undefined ? { parent } : {}) }),
@@ -1215,8 +1256,13 @@ export class Turn {
     }
     // A call under way when the run was stopped has no answer in the conversation: it is answered as cut off.
     kept = answerUnanswered(kept);
-    const cutOff = holdsCutOff(kept, unfinished);
     const changed = options.connection !== undefined || options.model !== undefined || options.effort !== undefined ? { connection: d.connection, ...(options.model !== undefined ? { model: options.model } : {}), ...(options.effort !== undefined ? { effort: options.effort } : {}) } : undefined;
+    // A sub-agent the lead had started by `delegate` and the break cut off goes on too, under its handle, from its own work.
+    const going = await this.#cutDelegates(kept, unfinished);
+    this.#trace.event(this.#lead, undefined, { kind: "resumed", run: "turn", agents: [this.#lead.id, ...going.map(({ started }) => started.id)], after: run.cause, ...(changed !== undefined ? { changed } : {}), ...(back !== undefined ? { back } : {}), ...(lossy ? { whole: false as const } : {}) });
+    this.#say("resuming", changed !== undefined ? { changed: { connection: d.connection } } : {});
+    kept = await this.#delegatesGoOn(kept, going, unfinished);
+    const cutOff = holdsCutOff(kept, unfinished);
     // The reply the player was shown before the run ended, where the host adds to the message that holds it: the lead goes on from the break, as after a call that broke off;
     // but where the turn's reply draft stands unsent in its folder, the draft is the reply in hand, and the lead goes on from it.
     const shown = run.halted?.shown ?? "";
@@ -1231,19 +1277,56 @@ export class Turn {
       ...(from === "draft" ? { draft: { parts: draft.map((part) => ({ part })) } } : {}),
     });
     const now = this.#c.env.clock.now();
-    const going: AgentMessage[] = line !== undefined && line.trim() !== "" ? [userMessage(line.trimEnd(), now)] : [];
+    const after: AgentMessage[] = line !== undefined && line.trim() !== "" ? [userMessage(line.trimEnd(), now)] : [];
     if (from === "shown" && d.channel.goOn !== undefined) {
       d.channel.goOn(shown);
       const goOn = this.#texts.continueAfterBreak?.({ shown: d.channel.tail(), ...d.channel.marks }) ?? "";
-      if (goOn !== "") going.push(userMessage(goOn, now));
+      if (goOn !== "") after.push(userMessage(goOn, now));
     }
-    this.#trace.event(this.#lead, undefined, { kind: "resumed", run: "turn", agents: [this.#lead.id], after: run.cause, ...(changed !== undefined ? { changed } : {}), ...(back !== undefined ? { back } : {}), ...(lossy ? { whole: false as const } : {}) });
-    this.#say("resuming", changed !== undefined ? { changed: { connection: d.connection } } : {});
     this.#resumed = { after: run.cause, ...(back !== undefined ? { back } : {}), ...(from !== undefined ? { from } : {}) };
     // On the seat the work begins afresh from what the conversation holds, cut where the run went back, its messages known by their places there, so nothing of it is copied; off it, the session file's work goes in as the run's first messages.
-    if (whole && onSeat !== undefined) return { loop: await onSeat.seat.loop(onSeat.conversation, { fresh: true, view: kept }), messages: going };
+    if (whole && onSeat !== undefined) return { loop: await onSeat.seat.loop(onSeat.conversation, { fresh: true, view: kept }), messages: after };
     const loop = onSeat !== undefined ? await onSeat.seat.loop(onSeat.conversation, { fresh: true }) : undefined;
-    return { ...(loop !== undefined ? { loop } : {}), messages: [...kept, ...going] };
+    return { ...(loop !== undefined ? { loop } : {}), messages: [...kept, ...after] };
+  }
+
+  /**
+   * The lead's `delegate` calls in `work` a break cut off whose sub-agent the turn's folder names
+   * (`cache/delegated.jsonl`, the newest line for a call): where each stands in the work, and what
+   * started it.
+   */
+  async #cutDelegates(work: readonly AgentMessage[], unfinished: (tool: string) => string | undefined): Promise<{ at: number; started: Delegated }[]> {
+    const turn = this.#places?.turn;
+    const cut = work.flatMap((message, at) => (message.role === "toolResult" && message.toolName === "delegate" && holdsCutOff([message], unfinished) ? [{ at, callId: message.toolCallId }] : []));
+    if (cut.length === 0 || turn === undefined || this.#team === undefined) return [];
+    const read = await this.#c.env.files.read(this.scope, `${turn}${DELEGATED_FILE}`).catch(() => undefined);
+    if (read?.status !== "read") return [];
+    const byCall = delegatedOf(read.text);
+    return cut.flatMap(({ at, callId }) => {
+      const started = byCall.get(callId);
+      return started === undefined ? [] : [{ at, started }];
+    });
+  }
+
+  /**
+   * Each sub-agent of `going` made again under its handle, in its session, from its own work as its
+   * session's file kept it (`Team.goOn`), all at once; the work with each one's answer, once it ends,
+   * in place of its call's cut-off answer. One that cannot be made again leaves its call cut off.
+   */
+  async #delegatesGoOn(work: readonly AgentMessage[], going: readonly { at: number; started: Delegated }[], unfinished: (tool: string) => string | undefined): Promise<AgentMessage[]> {
+    const team = this.#team;
+    const out = [...work];
+    if (team === undefined) return out;
+    await Promise.all(
+      going.map(async ({ at, started }) => {
+        const parent = { agent: this.#lead.id, run: this.run, call: started.callId };
+        const answer = await team.goOn(started.call, started, this.#lead, parent, this.#halt.signal, (model) => this.#c.book.with(sessionScope(this.scope, started.session), (file) => keptWork(file.log, this.scope.turn, model, unfinished)));
+        if (answer === undefined) return;
+        const content = [...answer.content.flatMap((part) => (part.type === "text" ? [{ type: "text" as const, text: part.text }] : [])), ...(answer.reports ?? []).map((text) => ({ type: "text" as const, text }))];
+        out[at] = { role: "toolResult", toolCallId: started.callId, toolName: "delegate", content, isError: answer.error === true, timestamp: this.#c.env.clock.now() };
+      }),
+    );
+    return out;
   }
 
   /** The texts the runners of an agent of `definition` send a model, as it words them. */

@@ -211,6 +211,46 @@ test("the same run gone on with under drop (the default) writes its reply whole 
   expect(lastText(s.model.requests[1]!.messages)).toStartWith("Your work on this turn was cut off");
 });
 
+const WARDEN = "---\nname: warden\ndescription: Fixture keeper of the hall.\nmodel: default\ntools: [delegate]\n---\nFixture warden: you send a scout, then answer between <reply> and </reply>.\n";
+const SCOUT = "---\nname: scout\ndescription: Fixture scout of the hall.\nmodel: default\ntools: [world_query]\n---\nFixture scout: you look, then say what you found.\n";
+const SCOUT_BRIEF = "Fixture brief: find the hall.";
+
+test("a turn stopped while its sub-agent worked goes on with that sub-agent made again under its handle, from its own work, and the lead's call answered as it ends", async () => {
+  const held = gate();
+  let scoutAsked = 0;
+  const route: Answer = async (req) => {
+    if (req.messages.some((message) => message.role === "user" && textOf(message).includes(SCOUT_BRIEF))) {
+      scoutAsked += 1;
+      if (scoutAsked === 1) return { pieces: [{ call: "world_query", args: {}, id: "q-1" }] };
+      if (scoutAsked === 2 && !held.isOpen) await held.opened;
+      return { pieces: [{ text: "The hall is north, past the stair." }] };
+    }
+    if (req.messages.some((message) => message.role === "toolResult" && message.toolName === "delegate")) return REPLY;
+    return { pieces: [{ call: "delegate", args: { agent: "scout", brief: SCOUT_BRIEF }, id: "d-1" }] };
+  };
+  const s = await stage({ config: CONFIG, tools: counted().tools, files: { ".agents/warden.md": WARDEN, ".agents/scout.md": SCOUT }, answers: Array.from({ length: 8 }, () => route) });
+  const stop = new AbortController();
+  const turn = s.turn(request("t1", { lead: "warden" }), new WatchedSink(s.clock), stop.signal);
+  await s.trace.seen(() => s.trace.of("call_started").filter((record) => record.agent?.definition === "scout").length === 2);
+  stop.abort();
+  expect((await turn).outcome.status).toBe("stopped");
+  held.open();
+  const before = s.model.requests.length;
+
+  const { outcome } = await s.turn(request("t1", { lead: "warden", resume: {} }));
+
+  expect(outcome).toMatchObject({ status: "released", reply: "The hall is dark.", resumed: { after: "stopped" } });
+  // The scout went on from its own work: what its call found was in its request, and it was not asked to look again.
+  const scout = s.model.requests[before]!.messages;
+  expect(scout.some((message) => message.role === "toolResult" && textOf(message) === "The hall is north.")).toBe(true);
+  expect(s.trace.of("agent_started").filter((record) => record.agent?.id === "scout-1").map((record) => record.event.resumed)).toEqual([undefined, true]);
+  expect(s.trace.of("resumed").find((record) => "run" in record.event)?.event).toMatchObject({ agents: [expect.any(String), "scout-1"] });
+  // The lead's call went on where it stood: its answer is the scout's, and it is not told of a call cut off.
+  const lead = s.model.requests[before + 1]!.messages;
+  expect(lead.find((message) => message.role === "toolResult" && message.toolName === "delegate")?.content).toEqual([expect.objectContaining({ text: expect.stringContaining("The hall is north, past the stair.") })]);
+  expect(lastText(lead)).not.toContain("answered as cut off");
+});
+
 const BOSS = "---\nname: boss\ndescription: Fixture keeper of the lighthouse's log.\nmodel: default\ntools: [task]\n---\nFixture boss: you split the log among pieces, then answer between <reply> and </reply>.\n";
 const BATCHES = ["the north lamp", "the south lamp", "the fog bell"];
 

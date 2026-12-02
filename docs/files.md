@@ -156,7 +156,10 @@ wait ends. Each piece's answer is kept as it ends, until its call is answered: o
 or, for a turn with no seat, in `cache/batches.json` of the turn's folder, so that a run that goes on
 with a stopped turn answers again only the pieces that had not ended. A lead with no seat also keeps
 its thinking there, a line for each of its messages in `cache/thinking.jsonl`, which that run puts
-back.
+back. Each sub-agent the lead starts by `delegate` is named in `cache/delegated.jsonl` (the call, its
+handle and its session): a run that goes on with a turn a break cut off while one worked makes it
+again under its handle, from its own work as its session's file kept it, and the lead's call is
+answered as it ends, with nothing cut off.
 
 Work over a list (entries to index, a stretch of history to read, a backlog) is one `task` call: each
 piece is one batch, its brief naming that batch alone, with the brief every batch shares in `shared`

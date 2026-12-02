@@ -121,6 +121,16 @@ describe("tool_search {guide}", () => {
     for (const result of [first, again]) expect([textOf(result), result.error, result.details]).toEqual([said ?? "", undefined, { guide: "weather_set", given: "guide" }]);
   });
 
+  test("RPH's own guide files are shipped and given by their tool's name", async () => {
+    const named = (name: string, family: string) => ({ name, family, description: "A stand-in.", parameters: { type: "object", properties: {} }, run: async () => ({ content: [] }) });
+    const tools = [named("delegate", "agents"), named("prompt", "prompt"), named("lore_read", "lore"), named("file_write", "files")];
+    const search = toolSearch(b.deps(standIn(tools, { fixed: [TOOL_SEARCH, TOOL_USE, ...tools.map((tool) => tool.name)] })));
+    for (const [name, words] of [["delegate", "chat:history[#120..#179]"], ["prompt", "history[#120..#130]"], ["lore_read", "the short line the lore's index keeps for it"], ["file_write", "the notes folder, and this turn's own folders"]] as const) {
+      const result = await search.run({ guide: name }, ctxOf());
+      expect([textOf(result).includes(words), result.details]).toEqual([true, { guide: name, given: "guide" }]);
+    }
+  });
+
   test("a family's guide is given whole by the family's name", async () => {
     const result = await guide({ guide: "time" });
     expect([textOf(result), result.error, result.details]).toEqual([(await lines()).line("guide", { family: "time", guide: "Each time tool names a region by its id." }) ?? "", undefined, { guide: "time", given: "family" }]);

@@ -9,6 +9,7 @@
 import type { DefinitionSkill, JsonObject, JsonValue, Scope } from "../contract";
 import { loadGuidance } from "../files";
 import { skillStanding } from "../files/definitions";
+import { WORKFLOW } from "../tools/base/workflow";
 import { type LevelConfig, readSettings, type SettingsHost, settingLevels } from "./settings";
 
 function isMapping(value: JsonValue | undefined): value is JsonObject {
@@ -31,9 +32,6 @@ function decidingLevel(levels: readonly LevelConfig[], definition: string, entry
   }
   return undefined;
 }
-
-/** The tool an agent chooses a workflow and enters its phases with: a definition whose fixed list holds it is given a phase's skills. */
-const WORKFLOW_TOOL = "workflow";
 
 /** Each definition in force by each skill in force at a scope: how the skill stands before its agents, what says so, the rules that name it for it, and the phases that give it. */
 export async function definitionSkills(host: SettingsHost, scope: Scope): Promise<DefinitionSkill[]> {
@@ -62,7 +60,7 @@ export async function definitionSkills(host: SettingsHost, scope: Scope): Promis
         mode: standing.mode,
         from,
         rules: own.filter((rule) => rule.skills?.includes(skill.name) === true).map((rule) => ({ name: rule.name, path: rule.path, level: rule.level, trigger: rule.trigger ?? "always" })),
-        phases: !definition.tools.includes(WORKFLOW_TOOL)
+        phases: !definition.tools.includes(WORKFLOW)
           ? []
           : workflows.flatMap((workflow) => workflow.phases.flatMap((phase) => (phase.skills?.includes(skill.name) === true ? [{ workflow: workflow.name, phase: phase.name, path: workflow.source.path, level: workflow.source.level }] : []))),
       });

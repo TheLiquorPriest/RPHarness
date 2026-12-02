@@ -82,6 +82,8 @@ export interface OwnToolsDeps {
   keptSessions?: NonNullable<BaseToolsDeps["keptSessions"]>;
   /** The skills a rule that fired has put before an agent in this run, whole, which `skill_load` does not give again; none: no rule puts any. */
   skillsGiven?: NonNullable<BaseToolsDeps["skillsGiven"]>;
+  /** What the workflow tool keeps of each agent's run, where it records each choice and phase, and what a briefing was handed; none: it keeps each run's choice itself and records nothing. */
+  workflows?: NonNullable<BaseToolsDeps["workflows"]>;
 }
 
 export function ownTools(d: OwnToolsDeps): OwnTool[] {
@@ -106,7 +108,7 @@ export function ownTools(d: OwnToolsDeps): OwnTool[] {
     agentDrop(d.team, texts.get("agent_drop")),
     jobStart(d.jobs, texts.get(JOB_START), settings.jobs.perRun, d.team),
     ...jobTools(d.jobs, texts, settings.perCall),
-    ...baseTools({ env, guidance, texts, skills: (definition) => settings.agents[definition]?.skills, ids: () => d.ids(), gapHits: settings.gapHits, perCall: settings.perCall, sizes, ...(env.web !== undefined ? { web: env.web } : {}), ...(d.keepLore !== undefined ? { keepLore: d.keepLore } : {}), ...(d.keptSessions !== undefined ? { keptSessions: d.keptSessions } : {}), ...(d.skillsGiven !== undefined ? { skillsGiven: d.skillsGiven } : {}) }),
+    ...baseTools({ env, guidance, texts, skills: (definition) => settings.agents[definition]?.skills, ids: () => d.ids(), gapHits: settings.gapHits, perCall: settings.perCall, sizes, ...(env.web !== undefined ? { web: env.web } : {}), ...(d.keepLore !== undefined ? { keepLore: d.keepLore } : {}), ...(d.keptSessions !== undefined ? { keptSessions: d.keptSessions } : {}), ...(d.skillsGiven !== undefined ? { skillsGiven: d.skillsGiven } : {}), ...(d.workflows !== undefined ? { workflows: d.workflows } : {}) }),
     promptTool({ prompt: () => d.prompt(), guidance, texts, env, reading }),
     promptMapWrite({ prompt: () => d.prompt(), guidance, texts, env, reading, signatureHead: settings.signatureHead, ...(d.sceneMap !== undefined ? { sceneMap: d.sceneMap } : {}) }),
     ...searchTools({

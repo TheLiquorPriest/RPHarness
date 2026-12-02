@@ -269,3 +269,30 @@ test("the writer write_reply starts is handed whole a file pinned for it and a f
     ["file:persistent-workspace/plan.md", "pin"],
   ]);
 });
+
+const NIGHT = (when: string) => `---\nwhen: ${when}\nphases:\n  trim: Trim the wick.\n  watch: Watch the harbor.\n---\nFixture night watch.\n`;
+
+test("the workflows' index is in the opening of an agent whose fixed list holds workflow and of no other; changed during a session, the lead's opening holds still and its briefing says so with the index as it stands", async () => {
+  const holder = CHIEF().replace("tools: [file_read, delegate, skill_load]", "tools: [file_read, delegate, skill_load, workflow]");
+  const s = (open = await stage({ files: { ...TREE, ".agents/chief.md": holder, ".workflows/night-watch.md": NIGHT("the lamp is kept through a storm"), ".workflows/quiet.md": "---\nsituations: [swipe]\n---\nFixture quiet.\n" }, answers: [RELEASE, RELEASE] }));
+  const scope = request("t1").scope;
+  const [chief, keeper] = await Promise.all([s.harness.definitions.stack(scope, "chief"), s.harness.definitions.stack(scope, "keeper")]);
+  const index = chief.find((part) => part.kind === "workflows");
+  expect(index).toMatchObject({ part: "prompts/workflows", where: "opening" });
+  expect(index?.text).toContain("night-watch: the lamp is kept through a storm");
+  expect(index?.text).toContain("trim, watch");
+  // A workflow with no `when:` is not listed.
+  expect(index?.text).not.toContain("quiet");
+  expect(keeper.some((part) => part.kind === "workflows")).toBe(false);
+
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  await Bun.write(join(s.dir, "files", ".workflows/night-watch.md"), NIGHT("the lamp is kept through a calm"));
+  expect((await s.turn(request("t2", { lead: "chief", parent: "t1" }))).outcome.status).toBe("released");
+  const [first, second] = s.model.requests.map((call) => call.messages.map((message) => textOf(message)));
+  expect(first![0]).toContain("the lamp is kept through a storm");
+  expect(second![0]).toBe(first![0]!);
+  const briefing = second!.find((text) => text.startsWith("# Briefing for this turn"))!;
+  expect(briefing).toContain("The list of workflows in the opening block no longer stands.");
+  expect(briefing).toContain("night-watch: the lamp is kept through a calm");
+  expect(first!.find((text) => text.startsWith("# Briefing for this turn"))).not.toContain("list of workflows");
+});

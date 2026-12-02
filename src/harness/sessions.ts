@@ -24,6 +24,12 @@ export interface Opening {
   snapshot: StackSnapshot;
   /** The list of skills it holds, as the skills part laid it out (§5.4); absent when it holds none. A run's start that finds the list another makes the block afresh. */
   skills?: string;
+  /**
+   * The workflows' index it holds, as the workflows part laid it out, for a lead whose fixed list holds `workflow`; absent when it
+   * holds none. It holds still for the session: a briefing that finds the index another says so (`workflows_changed`) and gives
+   * the index as it stands, and the block is not made afresh for it.
+   */
+  workflows?: string;
   /** The tools its definition listed, and what it was given: the front of the cached prompt, fixed for the session (§6.8). */
   tools: string[];
   given: string[];

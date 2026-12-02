@@ -155,6 +155,10 @@ it answered (`fork_here`, `fork_elsewhere`), and its brief; the provider's cache
 caller's session, and it keeps a session and a file of its own.
 The answer is a receipt for each piece: what it used, the lines of `cache/task/<call>.md` that hold
 its whole answer, and its answer cut to `tools.taskReceiptTokens` (the lines of `.prompts/delegation.md`).
+An agent's answer to `delegate` or `agent_message` longer than `tools.answerReceiptTokens` comes back
+the same way: a receipt (`.prompts/delegation.md`'s `receipt` line) with the start of the answer, and
+the whole in `cache/answers/<call>.md` of the turn's folder (the session's, for a run with no turn).
+Where the caller cannot read that file, or the setting is `~`, the answer comes whole.
 While an agent waits for the agents it started, by `task`, `delegate` or `agent_message`, its place
 among the agents at once (`limits.turn.agentsAtOnce`) is another's; it takes one again, in line, as the
 wait ends. Each piece's answer is kept as it ends, until its call is answered: on the session's seat,
@@ -303,9 +307,9 @@ one of five ways:
 - `when`: it is not listed, `skill_load` gives it by its name, and a rule that names it puts it before
   the agent.
 
-A skill whose whole text already stands before the agent, `always` for it or put there by a rule that
-fired for it in this turn, is not given again: `skill_load` answers with `tool-notices.md`'s
-`skill_before` line.
+A skill whose whole text already stands before the agent, `always` for it, put there by a rule that
+fired for it in this turn, or given by a workflow's phase it entered ([Workflows](#workflows-workflowsnamemd)),
+is not given again: `skill_load` answers with `tool-notices.md`'s `skill_before` line.
 
 What says how it stands, the first that names it: the setting `agents.<definition>.skills`'s entry
 for it ([settings](settings.md)), the definition's `skills:` entry for it, the setting's `"*"`, the
@@ -333,17 +337,43 @@ The instructions.
 ```
 
 - `when`: one line on when it fits. A workflow with it is listed in the index of workflows of an
-  agent that can load one.
+  agent whose fixed list holds `workflow`.
 - `phases`: its phases in order, each a name (lower-case words joined by `-`) and one line, or the line
   and the skills entering the phase gives whole.
 - `situations`: the situations that hand it to the briefing of an agent given `briefing`, whole: the
   turn's kind (`new`, `swipe`, `regenerate`, `continue`, `impersonate`), the kind of each thing that
-  happened since (`edit`, `delete`, …), and each the host names for the turn. With one of them at
-  hand it comes after the files `stack.added` adds and before the rules whose `turns:` name one.
+  happened since (`edit`, `delete`, …), and each the host names for the turn in the request's
+  `situations` (RPE names `group`, `request`, `prefill`, `no-premise`, `base-older`, `growth`). With
+  one of them at hand it comes after the files `stack.added` adds and before the rules whose `turns:`
+  name one; `stack.added` and a rule's `turns:` are matched against the same situations.
 
 A file may have both `when` and `situations`. The nearest file of a name is in force;
 `stack.off: [workflows/<name>]` switches one off, and a rule's `needs:` may name `workflows/<name>`. A
 malformed `when`, `situations` or phase is a problem at its line, and is left out.
+
+**The index.** An agent whose fixed list (`tools:`) holds `workflow` is given, after the skills in its
+opening, each workflow in force that has `when`, by name, with that line and its phases' names, laid
+out by `.prompts/workflows.md` (`workflows`, each with `name`, `when`, `phases`, the names joined, and
+`steps`, each phase with `name`, `line` and `skills`). A lead's session holds the index as it opened,
+as it holds the skills: when the workflows in force change, its opening is not made afresh for it, and
+each briefing says so under the files changed (`.prompts/notices.md`'s `workflows_changed`) with the
+index as it stands. A sub-agent whose run goes on past an edit is told the same.
+
+**The tool.** `workflow {"name": "<workflow>"}` gives the workflow's body and its phases, each with its
+line (the lines of `.prompts/workflow.md`), and makes it the one the agent follows for the rest of its
+run; a workflow its run was given already, or its briefing was handed for a situation, is said to be
+before it. `workflow {"phase": "<phase>"}` marks the phase the agent enters, of the workflow it chose
+(or of `name` in the same call): the answer gives the phase's line and the whole text of each skill the
+phase names that is not before the agent already (`always` for it, put there by a rule this run, or
+given by an earlier phase), laid out by `.prompts/skills.md`'s `loaded` block whatever mode the skill
+has for it, as a rule's `skills:` gives them; `skill_load` then does not give it again. A name not in
+force, or a phase the workflow does not list, is answered with the names there are, and nothing is
+recorded. The tool is one of RPH's base tools, in a turn's, a job's and the Files page's lists; an
+agent holds it where its definition lists it, or reaches it by `tool_use` (family `workflow`).
+
+**The trace.** A `workflow` record says each choice and each phase entered (`by: chosen`, a phase with
+the skills it gave), on the record of the agent that made it, and each workflow a briefing was handed
+(`by: situation`, with the situations that hold it).
 
 ## Rules (`<rules>/<name>.md`)
 
@@ -407,6 +437,12 @@ these: the reply contract (`reply-contract.md`, whose header names the reply's t
 the judging model's prompt, the compaction prompt, the tools' answers (`tool-notices.md`) and the rest
 of `guidance/.prompts/`. Each tool RPH offers is described by `.tools/<tool>.md`, and a family's guide
 by `.tools/<family>.md`, handed over once a session when a search finds the family.
+
+A tool's description says what any call of it needs. What it leaves out (each argument in full, each
+operation, worked calls) may stand in a guide of its own, `.tools/<tool>.guide.md`, which no agent is
+handed until it asks: `tool_search {"guide": "<tool>"}` gives it whole (for a tool with none, its
+description with each argument it takes), and `tool_search {"guide": "<family>"}` a family's guide. A
+description whose tool has a guide ends by naming it.
 
 `.prompts/own-folder.md` (a lines part) words the line of an agent's opening that names its own
 folder: `own_folder`, with the folder as `{{path}}`. It is given, after the guides of the tools'
@@ -483,6 +519,27 @@ MCP servers, `.tools/mcp.json`, every level's (a nearer server replaces a farthe
 
 A server starts, or is reached, the first time one of its tools is needed once it is switched on; its
 tools are named `<server>_<tool>` and found by `tool_search` under the family of the server's name.
+
+## Moves of shipped files (`moves/<shipper>.yml`)
+
+Each shipper's guidance carries a list of the shipped files an update moved, laid at the shipped level
+under its own name: RPH's `guidance/moves/rph.yml` as `@shipped/moves/rph.yml`, a host's beside it
+(RPE's `@shipped/moves/rpe.yml`); two names never replace each other. No agent reads them, and RPH's
+loader passes them by. The host's update flow reads them.
+
+```yaml
+moves:          # whole files that moved: a user's own copy of `from` is offered carried to `to`
+  - from: SWIPE.md
+    to: workflows/swipe.md
+splits:         # files whose parts moved: said in the update list, never carried
+  - from: TURN.md
+    into: [workflows/direct.md, workflows/full.md]
+```
+
+Paths are below the shipped level. A chain is followed (`a` to `b`, then `b` to `c`, carries `a` to
+`c`); a loop, a `from` named twice, or a `to` the shipped level does not hold is a problem the Files
+page shows, and that entry is offered nothing. Nothing moves before the user says so. RPH has moved
+none of its files (`moves: []`).
 
 ## Hooks (`hooks.yml`)
 

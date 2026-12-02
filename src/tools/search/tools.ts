@@ -1,14 +1,15 @@
 // `tool_search` and `tool_use` (§6.8): an agent's way to every tool it may reach beyond its fixed
-// list. `tool_search` finds them by words and says what each does and takes; `tool_use` calls one,
-// which then runs as itself (`ToolReach.run`). Neither adds anything to the tools an agent's
-// requests carry, so the cached front of every prompt holds through a session. Their words are the
-// lines of `.prompts/tool-search.md`.
+// list. `tool_search` finds them by words and says what each does and takes, and gives a tool's or
+// a family's guide whole when asked for it by name (`guide`); `tool_use` calls one, which then runs
+// as itself (`ToolReach.run`). Neither adds anything to the tools an agent's requests carry, so the
+// cached front of every prompt holds through a session. Their words are the lines of
+// `.prompts/tool-search.md`.
 import type { AgentRef, JsonValue, Switchable, SwitchesPort } from "../../contract";
-import type { Guidance } from "../../files/api";
+import type { Guidance, PromptPart } from "../../files/api";
 import { fit } from "../../loop/fit";
 import { answer, argumentsOf, fieldsOf, invalidFields, type OwnTool, text, type ToolText, whole, type Words } from "../kit";
 import { plainRank, type Rank } from "./rank";
-import { Reach, type ReachableTool, TOOL_SEARCH, TOOL_USE, type ToolReach } from "./reach";
+import { type AgentReach, Reach, type ReachableTool, TOOL_SEARCH, TOOL_USE, type ToolReach } from "./reach";
 import { takes } from "./takes";
 
 /** The prompt part that holds every line these tools answer with (`.prompts/tool-search.md`). */
@@ -23,7 +24,7 @@ export interface ToolSearchDeps {
   reach: ToolReach;
   /** The host's switches; without them everything that runs a command or calls out is off. */
   switches?: SwitchesPort;
-  /** The guidance of the scope the tools serve: the lines they answer in, and each family's guide (`.tools/<family>.md`). */
+  /** The guidance of the scope the tools serve: the lines they answer in, each family's guide (`.tools/<family>.md`) and each tool's (`.tools/<tool>.guide.md`). */
   guidance: Pick<Guidance, "part" | "tool">;
   /**
    * The tool answers' lines (`.prompts/tool-notices.md`): a found tool's arguments that do not fit
@@ -74,6 +75,53 @@ async function wordsOf(guidance: Pick<Guidance, "part">): Promise<Words> {
   return (name, fields) => lines?.line(name, fields);
 }
 
+/** What a tool's guide file is named after: `.tools/<tool>.guide.md`, no family's name and no tool's. */
+const GUIDE = ".guide";
+
+/** A guide's text: a template part's, when it says anything. */
+function guideText(part: PromptPart | undefined): string | undefined {
+  const text = part?.format === "template" ? part.render().text.trim() : "";
+  return text === "" ? undefined : text;
+}
+
+/**
+ * What `tool_search {guide}` gives for a name (§6.8), and from where: a tool the agent holds or
+ * reaches gives its guide file whole where one is in force, else its whole description with each
+ * argument's words, as its declaration carries them; a family one of whose tools it holds or reaches
+ * gives the family's guide. Nothing for a name with none of these for that agent.
+ */
+async function guideOf(name: string, reach: AgentReach, view: Reach, guidance: Pick<Guidance, "tool">, words: Words): Promise<{ said: string | undefined; of: "guide" | "declaration" | "family" } | undefined> {
+  // tool_search and tool_use are never found, but the agent that holds them may ask for their words.
+  const holds = async (tool: ReachableTool) => (tool.name === TOOL_SEARCH || tool.name === TOOL_USE ? reach.fixed.includes(tool.name) : (await view.standing(tool)).at !== "unreached");
+  const tool = reach.tools.find((one) => one.name === name);
+  if (tool !== undefined) {
+    if (!(await holds(tool))) return undefined;
+    const file = guideText(await guidance.tool(`${name}${GUIDE}`));
+    if (file !== undefined) return { said: words("guide_whole", { name, guide: file }), of: "guide" };
+    return { said: words("guide_whole", { name, guide: declarationOf(tool, words) }), of: "declaration" };
+  }
+  const members = reach.tools.filter((one) => one.family === name);
+  if (!(await Promise.all(members.map(holds))).some(Boolean)) return undefined;
+  const family = guideText(await guidance.tool(name));
+  return family === undefined ? undefined : { said: words("guide", { family: name, guide: family }), of: "family" };
+}
+
+/** A tool's declaration laid out for reading: its description, then each argument with what it takes and its words. */
+function declarationOf(tool: ReachableTool, words: Words): string {
+  const schema = tool.parameters;
+  const object = typeof schema === "object" && schema !== null && !Array.isArray(schema) ? schema : {};
+  const properties = typeof object.properties === "object" && object.properties !== null && !Array.isArray(object.properties) ? object.properties : {};
+  const needed = new Set(Array.isArray(object.required) ? object.required : []);
+  const untyped = words("untyped") ?? "";
+  const argumentLines = Object.entries(properties)
+    .map(([argument, inner]) => {
+      const described = typeof inner === "object" && inner !== null && !Array.isArray(inner) && typeof inner.description === "string" ? inner.description : undefined;
+      return words("guide_argument", { name: argument, optional: !needed.has(argument), takes: takes(inner, untyped), ...(described !== undefined ? { words: described } : {}) });
+    })
+    .filter((line): line is string => line !== undefined && line !== "");
+  return [tool.description.trim(), argumentLines.join("\n")].filter((part) => part !== "").join("\n\n");
+}
+
 export function toolSearch(deps: ToolSearchDeps): OwnTool {
   const own = deps.texts.get(TOOL_SEARCH);
   const guides = deps.guidesGiven ?? guidesInMemory();
@@ -82,13 +130,19 @@ export function toolSearch(deps: ToolSearchDeps): OwnTool {
     family: FAMILY,
     tier: "read",
     description: own?.description ?? "",
-    parameters: argumentsOf({ words: { type: "string" }, limit: { type: "integer", minimum: 1 } }, ["words"], own),
+    parameters: argumentsOf({ words: { type: "string" }, limit: { type: "integer", minimum: 1 }, guide: { type: "string" } }, [], own),
     async run(args, ctx) {
       const given = fieldsOf(args);
       const asked = (text(given, "words") ?? "").trim();
+      const named = (text(given, "guide") ?? "").trim();
       const [words, reach] = await Promise.all([wordsOf(deps.guidance), deps.reach.of(ctx.agent)]);
-      if (asked === "") return answer(words("no_words"), true);
+      if (asked === "" && named === "") return answer(words("no_words"), true);
       const view = new Reach(reach, deps.switches, ctx.scope.user);
+      // A guide asked for is given whole each time it is asked; a name with none is said so.
+      const guide = named === "" ? undefined : ((await guideOf(named, reach, view, deps.guidance, words)) ?? { said: words("guide_none", { name: named }), of: undefined });
+      const guideDetails: Record<string, JsonValue> = guide === undefined ? {} : { guide: named, given: guide.of ?? null };
+      if (asked === "") return { ...answer(guide?.said, guide?.of === undefined), details: guideDetails };
+      const asideGuide = guide?.said === undefined || guide.said === "" ? [] : [guide.said];
       const standings = await Promise.all(reach.tools.map((tool) => view.standing(tool)));
       // A tool that waits to be switched on is found by the same words, and named as waiting rather than offered.
       const waitingOn = new Map<ReachableTool, Switchable>();
@@ -123,14 +177,17 @@ export function toolSearch(deps: ToolSearchDeps): OwnTool {
       // The guide of each family a find is of (R-66), once a session: a family of its fixed list has its guide in the opening; one an earlier search gave is named, not repeated.
       const fixedFamilies = new Set(reach.tools.filter((tool) => reach.fixed.includes(tool.name)).map((tool) => tool.family));
       const guided = await guides.given(ctx.agent);
-      const families = [...new Set(shown.map((tool) => tool.family))].filter((family) => !fixedFamilies.has(family) && !reach.tools.some((tool) => tool.name === family));
-      const read = await Promise.all(families.filter((family) => !guided.has(family)).map(async (family) => ({ family, part: await deps.guidance.tool(family) })));
-      const fresh = read.flatMap(({ family, part }) => (part?.format === "template" ? [{ family, text: part.render().text.trim() }] : [])).filter(({ text }) => text !== "");
+      const families = [...new Set(shown.map((tool) => tool.family))].filter((family) => !fixedFamilies.has(family) && !reach.tools.some((tool) => tool.name === family) && !(guide?.of === "family" && family === named));
+      const read = await Promise.all(families.filter((family) => !guided.has(family)).map(async (family) => ({ family, text: guideText(await deps.guidance.tool(family)) })));
+      const fresh = read.flatMap(({ family, text }) => (text === undefined ? [] : [{ family, text }]));
       if (fresh.length > 0) await guides.add(ctx.agent, fresh.map(({ family }) => family));
       const guideLines = [...fresh.map(({ family, text }) => words("guide", { family, guide: text })), ...families.filter((family) => guided.has(family)).map((family) => words("guide_given", { family }))].filter((line): line is string => line !== undefined && line !== "");
-      const details: JsonValue = { found: shown.map((tool) => tool.name), waiting: [...waiting.values()].map((thing) => thing.name), guides: fresh.map(({ family }) => family) };
-      if (shown.length === 0 && waiting.size === 0) return { ...answer(words("none_found", { words: asked })), details };
-      const said = [...(lines.length === 0 ? [] : [lines.join("\n")]), ...guideLines];
+      const details: JsonValue = { found: shown.map((tool) => tool.name), waiting: [...waiting.values()].map((thing) => thing.name), guides: fresh.map(({ family }) => family), ...guideDetails };
+      if (shown.length === 0 && waiting.size === 0) {
+        const none = [...asideGuide, ...[words("none_found", { words: asked })].filter((line): line is string => line !== undefined && line !== "")];
+        return { ...answer(none.length === 0 ? undefined : none.join("\n\n")), details };
+      }
+      const said = [...asideGuide, ...(lines.length === 0 ? [] : [lines.join("\n")]), ...guideLines];
       return { ...answer(said.length === 0 ? undefined : said.join("\n\n")), details };
     },
   };

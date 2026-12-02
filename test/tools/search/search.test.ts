@@ -94,3 +94,73 @@ describe("tool_search", () => {
     }
   });
 });
+
+describe("tool_search {guide}", () => {
+  /** A guide file of one fixture tool and the guide of its family, at the player's own level. */
+  const GUIDES = {
+    ".tools/weather_set.guide.md": "---\ndescription: Fixture - weather_set's guide.\n---\nstate is one of clear, fog, rain or storm.\n\n    weather_set {\"region\": \"r-4\", \"state\": \"fog\"}\n",
+    ".tools/time.md": "---\ndescription: Fixture - the time tools' guide.\n---\nEach time tool names a region by its id.\n",
+  };
+  let g: Bench;
+  beforeAll(async () => {
+    g = await bench(GUIDES);
+  });
+  afterAll(async () => {
+    await g.close();
+  });
+
+  async function guide(args: JsonValue, options: { fixed?: readonly string[]; outOfReach?: readonly string[] } = {}): Promise<LoopToolResult> {
+    return toolSearch(g.deps(standIn(fixtureTools([]), { fixed: options.fixed ?? FIXED, ...(options.outOfReach !== undefined ? { outOfReach: options.outOfReach } : {}) }))).run(args, ctxOf());
+  }
+
+  test("a tool's guide file is given whole by the tool's name, with no words, and again each time it is asked", async () => {
+    const said = (await lines()).line("guide_whole", { name: "weather_set", guide: 'state is one of clear, fog, rain or storm.\n\n    weather_set {"region": "r-4", "state": "fog"}' });
+    const tool = toolSearch(g.deps(standIn(fixtureTools([]), { fixed: FIXED })));
+    const first = await tool.run({ guide: "weather_set" }, ctxOf());
+    const again = await tool.run({ guide: "weather_set" }, ctxOf());
+    for (const result of [first, again]) expect([textOf(result), result.error, result.details]).toEqual([said ?? "", undefined, { guide: "weather_set", given: "guide" }]);
+  });
+
+  test("RPH's own guide files are shipped and given by their tool's name", async () => {
+    const named = (name: string, family: string) => ({ name, family, description: "A stand-in.", parameters: { type: "object", properties: {} }, run: async () => ({ content: [] }) });
+    const tools = [named("delegate", "agents"), named("prompt", "prompt"), named("lore_read", "lore"), named("file_write", "files")];
+    const search = toolSearch(b.deps(standIn(tools, { fixed: [TOOL_SEARCH, TOOL_USE, ...tools.map((tool) => tool.name)] })));
+    for (const [name, words] of [["delegate", "chat:history[#120..#179]"], ["prompt", "history[#120..#130]"], ["lore_read", "the short line the lore's index keeps for it"], ["file_write", "the notes folder, and this turn's own folders"]] as const) {
+      const result = await search.run({ guide: name }, ctxOf());
+      expect([textOf(result).includes(words), result.details]).toEqual([true, { guide: name, given: "guide" }]);
+    }
+  });
+
+  test("a family's guide is given whole by the family's name", async () => {
+    const result = await guide({ guide: "time" });
+    expect([textOf(result), result.error, result.details]).toEqual([(await lines()).line("guide", { family: "time", guide: "Each time tool names a region by its id." }) ?? "", undefined, { guide: "time", given: "family" }]);
+  });
+
+  test("a tool with no guide file is given its whole description with each argument's words, as its declaration carries them", async () => {
+    const part = await lines();
+    // The second line of a description, which a search leaves out, is in the guide; so are an argument's own words.
+    const weather = fixtureTools([]).find((tool) => tool.name === "weather_set");
+    if (weather === undefined) throw new Error("The fixture has weather_set.");
+    const described = { ...weather, name: "weather_turn", parameters: { type: "object", properties: { region: { type: "string", description: "The region's id." }, state: { type: "string" }, minutes: { type: "number" } }, required: ["region", "state"] } };
+    const result = await toolSearch(g.deps(standIn([described], { fixed: [TOOL_SEARCH, TOOL_USE, "weather_turn"] }))).run({ guide: "weather_turn" }, ctxOf());
+    const argumentLines = [part.line("guide_argument", { name: "region", optional: false, takes: "string", words: "The region's id." }), part.line("guide_argument", { name: "state", optional: false, takes: "string" }), part.line("guide_argument", { name: "minutes", optional: true, takes: "number" })];
+    expect([textOf(result), result.details]).toEqual([part.line("guide_whole", { name: "weather_turn", guide: `Sets the weather over a region for a while.\nThe answer says how the sky now stands.\n\n${argumentLines.join("\n")}` }) ?? "", { guide: "weather_turn", given: "declaration" }]);
+    // A tool a search would find, not one the agent holds, is given the same way.
+    expect(textOf(await guide({ guide: "weather_clear" }))).toBe(part.line("guide_whole", { name: "weather_clear", guide: `Clears the weather a region was given, back to its season's own.\n\n${part.line("guide_argument", { name: "region", optional: false, takes: "string" })}` }) ?? "");
+  });
+
+  test("a name that is no tool or family it can reach is answered so, as an error; a family kept out of its reach has no guide for it", async () => {
+    for (const [name, outOfReach] of [["submarine", []], ["weather_set", ["time"]], ["time", ["time"]]] as const) {
+      const result = await guide({ guide: name }, { outOfReach });
+      expect([textOf(result), result.error]).toEqual([(await lines()).line("guide_none", { name }) ?? "", true]);
+    }
+  });
+
+  test("with words too, the guide comes first and the search after it, and the family asked for is not given twice", async () => {
+    const result = await guide({ guide: "time", words: "weather" });
+    const text = textOf(result);
+    expect(text.startsWith((await lines()).line("guide", { family: "time", guide: "Each time tool names a region by its id." }) ?? "")).toBe(true);
+    expect(text.split("Each time tool names a region by its id.")).toHaveLength(2);
+    expect(found(result)).toEqual(["weather_clear", "weather_set"]);
+  });
+});

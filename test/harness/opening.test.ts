@@ -52,10 +52,10 @@ test("a lead whose definition changed between turns has its opening block made a
   expect(made).toContain("the new words.");
   expect(made).not.toContain("the old words.");
   expect(names(second)).toContain("file_find");
-  expect(textOf(second!.messages.at(-1)!)).toContain("was made afresh from the files as they stand now. Changed: @global/.agents/chief.md.");
+  expect(textOf(second!.messages.at(-1)!)).toContain("was made again from them as they stand now. Changed: @global/.agents/chief.md.");
   // Nothing changed since: the block stands and nothing is said of it.
   expect(textOf(third!.messages[0]!)).toBe(made);
-  expect(textOf(third!.messages.at(-1)!)).not.toContain("made afresh");
+  expect(textOf(third!.messages.at(-1)!)).not.toContain("made again from them");
 });
 
 const CHAT = "chats/wren-hale/lighthouse/";

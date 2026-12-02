@@ -76,8 +76,8 @@ the user and its session.
   choose; go on with `harness.answer` as for the turn, its request carrying `resume`
   (`ResumeOptions`; `shown: "keep"` goes on from the break of a reply already shown, where your
   writer adds to its message: everything the run sends your sink follows what was shown, never
-  repeating it, and an unsent reply draft is not sent over it). The outcome says `resumed` (under
-  keep with something shown, `from: "shown"`; `draft`: the parts of a draft the run ended without
+  repeating it, and an unsent reply draft is not sent over it). The outcome says `resumed` (`from`:
+  `shown` under keep with something shown, `draft` where the run went on from an unsent draft; `draft`: the parts of a draft the run ended without
   sending, kept in the turn's folder), and the run's first trace record,
   `run_started`, says `resumes` (why the run it goes on with had stopped, and the call it goes back
   to where one was named); a resume that cannot be gone on with

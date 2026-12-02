@@ -137,7 +137,7 @@ test("in a streaming chat, where a live reply had begun to go out and a draft st
   expect(sink.text).toBe(" floats loose.");
   nothingAgain(sink);
   // The lead was told the draft stands unsent and is not sent now; asked to send it, it was not.
-  expect(textOf(s.model.requests[5]!.messages.at(-2)!)).toContain("The reply's draft stands unsent in the turn's folder, and it is not sent now: the player was shown the reply up to where it broke, and what goes to the chat follows that text. Its parts: arrival.");
+  expect(textOf(s.model.requests[5]!.messages.at(-2)!)).toContain("The player was already shown the start of the reply, up to where it broke, and what you send now follows that text in the chat. The draft you had not sent stays in the turn's folder and is not sent over what was shown. Its parts: arrival.");
   expect(s.trace.of("released").map((record) => record.event.release.parts)).toEqual([undefined]);
   expect(await partFile(s, "01-arrival.md")).toBe("Wren reaches the quay.");
 });
@@ -188,7 +188,9 @@ test("in a two-step chat that does not stream, nothing was shown: a keep resume 
   const { outcome, sink } = await s.turn(request("t1", { lead: "chief", resume: { shown: "keep" } }));
 
   expect(outcome).toMatchObject({ status: "released", form: "narrator", reply: "Wren reaches the quay.", resumed: { after: "failed" } });
-  expect(outcome.resumed?.from).toBeUndefined();
+  expect(outcome.resumed?.from).toBe("draft");
   expect(outcome.resumed?.draft).toBeUndefined();
   expect(sink.text).toBe("Wren reaches the quay.");
+  // The lead was told the draft is the reply in hand.
+  expect(textOf(s.model.requests[3]!.messages.at(-1)!)).toContain("The reply's draft was not sent and is still the reply in hand. You go on from it. Its parts: arrival.");
 });

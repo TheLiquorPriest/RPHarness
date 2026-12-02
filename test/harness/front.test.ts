@@ -48,7 +48,7 @@ test("a reply contract edited mid-session: the next turn's opening block is made
   expect(textOf(second.messages[0]!)).toContain("Fixture new contract line.");
   expect(second.messages.map((message) => textOf(message)).some((text) => text.includes("Fixture old contract line."))).toBe(false);
   const briefing = textOf(second.messages.at(-1)!);
-  expect(briefing).toContain("so the opening block above was made afresh from the files as they stand now. Changed: @global/.prompts/reply-contract.md.");
+  expect(briefing).toContain("and the opening block above was made again from them as they stand now. Changed: @global/.prompts/reply-contract.md.");
   // The changed file's text is in the block, not laid again after it.
   expect(briefing).not.toContain("was changed since this session opened");
 });

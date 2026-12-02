@@ -13,7 +13,7 @@ import { createHash } from "node:crypto";
 import type { Wanted } from "../agents/attachments";
 import { attach, type Given, joined } from "../agents/attachments";
 import type { AgentRef, Environment, FilesPort, Log, RunScope, Scope, StackPart } from "../contract";
-import type { AgentDefinition, Fields, FrontPart, Guidance, PromptPart, SkillChoices, Stack, StackEntry, StackSnapshot, TemplatePart } from "../files/api";
+import type { AgentDefinition, Fields, FrontPart, Guidance, LinesPart, PromptPart, SkillChoices, Stack, StackEntry, StackSnapshot, TemplatePart } from "../files/api";
 import { skillStanding } from "../files/definitions";
 import { splitHeader } from "../files/header";
 import { changes, changesText, snapshot } from "../files/stack";
@@ -222,6 +222,34 @@ export function changedText(made: { snapshot: StackSnapshot; skills?: string }, 
   if (now.skills === (made.skills ?? "")) return files;
   const line = notices?.format === "lines" ? notices.line("skills_changed", now.skills !== "" ? { listed: true } : {}) : undefined;
   return joined([files, line ?? "", now.skills]);
+}
+
+/**
+ * What of a block made earlier no longer stands as the files stand now (§5.2, §10.2), by name: each
+ * file changed or now given that was not (`changed`), each no longer given (`off`), and whether the
+ * skills' index is another (`skills`).
+ */
+export interface GuidanceChange {
+  changed: string[];
+  off: string[];
+  skills?: true;
+}
+
+/** What changed between a block made earlier and the same agent's block made now from the files as they stand; none where all of it stands. */
+export function guidanceChange(made: { snapshot: StackSnapshot; skills?: string }, now: OpeningBlock): GuidanceChange | undefined {
+  const files = changes(made.snapshot, now.front);
+  const skills = now.skills !== (made.skills ?? "");
+  if (files.length === 0 && !skills) return undefined;
+  const changed = new Set<string>();
+  const off = new Set<string>();
+  for (const file of files) (file.change === "off" ? off : changed).add(file.path);
+  return { changed: [...changed], off: [...off], ...(skills ? { skills: true as const } : {}) };
+}
+
+/** The `notices` part's `guidance_changed` line, for an agent whose opening was made afresh after a change: what changed, by name. Empty where the part words none. */
+export function guidanceChangedLine(change: GuidanceChange, notices: LinesPart | undefined): string {
+  const fields = { ...(change.changed.length > 0 ? { changed: change.changed } : {}), ...(change.off.length > 0 ? { off: change.off } : {}), ...(change.skills === true ? { skills: true } : {}) };
+  return notices?.line("guidance_changed", fields)?.trimEnd() ?? "";
 }
 
 /**

@@ -5,6 +5,7 @@ format: lines
 file_changed: {{path}} was changed since this session opened. The copy in the opening block no longer stands. Its whole current text follows.
 file_off: {{path}} has been switched off since this session opened. The copy in the opening block no longer stands.
 skills_changed: The list of skills in the opening block no longer stands.{{#listed}} The list as it stands now follows.{{/listed}}
+guidance_changed: What your opening block is made from changed since your earlier work in this session, so the opening block above was made afresh from the files as they stand now.{{#changed}} Changed: {{changed}}.{{/changed}}{{#off}} Switched off: {{off}}.{{/off}}{{#skills}} The list of skills is another.{{/skills}} Your earlier work in this session was done under the old text.
 notice_unmapped: This preset's prompt has not been mapped yet. The whole prompt is given to you in full, and its parts are named by place until it is mapped.
 notice_incomplete: The chat application joined parts of this prompt in a way that cannot be told apart, so its parts cannot be found by name this turn.
 notice_changed: The text of {{marker}}, which the map says is fixed, has changed since the turn before.

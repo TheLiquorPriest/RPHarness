@@ -42,7 +42,7 @@ import { entryOf } from "../sessions/runs";
 import { answer, type EditCall, type OwnTool, Registry, TodoLists, type ToolText, toolTextOf, type Words, type WriteCall } from "../tools";
 import { worded } from "../tools/registry";
 import { type PullSizes, tokensOf as tokensIn } from "../tools/pull";
-import { changedText, DELEGATION_PART, GIVEN_PART, leadOpening, openingOf, ownFolderOf, pinsOf } from "./opening";
+import { DELEGATION_PART, GIVEN_PART, guidanceChange, guidanceChangedLine, leadOpening, type OpeningBlock, openingOf, ownFolderOf, pinsOf } from "./opening";
 import { ABSENT_TOOLS, ownTexts, ownTools, unheldTools } from "./own";
 import type { AgentReach } from "../tools/search";
 import type { GuidesGiven } from "../tools/search/tools";
@@ -294,6 +294,8 @@ export class Turn {
   #hooks: Hooks | undefined;
   /** What his turn-start hooks added, for the briefing. */
   #hooked = "";
+  /** What the lead is told of its opening made afresh at this run's start, a file it was made from having changed (`guidance_changed`): for the briefing. */
+  #guidanceChanged = "";
   /** The lead's runner, once made: what his after-release hooks add goes in with its next call. */
   #leadRunner: AgentRunner | undefined;
   /** The seat of the turn's session, where the harness has seats: held while the turn's work goes on. */
@@ -665,12 +667,15 @@ export class Turn {
     this.#judges = judges;
     // The block the session opened with: as memory holds it, or, after a restart or once the session is open again after a close, as its file keeps it. Made afresh, it is kept in the file.
     let opening = session.openings.get(req.lead) ?? keptOpening(file.log, req.lead);
-    if (opening === undefined) {
+    // Where a file it was made from changed since (its definition, an instruction, the contract, a tool's guide or description, the skills' index), it is made afresh as well, its tools declared again, and the lead is told what changed.
+    const change = opening === undefined ? undefined : guidanceChange(opening, await this.#leadBlock(guidance, definition, template(contract), opening));
+    if (opening === undefined || change !== undefined) {
       const opened = await leadOpening({ env: this.#env, scope, lead: this.#lead, guidance, definition, registry, settings, connection, contract: template(contract), slice });
       if (typeof opened === "string") return this.#outcome({ status: "failed", error: { code: opened, agent: req.lead } });
       opening = opened;
       file.add({ type: "opening", parent: begun.id, lead: req.lead, opening: opening as unknown as JsonObject });
     }
+    if (change !== undefined) this.#guidanceChanged = guidanceChangedLine(change, lines(notices));
     session.openings.set(req.lead, opening);
     this.#opening = opening;
     this.#texts = await this.#textsOf(req.lead);
@@ -759,7 +764,7 @@ export class Turn {
     }
     let briefingMessage: AgentMessage | undefined;
     if (opening.given.includes("briefing")) {
-      const text = await this.#briefing(guidance, definition, template(contract), template(briefing), notices, opening, due.map((fired) => fired.text), places);
+      const text = await this.#briefing(guidance, definition, template(contract), template(briefing), opening, due.map((fired) => fired.text), places);
       if (text !== undefined) {
         const briefed = joined([text]);
         briefingMessage = placed(systemMessage(briefed, at), "briefing");
@@ -985,33 +990,20 @@ export class Turn {
   }
 
   /**
-   * The briefing (§10.2 block 4), laid out by its template, or undefined when it holds nothing. What
-   * of the opening block no longer stands is found against the block made now from the files as they
-   * stand, its tools the session's list with their descriptions as they now read (§6.8); its reply
-   * contract is the briefing's `reply_contract`, never the copy the block was made with.
+   * The briefing (§10.2 block 4), laid out by its template, or undefined when it holds nothing. Its
+   * parts of the instruction stack are those of the block made now from the files as they stand; an
+   * opening made afresh at this run's start because a file it was made from changed is told as
+   * `guidance_changed`; its reply contract is the briefing's `reply_contract`, never the copy the
+   * block was made with.
    */
-  async #briefing(guidance: Guidance, definition: AgentDefinition, contract: TemplatePart | undefined, layout: TemplatePart | undefined, notices: PromptPart | undefined, opening: Opening, due: string[], places: Places): Promise<string | undefined> {
+  async #briefing(guidance: Guidance, definition: AgentDefinition, contract: TemplatePart | undefined, layout: TemplatePart | undefined, opening: Opening, due: string[], places: Places): Promise<string | undefined> {
     if (layout === undefined) return undefined;
     const req = this.#req;
     const situations = [...new Set([req.kind, ...req.since.map((item) => item.kind)])];
-    const registry = this.#registry;
-    const tools = registry?.hold(opening.tools).tools ?? [];
-    // Its own folder, as the block the session opened with names it.
-    const own = await ownFolderOf(this.#env.files, this.scope, this.#lead, tools);
-    const block = await openingOf({
-      guidance,
-      agent: req.lead,
-      definition,
-      tools,
-      isTool: (name) => registry?.has(name) ?? false,
-      situations,
-      skills: this.#settings.agents[req.lead]?.skills,
-      ...(contract !== undefined ? { contract: { part: contract, form: opening.form } } : {}),
-      ...(own !== undefined ? { own } : {}),
-    });
+    const block = await this.#leadBlock(guidance, definition, contract, opening, situations);
     // The briefing's own parts as the block lays them out: an instruction file without its header block.
     const added = joined(block.parts.flatMap((part) => (part.where === "briefing" && part.left === undefined && part.text !== undefined ? [part.text] : [])));
-    const changed = changedText(opening, block, notices);
+    const changed = this.#guidanceChanged;
     const rulesDue = joined(due);
     const noticesText = this.#prompt === undefined ? [] : noticeLines(this.#prompt, await noticeWords(guidance));
     // The host's parts by name, and by the same name with "-" as "_", as a template names a field.
@@ -1049,6 +1041,28 @@ export class Turn {
     };
     const text = layout.render(fields).text;
     return text.trim() === "" ? undefined : text;
+  }
+
+  /**
+   * The lead's block as it would be made now from the files as they stand, with its briefing's parts
+   * for `situations` (none: every situation's): its tools the session's list with their descriptions
+   * as they now read (§6.8), its own folder as the block the session opened with names it.
+   */
+  async #leadBlock(guidance: Guidance, definition: AgentDefinition, contract: TemplatePart | undefined, opening: Opening, situations?: readonly string[]): Promise<OpeningBlock> {
+    const registry = this.#registry;
+    const tools = registry?.hold(opening.tools).tools ?? [];
+    const own = await ownFolderOf(this.#env.files, this.scope, this.#lead, tools);
+    return openingOf({
+      guidance,
+      agent: this.#req.lead,
+      definition,
+      tools,
+      isTool: (name) => registry?.has(name) ?? false,
+      ...(situations !== undefined ? { situations } : {}),
+      skills: this.#settings.agents[this.#req.lead]?.skills,
+      ...(contract !== undefined ? { contract: { part: contract, form: opening.form } } : {}),
+      ...(own !== undefined ? { own } : {}),
+    });
   }
 
   /**

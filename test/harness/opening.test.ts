@@ -35,6 +35,29 @@ test("a definition holding tool_use and not skill_load is given the skills' inde
   expect(await openingWith("out_of_reach: [skills]\n")).not.toContain("fixture-tides");
 });
 
+test("a lead whose definition changed between turns has its opening block made afresh at its next turn, its tools declared again and its briefing naming the file; a turn after with nothing changed keeps that block", async () => {
+  const chief = (words: string, tools: string) => `---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [${tools}]\ngiven: [prompt:*, briefing]\n---\nFixture chief: ${words}\n`;
+  const reply = { pieces: [{ text: "<reply>The tide turns.</reply>" }] };
+  const s = (open = await stage({ files: { ".agents/chief.md": chief("the old words.", "file_read") }, answers: [reply, reply, reply] }));
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  await Bun.write(join(s.dir, "files", ".agents/chief.md"), chief("the new words.", "file_read, file_find"));
+  expect((await s.turn(request("t2", { lead: "chief", parent: "t1" }))).outcome.status).toBe("released");
+  expect((await s.turn(request("t3", { lead: "chief", parent: "t2" }))).outcome.status).toBe("released");
+  const [first, second, third] = s.model.requests;
+  const names = (at: typeof first) => at!.tools.map((tool) => tool.name);
+
+  expect(textOf(first!.messages[0]!)).toContain("the old words.");
+  expect(names(first)).not.toContain("file_find");
+  const made = textOf(second!.messages[0]!);
+  expect(made).toContain("the new words.");
+  expect(made).not.toContain("the old words.");
+  expect(names(second)).toContain("file_find");
+  expect(textOf(second!.messages.at(-1)!)).toContain("was made afresh from the files as they stand now. Changed: @global/.agents/chief.md.");
+  // Nothing changed since: the block stands and nothing is said of it.
+  expect(textOf(third!.messages[0]!)).toBe(made);
+  expect(textOf(third!.messages.at(-1)!)).not.toContain("made afresh");
+});
+
 const CHAT = "chats/wren-hale/lighthouse/";
 const ALL = "Fixture rule for all: keep to the log.";
 const SWIPE = "Fixture swipe: play the moment another way.";

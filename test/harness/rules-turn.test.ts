@@ -121,15 +121,14 @@ test("thinking reaches the live view as it streams", async () => {
   expect(thought).toBeLessThan(ended);
 });
 
-test("an edited instruction file reaches the next briefing in a real turn", async () => {
+test("an edited instruction file makes the next turn's opening block afresh in a real turn, and its briefing names the file", async () => {
   const s = (open = await stage({ files: { ".agents/lead.md": LEAD, "TURN.md": TURN_FILE }, answers: [REPLY, REPLY] }));
   expect((await s.turn(turn("t1"))).outcome.status).toBe("released");
   await writeFile(join(s.dir, "files", "TURN.md"), "Fixture turn: the record is closed tonight.\n");
   expect((await s.turn(turn("t2", { parent: "t1" }))).outcome.status).toBe("released");
 
-  const briefing = textOf(s.model.requests[1]!.messages.at(-1)!);
-  expect(briefing).toContain("@global/TURN.md was changed since this session opened.");
-  expect(briefing).toContain("Fixture turn: the record is closed tonight.");
+  expect(textOf(s.model.requests[1]!.messages[0]!)).toContain("Fixture turn: the record is closed tonight.");
+  expect(textOf(s.model.requests[1]!.messages.at(-1)!)).toContain("Changed: @global/TURN.md.");
 });
 
 test("SWIPE.md is in a swipe's briefing and DELETE.md in the briefing after a delete", async () => {

@@ -289,7 +289,7 @@ test("every text sent to a provider in five whole turns, as the provider receive
   });
   const one = await s.turn(first);
   expect(one.outcome.status).toBe("released");
-  // Between the turns the player changes a file the lead's opening block holds: the next briefing gives its whole text.
+  // Between the turns the player changes a file the lead's opening block holds: the next turn makes the block afresh and its briefing names the file (`guidance_changed`).
   await Bun.write(`${s.dir}/files/WRITING.md`, "# Writing the reply\n\nFixture: keep it to three sentences.\n");
   const second = request("t2", { kind: "swipe", parent: "t0", prefill: "The boat", prompt: [...PROMPT, { role: "assistant", content: "The boat" }], presetSampling: { temperature: 0.8 } });
   const two = await s.turn(second);
@@ -324,6 +324,7 @@ test("every text sent to a provider in five whole turns, as the provider receive
   for (const call of ["call_1_1", "call_1_2", "call_1_3", "call_1_4", "call_1_5"]) expect(answerTo(plainStage.bodies, call)).not.toBe("");
   const all = [...bodies, ...plainStage.bodies].flatMap(sentTexts).join("\n");
   for (const expected of [
+    "Changed: @global/WRITING.md.",
     "Fixture rule: the storm is the scene's clock.",
     "Fixture rule: that phrase is worn out.",
     "Fixture rule: the vault stays shut.",

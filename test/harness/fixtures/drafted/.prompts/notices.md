@@ -4,6 +4,7 @@ format: lines
 ---
 file_changed: You changed {{path}} since this session opened. The copy in the opening block no longer stands. Its whole current text follows.
 file_off: {{path}} has been switched off since this session opened. The copy in the opening block no longer stands.
+guidance_changed: What your opening block is made from changed since your earlier work in this session, so the opening block above was made afresh from the files as they stand now.{{#changed}} Changed: {{changed}}.{{/changed}}{{#off}} Switched off: {{off}}.{{/off}}{{#skills}} The list of skills is another.{{/skills}} Your earlier work in this session was done under the old text.
 prompt_unmapped: This preset's prompt has not been mapped yet. The whole prompt is in front of you as always. Its parts cannot be named until it is mapped.
 prompt_shape: The prompt's shape has changed since it was mapped: {{what}}. Nothing is stopped by this.
 migrated_chat: This chat was carried over from the earlier build. Its state, cast and story record are as that build left them. {{carried}}

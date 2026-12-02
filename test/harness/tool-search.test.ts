@@ -146,20 +146,30 @@ test("the reply tools are out of reach of a sub-agent whose definition keeps the
   expect(answerTo(s, "use-1")).toBe("There is no tool named reply_release that you can use.");
   expect(answerTo(s, "use-2")).toBe("There is no tool named write_reply that you can use.");
 });
-test("the tool list holds through a session when a tool's file changes: the change is declared from the next session on", async () => {
-  const s = (open = await stage({ answers: Array.from({ length: 3 }, () => ({ pieces: [{ text: "<reply>The tide turns.</reply>" }] })) }));
+test("the tool list holds through a session while its tools' files stand; a tool's file changed between turns has the opening made afresh and the tool declared again at the next turn", async () => {
+  const s = (open = await stage({ answers: Array.from({ length: 4 }, () => ({ pieces: [{ text: "<reply>The tide turns.</reply>" }] })) }));
   const shipped = await Bun.file(join(SHIPPED_GUIDANCE, ".tools", "chat_read.md")).text();
   const edited = shipped.replace(/^Reads messages of the chat.*$/m, "Fixture: reads the chat, edited mid-session.");
   expect(edited).not.toBe(shipped);
   const described = (index: number): string | undefined => s.model.requests[index]!.tools.find((tool) => tool.name === "chat_read")?.description;
+  const tools = (index: number): string => JSON.stringify(s.model.requests[index]!.tools);
+  const opening = (index: number): string => textOf(s.model.requests[index]!.messages[0]!);
 
   expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
-  await Bun.write(join(s.dir, "files", ".tools", "chat_read.md"), edited);
   expect((await s.turn(request("t2", { lead: "lead", parent: "t1" }))).outcome.status).toBe("released");
-  const other = request("u1", { lead: "lead" });
-  expect((await s.turn({ ...other, scope: { ...other.scope, session: "s2" } })).outcome.status).toBe("released");
+  await Bun.write(join(s.dir, "files", ".tools", "chat_read.md"), edited);
+  expect((await s.turn(request("t3", { lead: "lead", parent: "t2" }))).outcome.status).toBe("released");
+  expect((await s.turn(request("t4", { lead: "lead", parent: "t3" }))).outcome.status).toBe("released");
 
-  expect(JSON.stringify(s.model.requests[1]!.tools)).toBe(JSON.stringify(s.model.requests[0]!.tools));
+  // Nothing changed between the first two turns: the declared tools and the opening block hold, byte for byte.
+  expect(tools(1)).toBe(tools(0));
+  expect(opening(1)).toBe(opening(0));
   expect(described(1)).not.toContain("edited mid-session");
+  // The tool's file changed: the next turn declares it as it reads now, and its briefing names the file.
   expect(described(2)).toBe("Fixture: reads the chat, edited mid-session.");
+  expect(textOf(s.model.requests[2]!.messages.at(-1)!)).toContain("Changed: @global/.tools/chat_read.md.");
+  // Nothing changed since: the tools as declared again hold.
+  expect(tools(3)).toBe(tools(2));
+  expect(opening(3)).toBe(opening(2));
+  expect(textOf(s.model.requests[3]!.messages.at(-1)!)).not.toContain("Changed:");
 });

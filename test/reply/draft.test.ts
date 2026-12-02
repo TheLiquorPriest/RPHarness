@@ -1,8 +1,9 @@
 // The turn's reply draft (RPH 1.2.1.3.05): its parts in the order each was first asked for, a part
 // written again in its place, a part mended by a passage (once, everywhere, not found, found more than
 // once) or whole, what the writer has not seen yet kept until it is shown it, the parts sent as one
-// text, and every change written through to the turn's folder and read back from it. Every text is
-// invented.
+// text, and every change written through to the turn's folder and read back from it, with what the
+// draft keeps of each part beside its text (`cache/draft.json`: its edits and the thing of the lead's
+// window that holds it). Every text is invented.
 import { expect, test } from "bun:test";
 import type { AgentRef, FilesPort, FileQuery, Log } from "../../src/contract";
 import { isPartName, readDraft, ReplyDraft } from "../../src/reply/draft";
@@ -40,7 +41,10 @@ test("parts keep the order they were first asked for; one written again keeps it
   expect(draft.joined("\n\n")).toBe("Wren reaches the quay at dusk.\n\nThe boat is gone.");
   expect(draft.joined("\n")).toBe("Wren reaches the quay at dusk.\nThe boat is gone.");
   await f.settled();
-  expect(Object.fromEntries(f.held)).toEqual({ [`${TURN}output/draft/01-arrival.md`]: "Wren reaches the quay at dusk.", [`${TURN}output/draft/02-turn.md`]: "\nThe boat is gone." });
+  const { [`${TURN}cache/draft.json`]: state, ...texts } = Object.fromEntries(f.held);
+  expect(texts).toEqual({ [`${TURN}output/draft/01-arrival.md`]: "Wren reaches the quay at dusk.", [`${TURN}output/draft/02-turn.md`]: "\nThe boat is gone." });
+  // Beside the text, each part by its name, with its edits: none yet.
+  expect(JSON.parse(state!)).toEqual({ parts: { arrival: { edits: 0 }, turn: { edits: 0 } } });
   expect(draft.file(draft.part("turn")!)).toBe(`${TURN}output/draft/02-turn.md`);
 });
 
@@ -70,21 +74,24 @@ test("a part is mended by a passage once, everywhere with all, or whole; a passa
   expect(draft.seen()).toEqual([]);
 });
 
-test("a turn gone on with reads its parts back from the folder in their order, and goes on numbering after them", async () => {
+test("a turn gone on with reads its parts back from the folder in their order, with their edits and the thing that held each, and goes on numbering after them", async () => {
   const f = folder();
   const first = new ReplyDraft({ files: f.files, scope: SCOPE, turn: TURN, log: QUIET, track: f.track });
   first.write("turn", "The boat is gone.", WRITER);
   first.write("arrival", "Wren reaches the quay.", WRITER);
+  first.hold("arrival", "reply:arrival");
+  expect(first.edit("arrival", { old: "quay", new: "pier", all: false })).toMatchObject({ ok: true });
   await f.settled();
   f.held.set(`${TURN}output/draft/notes.txt`, "Not a part.");
   const read = await readDraft(f.files, SCOPE, TURN);
   expect(read).toEqual([
-    { order: 1, name: "turn", text: "The boat is gone." },
-    { order: 2, name: "arrival", text: "Wren reaches the quay." },
+    { order: 1, name: "turn", text: "The boat is gone.", edits: 0 },
+    { order: 2, name: "arrival", text: "Wren reaches the pier.", edits: 1, held: { thing: "reply:arrival", edits: 0 } },
   ]);
   const again = new ReplyDraft({ files: f.files, scope: SCOPE, turn: TURN, log: QUIET, track: f.track }, read);
+  expect(again.part("arrival")).toMatchObject({ edits: 1, held: { thing: "reply:arrival", edits: 0 } });
   expect(again.write("close", "Night falls.", WRITER).part.order).toBe(3);
-  expect(again.joined("\n\n")).toBe("The boat is gone.\n\nWren reaches the quay.\n\nNight falls.");
+  expect(again.joined("\n\n")).toBe("The boat is gone.\n\nWren reaches the pier.\n\nNight falls.");
   expect(await readDraft(folder().files, SCOPE, TURN)).toEqual([]);
 });
 

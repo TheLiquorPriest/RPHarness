@@ -806,7 +806,7 @@ export class Turn {
     this.#c.usage.gauge(scope, this.run, this.#lead.id, model.limits.contextWindow?.tokens ?? 0, model.limits.maxTokens?.tokens ?? 0);
     this.#leadOn = { connection: leadOn.label, model: model.model.id, ...(model.asked !== undefined ? { effort: model.asked } : {}) };
     this.#inPlay = turnBefore !== undefined && model.cacheLong !== undefined && turnAt - turnBefore <= model.cacheLong;
-    // The tools as the session declared them when it opened, each as it was declared then: a tool's file changed since waits for the next session, and one the host has withdrawn since stays declared and answers that it is gone (§6.8).
+    // The tools as the block declared them when it was made, each as it was declared then: one the host has withdrawn since stays declared and answers that it is gone (§6.8).
     await this.#unregistered(req.lead, opening.tools.filter((name) => !Object.hasOwn(opening.declared, name)), "Tools the lead's definition lists are registered by nobody; it holds the rest.");
     const held = registry.opened(opening.tools, opening.declared, async (tool) => answer(this.#words("withdrawn", { tool }), true));
     this.#unheld("withdrawn", req.lead, held.withdrawn, "Tools the lead's session declared as it opened are no longer offered by the host; each answers that it is gone.");

@@ -2,7 +2,8 @@
 // whose last line was cut off part-way (a write that stopped, a process that ended mid-line) has the
 // cut line passed over, and what is written after it stays whole, so every later restart finds the
 // session's history as it stood; the lead's opening block is the one the session file keeps, so the
-// cached front holds; and what the session file and the store keep is plain JSON, carried whole.
+// cached front holds while the files it was made from stand (one changed has it made afresh); and
+// what the session file and the store keep is plain JSON, carried whole.
 import { afterEach, expect, test } from "bun:test";
 import { join } from "node:path";
 import type { JsonObject, Scope, TurnRequest } from "../../src/contract";
@@ -79,19 +80,31 @@ test("after a line cut off part-way, the first turn played after a restart stays
 
 const lead = (words: string, tools: string) => `---\nname: lead\ndescription: Fixture lead.\nmodel: default\ntools: [${tools}]\ngiven:\n  - prompt:*\n  - session:carry\n  - briefing\n---\nFixture lead: ${words}\n`;
 
-test("a harness started again mid-scene sends the lead the same opening block and the same tool list, byte for byte; a file edited in between reaches the briefing as changed, not the block", async () => {
+test("a harness started again mid-scene sends the lead the same opening block and the same tool list, byte for byte, while their files stand; a file edited in between has the block made afresh, its tools declared again, and the briefing naming the file instead of its text", async () => {
   const s = (open = await stage({ files: { ".agents/lead.md": lead("first words.", "todo") }, answers: [{ pieces: [{ text: "<intent>Intent one.</intent><reply>Reply one.</reply>" }] }] }));
   await s.harness.sessions!.open(S1);
   expect((await s.turn(turn("t1"))).outcome.status).toBe("released");
 
-  await Bun.write(join(s.dir, "files", ".agents", "lead.md"), lead("second words.", "todo, file_read"));
-  const second = await restarted(s, "second", "<intent>Intent two.</intent><reply>Reply two.</reply>", turn("t2", "t1"));
   const first = s.model.requests[0]!;
+  const second = await restarted(s, "second", "<intent>Intent two.</intent><reply>Reply two.</reply>", turn("t2", "t1"));
   expect(textOf(first.messages[0]!)).toContain("Fixture lead: first words.");
   expect(textOf(second.messages[0]!)).toBe(textOf(first.messages[0]!));
   expect(JSON.stringify(second.tools)).toBe(JSON.stringify(first.tools));
-  expect(second.tools.map((tool) => tool.name)).not.toContain("file_read");
-  expect(textOf(second.messages.at(-1)!)).toContain("Fixture lead: second words.");
+  expect(textOf(second.messages.at(-1)!)).not.toContain("Changed:");
+
+  await Bun.write(join(s.dir, "files", ".agents", "lead.md"), lead("second words.", "todo, file_read"));
+  const third = await restarted(s, "third", "<intent>Intent three.</intent><reply>Reply three.</reply>", turn("t3", "t2"));
+  expect(textOf(third.messages[0]!)).toContain("Fixture lead: second words.");
+  expect(textOf(third.messages[0]!)).not.toContain("Fixture lead: first words.");
+  expect(third.tools.map((tool) => tool.name)).toContain("file_read");
+  const briefing = textOf(third.messages.at(-1)!);
+  expect(briefing).toContain("Changed: @global/.agents/lead.md.");
+  expect(briefing).not.toContain("Fixture lead: second words.");
+
+  // The block made afresh stands over the next restart while its files do.
+  const fourth = await restarted(s, "fourth", "<intent>Intent four.</intent><reply>Reply four.</reply>", turn("t4", "t3"));
+  expect(textOf(fourth.messages[0]!)).toBe(textOf(third.messages[0]!));
+  expect(JSON.stringify(fourth.tools)).toBe(JSON.stringify(third.tools));
 });
 
 test("an Opening and a RuleMemory survive a round trip through JSON unchanged", async () => {

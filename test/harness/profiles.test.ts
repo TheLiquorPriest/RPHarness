@@ -7,6 +7,7 @@ import { expect, test } from "bun:test";
 import type { ConnectionList, ConnectionView, FilesPort, JsonObject, Layer, Scope } from "../../src/contract";
 import { loadGuidance } from "../../src/files";
 import { definitionRun } from "../../src/harness/means";
+import { parseDefinition } from "../../src/files/definitions";
 import { GROUPS, readSettingsOf, type RunOf, type Settings } from "../../src/harness/settings";
 
 const SCOPE: Scope = { user: "user-wren", chat: "chat-harbour", session: "s1" };
@@ -74,8 +75,22 @@ test("a profile's rows hold nearest first: the definition's, its lane's, its tie
   expect(await runOf({ global }, { ...placed, name: "scribe" })).toMatchObject({ effort: "max", model: "lane-model", connection: "Tide", from: { effort: { selector: "scribe" }, model: { selector: "lane:watch" }, connection: { selector: "tier:deck" } } });
   expect(await runOf({ global }, placed)).toMatchObject({ effort: "high", from: { effort: { selector: "lane:watch" } } });
   expect(await runOf({ global }, { name: "keeper", tier: "deck" })).toMatchObject({ effort: "low", model: "tier-model", from: { effort: { selector: "tier:deck" } } });
-  // Build 1's definitions have no lane or tier: only their own row and * select them.
+  // A definition whose header names no lane or tier: only its own row and * select it.
   expect(await runOf({ global }, { name: "keeper" })).toMatchObject({ effort: "minimal", model: "every-model", connection: "Harbour", from: { effort: { selector: "*" }, model: { selector: "*" }, connection: { selector: "*" } } });
+});
+
+test("a definition's header names its tier and lane, which the profile's rows select it by; one that is not a name is a problem and selects nothing", async () => {
+  const rows = { "lane:watch": { effort: "high" }, "tier:deck": { model: "tier-model" }, "*": { effort: "minimal", model: "every-model" } };
+  const global = { profile: "watchful", profiles: { watchful: rows } };
+  const read = (header: string) => parseDefinition({ status: "read", path: "@global/.agents/keeper.md", level: "global", kind: "yours", text: `---\ndescription: Keeps the log.\n${header}---\nThe keeper.\n`, start: 1, end: 1, lines: 1, bytes: 0, hash: "", modified: 0 }, "keeper", [], new Set());
+  const placed = read("tier: deck\nlane: watch\n");
+  expect(placed.problems).toEqual([]);
+  expect(placed.definition).toMatchObject({ tier: "deck", lane: "watch" });
+  expect(await runOf({ global }, placed.definition!)).toMatchObject({ effort: "high", model: "tier-model", from: { effort: { selector: "lane:watch" }, model: { selector: "tier:deck" } } });
+  const wrong = read("tier: Deck Hand\nlane: [watch]\n");
+  expect(wrong.problems.map((p) => p.line)).toEqual([3, 4]);
+  expect(wrong.definition?.tier).toBeUndefined();
+  expect(await runOf({ global }, wrong.definition!)).toMatchObject({ effort: "minimal", model: "every-model" });
 });
 
 test("each field is resolved on its own: a nearer row or level that leaves a field open hands it to the next", async () => {

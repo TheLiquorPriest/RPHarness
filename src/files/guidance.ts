@@ -432,6 +432,9 @@ class TreeGuidance implements Guidance {
         ...(d.purposes !== undefined ? { purposes: Object.fromEntries(Object.entries(d.purposes).map(([purpose, names]) => [purpose, [...names]])) } : {}),
         ...(d.starts !== undefined ? { starts: [...d.starts] } : {}),
         ...(d.writer !== undefined ? { writer: d.writer } : {}),
+        ...(d.tier !== undefined ? { tier: d.tier } : {}),
+        ...(d.lane !== undefined ? { lane: d.lane } : {}),
+        outOfReach: [...d.outOfReach],
       });
     }
     return out;

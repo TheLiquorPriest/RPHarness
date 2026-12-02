@@ -1,0 +1,6 @@
+export const PROFILES_WORDS = {
+  "profile": { name: "Profile", about: "The profile your agents run by: their connection, model and effort, as its table sets them. Set in your global file for every chat, or in a chat's for that chat alone; a name no profile has is no profile." },
+  "profiles.<profile>.<selector>.connection": { name: "Connection of a profile's row", about: "The connection, by its name or id, the agents this row is for run on while the profile is in force (default for your default connection); an agent's own setting stands over it. A row is for an agent definition by its name, lane:<lane>, tier:<tier> or * for every agent; the nearest row that sets it holds: the definition's, its lane's, its tier's, then *." },
+  "profiles.<profile>.<selector>.model": { name: "Model of a profile's row", about: "The model, by its id, the agents this row is for are sent on their connection while the profile is in force, in place of the connection's own; an agent's own setting stands over it." },
+  "profiles.<profile>.<selector>.effort": { name: "Effort of a profile's row", about: "How hard the agents this row is for reason while the profile is in force, off to max, over their connection's effort setting and their definition's effort; an agent's own setting stands over it." },
+};

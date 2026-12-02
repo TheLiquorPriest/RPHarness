@@ -446,6 +446,18 @@ test("an agent's skills are merged skill by skill across the levels, the nearest
   expect(passed.said.map(({ message, setting, file, why }) => ({ message, setting, file, why }))).toEqual([{ message: "A setting's mapping has entries it does not take; they are passed over, and the rest is read.", setting: "agents.lantern.skills", file: CHAT_FILE, why: check.ok ? null : check.why }]);
 });
 
+test("a key with two named parts, a profile's and its row's, is read name by name and checked with both names in its reason; a profile that is no mapping is passed over whole", async () => {
+  const effort = SETTINGS.find((def) => def.key === "profiles.<profile>.<selector>.effort")!;
+  const read = await settingsOf({ global: { profile: "quiet", profiles: { quiet: { "*": { effort: "low" }, "tier:deck": { effort: "loud", connection: "Harbour model" } }, hushed: "all" } } });
+  expect({ profile: read.settings.profile, profiles: read.settings.profiles }).toEqual({ profile: "quiet", profiles: { quiet: { "*": { effort: "low" }, "tier:deck": { connection: "Harbour model" } } } });
+  const check = checkSettingValue(effort, "loud", ["quiet", "tier:deck"]);
+  expect(check).toEqual({ ok: false, why: "profiles.quiet.tier:deck.effort takes one of off, minimal, low, medium, high, xhigh, max, or ~ for as the profile's next row says, not \"loud\"." });
+  expect(read.said.map(({ setting, file, why }) => ({ setting, file, why }))).toEqual([
+    { setting: "profiles.hushed", file: GLOBAL_FILE, why: 'profiles.hushed holds the settings under it as a mapping of keys, not "all".' },
+    { setting: "profiles.quiet.tier:deck.effort", file: GLOBAL_FILE, why: check.ok ? null : check.why },
+  ]);
+});
+
 test("a number JSON cannot write is named as itself in a reason: NaN for a setting, Infinity for a mapping of settings", async () => {
   const silence = SETTINGS.find((def) => def.key === "progress.silenceSeconds")!;
   expect(checkSettingValue(silence, Number.NaN)).toEqual({ ok: false, why: "progress.silenceSeconds takes a whole number, at least 1, not NaN." });

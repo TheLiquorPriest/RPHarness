@@ -3,7 +3,7 @@
 // two take and refuse the same values, for the same reason.
 
 import type { JsonObject, JsonValue, SettingDef } from "../../contract";
-import { isNamed } from "./entry";
+import { keyParts } from "./entry";
 
 /** What a check of a value finds: the value as the setting reads it; or why the setting takes no such value, with what of it is read all the same. */
 export type SettingCheck = { readonly ok: true; readonly value: JsonValue } | { readonly ok: false; readonly why: string; readonly kept?: JsonValue };
@@ -46,11 +46,12 @@ function takesWords(def: SettingDef): string {
  * `~` (null) where the setting takes that. A list with an item that is not a name (not text, or blank) is refused with its
  * names kept, as the contract's `texts` says: a reader reads the names and passes the other items
  * over; a page refuses the list. A mapping of choices with an entry whose name is blank or whose
- * value is none of its values is refused the same way, the other entries kept. `connection` is the
- * name the key is set under, where the key has `<connection>` or `<definition>`.
+ * value is none of its values is refused the same way, the other entries kept. `names` are the names
+ * the key is set under, where it has named parts: one for `<connection>` or `<definition>`, and for a
+ * key with two (`profiles.<profile>.<selector>.effort`) the profile's and the row's, in that order.
  */
-export function checkSettingValue(def: SettingDef, value: JsonValue, connection?: string): SettingCheck {
-  const key = connection === undefined ? def.key : def.key.split(".").map((part) => (isNamed(part) ? connection : part)).join(".");
+export function checkSettingValue(def: SettingDef, value: JsonValue, names?: string | readonly string[]): SettingCheck {
+  const key = keyParts(def.key, names).join(".");
   const refused: SettingCheck = { ok: false, why: `${key} takes ${takesWords(def)}, not ${valueWords(value)}.` };
   if (value === null) return def.orNone === true ? { ok: true, value: null } : refused;
   const t = def.takes;

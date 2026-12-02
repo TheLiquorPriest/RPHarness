@@ -58,7 +58,7 @@ export { callUsage, estimateOf, messageText, promptTokens, requestTokens, tokens
 export type { CallUsage, ProviderCount, UsageEstimate, UsageField } from "./tokens";
 export { inPlace, keepsSystemInPlace } from "./transcript";
 export { limitsOf } from "./limits";
-export { connectionNamed, runOf } from "./runs-on";
+export { connectionNamed } from "./runs-on";
 export { sessionKey } from "./call";
 export { modelTexts, type ModelTexts } from "./texts";
 

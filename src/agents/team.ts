@@ -39,6 +39,7 @@ import { worded } from "../tools/registry";
 import { keptReaches } from "../tools/files";
 import { changedText, openingOf, ownFolderOf, pinsOf } from "../harness/opening";
 import { attach, type Hands, joined, type Wanted } from "./attachments";
+import { onConnection } from "../harness/means";
 import { briefPlaced, windowed, type Windows } from "../harness/window";
 import type { AskCall, ConsentArgument, DelegateCall, DropCall, MessageCall, TaskCall, TaskPiece, TeamWork } from "./tools";
 import type { Hooks } from "../external/hooks";
@@ -773,7 +774,7 @@ export class Team implements TeamWork {
     const definition = await d.guidance.definition(call.agent);
     if (definition === undefined) return answer(loaded.words("no_agent", { agent: call.agent }), true);
     const on = origin.on;
-    const connection = await d.connection(on?.connection !== undefined ? { ...definition, model: on.connection } : definition);
+    const connection = await d.connection(on?.connection !== undefined ? onConnection(definition, on.connection) : definition);
     let model: AgentModel;
     try {
       model = await d.models.agentModel({ ...connection.choice, ...(on?.model !== undefined ? { model: on.model } : {}), ...(on?.effort !== undefined ? { effort: on.effort } : {}) });

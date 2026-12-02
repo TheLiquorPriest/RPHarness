@@ -53,7 +53,7 @@ import { AgentRuns } from "./agent-run";
 import { Judges } from "./judge";
 import { agentJson, hookSettings, Hooks, scopeJson } from "../external/hooks";
 import type { LiveHub } from "./live";
-import { type Connection, connectionOf, lines, refusalFallback, runnerTextsOf, template } from "./means";
+import { type Connection, connectionOf, lines, onConnection, refusalFallback, runnerTextsOf, template } from "./means";
 import { type NamedText, partsOf, sentOf } from "./parts";
 import { assistantMessage, promptMessages, promptText, type RoleMark, roleMark, systemMessage, userMessage } from "./prompt";
 import { type PointedFile, placed, sentMessages } from "./requests";
@@ -680,7 +680,7 @@ export class Turn {
     try {
       // A run that goes on on another connection, model or effort makes its lead's calls there for the rest of the run.
       const on = this.#resuming !== undefined ? req.resume : undefined;
-      const leadConnection = on !== undefined && on.connection !== undefined ? await this.#connection({ ...definition, model: on.connection }) : connection;
+      const leadConnection = on !== undefined && on.connection !== undefined ? await this.#connection(onConnection(definition, on.connection)) : connection;
       leadOn = leadConnection;
       model = await this.#c.models.agentModel({ ...leadConnection.choice, ...(on?.model !== undefined ? { model: on.model } : {}), ...(on?.effort !== undefined ? { effort: on.effort } : {}) });
     } catch (error) {

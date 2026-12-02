@@ -18,6 +18,7 @@ Each level keeps each kind in a folder the host names. In the folder host (and i
 |---|---|---|---|
 | Agent definitions | `.agents/<name>.md` | `agents/` | `agents/` |
 | Skills | `.skills/<name>/SKILL.md` | `skills/` | `skills/` |
+| Workflows | `.workflows/<name>.md` | `workflows/` | `workflows/` |
 | Rules | `.rules/<name>.md` | `rules/` | `rules/` |
 | Hooks | `.hooks/hooks.yml` | | `hooks/hooks.yml` |
 | Prompt parts | `.prompts/<name>.md` | | |
@@ -107,6 +108,7 @@ You are the lead of this roleplay ...
 | `limits` | Its own limits: `calls`, `tokensIn`, `tokensOut`, `time` (s), `callTokensIn`, `callTokensOut`, `callTime` (s), `toolRounds`, `toolsPerAnswer`, `toolsAtOnce`, `messages`. Each setting `agents.<definition>.limits.<limit>` stands over the header's, `~` lifting it; the settings for `time` and `callTime` are `seconds` and `callSeconds` ([settings](settings.md)). |
 | `skills` | How each skill stands before its agents, by the skill's name, `"*"` (in quotes: YAML reads a bare `*` as something else) for every skill it does not name: `skills: { "*": listed, combat: always, sandbox: off, verse: when }` ([Skills](#skills-skillsnameskillmd)). Left out, every skill is listed. |
 | `writer` | The definition `write_reply` hands the prose to. The writer is an agent like the others: it holds the tools its own `tools:` lists, `skill_load` among them, and its opening lists its skills as `skills:` says, so it may load a skill and read before it writes. Its reply, or the part of it a call asks for, is the text of its message that calls no tool. Live, the reply streams as it is written; a message that begins a tool call is working text from there, and what it held back of that message (`reply.heldSentences`) is dropped, so a line it writes before a call does not reach the chat. One writer serves a turn ([The reply draft](#the-reply-draft)). |
+| `tier`, `lane` | Its place in the company and its line of work, each one name (`tier: head`, `lane: record`; `none` for one outside them). A profile's `tier:<tier>` and `lane:<lane>` rows select it by them ([settings](settings.md)); code refuses nothing by either. |
 
 The body is a template ([Templates](#templates)); a sub-agent's may name `{{agent}}`, `{{definition}}`
 and `{{plays}}`. A body that names `{{plays}}` or `{{agent}}` gives each instance an opening of its
@@ -295,6 +297,37 @@ header's `"*"`, else `listed`. With neither, every agent is given what it was be
 each skill's whole text are laid out by `.prompts/skills.md` (`listed` and `skills` for the index,
 `loaded` for the skills given whole).
 
+## Workflows (`<workflows>/<name>.md`)
+
+A way of working an agent chooses and follows, or that its briefing is handed whole when a situation
+holds. Code runs no step of one. Its header holds three fields RPH reads; any other (`modes:`, for a
+host's controls) is kept for the host, never reported, never sent. The body is what the agent is sent.
+
+```yaml
+---
+when: a look-up, a ruling or one character's answer, then write
+phases:
+  get: Find what the moment needs.
+  moment: { line: Play the moment at the table., skills: [sandbox] }
+  reply: Write the reply.
+situations: [edit, saved-differs]
+---
+The instructions.
+```
+
+- `when`: one line on when it fits. A workflow with it is listed in the index of workflows of an
+  agent that can load one.
+- `phases`: its phases in order, each a name (lower-case words joined by `-`) and one line, or the line
+  and the skills entering the phase gives whole.
+- `situations`: the situations that hand it to the briefing of an agent given `briefing`, whole: the
+  turn's kind (`new`, `swipe`, `regenerate`, `continue`, `impersonate`), the kind of each thing that
+  happened since (`edit`, `delete`, …), and each the host names for the turn. With one of them at
+  hand it comes after the files `stack.added` adds and before the rules whose `turns:` name one.
+
+A file may have both `when` and `situations`. The nearest file of a name is in force;
+`stack.off: [workflows/<name>]` switches one off, and a rule's `needs:` may name `workflows/<name>`. A
+malformed `when`, `situations` or phase is a problem at its line, and is left out.
+
 ## Rules (`<rules>/<name>.md`)
 
 A header and a body, the text the rule puts in front of an agent. `.rules/examples/rule-fields.md`
@@ -406,7 +439,9 @@ that definition alone:
 ## Your own tools (`.tools/<name>.json`, `.tools/mcp.json`)
 
 Nothing here runs until the host switches it on (in the folder host, `rph-folder <dir> allow <name>`),
-and it waits again once what it runs changes.
+and it waits again once what it runs changes. A manifest and `mcp.json` are read at the shipped and
+global levels only: a character's or a chat's tools folder holds tools' descriptions, and a manifest
+there is not read and is said on the Files page.
 
 A tool's manifest, one per file, the tool named by the file:
 

@@ -8,10 +8,10 @@ with no chat application. It is also what RPH's own tests run on.
 ```
 <dir>/files/                          the agents' tree: the global level
 <dir>/files/config.yml                the global config and settings (docs/settings.md)
-<dir>/files/.agents/ .skills/ .rules/ .hooks/ .prompts/ .tools/   your files of each kind (docs/files.md)
+<dir>/files/.agents/ .skills/ .workflows/ .rules/ .hooks/ .prompts/ .tools/   your files of each kind (docs/files.md)
 <dir>/files/defaults/                 the shipped level: RPH's own files, laid there by the first command
-<dir>/files/chats/<character>/        a character level (agents/, rules/, skills/)
-<dir>/files/chats/<character>/<chat>/ a chat level, the agents' root (agents/, rules/, skills/, hooks/, config.yml,
+<dir>/files/chats/<character>/        a character level (agents/, rules/, skills/, workflows/)
+<dir>/files/chats/<character>/<chat>/ a chat level, the agents' root (agents/, rules/, skills/, workflows/, hooks/, config.yml,
                                       persistent-workspace/, sessions/, PROMPT-MAP.md, LORE-INDEX.md)
 <dir>/host/chats/<chat>/chat.json     the chat: { "character": "<folder>", "preset": null, "user": "<name>", "lore": ["<source>"] }
 <dir>/host/chats/<chat>/system.md     what a turn's prompt opens with (the preset, the card); optional

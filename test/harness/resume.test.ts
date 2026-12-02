@@ -83,6 +83,11 @@ test("going back to a point leaves what tools wrote after it standing, counts it
   const again = s.model.requests[3]?.messages ?? [];
   expect(again.filter((message) => message.role === "toolResult").length).toBe(1);
   expect(lastText(again)).toContain("It goes on from your call 1. What your tools wrote after that call stands, 1 writes in all: read what the record holds before you write any of it again.");
+  // Each run's first record says what it goes on with: none for the first and for the refused one, the cause and the point for the one that went on.
+  const starts = s.trace.of("run_started").map((record) => (record.event.kind === "run_started" ? record.event.resumes : undefined));
+  expect(starts).toEqual([undefined, undefined, { after: "failed", from: 1 }]);
+  const own = s.trace.records.filter((record) => record.run === s.trace.of("run_started")[2]?.run);
+  expect(own[0]?.event.kind).toBe("run_started");
 });
 
 test("a turn at one of its limits ends there again unless the resume gives more of it, and with more goes on", async () => {

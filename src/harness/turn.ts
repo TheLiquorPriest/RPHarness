@@ -304,6 +304,8 @@ export class Turn {
   #refusedResume = false;
   /** What this run went on from, for its outcome. */
   #resumed: TurnOutcome["resumed"];
+  /** The run's `run_started` was traced. */
+  #begun = false;
   /** The entry of the session file after which the lead's work this run goes on with began (`HaltedEntry.from`). */
   #workFrom: string | undefined;
   /** The connection, model and effort the lead runs on this run, for a mark that it ended unfinished. */
@@ -368,7 +370,7 @@ export class Turn {
     this.#startedAt = env.clock.now();
     hub.started({ run: this.run, scope: this.scope, what: "turn", agents: [], started: this.#startedAt });
     usage.begin(this.run);
-    this.#trace.event(this.#lead, undefined, { kind: "run_started", run: "turn", turn: this.#req.kind, lead: this.#req.lead });
+    // The run's first record, `run_started`, waits until what the request goes on with is known (`#begin`).
     const onAbort = (): void => this.stop();
     if (signal.aborted) this.stop();
     else signal.addEventListener("abort", onAbort, { once: true });
@@ -377,6 +379,8 @@ export class Turn {
       outcome = await this.#play();
     } catch (error) {
       env.log.error("A turn failed in the harness.", { turn: this.scope.turn, run: this.run, error: errorWords(error) });
+      // A run that broke before it began says it began, its end after it.
+      this.#begin();
       outcome = this.#outcome({ status: "failed", error: { code: "failed", detail: errorWords(error) } });
     }
     this.#keep?.stop();
@@ -423,6 +427,13 @@ export class Turn {
   /** Whether the turn was stopped, or its own time ran out: nothing more of it starts. */
   #ended(): boolean {
     return this.#stopped || this.#timeUp !== undefined;
+  }
+
+  /** The run's first record, once: `resumes` where it goes on with the turn's run that ended unfinished. */
+  #begin(resumes?: { after: HaltCause; from?: number }): void {
+    if (this.#begun) return;
+    this.#begun = true;
+    this.#trace.event(this.#lead, undefined, { kind: "run_started", run: "turn", turn: this.#req.kind, lead: this.#req.lead, ...(resumes !== undefined ? { resumes } : {}) });
   }
 
   async #play(): Promise<RunOutcome> {
@@ -487,18 +498,19 @@ export class Turn {
     // The turn's first entry in the session file: after the session's latest turn when the request names no parent, after no turn when it names none (null), and a swipe after the entry before the turn it replaces (§11).
     // A continue is the same turn, extended (§10.10): a turn the file holds already is not begun again, and its work goes on from the turn's newest entry.
     this.#file = file;
+    // A request that goes on with the turn's run that ended unfinished: it must be the session's newest, its turn on the path, kept as the settings say; else nothing of it runs.
+    const refusal = req.resume === undefined ? undefined : await this.#resumeRefusal(file, req.resume, settings);
+    // The run's first record says what it goes on with: why the run it resumes had stopped, and the call it goes back to.
+    const going = this.#resuming;
+    this.#begin(going === undefined ? undefined : { after: going.cause, ...(req.resume?.from !== undefined ? { from: req.resume.from } : {}) });
     // A file that could not be read is told, not hidden (§17.2): the trace and the live view have it, and the briefing says so; the turn goes on from what was read.
     if (file.unreadable !== undefined) {
       this.#unreadable = file.unreadable;
       this.#trace.event(this.#lead, undefined, { kind: "session", session: scope.session, change: "unreadable", turn: scope.turn, reason: "reason" in file.unreadable ? file.unreadable.reason : `lines ${file.unreadable.lines.join(", ")}` });
     }
-    // A request that goes on with the turn's run that ended unfinished: it must be the session's newest, its turn on the path, kept as the settings say; else nothing of it runs.
-    if (req.resume !== undefined) {
-      const refusal = await this.#resumeRefusal(file, req.resume, settings);
-      if (refusal !== undefined) {
-        this.#refusedResume = true;
-        return this.#outcome({ status: "failed", error: { code: "resume", resume: refusal } });
-      }
+    if (refusal !== undefined) {
+      this.#refusedResume = true;
+      return this.#outcome({ status: "failed", error: { code: "resume", resume: refusal } });
     }
     const resuming = this.#resuming;
     // A continue, and a run that goes on with one that ended unfinished, is the same turn, extended (§10.10).

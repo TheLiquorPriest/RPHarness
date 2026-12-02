@@ -4,8 +4,10 @@
 // that passes alone failed only beside another file, and is named as a defect with its failing tests,
 // so the run does not pass; one that never finishes is stopped at the limit and fails, named; what a
 // file leaves in the temporary folder is named with it and fails the run; what follows `--` reaches
-// each file's `bun test`; the summary gives the time against the bar and ends on the verdict, and the
-// exit code follows it.
+// each file's `bun test`, and any other argument it does not know is refused with the usage; `--help`
+// prints the usage; a run that ran no test fails; the command keeps its temporary files in the
+// project; the summary gives the time against the bar and ends on the verdict, and the exit code
+// follows it.
 
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -258,12 +260,14 @@ test("a file that never finishes is stopped at the limit, in its first run and r
 }, 20_000);
 
 test("what follows `--` goes on to each file's `bun test`: a pattern runs only the tests it names, and a file it names none of passes", async () => {
-  expect(parseArgs(["-t", "one"])).toMatchObject({ mode: "gate", jobs: null, bun: ["-t", "one"] });
   expect(parseArgs(["6", "--", "-t", "one"])).toMatchObject({ mode: "gate", jobs: 6, bun: ["-t", "one"] });
   expect(parseArgs(["--record"])).toMatchObject({ mode: "record", jobs: null, bun: [] });
   expect(parseArgs(["--root", "elsewhere", "3"])).toMatchObject({ mode: "gate", jobs: 3, root: "elsewhere", bun: [] });
-  // Anything else is refused with the usage line, and so is a recording of filtered files.
+  expect(parseArgs(["--help"])).toMatchObject({ mode: "help" });
+  // Anything else is refused with the usage line: an argument it does not know, whether or not it starts with "-", and a recording of filtered files.
   expect(parseArgs(["six"])).toBeNull();
+  expect(parseArgs(["-t", "one"])).toBeNull();
+  expect(parseArgs(["--bogus"])).toBeNull();
   expect(parseArgs(["--record", "--", "-t", "one"])).toBeNull();
   const named = await runAll({ root, jobs: 2, files: ["test/passes.test.ts", "test/fails.test.ts"], bun: ["-t", "^one$"] });
   expect(named.first.find((r) => r.file === "test/passes.test.ts")).toMatchObject({ ok: true, passed: 1 });
@@ -279,3 +283,61 @@ test("the whole suite's list is every test file under RPH's test/", async () => 
   expect(listed).toEqual(testFiles(RPH));
   expect(listed).toContain("test/proof/suites/runner.test.ts");
 });
+
+/** The command on RPH's own folder, as the person who types it sees it: its exit code and what it printed on each stream. */
+async function typed(...args: string[]): Promise<{ code: number; out: string; err: string }> {
+  const child = Bun.spawn([process.execPath, "scripts/test-all.ts", ...args], { cwd: RPH, stdout: "pipe", stderr: "pipe" });
+  const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  return { code, out, err };
+}
+
+test("--help prints the usage and exits 0 without running a file; an argument it does not know is refused with the usage and exits 2, and runs nothing", async () => {
+  const help = await typed("--help");
+  expect(help.code).toBe(0);
+  expect(help.out).toMatch(/^usage: bun scripts\/test-all\.ts .*--help prints this\)\n$/);
+  expect(help.err).toBe("");
+  // The argument `bun test` would have been given, had it gone on to it: refused instead, naming what was not taken.
+  for (const unknown of [["--bogus"], ["-t", "one"], ["two", "three"]]) {
+    const refused = await typed(...unknown);
+    expect(refused.code).toBe(2);
+    expect(refused.out).toBe("");
+    expect(refused.err).toContain(`Arguments not taken: ${unknown.join(" ")}\nusage: bun scripts/test-all.ts`);
+  }
+}, 20_000);
+
+test("a run that ran no test is a failure, said in its verdict and recorded as one: a suite with no test file, and a pattern that names no test", async () => {
+  const none = mkdtempSync(join(tmpdir(), "rph-runner-none-"));
+  try {
+    writeFileSync(join(none, "package.json"), PACKAGE);
+    const empty = await cli(none, "1");
+    expect(empty.code).toBe(1);
+    expect(empty.out.trimEnd().split("\n").at(-1)).toBe("Verdict: fail: no test file ran.");
+    const recorded = JSON.parse(readFileSync(join(none, ".cache/suite.json"), "utf8")) as { verdict: string; files: unknown[] };
+    expect([recorded.verdict, recorded.files]).toEqual(["fail", []]);
+  } finally {
+    rmSync(none, { recursive: true, force: true });
+  }
+  // Files that ran, none of whose tests the pattern names: nothing was tested, and the run does not pass.
+  const unnamed = judge(await runAll({ root, jobs: 1, files: ["test/passes.test.ts"], bun: ["-t", "^no test is named so$"] }));
+  expect(unnamed).toMatchObject({ empty: true, ok: false });
+  expect(summarize(unnamed).at(-1)).toBe("Verdict: fail: no test ran.");
+  // A run that ran a test is not empty.
+  expect(judge(await runAll({ root, jobs: 1, files: ["test/passes.test.ts"], bun: ["-t", "^one$"] }))).toMatchObject({ empty: false, ok: true });
+}, 30_000);
+
+test("the command keeps the run's temporary files in the project's own .scratch/tmp, whatever TMPDIR it was given, and makes nothing in the one it was given", async () => {
+  const at = mkdtempSync(join(tmpdir(), "rph-runner-tmp-"));
+  const given = mkdtempSync(join(tmpdir(), "rph-runner-given-"));
+  try {
+    write(at, "test/where.test.ts", 'test("notes the temporary folder it was given", () => writeFileSync(`${import.meta.dir}/../where.txt`, process.env.TMPDIR ?? ""));');
+    writeFileSync(join(at, "package.json"), PACKAGE);
+    const child = Bun.spawn([process.execPath, "scripts/test-all.ts", "--root", at, "1"], { cwd: RPH, env: { ...process.env, TMPDIR: given }, stdout: "pipe", stderr: "pipe" });
+    expect(await child.exited).toBe(0);
+    // Each file's folder is inside the run's own, which is in the project's folder.
+    expect(readFileSync(join(at, "where.txt"), "utf8").startsWith(`${join(RPH, ".scratch/tmp")}/rph-suite-`)).toBe(true);
+    expect(readdirSync(given)).toEqual([]);
+  } finally {
+    rmSync(at, { recursive: true, force: true });
+    rmSync(given, { recursive: true, force: true });
+  }
+}, 30_000);

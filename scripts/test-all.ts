@@ -41,14 +41,23 @@
 //   bun scripts/test-all.ts [files at once] [-- <bun test arguments>]   the gate
 //   bun scripts/test-all.ts --list                                       the files it runs, one a line
 //   bun scripts/test-all.ts --record [files at once]                     records test/timings-all.json
+//   bun scripts/test-all.ts --help                                       prints this usage
 //
 //   --budget <s>      the bar, in seconds (default `BUDGET_S`); the owner changes it here
 //   --root <folder>   runs the suite of another folder's test/ instead (the runner's own tests run their
 //                     fixture suites so)
 //
-// What follows `--` (or the first argument that starts with "-" and is none of the above) goes on to
-// each file's `bun test`, as `-t <pattern>` does; a file none of whose tests the pattern names runs
-// nothing, and that fails nothing.
+// What follows `--` goes on to each file's `bun test`, as `-t <pattern>` does; a file none of whose
+// tests the pattern names runs nothing, and that fails nothing. An argument it does not know (one that
+// starts with "-" and is none of the above, with no `--` before it, among them) is refused with the
+// usage and the exit code 2, and nothing runs; `--help` prints the usage and exits 0.
+//
+// A run that ran no test is a failure, reported in its verdict and recorded as one in .cache/suite.json:
+// a suite with no test file, or a pattern that names no test in any file, passes nothing.
+//
+// The run keeps its temporary files in the project: the command sets TMPDIR to `.scratch/tmp` in the
+// project's own folder, and makes it, so the run's own folder, each file's and the typecheck's are never
+// in the system's; the TMPDIR the caller had is replaced.
 //
 // `--record` runs every file a third of the cores at a time, so each runs as it would alone, and
 // writes each one's time, its whole process's, to test/timings-all.json, which this run's order reads.
@@ -58,6 +67,8 @@ import { availableParallelism, loadavg, tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 
 const ROOT = resolve(import.meta.dir, "..");
+/** Where the command keeps the run's temporary files: the project's own, which git ignores. */
+const TMP = join(ROOT, ".scratch/tmp");
 const TIMINGS = "test/timings-all.json";
 const RECORD = ".cache/suite.json";
 /** Each test's limit: Bun's 5 s default guards against a hang, and with every core busy a test that takes 2 s alone can take longer than that. */
@@ -293,6 +304,8 @@ export interface Judged {
   budgetMs: number | null;
   /** Whether the wall time was over the bar: reported, and no part of `ok`. */
   overBar: boolean;
+  /** Whether the run ran no test: no test file, or files none of whose tests ran, and none of them failed. It is no pass. */
+  empty: boolean;
   ok: boolean;
 }
 
@@ -305,9 +318,11 @@ export function judge(run: AllRun, options: { budgetMs?: number | null; typechec
   const budgetMs = options.budgetMs ?? null;
   const overBar = budgetMs !== null && run.ms > budgetMs;
   const typecheck = options.typecheck ?? null;
+  // A run that ran no test is no pass: it has no file, or its files ran no test (a pattern that names none) and none failed.
+  const empty = run.first.every((r) => r.ok) && run.first.reduce((sum, r) => sum + (aloneOf.get(r.file) ?? r).passed, 0) === 0;
   // The bar is a measure the summary reports, not a test of the code: the verdict is the code's alone.
-  const ok = failed.length === 0 && beside.length === 0 && left.length === 0 && skips.every((s) => s.reason !== null) && typecheck?.ok !== false;
-  return { run, failed, beside, left, skips, typecheck, budgetMs, overBar, ok };
+  const ok = failed.length === 0 && beside.length === 0 && left.length === 0 && skips.every((s) => s.reason !== null) && typecheck?.ok !== false && !empty;
+  return { run, failed, beside, left, skips, typecheck, budgetMs, overBar, empty, ok };
 }
 
 /**
@@ -398,6 +413,7 @@ export function summarize(judged: Judged): string[] {
     judged.left.length > 0 ? `${plural(judged.left.length, "thing")} left in the temporary folder` : null,
     judged.skips.some((s) => s.reason === null) ? `${plural(judged.skips.filter((s) => s.reason === null).length, "skipped test")} with no reason given` : null,
     judged.typecheck?.ok === false ? "the typecheck failed" : null,
+    judged.empty ? (run.first.length === 0 ? "no test file ran" : "no test ran") : null,
   ].filter((w) => w !== null);
   if (judged.overBar && budgetMs !== null) lines.push(`Over the bar: ${duration(run.ms)} against ${duration(budgetMs)}, with the machine's load average at ${run.load.before.toFixed(1)} when the run began. That is a measure to report, not a failure of the code.`);
   lines.push(judged.ok ? "Verdict: pass." : `Verdict: fail: ${why.join("; ")}.`);
@@ -405,7 +421,7 @@ export function summarize(judged: Judged): string[] {
 }
 
 export interface Args {
-  mode: "gate" | "list" | "record";
+  mode: "gate" | "list" | "record" | "help";
   jobs: number | null;
   root: string | null;
   /** The bar, in seconds (`BUDGET_S`). */
@@ -414,8 +430,9 @@ export interface Args {
 }
 
 /**
- * The command line. Null for anything it doesn't take, and for a recording given Bun's arguments: a
- * filtered file's time isn't the file's.
+ * The command line. Null for anything it doesn't take (an argument it does not know among it: only
+ * what follows `--` goes on to Bun), and for a recording given Bun's arguments: a filtered file's
+ * time isn't the file's.
  */
 export function parseArgs(argv: readonly string[]): Args | null {
   const args: Args = { mode: "gate", jobs: null, root: null, budgetS: BUDGET_S, bun: [] };
@@ -425,6 +442,7 @@ export function parseArgs(argv: readonly string[]): Args | null {
       args.bun = argv.slice(i + 1);
       break;
     }
+    if (a === "--help" || a === "-h") return { ...args, mode: "help" };
     if (a === "--record" || a === "--list") {
       if (args.mode !== "gate") return null;
       args.mode = a === "--record" ? "record" : "list";
@@ -434,9 +452,6 @@ export function parseArgs(argv: readonly string[]): Args | null {
       if (a === "--root") args.root = value;
       else if (/^\d+(\.\d+)?$/.test(value) && Number(value) > 0) args.budgetS = Number(value);
       else return null;
-    } else if (a.startsWith("-")) {
-      args.bun = argv.slice(i);
-      break;
     } else if (/^[1-9]\d*$/.test(a) && args.jobs === null) args.jobs = Number(a);
     else return null;
   }
@@ -444,14 +459,18 @@ export function parseArgs(argv: readonly string[]): Args | null {
   return args;
 }
 
-const USAGE = "usage: bun scripts/test-all.ts [files at once] [--budget <s>] [--root <folder>] [-- <bun test arguments>]   (--list names the files; --record [files at once] records each file's time)";
+const USAGE = "usage: bun scripts/test-all.ts [files at once] [--budget <s>] [--root <folder>] [-- <bun test arguments>]   (--list names the files; --record [files at once] records each file's time; --help prints this)";
 
 async function main(argv: readonly string[]): Promise<number> {
   const cores = availableParallelism();
   const args = parseArgs(argv);
   if (args === null) {
-    console.error(USAGE);
+    console.error(`Arguments not taken: ${argv.join(" ")}\n${USAGE}`);
     return 2;
+  }
+  if (args.mode === "help") {
+    console.log(USAGE);
+    return 0;
   }
   const root = resolve(args.root ?? ROOT);
   const files = testFiles(root);
@@ -459,6 +478,9 @@ async function main(argv: readonly string[]): Promise<number> {
     for (const file of files) console.log(file);
     return 0;
   }
+  // The run's temporary files are kept in the project, never in the system's folder: its own, each file's and the typecheck's.
+  mkdirSync(TMP, { recursive: true });
+  process.env.TMPDIR = TMP;
   const { bun } = args;
   const record = args.mode === "record";
   const asked = args.jobs ?? (record ? Math.floor(cores / 3) : cores - 2);

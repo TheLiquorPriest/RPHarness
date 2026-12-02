@@ -53,7 +53,7 @@ answers a JSON list of `{ "url", "title", "snippet" }`.
 bun src/hosts/folder/cli.ts <dir> [--manifest <file>] [--chat <id>] [--user <name>] [--lead <definition>] [--carry continuing|records|nothing] <command>
 ```
 
-(`rph-folder` once the package's `bin` names it.) The chat is `--chat`, or the one chat under
+(`rph-folder` runs the same command.) The chat is `--chat`, or the one chat under
 `host/chats/`; the user `--user`, or the one `chat.json` names, or the one the host keeps records for;
 the lead `--lead`, or the `turn.lead` setting.
 

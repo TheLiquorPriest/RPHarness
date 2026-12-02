@@ -35,11 +35,9 @@ Studio code retained:
     touching the file system, by way of LumiRPEngine's command line.
 
 
-Third-party code in the built bundles
--------------------------------------
+Third-party packages
+--------------------
 
-dist/lumiah.js, the runtime, contains pi-ai (@earendil-works/pi-ai, MIT) and the packages it
-brings along: among them the Anthropic SDK (MIT), the OpenAI SDK (Apache-2.0), and Google's Gen AI
-SDK and auth libraries (Apache-2.0). dist/frontend.js contains Preact (MIT). dist/backend.js
-contains no third-party code. Each package, its version, copyright notice and licence text are in
-THIRD-PARTY-NOTICES.md.
+RPH ships its own source and guidance files and builds no bundle, so no third-party package's code
+is carried in a built file of its own. The packages it depends on are installed beside it, each under
+its own licence, and are named, with their versions and licences, in THIRD-PARTY-NOTICES.md.

@@ -16,6 +16,7 @@
 // `briefing`). Anything else it is given by name is found as a sub-agent's is, and placed after the
 // briefing, laid out by the given part.
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { AssistantMessage, ThinkingContent } from "@earendil-works/pi-ai";
 import { attach, fieldsOf, Team, type TeamWork } from "../agents";
 import type { Wanted } from "../agents/attachments";
 import type { AgentRef, Effort, Environment, HaltCause, JsonObject, JsonValue, KeptMessage, LimitHit, LoreEntry, ModelsApi, Places, Release, ReleaseForm, ReplyError, ReplySink, ResumeOptions, ResumeRefusal, RuleFiring, RuleThen, RunOutcome, SentItem, ToolCtx, TurnMore, TurnOutcome, TurnRequest, Usage, Writer } from "../contract";
@@ -66,7 +67,7 @@ import { SeatHeld } from "../durable/sqlite";
 import type { Seat } from "../durable/seat";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import type { SessionLog } from "../sessions/file";
-import { type TurnBatches, turnBatches } from "../durable/turns";
+import { folderBatches, type TurnBatches, turnBatches } from "../durable/turns";
 import { connectionNamed } from "../model/runs-on";
 import { keptWork, workPoints } from "../sessions/work";
 import { answerUnanswered, cutAt, type HaltedRun, haltedRun, holdsCutOff, tooOld, writesIn } from "./resume";
@@ -75,6 +76,54 @@ import { answerUnanswered, cutAt, type HaltedRun, haltedRun, holdsCutOff, tooOld
 export const RELEASED_FILE = "output/reply.md";
 /** What the lead was told at its run's start, in the turn's folder (§5.3). */
 const BRIEFING_FILE = "briefing.md";
+/** Where a lead with no seat keeps its thinking, a line for each of its messages, inside the turn's folder: what a run that goes on with the turn puts back. */
+const THINKING_FILE = "cache/thinking.jsonl";
+
+/** `channel`, each message that ends whole shown to `ended` before it. */
+function endsWatched(channel: TextChannel, ended: (message: AssistantMessage) => void): TextChannel {
+  return {
+    get marks() {
+      return channel.marks;
+    },
+    get reply() {
+      return channel.reply;
+    },
+    get shown() {
+      return channel.shown;
+    },
+    begin: () => channel.begin(),
+    write: (piece) => channel.write(piece),
+    release: () => channel.release(),
+    cut: () => channel.cut(),
+    end: (message) => {
+      ended(message);
+      channel.end(message);
+    },
+    tail: () => channel.tail(),
+    ...(channel.goOn !== undefined ? { goOn: (shown: string) => channel.goOn?.(shown) } : {}),
+    ...(channel.calling !== undefined ? { calling: () => channel.calling?.() } : {}),
+    ...(channel.answers !== undefined ? { answers: () => channel.answers?.() ?? [] } : {}),
+    ...(channel.settled !== undefined ? { settled: async () => channel.settled?.() } : {}),
+  };
+}
+
+/** The thinking a lead's kept file holds, by the entry of the session file its message is: each line `{ entry, thinking }`; a line that is not one is passed over. */
+function thinkingKept(text: string): Map<string, ThinkingContent[]> {
+  const kept = new Map<string, ThinkingContent[]>();
+  for (const line of text.split("\n")) {
+    if (line.trim() === "") continue;
+    let value: unknown;
+    try {
+      value = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (typeof value !== "object" || value === null || !("entry" in value) || !("thinking" in value) || typeof value.entry !== "string" || !Array.isArray(value.thinking)) continue;
+    const blocks = value.thinking.filter((block: unknown): block is ThinkingContent => typeof block === "object" && block !== null && "type" in block && block.type === "thinking" && "thinking" in block && typeof block.thinking === "string");
+    if (blocks.length > 0) kept.set(value.entry, blocks);
+  }
+  return kept;
+}
 
 /** The name a writer's definition gives the brief `write_reply` hands it (`given: [prompt:*, brief]`): its own block, placed as itself. */
 const WRITER_BRIEF = "brief";
@@ -306,6 +355,10 @@ export class Turn {
   #resumed: TurnOutcome["resumed"];
   /** The run's `run_started` was traced. */
   #begun = false;
+  /** Where a lead with no seat keeps its thinking (`cache/thinking.jsonl` in the turn's folder); none on a seat, whose conversation keeps it. */
+  #thoughts: string | undefined;
+  /** The thinking of the lead's message that ended last, until the session file takes the message. */
+  #thought: ThinkingContent[] | undefined;
   /** The entry of the session file after which the lead's work this run goes on with began (`HaltedEntry.from`). */
   #workFrom: string | undefined;
   /** The connection, model and effort the lead runs on this run, for a mark that it ended unfinished. */
@@ -605,8 +658,9 @@ export class Turn {
     for (const [name, text] of texts) this.#doing.set(name, text.doing);
     // A `prompt:` name, given by `delegate` or a definition's `given:`, the lead's or a sub-agent's, read as the prompt tool reads it: `prompt:kind(lore)` as the lead keeps the lore.
     const slice = promptSlice(async () => this.#prompt, guidance, this.#reading());
-    // The turn's `task` batches, kept on its session's seat as each ends: a run that goes on with one that ended unfinished is given those it kept.
+    // The turn's `task` batches, kept on its session's seat as each ends, or with no seat in the turn's folder: a run that goes on with one that ended unfinished is given those it kept.
     if (this.#seat !== undefined) this.#batches = await turnBatches(this.#seat.seat, scope.turn, this.#resuming !== undefined, env.log);
+    else if (places.turn !== undefined) this.#batches = await folderBatches(env.files, scope, places.turn, env.log, this.#resuming !== undefined);
     const team = new Team({
       env: this.#env,
       trace: this.#trace,
@@ -908,7 +962,7 @@ export class Turn {
     const second = this.#words("second_reply");
     const tagged = opening.form === "tags" && opening.tags !== undefined;
     const check = await this.#releaseCheck(this.#lead, tagged ? "tags" : "message");
-    const channel: TextChannel =
+    const made: TextChannel =
       opening.form === "tags" && opening.tags !== undefined
         ? new TagReply({
             tags: opening.tags,
@@ -933,6 +987,9 @@ export class Turn {
             onReleased: (text) => this.#release(text, "message", this.#lead),
             ...(check !== undefined ? { beforeRelease: check } : {}),
           });
+    // A lead with no seat keeps the thinking of each of its messages in the turn's folder, for a run that goes on with the turn to put back.
+    this.#thoughts = this.#seat === undefined && places.turn !== undefined ? `${places.turn}${THINKING_FILE}` : undefined;
+    const channel = this.#thoughts === undefined ? made : endsWatched(made, (message) => (this.#thought = message.content.filter((part): part is ThinkingContent => part.type === "thinking")));
     this.#channels.push(channel);
     const leadOptions: RunnerOptions = {
       agent: this.#lead,
@@ -1137,7 +1194,12 @@ export class Turn {
     const { seat, conversation } = d;
     const onSeat = seat !== undefined && conversation !== undefined ? { seat, conversation } : undefined;
     const whole = (run.halted?.whole ?? true) && onSeat !== undefined;
-    const work = whole && onSeat !== undefined ? await onSeat.seat.work(onSeat.conversation) : keptWork(d.log, run.turn, d.model, unfinished, run.from);
+    // Off a seat the work comes back from the session file, with the thinking the lead kept beside it in the turn's folder.
+    const turnFolder = this.#places?.turn;
+    const thoughts = whole || turnFolder === undefined ? undefined : await this.#c.env.files.read(this.scope, `${turnFolder}${THINKING_FILE}`).catch(() => undefined);
+    const thinking = thoughts?.status === "read" ? thinkingKept(thoughts.text) : new Map<string, ThinkingContent[]>();
+    const lossy = !whole && thinking.size === 0;
+    const work = whole && onSeat !== undefined ? await onSeat.seat.work(onSeat.conversation) : keptWork(d.log, run.turn, d.model, unfinished, run.from, thinking);
     let kept = work;
     let back: { call: number; writes: number } | undefined;
     let stood: { tool: string; receipt?: string }[] = [];
@@ -1165,7 +1227,7 @@ export class Turn {
       ...(changed !== undefined ? { changed } : {}),
       ...(back !== undefined ? { back: { ...back, tools: stood } } : {}),
       ...(cutOff ? { cutOff: true } : {}),
-      ...(whole ? {} : { lossy: true }),
+      ...(lossy ? { lossy: true } : {}),
       ...(from === "draft" ? { draft: { parts: draft.map((part) => ({ part })) } } : {}),
     });
     const now = this.#c.env.clock.now();
@@ -1175,7 +1237,7 @@ export class Turn {
       const goOn = this.#texts.continueAfterBreak?.({ shown: d.channel.tail(), ...d.channel.marks }) ?? "";
       if (goOn !== "") going.push(userMessage(goOn, now));
     }
-    this.#trace.event(this.#lead, undefined, { kind: "resumed", run: "turn", agents: [this.#lead.id], after: run.cause, ...(changed !== undefined ? { changed } : {}), ...(back !== undefined ? { back } : {}), ...(whole ? {} : { whole: false as const }) });
+    this.#trace.event(this.#lead, undefined, { kind: "resumed", run: "turn", agents: [this.#lead.id], after: run.cause, ...(changed !== undefined ? { changed } : {}), ...(back !== undefined ? { back } : {}), ...(lossy ? { whole: false as const } : {}) });
     this.#say("resuming", changed !== undefined ? { changed: { connection: d.connection } } : {});
     this.#resumed = { after: run.cause, ...(back !== undefined ? { back } : {}), ...(from !== undefined ? { from } : {}) };
     // On the seat the work begins afresh from what the conversation holds, cut where the run went back, its messages known by their places there, so nothing of it is copied; off it, the session file's work goes in as the run's first messages.
@@ -2131,12 +2193,22 @@ export class Turn {
     return this.#outcome({ status: "failed", error: { code: "failed", ...(detail !== undefined ? { detail } : {}) } });
   }
 
-  /** The lead's work, into the session file as it happens (§11): its intent records, what it wrote in each call, its calls and what came back. Never its thinking. */
+  /**
+   * The lead's work, into the session file as it happens (§11): its intent records, what it wrote in
+   * each call, its calls and what came back. Never its thinking: a lead with no seat keeps the
+   * thinking of each message that ended whole beside it, in the turn's folder, by the message's entry.
+   */
   #record(record: AgentRecord): void {
     const file = this.#file;
     if (file === undefined || record.agent.id !== this.#lead.id) return;
     const entry = entryOf(record.event, this.scope.turn, file.log.tip(this.scope.turn) ?? null);
-    if (entry !== undefined) file.add(entry);
+    if (entry === undefined) return;
+    const added = file.add(entry);
+    if (added.type !== "message") return;
+    const thought = this.#thought;
+    this.#thought = undefined;
+    if (thought === undefined || thought.length === 0 || this.#thoughts === undefined || added.stop === "error" || added.stop === "aborted" || added.stop === "cut") return;
+    this.#tell(this.#c.env.files.write(this.scope, this.#thoughts, { op: "append", text: `${JSON.stringify({ entry: added.id, thinking: thought })}\n` }, "harness"));
   }
 
   /**

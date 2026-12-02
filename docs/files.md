@@ -152,7 +152,11 @@ The answer is a receipt for each piece: what it used, the lines of `cache/task/<
 its whole answer, and its answer cut to `tools.taskReceiptTokens` (the lines of `.prompts/delegation.md`).
 While an agent waits for the agents it started, by `task`, `delegate` or `agent_message`, its place
 among the agents at once (`limits.turn.agentsAtOnce`) is another's; it takes one again, in line, as the
-wait ends.
+wait ends. Each piece's answer is kept as it ends, until its call is answered: on the session's seat,
+or, for a turn with no seat, in `cache/batches.json` of the turn's folder, so that a run that goes on
+with a stopped turn answers again only the pieces that had not ended. A lead with no seat also keeps
+its thinking there, a line for each of its messages in `cache/thinking.jsonl`, which that run puts
+back.
 
 Work over a list (entries to index, a stretch of history to read, a backlog) is one `task` call: each
 piece is one batch, its brief naming that batch alone, with the brief every batch shares in `shared`

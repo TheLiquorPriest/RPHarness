@@ -4,8 +4,8 @@
 // again and runs nothing it finished again, on another connection, model or effort where asked, from
 // an earlier point where asked (what tools wrote after it standing, and counted), with more of the
 // turn's limits where asked; and the next run of the session, a swipe or a delete lets it go. On a
-// seat the lead's work comes back whole; with `RPH_TEST_DURABLE=0` from the session file, without
-// its thinking, and said so. Invented words and tools only.
+// seat the lead's work comes back whole; with `RPH_TEST_DURABLE=0` from the session file, with the
+// thinking and the task's batches the turn's folder kept. Invented words and tools only.
 import { expect, test } from "bun:test";
 import type { Answer } from "../../src/testing/rig";
 import { CHARACTER, CHAT, gate, request, said, stage, textOf, WatchedSink } from "./support";
@@ -96,6 +96,18 @@ test("a lead that goes back to a point is told, in the shipped words, each write
   await s.turn(request("t1", { lead: "clerk" }));
   await s.turn(request("t1", { lead: "clerk", resume: { from: 1 } }));
   expect(lastText(s.model.requests[3]?.messages ?? [])).toContain("what your tools wrote in them stands, 1 writes in all, and is already done: world_apply (it answered: recorded); none of it is to be written again.");
+});
+
+test("a lead goes on with its thinking, on a seat or off one, and is not told it was lost", async () => {
+  const clerk = "---\nname: clerk\ndescription: Fixture clerk of the hall.\nmodel: default\ntools: [world_apply]\n---\nFixture clerk: you record changes, then answer between <reply> and </reply>.\n";
+  const thought: Answer = { pieces: [{ thinking: "Fixture: the hall first." }, { call: "world_apply", args: {} }] };
+  const s = await stage({ config: CONFIG, tools: counted().tools, files: { ".agents/clerk.md": clerk }, answers: [thought, REFUSED, REPLY] });
+  await s.turn(request("t1", { lead: "clerk" }));
+  await s.turn(request("t1", { lead: "clerk", resume: {} }));
+  const again = s.model.requests[2]?.messages ?? [];
+  const answered = again.find((message) => message.role === "assistant");
+  expect(answered?.role === "assistant" ? answered.content.filter((part) => part.type === "thinking").map((part) => part.thinking) : []).toEqual(["Fixture: the hall first."]);
+  expect(lastText(again)).not.toContain("Your earlier thinking could not be kept");
 });
 
 const TIDES = `Fixture tide table: ${"high water at six, low water at noon; ".repeat(12)}`.trim();
@@ -202,7 +214,7 @@ test("the same run gone on with under drop (the default) writes its reply whole 
 const BOSS = "---\nname: boss\ndescription: Fixture keeper of the lighthouse's log.\nmodel: default\ntools: [task]\n---\nFixture boss: you split the log among pieces, then answer between <reply> and </reply>.\n";
 const BATCHES = ["the north lamp", "the south lamp", "the fog bell"];
 
-test.skipIf(!WHOLE)("a turn stopped while some of its task's pieces had ended goes on: asked for the same batches, the ended ones are answered as they ended, and only the rest run", async () => {
+test("a turn stopped while some of its task's pieces had ended goes on, on a seat or off one: asked for the same batches, the ended ones are answered as they ended, and only the rest run", async () => {
   const held = gate();
   const asked = [0, 0, 0];
   /** The batch a request is a piece of, counted from 1; 0 for the lead. */

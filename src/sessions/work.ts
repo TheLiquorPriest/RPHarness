@@ -6,7 +6,7 @@
 // work, or not. Its thinking is never kept, so none comes back; a tool found through `tool_use` comes
 // back as the call of that tool the file names.
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { Api, AssistantMessage, Model, ToolResultMessage } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, Model, ThinkingContent, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { JsonObject, ResumePoint } from "../contract";
 import { assistantMessage, userMessage } from "../harness/prompt";
 import type { CallEntry, ResultEntry, SessionEntry, SessionLog } from "./file";
@@ -34,9 +34,10 @@ function workEntries(log: SessionLog, turn: string, after: string | undefined): 
 /**
  * The agent's work in `turn` of its session's file (a job's turn is its id), on the model it runs on;
  * `unfinished` words the answer to a call nothing came back to. `after`: only what was written after
- * that entry (where the work a run went on with began).
+ * that entry (where the work a run went on with began). `thinking`: what was kept of a message's
+ * thinking beside the file, by the message's entry, put back before its text.
  */
-export function keptWork(log: SessionLog, turn: string, model: Model<Api>, unfinished: (tool: string) => string | undefined, after?: string): AgentMessage[] {
+export function keptWork(log: SessionLog, turn: string, model: Model<Api>, unfinished: (tool: string) => string | undefined, after?: string, thinking?: ReadonlyMap<string, ThinkingContent[]>): AgentMessage[] {
   const found = workEntries(log, turn, after);
   if (found === undefined) return [];
   const summary = found[0]?.type === "compacted" ? found[0] : undefined;
@@ -59,7 +60,8 @@ export function keptWork(log: SessionLog, turn: string, model: Model<Api>, unfin
       // A message cut short or failed left the transcript as it ran (the runner's settle, a retry); one a rule cut left it at the cut, its words with it: so here.
       if (entry.stop === "error" || entry.stop === "aborted" || entry.stop === "cut") continue;
       const message = assistantMessage(entry.text, model, entry.at);
-      open = { message: { ...message, content: entry.text === "" ? [] : message.content }, results: new Map() };
+      const thought = thinking?.get(entry.id) ?? [];
+      open = { message: { ...message, content: [...thought, ...(entry.text === "" ? [] : message.content)] }, results: new Map() };
     } else if (entry.type === "call" && open !== undefined) {
       open.message.content.push({ type: "toolCall", id: entry.callId, name: entry.tool, arguments: argumentsOf(entry) });
       open.message.stopReason = "toolUse";

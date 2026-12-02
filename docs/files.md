@@ -215,9 +215,13 @@ thing, what each later call is spared (the size the trace's `window` record give
 change costs once (`limits.cachedWeight`, `limits.cacheWriteWeight`). A trace `window` record tells
 each change. What is let go, and what the window holds in a message of its own making (a handoff's
 fresh window, a thing brought back after the work), is kept whole in `cache/window/<session>.json` in
-the turn's folder (the session's for a run with no turn), so a job that goes on after a restart finds
-it as it was: let go still, a handoff it made in place of its work up to the call that asked it with
-what came after standing as it stood, and a thing it brought back after the work where it came back.
+the turn's folder (the session's for a run with no turn), so a job that goes on after a restart, and
+a turn's run that goes on with one that ended unfinished, finds it as it was: let go still, a handoff
+it made in place of its work up to the call that asked it with what came after standing as it stood,
+and a thing it brought back after the work where it came back. A turn's lead's file also names the
+point of its work it was written at (`at`, how many whole answers the work held) and the points a
+copy of it was kept at (`points`), each copy in `cache/window/<session>@<point>.json`: a run that goes
+back to a point finds the window as it stood there.
 A rule reads the agent's window by the facts `window.tokens` (its whole next request) and
 `window.resultTokens` (the results of its calls in it).
 

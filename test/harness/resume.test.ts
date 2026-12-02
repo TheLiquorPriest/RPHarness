@@ -90,6 +90,36 @@ test("going back to a point leaves what tools wrote after it standing, counts it
   expect(own[0]?.event.kind).toBe("run_started");
 });
 
+const TIDES = `Fixture tide table: ${"high water at six, low water at noon; ".repeat(12)}`.trim();
+const KEEPER = "---\nname: keeper\ndescription: Fixture keeper of the tide log.\nmodel: default\ntools: [tide_table, window]\n---\nFixture keeper: you read the tides, then answer between <reply> and </reply>.\n";
+const TIDE_TOOL = { tide_table: { tier: "read" as const, lane: "engine", description: "Fixture: gives the tide table.", run: async () => said(TIDES) } };
+/** The keeper reads the table, lets it go, and is refused. */
+const LET_GO: Answer[] = [
+  { pieces: [{ call: "tide_table", args: {}, id: "c1" }] },
+  { pieces: [{ call: "window", args: { let_go: [{ name: "call:c1", note: "Fixture: high water at six." }] }, id: "w1" }] },
+  REFUSED,
+  REPLY,
+];
+
+test("a resumed turn's lead lets go at its first request what the stopped run had let go, and one gone back to a point before it let go holds it whole again", async () => {
+  const s = await stage({ drafted: true, config: CONFIG, tools: TIDE_TOOL, files: { ".agents/keeper.md": KEEPER }, answers: LET_GO });
+  await s.turn(request("t1", { lead: "keeper" }));
+  expect(s.model.requests.length).toBe(3);
+  expect(s.model.requests[2]!.messages.map(textOf).join("\n")).not.toContain(TIDES);
+  const { outcome } = await s.turn(request("t1", { lead: "keeper", resume: {} }));
+  expect(outcome).toMatchObject({ status: "released", resumed: { after: "failed" } });
+  const first = s.model.requests[3]!.messages.map(textOf).join("\n");
+  expect(first).not.toContain(TIDES);
+  expect(first).toContain("Fixture: high water at six.");
+
+  // Off a seat the work comes back from the session file, whole, and the window as it stood at the point. (On a seat the conversation keeps a result it let go as its line.)
+  if (WHOLE) return;
+  const back = await stage({ drafted: true, config: CONFIG, tools: TIDE_TOOL, files: { ".agents/keeper.md": KEEPER }, answers: LET_GO });
+  await back.turn(request("t1", { lead: "keeper" }));
+  await back.turn(request("t1", { lead: "keeper", resume: { from: 1 } }));
+  expect(back.model.requests[3]!.messages.map(textOf).join("\n")).toContain(TIDES);
+});
+
 test("a turn at one of its limits ends there again unless the resume gives more of it, and with more goes on", async () => {
   const s = await stage({ drafted: true, config: `${CONFIG}limits:\n  turn:\n    calls: 1\n`, tools: counted().tools, answers: [APPLY, REPLY] });
 

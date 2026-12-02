@@ -820,10 +820,14 @@ export class Turn {
           });
     // The lead's window (series 1.2's plan, its section 7.2): what it holds, by name, each lore entry
     // among it; and what the host asked the turn to start with let go (`letGo`), put in place before
-    // its first call.
+    // its first call. A run that goes on with one that ended unfinished opens it as that run left it,
+    // or as it stood at the point the run goes back to: what was let go stays let go. Each change is
+    // kept at the point of the lead's work it was made at, for a later run that goes back there.
     const leadWindow = await windows.open(this.#lead, {
       session: scope.session,
       ratio,
+      ...(resuming !== undefined ? { again: true, ...(req.resume?.from !== undefined ? { upTo: req.resume.from } : {}) } : {}),
+      point: () => workPoints(file.log, scope.turn, this.#workFrom).points.length,
       placed: leadPlaced({
         ...(this.#prompt !== undefined && promptAt.size > 0 ? { prompt: { turn: this.#prompt, at: promptAt, lore } } : {}),
         ...(carryMessage !== undefined ? { carry: carryMessage } : {}),

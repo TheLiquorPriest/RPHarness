@@ -7,8 +7,10 @@
 // agent's, each item given by name in its brief. The results of every agent's calls are its window's
 // own to find. What is let go, and what a window holds in a message of its own making, is kept whole
 // in the turn's `cache/window/` (the session's for a run with no turn), a file for each agent's
-// session, so a run that goes on after a restart puts the same changes in place again. Every word is
-// a file's: the lines of `.prompts/window.md` and the layout of `.prompts/window-kept.md`.
+// session, so a run that goes on after a restart, or with a turn's run that ended unfinished, puts the
+// same changes in place again; a turn's lead's also a copy at each point of its work, for a run that
+// goes back to one. Every word is a file's: the lines of `.prompts/window.md` and the layout of
+// `.prompts/window-kept.md`.
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AgentRef, ContextBlock, FilesPort, JsonObject, Log, Places, RunScope } from "../contract";
 import type { Guidance } from "../files/api";
@@ -169,15 +171,31 @@ export function windowed(window: Window, base: DescribeMessage): DescribeMessage
   return (message, made) => window.describe(message) ?? base(message, made);
 }
 
+/**
+ * A window's kept file: what the window keeps whole as it stands, and, for an agent whose work can be
+ * gone back to a point (a turn's lead), the point it was written at (`at`: how many whole answers the
+ * work held) and every point a copy was kept at along this work (`points`), each copy the window as
+ * it stood at that point (`<session>@<point>.json` beside it).
+ */
+interface KeptFile extends KeptWindow {
+  at?: number;
+  points?: number[];
+}
+
 /** A window's kept file's text read back, where it is one. */
-function keptFrom(text: string): KeptWindow | undefined {
+function keptFrom(text: string): KeptFile | undefined {
   try {
     const value = JSON.parse(text) as unknown;
     if (typeof value !== "object" || value === null || !Array.isArray((value as KeptWindow).things)) return undefined;
-    return value as KeptWindow;
+    return value as KeptFile;
   } catch {
     return undefined;
   }
+}
+
+/** What a point's copy of a kept file is named by, beside the file (`<session>@<point>.json`). */
+function pointPath(path: string, point: number): string {
+  return `${path.slice(0, -".json".length)}@${point}.json`;
 }
 
 export interface WindowsDeps {
@@ -224,15 +242,28 @@ export class Windows {
 
   /**
    * Makes an agent's window over what its builder placed, its session's kept file read back where
-   * the run goes on in a session it worked in before (`again`: a job carried on or resumed).
+   * the run goes on in a session it worked in before (`again`: a job carried on or resumed, a turn's
+   * run that goes on with one that ended unfinished). `upTo`: the run goes back to that point of the
+   * agent's work, and the window is read back as it stood there (the copy kept at the latest point
+   * not past it; none where it had changed at none). `point`: how many whole answers the agent's work
+   * holds now, for an agent whose work can be gone back to: each write is kept as a copy at its point
+   * too.
    */
-  async open(agent: AgentRef, made: { session: string; placed: Placed; ratio: number; again?: boolean }): Promise<Window> {
+  async open(agent: AgentRef, made: { session: string; placed: Placed; ratio: number; again?: boolean; upTo?: number; point?: () => number }): Promise<Window> {
     const path = await this.#path(made.session);
-    let kept: KeptWindow | undefined;
+    let kept: KeptFile | undefined;
     if (made.again === true && path !== undefined) {
-      const read = await this.#d.files.read(this.#d.scope, path).catch(() => undefined);
-      if (read?.status === "read") kept = keptFrom(read.text);
+      kept = await this.#read(path);
+      const { upTo } = made;
+      if (kept !== undefined && upTo !== undefined && (kept.at ?? 0) > upTo) {
+        const stood = (kept.points ?? []).filter((point) => point <= upTo);
+        const last = stood.at(-1);
+        kept = last === undefined ? undefined : await this.#read(pointPath(path, last));
+        if (kept !== undefined) kept.points = stood;
+      }
     }
+    // The points of this work a copy was kept at, those past where the run went back to left out: a copy is read only along the work that kept it.
+    const pointed = made.point === undefined ? undefined : { at: made.point, points: [...(kept?.points ?? [])] };
     const window = new Window(
       {
         agent,
@@ -240,7 +271,7 @@ export class Windows {
         ratio: made.ratio,
         weights: () => this.#d.weights(),
         words: async () => (await this.words()).window,
-        ...(path !== undefined ? { keep: (state: KeptWindow) => this.#keep(path, state) } : {}),
+        ...(path !== undefined ? { keep: (state: KeptWindow) => this.#keep(path, state, pointed === undefined ? undefined : { at: pointed.at(), points: pointed.points }) } : {}),
         copied: (from, to) => {
           const block = placedAs(from);
           if (block !== undefined) placed(to, block);
@@ -254,6 +285,12 @@ export class Windows {
     return window;
   }
 
+  /** A kept file read back, where it is there and is one. */
+  async #read(path: string): Promise<KeptFile | undefined> {
+    const read = await this.#d.files.read(this.#d.scope, path).catch(() => undefined);
+    return read?.status === "read" ? keptFrom(read.text) : undefined;
+  }
+
   async #path(session: string): Promise<string | undefined> {
     try {
       const places = await this.#d.places();
@@ -263,18 +300,32 @@ export class Windows {
     }
   }
 
-  /** Writes what a window keeps whole, after its write before, the run's end waiting for it; a write that fails is logged, and the window goes on. */
-  #keep(path: string, state: KeptWindow): void {
-    const text = JSON.stringify(state);
+  /**
+   * Writes what a window keeps whole, after its write before, the run's end waiting for it; a write
+   * that fails is logged, and the window goes on. `point`: the point of the agent's work it is written
+   * at, and the points copies were kept at before: it is kept as that point's copy too, and the file
+   * names the point and every point with a copy.
+   */
+  #keep(path: string, state: KeptWindow, point?: { at: number; points: number[] }): void {
+    const writes: [string, string][] = [];
+    if (point === undefined) writes.push([path, JSON.stringify(state)]);
+    else {
+      while (point.points.length > 0 && point.points.at(-1)! >= point.at) point.points.pop();
+      point.points.push(point.at);
+      writes.push([pointPath(path, point.at), JSON.stringify({ ...state, at: point.at })], [path, JSON.stringify({ ...state, at: point.at, points: point.points })]);
+    }
     const failed = "What an agent let go of could not be kept whole; it comes back only while the run lasts.";
-    const write = (this.#writes.get(path) ?? Promise.resolve()).then(() =>
-      this.#d.files.write(this.#d.scope, path, { op: "write", text }, "harness").then(
-        (written) => {
-          if (written.status !== "written") this.#d.log.warn(failed, { path, status: written.status });
-        },
-        (error: unknown) => this.#d.log.warn(failed, { path, error: error instanceof Error ? error.message : String(error) }),
-      ),
-    );
+    let write = this.#writes.get(path) ?? Promise.resolve();
+    for (const [to, text] of writes) {
+      write = write.then(() =>
+        this.#d.files.write(this.#d.scope, to, { op: "write", text }, "harness").then(
+          (written) => {
+            if (written.status !== "written") this.#d.log.warn(failed, { path: to, status: written.status });
+          },
+          (error: unknown) => this.#d.log.warn(failed, { path: to, error: error instanceof Error ? error.message : String(error) }),
+        ),
+      );
+    }
     this.#writes.set(path, write);
     this.#d.track(write);
   }

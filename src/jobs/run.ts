@@ -357,6 +357,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     // A fork of the job's own agent starts from its work; a sub-agent's, the team keeps.
     runnerOf: (agent) => [...working].find((entry) => entry.runner.agent.id === agent.id)?.runner,
     receiptTokens: () => settings.taskReceiptTokens,
+    answerReceiptTokens: () => settings.answerReceiptTokens,
     reader: () => settings.reader ?? undefined,
     // On its root session's seat (build 2): what a call of its agents starts runs on a conversation that call owns, and each batch of a list is kept as it ends.
     ...(core.seats !== undefined

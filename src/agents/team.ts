@@ -37,6 +37,7 @@ import type { AgentModel, ModelSource, UserChoice } from "../model/source";
 import { answer, type Held, type HeldTool, type Words } from "../tools";
 import { worded } from "../tools/registry";
 import { keptReaches } from "../tools/files";
+import { TOOL_USE } from "../tools/search";
 import { changedText, guidanceChange, guidanceChangedLine, type OpeningBlock, type OpeningMark, openingOf, ownFolderOf, pinsOf } from "../harness/opening";
 import { lines } from "../harness/means";
 import { attach, type Hands, joined, type Wanted } from "./attachments";
@@ -181,6 +182,8 @@ export interface TeamDeps {
   batches?: Batches;
   /** How many tokens of a piece's answer its receipt holds (`tools.taskReceiptTokens`); undefined: the whole. */
   receiptTokens?(): number | undefined;
+  /** How many tokens of a `delegate` or `agent_message` answer its receipt holds (`tools.answerReceiptTokens`); undefined: every answer whole. */
+  answerReceiptTokens?(): number | undefined;
   /** The definition whose agent answers a question a tool is asked with (`tools.reader`); undefined: none, and a question is answered with why not. */
   reader?(): string | undefined;
   /** What the run knows that the model layer places the cache's marks by for an agent the team makes (plan 3.2 §5.1): whether the chat is in play. None: its requests take pi-ai's marks as placed. */
@@ -437,6 +440,10 @@ function receiptOf(text: string, room: number): string {
   return shown.trimEnd();
 }
 
+/** The tool that reads a file, and the family of the file tools, which a definition's `out_of_reach:` may keep from a search. */
+const FILE_READ = "file_read";
+const FILES_FAMILY = "files";
+
 /** A call of the answer a fork starts from, answered with `text`. */
 function answeredCall(id: string, tool: string, text: string, at: number): AgentMessage {
   const result: ToolResultMessage = { role: "toolResult", toolCallId: id, toolName: tool, content: [{ type: "text", text }], isError: false, timestamp: at };
@@ -516,7 +523,7 @@ export class Team implements TeamWork {
     this.#d.delegated?.(parent, { call, id: made.ref.id, session: made.session });
     this.#working(1);
     const work = this.#begin(member, { messages: [] }, { parent: member.parent, given: made.given, sent: made.sent }, ctx.signal, free);
-    return this.#hold(this.#end(member, work, ctx.signal, made.reports, loaded).finally(back));
+    return this.#hold(this.#end(member, work, ctx.signal, made.reports, loaded, { agent: ctx.agent, callId: ctx.callId }).finally(back));
   }
 
   /**
@@ -547,7 +554,7 @@ export class Team implements TeamWork {
     this.#d.delegated?.(parent, { call, id: made.ref.id, session: made.session });
     this.#working(1);
     const begun = this.#begin(member, { messages }, { parent, given: made.given, sent: made.sent, resumed: true }, signal, free);
-    return this.#hold(this.#end(member, begun, signal, made.reports, loaded));
+    return this.#hold(this.#end(member, begun, signal, made.reports, loaded, { agent: by, callId: parent.call }));
   }
 
   /**
@@ -1096,7 +1103,7 @@ export class Team implements TeamWork {
    * answer is, then how it came back, cut to `tools.taskReceiptTokens`. Every whole answer is kept in
    * one file of the turn's `cache/task/` (the session's for a run with no turn), each under its
    * heading, which the answer names (`kept`) and each receipt by its lines. Where that file cannot be
-   * written, each receipt holds its piece's whole answer. `alone`: the pieces were to share a notes
+   * written, or the caller cannot read it (`#reads`), each receipt holds its piece's whole answer. `alone`: the pieces were to share a notes
    * file and no place was there for one, which the answer says after its count.
    */
   async #receipts(pieces: readonly Piece[], ctx: ToolCtx, folder: string, loaded: Loaded, alone: boolean): Promise<LoopToolResult> {
@@ -1126,8 +1133,8 @@ export class Team implements TeamWork {
         d.env.log.warn(failed, { path, error: error instanceof Error ? error.message : String(error) });
       }
     }
-    // The receipts name the file, and are cut, only where the caller's file tools reach it; where they do not, each receipt holds its piece's whole answer, and the file is kept for the user and the record.
-    const named = kept !== undefined && keptReaches(await d.env.files.places(d.trace.scope, ctx.agent), kept) ? kept : undefined;
+    // The receipts name the file, and are cut, only where the caller can read it (`#reads`); where it cannot, each receipt holds its piece's whole answer, and the file is kept for the user and the record.
+    const named = kept !== undefined && (await this.#reads(ctx.agent, kept)) ? kept : undefined;
     const most = named === undefined ? undefined : d.receiptTokens?.();
     const started = wholes.filter((whole) => whole !== undefined).length;
     const said: string[] = [words("task", { count: pieces.length, started }) ?? "", ...(alone ? [words("notes_none") ?? ""] : [])];
@@ -1162,6 +1169,59 @@ export class Team implements TeamWork {
       ...(kept !== undefined ? { kept } : {}),
       details: { task: pieces.map((one) => ({ agent: one.made?.ref.id ?? one.handle ?? one.agent, ...(one.piece.name !== undefined ? { name: one.piece.name } : {}), status: one.outcome?.status ?? "not_started" })) },
     };
+  }
+
+  /**
+   * Whether `agent` can read the file at `path`, so that an answer kept there may be cut: its file
+   * places reach it (`keptReaches`), and it holds `file_read`, or `tool_use` with the file tools'
+   * family not out of its reach (§6.8).
+   */
+  async #reads(agent: AgentRef, path: string): Promise<boolean> {
+    const d = this.#d;
+    const [definition, places] = await Promise.all([d.guidance.definition(agent.definition), d.env.files.places(d.trace.scope, agent)]);
+    const tools = definition?.tools ?? [];
+    const holds = tools.includes(FILE_READ) || (tools.includes(TOOL_USE) && !(definition?.outOfReach ?? []).includes(FILES_FAMILY));
+    return holds && keptReaches(places, path);
+  }
+
+  /**
+   * A `delegate` or `agent_message` call's answer as its caller is given it. An answer longer than
+   * `tools.answerReceiptTokens` is kept whole in the turn's `cache/answers/<call>.md` (the session's
+   * for a run with no turn), which the result names (`kept`); where the caller can read that file
+   * (`#reads`), the call answers with its `answered` line, a receipt (what the agent used, the
+   * file's lines and tokens, where the rest is read from) and the answer cut to the setting, as a
+   * piece's is; elsewhere whole. A question, an end with no answer, a short answer, every answer
+   * where the setting is `~`, and one whose file could not be written come back as they came.
+   */
+  async #receipted(ref: AgentRef, outcome: AgentOutcome, result: LoopToolResult, caller: { agent: AgentRef; callId: string }, loaded: Loaded): Promise<LoopToolResult> {
+    const d = this.#d;
+    const most = d.answerReceiptTokens?.();
+    if (outcome.status !== "done" || most === undefined) return result;
+    const ratio = d.terms(caller.agent.definition).charsPerToken;
+    const text = outcome.text;
+    const shown = receiptOf(text, most * ratio);
+    if (shown.length >= text.length) return result;
+    const places = await d.env.files.places(d.trace.scope);
+    const path = `${places.turn ?? places.session}cache/answers/${fileName(caller.callId)}.md`;
+    const failed = "An agent's answer could not be kept whole; its caller is given it whole.";
+    let kept: string | undefined;
+    try {
+      const written = await d.env.files.write(d.trace.scope, path, { op: "write", text: text.endsWith("\n") ? text : `${text}\n` }, "harness");
+      if (written.status === "written") kept = written.path;
+      else d.env.log.warn(failed, { path, status: written.status });
+    } catch (error) {
+      d.env.log.warn(failed, { path, error: error instanceof Error ? error.message : String(error) });
+    }
+    if (kept === undefined) return result;
+    if (!(await this.#reads(caller.agent, kept))) return { ...result, kept };
+    const whole = text.split("\n");
+    const cut = shown.split("\n");
+    // The line the rest begins on: the one after the last shown, or the first where only a part of it is shown.
+    const next = whole[cut.length - 1]?.trimEnd() === cut.at(-1) ? cut.length + 1 : cut.length;
+    const fields = fieldsOf(ref);
+    const used = outcome.usage;
+    const line = loaded.words("receipt", { ...fields, calls: used.calls, sent: used.input, written: used.output, file: kept, from: 1, to: whole.length, tokens: tokensOf(text, ratio), shown: tokensOf(shown, ratio), next });
+    return { ...result, content: [{ type: "text", text: joined([loaded.words("answered", fields) ?? "", line ?? "", shown]) }], kept };
   }
 
   /**
@@ -1281,7 +1341,7 @@ export class Team implements TeamWork {
     }
     const work = this.#begin(member, { message: joined([member.before?.() ?? "", again.text, call.message]) }, { parent, sent: again.sent, ...(member.for !== undefined ? { for: member.for } : {}) }, signal, free);
     if (call.consent !== undefined) await this.#consent(member, call.consent, ctx);
-    return this.#end(member, work, signal, again.reports, loaded);
+    return this.#end(member, work, signal, again.reports, loaded, { agent: ctx.agent, callId: ctx.callId });
   }
 
   /**
@@ -1455,9 +1515,10 @@ export class Team implements TeamWork {
     return { work, untrack, stop };
   }
 
-  /** Waits for the stretch of work to end, gives back the place it holds, ends the member where the reply ended it meanwhile, and gives the call its answer, which `reports` end. */
-  async #end(member: Member, begun: Begun, signal: AbortSignal, reports: readonly string[], loaded: Loaded): Promise<LoopToolResult> {
-    return this.#result(member.ref, await this.#ended(member, begun, signal), reports, loaded);
+  /** Waits for the stretch of work to end, gives back the place it holds, ends the member where the reply ended it meanwhile, and gives `caller`'s call its answer, which `reports` end: a long one as a receipt (`#receipted`). */
+  async #end(member: Member, begun: Begun, signal: AbortSignal, reports: readonly string[], loaded: Loaded, caller: { agent: AgentRef; callId: string }): Promise<LoopToolResult> {
+    const outcome = await this.#ended(member, begun, signal);
+    return this.#receipted(member.ref, outcome, this.#result(member.ref, outcome, reports, loaded), caller, loaded);
   }
 
   /** Waits for the stretch of work to end, gives back the place it holds (nothing more is owed it), and ends the member where the reply ended it meanwhile: how the stretch ended. */

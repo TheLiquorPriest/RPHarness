@@ -5,11 +5,13 @@
 //
 //   files/                                 the agents' tree (§5), its levels and kinds (view.ts)
 //   files/chats/<character>/<chat>/PROMPT-MAP.md, LORE-INDEX.md  generated: the map the chat runs under, the lore it is bound to
+//   files/chats/<character>/<chat>/windows/  the chat's own shared windows (`Places.windows`), which RPH writes as itself
 //   files/jobs/<hash>/                     a user's jobs of no chat: their notes and sessions
-//   host/chats/<chat>/chat.json            the chat: its character folder, preset, settings, named stretches, its user, the lore it is bound to
+//   host/chats/<chat>/chat.json            the chat: its character folder, preset, settings, named stretches, its user, the lore it is bound to, the characters it keeps (`names.played`)
 //   host/chats/<chat>/messages.jsonl       its active path, one message per line, oldest first; a reply the command line kept names its turn (`turn`)
 //   host/chats/<chat>/system.md            what a turn played from the command line (`rph-folder`, cli.ts) opens its prompt with: the preset and the card
 //   host/chats/<chat>/turns/<turn>/        the prompt given for a turn, where RPH found its slices, agents' writes
+//   host/chats/<chat>/turns.jsonl          each turn given a prompt, after the turn its request follows, and each that left the path: the chat's line (`chat.line`)
 //   host/chats/<chat>/sessions/<session>/  the session's list of tools
 //   host/chats/<chat>/events.jsonl         what RPH told the host
 //   host/chats/<chat>/trace.jsonl          everything RPH did; deltas/<run>.jsonl, each run's streamed text
@@ -40,6 +42,7 @@ import { folderApprovals } from "./approvals";
 import packageJson from "../../../package.json";
 import { fileLog, machineClock } from "./basics";
 import { folderChat } from "./chat";
+import { folderNames, folderTurns } from "./turns";
 import { Appender, safeId, Serial, sha256, writeJson } from "./disk";
 import { folderEvents, putBack } from "./events";
 import { JOBS_FOLDER, NOTES_FOLDER, SESSIONS_FOLDER } from "./view";
@@ -82,8 +85,8 @@ export interface FolderHostOptions {
 export interface FolderHost extends Environment {
   /** The directory. */
   readonly dir: string;
-  /** Gives the host the prompt it received for a turn (`scope.turn`): what its prompt port lays out and its lore port says activated. */
-  givePrompt(scope: Scope, prompt: GivenPrompt): Promise<void>;
+  /** Gives the host the prompt it received for a turn (`scope.turn`): what its prompt port lays out and its lore port says activated. `parent`: the turn the request follows, as `TurnRequest.parent` writes it; absent, the newest turn on the chat's line. The turn joins the line there (`chat.line`). */
+  givePrompt(scope: Scope, prompt: GivenPrompt, parent?: string | null): Promise<void>;
   /** A turn left the path (a swipe, a delete): the notes agents wrote in it read as they stood before it, save one changed since. The host tells RPH too (`Harness.turnLeft`). */
   turnLeft(scope: Scope): Promise<{ restored: string[]; kept: string[] }>;
   /** Waits for every trace event and log line given so far to be written. */
@@ -99,13 +102,15 @@ export async function createFolderHost(options: FolderHostOptions): Promise<Fold
   const fileSerial = new Serial();
   const files = folderFiles(site, fileSerial);
   const switches = folderSwitches(site);
+  const turns = folderTurns(site, () => clock.now());
 
   return {
     id: "folder",
     version: packageJson.version,
     dir: options.dir,
     files,
-    chat: folderChat(site),
+    chat: { ...folderChat(site), line: turns.line, source: turns.source },
+    names: folderNames(site),
     lore: folderLore(site),
     prompt: folderPrompt(site, clock),
     stores: folderStores(site),
@@ -135,16 +140,18 @@ export async function createFolderHost(options: FolderHostOptions): Promise<Fold
         }
       : {}),
 
-    async givePrompt(scope, prompt) {
+    async givePrompt(scope, prompt, parent) {
       await site.chat(scope);
       if (scope.turn === undefined) throw new Error("A prompt is given for a turn, and this scope names none.");
       const path = promptPath(site, scope.chat, scope.turn);
       await writeJson(path, givenPrompt(path, prompt));
+      await turns.asked({ ...scope, turn: scope.turn }, parent);
     },
 
     async turnLeft(scope) {
       await site.chat(scope);
       if (scope.turn === undefined) throw new Error("A turn leaves the path, and this scope names none.");
+      await turns.left({ ...scope, turn: scope.turn });
       return putBack(site, fileSerial, scope, scope.turn, (line) => line.path.startsWith(`${NOTES_FOLDER}/`));
     },
 

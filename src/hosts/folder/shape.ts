@@ -103,6 +103,8 @@ export interface ChatRecord {
   lore?: string[];
   /** The user whose chat it is: another user's scope is refused. Absent: any user the host serves. */
   user?: string;
+  /** The characters the chat keeps, each by its id and its name: what `names.played` finds a `plays` by. Absent: none. */
+  characters?: { id: string; name: string }[];
 }
 
 export function chatRecord(where: string, value: unknown): ChatRecord {
@@ -116,6 +118,13 @@ export function chatRecord(where: string, value: unknown): ChatRecord {
   }
   if (v.hiddenReadable !== undefined && typeof v.hiddenReadable !== "boolean") throw new ShapeError(where, `"hiddenReadable" must be true or false`);
   if (v.lore !== undefined && !(Array.isArray(v.lore) && v.lore.every((s) => typeof s === "string"))) throw new ShapeError(where, `"lore" must be a list of the lore sources the chat is bound to`);
+  if (v.characters !== undefined && !Array.isArray(v.characters)) throw new ShapeError(where, `"characters" must be a list of the chat's characters, each { "id", "name" }`);
+  const characters = Array.isArray(v.characters)
+    ? v.characters.map((raw, i) => {
+        const c = object(where, raw, `characters[${i}]`);
+        return { id: text(where, c.id, `characters[${i}].id`), name: text(where, c.name, `characters[${i}].name`) };
+      })
+    : undefined;
   return {
     character: text(where, v.character, "character"),
     preset: v.preset === undefined || v.preset === null ? null : presetRef(where, v.preset),
@@ -123,6 +132,7 @@ export function chatRecord(where: string, value: unknown): ChatRecord {
     ranges,
     ...(Array.isArray(v.lore) ? { lore: v.lore as string[] } : {}),
     ...(v.user !== undefined ? { user: text(where, v.user, "user") } : {}),
+    ...(characters !== undefined ? { characters } : {}),
   };
 }
 

@@ -232,7 +232,7 @@ class Played {
       ...lines.flatMap((m, index): GivenMessage[] => (m.hidden ? [] : [{ role: m.role, content: m.text, name: m.name, kind: "history", source: { id: m.id, index } }])),
     ];
     const prompt: PromptMessage[] = given.map(({ role, content, name }) => ({ role, content, ...(name !== undefined ? { name } : {}) }));
-    await this.host.givePrompt(scope, { messages: given });
+    await this.host.givePrompt(scope, { messages: given }, parent);
     const carry = this.flags.get("carry") ?? "continuing";
     if (carry !== "continuing" && carry !== "records" && carry !== "nothing") throw new Usage("--carry is continuing, records or nothing.");
     let streamed = false;

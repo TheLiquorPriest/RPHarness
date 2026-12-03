@@ -62,8 +62,8 @@ test("his answer with no words is his go on; without wait the call answers at on
   const run = await asking(s);
   expect(s.harness.live.answer(USER, run.run, run.asking[0]!.agent.id, "s-1", "")).toBe(true);
   expect((await turn).outcome.status).toBe("released");
-  expect(answered(s, "s-0")).toBe("Your words were put before the player. The call did not wait for his answer.");
-  expect(answered(s, "s-1")).toBe("The player says go on, with no words of his own.");
+  expect(answered(s, "s-0")).toBe("Your words were put before the player. The call did not wait for an answer.");
+  expect(answered(s, "s-1")).toBe("The player says go on, with no words of their own.");
   expect(s.trace.of("player_answered").map((record) => record.event)).toEqual([{ kind: "player_answered", call: "s-1", text: "" }]);
 });
 

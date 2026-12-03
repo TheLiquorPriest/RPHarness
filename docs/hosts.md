@@ -292,7 +292,7 @@ What the harness gives for them:
 ## Watching and steering a run
 
 Every member here is optional to call: a host that calls none of them runs as before. Each press is
-the owner's alone (`OWNER_ONLY`), or the agent he talks with, on his word in a talk.
+the owner's alone (`OWNER_ONLY`), or the agent the player talks with, on the player's word in a talk.
 
 - **A lane** of a chat: `live.pauseLane(user, chat, lane)` holds every agent whose `agentLane` is that
   lane (a standing session, a one-off helper, a job's agent) before its next request, and one that
@@ -302,11 +302,11 @@ the owner's alone (`OWNER_ONLY`), or the agent he talks with, on his word in a t
   `stopSession` stops one; one that begins later is not stopped. `SessionAtWork.state` reads
   `paused` for a session held by its lane.
 - **The player as an address of `say`** (`@player`): an agent's words are put before the person whose
-  chat it is, traced as every `say` (`spoke` with `to: "@player"`, its `callId`). Show them where he
-  reads. With `wait`, the agent waits (its session's state `waiting`), and the ask is listed in
+  chat it is, traced as every `say` (`spoke` with `to: "@player"`, its `callId`). Show them where the
+  player reads. With `wait`, the agent waits (its session's state `waiting`), and the ask is listed in
   `RunView.asking` (`PlayerAsk`: the asking agent, the call, the words, what it attached by name,
-  when) until `live.answer(user, run, agent, call, text)` gives his answer (`""`: go on, with no
-  words of his), traced `player_answered` on the asking agent; or until its agent's work stops or its
+  when) until `live.answer(user, run, agent, call, text)` gives the player's answer (`""`: go on, with
+  no words of their own), traced `player_answered` on the asking agent; or until its agent's work stops or its
   run ends, which takes it from the view. A definition named `player` is a problem of its file.
 - **A failed call tried again**: `live.retry(user, run, agent)` answers `"now"` where the agent waits
   to make a failed call again (the wait ends now), `"again"` where it is a standing session whose
@@ -316,8 +316,8 @@ the owner's alone (`OWNER_ONLY`), or the agent he talks with, on his word in a t
 - **What an agent runs on**: `live.runOn(user, run, agent, {connection?, model?, effort?})` (a
   connection by name or id, on its own model unless one is named) holds from the agent's next request
   to its run's end, its later stretches in the run included, above every setting; traced `runs_on`
-  at the call it took effect. It answers false, keeping nothing, for an agent not in a run of his
-  going on or a connection he has none of.
+  at the call it took effect. It answers false, keeping nothing, for an agent not in a run of the
+  player's going on or a connection the player has none of.
 - A talk's run ends with `run_ended` as a turn's does (`no-reply` where its answer ended, else
   `stopped`, `limit` or `failed`).
 

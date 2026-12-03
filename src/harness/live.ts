@@ -11,7 +11,8 @@
 // going on is here too (C-19): he pauses a run of his, lets it go, or says something to its main
 // agent, and every runner of the run asks the run's hold before each request. And his hand on the
 // chat's standing sessions (release 1.2.2): his words to one of them or into a shared window, his hold
-// of one session apart from its run, his stop of its stretch; and which of them work in each run.
+// of one session apart from its run, his stop of its stretch; and which of them work in each run. And
+// his hand on a lane of the chat: his hold of every agent of it, and his stop of its sessions at work.
 import type { AgentRef, JsonValue, LiveApi, LiveFilter, LiveItem, Log, RunScope, RunView, TracePort } from "../contract";
 import { Holds } from "../jobs/hold";
 import type { RunHold } from "../loop";
@@ -153,6 +154,18 @@ export class LiveHub implements LiveApi {
 
   stopSession(user: string, chat: string, key: string): boolean {
     return this.#live?.standing.stop(user, chat, key) ?? false;
+  }
+
+  pauseLane(user: string, chat: string, lane: string): boolean {
+    return this.holds.holdLane(user, chat, lane);
+  }
+
+  letGoLane(user: string, chat: string, lane: string): boolean {
+    return this.holds.letGoLane(user, chat, lane);
+  }
+
+  stopLane(user: string, chat: string, lane: string): boolean {
+    return this.#live?.standing.stopLane(user, chat, lane) ?? false;
   }
 
   #owns(user: string, run: string): boolean {

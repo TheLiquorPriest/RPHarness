@@ -274,6 +274,8 @@ export interface StandingApi {
   pause(user: string, chat: string, key: SessionKey): boolean;
   letGo(user: string, chat: string, key: SessionKey): boolean;
   stop(user: string, chat: string, key: SessionKey): boolean;
+  /** Stops the stretch of each session of the chat at work now whose agent's lane is `lane`, as `stop` stops one. False where none is at work. */
+  stopLane(user: string, chat: string, lane: string): boolean;
   /** Stops what the turn caused; its words stay, off every line without it. */
   turnLeft(scope: Scope): Promise<void>;
 }

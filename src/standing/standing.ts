@@ -1132,9 +1132,11 @@ export class Standing implements StandingApi {
     return out;
   }
 
-  /** Where a session stands now: held by the owner, listening, waiting in a say, working; idle where none of these, or where this process holds none of it. */
+  /** Where a session stands now: held by the owner (its own pause, or its lane's while a stretch of it works), listening, waiting in a say, working; idle where none of these, or where this process holds none of it. */
   #stateOf(user: string, chat: string, key: SessionKey, session: Session | undefined): StandingView["state"] {
     if (this.#d.holds.sessionHeld(user, chat, key)) return "paused";
+    const lane = session?.stretch?.ref?.agentLane;
+    if (lane !== undefined && this.#d.holds.laneHeld(user, chat, lane)) return "paused";
     if (session?.stretch === undefined) return "idle";
     if (session.listening > 0) return "listening";
     return session.waits > 0 ? "waiting" : "working";
@@ -1194,6 +1196,17 @@ export class Standing implements StandingApi {
     if (stretch === undefined) return false;
     this.#stopStretch(stretch);
     return true;
+  }
+
+  stopLane(user: string, chat: string, lane: string): boolean {
+    let stopped = false;
+    for (const session of this.#chats.get(chatKey(user, chat))?.sessions.values() ?? []) {
+      const stretch = session.stretch;
+      if (stretch?.ref?.agentLane !== lane) continue;
+      this.#stopStretch(stretch);
+      stopped = true;
+    }
+    return stopped;
   }
 
   async turnLeft(scope: Scope): Promise<void> {

@@ -1,11 +1,12 @@
 // What the owner can do to a run going on (§14 Live, C-19): hold it, so every agent of it waits at
 // its next call, and let it go; and say something to its main agent, which hears it at its next call.
-// Both are his own presses (`live.pause`, `live.letGo`, `live.say`) and each is the trace's too.
-// Everything here is invented.
+// Both are his own presses (`live.pause`, `live.letGo`, `live.say`) and each is the trace's too. He
+// holds a lane of a chat too (`live.pauseLane`, `live.letGoLane`): an agent of it that begins after
+// the press waits before its first call. Everything here is invented.
 import { afterEach, describe, expect, test } from "bun:test";
 import { gate } from "../../src/testing/rig";
 import { jobOf } from "../jobs/support";
-import { request, type Stage, stage, textOf, USER } from "./support";
+import { CHAT, request, type Stage, stage, textOf, USER } from "./support";
 
 let open: Stage | undefined;
 afterEach(async () => {
@@ -15,6 +16,7 @@ afterEach(async () => {
 
 const LEAD = "---\nname: lead\ndescription: Fixture lead.\nmodel: default\ntools: [todo]\ngiven:\n  - briefing\n---\nFixture lead: you run the turn.\n";
 const KEEPER = "---\nname: keeper\ndescription: Fixture keeper of the tower's records.\nmodel: default\ntools: [todo]\n---\nFixture keeper: you count what you are asked to count.\n";
+const CLERK = "---\nname: clerk\ndescription: Fixture clerk of the tower's records.\nmodel: default\nlane: record\ntools: [todo]\n---\nFixture clerk: you write down what you are asked to.\n";
 const BRIEF = "Count the bells in the tower.";
 const MORE = { call: "todo", args: { items: [{ text: "count the rest" }] } };
 
@@ -99,5 +101,30 @@ describe("a run the owner holds", () => {
 
     expect(s.trace.records.some((record) => record.event.kind === "paused")).toBe(false);
     expect(s.model.requests[1]!.messages.some((message) => message.role === "user" && textOf(message).includes("Count the lamps as well."))).toBe(true);
+  });
+});
+
+describe("a lane the owner holds", () => {
+  test("an agent of a paused lane that begins after the press waits before its first call, and goes on when the lane is let go", async () => {
+    const s = (open = await stage({ files: { ".agents/clerk.md": CLERK }, answers: [{ pieces: [{ text: "Written down." }] }] }));
+    const live = s.harness.live;
+    expect(live.pauseLane(USER, CHAT, "record")).toBe(true);
+    expect(live.pauseLane(USER, CHAT, "record")).toBe(false);
+
+    const job = jobOf(await s.harness.jobs!.start(request("t1").scope, { agent: "clerk", brief: BRIEF }));
+    await s.trace.seen((record) => record.run === job.id && record.event.kind === "paused");
+    expect(s.model.requests).toHaveLength(0);
+    // There is no hold of another lane to let go.
+    expect(live.letGoLane(USER, CHAT, "story")).toBe(false);
+    expect(live.letGoLane(USER, CHAT, "record")).toBe(true);
+    expect(live.letGoLane(USER, CHAT, "record")).toBe(false);
+    await s.trace.seen((record) => record.run === job.id && record.event.kind === "job" && record.event.job.state === "done");
+    expect(s.model.requests).toHaveLength(1);
+    const mine = s.trace.records.filter((record) => record.run === job.id).map((record) => record.event);
+    expect(mine.filter((event) => event.kind === "paused" || event.kind === "resumed").map((event) => [event.kind, "call" in event ? event.call : undefined])).toEqual([
+      ["paused", 1],
+      ["resumed", 1],
+    ]);
+    expect(live.stopLane(USER, CHAT, "record")).toBe(false);
   });
 });

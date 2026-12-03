@@ -5,8 +5,10 @@
 // it asks the owner about. Held for one, let go of that one, it stays held for the others. Nothing
 // here decides anything by itself: each change is the owner's press, or a job's own start naming an
 // ask point; the runner only waits where it is told to. Beside the runs, the owner holds one standing
-// session of a chat apart (release 1.2.2): its agent waits before each request, in whatever run its
-// stretch counts to, while the rest of the run goes on.
+// session of a chat apart (release 1.2.2), or one lane of a chat (every agent of it whose `agentLane`
+// is that lane: a standing session, a one-off helper, a job's agent): such an agent waits before each
+// request, in whatever run it works in, while the rest of the run goes on. An agent held by its
+// session's pause and its lane's both stays held until both are let go.
 import type { AgentRef } from "../contract";
 import type { RunHold } from "../loop";
 
@@ -38,15 +40,39 @@ function sessionHold(user: string, chat: string, key: string): string {
   return `session ${JSON.stringify([user, chat, key])}`;
 }
 
+/** What the owner's hold of one lane of a chat is kept by, apart from every run's and every session's. */
+function laneHold(user: string, chat: string, lane: string): string {
+  return `lane ${JSON.stringify([user, chat, lane])}`;
+}
+
 export class Holds {
   readonly #runs = new Map<string, RunState>();
 
-  /** The hold of one run, for the runner that works in it: a run that is not held or has gone is simply not held. Its agent with a key is held apart too where the owner held that session. */
+  /** The hold of one run, for the runner that works in it: a run that is not held or has gone is simply not held. Its agent is held apart too where the owner held its session (by its key) or its lane. */
   of(run: string): RunHold {
     return this.#bare(run, (agent, scope) => {
-      const id = agent.key === undefined || scope.chat === undefined ? undefined : sessionHold(scope.user, scope.chat, agent.key);
-      return id !== undefined && this.held(id) ? this.#bare(id) : undefined;
+      if (scope.chat === undefined) return undefined;
+      const ids = [...(agent.key !== undefined ? [sessionHold(scope.user, scope.chat, agent.key)] : []), ...(agent.agentLane !== undefined ? [laneHold(scope.user, scope.chat, agent.agentLane)] : [])];
+      return ids.some((id) => this.held(id)) ? this.#any(ids) : undefined;
     });
+  }
+
+  /** A hold that stands while any of `ids` holds: the agent goes on once each is let go. The owner's words are said to a run, never to a session or a lane. */
+  #any(ids: readonly string[]): RunHold {
+    const holds = this;
+    return {
+      get held(): boolean {
+        return ids.some((id) => holds.held(id));
+      },
+      until: async (signal: AbortSignal) => {
+        for (;;) {
+          const id = ids.find((one) => holds.held(one));
+          if (id === undefined || signal.aborted) return;
+          await holds.#until(id, signal);
+        }
+      },
+      said: () => [],
+    };
   }
 
   #bare(id: string, agent?: RunHold["agent"]): RunHold {
@@ -77,6 +103,24 @@ export class Holds {
   /** Whether the owner holds one standing session now. */
   sessionHeld(user: string, chat: string, key: string): boolean {
     return this.held(sessionHold(user, chat, key));
+  }
+
+  /** Holds one lane of a chat (`LiveApi.pauseLane`): false where it was held already. */
+  holdLane(user: string, chat: string, lane: string): boolean {
+    return this.add(laneHold(user, chat, lane), "paused");
+  }
+
+  /** Lets the owner's hold of one lane go: false where there was none. */
+  letGoLane(user: string, chat: string, lane: string): boolean {
+    const id = laneHold(user, chat, lane);
+    const dropped = this.drop(id, "paused");
+    if (dropped && !this.held(id)) this.close(id);
+    return dropped;
+  }
+
+  /** Whether the owner holds one lane of a chat now. */
+  laneHeld(user: string, chat: string, lane: string): boolean {
+    return this.held(laneHold(user, chat, lane));
   }
 
   /** Whether the run is held, for any reason. */

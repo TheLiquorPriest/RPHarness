@@ -710,6 +710,12 @@ export interface LiveApi {
   letGoSession(user: string, chat: string, key: string): boolean;
   /** Stops the stretch of one session under way, and what it started; its inbox and its work so far stay. False where no stretch of it is at work. Owner's presses only. */
   stopSession(user: string, chat: string, key: string): boolean;
+  /** Holds every agent of the chat whose agentLane is `lane` before its next request, and a stretch begun meanwhile before its first, each emitting `paused`. False: he holds it already. Owner's presses only, or the agent he talks with, on his word (C-24). */
+  pauseLane(user: string, chat: string, lane: string): boolean;
+  /** Lets his pause of the lane go; an agent held by it alone goes on, with the call-level `resumed`. False where there was none. */
+  letGoLane(user: string, chat: string, lane: string): boolean;
+  /** Stops each standing session of the lane at work in the chat now, and what each started, as stopSession stops one. False where none is at work. */
+  stopLane(user: string, chat: string, lane: string): boolean;
 }
 
 // ---------------------------------------------------------------- usage

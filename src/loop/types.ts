@@ -290,9 +290,10 @@ export interface RunHold {
   /** What the owner said to this agent since it last asked, in the order he said it, taken out: only the run's main agent is given any. */
   said(agent: AgentRef): string[];
   /**
-   * The hold of one agent of the run besides the run's own: a standing session's, by its key, which
-   * the owner pauses apart from the run (`LiveApi.pauseSession`). Asked at each request after the
-   * run's own; undefined where nothing holds that agent apart.
+   * The hold of one agent of the run besides the run's own: its standing session's, by its key
+   * (`LiveApi.pauseSession`), and its lane's, by its `agentLane` (`LiveApi.pauseLane`), which the
+   * owner pauses apart from the run. Asked at each request after the run's own; undefined where
+   * nothing holds that agent apart.
    */
   agent?(agent: AgentRef, scope: RunScope): RunHold | undefined;
 }

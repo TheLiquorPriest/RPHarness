@@ -8,6 +8,11 @@
 // text (`cache/draft.json`: its edits, and the thing of the lead's window that holds it whole, so
 // `reply:<part>` names it again). What was changed by someone other than the writer since the
 // writer last saw a part is kept with it, for the writer's next call to be shown.
+//
+// The draft is the turn's shared window `reply` (release 1.2.2's design, section 6; `src/windows/`):
+// where it is opened as that window (`DraftDeps.window`), its making (the lead its owner, its writers
+// by name) and every change of a part, a version, go to the window's record in the turn's folder
+// (`windows/reply/`), its parts staying where the draft keeps them.
 import type { AgentRef, FilesPort, Log, Scope } from "../contract";
 
 /** The name of the part of a reply written in one piece: what guidance, rules and `reply:<part>` call it. */
@@ -39,6 +44,24 @@ export function isPartName(name: string): boolean {
 /** A change made to a part by someone other than its writer: a passage and what replaced it (every place it stood, with `all`), or the part's whole new text. */
 export type PartEdit = { old: string; new: string; all: boolean } | { text: string };
 
+/** A text mended by an edit: the text it becomes, how many places changed, and where the first change begins; or why nothing changed. */
+export function mend(text: string, edit: PartEdit): { ok: true; text: string; times: number; at?: number } | { ok: false; why: "unmatched" | "ambiguous"; times?: number } {
+  if ("text" in edit) return { ok: true, text: edit.text, times: 1 };
+  const times = count(text, edit.old);
+  if (edit.old === "" || times === 0) return { ok: false, why: "unmatched" };
+  if (times > 1 && !edit.all) return { ok: false, why: "ambiguous", times };
+  const at = text.indexOf(edit.old);
+  return { ok: true, text: edit.all ? text.split(edit.old).join(edit.new) : `${text.slice(0, at)}${edit.new}${text.slice(at + edit.old.length)}`, times, at };
+}
+
+/** The reply's window's record (`windows/reply/`), which the draft tells each change of its own. */
+export interface DraftRecord {
+  /** Its making: its owner (the turn's lead) and its writers by name; every agent of the chat reads it. Recorded once a turn. */
+  made(owner: AgentRef, writers: readonly string[]): void;
+  /** A version of a part: its whole text or the edit made, who made it where known, and the owner's reason for an amendment. `first`: the part is new, at its place. */
+  changed(part: DraftPart, change: PartEdit, by: AgentRef | undefined, first: boolean, reason?: string): void;
+}
+
 export interface DraftPart {
   name: string;
   /** Its place in the reply, from 1, fixed when it was first asked for. */
@@ -65,6 +88,8 @@ export interface DraftDeps {
   log: Log;
   /** A write under way, for the turn's end to wait on. */
   track(write: Promise<unknown>): void;
+  /** The record of the window `reply` the draft is, where it is opened as that window. */
+  window?: DraftRecord;
 }
 
 /** The line of `text` that holds the stretch from `at`: enough to see a change took. */
@@ -101,6 +126,11 @@ export class ReplyDraft {
     this.#keepState();
   }
 
+  /** The window `reply`'s making: the turn's lead its owner, and its writers by their definitions' names (the `writer:` definition, each that holds `reply_edit`). Recorded once a turn; a turn gone on with keeps what it recorded. */
+  made(owner: AgentRef, writers: readonly string[]): void {
+    this.#d.window?.made(owner, writers);
+  }
+
   /** The parts, in their order. */
   parts(): readonly DraftPart[] {
     return this.#parts;
@@ -115,8 +145,8 @@ export class ReplyDraft {
     return this.#d.turn === undefined ? undefined : `${this.#d.turn}${DRAFT_FOLDER}${String(part.order).padStart(2, "0")}-${part.name}.md`;
   }
 
-  /** The writer's text for a part: a new part after the others, or one written again in its place. What was changed in it before is what the writer was shown, and is cleared. */
-  write(name: string, text: string, by: AgentRef): { part: DraftPart; again: boolean } {
+  /** The writer's text for a part: a new part after the others, or one written again in its place. What was changed in it before is what the writer was shown, and is cleared. `reason`: the owner's, for an amendment of a part locked in the window `reply`. */
+  write(name: string, text: string, by: AgentRef, reason?: string): { part: DraftPart; again: boolean } {
     const had = this.part(name);
     const part = had ?? { name, order: (this.#parts.at(-1)?.order ?? 0) + 1, text, since: [], edits: 0 };
     part.text = text;
@@ -124,27 +154,22 @@ export class ReplyDraft {
     part.since = [];
     if (had === undefined) this.#parts.push(part);
     this.#keep(part);
+    this.#d.window?.changed(part, { text }, by, had === undefined, reason);
     return { part, again: had !== undefined };
   }
 
-  /** A part mended in place: a passage and what replaces it (once, or every place with `all`), or its whole new text. */
-  edit(name: string, edit: PartEdit): Edited {
+  /** A part mended in place: a passage and what replaces it (once, or every place with `all`), or its whole new text. `by`: who mended it, where known; `reason`: the owner's, for an amendment. */
+  edit(name: string, edit: PartEdit, by?: AgentRef, reason?: string): Edited {
     const part = this.part(name);
     if (part === undefined) return { ok: false, why: "no_part" };
-    let at: number | undefined;
-    let times = 1;
-    if ("text" in edit) part.text = edit.text;
-    else {
-      times = count(part.text, edit.old);
-      if (edit.old === "" || times === 0) return { ok: false, why: "unmatched" };
-      if (times > 1 && !edit.all) return { ok: false, why: "ambiguous", times };
-      at = part.text.indexOf(edit.old);
-      part.text = edit.all ? part.text.split(edit.old).join(edit.new) : `${part.text.slice(0, at)}${edit.new}${part.text.slice(at + edit.old.length)}`;
-    }
+    const mended = mend(part.text, edit);
+    if (!mended.ok) return mended;
+    part.text = mended.text;
     part.since.push(edit);
     part.edits += 1;
     this.#keep(part);
-    return { ok: true, part, times, ...(at !== undefined ? { at: lineAt(part.text, at) } : {}) };
+    this.#d.window?.changed(part, edit, by, false, reason);
+    return { ok: true, part, times: mended.times, ...(mended.at !== undefined ? { at: lineAt(part.text, mended.at) } : {}) };
   }
 
   /** What was changed in each part since the writer last saw it, in the parts' order; then the writer has seen it. */

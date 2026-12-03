@@ -4,8 +4,13 @@
 // cost once, and the window puts them in place at the agent's next request. Code refuses nothing and
 // decides nothing for the agent: a change that cannot be made says why. Its answers are the lines of
 // `.prompts/window.md`; its description and arguments are `.tools/window.md`.
+//
+// Shared windows (release 1.2.2's design, section 6) are rooms it opens into its own window (`open`,
+// `close`) and, as their owner, makes, locks and changes the members of (`make`, `lock`, `members`);
+// what one call asks of them is done first, in that order, then what it asks of its own window.
 import type { AgentRef, JsonObject, JsonValue } from "../contract";
 import type { Asked, LedgerRow, Window, WindowAsk } from "../loop/window";
+import type { SharedWindows, WindowAnswer, WindowLife, WindowMember } from "../windows/api";
 import { answer, argumentsOf, fieldsOf, type OwnTool, text, type ToolText, type Words } from "./kit";
 
 /** The tool's name, and its family's. */
@@ -19,6 +24,90 @@ export interface WindowToolDeps {
   text: ToolText | undefined;
   /** `limits.cachedWeight` and `limits.cacheWriteWeight`, which its answers name. */
   weights(): { cached: number; write: number };
+  /** The run's shared windows; none: there are none here. */
+  shared?: SharedWindows;
+}
+
+const LIVES: readonly WindowLife[] = ["turn", "scene", "chat"];
+
+/** The members a list argument gives: each `{who, as}`, `as` a writer or a reader (a writer where it says neither). */
+function membersOf(value: JsonValue | undefined): WindowMember[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item) => {
+    const fields = fieldsOf(item);
+    const who = typeof item === "string" ? item : text(fields, "who");
+    if (who === undefined || who.trim() === "") return [];
+    return [{ who: who.trim(), as: text(fields, "as") === "reader" ? ("reader" as const) : ("writer" as const) }];
+  });
+}
+
+/** A shared window's refusal as its line (`shared_<why>`), with what it names. */
+export function refusedLine(refused: Exclude<WindowAnswer, { ok: unknown }>, words: Words): string | undefined {
+  return words(`shared_${refused.refused}`, { window: refused.window, ...(refused.part !== undefined ? { part: refused.part } : {}), ...(refused.owner !== undefined ? { owner: refused.owner } : {}), ...(refused.times !== undefined ? { times: refused.times } : {}) });
+}
+
+/** What one call asks of shared windows, done in order: each answer's line, and whether any was refused. */
+async function sharedAsked(given: Readonly<Record<string, JsonValue>>, agent: AgentRef, window: Window | undefined, shared: SharedWindows | undefined, words: Words): Promise<{ lines: string[]; refused: boolean; asked: boolean }> {
+  const make = given["make"] === undefined || given["make"] === null ? undefined : fieldsOf(given["make"]);
+  const members = given["members"] === undefined || given["members"] === null ? undefined : fieldsOf(given["members"]);
+  const lock = given["lock"] === undefined || given["lock"] === null ? undefined : fieldsOf(given["lock"]);
+  const open = names(given["open"]).map((item) => item.name.trim());
+  const close = names(given["close"]).map((item) => item.name.trim());
+  const asked = make !== undefined || members !== undefined || lock !== undefined || open.length > 0 || close.length > 0;
+  const lines: (string | undefined)[] = [];
+  let refused = false;
+  if (!asked) return { lines: [], refused, asked };
+  if (shared === undefined) return { lines: [words("no_shared") ?? ""].filter((line) => line !== ""), refused: true, asked };
+  /** An answer's line: what it did (`done`, with the fields it says), or why it was refused. */
+  const said = (got: WindowAnswer, done: string, fields: JsonObject): void => {
+    if ("ok" in got) lines.push(words(done, fields));
+    else {
+      refused = true;
+      lines.push(refusedLine(got, words));
+    }
+  };
+  if (make !== undefined) {
+    const name = text(make, "name")?.trim() ?? "";
+    const life = LIVES.find((one) => one === text(make, "life")) ?? "turn";
+    const parts = Array.isArray(make["parts"]) ? make["parts"].flatMap((item) => {
+      const fields = fieldsOf(item);
+      const part = text(fields, "name");
+      return part === undefined ? [] : [{ name: part.trim(), text: text(fields, "text") ?? "" }];
+    }) : [];
+    const got = await shared.make(agent, name, { life, members: membersOf(make["members"]), parts });
+    said(got, "made", { window: name, life, [life]: true, parts: "ok" in got ? got.ok.parts.length : 0 });
+  }
+  if (members !== undefined) {
+    const name = text(members, "name")?.trim() ?? "";
+    const add = membersOf(members["add"]);
+    const remove = names(members["remove"]).map((item) => item.name.trim());
+    const got = await shared.members(agent, name, { ...(add.length > 0 ? { add } : {}), ...(remove.length > 0 ? { remove } : {}) });
+    said(got, "members_changed", { window: name, ...(add.length > 0 ? { added: add.map((member) => `${member.who} (${member.as})`) } : {}), ...(remove.length > 0 ? { removed: remove } : {}) });
+  }
+  if (lock !== undefined) {
+    const name = text(lock, "name")?.trim() ?? "";
+    const part = text(lock, "part")?.trim();
+    const got = await shared.lock(agent, name, part === "" ? undefined : part);
+    said(got, "locked", { window: name, ...(part !== undefined && part !== "" ? { part } : {}) });
+  }
+  for (const name of open) {
+    if (window === undefined) {
+      refused = true;
+      lines.push(words("no_window"));
+      break;
+    }
+    const got = await window.open(name);
+    const role = "ok" in got ? shared.role(agent, name) : undefined;
+    said(got, "opened", "ok" in got ? { window: name, life: got.ok.life, [got.ok.life]: true, parts: got.ok.parts.length, said: got.ok.conversation.length, ...(role !== undefined ? { role, [role]: true } : {}) } : {});
+  }
+  for (const name of close) {
+    if (window?.close(name) === true) lines.push(words("closed", { window: name }));
+    else {
+      refused = true;
+      lines.push(words("not_open", { window: name }));
+    }
+  }
+  return { lines: lines.filter((line): line is string => line !== undefined && line !== ""), refused, asked };
 }
 
 /** The names a list argument gives, each as written: a text, or an object's `name`. */
@@ -73,6 +162,7 @@ function said(asked: Asked, words: Words, weights: { cached: number; write: numb
 }
 
 export function windowTool(deps: WindowToolDeps): OwnTool {
+  const member = { type: "object", properties: { who: { type: "string" }, as: { type: "string", enum: ["writer", "reader"] } }, required: ["who"] };
   return {
     name: WINDOW,
     family: WINDOW,
@@ -83,6 +173,15 @@ export function windowTool(deps: WindowToolDeps): OwnTool {
         let_go: { type: "array", items: { type: "object", properties: { name: { type: "string" }, note: { type: "string" } }, required: ["name"] } },
         bring_back: { type: "array", items: { type: "string" } },
         handoff: { type: "object", properties: { note: { type: "string" }, keep: { type: "array", items: { type: "string" } } }, required: ["note"] },
+        open: { type: "array", items: { type: "string" } },
+        close: { type: "array", items: { type: "string" } },
+        make: {
+          type: "object",
+          properties: { name: { type: "string" }, life: { type: "string", enum: [...LIVES] }, members: { type: "array", items: member }, parts: { type: "array", items: { type: "object", properties: { name: { type: "string" }, text: { type: "string" } }, required: ["name", "text"] } } },
+          required: ["name", "life"],
+        },
+        lock: { type: "object", properties: { name: { type: "string" }, part: { type: "string" } }, required: ["name"] },
+        members: { type: "object", properties: { name: { type: "string" }, add: { type: "array", items: member }, remove: { type: "array", items: { type: "string" } } }, required: ["name"] },
       },
       [],
       deps.text,
@@ -90,22 +189,25 @@ export function windowTool(deps: WindowToolDeps): OwnTool {
     async run(args, ctx) {
       const words = await deps.words();
       const window = deps.of(ctx.agent);
-      if (window === undefined) return answer(words("no_window"), true);
       const given = fieldsOf(args);
+      const shared = await sharedAsked(given, ctx.agent, window, deps.shared, words);
       const handoff = given["handoff"] === undefined || given["handoff"] === null ? undefined : fieldsOf(given["handoff"]);
       const asked: WindowAsk = {
         letGo: names(given["let_go"]),
         bringBack: names(given["bring_back"]).map((item) => item.name),
         ...(handoff !== undefined ? { handoff: { note: text(handoff, "note") ?? "", keep: names(handoff["keep"]).map((item) => item.name) } } : {}),
       };
-      if (asked.letGo.length === 0 && asked.bringBack.length === 0 && asked.handoff === undefined) {
+      const own = asked.letGo.length > 0 || asked.bringBack.length > 0 || asked.handoff !== undefined;
+      if (shared.asked && !own) return answer(shared.lines.join("\n"), shared.refused);
+      if (window === undefined) return answer([...shared.lines, words("no_window")].filter((line) => line !== undefined && line !== "").join("\n"), true);
+      if (!own) {
         const { rows, tokens } = window.ledger();
         if (rows.length === 0) return answer(words("nothing"));
         const lines = [words("ledger", { count: rows.length, tokens }), ...rows.map((row) => words("item", rowFields(row)))];
         return answer(lines.filter((line): line is string => line !== undefined && line !== "").join("\n"));
       }
       const outcome = await window.ask(asked, ctx.callId);
-      return answer(said(outcome, words, deps.weights()).join("\n"), !outcome.queued);
+      return answer([...shared.lines, ...said(outcome, words, deps.weights())].join("\n"), shared.refused || !outcome.queued);
     },
   };
 }

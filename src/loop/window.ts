@@ -29,18 +29,30 @@
 // back. What was let go is kept whole for the harness to keep (`keep`), so that it comes back after a
 // restart: a window made with what was kept puts the same changes in place at its first request,
 // a handoff in place of the work up to the call that asked it, and what came after as it was.
+//
+// A shared window (`src/windows/`) is opened into the window (`open`): at the next request, one
+// message after the agent's work lays it out, a thing `window:<name>` with a thing inside it for each
+// part (`window:<name>/<part>`) and one for its conversation (`window:<name>#said`), each let go,
+// brought back or kept by a handoff as any thing is. At each request after, what others changed in
+// each window it holds open since it last looked (versions of parts, words said, members added and
+// removed) goes after its work in one message. What it has seen of a window is the number of the
+// window's newest change it was shown (the windows' own count, `SharedWindows.since`), kept with what
+// it holds open (`KeptWindow.opened`), so a window made again from what was kept opens each again as
+// it stands and shows only what changed after.
 // Every word a model reads here comes from the words its builder gives (`.prompts/window.md`,
-// `.prompts/window-kept.md`).
+// `.prompts/window-kept.md`, `.prompts/window-changed.md`).
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ImageContent, Message, TextContent, ToolResultMessage } from "@earendil-works/pi-ai";
-import type { AgentRef, JsonObject, RequestPartKind, TraceEvent, WindowItem } from "../contract";
+import type { AgentRef, JsonObject, RequestPartKind, SharedWindowView, TraceEvent, WindowItem } from "../contract";
 import { messageText, promptTokens, tokensOf } from "../model/tokens";
+import type { SharedWindows, WindowAnswer, WindowChange, WindowLife } from "../windows/api";
+import { laidOut, roleIn, whoOf } from "../windows/kept";
 import { madeAs, madeOf } from "./runner";
 import type { RunTrace } from "./trace";
 import type { Described, PartSize, PendingRequest, RequestPoint, RequestSpan } from "./types";
 
 /** What a thing of a window is. */
-export type ThingKind = "prompt" | "lore" | "briefing" | "given" | "carry" | "call" | "work";
+export type ThingKind = "prompt" | "lore" | "briefing" | "given" | "carry" | "call" | "work" | "window";
 
 /** A message a builder placed, with the things it holds as text, each by its offsets into the message's text (its text parts, joined). */
 export interface PlacedHome {
@@ -66,8 +78,10 @@ export interface PlacedThing {
 export interface WindowWords {
   /** A line of `.prompts/window.md`, filled in; undefined where the file has none. */
   line(name: string, fields: JsonObject): string | undefined;
-  /** The message that holds a note and things whole (`.prompts/window-kept.md`): a handoff's fresh window, or what came back where its place was gone. */
+  /** The message that holds a note and things whole (`.prompts/window-kept.md`): a handoff's fresh window, or what came back where its place was gone; and a shared window opened into it (its `window` block). */
   kept(fields: JsonObject): string | undefined;
+  /** What others changed in the shared windows it holds open since it last looked (`.prompts/window-changed.md`); none: nothing is said of it. */
+  changed?(fields: JsonObject): string | undefined;
 }
 
 /**
@@ -78,6 +92,8 @@ export interface WindowWords {
 export interface KeptWindow {
   things: KeptThing[];
   handoff?: { note: string; keep: string[]; after: string };
+  /** The shared windows it holds open, each with the number of the window's newest change it was shown (`SharedWindows.since`). Absent in what a build before kept: none. */
+  opened?: { name: string; seen: number }[];
 }
 
 export interface KeptThing {
@@ -107,6 +123,8 @@ export interface WindowDeps {
   keep?(kept: KeptWindow): void;
   /** A message the window put in place of one its builder placed: marks the copy as the original was marked (`requests.ts` `placed`). */
   copied?(from: AgentMessage, to: AgentMessage): void;
+  /** The run's shared windows, which `open` opens into the window and whose changes it shows. None: none opens. */
+  shared?: Pick<SharedWindows, "read" | "since">;
 }
 
 /** One row of the ledger: a thing, what it is, its size, its age in calls, and where it stands. */
@@ -160,8 +178,17 @@ export interface Asked {
   queued: boolean;
 }
 
-/** A change waiting for the next request; one made again after a restart is `quiet` (it was told when it was made), and a thing brought back after the work then goes `after` the results of the call its message stood after. */
-type Change = { op: "let_go"; name: string; note?: string; quiet?: true } | { op: "bring_back"; name: string; quiet?: true; after?: string } | { op: "handoff"; note: string; keep: readonly string[]; after: string; quiet?: true };
+/**
+ * A change waiting for the next request; one made again after a restart is `quiet` (it was told when it was made), and a thing brought back after the work then goes `after` the results of the call its message stood after.
+ * A shared window opened (`open`, as it was read, with the newest change it was then shown) or closed; one held open before a restart (`reopen`), read again at the next request.
+ */
+type Change =
+  | { op: "let_go"; name: string; note?: string; quiet?: true }
+  | { op: "bring_back"; name: string; quiet?: true; after?: string }
+  | { op: "handoff"; note: string; keep: readonly string[]; after: string; quiet?: true }
+  | { op: "open"; name: string; view: SharedWindowView; seen: number; quiet?: true }
+  | { op: "reopen"; name: string; seen: number }
+  | { op: "close"; name: string; life: WindowLife };
 
 /** A cut of a message's text: its stretch, and what stands there in its place. */
 interface Cut {
@@ -177,12 +204,14 @@ interface Home {
   part: RequestPartKind;
   partName?: string;
   things: Thing[];
-  /** A message of the window's own making: a handoff's fresh window (`handoff`), or what brings a thing back after the work (`back`). Its builder placed every other. */
-  made?: "handoff" | "back";
+  /** A message of the window's own making: a handoff's fresh window (`handoff`), what brings a thing back after the work (`back`), or a shared window opened (`open`). Its builder placed every other. */
+  made?: "handoff" | "back" | "open";
   /** Placed by its builder after the agent's work began (`place`): what stands after it is the agent's own work all the same. */
   later?: true;
   /** For what brings a thing back after the work: the call whose results it came after, none where it came first. */
   after?: string;
+  /** For a shared window opened: its name. */
+  window?: string;
 }
 
 interface Place {
@@ -383,11 +412,40 @@ export class Window {
   readonly #aliases = new Map<string, string>();
   /** By a thing's own name: the other name it goes by now, where it does, and what its ledger row and line say beside its own. */
   readonly #named = new Map<string, { alias?: string; what: () => JsonObject }>();
+  /** The shared windows it holds open, each with the number of the window's newest change it was shown and its life. */
+  readonly #opened = new Map<string, { seen: number; life: WindowLife }>();
+  /** Whether what it was shown of a window moved since its window was last kept. */
+  #seenMoved = false;
 
   constructor(deps: WindowDeps, homes: readonly PlacedHome[], things: readonly PlacedThing[], kept?: KeptWindow) {
     this.#d = deps;
     this.#placeAll(homes, things, 0, false);
     if (kept !== undefined) this.#restore(kept);
+  }
+
+  /**
+   * Opens a shared window into the window at the next request, as it stands now, read as the agent
+   * may read it: what it read, or why it may not. A window it holds open already is laid out again
+   * as it stands, in place of what held it.
+   */
+  async open(name: string): Promise<WindowAnswer> {
+    const shared = this.#d.shared;
+    if (shared === undefined) return { refused: "no_window", window: name };
+    const read = await shared.read(this.#d.agent, name);
+    if (!("ok" in read)) return read;
+    const seen = Math.max(0, ...(await shared.since(name, 0)).map((change) => change.to));
+    this.#queued = this.#queued.filter((change) => !((change.op === "open" || change.op === "reopen" || change.op === "close") && change.name === name));
+    this.#queued.push({ op: "open", name, view: read.ok, seen });
+    return read;
+  }
+
+  /** Closes a shared window it holds open, at the next request: what held it leaves the window. False where it holds none of that name open. */
+  close(name: string): boolean {
+    const open = this.#opened.get(name);
+    if (open === undefined && !this.#queued.some((change) => (change.op === "open" || change.op === "reopen") && change.name === name)) return false;
+    this.#queued = this.#queued.filter((change) => !((change.op === "open" || change.op === "reopen" || change.op === "close") && change.name === name));
+    if (open !== undefined) this.#queued.push({ op: "close", name, life: open.life });
+    return true;
   }
 
   /**
@@ -503,22 +561,27 @@ export class Window {
    */
   async check(request: PendingRequest): Promise<readonly RequestSpan[] | undefined> {
     this.#seen(request);
+    await this.#reopened();
     const queued = this.#queued;
     this.#queued = [];
     const { from, to } = request.context;
     const scene: Scene = { fixed: request.messages.slice(from, to), work: request.messages.slice(to) };
     const done = queued.length === 0 ? [] : await this.#putAll(queued, scene, request.call - 1);
+    this.#told(queued, request.parent);
+    const news = await this.#news(scene);
+    const moved = queued.length > 0 || news;
     const changed = [...request.messages.slice(0, from), ...scene.fixed, ...scene.work];
     // The run's own point sees the request as the changes leave it, so a compaction it still needs goes in the same step.
-    const asked: PendingRequest = queued.length === 0 ? request : { ...request, messages: changed, context: { from, to: from + scene.fixed.length }, tokens: request.tokens + promptTokens(changed as Message[], this.#d.ratio) - promptTokens(request.messages as Message[], this.#d.ratio) };
+    const asked: PendingRequest = !moved ? request : { ...request, messages: changed, context: { from, to: from + scene.fixed.length }, tokens: request.tokens + promptTokens(changed as Message[], this.#d.ratio) - promptTokens(request.messages as Message[], this.#d.ratio) };
     const inner = await this.#inner?.check(asked);
     const compacted = inner !== undefined && inner.length > 0;
     if (compacted) this.#followed(asked, inner);
     const now = compacted ? spliced(asked, inner, this.#d.ratio) : asked;
     // What the request holds from here, for what the window says of it until the next.
     this.#last = now;
-    if (queued.length === 0) {
-      if (compacted) this.#d.keep?.(this.kept());
+    if (!moved) {
+      if (compacted || this.#seenMoved) this.#d.keep?.(this.kept());
+      this.#seenMoved = false;
       return inner;
     }
     const spans = [differ(request.messages.slice(from, to), now.messages.slice(from, now.context.to), from, false), differ(request.messages.slice(to), now.messages.slice(now.context.to), to, true)].filter((span): span is RequestSpan => span !== undefined);
@@ -533,6 +596,7 @@ export class Window {
       }
     }
     this.#d.keep?.(this.kept());
+    this.#seenMoved = false;
     return spans.length > 0 ? spans : undefined;
   }
 
@@ -540,6 +604,53 @@ export class Window {
   async #putAll(queued: readonly Change[], scene: Scene, calls: number): Promise<Done[]> {
     const words = await this.#d.words();
     return queued.flatMap((change) => this.#put(change, scene, words, calls));
+  }
+
+  /** Each shared window held open before a restart, read again as the agent may read it now, to open as it stands; one it may no longer read is held open no more. */
+  async #reopened(): Promise<void> {
+    if (!this.#queued.some((change) => change.op === "reopen")) return;
+    const resolved: Change[] = [];
+    for (const change of this.#queued) {
+      if (change.op !== "reopen") resolved.push(change);
+      else {
+        const read = await this.#d.shared?.read(this.#d.agent, change.name);
+        if (read !== undefined && "ok" in read) resolved.push({ op: "open", name: change.name, view: read.ok, seen: change.seen, quiet: true });
+      }
+    }
+    this.#queued = resolved;
+  }
+
+  /** Tells the trace of each shared window opened or closed at this request (not one opened again after a restart). */
+  #told(queued: readonly Change[], parent: PendingRequest["parent"]): void {
+    for (const change of queued) {
+      if (change.op === "open" && change.quiet !== true) this.#d.trace.event(this.#d.agent, parent, { kind: "window_changed", window: change.name, life: change.view.life, op: "opened" });
+      if (change.op === "close") this.#d.trace.event(this.#d.agent, parent, { kind: "window_changed", window: change.name, life: change.life, op: "closed" });
+    }
+  }
+
+  /**
+   * What others changed in each shared window it holds open since it last looked, put after its work
+   * in one message (`.prompts/window-changed.md`): whether there was any. What it changed itself is
+   * seen and not shown; all of it counts as seen.
+   */
+  async #news(scene: Scene): Promise<boolean> {
+    const shared = this.#d.shared;
+    if (shared === undefined || this.#opened.size === 0) return false;
+    const me = whoOf(this.#d.agent);
+    const windows: JsonObject[] = [];
+    for (const [name, open] of this.#opened) {
+      const changes = await shared.since(name, open.seen);
+      if (changes.length === 0) continue;
+      open.seen = Math.max(open.seen, ...changes.map((change) => change.to));
+      this.#seenMoved = true;
+      const others = changes.filter((change) => change.by !== me);
+      if (others.length > 0) windows.push({ name, life: open.life, changes: others.map(changeFields) });
+    }
+    if (windows.length === 0) return false;
+    const text = (await this.#d.words()).changed?.({ windows }) ?? "";
+    if (text.trim() === "") return false;
+    scene.work.push(madeAs({ role: "user", content: text, timestamp: this.#d.trace.clock.now() } as AgentMessage, "brief"));
+    return true;
   }
 
   /**
@@ -892,6 +1003,7 @@ export class Window {
     const fields = things.map(([, thing]) => ({ thing, own: { ...thing }, call: thing.call !== undefined ? { ...thing.call } : undefined, work: thing.work !== undefined ? { ...thing.work } : undefined }));
     const homes = this.#homes.map((home) => ({ home, own: { ...home }, things: [...home.things] }));
     const handed = this.#handedAfter;
+    const opened = [...this.#opened].map(([name, open]) => [name, { ...open }] as const);
     return () => {
       this.#things.clear();
       for (const [name, thing] of things) this.#things.set(name, thing);
@@ -906,6 +1018,8 @@ export class Window {
       }
       this.#homes.splice(0, this.#homes.length, ...homes.map(({ home }) => home));
       this.#handedAfter = handed;
+      this.#opened.clear();
+      for (const [name, open] of opened) this.#opened.set(name, open);
     };
   }
 
@@ -995,6 +1109,13 @@ export class Window {
   /** Puts one change in place in `scene`, as the request stands after the changes before it: what it did, for the trace. */
   #put(change: Change, scene: Scene, words: WindowWords, calls: number): Done[] {
     if (change.op === "handoff") return this.#handoff(change, scene, words);
+    if (change.op === "open") return this.#openIn(change, scene, words);
+    if (change.op === "close") {
+      this.#drop(change.name, scene);
+      this.#opened.delete(change.name);
+      return [];
+    }
+    if (change.op === "reopen") return [];
     const thing = this.#things.get(change.name) ?? (change.op === "let_go" ? this.#stretch(change.name, scene, calls) : undefined);
     if (thing === undefined) return [];
     const quiet = change.quiet === true;
@@ -1230,7 +1351,7 @@ export class Window {
     const things: KeptThing[] = [];
     for (const thing of this.#things.values()) {
       const home = thing.places?.[0]?.home;
-      if (thing.state === "carried" && home?.made === undefined) continue;
+      if (thing.state === "carried" && (home?.made === undefined || home.made === "open")) continue;
       things.push({
         name: thing.name,
         kind: thing.kind,
@@ -1244,7 +1365,7 @@ export class Window {
         ...(home?.made === "back" ? { back: home.after !== undefined ? { after: home.after } : {} } : {}),
       });
     }
-    return { things, ...(this.#handedAfter !== undefined ? { handoff: this.#handedAfter } : {}) };
+    return { things, ...(this.#handedAfter !== undefined ? { handoff: this.#handedAfter } : {}), ...(this.#opened.size > 0 ? { opened: [...this.#opened].map(([name, open]) => ({ name, seen: open.seen })) } : {}) };
   }
 
   /**
@@ -1256,6 +1377,7 @@ export class Window {
    */
   #restore(kept: KeptWindow): void {
     if (kept.handoff !== undefined) this.#queued.push({ op: "handoff", note: kept.handoff.note, keep: kept.handoff.keep, after: kept.handoff.after, quiet: true });
+    for (const open of kept.opened ?? []) this.#queued.push({ op: "reopen", name: open.name, seen: open.seen });
     const handed = new Set(kept.handoff?.keep ?? []);
     for (const saved of kept.things) {
       if ((saved.state === "gone" || saved.back !== undefined || handed.has(saved.name)) && !this.#things.has(saved.name)) {
@@ -1265,4 +1387,63 @@ export class Window {
       if (saved.state === "let_go") this.#queued.push({ op: "let_go", name: saved.name, ...(saved.note !== undefined ? { note: saved.note } : {}), quiet: true });
     }
   }
+
+  /**
+   * A shared window opened: one message after the work laying it out as it was read, a thing for
+   * it whole with a thing inside it for each part and one for its conversation, in place of what held
+   * it before.
+   */
+  #openIn(change: Extract<Change, { op: "open" }>, scene: Scene, words: WindowWords): Done[] {
+    this.#drop(change.name, scene);
+    const { view } = change;
+    const laid = laidOut(view, roleIn(view.members, this.#d.agent), (fields) => words.kept(fields));
+    const message = madeAs({ role: "user", content: laid.text, timestamp: this.#d.trace.clock.now() } as AgentMessage, "brief");
+    const home: Home = { placed: message, current: message, part: "brief", things: [], made: "open", window: change.name };
+    const since = this.#last?.call ?? 0;
+    const room = { room: change.name, life: view.life };
+    const thingAt = (name: string, what: JsonObject, [start, end]: [number, number], outer?: Thing): Thing => {
+      const text = laid.text.slice(start, end);
+      return { name, kind: "window", what, since, text, tokens: tokensOf(text, this.#d.ratio), state: "carried", places: [{ home, ranges: [[start, end]] }], ...(outer !== undefined ? { outer } : {}) };
+    };
+    const whole = thingAt(`window:${change.name}`, room, [0, laid.text.length]);
+    const inner = [...laid.parts].map(([part, range]) => thingAt(`window:${change.name}/${part}`, { ...room, room_part: part }, range, whole));
+    if (laid.said !== undefined) inner.push(thingAt(`window:${change.name}#said`, { ...room, conversation: true }, laid.said, whole));
+    for (const thing of [whole, ...inner]) {
+      this.#things.set(thing.name, thing);
+      home.things.push(thing);
+    }
+    scene.work.push(message);
+    this.#homes.push(home);
+    this.#opened.set(change.name, { seen: change.seen, life: view.life });
+    return [];
+  }
+
+  /** What held a shared window opened leaves the request and the window: its message, and each thing of it not held elsewhere (by a handoff). */
+  #drop(name: string, scene: Scene): void {
+    const held = this.#homes.filter((home) => home.made === "open" && home.window === name);
+    for (const home of held) {
+      const at = scene.work.indexOf(home.current);
+      if (at >= 0) scene.work.splice(at, 1);
+      this.#homes.splice(this.#homes.indexOf(home), 1);
+    }
+    for (const thing of [...this.#things.values()]) {
+      if (thing.kind !== "window" || thing.what["room"] !== name) continue;
+      if (thing.places === undefined || thing.places.every((place) => held.includes(place.home))) this.#things.delete(thing.name);
+    }
+  }
+}
+
+/** A change of a shared window as `.prompts/window-changed.md` lays it out: who, the part and its edits' old and new text or its text whole, an amendment's reason, the lines said, the members added and removed. */
+function changeFields(change: WindowChange): JsonObject {
+  return {
+    by: change.by,
+    ...(change.part !== undefined ? { part: change.part } : {}),
+    ...(change.edits !== undefined ? { edited: true, edits: change.edits.map((edit): JsonObject => ("text" in edit ? { text: edit.text } : { old: edit.old, new: edit.new, ...(edit.all ? { all: true } : {}) })) } : {}),
+    ...(change.text !== undefined ? { rewritten: true, text: change.text } : {}),
+    ...(change.reason !== undefined ? { amended: true, reason: change.reason } : {}),
+    ...(change.said !== undefined ? { said: change.said.map((line) => ({ from: line.from, text: line.text })) } : {}),
+    ...(change.members !== undefined
+      ? { members: true, ...(change.members.add !== undefined ? { added: change.members.add.map((member) => ({ who: member.who, as: member.as, [member.as]: true })) } : {}), ...(change.members.remove !== undefined ? { removed: change.members.remove } : {}) }
+      : {}),
+  };
 }

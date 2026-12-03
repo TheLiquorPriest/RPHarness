@@ -1,0 +1,206 @@
+// Shared windows (release 1.2.2's design, section 6), over a folder in memory: a turn's window with
+// its parts and their versions, a lock and the owner's amendment of it, members added and removed, and
+// its conversation, whose words go to its owner and writers and never to a reader; a scene's window
+// read as two lines stand; a window laid out for a member and for nobody else; a window read whole by
+// a host, every version whole; and the turn's reply draft as the window `reply`. Every text is
+// invented.
+import { expect, test } from "bun:test";
+import type { SharedWindowView } from "../../src/contract";
+import { ReplyDraft } from "../../src/reply/draft";
+import { windowReader } from "../../src/windows";
+import type { WindowAnswer } from "../../src/windows/api";
+import { AUTHOR, folder, GM, lineOf, MARA, PLACES, ROOK, SCOUT, SESSION, windows } from "./support";
+
+function ok(answer: WindowAnswer | { hear: string[] }): SharedWindowView {
+  if (!("ok" in answer)) throw new Error(`refused: ${JSON.stringify(answer)}`);
+  return answer.ok;
+}
+
+test("a turn's window: its parts and their versions, a lock the owner alone writes through with a reason, members added and removed, and its conversation for its owner and writers alone", async () => {
+  const f = folder();
+  const { shared, recorder } = windows(f, "t1", () => ["t1"]);
+  const TURN = PLACES("t1").turn!;
+
+  ok(await shared.make(GM, "camp", { life: "turn", members: [{ who: "@character:c-1", as: "writer" }, { who: "@character:c-2", as: "reader" }], parts: [{ name: "fire", text: "The fire is low." }] }));
+  expect(await shared.make(MARA, "camp", { life: "turn" })).toEqual({ refused: "exists", window: "camp" });
+  expect(shared.role(GM, "camp")).toBe("owner");
+  expect(shared.role(MARA, "camp")).toBe("writer");
+  expect(shared.role(ROOK, "camp")).toBe("reader");
+  expect(shared.role(SCOUT, "camp")).toBeUndefined();
+
+  // A writer writes and mends; a reader and a stranger do not.
+  ok(await shared.write(MARA, "camp", "fire", { old: "low", new: "roaring", all: false }));
+  ok(await shared.write(MARA, "camp", "watch", { text: "Mara takes the first watch." }));
+  expect(await shared.write(ROOK, "camp", "fire", { text: "Out." })).toMatchObject({ refused: "not_writer" });
+  expect(await shared.write(SCOUT, "camp", "fire", { text: "Out." })).toMatchObject({ refused: "not_member" });
+  expect(await shared.write(MARA, "camp", "fire", { old: "ash", new: "coal", all: false })).toMatchObject({ refused: "unmatched" });
+
+  // Locked: the writer is refused with the owner named; the owner writes only with a reason, kept as an amendment.
+  ok(await shared.lock(GM, "camp", "watch"));
+  expect(await shared.lock(MARA, "camp")).toMatchObject({ refused: "not_owner", owner: "@gm" });
+  expect(await shared.write(MARA, "camp", "watch", { text: "Rook takes it." })).toEqual({ refused: "locked", window: "camp", part: "watch", owner: "@gm" });
+  expect(await shared.write(GM, "camp", "watch", { text: "Rook takes it." })).toMatchObject({ refused: "no_reason" });
+  const amended = ok(await shared.write(GM, "camp", "watch", { text: "Rook takes the first watch." }, "Mara is hurt."));
+  const watch = amended.parts.find((part) => part.name === "watch")!;
+  expect(watch.lock).toMatchObject({ by: "gm" });
+  expect(watch.versions.map((version) => [version.version, version.by, version.text, version.reason])).toEqual([
+    [1, "character:c-1", "Mara takes the first watch.", undefined],
+    [2, "gm", "Rook takes the first watch.", "Mara is hurt."],
+  ]);
+  expect(amended.parts.find((part) => part.name === "fire")!.versions.map((version) => version.text)).toEqual(["The fire is low.", "The fire is roaring."]);
+
+  // Words said go to the owner and the writers that are sessions, never to a reader, and never to the speaker.
+  expect(await shared.say(MARA, "camp", "Who has the flint?")).toEqual({ hear: ["gm"] });
+  expect(await shared.say(GM, "camp", "I do.")).toEqual({ hear: ["character:c-1"] });
+  expect(await shared.say({ owner: true }, "camp", "Rain begins.")).toEqual({ hear: ["gm", "character:c-1"] });
+  expect(await shared.say(SCOUT, "camp", "Hello?")).toMatchObject({ refused: "not_member" });
+
+  // The owner adds and removes members, and stays.
+  expect(await shared.members(MARA, "camp", { remove: ["@character:c-2"] })).toMatchObject({ refused: "not_owner" });
+  expect(await shared.members(GM, "camp", { remove: ["@gm"] })).toMatchObject({ refused: "owner_stays", owner: "@gm" });
+  const changed = ok(await shared.members(GM, "camp", { add: [{ who: "@character:c-2", as: "writer" }], remove: ["@character:c-1"] }));
+  expect(changed.members).toEqual({ owner: "@gm", writers: ["@character:c-2"], readers: [] });
+  expect(await shared.say(GM, "camp", "Rook, the fire.")).toEqual({ hear: ["character:c-2"] });
+
+  const view = ok(await shared.read(ROOK, "camp"));
+  expect(view.conversation.map((line) => [line.from, line.text, line.turn])).toEqual([
+    ["character:c-1", "Who has the flint?", "t1"],
+    ["gm", "I do.", "t1"],
+    ["owner", "Rain begins.", "t1"],
+    ["gm", "Rook, the fire.", "t1"],
+  ]);
+  await f.settled();
+  // A turn's window keeps each part's newest text in its folder, and its record, versions and words as lines.
+  expect(f.held.get(`${TURN}windows/camp/parts/02-watch.md`)).toBe("Rook takes the first watch.");
+  expect(f.held.get(`${TURN}windows/camp/parts/01-fire.md`)).toBe("The fire is roaring.");
+  expect(f.held.get(`${TURN}windows/camp/said.jsonl`)!.trim().split("\n")).toHaveLength(4);
+  // The trace was told each change by the agent that made it; the user's words are the host's to tell.
+  expect(recorder.records.flatMap((record) => (record.event.kind === "window_changed" ? [[record.agent?.id, record.event.op, record.event.part]] : []))).toEqual([
+    ["gm-1", "made", undefined],
+    ["mara-1", "edited", "fire"],
+    ["mara-1", "wrote", "watch"],
+    ["gm-1", "locked", "watch"],
+    ["gm-1", "amended", "watch"],
+    ["mara-1", "said", undefined],
+    ["gm-1", "said", undefined],
+    ["gm-1", "members", undefined],
+    ["gm-1", "said", undefined],
+  ]);
+});
+
+test("what changed after a change an agent saw: each version, line and change of members, in order, and nothing before", async () => {
+  const f = folder();
+  const { shared } = windows(f, "t1", () => ["t1"]);
+  ok(await shared.make(GM, "camp", { life: "turn", members: [{ who: "@character:c-1", as: "writer" }], parts: [{ name: "fire", text: "Low." }] }));
+  const seen = Math.max(...(await shared.since("camp", 0)).map((change) => change.to));
+  ok(await shared.write(MARA, "camp", "fire", { old: "Low", new: "High", all: false }));
+  await shared.say(GM, "camp", "Good.");
+  const changes = await shared.since("camp", seen);
+  expect(changes.map((change) => [change.by, change.part, change.edits, change.said?.map((line) => line.text)])).toEqual([
+    ["character:c-1", "fire", [{ old: "Low", new: "High", all: false }], undefined],
+    ["gm", undefined, undefined, ["Good."]],
+  ]);
+  expect(await shared.since("camp", Math.max(...changes.map((change) => change.to)))).toEqual([]);
+});
+
+test("a scene's window reads as the line stands: what a turn off the line wrote, locked or changed of its members is not there, and comes back with the turn", async () => {
+  const f = folder();
+  let line = ["t1", "t2"];
+  const first = windows(f, "t1", () => line);
+  ok(await first.shared.make(GM, "camp", { life: "scene", members: [{ who: "@character:c-1", as: "writer" }], parts: [{ name: "fire", text: "Low." }] }));
+  await f.settled();
+  const second = windows(f, "t2", () => line);
+  ok(await second.shared.write(MARA, "camp", "fire", { text: "High." }));
+  ok(await second.shared.lock(GM, "camp"));
+  ok(await second.shared.members(GM, "camp", { add: [{ who: "@character:c-2", as: "reader" }] }));
+  await f.settled();
+  expect(f.held.has(`${SESSION}windows/camp/record.jsonl`)).toBe(true);
+
+  // The second turn swiped away: a sibling stands in its place.
+  line = ["t1", "t2b"];
+  const sibling = windows(f, "t2b", () => line);
+  const off = ok(await sibling.shared.read(GM, "camp"));
+  expect(off.parts[0]!.versions.map((version) => version.text)).toEqual(["Low."]);
+  expect(off.lock).toBeNull();
+  expect(off.members.readers).toEqual([]);
+  ok(await sibling.shared.write(MARA, "camp", "fire", { text: "Smoking." }));
+
+  // Shown again, the second turn's work is back, and the sibling's is not.
+  line = ["t1", "t2"];
+  const back = ok(await windows(f, "t2", () => line).shared.read(GM, "camp"));
+  expect(back.parts[0]!.versions.map((version) => version.text)).toEqual(["Low.", "High."]);
+  expect(back.lock).toMatchObject({ by: "gm" });
+  expect(back.members.readers).toEqual(["@character:c-2"]);
+});
+
+test("a window is laid out for a member, whole or by a part, and for nobody else", async () => {
+  const f = folder();
+  const { shared } = windows(f, "t1", () => ["t1"]);
+  ok(await shared.make(GM, "camp", { life: "chat", members: [{ who: "character", as: "reader" }], parts: [{ name: "fire", text: "Low." }, { name: "watch", text: "Mara." }] }));
+  await shared.say(GM, "camp", "Quiet now.");
+  expect(await shared.text(MARA, "camp")).toBe("# camp\n\n## fire\n\nLow.\n\n## watch\n\nMara.\n\ngm: Quiet now.");
+  expect(await shared.text(ROOK, "camp", "watch")).toBe("# camp\n\n## watch\n\nMara.");
+  expect(await shared.text(SCOUT, "camp")).toBeUndefined();
+  expect(await shared.text(MARA, "camp", "absent")).toBeUndefined();
+  expect(await shared.text(MARA, "nowhere")).toBeUndefined();
+});
+
+test("a host reads a window whole, every version of each part whole, the windows inside it by name, as the line of the scope's turn stands", async () => {
+  const f = folder();
+  const { shared } = windows(f, "t1", () => ["t1"]);
+  ok(await shared.make(GM, "camp", { life: "scene", parts: [{ name: "fire", text: "The fire is low and the wind is up." }] }));
+  ok(await shared.make(GM, "camp/tent", { life: "scene" }));
+  ok(await shared.write(GM, "camp", "fire", { old: "low", new: "high", all: false }));
+  ok(await shared.write(GM, "camp", "fire", { old: "up", new: "down", all: false }));
+  await f.settled();
+  const read = windowReader({ files: f.files, places: async (scope) => PLACES(scope.turn ?? "t1"), line: () => lineOf(() => ["t1"]) });
+  const view = await read({ user: "u1", chat: "c1", session: "s1", turn: "t1" }, "camp");
+  expect(view?.parts[0]?.versions.map((version) => version.text)).toEqual(["The fire is low and the wind is up.", "The fire is high and the wind is up.", "The fire is high and the wind is down."]);
+  expect(view?.inside).toEqual(["camp/tent"]);
+  expect(await read({ user: "u1", chat: "c1", session: "s1", turn: "t1" }, "nowhere")).toBeUndefined();
+});
+
+test("the reply draft is the turn's window reply: its making and each part's versions kept in windows/reply/, its parts where the draft keeps them; a writer of the window mends a part as reply_edit does, a reader does not", async () => {
+  const f = folder();
+  const { shared } = windows(f, "t1", () => ["t1"]);
+  const TURN = PLACES("t1").turn!;
+  const draft = shared.reply();
+  expect(draft).toBeInstanceOf(ReplyDraft);
+  draft.made(AUTHOR, ["narrator", "@character:c-1"]);
+  const scribe = { id: "narrator-1", definition: "narrator" };
+  draft.write("arrival", "Wren reaches the quay.", scribe);
+  expect(shared.role(ROOK, "reply")).toBe("reader");
+  ok(await shared.write(MARA, "reply", "arrival", { old: "quay", new: "pier", all: false }));
+  expect(await shared.write(ROOK, "reply", "arrival", { text: "No." })).toMatchObject({ refused: "not_writer" });
+  // The writer is shown what was changed, as after reply_edit.
+  expect(draft.seen()).toEqual([{ part: "arrival", edits: [{ old: "quay", new: "pier", all: false }] }]);
+  await f.settled();
+  expect(f.held.get(`${TURN}output/draft/01-arrival.md`)).toBe("Wren reaches the pier.");
+  const view = ok(await shared.read(ROOK, "reply"));
+  expect(view.members).toEqual({ owner: "@author", writers: ["narrator", "@character:c-1"], readers: ["*"] });
+  expect(view.parts.map((part) => [part.name, part.order, part.versions.map((version) => [version.by, version.text])])).toEqual([
+    ["arrival", 1, [["narrator-1", "Wren reaches the quay."], ["character:c-1", "Wren reaches the pier."]]],
+  ]);
+
+  // A turn gone on with: the draft read back keeps its parts, and its window its record.
+  const again = windows(f, "t1", () => ["t1"], { draft: [{ name: "arrival", order: 1, text: "Wren reaches the pier." }] });
+  again.shared.reply().made(AUTHOR, ["narrator"]);
+  again.shared.reply().write("turn", "The boat is gone.", scribe);
+  await f.settled();
+  const read = ok(await again.shared.read(ROOK, "reply"));
+  expect(read.members.writers).toEqual(["narrator", "@character:c-1"]);
+  expect(read.parts.map((part) => [part.name, part.order, part.versions.length])).toEqual([
+    ["arrival", 1, 2],
+    ["turn", 2, 1],
+  ]);
+});
+
+test("a reply drafted by the build before, with no record of its window, is read whole by a host from the draft's folder", async () => {
+  const f = folder();
+  const TURN = PLACES("t1").turn!;
+  f.held.set(`${TURN}output/draft/01-arrival.md`, "Wren reaches the quay.");
+  const read = windowReader({ files: f.files, places: async () => PLACES("t1"), line: () => lineOf(() => ["t1"]) });
+  const view = await read({ user: "u1", chat: "c1", session: "s1", turn: "t1" }, "reply");
+  expect(view?.members.readers).toEqual(["*"]);
+  expect(view?.parts.map((part) => [part.name, part.versions.map((version) => version.text)])).toEqual([["arrival", ["Wren reaches the quay."]]]);
+});

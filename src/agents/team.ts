@@ -20,9 +20,19 @@
 // it waits for a place), and to its definition's count of messages after its first answer, and to
 // nothing else. Every word an agent is told comes from a file: the brief's frame, the question's,
 // the lines of `.prompts/delegation.md`, and a message past its count in `.prompts/tool-notices.md`.
+//
+// A definition that stands (`standing: true`, release 1.2.2's design, section 6) is the chat's own
+// session, keyed by what it plays: `delegate`, a piece of `task` and `agent_message` that reach one
+// (`StandingApi.route`) say to it and wait for its answer, as `say` with `wait` does; a session's own
+// pieces of its own definition stay instances. `say` speaks to a session or into a shared window,
+// `listen` takes what was said back; each speaks to whom its definition's `speaks:` lets it, and a
+// one-off helper only into the windows it is a member of. Words said carry what goes with them,
+// found when they are said, as a start's are. Each stretch of a session's work is an agent the
+// team makes (`stretch`), standing where a lead stands; its `ask_author` says the question to
+// whoever woke it, and waits.
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ToolResultMessage } from "@earendil-works/pi-ai";
-import type { AgentRef, AttachMoment, BodyFields, ConsentGrant, Effort, Environment, JsonValue, LimitHit, Log, ModelLimits, SentItem, ToolCtx } from "../contract";
+import type { AgentRef, AttachMoment, BodyFields, ConsentGrant, Effort, Environment, JsonValue, LimitHit, Log, ModelLimits, Scope, SentItem, ToolCtx } from "../contract";
 import { givenFor, loadGuidance, purposeFields } from "../files";
 import type { AgentDefinition, DefinitionLimits, Fields, Guidance, LinesPart, PromptPart, RuleRun, SkillChoices, TemplatePart } from "../files/api";
 import { userMessage } from "../harness/prompt";
@@ -40,10 +50,12 @@ import { keptReaches } from "../tools/files";
 import { TOOL_USE } from "../tools/search";
 import { changedText, guidanceChange, guidanceChangedLine, type OpeningBlock, type OpeningMark, openingOf, ownFolderOf, pinsOf } from "../harness/opening";
 import { lines } from "../harness/means";
-import { attach, type Hands, joined, type Wanted } from "./attachments";
+import { attach, firstOff, type Given, type Hands, joined, type Wanted } from "./attachments";
 import { onConnection } from "../harness/means";
 import { briefPlaced, windowed, type Windows } from "../harness/window";
-import type { AskCall, ConsentArgument, DelegateCall, DropCall, MessageCall, TaskCall, TaskPiece, TeamWork } from "./tools";
+import type { AskCall, ConsentArgument, DelegateCall, DropCall, ListenCall, MessageCall, SayCall, TaskCall, TaskPiece, TeamWork } from "./tools";
+import type { CauseHandle, Heard, MadeStretch, SayAnswer, SessionKey, Speaker, StandingApi, StretchInput, StretchWindows } from "../standing/api";
+import type { SharedWindows } from "../windows/api";
 import type { Hooks } from "../external/hooks";
 
 /** The frame every brief is laid out by (`.prompts/delegate-brief.md`). */
@@ -151,8 +163,8 @@ export interface TeamDeps {
   keep?(agent: AgentRef, kind?: "call" | "save"): KeepRequest | undefined;
   /** The run's compaction settings (§11): each agent the team makes is compacted at any call that would not fit, as the lead is. None: its requests go out as set. */
   compaction?(): { reserveTokens: number; overflowTries: number; keepRecentTokens: number; saveCalls: number };
-  /** An agent the team made is a session of its own (§13.4): a sub-agent (`agent`), a job's first agent (`job`), or the agent the user talks with (`talk`); `by` the call that started it, none for a job the owner started or a talk. None: no file is kept. */
-  session?(agent: AgentRef, kind: "agent" | "job" | "talk", by: ParentCall | undefined): void;
+  /** An agent the team made is a session of its own (§13.4): a sub-agent (`agent`), a job's first agent (`job`), the agent the user talks with (`talk`), or a standing session's stretch (`standing`); `by` the call that started it, none for a job the owner started or a talk. None: no file is kept. */
+  session?(agent: AgentRef, kind: "agent" | "job" | "talk" | "standing", by: ParentCall | undefined): void;
   /** A `delegate` call started a sub-agent: the call, its handle and its session, which a run that goes on with the turn makes it again from (`Team.goOn`). */
   delegated?(parent: ParentCall, started: { call: DelegateCall; id: string; session: string }): void;
   /** A summary of such an agent's own older calls (§11), kept in its session's file as its run's compaction. */
@@ -188,6 +200,25 @@ export interface TeamDeps {
   reader?(): string | undefined;
   /** What the run knows that the model layer places the cache's marks by for an agent the team makes (plan 3.2 §5.1): whether the chat is in play. None: its requests take pi-ai's marks as placed. */
   cache?(): { inPlay?: boolean } | undefined;
+  /** The chat's standing sessions (release 1.2.2): a call that reaches one says to it, and `say` and `listen` work through them. None: no call reaches a session, and `say` and `listen` find nobody. */
+  standing?: StandingApi;
+  /** The run's shared windows: `say` into one, `listen` to those its caller owns or writes, and one given by name (`window:<name>`). None: no window is found. Named apart from `windows`, each agent's own window. */
+  sharedWindows?: SharedWindows;
+  /** Opens a stretch's own window, restored from what its start kept (`Team.stretch`). None: a stretch's agent has its window as any agent the team makes has one (`windows`). */
+  stretchWindows?: StretchWindows;
+  /** The chat's line of places (`limits.chat.agentsAtOnce`): an agent the team starts takes a place there beside one of the team's own. None: the team's own alone. */
+  chatPlaces?(): PlaceLine;
+  /**
+   * The count of agents started and the line of places the team shares with others (a run's own team
+   * and each of its stretches' teams: `limits.turn.agents`, `limits.turn.agentsAtOnce`), and the
+   * handles each session's stretches took in the run (`agent_drop` of a session drops each), which
+   * `stretch` adds to. None: the team counts and lines up its own.
+   */
+  shared?: { started: { n: number }; places: PlaceLine; handles?: Map<SessionKey, string[]> };
+  /** The standing session whose stretch the team's run works for (a stretch's team): its helpers' calls are that session's, so its own pieces of its own definition stay instances. None for a run's own team. */
+  key?: SessionKey;
+  /** The run's cause (`StandingApi.cause`): the words its agents say carry it, and a lead's or a job's first agent's `listen` waits on what it woke. None: they carry none. */
+  cause?(): CauseHandle | undefined;
 }
 
 interface Member {
@@ -272,7 +303,7 @@ interface Origin {
   /** Its handle, where it is made again under the one it had (a sub-agent a stop cut off, `Team.goOn`). */
   id?: string;
   /** What its calls are for: a sub-agent's work, a piece of a task, a job's, a reader's answer, or the lead of a talk's run; and the purpose it was started for, where one is known (the start's `for`; for a job that names none, its kind: the definition it runs as). */
-  operation: "sub" | "task" | "job" | "reader" | "lead";
+  operation: "sub" | "task" | "job" | "reader" | "lead" | "stretch";
   purpose?: string;
   /** Set where the agent whose call starts it plays a character: what that agent may hand on by name (`AttachDeps.hands`). */
   hands?: Hands;
@@ -284,6 +315,8 @@ interface Origin {
   on?: { connection?: string; model?: string; effort?: Effort };
   /** Told the opening block it is made with, once made: a talk's agent's, which its thread compares with the one of its next message. */
   opening?(block: OpeningBlock): void;
+  /** A standing session's stretch (`Team.stretch`): its key, the name of whom it plays (its body's `{{plays}}`), whether it is the session's first, what it goes on from, and its window as its start kept it. No brief, so no frame. */
+  standing?: { key: SessionKey; name?: string; first: boolean; since?: string; sinceAt?: number; window: StretchInput["window"] };
 }
 
 /** A start as the team makes it: a `delegate` call, or a piece of a `task` call with what every piece is told and the notes file they share, or a reader's, with the texts it is handed as they are. */
@@ -346,6 +379,52 @@ function momentOf(call: DelegateCall): AttachMoment {
   return { task: call.brief, ...(call.for !== undefined ? { purpose: call.for } : {}) };
 }
 
+/** Who said the words that woke a stretch, and the shared window they were said into, where they were. */
+export interface Woke {
+  from: Speaker;
+  window?: string;
+}
+
+/** What a stretch's agent is made from: `StretchInput`, and who woke it (absent: the owner's words, or nothing said). */
+export type StretchCall = StretchInput & { woke?: Woke };
+
+/** Its definition's lane and tier on an agent's ref, each absent where its header gives none or `none`. */
+function laneOf(definition: AgentDefinition | undefined): Pick<AgentRef, "agentLane" | "tier"> {
+  const lane = definition?.lane;
+  const tier = definition?.tier;
+  return { ...(lane !== undefined && lane !== "none" ? { agentLane: lane } : {}), ...(tier !== undefined && tier !== "none" ? { tier } : {}) };
+}
+
+/** Whether a `speaks:` pattern (`@character:*`, `@gm`, a window's name; `*` any run of characters) names one of `names`. */
+function speaksTo(patterns: readonly string[] | undefined, names: readonly string[]): boolean {
+  if (patterns === undefined) return true;
+  return patterns.some((pattern) => {
+    const match = new RegExp(`^${pattern.split("*").map((piece) => piece.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`);
+    return names.some((name) => match.test(name));
+  });
+}
+
+/** A `say` target as written: a session (`@<key>`, `@<definition>:<words>`), or a shared window's name. */
+type Target = { session: { definition: string; words?: string; written: string } } | { window: string };
+
+function targetOf(to: string): Target {
+  if (!to.startsWith("@")) return { window: to };
+  const body = to.slice(1).trim();
+  const colon = body.indexOf(":");
+  return colon < 0 ? { session: { definition: body, written: body } } : { session: { definition: body.slice(0, colon).trim(), words: body.slice(colon + 1).trim(), written: body } };
+}
+
+/** A session as an agent is shown it, and as it speaks to it: `@<key>`. */
+function addressOf(key: SessionKey): string {
+  return `@${key}`;
+}
+
+/** Who said words, as the lines name them: a session's or a lead's address, a helper's handle, or the owner. */
+function speakerFields(from: Speaker): Fields {
+  if ("owner" in from) return { owner: true };
+  return "key" in from ? { from: addressOf(from.key) } : { from: from.helper.id };
+}
+
 /** What a member is given as a message continues it (`Team.#again`): laid out, each item with its size and who chose it, and the lines its caller's answer ends with. */
 interface Again {
   text: string;
@@ -393,7 +472,21 @@ function questionFields(question: JsonValue | undefined): { question: string; se
   return { question: typeof text === "string" ? text : "", searched: typeof searched === "string" ? searched : "" };
 }
 
-/** A piece of a `task` call as it came out: its profile, and why it was not started, or the agent made for it, how its work ended and how it came back; or, for a batch that ended before a restart, the handle of the agent that worked it. */
+/** A standing session a call reaches (`StandingApi.route`): its key, and whom it plays, where it plays one. */
+type Reached = { key: SessionKey; plays?: { id: string; name: string } };
+
+/** Words as an agent says them: the text, what goes with it by name, whether the call waits, whether they wake a session that is idle and go before one at work, and the purpose its stretch is given for and the names it leaves out. */
+interface Spoken {
+  text: string;
+  attach: readonly string[];
+  wait: boolean;
+  wake: boolean;
+  urgent: boolean;
+  purpose?: string;
+  leave?: string[];
+}
+
+/** A piece of a `task` call as it came out: its profile, and why it was not started, or the agent made for it, how its work ended and how it came back; or, for a batch that ended before a restart, the handle of the agent that worked it; or the session it was said to, and its start, and how that session answered. */
 interface Piece {
   piece: TaskPiece;
   agent: string;
@@ -402,6 +495,7 @@ interface Piece {
   why?: string;
   outcome?: AgentOutcome;
   result?: LoopToolResult;
+  session?: { to: Reached; start: Start };
 }
 
 /** Which batch a piece of a `task` call is: everything the call and the piece say of it. */
@@ -458,7 +552,14 @@ export class Team implements TeamWork {
   readonly #definitions = new Map<string, string>();
   /** How many of each definition were started, for their handles: the session's count where the turn gives it. */
   readonly #numbers: Map<string, number>;
-  #started = 0;
+  /** How many agents the run has started: the count the team shares (`TeamDeps.shared`), or its own. */
+  readonly #count: { n: number };
+  /** The stretches' agents the team made (`stretch`), by handle: the session each is, and who woke it. */
+  readonly #stretches = new Map<string, { key: SessionKey; woke?: Woke }>();
+  /** The shared windows each agent met this run, by its handle (said into, given by name, named to `listen`): those `listen` reads where they are its own or it writes them. */
+  readonly #rooms = new Map<string, Set<string>>();
+  /** The sessions each agent said words to this run, by its handle: whose writes its `agent_drop` may drop. */
+  readonly #spoken = new Map<string, Set<SessionKey>>();
   /** What the team reads, as each definition words it (the general files under ""): read the first time it is asked. */
   readonly #loaded = new Map<string, Promise<Loaded>>();
   /** Where a sub-agent's work waits for a place past the sub-agents at once, made at its first use. */
@@ -469,6 +570,15 @@ export class Team implements TeamWork {
   constructor(deps: TeamDeps) {
     this.#d = deps;
     this.#numbers = deps.numbers ?? new Map();
+    this.#count = deps.shared?.started ?? { n: 0 };
+  }
+
+  get #started(): number {
+    return this.#count.n;
+  }
+
+  set #started(n: number) {
+    this.#count.n = n;
   }
 
   /**
@@ -489,6 +599,9 @@ export class Team implements TeamWork {
     // A definition's `starts:` names the profiles its agent may start; without the line, any.
     const starts = (await d.guidance.definition(ctx.agent.definition))?.starts;
     if (starts !== undefined && !starts.includes(call.agent)) return answer(words("not_allowed", { agent: call.agent, starts, ...(starts.length > 0 ? { listed: true } : {}) }), true);
+    // A definition that stands is reached as its session: the call says the brief to it, and waits for its answer.
+    const session = await this.#reach(call.agent, call.plays, ctx.agent);
+    if (session !== undefined) return this.#toSession(session, call, ctx, loaded);
     const level = (this.#members.get(ctx.agent.id)?.level ?? 0) + 1;
     const { depth, agents } = d.settings();
     const per = d.job !== undefined ? "job" : "turn";
@@ -586,25 +699,28 @@ export class Team implements TeamWork {
     const scratch = [...(places.turn !== undefined ? [`${places.turn}scratch/`] : []), `${places.session}scratch/`].find((at) => mine.writable.includes(at) && keptReaches(mine, at));
     const notes = call.together === true && scratch !== undefined ? `${scratch}task-${fileName(ctx.callId)}-notes.md` : undefined;
     const alone = call.together === true && scratch === undefined;
+    // A piece of a definition that stands (no fork: a fork is the caller at work) is said to its session, which counts as no agent the call starts; a session's own pieces of its own definition stay instances.
+    const sessions = await Promise.all(call.pieces.map((piece) => (piece.fork === true ? undefined : this.#reach(piece.agent ?? profile, ctx.agent.plays ?? piece.plays, ctx.agent))));
     // Why each piece is not started is decided before anything more is awaited, and each that is
     // takes its count at once, so the pieces of one step cannot pass the limit on how many together.
     // A batch that ended in a call a restart cut off is answered as it ended, and nobody is started for it; its handle stays its own.
-    const decided = call.pieces.map((piece) => {
+    const decided = call.pieces.map((piece, at): { piece: TaskPiece; agent: string; key: string; kept?: KeptBatch; why?: string | undefined; session?: Reached } => {
       const agent = piece.agent ?? profile;
       const key = batchKey(call, piece);
-      const kept = d.batches?.take(key, ctx.callId);
+      const session = sessions[at];
+      const kept = session === undefined ? d.batches?.take(key, ctx.callId) : undefined;
       if (kept !== undefined) {
         const { definition: was } = kept.outcome.agent;
         const number = Number(kept.agent.slice(was.length + 1));
         if (kept.agent.startsWith(`${was}-`) && Number.isInteger(number)) this.#numbers.set(was, Math.max(this.#numbers.get(was) ?? 0, number));
         return { piece, agent, key, kept };
       }
-      const why = this.#refusal(ctx, definition?.starts, agent, piece, agents, per, words);
-      if (why === undefined) this.#started += 1;
-      return { piece, agent, key, why };
+      const why = this.#refusal(ctx, definition?.starts, agent, piece, session === undefined ? agents : undefined, per, words);
+      if (why === undefined && session === undefined) this.#started += 1;
+      return { piece, agent, key, why, ...(session !== undefined ? { session } : {}) };
     });
     const made = await Promise.all(
-      decided.map(async ({ piece, agent, key, why, kept }): Promise<Piece & { key: string }> => {
+      decided.map(async ({ piece, agent, key, why, kept, session }): Promise<Piece & { key: string }> => {
         if (kept !== undefined) return { piece, agent, key, handle: kept.agent, outcome: kept.outcome, result: kept.result };
         if (why !== undefined) return { piece, agent, key, why };
         const start: Start = {
@@ -619,6 +735,7 @@ export class Team implements TeamWork {
           ...(notes !== undefined ? { notes } : {}),
           ...(piece.keep === true ? { keep: true } : {}),
         };
+        if (session !== undefined) return { piece, agent, key, session: { to: session, start } };
         try {
           const hands = await this.#hands(ctx.agent);
           const one = piece.fork === true ? await this.#fork(start, ctx, parent, loaded) : await this.#make(start, { agent: ctx.agent.id, parent, operation: "task", ...(piece.for !== undefined ? { purpose: piece.for } : {}), ...(hands !== undefined ? { hands } : {}) }, loaded);
@@ -639,6 +756,7 @@ export class Team implements TeamWork {
     const ended = await this.#hold(
       Promise.all(
         made.map(async (one) => {
+          if (one.session !== undefined) return { ...one, result: await this.#toSession(one.session.to, one.session.start, ctx, loaded, false) };
           if (one.made === undefined) return one;
           const free = await this.#place(ctx, "task");
           if (free === undefined || ctx.signal.aborted) {
@@ -858,9 +976,14 @@ export class Team implements TeamWork {
     }
     const number = (this.#numbers.get(definition.name) ?? 0) + 1;
     if (origin.id === undefined) this.#numbers.set(definition.name, number);
-    const ref: AgentRef = { id: origin.id ?? `${definition.name}-${number}`, definition: definition.name, ...(origin.agent !== undefined ? { parent: origin.agent } : {}), ...(d.job !== undefined ? { job: d.job } : {}), ...(call.plays !== undefined ? { plays: call.plays } : {}) };
+    const stand = origin.standing;
+    // A stretch's agent is its session (`key`); every agent carries its definition's lane and tier.
+    const ref: AgentRef = { id: origin.id ?? `${definition.name}-${number}`, definition: definition.name, ...(origin.agent !== undefined ? { parent: origin.agent } : {}), ...(d.job !== undefined ? { job: d.job } : {}), ...(call.plays !== undefined ? { plays: call.plays } : {}), ...(stand !== undefined ? { key: stand.key } : {}), ...laneOf(definition) };
     this.#definitions.set(ref.id, definition.name);
-    const fields = fieldsOf(ref);
+    // A stretch's body names whom it plays by name; its ref, by the host's id.
+    const fields: Fields = stand?.name !== undefined ? { ...fieldsOf(ref), plays: stand.name } : fieldsOf(ref);
+    // The moment its items are for: a stretch's, with whether it is its session's first and what it goes on from.
+    const moment: AttachMoment = stand === undefined ? momentOf(call) : { ...momentOf(call), stretch: { key: stand.key, first: stand.first, ...(stand.since !== undefined ? { since: stand.since } : {}), ...(stand.sinceAt !== undefined ? { sinceAt: stand.sinceAt } : {}) } };
     // Its tools as its definition words them, its block and its brief's frame as well (`Guidance.as`).
     const held = d.hold(definition.tools);
     const tools = await worded(held.tools, d.guidance.as(definition.name));
@@ -869,7 +992,9 @@ export class Team implements TeamWork {
     if (held.missing.length > 0) d.unregistered(definition.name, held.missing);
     // Its opening block, made as every agent's is (§5.2), by the one builder, naming its own folder where its host gives it one.
     const ownFolder = await ownFolderOf(d.env.files, d.trace.scope, ref, tools);
-    const block = await openingOf({ guidance: d.guidance, agent: definition.name, definition, tools, isTool: (name) => d.hold([name]).tools.length > 0, skills: d.skills(definition.name), fields, log: d.env.log, ...(ownFolder !== undefined ? { own: ownFolder } : {}) });
+    // A stretch's opening is made at each stretch, what its definition's `opening:` names found for it now, as its `given:` is.
+    const opened = stand === undefined || definition.opening.length === 0 ? undefined : await this.#opened(definition, ref, moment, own);
+    const block = await openingOf({ guidance: d.guidance, agent: definition.name, definition, tools, isTool: (name) => d.hold([name]).tools.length > 0, skills: d.skills(definition.name), fields, log: d.env.log, ...(ownFolder !== undefined ? { own: ownFolder } : {}), ...(opened !== undefined ? { items: { given: opened, layout: own.given } } : {}) });
     origin.opening?.(block);
     const instructions = block.text;
     // What its definition names for the purpose the call names, less what the call leaves out; what the call attaches; and each file pinned for it, read whole now (R-174).
@@ -877,7 +1002,8 @@ export class Team implements TeamWork {
     const slice = d.slice?.bind(d);
     // A name of the caller's own window (`call:<id>`, `briefing:<section>`, …) is handed over as the caller's window holds it.
     const callers = origin.agent === undefined ? undefined : d.windows?.of({ id: origin.agent });
-    const given = await attach({ env: d.env, scope: d.trace.scope, lines: own.lines, most: d.perCall(), moment: momentOf(call), ...(slice !== undefined ? { slice } : {}), ...this.#draft(), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(origin.hands !== undefined ? { hands: origin.hands } : {}) }, ref, wanted.list);
+    const given = await attach({ env: d.env, scope: d.trace.scope, lines: own.lines, most: d.perCall(), moment, ...(slice !== undefined ? { slice } : {}), ...this.#draft(), ...this.#sharedText(), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(origin.hands !== undefined ? { hands: origin.hands } : {}) }, ref, wanted.list);
+    this.#met(ref.id, given.blocks.flatMap((block) => /^window:([^/]+)/.exec(firstOff(block.name))?.[1] ?? []));
     // After them, the texts a tool hands a reader as they are.
     const sources = (call.sources ?? []).map(({ name, text }) => ({ name, text }));
     const attachments = [...given.blocks.map((block) => ({ name: block.name, text: block.text })), ...sources];
@@ -886,7 +1012,8 @@ export class Team implements TeamWork {
     // A job the user started has nobody above its agent: its brief has a frame of its own. Without the frame, what every piece is told, the brief and what it is given go as they are, one after another.
     // An agent started within a job's run is told so (`job`): its work is no turn of the roleplay, and the frame's words follow.
     // The agent the user talks with has no brief: what its definition gives it goes as it is, and nothing when it is given nothing.
-    const frame = origin.talk === true ? undefined : origin.agent === undefined ? own.jobBrief : own.brief;
+    // A stretch has no brief either: what its definition gives it goes as it is.
+    const frame = origin.talk === true || stand !== undefined ? undefined : origin.agent === undefined ? own.jobBrief : own.brief;
     const brief = frame?.render({ ...fields, ...(ref.job !== undefined ? { job: true } : {}), task: call.brief, attachments, ...briefFields(call) }).text ?? joined([call.shared ?? "", call.brief, ...attachments.map((block) => block.text)]);
     const rules = d.rules();
     const keep = d.keep?.(ref);
@@ -896,7 +1023,10 @@ export class Team implements TeamWork {
     // Its brief and what it was given go with each of its requests from pi's request hook, after its opening block (§10.2).
     const briefMessage = placed(userMessage(joined([brief]), d.trace.clock.now()), "brief");
     // Its window, over its brief and each item given in it; a job's, which goes on in its own session, as that session's file kept it.
-    const agentWindow = await d.windows?.open(ref, { session, placed: brief === "" ? { homes: [], things: [] } : briefPlaced(briefMessage, found), ratio: d.terms(definition.name).charsPerToken, again: origin.session !== undefined });
+    // A stretch's, opened through the session's own windows, restored from what its start kept.
+    const placedBrief = brief === "" ? { homes: [], things: [] } : briefPlaced(briefMessage, found);
+    const ratio = d.terms(definition.name).charsPerToken;
+    const agentWindow = stand !== undefined && d.stretchWindows !== undefined ? await d.stretchWindows.open(ref, { session, placed: placedBrief, ratio, ...(stand.window.kept !== undefined ? { kept: stand.window.kept } : {}), keep: stand.window.keep }) : await d.windows?.open(ref, { session, placed: placedBrief, ratio, again: origin.session !== undefined });
     const options: RunnerOptions = {
       agent: ref,
       trace: d.trace,
@@ -959,11 +1089,38 @@ export class Team implements TeamWork {
     const again = new Map<string, string | undefined>(wanted.named.map((name) => [name, given.blocks.find((block) => block.name === name)?.text]));
     // What its caller's answer ends with: a purpose its definition does not have, then each name nobody could give, then each its caller could not hand on.
     const unknown = wanted.unknown && call.for !== undefined ? [loaded.words("no_purpose", { ...fields, ...purposeFields(definition, call.for) })] : [];
-    const reports = [...unknown, ...given.missing.map((name) => loaded.words("missing", { ...fields, ref: name })), ...given.withheld.map((name) => loaded.words("withheld", { ...fields, ref: name }))].filter((line): line is string => line !== undefined);
+    const reports = [...unknown.filter((line): line is string => line !== undefined), ...this.#lost(given, fields, loaded)];
     // Its start record names only what it was handed, each with its size and who chose it.
     // A text handed as it is was chosen by the caller's call, as an item it names is.
     const chosen: Wanted[] = [...wanted.list, ...sources.map((source): Wanted => ({ ref: source.name, from: "delegate" }))];
     return { ref, runner, given: attachments.map((block) => block.name), missing: given.missing, reports, sent: sentOf(attachments, chosen, options.terms.charsPerToken), found, limits: model.limits, again, session, model: model.model, ...(limits?.messages !== undefined ? { most: limits.messages } : {}), ...(anchor !== undefined ? { anchor } : {}) };
+  }
+
+  /** What a stretch's definition's `opening:` names, found for the stretch's moment, each under its name as the definition writes it, so that its opening block finds it. */
+  async #opened(definition: AgentDefinition, ref: AgentRef, moment: AttachMoment, own: Loaded): Promise<Given> {
+    const d = this.#d;
+    const slice = d.slice?.bind(d);
+    return attach({ env: d.env, scope: d.trace.scope, lines: own.lines, most: d.perCall(), moment, ...(slice !== undefined ? { slice } : {}), ...this.#draft(), ...this.#sharedText() }, ref, definition.opening.map((name) => ({ ref: name, from: "opening" as const })));
+  }
+
+  /** How an item named `window:<name>` or `window:<name>/<part>` is found: as the agent given it may read that shared window, where the team was given the run's windows. */
+  #sharedText(): { windows?: (name: string, part: string | undefined, reader: AgentRef) => Promise<string | undefined> } {
+    const windows = this.#d.sharedWindows;
+    return windows === undefined ? {} : { windows: (name, part, reader) => windows.text(reader, name, part) };
+  }
+
+  /** The shared windows an agent met by name (given as `window:<name>`, said into, named to `listen`), which its `listen` follows where it owns or writes them. */
+  #met(agent: string, windows: readonly string[]): void {
+    if (windows.length === 0) return;
+    const rooms = this.#rooms.get(agent) ?? new Set<string>();
+    for (const name of windows) rooms.add(name);
+    this.#rooms.set(agent, rooms);
+  }
+
+  /** The lines a call's answer ends with for what was named and not handed over: each name nobody could give (a shared window it may not read, or none, apart), then each its caller could not hand on. */
+  #lost(given: Given, fields: Fields, loaded: Loaded): string[] {
+    const { words } = loaded;
+    return [...given.missing.map((ref) => words(firstOff(ref).startsWith("window:") ? "missing_window" : "missing", { ...fields, ref })), ...given.withheld.map((ref) => words("withheld", { ...fields, ref }))].filter((line): line is string => line !== undefined);
   }
 
   /** An agent's compaction at any call that would not fit, as the lead's is (§11, §13.3): its own older calls, after the moment before compaction where a rule names its definition. None where the run compacts nothing. */
@@ -1028,7 +1185,7 @@ export class Team implements TeamWork {
     }
     const number = (this.#numbers.get(definition.name) ?? 0) + 1;
     this.#numbers.set(definition.name, number);
-    const ref: AgentRef = { id: `${definition.name}-${number}`, definition: definition.name, parent: ctx.agent.id, ...(d.job !== undefined ? { job: d.job } : {}), ...(ctx.agent.plays !== undefined ? { plays: ctx.agent.plays } : {}) };
+    const ref: AgentRef = { id: `${definition.name}-${number}`, definition: definition.name, parent: ctx.agent.id, ...(d.job !== undefined ? { job: d.job } : {}), ...(ctx.agent.plays !== undefined ? { plays: ctx.agent.plays } : {}), ...laneOf(definition) };
     this.#definitions.set(ref.id, definition.name);
     // Its count of messages after its first answer is its definition's as the user's settings have it, as an instance's is.
     const limits = d.limits(definition);
@@ -1038,7 +1195,7 @@ export class Team implements TeamWork {
     const slice = d.slice?.bind(d);
     const callers = d.windows?.of({ id: ctx.agent.id });
     const hands = await this.#hands(ctx.agent);
-    const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: momentOf(start), ...(slice !== undefined ? { slice } : {}), ...this.#draft(), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(hands !== undefined ? { hands } : {}) }, ref, wanted);
+    const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: momentOf(start), ...(slice !== undefined ? { slice } : {}), ...this.#draft(), ...this.#sharedText(), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(hands !== undefined ? { hands } : {}) }, ref, wanted);
     const attachments = given.blocks.map((block) => ({ name: block.name, text: block.text }));
     const found: NamedText[] = [...attachments];
     const brief = loaded.brief?.render({ ...fields, fork: true, task: start.brief, attachments, ...briefFields(start) }).text ?? joined([start.shared ?? "", start.brief, ...given.blocks.map((block) => block.text)]);
@@ -1079,7 +1236,7 @@ export class Team implements TeamWork {
     // On a seat it is a fork of its caller's conversation, which holds its caller's work up to the answer already: it starts from what follows.
     const loop = await d.loops?.fork(ctx.callId);
     const runner = new AgentRunner({ ...options, ...(point !== undefined ? { point } : {}), ...(loop !== undefined ? { loop } : {}) });
-    const reports = [...given.missing.map((name) => loaded.words("missing", { ...fields, ref: name })), ...given.withheld.map((name) => loaded.words("withheld", { ...fields, ref: name }))].filter((line): line is string => line !== undefined);
+    const reports = this.#lost(given, fields, loaded);
     return {
       ref,
       runner,
@@ -1112,7 +1269,7 @@ export class Team implements TeamWork {
     const ratio = d.terms(ctx.agent.definition).charsPerToken;
     const lines: string[] = [];
     const wholes = pieces.map((one) => {
-      const handle = one.made?.ref.id ?? one.handle;
+      const handle = one.made?.ref.id ?? one.handle ?? (one.session !== undefined ? addressOf(one.session.to.key) : undefined);
       if (one.result === undefined || handle === undefined) return undefined;
       const text = joined([resultText(one.result), ...(one.result.reports ?? [])]);
       if (lines.length > 0) lines.push("");
@@ -1140,8 +1297,15 @@ export class Team implements TeamWork {
     const said: string[] = [words("task", { count: pieces.length, started }) ?? "", ...(alone ? [words("notes_none") ?? ""] : [])];
     pieces.forEach((one, at) => {
       const whole = wholes[at];
-      const handle = one.made?.ref.id ?? one.handle;
+      const handle = one.made?.ref.id ?? one.handle ?? (one.session !== undefined ? addressOf(one.session.to.key) : undefined);
       const name = one.piece.name !== undefined ? { name: one.piece.name } : {};
+      const where = named !== undefined && whole !== undefined ? { file: named, from: whole.from, to: whole.to, tokens: tokensOf(whole.text, ratio) } : {};
+      // A session's piece: what the session said, as its receipt, with no account of its work, which is its own.
+      if (whole !== undefined && handle !== undefined && one.session !== undefined) {
+        const shown = most === undefined ? whole.text : receiptOf(whole.text, most * ratio);
+        said.push(joined([words("piece_session", { agent: handle, ...name, ...where, ...(shown.length < whole.text.length ? { cut: true, shown: tokensOf(shown, ratio) } : {}) }) ?? "", shown]));
+        return;
+      }
       if (whole === undefined || handle === undefined || one.outcome === undefined) {
         said.push(one.why !== undefined ? (words("piece_not_started", { agent: one.agent, ...name, why: one.why }) ?? one.why) : (words("piece_stopped", { agent: one.agent, ...name }) ?? ""));
         return;
@@ -1155,19 +1319,19 @@ export class Team implements TeamWork {
         // What it sent holds what the provider's cache answered and kept of it (`Usage.input`): counted once.
         sent: used.input,
         written: used.output,
-        ...(named !== undefined ? { file: named, from: whole.from, to: whole.to, tokens: tokensOf(whole.text, ratio) } : {}),
+        ...where,
         ...(shown.length < whole.text.length ? { cut: true, shown: tokensOf(shown, ratio) } : {}),
       });
       said.push(joined([line ?? "", shown]));
     });
-    const asked = pieces.some((one) => one.outcome?.status === "asked");
+    const asked = pieces.some((one) => one.outcome?.status === "asked" || one.result?.marks?.includes(QUESTION_MARK) === true);
     const text = said.filter((part) => part !== "").join("\n\n");
     return {
       content: text === "" ? [] : [{ type: "text", text }],
       ...(started === 0 ? { error: true as const } : {}),
       ...(asked ? { marks: [QUESTION_MARK] } : {}),
       ...(kept !== undefined ? { kept } : {}),
-      details: { task: pieces.map((one) => ({ agent: one.made?.ref.id ?? one.handle ?? one.agent, ...(one.piece.name !== undefined ? { name: one.piece.name } : {}), status: one.outcome?.status ?? "not_started" })) },
+      details: { task: pieces.map((one) => ({ agent: one.made?.ref.id ?? one.handle ?? (one.session !== undefined ? addressOf(one.session.to.key) : one.agent), ...(one.piece.name !== undefined ? { name: one.piece.name } : {}), status: one.outcome?.status ?? (one.session !== undefined && one.result !== undefined ? "said" : "not_started") })) },
     };
   }
 
@@ -1239,13 +1403,13 @@ export class Team implements TeamWork {
     if (definition === undefined) return answer(words("no_agent", { agent: call.agent }), true);
     // The agent a start would make, under the handle it would take, which stays free.
     const number = as === "job" ? 1 : (this.#numbers.get(definition.name) ?? 0) + 1;
-    const ref: AgentRef = { id: `${definition.name}-${number}`, definition: definition.name, parent: ctx.agent.id, ...(as === "sub" && d.job !== undefined ? { job: d.job } : {}), ...(call.plays !== undefined ? { plays: call.plays } : {}) };
+    const ref: AgentRef = { id: `${definition.name}-${number}`, definition: definition.name, parent: ctx.agent.id, ...(as === "sub" && d.job !== undefined ? { job: d.job } : {}), ...(call.plays !== undefined ? { plays: call.plays } : {}), ...laneOf(definition) };
     const wanted = await this.#wanted(definition, call);
     const slice = d.slice?.bind(d);
     const hands = await this.#hands(ctx.agent);
     // A name of the caller's own window is measured as a start hands it over: as the caller's window holds it.
     const callers = d.windows?.of({ id: ctx.agent.id });
-    const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: { ...momentOf(call), preview: true }, ...(slice !== undefined ? { slice } : {}), ...this.#draft(), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(hands !== undefined ? { hands } : {}) }, ref, wanted.list);
+    const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: { ...momentOf(call), preview: true }, ...(slice !== undefined ? { slice } : {}), ...this.#draft(), ...this.#sharedText(), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(hands !== undefined ? { hands } : {}) }, ref, wanted.list);
     const ratio = d.terms(definition.name).charsPerToken;
     // Each name once, as a start hands it: one named twice, under whoever named it first.
     const seen = new Set<string>();
@@ -1278,16 +1442,290 @@ export class Team implements TeamWork {
     return { list, named, left: purpose.names.filter((name) => leave.has(name)), unknown: purpose.unknown };
   }
 
+  /**
+   * A standing session's agent for one stretch of its work (`StretchTeam.make`), made as the agent
+   * the user talks with is (no brief, so no frame: what its definition gives it is its fixed
+   * context, its inbox's words its work), standing where a lead stands (no member of the team above
+   * it, so its helpers stand at the first level of `limits.turn.depth`), on the stretch's loop, its
+   * opening and tools made now, its window opened through `stretchWindows` as its start kept it, and
+   * its definition's `opening:` and `given:` items (for its purpose, less what it leaves out) found
+   * for the stretch's moment (`AttachMoment.stretch`: an item written `first:` only on its first).
+   * Its ref is its handle and its session's key; it plays the host's id, its body's `{{plays}}` the
+   * name. It runs its definition's `run-start` and `run-end` rules, as every run of an agent does.
+   * Who woke it is where its `ask_author` goes.
+   */
+  async stretch(input: StretchCall): Promise<MadeStretch | LoopToolResult> {
+    const d = this.#d;
+    const call: Start = { agent: input.definition, brief: "", attach: [], ...(input.purpose !== undefined ? { for: input.purpose } : {}), ...(input.leave !== undefined ? { leave: input.leave } : {}), ...(input.plays !== undefined ? { plays: input.plays.id } : {}) };
+    const standing = { key: input.key, ...(input.plays !== undefined ? { name: input.plays.name } : {}), first: input.stretch.first, ...(input.stretch.since !== undefined ? { since: input.stretch.since } : {}), ...(input.stretch.sinceAt !== undefined ? { sinceAt: input.stretch.sinceAt } : {}), window: input.window };
+    const made = await this.#make(call, { session: input.session, id: input.handle, operation: "stretch", loop: input.loop, ...(input.parent !== undefined ? { parent: input.parent } : {}), ...(input.purpose !== undefined ? { purpose: input.purpose } : {}), standing }, await this.#load());
+    if (!("runner" in made)) return made;
+    this.#stretches.set(made.ref.id, { key: input.key, ...(input.woke !== undefined ? { woke: input.woke } : {}) });
+    const handles = d.shared?.handles;
+    if (handles !== undefined) {
+      const taken = handles.get(input.key) ?? [];
+      if (!taken.includes(made.ref.id)) taken.push(made.ref.id);
+      handles.set(input.key, taken);
+    }
+    d.gauge?.(made.ref, made.limits);
+    d.session?.(made.ref, "standing", input.parent);
+    return { ref: made.ref, runner: made.runner, given: made.given, missing: made.missing, sent: made.sent };
+  }
+
+  /**
+   * `say` (release 1.2.2's design, section 6.2): words to a standing session (`@<key>`, or
+   * `@<definition>:<words>` routed as `delegate`'s `plays` is), or into a shared window by its name,
+   * with what goes with them found now. Each speaker speaks to whom its definition's `speaks:` lets it
+   * (none: every session, and every window it is a member of); a one-off helper only into windows.
+   * To a session they wake it unless `wake` is false; into a window they go to its owner and its
+   * writers as payloads unless `wake` is true. With `wait`, the call answers with what came of them.
+   */
+  async say(call: SayCall, ctx: ToolCtx): Promise<LoopToolResult> {
+    const d = this.#d;
+    const loaded = await this.#load(ctx.agent.definition);
+    const { words } = loaded;
+    const scope = this.#chat();
+    const standing = d.standing;
+    if (call.to === "" || scope === undefined || standing === undefined) return answer(words("said_off", { to: call.to, no_session: true }), true);
+    const target = targetOf(call.to);
+    const speaks = (await d.guidance.definition(ctx.agent.definition))?.speaks;
+    const refused = (to: string): LoopToolResult => answer(words("speaks", { to, speaks: speaks ?? [], ...(speaks !== undefined && speaks.length > 0 ? { listed: true } : {}) }), true);
+    const wait = call.wait === true;
+    const urgent = call.urgent === true;
+    const purpose = { ...(call.for !== undefined ? { purpose: call.for } : {}), ...(call.leave !== undefined ? { leave: call.leave } : {}) };
+    if ("window" in target) {
+      if (!speaksTo(speaks, [target.window])) return refused(target.window);
+      return this.#intoWindow(target.window, { text: call.text, attach: call.attach, wait, wake: call.wake === true, urgent, ...purpose }, ctx, scope, standing, loaded);
+    }
+    // A one-off helper speaks only into the windows it is a member of.
+    if (this.#members.has(ctx.agent.id)) return answer(words("said_helper", { to: call.to }), true);
+    const reached = await this.#reach(target.session.definition, target.session.words, ctx.agent);
+    const key = reached?.key ?? target.session.written;
+    if (key === ctx.agent.key) return answer(words("said_self", { to: addressOf(key) }), true);
+    if (!speaksTo(speaks, [addressOf(key), call.to])) return refused(call.to);
+    const to: Reached = { key, ...(reached?.plays !== undefined ? { plays: reached.plays } : {}) };
+    const { answer: back, reports } = await this.#tell(to, await this.#sessionRef(to), { text: call.text, attach: call.attach, wait, wake: call.wake !== false, urgent, ...purpose }, ctx, scope, standing, loaded);
+    return this.#sayAnswer(back, addressOf(key), reports, loaded);
+  }
+
+  /**
+   * `listen`: the words said to the caller, or into the shared windows it owns or writes (those it
+   * met this run, or those `from` names), that it has not heard: from whom `from` names, and waiting
+   * until the sessions `until` names are idle. A lead's or a job's first agent's waits on what its
+   * run woke (its cause); a stretch's and a helper's on what was said to it. While it waits, its
+   * place among the agents at once is another's.
+   */
+  async listen(call: ListenCall, ctx: ToolCtx): Promise<LoopToolResult> {
+    const d = this.#d;
+    const loaded = await this.#load(ctx.agent.definition);
+    const { words } = loaded;
+    const scope = this.#chat();
+    const standing = d.standing;
+    if (scope === undefined || standing === undefined) return answer(words("listen_none"));
+    const sessions = async (names: readonly string[]): Promise<SessionKey[]> =>
+      (
+        await Promise.all(
+          names.map(async (name) => {
+            const target = targetOf(name);
+            if (!("session" in target)) return [];
+            return [(await this.#reach(target.session.definition, target.session.words, ctx.agent))?.key ?? target.session.written];
+          }),
+        )
+      ).flat();
+    const [from, until] = await Promise.all([sessions(call.from), sessions(call.until)]);
+    const named = call.from.filter((name) => !name.startsWith("@"));
+    this.#met(ctx.agent.id, named);
+    // Words said into a window reach its owner and its writers alone: a reader is delivered nothing.
+    const shared = d.sharedWindows;
+    const asked = call.from.length === 0 ? [...(this.#rooms.get(ctx.agent.id) ?? [])] : named;
+    const windows = shared === undefined ? [] : asked.filter((name) => ["owner", "writer"].includes(shared.role(ctx.agent, name) ?? ""));
+    const first = !this.#members.has(ctx.agent.id) && !this.#stretches.has(ctx.agent.id);
+    const cause = first ? d.cause?.() : undefined;
+    const heard: Heard[] = await this.#waited(ctx, "listen", standing.listen({ scope, who: this.#speaker(ctx.agent), ...(cause !== undefined ? { cause } : {}), ...(from.length > 0 ? { from } : {}), ...(until.length > 0 ? { until } : {}), ...(windows.length > 0 ? { windows } : {}), signal: ctx.signal }));
+    if (heard.length === 0) return answer(words("listen_none"));
+    const text = joined(heard.map((one) => words("heard", { ...speakerFields(one.from), text: one.text, ...(one.window !== undefined ? { window: one.window } : {}), ...(one.urgent ? { urgent: true } : {}) }) ?? one.text));
+    return said(text, { details: { heard: heard.map((one) => one.item) } });
+  }
+
   async ask(call: AskCall, ctx: ToolCtx): Promise<LoopToolResult> {
+    const stretch = this.#stretches.get(ctx.agent.id);
+    // A stretch's question is said to whoever woke it, or into the window its waking words were said into, and it waits for the answer.
+    if (stretch !== undefined) return this.#askWaker(call, ctx, stretch);
     // The run's own first agent has nobody to put a question to: asking would end its run unheard.
     if (!this.#members.has(ctx.agent.id)) return answer((await this.#load(ctx.agent.definition)).words("nobody_to_ask", fieldsOf(ctx.agent)), true);
     return { content: [], ask: { question: call.question, searched: call.searched } };
+  }
+
+  /** A stretch's `ask_author`: its question, laid out as a question comes back (`.prompts/question.md`), said with `wait` to whoever woke it, or into the window it was woken in; woken by the owner or by nobody, it has nobody to ask. */
+  async #askWaker(call: AskCall, ctx: ToolCtx, stretch: { key: SessionKey; woke?: Woke }): Promise<LoopToolResult> {
+    const d = this.#d;
+    const loaded = await this.#load(ctx.agent.definition);
+    const scope = this.#chat();
+    const standing = d.standing;
+    const woke = stretch.woke;
+    const nobody = (): LoopToolResult => answer(loaded.words("nobody_to_ask", fieldsOf(ctx.agent)), true);
+    if (woke === undefined || scope === undefined || standing === undefined || "owner" in woke.from) return nobody();
+    const text = loaded.question?.render({ ...fieldsOf(ctx.agent), agent: addressOf(stretch.key), question: call.question, searched: call.searched }).text ?? joined([call.question, call.searched]);
+    const words = { text, attach: [], wait: true, wake: true, urgent: false };
+    if (woke.window !== undefined) return this.#intoWindow(woke.window, words, ctx, scope, standing, loaded);
+    if (!("key" in woke.from)) return nobody();
+    const to: Reached = { key: woke.from.key };
+    const { answer: back, reports } = await this.#tell(to, await this.#sessionRef(to), words, ctx, scope, standing, loaded);
+    return this.#sayAnswer(back, addressOf(to.key), reports, loaded);
+  }
+
+  /** The chat the run is in, where it is one: standing sessions and shared windows are a chat's. */
+  #chat(): Scope | undefined {
+    const scope = this.#d.trace.scope;
+    return scope.chat === undefined ? undefined : scope;
+  }
+
+  /** Who an agent speaks as: its session or the lead it is (its key), or a one-off agent (a helper, or a job's first agent of a definition that does not stand). */
+  #speaker(agent: AgentRef): Speaker {
+    return agent.key !== undefined ? { key: agent.key, agent } : { helper: agent };
+  }
+
+  /** The session a call to `definition` playing `plays` reaches, where one stands for it and it is not the caller's own; a helper of a stretch's team calls as that session. */
+  async #reach(definition: string, plays: string | undefined, caller: AgentRef): Promise<Reached | undefined> {
+    const d = this.#d;
+    const scope = this.#chat();
+    if (d.standing === undefined || scope === undefined) return undefined;
+    const as = caller.key === undefined && d.key !== undefined && this.#members.has(caller.id) ? { ...caller, key: d.key } : caller;
+    return d.standing.route(scope, definition, plays, as);
+  }
+
+  /** A session a handle names to `agent_message` or `agent_drop`: `@<key>` or `@<definition>:<words>` as `say` writes it, a session the caller said words to, or the handle of a stretch of one this run. */
+  async #named(handle: string, ctx: ToolCtx): Promise<Reached | undefined> {
+    if (this.#d.standing === undefined || this.#chat() === undefined) return undefined;
+    const target = targetOf(handle);
+    if ("session" in target) {
+      const reached = await this.#reach(target.session.definition, target.session.words, ctx.agent);
+      if (reached !== undefined) return reached;
+      return this.#spoken.get(ctx.agent.id)?.has(target.session.written) === true ? { key: target.session.written } : undefined;
+    }
+    if (this.#spoken.get(ctx.agent.id)?.has(handle) === true) return { key: handle };
+    for (const [key, handles] of this.#d.shared?.handles ?? []) if (handles.includes(handle) && this.#spoken.get(ctx.agent.id)?.has(key) === true) return { key };
+    return undefined;
+  }
+
+  /** A session as the one what goes with words is found for (as `delegate` finds it for the agent it starts): its address, its definition, its key, whom it plays, its lane and tier. */
+  async #sessionRef(to: Reached): Promise<AgentRef> {
+    const colon = to.key.indexOf(":");
+    const definition = colon < 0 ? to.key : to.key.slice(0, colon);
+    const plays = to.plays?.id ?? (colon < 0 ? undefined : to.key.slice(colon + 1));
+    return { id: addressOf(to.key), definition, key: to.key, ...(plays !== undefined ? { plays } : {}), ...laneOf(await this.#d.guidance.definition(definition)) };
+  }
+
+  /**
+   * A call that reaches a session (`delegate`, a piece of `task`, `agent_message`): `say` with
+   * `wait`, its brief laid out by the frame a start's is (`framed`; a message goes as it is), what
+   * it attaches found for the session, and its purpose and what it leaves out for its stretch. A
+   * piece's caller already waits in no place of its own (`away` false).
+   */
+  async #toSession(to: Reached, start: Start, ctx: ToolCtx, loaded: Loaded, away = true, framed = true): Promise<LoopToolResult> {
+    const scope = this.#chat();
+    const standing = this.#d.standing;
+    if (scope === undefined || standing === undefined) return answer(loaded.words("said_off", { to: addressOf(to.key), no_session: true }), true);
+    const reader = await this.#sessionRef(to);
+    const own = await this.#load(reader.definition);
+    const fields = { ...fieldsOf(reader), ...(to.plays !== undefined ? { plays: to.plays.name } : {}) };
+    const text = framed ? (own.brief?.render({ ...fields, task: start.brief, attachments: [], ...briefFields(start) }).text ?? joined([start.shared ?? "", start.brief])) : start.brief;
+    const words = { text, attach: start.attach, wait: true, wake: true, urgent: false, ...(start.for !== undefined ? { purpose: start.for } : {}), ...(start.leave !== undefined ? { leave: start.leave } : {}) };
+    const { answer: back, reports } = await this.#tell(to, reader, words, ctx, scope, standing, loaded, away);
+    return this.#sayAnswer(back, addressOf(to.key), reports, loaded);
+  }
+
+  /** Words to one session, with what goes with them found for `reader` (the session) as the caller may hand it on: traced on the caller's record, said, and, with `wait`, waited for in no place of the caller's own. */
+  async #tell(to: Reached, reader: AgentRef, words: Spoken, ctx: ToolCtx, scope: Scope, standing: StandingApi, loaded: Loaded, away = true): Promise<{ answer: SayAnswer; reports: string[] }> {
+    const { attached, reports } = await this.#handed(words, reader, ctx, loaded);
+    this.#spoke(ctx, to.key, false, words, attached);
+    const spoken = this.#spoken.get(ctx.agent.id) ?? new Set<SessionKey>();
+    spoken.add(to.key);
+    this.#spoken.set(ctx.agent.id, spoken);
+    const cause = this.#d.cause?.();
+    const saying = standing.say({ scope, ...(cause !== undefined ? { cause } : {}), from: this.#speaker(ctx.agent), to: to.key, text: words.text, attached, wait: words.wait, wake: words.wake, urgent: words.urgent, ...(words.purpose !== undefined ? { purpose: words.purpose } : {}), ...(words.leave !== undefined ? { leave: words.leave } : {}), signal: ctx.signal });
+    const answered = words.wait && away ? await this.#waited(ctx, "say", saying) : await this.#hold(saying);
+    return { answer: answered, reports };
+  }
+
+  /** Words into a shared window: a line of its conversation, then to its owner and its writers that are sessions (never a reader, never the speaker) as `say` puts them. A window that refuses them is answered with why. */
+  async #intoWindow(name: string, words: Spoken, ctx: ToolCtx, scope: Scope, standing: StandingApi, loaded: Loaded): Promise<LoopToolResult> {
+    const windows = this.#d.sharedWindows;
+    const lines = loaded.words;
+    if (windows === undefined) return answer(lines("said_refused", { window: name, no_window: true }), true);
+    const { attached, reports } = await this.#handed(words, ctx.agent, ctx, loaded);
+    const into = await windows.say(ctx.agent, name, words.text);
+    if ("refused" in into) return answer(lines("said_refused", { window: name, [into.refused]: true, ...(into.owner !== undefined ? { owner: into.owner } : {}) }), true);
+    // A speaker is never woken by its own words.
+    const hear = "hear" in into ? into.hear.filter((key) => key !== ctx.agent.key) : [];
+    this.#met(ctx.agent.id, [name]);
+    this.#spoke(ctx, name, true, words, attached);
+    const cause = this.#d.cause?.();
+    const saying = standing.say({ scope, ...(cause !== undefined ? { cause } : {}), from: this.#speaker(ctx.agent), to: { window: name, hear }, text: words.text, attached, wait: words.wait, wake: words.wake, urgent: words.urgent, ...(words.purpose !== undefined ? { purpose: words.purpose } : {}), ...(words.leave !== undefined ? { leave: words.leave } : {}), signal: ctx.signal });
+    const answered = words.wait ? await this.#waited(ctx, "say", saying) : await this.#hold(saying);
+    return this.#sayAnswer(answered, name, reports, loaded);
+  }
+
+  /** What goes with words, found when they are said, as `delegate` finds what it attaches: for `reader`, against the caller's own window and the host, handed on only as the caller may (`hands`). The texts, and the lines for what was not handed over. */
+  async #handed(words: Spoken, reader: AgentRef, ctx: ToolCtx, loaded: Loaded): Promise<{ attached: { name: string; text: string }[]; reports: string[] }> {
+    if (words.attach.length === 0) return { attached: [], reports: [] };
+    const d = this.#d;
+    const slice = d.slice?.bind(d);
+    const hands = await this.#hands(ctx.agent);
+    const callers = d.windows?.of({ id: ctx.agent.id });
+    const moment: AttachMoment = { task: words.text, ...(words.purpose !== undefined ? { purpose: words.purpose } : {}) };
+    const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment, ...(slice !== undefined ? { slice } : {}), ...this.#draft(), ...this.#sharedText(), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(hands !== undefined ? { hands } : {}) }, reader, words.attach.map((ref) => ({ ref, from: "delegate" as const })));
+    return { attached: given.blocks.map((block) => ({ name: block.name, text: block.text })), reports: this.#lost(given, fieldsOf(reader), loaded) };
+  }
+
+  /** Words said, on the speaker's record, with the call that said them. */
+  #spoke(ctx: ToolCtx, to: string, window: boolean, words: Spoken, attached: readonly { name: string }[]): void {
+    this.#d.trace.event(ctx.agent, this.#members.get(ctx.agent.id)?.parent, { kind: "spoke", to, ...(window ? { window: true as const } : {}), text: words.text, ...(attached.length > 0 ? { attach: attached.map((item) => item.name) } : {}), wait: words.wait, wake: words.wake, urgent: words.urgent, callId: ctx.callId });
+  }
+
+  /** A wait of the caller's for what it said or listens for: while it waits, its place among the agents at once is another's (`#away`), and the turn's end waits for it. */
+  #waited<T>(ctx: ToolCtx, tool: string, work: Promise<T>): Promise<T> {
+    const back = this.#away(ctx, tool);
+    return this.#hold(work.finally(back));
+  }
+
+  /** What came of words said, as the caller is given it: a session's answer, each woken member's of a window, a question back (marked), where they wait, or that they reached nobody; then what was not handed over with them. */
+  #sayAnswer(back: SayAnswer, to: string, reports: readonly string[], loaded: Loaded): LoopToolResult {
+    const { words } = loaded;
+    const extra = { details: { said: to, answer: back.kind }, ...(reports.length > 0 ? { reports: [...reports] } : {}) };
+    switch (back.kind) {
+      case "answered":
+        return said(this.#stretchText(back, loaded), { ...(back.status !== "done" ? { error: true } : {}), ...extra });
+      case "window":
+        return said(joined([words("said_window", { window: back.window, count: back.answers.length, ...(back.answers.length === 0 ? { none: true } : {}) }) ?? "", ...back.answers.map((one) => this.#stretchText(one, loaded))]), extra);
+      case "asked":
+        return said(joined([words("said_asked", { agent: addressOf(back.by), ...(back.window !== undefined ? { window: back.window } : {}) }) ?? "", back.words]), { marks: [QUESTION_MARK], ...extra });
+      case "given":
+        return said(words("said_given", { to, [back.became === "at-work" ? "at_work" : back.became]: true }) ?? "", extra);
+      case "off":
+        return said(words("said_off", { to, [back.why === "no-session" ? "no_session" : back.why]: true }) ?? "", { error: true, ...extra });
+    }
+  }
+
+  /** How one session's stretch came back: its last words under the `answered` line, or why it ended as it did, with what it last said. */
+  #stretchText(one: { by: SessionKey; status: string; words: string }, loaded: Loaded): string {
+    const agent = addressOf(one.by);
+    if (one.status === "done") return joined([loaded.words("answered", { agent }) ?? "", one.words]);
+    return joined([loaded.words("said_ended", { agent, status: one.status, [one.status]: true, ...(one.words.trim() !== "" ? { said: true } : {}) }) ?? "", one.words]);
   }
 
   async message(call: MessageCall, ctx: ToolCtx): Promise<LoopToolResult> {
     const d = this.#d;
     const loaded = await this.#load(ctx.agent.definition);
     const member = this.#members.get(call.agent);
+    // A session (`@<key>`, or one the caller said words to) goes on from its own work: the message is said to it, and the call waits for its answer. `keep` changes nothing there.
+    if (member === undefined) {
+      const session = await this.#named(call.agent, ctx);
+      if (session !== undefined) {
+        if (call.consent !== undefined) await this.#consent(await this.#sessionRef(session), call.consent, ctx);
+        return this.#toSession(session, { agent: session.key, brief: call.message, attach: [], ...(call.for !== undefined ? { for: call.for } : {}) }, ctx, loaded, true, false);
+      }
+    }
     // A handle is held by the agent that started it (§10.5, §13.4), in the turn it started it: no other answers, continues or grants it consent.
     if (member === undefined || member.ref.parent !== ctx.agent.id) return answer(loaded.words("no_handle", { agent: call.agent }), true);
     // One the reply ended while it worked outside the team's own calls (the writer) is over once that work is.
@@ -1299,7 +1737,7 @@ export class Team implements TeamWork {
       if (call.keep !== undefined) member.kept = call.keep;
       member.messages += 1;
       if (!member.runner.working || !member.runner.tell(call.message)) (member.told ??= []).push(call.message);
-      if (call.consent !== undefined) await this.#consent(member, call.consent, ctx);
+      if (call.consent !== undefined) await this.#consent(member.ref, call.consent, ctx);
       return answer(loaded.words("busy", fieldsOf(member.ref)));
     }
     // Nothing is awaited between this and its place in line, so two messages to one agent cannot both begin.
@@ -1340,7 +1778,7 @@ export class Team implements TeamWork {
       return said("");
     }
     const work = this.#begin(member, { message: joined([member.before?.() ?? "", again.text, call.message]) }, { parent, sent: again.sent, ...(member.for !== undefined ? { for: member.for } : {}) }, signal, free);
-    if (call.consent !== undefined) await this.#consent(member, call.consent, ctx);
+    if (call.consent !== undefined) await this.#consent(member.ref, call.consent, ctx);
     return this.#end(member, work, signal, again.reports, loaded, { agent: ctx.agent, callId: ctx.callId });
   }
 
@@ -1372,7 +1810,7 @@ export class Team implements TeamWork {
     const slice = d.slice?.bind(d);
     const asked: Wanted[] = names.map((ref) => ({ ref, from: member.again.has(ref) ? ("again" as const) : ("definition" as const) }));
     const moment: AttachMoment = { task: member.task, message: call.message, ...(member.for !== undefined ? { purpose: member.for } : {}) };
-    const given = await attach({ env: d.env, scope: d.trace.scope, lines: own.lines, most: d.perCall(), moment, ...(slice !== undefined ? { slice } : {}), ...this.#draft() }, member.ref, asked);
+    const given = await attach({ env: d.env, scope: d.trace.scope, lines: own.lines, most: d.perCall(), moment, ...(slice !== undefined ? { slice } : {}), ...this.#draft(), ...this.#sharedText() }, member.ref, asked);
     const before = member.again;
     const handed = given.blocks.filter((block) => before.get(block.name) !== block.text).map((block) => ({ name: block.name, text: block.text, had: before.get(block.name) !== undefined }));
     // What it holds from now on: each name of its list, with its text as last given.
@@ -1447,6 +1885,11 @@ export class Team implements TeamWork {
     const d = this.#d;
     const { words } = await this.#load(ctx.agent.definition);
     const member = this.#members.get(call.agent);
+    // A session the caller said words to: what each stretch of it wrote this turn is dropped, by its handle, as any agent's.
+    if (member === undefined) {
+      const session = await this.#named(call.agent, ctx);
+      if (session !== undefined) return this.#dropSession(session, ctx, words);
+    }
     if (member === undefined || member.ref.parent !== ctx.agent.id) return answer(words("no_handle", { agent: call.agent }), true);
     // What it writes while it works would come after the drop.
     if (member.runner.working) return answer(words("busy", fieldsOf(member.ref)), true);
@@ -1457,6 +1900,23 @@ export class Team implements TeamWork {
       return answer(words("not_dropped", fieldsOf(member.ref)), true);
     }
     return answer(words("dropped", fieldsOf(member.ref)));
+  }
+
+  /** Drops what each stretch of a session wrote this turn, by the handles its stretches took in the run (`TeamDeps.shared`); none known: no handle of it. */
+  async #dropSession(session: Reached, ctx: ToolCtx, words: Words): Promise<LoopToolResult> {
+    const d = this.#d;
+    const ref = await this.#sessionRef(session);
+    const fields = { ...fieldsOf(ref), agent: addressOf(session.key) };
+    const handles = d.shared?.handles?.get(session.key) ?? [];
+    // Only a session the caller said words to this run, as only the agent that started one drops its writes.
+    if (handles.length === 0 || this.#spoken.get(ctx.agent.id)?.has(session.key) !== true) return answer(words("no_handle", { agent: addressOf(session.key) }), true);
+    try {
+      for (const id of handles) await d.env.events.dropStaged(d.trace.scope, { ...ref, id });
+    } catch (error) {
+      d.env.log.error("The host could not drop a standing session's writes.", { agent: session.key, error: error instanceof Error ? error.message : String(error) });
+      return answer(words("not_dropped", fields), true);
+    }
+    return answer(words("dropped", fields));
   }
 
   /** How an item named `reply:<part>` or `reply:*` is found: in the turn's draft, where the team was given it. */
@@ -1485,22 +1945,38 @@ export class Team implements TeamWork {
   }
 
   /**
-   * A place for a sub-agent's work (`limits.turn.agentsAtOnce`), the run's: at once, or after a wait
-   * the trace of the agent that called is told of as it begins and ends; undefined where `signal`
-   * (its call's stop, or for work past its call the turn's) took it out of the line.
+   * A place for a sub-agent's work (`limits.turn.agentsAtOnce`), the run's (the line the team shares,
+   * where it shares one), and beside it one in the chat's line (`limits.chat.agentsAtOnce`), where
+   * the team was given it: at once, or after a wait the trace of the agent that called is told of as
+   * it begins and ends; undefined where `signal` (its call's stop, or for work past its call the
+   * turn's) took it out of either line. What it gives frees both.
    */
   async #place(ctx: Pick<ToolCtx, "agent" | "callId" | "signal">, tool: string, signal: AbortSignal = ctx.signal): Promise<(() => void) | undefined> {
     const d = this.#d;
-    const line = (this.#line ??= new PlaceLine(d.settings().agentsAtOnce));
+    const line = (this.#line ??= d.shared?.places ?? new PlaceLine(d.settings().agentsAtOnce));
+    const chat = d.chatPlaces?.();
     const parent = this.#members.get(ctx.agent.id)?.parent;
     const from = d.trace.clock.now();
     let waited = false;
-    const free = await line.take(signal, () => {
+    const waits = (): void => {
+      if (waited) return;
       waited = true;
       d.trace.event(ctx.agent, parent, { kind: "waiting", for: "agent", callId: ctx.callId, tool });
-    });
-    if (free !== undefined && waited) d.trace.event(ctx.agent, parent, { kind: "waiting", for: "agent", callId: ctx.callId, tool, ms: d.trace.clock.now() - from });
-    return free;
+    };
+    const free = await line.take(signal, waits);
+    if (free === undefined) return undefined;
+    const freeChat = chat === undefined ? undefined : await chat.take(signal, waits);
+    if (chat !== undefined && freeChat === undefined) {
+      free();
+      return undefined;
+    }
+    if (waited) d.trace.event(ctx.agent, parent, { kind: "waiting", for: "agent", callId: ctx.callId, tool, ms: d.trace.clock.now() - from });
+    return freeChat === undefined
+      ? free
+      : () => {
+          free();
+          freeChat();
+        };
   }
 
   /** Starts a stretch of a member's work under `parent`'s call, in the place it took, which it holds until the stretch ends: the turn tracks it, and `signal` stops it. */
@@ -1609,12 +2085,12 @@ export class Team implements TeamWork {
   }
 
   /** The consent given with a message, for the record and the Turn page (§10.5 step 6). */
-  async #consent(member: Member, consent: ConsentArgument, ctx: ToolCtx): Promise<void> {
+  async #consent(to: AgentRef, consent: ConsentArgument, ctx: ToolCtx): Promise<void> {
     const d = this.#d;
     const grant: ConsentGrant = {
       id: d.ids(),
       by: ctx.agent,
-      to: member.ref,
+      to,
       via: { kind: "answer", callId: ctx.callId },
       topic: consent.topic,
       ...(consent.bounds !== undefined ? { bounds: consent.bounds } : {}),
@@ -1623,7 +2099,7 @@ export class Team implements TeamWork {
     try {
       await d.env.events.consent(d.trace.scope, grant);
     } catch (error) {
-      d.env.log.error("The host could not be told of a consent.", { agent: member.ref.id, error: error instanceof Error ? error.message : String(error) });
+      d.env.log.error("The host could not be told of a consent.", { agent: to.id, error: error instanceof Error ? error.message : String(error) });
     }
   }
 }

@@ -349,7 +349,8 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     compaction: () => settings.compaction,
     ...(ask.talk === undefined ? { job: ask.id } : {}),
     slice: promptSlice(prompt, guidance),
-    session: (agent, kind, by) => runs.session(agent, kind, by),
+    // A standing session's stretch is no session of this run's (RPH 3.6 wires it).
+    session: (agent, kind, by) => kind !== "standing" && runs.session(agent, kind, by),
     compacted: (agent, summary, facts) => runs.compacted(agent, summary, facts),
     atRunEnd: (agent, parent) => hooks.atRunEnd(scope, { agent, ...(parent !== undefined ? { parent } : {}) }),
     hooks,

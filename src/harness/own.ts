@@ -150,7 +150,7 @@ export function listedTools(env: Environment, guidance: Guidance, texts: Readonl
     todoChanged: () => undefined,
     written: async () => undefined,
     reply: { write: never, edit: never, release: never },
-    team: { delegate: never, task: never, preview: never, ask: never, message: never, drop: never },
+    team: { delegate: never, task: never, preview: never, ask: never, message: never, drop: never, say: never, listen: never },
     jobs,
     ids: never,
     prompt: async () => undefined,

@@ -257,14 +257,17 @@ What the harness gives for them:
   `sessions.list` shows each with `kind: "standing"` and its `key`.
 - `harness.sessions.forget(user, chat, key)`, the owner's press alone (`OWNER_ONLY`; a Storage page's
   "forget this session"): it lets go of the session's seat, drops its key from the chat's standing
-  keys and removes its record, the folder your `durable.file` places its database in (keep nothing
-  else there), so that its next words begin a first stretch with nothing held, and a branch's source
-  is not copied for it again (a mark under `standing/<chat>/` in the `store` port says so). The words
-  and payloads waiting in its inbox, on every line, go with it, and the answer counts them (`{forgot:
-  true, letGo: {words, payloads}}`); `StandingView.waiting` counts those on the chat's line at its
-  head, for a page to say before he presses. It is refused, with nothing changed, while the session is at work, waited on or being
-  given words (`{forgot: false, why: "at-work"}`), where the chat has no session of that key
-  (`"none"`), or where your `durable` port only reads (`"read-only"`).
+  keys and removes its record, the database file your `durable.file` names and the `-wal` and `-shm`
+  beside it, nothing else and never a folder, so that its next words begin a first stretch with
+  nothing held, and a branch's source is not copied for it again (a mark under `standing/<chat>/` in
+  the `store` port says so). What else you keep beside the database (its stretches' turn folders) is
+  yours to remove by your own press; the shared windows its stretches made are not the session's,
+  and stay. The words and payloads waiting in its inbox, on every line, go with it, and the answer
+  counts them (`{forgot: true, letGo: {words, payloads}}`); `StandingView.waiting` counts those on
+  the chat's line at its head, for a page to say before the player presses. It is refused, with
+  nothing changed, while the session is at work, waited on or being given words (`{forgot: false,
+  why: "at-work"}`), where the chat has no session of that key (`"none"`), or where your `durable`
+  port only reads (`"read-only"`).
 - `JobView.key`: the session a job's agent ran as, where its definition stands; such a job is that
   session's stretch, its report the stretch's last words.
 - `RunView.sessions`: the sessions whose stretches count to a run, at work now (`SessionAtWork`: the

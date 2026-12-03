@@ -209,7 +209,13 @@ export class StandingRecords implements SessionRecords {
     return this.#port.readOnly === true;
   }
 
-  /** Removes a key's record whole: its seat closed where nothing holds it, then the folder its database is placed in. False, with nothing removed, where something still holds its seat. */
+  /**
+   * Removes a key's record, once its seat is closed where nothing holds it: its database file and the
+   * `-wal` and `-shm` beside it, nothing else and never a folder. What else the host keeps beside the
+   * database (its stretches' turn folders, the shared windows they made) stays. The `-wal` and `-shm`
+   * go first, so a kill between leaves no log that a new database would read back. False, with
+   * nothing removed, where something still holds its seat.
+   */
   async forget(scope: Scope, key: SessionKey): Promise<boolean> {
     const owner = this.#owner(scope.user, scope.chat, key);
     const file = await this.#port.file(owner);
@@ -220,8 +226,8 @@ export class StandingRecords implements SessionRecords {
     }
     await this.#seats.letGo(owner);
     if (this.#seats.live(owner)) return false;
-    await rm(dirname(file), { recursive: true, force: true });
-    this.#log.info("A standing session's record was removed at the owner's press.", { user: scope.user, key });
+    for (const path of [`${file}-wal`, `${file}-shm`, file]) await rm(path, { force: true });
+    this.#log.info("A standing session's database was removed at the owner's press.", { user: scope.user, key });
     return true;
   }
 

@@ -7,6 +7,8 @@
 // the swiped turn and what was said under it, and the turn shown again brings them back. Every text is invented.
 
 import { existsSync } from "node:fs";
+import { mkdir, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { expect } from "bun:test";
 import type { Answer } from "../rig/index";
 import type { KitFactory } from "./context";
@@ -57,8 +59,14 @@ export function standingCases(make: KitFactory, gives: KitGives): void {
         const [gm] = await play.harness.sessions.standing(user, chat);
         const file = await play.host.env.durable!.file({ user, chat, session: gm!.session });
         expect(existsSync(file)).toBe(true);
+        // What the host keeps beside the database is the host's: a file and a folder there stay.
+        const beside = { file: join(dirname(file), "kit-beside.md"), folder: join(dirname(file), "kit-beside") };
+        await writeFile(beside.file, "Kit: kept beside the session's database.\n");
+        await mkdir(beside.folder, { recursive: true });
+        await writeFile(join(beside.folder, "kept.md"), "Kit: kept in a folder beside it.\n");
         expect(await play.harness.sessions.forget(user, chat, "kit-gm")).toEqual({ forgot: true, letGo: { words: 0, payloads: 1 } });
-        expect(existsSync(file)).toBe(false);
+        expect([file, `${file}-wal`, `${file}-shm`].map((path) => existsSync(path))).toEqual([false, false, false]);
+        expect([existsSync(beside.file), existsSync(join(beside.folder, "kept.md"))]).toEqual([true, true]);
         expect(await play.harness.sessions.standing(user, chat)).toEqual([]);
         expect(await play.harness.sessions.forget(user, chat, "kit-gm")).toEqual({ forgot: false, why: "none" });
 

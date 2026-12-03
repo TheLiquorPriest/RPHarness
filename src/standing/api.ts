@@ -139,7 +139,7 @@ export interface SessionRecords {
   open(scope: Scope, key: SessionKey, ancestors: () => Promise<string[]>): Promise<SessionRecord>;
   /** Whether every record is opened to read alone (the host's `durable` port only reads): none can be removed. */
   readonly readOnly: boolean;
-  /** Removes a key's record whole, once its seat is let go: the folder its database is placed in. False, with nothing removed, where something of this process still holds its seat. */
+  /** Removes a key's record once its seat is let go: its database file and the `-wal` and `-shm` beside it, nothing else and never a folder. False, with nothing removed, where something of this process still holds its seat. */
   forget(scope: Scope, key: SessionKey): Promise<boolean>;
 }
 

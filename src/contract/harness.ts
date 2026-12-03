@@ -420,14 +420,16 @@ export interface SessionsApi {
   /** The stretches recorded under `turn`, session by session: who lived that turn. */
   stretches(user: string, chat: string, turn: string): Promise<StretchView[]>;
   /**
-   * Removes one standing session of the chat at his press: its seat is let go and what this process
-   * holds of it, its key leaves the chat's standing keys, and its record is removed (the folder
-   * `DurablePort.file` places its database in, `sessions/st-<key>/`), so nothing makes it again: its
-   * next words begin a first stretch with nothing held, and a branch's source is not copied for it
-   * again. The words waiting in its inbox, which nobody waits on, go with it, counted in `letGo` (as
-   * `StandingView.waiting` counts them, on every line). Refused, with nothing changed, while it is at
-   * work, waited on or being given words (`at-work`), where the chat has no session of that key
-   * (`none`), or where the host's `durable` port only reads (`read-only`). Owner's presses only.
+   * Removes one standing session of the chat at the owner's press: its seat is let go and what this
+   * process holds of it, its key leaves the chat's standing keys, and its record is removed: the
+   * database file `DurablePort.file` names and the `-wal` and `-shm` beside it, nothing else and never
+   * a folder. Its next words begin a first stretch with nothing held, and a branch's source is not
+   * copied for it again. What else the host keeps beside the database (its stretches' turn folders)
+   * is the host's to remove by its own press; the shared windows its stretches made are not the
+   * session's, and stay. The words waiting in its inbox, which nobody waits on, go with it, counted
+   * in `letGo` (as `StandingView.waiting` counts them, on every line). Refused, with nothing changed,
+   * while it is at work, waited on or being given words (`at-work`), where the chat has no session of
+   * that key (`none`), or where the host's `durable` port only reads (`read-only`). Owner's presses only.
    */
   forget(user: string, chat: string, key: string): Promise<ForgetAnswer>;
 }

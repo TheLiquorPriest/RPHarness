@@ -36,14 +36,14 @@ import type { ToolResultMessage } from "@earendil-works/pi-ai";
 import type { AgentRef, AttachMoment, BodyFields, ConsentGrant, Effort, Environment, JsonValue, LimitHit, Log, ModelLimits, Scope, SentItem, ToolCtx } from "../contract";
 import { givenFor, loadGuidance, purposeFields } from "../files";
 import type { AgentDefinition, DefinitionLimits, Fields, Guidance, LinesPart, PromptPart, RuleRun, SkillChoices, TemplatePart } from "../files/api";
-import { userMessage } from "../harness/prompt";
+import { assistantMessage, promptMessages, systemMessage, userMessage } from "../harness/prompt";
 import { type NamedText, partsOf, sentOf } from "../harness/parts";
 import { placed } from "../harness/requests";
 import type { AgentSettings } from "../harness/settings";
 import { type AgentOutcome, AgentRunner, type Budget, type CallTerms, type DescribeMessage, type KeepRequest, type LoopMaker, type LoopToolResult, type ParentCall, type QuestionRules, type RunnerOptions, type RunnerTexts, type RunTrace, type ToolGate, type Work, type WorkInput, type WorkOptions } from "../loop";
 import { PlaceLine } from "../loop/line";
 import { type CompactFacts, Compactor, saveBeforeCompaction } from "../sessions/compact";
-import { tokensOf } from "../model/tokens";
+import { promptTokens, tokensOf } from "../model/tokens";
 import type { AgentModel, ModelSource, UserChoice } from "../model/source";
 import { answer, type Held, type HeldTool, type Words } from "../tools";
 import { worded } from "../tools/registry";
@@ -320,8 +320,11 @@ interface Origin {
   on?: { connection?: string; model?: string; effort?: Effort };
   /** Told the opening block it is made with, once made: a talk's agent's, which its thread compares with the one of its next message. */
   opening?(block: OpeningBlock): void;
-  /** A standing session's stretch (`Team.stretch`): its key, the name of whom it plays (its body's `{{plays}}`), whether it is the session's first, what it goes on from, and its window as its start kept it. No brief, so no frame. */
-  standing?: { key: SessionKey; name?: string; first: boolean; since?: string; sinceAt?: number; window: StretchInput["window"]; held?: HandedItems };
+  /**
+   * A standing session's stretch (`Team.stretch`): its key, the name of whom it plays (its body's `{{plays}}`), whether it is the session's first, what it goes on from, and its window as its start kept it. No brief, so no frame.
+   * A writer's stretch is laid the prompt as sent before its work (`fixed`) and streams where `channel` says.
+   */
+  standing?: { key: SessionKey; name?: string; first: boolean; since?: string; sinceAt?: number; window: StretchInput["window"]; held?: HandedItems; fixed?: StretchInput["fixed"]; channel?: StretchInput["channel"] };
 }
 
 /** A start as the team makes it: a `delegate` call, or a piece of a `task` call with what every piece is told and the notes file they share, or a reader's, with the texts it is handed as they are. */
@@ -998,7 +1001,11 @@ export class Team implements TeamWork {
     origin.opening?.(block);
     const instructions = block.text;
     // What its definition names for the purpose the call names, less what the call leaves out; what the call attaches; and each file pinned for it, read whole now (R-174).
-    const wanted = await this.#wanted(definition, call);
+    // A writer's stretch is laid the prompt as sent (`StretchInput.fixed`): its definition's `prompt:*` items are that prompt, and are not handed besides.
+    const fixed = stand?.fixed;
+    const asked = await this.#wanted(definition, call);
+    const promptRefs = fixed === undefined ? [] : asked.named.filter((ref) => ref.startsWith("prompt:*"));
+    const wanted: Handed = fixed === undefined ? asked : { ...asked, list: asked.list.filter((item) => item.from !== "definition" || !item.ref.startsWith("prompt:*")), named: asked.named.filter((ref) => !ref.startsWith("prompt:*")) };
     const slice = d.slice?.bind(d);
     // A name of the caller's own window (`call:<id>`, `briefing:<section>`, …) is handed over as the caller's window holds it.
     const callers = origin.agent === undefined ? undefined : d.windows?.of({ id: origin.agent });
@@ -1031,6 +1038,20 @@ export class Team implements TeamWork {
     const placedBrief = inBrief ? briefPlaced(briefMessage, found) : { homes: [], things: [] };
     const ratio = d.terms(definition.name).charsPerToken;
     const agentWindow = stand !== undefined && d.stretchWindows !== undefined ? await d.stretchWindows.open(ref, { session, placed: placedBrief, ratio, ...(stand.window.kept !== undefined ? { kept: stand.window.kept } : {}), keep: stand.window.keep }) : await d.windows?.open(ref, { session, placed: placedBrief, ratio, again: origin.session !== undefined });
+    // A writer's stretch: the prompt as sent first, converted for the model it runs on, then its opening block, as a writer is laid them (§10.2); the prefilled start after its work; none of it kept in its work.
+    const at = d.trace.clock.now();
+    const laid = fixed === undefined || fixed.messages.length === 0 ? undefined : promptMessages(fixed.messages, model.model, at, fixed.mark);
+    if (laid !== undefined && laid.pictures.length > 0) d.trace.event(ref, origin.parent, { kind: "prompt_notices", notices: [], pictures: [...laid.pictures] });
+    const promptAt = new Map<AgentMessage, number>();
+    const promptContext = (laid?.messages ?? []).map((message, index) => {
+      promptAt.set(message, index);
+      return placed(message, "prompt");
+    });
+    const prefill = laid !== undefined && fixed?.prefill !== undefined && fixed.prefill !== "" ? placed(assistantMessage(fixed.prefill, model.model, at), "prompt") : undefined;
+    if (prefill !== undefined) promptAt.set(prefill, laid?.messages.length ?? 0);
+    const openingLaid = laid !== undefined && instructions !== "";
+    const settings = fixed === undefined ? undefined : { ...(fixed.sampling !== undefined ? { sampling: fixed.sampling } : {}), ...(fixed.maxTokens !== undefined ? { maxTokens: fixed.maxTokens } : {}) };
+    const parts = partsOf({ given: found, ...(laid !== undefined ? { prompt: { at: promptAt, turn: fixed?.prompt } } : {}) });
     const options: RunnerOptions = {
       agent: ref,
       trace: d.trace,
@@ -1041,8 +1062,11 @@ export class Team implements TeamWork {
       thinkingLevel: model.thinkingLevel,
       ...(model.asked !== undefined ? { effortSet: model.asked } : {}),
       terms: d.terms(definition.name),
-      ...(instructions !== "" ? { instructions } : {}),
-      context: inBrief ? [briefMessage] : [],
+      ...(instructions !== "" && !openingLaid ? { instructions } : {}),
+      context: [...promptContext, ...(openingLaid ? [placed(systemMessage(instructions, at), "opening")] : []), ...(inBrief ? [briefMessage] : [])],
+      ...(prefill !== undefined ? { prefill } : {}),
+      ...(settings !== undefined ? { settings: () => settings } : {}),
+      ...(stand?.channel !== undefined ? { channel: stand.channel } : {}),
       tools,
       // A tool it does not hold, but reaches through `tool_use`, is answered so when it calls it by name.
       reachable: reachableName(tools, definition.outOfReach, (name) => d.hold([name]).tools[0]),
@@ -1069,7 +1093,7 @@ export class Team implements TeamWork {
       ...(origin.purpose !== undefined ? { purpose: origin.purpose } : {}),
       reader: (ctx, question, read) => this.reader(question, read, ctx),
       ...(d.cache !== undefined ? { cache: () => d.cache?.() } : {}),
-      describe: agentWindow !== undefined ? windowed(agentWindow, partsOf({ given: found })) : partsOf({ given: found }),
+      describe: agentWindow !== undefined ? windowed(agentWindow, parts) : parts,
     };
     // Compacted at any call that would not fit, as the lead is (§11, §13.3): its own older calls, after the moment before compaction where a rule names its definition.
     const compaction = d.compaction?.();
@@ -1101,8 +1125,10 @@ export class Team implements TeamWork {
     const chosen: Wanted[] = [...wanted.list, ...sources.map((source): Wanted => ({ ref: source.name, from: "delegate" }))];
     // Its opening block's items first, as a lead's start record names them.
     const openedSent: SentItem[] = (opened?.blocks ?? []).map((block) => ({ name: block.name, tokens: tokensOf(block.text, options.terms.charsPerToken), from: "opening" }));
+    // A writer's prompt, by the names its definition gives it, sized with its prefilled start.
+    const promptSent = laid === undefined ? [] : promptRefs.map((name): SentItem => ({ name, tokens: promptTokens(laid.messages, options.terms.charsPerToken) + tokensOf(fixed?.prefill ?? "", options.terms.charsPerToken), from: "definition" }));
     const handed = fresh !== undefined ? { handed: { text: brief, items: Object.fromEntries(fresh.map(({ block, hash }) => [block.name, hash])) } } : {};
-    return { ref, runner, given: attachments.map((block) => block.name), missing: given.missing, reports, sent: [...openedSent, ...sentOf(attachments, chosen, options.terms.charsPerToken)], found, limits: model.limits, again, session, model: model.model, ...(limits?.messages !== undefined ? { most: limits.messages } : {}), ...(anchor !== undefined ? { anchor } : {}), ...handed };
+    return { ref, runner, given: [...promptSent.map((item) => item.name), ...attachments.map((block) => block.name)], missing: given.missing, reports, sent: [...openedSent, ...promptSent, ...sentOf(attachments, chosen, options.terms.charsPerToken)], found, limits: model.limits, again, session, model: model.model, ...(limits?.messages !== undefined ? { most: limits.messages } : {}), ...(anchor !== undefined ? { anchor } : {}), ...handed };
   }
 
   /** An agent's fields as it and its caller are told them: whom it plays by the name a stretch of the run that plays the same was told (`name`, a stretch's own), never by the host's id its ref keeps. */
@@ -1219,7 +1245,7 @@ export class Team implements TeamWork {
     const own = partsOf({ given: found });
     const theirs = source.options.describe;
     const describe: DescribeMessage = (message, made) => (message === briefMessage || theirs === undefined ? own(message, made) : (theirs(message, made) ?? own(message, made)));
-    const { agent: _agent, session: _session, cacheSession, context: _context, channel: _channel, point: _point, gate: _gate, keep: _keep, stream: _stream, runEnd: _runEnd, afterMessage: _afterMessage, questions: _questions, atRunEnd: _atRunEnd, changed: _changed, judges: _judges, describe: _describe, operation: _operation, purpose: _purpose, ...same } = source.options;
+    const { agent: _agent, session: _session, cacheSession, context: _context, channel: _channel, prefill: _prefill, point: _point, gate: _gate, keep: _keep, stream: _stream, runEnd: _runEnd, afterMessage: _afterMessage, questions: _questions, atRunEnd: _atRunEnd, changed: _changed, judges: _judges, describe: _describe, operation: _operation, purpose: _purpose, ...same } = source.options;
     const options: RunnerOptions = {
       ...same,
       agent: ref,
@@ -1459,12 +1485,14 @@ export class Team implements TeamWork {
    * for the stretch's moment (`AttachMoment.stretch`: an item written `first:` only on its first).
    * Its ref is its handle and its session's key; it plays the host's id, its body's `{{plays}}` the
    * name. It runs its definition's `run-start` and `run-end` rules, as every run of an agent does.
-   * Who woke it is where its `ask_author` goes.
+   * Who woke it is where its `ask_author` goes. A writer's stretch is laid the turn's prompt, with the
+   * preset's sampling and prefilled start, before its work at each request (`StretchInput.fixed`),
+   * kept in neither its conversation nor its record's view, and streams where `channel` says.
    */
   async stretch(input: StretchInput): Promise<MadeStretch | LoopToolResult> {
     const d = this.#d;
     const call: Start = { agent: input.definition, brief: "", attach: [], ...(input.purpose !== undefined ? { for: input.purpose } : {}), ...(input.leave !== undefined ? { leave: input.leave } : {}), ...(input.plays !== undefined ? { plays: input.plays.id } : {}) };
-    const standing = { key: input.key, ...(input.plays !== undefined ? { name: input.plays.name } : {}), first: input.stretch.first, ...(input.stretch.since !== undefined ? { since: input.stretch.since } : {}), ...(input.stretch.sinceAt !== undefined ? { sinceAt: input.stretch.sinceAt } : {}), window: input.window, ...(input.held !== undefined ? { held: input.held } : {}) };
+    const standing = { key: input.key, ...(input.plays !== undefined ? { name: input.plays.name } : {}), first: input.stretch.first, ...(input.stretch.since !== undefined ? { since: input.stretch.since } : {}), ...(input.stretch.sinceAt !== undefined ? { sinceAt: input.stretch.sinceAt } : {}), window: input.window, ...(input.held !== undefined ? { held: input.held } : {}), ...(input.fixed !== undefined ? { fixed: input.fixed } : {}), ...(input.channel !== undefined ? { channel: input.channel } : {}) };
     const made = await this.#make(call, { session: input.session, id: input.handle, operation: "stretch", loop: input.loop, ...(input.parent !== undefined ? { parent: input.parent } : {}), ...(input.purpose !== undefined ? { purpose: input.purpose } : {}), standing }, await this.#load());
     if (!("runner" in made)) return made;
     this.#stretches.set(made.ref.id, { key: input.key, ...(input.woke !== undefined ? { woke: input.woke } : {}) });
@@ -1645,6 +1673,20 @@ export class Team implements TeamWork {
     const standing = this.#d.standing;
     if (scope === undefined || standing === undefined) return { answer: { kind: "off", why: "no-session" }, reports: [] };
     return this.#said(to, start, ctx, scope, standing, await this.#load(ctx.agent.definition), false, true);
+  }
+
+  /**
+   * `write_reply` to a writer that stands (RPH 4.1): its words, laid out by the caller, said to that
+   * session as `say` says them, with `wait`, and what `write_reply` attaches found for it. What came
+   * of them, and as the caller is given it where the stretch did not answer.
+   */
+  async writeTo(key: SessionKey, words: { text: string; attach: readonly string[] }, ctx: ToolCtx): Promise<{ answer: SayAnswer; reports: string[]; said: LoopToolResult }> {
+    const loaded = await this.#load(ctx.agent.definition);
+    const scope = this.#chat();
+    const standing = this.#d.standing;
+    const to: Reached = { key };
+    const { answer: back, reports } = scope === undefined || standing === undefined ? { answer: { kind: "off", why: "no-session" } as const, reports: [] } : await this.#tell(to, await this.#sessionRef(to), { text: words.text, attach: words.attach, wait: true, wake: true, urgent: false }, ctx, scope, standing, loaded);
+    return { answer: back, reports, said: this.#sayAnswer(back, addressOf(key), reports, loaded) };
   }
 
   /** A call's brief said to a session with `wait`, laid out by the frame a start's is (`framed`; a message goes as it is), with its purpose and what it leaves out for the stretch: what came of it. */

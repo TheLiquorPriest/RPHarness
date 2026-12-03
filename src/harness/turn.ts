@@ -75,7 +75,7 @@ import { connectionNamed } from "../model/runs-on";
 import { keptWork, workPoints } from "../sessions/work";
 import { answerUnanswered, cutAt, type HaltedRun, haltedRun, holdsCutOff, tooOld, writesIn } from "./resume";
 import { PlaceLine } from "../loop/line";
-import type { CauseHandle, SessionKey, StretchTeam } from "../standing/api";
+import type { CauseHandle, SessionKey, StretchInput, StretchTeam } from "../standing/api";
 import { heardEntry, INBOX_PART, inboxText } from "../standing/inbox";
 import type { Standing } from "../standing/standing";
 import type { ReplyWindow, SharedWindows } from "../windows/api";
@@ -194,6 +194,18 @@ interface TurnWriter {
   briefGiven: boolean;
   /** The stretch under way, or the last, went live. */
   live: boolean;
+}
+
+/** The writer that stands (RPH 4.1): the session of the definition the lead's `writer:` names, where that definition says `standing: true`; one serves the chat, and each `write_reply` is words said to it. */
+interface StandingWriter {
+  key: SessionKey;
+  definition: AgentDefinition;
+  /** How a call to it is laid out, as read when the turn first called it. */
+  layout: TemplatePart | undefined;
+  /** It was given the draft as it stands this turn: from then on, what was changed in it since. */
+  shown: boolean;
+  /** The call it writes for, while it does: whether it goes live, where its stretch's text goes, and that stretch's agent and live reply once made. */
+  writing?: { live: boolean; channel: SwitchedReply; ref?: AgentRef; shown?: MessageReply };
 }
 
 /** What was changed in the draft as `.prompts/reply-part.md` lays it out: each change, a passage and what replaced it or a part's whole new text, in the parts' order. */
@@ -386,6 +398,8 @@ export class Turn {
   #draft: ReplyWindow | undefined;
   /** The turn's one writer, once `write_reply` made it: every later call goes on with it. */
   #writer: TurnWriter | undefined;
+  /** The writer that stands, once a `write_reply` of this turn found it: every call of the turn is words said to it. */
+  #standingWriter: StandingWriter | undefined;
   /** A `write_reply` of this turn named a part: from then on a message to the writer writes no part but the one its own question left owed. */
   #parted = false;
   /** The part a stretch of the writer's work left owed by ending on its question: the stretch that answers it writes that part. */
@@ -1579,7 +1593,11 @@ export class Turn {
     const made: string[] = [];
     return {
       make: async (input) => {
-        const stretch = await team.stretch(input);
+        // The writer that stands, while a `write_reply` waits on it: its stretch is laid the turn's prompt and streams where the call says.
+        const writer = this.#standingWriter;
+        const writing = writer?.key === key ? writer.writing : undefined;
+        const stretch = await team.stretch(writer !== undefined && writing !== undefined ? { ...input, ...this.#writerLaid(writer, input, writing) } : input);
+        if (writer !== undefined && writing !== undefined && "runner" in stretch) await this.#writerMade(writer, writing, stretch.ref);
         if ("runner" in stretch) {
           this.#stretchRunners.set(stretch.ref.id, stretch.runner);
           made.push(stretch.ref.id);
@@ -1956,6 +1974,7 @@ export class Turn {
     // The turn's writer, where one was made and has not ended: a stretch of its work under way is not set going again.
     const kept = this.#writer !== undefined && this.#team?.gone(this.#writer.ref.id) !== true ? this.#writer : undefined;
     if (kept?.runner.working === true) return answer(words("writer_busy", { writer: kept.ref.definition }), true);
+    if (this.#standingWriter !== undefined) return this.#writeStanding(call, ctx, this.#standingWriter);
     let ref: AgentRef;
     let fresh: AgentDefinition | undefined;
     if (kept !== undefined) ref = kept.ref;
@@ -1967,6 +1986,13 @@ export class Turn {
         // Why there is none, for the file's line to say: none is named, or the one named is missing, switched off or broken.
         const left = writer === undefined || guidance === undefined ? undefined : (await guidance.stack(writer)).entries.find((entry) => entry.kind === "definition")?.left;
         return answer(words("no_writer", { ...(writer !== undefined ? { writer } : {}), ...(left !== undefined ? { [left]: true } : {}) }), true);
+      }
+      // A writer that stands is the chat's session (RPH 4.1), where the host keeps standing sessions: each call is words said to it.
+      const routed = definition.standing === true ? await this.#c.standing.route(this.scope, writer, undefined, ctx.agent) : undefined;
+      if (routed !== undefined) {
+        const layout = template(await guidance.part(REPLY_PART));
+        this.#standingWriter ??= { key: routed.key, definition, layout, shown: false };
+        return this.#writeStanding(call, ctx, this.#standingWriter);
       }
       ref = { id: this.#c.ids(), definition: writer, parent: ctx.agent.id };
       fresh = definition;
@@ -2072,6 +2098,82 @@ export class Turn {
     const stood = this.#keepPart(part, outcome.text, ref, parent);
     const head = words("part_written", { writer: ref.definition, agent: ref.id, part, order: stood.order, count: stood.count, ...(stood.file !== undefined ? { file: stood.file } : {}), ...(stood.again ? { again: true } : {}) });
     return { content: [{ type: "text", text: joined([head ?? "", outcome.text, ...attached.reports]) }] };
+  }
+
+  /**
+   * `write_reply` to the writer that stands (RPH 4.1): the brief framed by `.prompts/reply-part.md`
+   * as for the turn's writer (the draft as it stands at the turn's first call, what was changed in it
+   * since at every later one, and the part), said to its session with `wait`, with what the call
+   * attaches. Its stretch is laid the turn's prompt before its work (`#writerLaid`); its last words
+   * are the part, kept in the draft as the turn's writer's are; live, they go out as they are written.
+   */
+  async #writeStanding(call: WriteCall, ctx: ToolCtx, writer: StandingWriter): Promise<LoopToolResult> {
+    const words = this.#words;
+    const name = writer.definition.name;
+    if (writer.writing !== undefined) return answer(words("writer_busy", { writer: name }), true);
+    const team = this.#team;
+    if (team === undefined) throw new Error("write_reply was called before the turn's team was made.");
+    const draft = this.#draft;
+    const part = call.part ?? WHOLE_PART;
+    const changed = draft?.seen() ?? [];
+    const written = writer.shown ? [] : (draft?.parts().map((one) => ({ name: one.name, text: one.text })) ?? []);
+    const brief = partBrief(writer.layout, { brief: call.brief, ...(call.part !== undefined ? { part: call.part, again: draft?.part(part) !== undefined } : {}), changed: writer.shown ? changed : [], written });
+    if (ctx.signal.aborted || this.#stopped) return { content: [] };
+    writer.shown = true;
+    const writing: NonNullable<StandingWriter["writing"]> = { live: call.live, channel: new SwitchedReply(new SilentReply()) };
+    writer.writing = writing;
+    if (!call.live) this.#say("writing");
+    const said = await team.writeTo(writer.key, { text: brief, attach: call.attach }, ctx).finally(() => {
+      writer.writing = undefined;
+    });
+    const back = said.answer;
+    // A question back, words that reached nobody: as `say` answers them.
+    if (back.kind !== "answered") return said.said;
+    const failed = { writer: name, ...(back.status === "failed" || back.status === "limit" || back.status === "stopped" ? { [back.status]: true } : {}) };
+    if (call.live) return writing.shown?.released === true ? { content: [{ type: "text", text: writing.shown.shown }] } : answer(words("not_written", failed), true);
+    if (back.status !== "done" || back.words.trim() === "") return answer(words("not_written", failed), true);
+    // Its stretch's agent wrote it; words taken into a stretch already at work were written by the session's.
+    const by: AgentRef = writing.ref ?? { id: writer.key, definition: name, key: writer.key };
+    const stood = this.#keepPart(part, back.words, by, { agent: ctx.agent.id, run: this.run, call: ctx.callId });
+    const head = words("part_written", { writer: name, agent: by.id, part, order: stood.order, count: stood.count, ...(stood.file !== undefined ? { file: stood.file } : {}), ...(stood.again ? { again: true } : {}) });
+    return { content: [{ type: "text", text: joined([head ?? "", back.words, ...said.reports]) }] };
+  }
+
+  /**
+   * What the writer's stretch is made with besides (`StretchInput.fixed`), as the turn's writer is
+   * made: the prompt as sent where its definition is given it (`prompt:*`), its prefilled start kept
+   * for the very end; the preset's sampling and the reply's longest answer; where its text goes; and
+   * the brief its definition names left out of what it is handed, the brief being its inbox's words.
+   */
+  #writerLaid(writer: StandingWriter, input: StretchInput, writing: NonNullable<StandingWriter["writing"]>): Pick<StretchInput, "fixed" | "channel" | "leave"> {
+    const req = this.#req;
+    const givesPrompt = writer.definition.given.some((item) => item.startsWith("prompt:*"));
+    const prefill = givesPrompt && req.prefill !== undefined && req.prefill !== "" ? req.prefill : undefined;
+    const last = req.prompt.at(-1);
+    const messages = !givesPrompt ? [] : req.prefill !== undefined && last?.role === "assistant" && promptText(last) === req.prefill ? req.prompt.slice(0, -1) : req.prompt;
+    const fixed = { messages, ...(this.#roleMark !== undefined ? { mark: this.#roleMark } : {}), ...(this.#prompt !== undefined ? { prompt: this.#prompt } : {}), ...(req.presetSampling !== undefined ? { sampling: req.presetSampling } : {}), ...(req.replyMaxTokens !== undefined ? { maxTokens: req.replyMaxTokens } : {}), ...(prefill !== undefined ? { prefill } : {}) };
+    const leave = writer.definition.given.includes(WRITER_BRIEF) ? [...(input.leave ?? []), WRITER_BRIEF] : input.leave;
+    return { fixed, channel: writing.channel, ...(leave !== undefined ? { leave } : {}) };
+  }
+
+  /** The writer's stretch, made: its agent writes the part; live, its text goes to the player as it is written, as the turn's writer's does. */
+  async #writerMade(writer: StandingWriter, writing: NonNullable<StandingWriter["writing"]>, ref: AgentRef): Promise<void> {
+    writing.ref = ref;
+    if (!writing.live || writing.shown !== undefined) return;
+    const check = await this.#releaseCheck(ref, "narrator-live");
+    const shown = new MessageReply({
+      sink: this.#keep?.sink ?? this.#sink,
+      stream: true,
+      heldSentences: heldSentences(this.#rulesRun().stream(ref), this.#settings.heldSentences, writer.definition.tools.length > 0),
+      tailSentences: this.#settings.tailSentences,
+      claim: () => this.#desk.claim("narrator-live"),
+      onBegin: () => this.#say("writing"),
+      onReleased: (text) => this.#release(text, "narrator-live", ref),
+      ...(check !== undefined ? { beforeRelease: check } : {}),
+    });
+    writing.channel.to = shown;
+    writing.shown = shown;
+    this.#channels.push(shown);
   }
 
   /**

@@ -121,6 +121,12 @@ export interface RunnerOptions {
    * puts something in place of part of it.
    */
   context?: AgentMessage[];
+  /**
+   * A prefilled start the model goes on from (§10.2), laid after the agent's own work in each request
+   * of a stretch that holds no answer of the model's yet, and kept in neither its transcript nor its
+   * fixed context: a standing writer's, whose session keeps no turn's prompt.
+   */
+  prefill?: AgentMessage;
   tools?: LoopTool[];
   /** Whether a tool it does not hold is within its reach through `tool_use`, by its name: a call of it by name is answered so. None: no name is. */
   reachable?(name: string): boolean;
@@ -749,7 +755,7 @@ export class AgentRunner {
       await this.#o.stream?.fresh?.();
       const settings = this.#o.settings?.({ agent: this.agent, call: this.#calls + 1, model: this.#on.model.id }) ?? {};
       this.#settings = settings;
-      return { context: { messages: this.#request(), tools: [...this.#tools.values()] }, model: settings.model ?? this.#on.model, thinkingLevel: settings.effort ?? this.#on.thinkingLevel ?? "off" };
+      return { context: { messages: this.#prefilled(stint, this.#request()), tools: [...this.#tools.values()] }, model: settings.model ?? this.#on.model, thinkingLevel: settings.effort ?? this.#on.thinkingLevel ?? "off" };
     } catch (error) {
       if (stint !== undefined) stint.failure = error instanceof Error ? error.message : String(error);
       throw error;
@@ -787,6 +793,13 @@ export class AgentRunner {
   /** The request as it would go now: the opening block, the run's fixed context, then the agent's own work. */
   #request(): AgentMessage[] {
     return [...(this.#opening !== undefined ? [this.#opening] : []), ...this.#context, ...this.#pi.state.messages];
+  }
+
+  /** The request with the prefilled start after it, while the stretch under way holds no answer of the model's: what the model's first answer of the stretch goes on from. */
+  #prefilled(stint: Stint | undefined, messages: AgentMessage[]): AgentMessage[] {
+    const prefill = this.#o.prefill;
+    if (prefill === undefined || stint === undefined || this.#pi.state.messages.slice(stint.from).some((message) => message.role === "assistant")) return messages;
+    return [...messages, prefill];
   }
 
   /**

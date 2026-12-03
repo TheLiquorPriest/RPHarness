@@ -397,7 +397,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
       ? {
           standing,
           chatPlaces: () => standing.chatPlaces(scope.user, chat, settings.chat.agentsAtOnce),
-          shared: { started: { n: 0 }, places: new PlaceLine(settings.subAgents.agentsAtOnce), handles: new Map<SessionKey, string[]>() },
+          shared: { started: { n: 0 }, places: new PlaceLine(settings.subAgents.agentsAtOnce), handles: new Map<SessionKey, string[]>(), names: new Map<string, string>() },
           cause: () => cause,
         }
       : {}),

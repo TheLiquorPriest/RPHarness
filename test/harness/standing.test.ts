@@ -5,6 +5,8 @@
 // the session, its inbox and the window are found. A stretch runs its definition's `run-start` and
 // `run-end` rules, as every run of an agent does. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
 import type { JobView, RuleFiring } from "../../src/contract";
 import { CHAT, request, type Stage, stage, textOf, USER } from "./support";
 
@@ -118,4 +120,53 @@ test("a job whose agent's definition stands is that session's stretch, caused by
   const began = s.trace.of("stretch_began");
   expect(began.map((record) => [record.run, record.event.stretch.key, record.event.stretch.cause])).toEqual([[started.id, "gm", { run: started.id, job: started.id }]]);
   expect(s.model.requests[0]!.messages.map((message) => textOf(message)).join("\n")).toContain("Fixture brief: count the boats.");
+});
+
+test("what a stretch that plays a character by the host's id starts, a piece of itself and a reader, is told the character's name, never the id; the host is still asked by the id", async () => {
+  const id = "kc-77";
+  const name = "Mara Venn";
+  const asked: string[] = [];
+  const LEAD = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [say]\n---\nFixture chief: you run the turn.\n";
+  const CHARACTER = "---\nname: character\ndescription: Fixture character.\nmodel: default\nstanding: true\ntools: [task, lore_read]\n---\nFixture character: you are {{plays}}.\n";
+  const READER = "---\nname: reader\ndescription: Fixture reader.\nmodel: default\ntools: []\n---\nFixture reader: you read for {{plays}}.\n";
+  const s = (open = await stage({
+    files: { ".agents/chief.md": LEAD, ".agents/character.md": CHARACTER, ".agents/reader.md": READER },
+    names: {
+      agent: () => ({}),
+      played: async (_scope, plays) => {
+        asked.push(plays);
+        return plays === name || plays === id ? { id, name } : undefined;
+      },
+    },
+    answers: [
+      { pieces: [{ call: "say", args: { to: `@character:${name}`, text: "Fixture words: think on the gate.", wait: true }, id: "s-1" }] },
+      { pieces: [{ call: "task", args: { pieces: [{ brief: "Fixture brief: weigh the gate." }] }, id: "t-1" }] },
+      { pieces: [{ text: "Fixture piece: the gate holds." }] },
+      { pieces: [{ call: "lore_read", args: { ids: ["e-1"], question: "Who keeps the gate?" }, id: "r-1" }] },
+      { pieces: [{ text: "Fixture reader: the wardens keep it." }] },
+      { pieces: [{ text: "Fixture ruling: the gate holds and the wardens keep it." }] },
+      { pieces: [{ text: "<reply>The gate holds.</reply>" }] },
+    ],
+  }));
+  const folder = join(s.dir, "host", "lore");
+  await mkdir(folder, { recursive: true });
+  await Bun.write(join(folder, "e-1.json"), JSON.stringify({ id: "e-1", source: "gate", title: "The gate wardens", keys: ["warden"], text: "Two wardens keep the gate." }));
+
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome).toMatchObject({ status: "released", reply: "The gate holds." });
+  expect(s.model.requests).toHaveLength(7);
+  const all = (index: number) => s.model.requests[index]!.messages.map((message) => textOf(message)).join("\n");
+  // The stretch, the piece of it and the reader answering for it: each told the name alone.
+  expect(all(1)).toContain(`Fixture character: you are ${name}.`);
+  expect(all(2)).toContain(`Fixture character: you are ${name}.`);
+  expect(all(4)).toContain(`Fixture reader: you read for ${name}.`);
+  for (const index of [1, 2, 4]) expect(all(index)).not.toContain(id);
+  // Each plays the id, as the host is asked by it.
+  const started = s.trace.of("agent_started").flatMap((record) => (record.agent !== undefined && record.agent.definition !== "chief" ? [[record.agent.definition, record.agent.plays]] : []));
+  expect(started).toEqual([
+    ["character", id],
+    ["character", id],
+    ["reader", id],
+  ]);
+  // The lead named the character as it wrote it; what the stretch starts reaches the host by the id.
+  expect(asked).toEqual([name, id]);
 });

@@ -747,7 +747,7 @@ export class Turn {
     else if (places.turn !== undefined) this.#batches = await folderBatches(env.files, scope, places.turn, env.log, this.#resuming !== undefined);
     // One count of the agents the turn starts and one line of its places, which its own team and each stretch's team share (`limits.turn.agents`, `limits.turn.agentsAtOnce`), beside the chat's line (`limits.chat.agentsAtOnce`).
     const standing = this.#c.standing;
-    const shared = { started: { n: 0 }, places: new PlaceLine(settings.subAgents.agentsAtOnce), handles: new Map<SessionKey, string[]>() };
+    const shared = { started: { n: 0 }, places: new PlaceLine(settings.subAgents.agentsAtOnce), handles: new Map<SessionKey, string[]>(), names: new Map<string, string>() };
     const teamDeps: TeamDeps = {
       env: this.#env,
       trace: this.#trace,

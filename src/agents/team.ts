@@ -212,9 +212,11 @@ export interface TeamDeps {
    * The count of agents started and the line of places the team shares with others (a run's own team
    * and each of its stretches' teams: `limits.turn.agents`, `limits.turn.agentsAtOnce`), and the
    * handles each session's stretches took in the run (`agent_drop` of a session drops each), which
-   * `stretch` adds to. None: the team counts and lines up its own.
+   * `stretch` adds to, and the name each character a stretch plays is told by, by the host's id its
+   * `plays` carries (`names`), which `stretch` adds to: what the stretch starts that plays the same is
+   * told the same name, and the host is asked by the id. None: the team counts and lines up its own.
    */
-  shared?: { started: { n: number }; places: PlaceLine; handles?: Map<SessionKey, string[]> };
+  shared?: { started: { n: number }; places: PlaceLine; handles?: Map<SessionKey, string[]>; names?: Map<string, string> };
   /** The standing session whose stretch the team's run works for (a stretch's team): its helpers' calls are that session's, so its own pieces of its own definition stay instances. None for a run's own team. */
   key?: SessionKey;
   /** The run's cause (`StandingApi.cause`): the words its agents say carry it, and a lead's or a job's first agent's `listen` waits on what it woke. None: they carry none. */
@@ -969,8 +971,9 @@ export class Team implements TeamWork {
     // A stretch's agent is its session (`key`); every agent carries its definition's lane and tier.
     const ref: AgentRef = { id: origin.id ?? `${definition.name}-${number}`, definition: definition.name, ...(origin.agent !== undefined ? { parent: origin.agent } : {}), ...(d.job !== undefined ? { job: d.job } : {}), ...(call.plays !== undefined ? { plays: call.plays } : {}), ...(stand !== undefined ? { key: stand.key } : {}), ...laneOf(definition) };
     this.#definitions.set(ref.id, definition.name);
-    // A stretch's body names whom it plays by name; its ref, by the host's id.
-    const fields: Fields = stand?.name !== undefined ? { ...fieldsOf(ref), plays: stand.name } : fieldsOf(ref);
+    // A stretch's body names whom it plays by name; its ref, by the host's id. What a stretch starts that plays the same (a piece of it, a reader for it) is told the same name.
+    if (stand?.name !== undefined && call.plays !== undefined) d.shared?.names?.set(call.plays, stand.name);
+    const fields = this.#fields(ref, stand?.name);
     // The moment its items are for: a stretch's, with whether it is its session's first and what it goes on from.
     const moment: AttachMoment = stand === undefined ? momentOf(call) : { ...momentOf(call), stretch: { key: stand.key, first: stand.first, ...(stand.since !== undefined ? { since: stand.since } : {}), ...(stand.sinceAt !== undefined ? { sinceAt: stand.sinceAt } : {}) } };
     // Its tools as its definition words them, its block and its brief's frame as well (`Guidance.as`).
@@ -1086,6 +1089,12 @@ export class Team implements TeamWork {
     return { ref, runner, given: attachments.map((block) => block.name), missing: given.missing, reports, sent: [...openedSent, ...sentOf(attachments, chosen, options.terms.charsPerToken)], found, limits: model.limits, again, session, model: model.model, ...(limits?.messages !== undefined ? { most: limits.messages } : {}), ...(anchor !== undefined ? { anchor } : {}) };
   }
 
+  /** An agent's fields as it and its caller are told them: whom it plays by the name a stretch of the run that plays the same was told (`name`, a stretch's own), never by the host's id its ref keeps. */
+  #fields(ref: AgentRef, name?: string): Fields {
+    const plays = name ?? (ref.plays !== undefined ? this.#d.shared?.names?.get(ref.plays) : undefined);
+    return plays !== undefined ? { ...fieldsOf(ref), plays } : fieldsOf(ref);
+  }
+
   /** What a definition's `opening:` names, found for the agent's moment (a stretch's, or its call's), each under its name as the definition writes it, so that its opening block finds it. */
   async #opened(definition: AgentDefinition, ref: AgentRef, moment: AttachMoment, own: Loaded): Promise<Given> {
     const d = this.#d;
@@ -1171,7 +1180,7 @@ export class Team implements TeamWork {
     this.#definitions.set(ref.id, definition.name);
     // Its count of messages after its first answer is its definition's as the user's settings have it, as an instance's is.
     const limits = d.limits(definition);
-    const fields = fieldsOf(ref);
+    const fields = this.#fields(ref);
     // It holds everything its caller held; what the piece attaches is handed beside its brief.
     const wanted: Wanted[] = start.attach.map((name) => ({ ref: name, from: "delegate" as const }));
     const slice = d.slice?.bind(d);
@@ -1364,7 +1373,7 @@ export class Team implements TeamWork {
     const cut = shown.split("\n");
     // The line the rest begins on: the one after the last shown, or the first where only a part of it is shown.
     const next = whole[cut.length - 1]?.trimEnd() === cut.at(-1) ? cut.length + 1 : cut.length;
-    const fields = fieldsOf(ref);
+    const fields = this.#fields(ref);
     const used = outcome.usage;
     const line = loaded.words("receipt", { ...fields, calls: used.calls, sent: used.input, written: used.output, file: kept, from: 1, to: whole.length, tokens: tokensOf(text, ratio), shown: tokensOf(shown, ratio), next });
     return { ...result, content: [{ type: "text", text: joined([loaded.words("answered", fields) ?? "", line ?? "", shown]) }], kept };
@@ -2045,7 +2054,7 @@ export class Team implements TeamWork {
   /** How a stretch of a sub-agent's work came back: its answer, or its question, or why it ended without one; then `reports`, each line a call's answer ends with (a purpose its definition does not have, each attachment nobody could give). */
   #result(ref: AgentRef, outcome: AgentOutcome, reports: readonly string[], loaded: Loaded): LoopToolResult {
     const { words } = loaded;
-    const fields = fieldsOf(ref);
+    const fields = this.#fields(ref);
     const extra = { details: { agent: ref.id, status: outcome.status }, ...(reports.length > 0 ? { reports: [...reports] } : {}) };
     switch (outcome.status) {
       case "asked": {

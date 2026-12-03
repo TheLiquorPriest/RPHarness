@@ -32,6 +32,7 @@ export const BASE_TOOL_NAMES = [
   "file_find",
   "file_write",
   "skill_load",
+  "workflow",
   "job_start",
   "job_read",
   "job_list",

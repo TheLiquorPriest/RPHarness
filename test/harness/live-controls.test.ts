@@ -151,3 +151,25 @@ describe("what an agent runs on, as the owner changes it", () => {
     expect(s.trace.of("runs_on").map((record) => [record.agent?.id, record.event])).toEqual([[lead, { kind: "runs_on", call: 2, effort: "high" }]]);
   });
 });
+
+describe("his words into a window of a run going", () => {
+  test("reach a shared window a job's run opened, as words of his in its conversation", async () => {
+    const held = gate();
+    const SCOUT = "---\nname: scout\ndescription: Fixture scout of the far shore.\nmodel: default\ntools: [window]\n---\nFixture scout: you watch the far shore.\n";
+    const s = (open = await stage({
+      files: { ".agents/scout.md": SCOUT },
+      answers: [{ pieces: [{ call: "window", args: { make: { name: "far-shore", life: "scene", parts: [{ name: "notes", text: "Fixture: nothing seen yet." }] } }, id: "w-1" }] }, { pieces: [{ hold: held }, { text: "Watched." }] }],
+    }));
+    const job = jobOf(await s.harness.jobs!.start(request("t1").scope, { agent: "scout", brief: "Fixture brief: watch the far shore." }));
+    await s.trace.seen((record) => record.run === job.id && record.event.kind === "call_started" && record.event.call === 2);
+    expect(await s.harness.live.tell(USER, CHAT, "far-shore", "Fixture: a sail on the far shore.")).toBe("window");
+    expect(await s.harness.live.tell(USER, CHAT, "no-such-window", "Fixture: anything?")).toBe(false);
+    held.open();
+    await s.trace.seen((record) => record.run === job.id && record.event.kind === "job" && record.event.job.state === "done");
+    // His words are a line of the window's conversation, kept where the job's run keeps the window.
+    const said = await Array.fromAsync(new Bun.Glob("**/windows/far-shore/said.jsonl").scan({ cwd: s.dir }));
+    expect(said).toHaveLength(1);
+    expect((await Bun.file(`${s.dir}/${said[0]}`).text()).split("\n").filter((line) => line !== "").map((line) => JSON.parse(line) as { from: string; text: string }).map((line) => [line.from, line.text])).toEqual([["owner", "Fixture: a sail on the far shore."]]);
+    expect(s.trace.of("window_changed").some((record) => record.event.window === "far-shore" && record.event.op === "said" && record.event.by === "owner")).toBe(true);
+  });
+});

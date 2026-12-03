@@ -498,6 +498,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
   if (ownerWords !== undefined) {
     // A run of the owner's words: the session's stretch, which the standing sessions begin, trace and end, is its work; it is over once that is settled.
     core.hub.started({ run: ask.id, scope, what: "stretch", agents: [], started: env.clock.now() });
+    if (shared !== undefined) core.hub.shared(ask.id, shared);
     core.usage.begin(ask.id);
     trace.watch((record) => core.usage.record(record));
     return {
@@ -583,6 +584,8 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     async run(signal, hearing) {
       const startedAt = env.clock.now();
       core.hub.started({ run: ask.id, scope, what: ask.talk !== undefined ? "talk" : "job", agents: [], started: startedAt });
+      // The owner's words reach its windows while it goes on (`LiveApi.tell`): an off-screen scene's among them.
+      if (shared !== undefined) core.hub.shared(ask.id, shared);
       core.usage.begin(ask.id);
       heard = hearing;
       // The job's own session file, held for the run: its lines are tried once more at the end, and the lines held past `sessions.maxUnwrittenMiB` while it cannot be written stop the run.

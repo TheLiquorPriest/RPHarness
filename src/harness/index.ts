@@ -176,6 +176,8 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     },
     life: async (user, chat, window) => {
       const at = await head(user, chat);
+      // A chat that has played no scene in view has no head to read a window at: the words went into a window of a run going.
+      if (at.session === "") return undefined;
       return (await readWindow({ user, chat, session: at.session, ...(at.turn !== undefined ? { turn: at.turn } : {}) }, window))?.life;
     },
     connection: async (user, connection) => connectionNamed(await layer.api.list(user), connection) !== undefined,

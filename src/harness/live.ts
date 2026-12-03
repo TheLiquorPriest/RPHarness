@@ -68,6 +68,8 @@ export class LiveHub implements LiveApi {
   readonly #runs = new Map<string, Omit<RunView, "held" | "sessions" | "asking">>();
   /** The asks of each run's agents waiting on the player (`say` to `@player` with `wait`), by the asking agent's handle and its call. */
   readonly #asks = new Map<string, Map<string, { ask: PlayerAsk; answered(text: string | undefined): void }>>();
+  /** The shared windows each run going opened, by its run: the owner's words reach a window of any of them (`tell`). */
+  readonly #shared = new Map<string, SharedWindows>();
   /** The owner's hand on each run going on (C-19). */
   readonly holds = new Holds();
   readonly #subscribers = new Set<Subscriber>();
@@ -109,9 +111,15 @@ export class LiveHub implements LiveApi {
     this.#runs.set(view.run, { ...view, agents: [...view.agents] });
   }
 
-  /** A run ended: an ask of it still waiting is answered with nothing. */
+  /** The shared windows a run going opened, once it has them: the owner's words reach a window of theirs while it goes on. */
+  shared(run: string, windows: SharedWindows): void {
+    this.#shared.set(run, windows);
+  }
+
+  /** A run ended: an ask of it still waiting is answered with nothing, and its windows are reached through it no more. */
   ended(run: string): void {
     this.#runs.delete(run);
+    this.#shared.delete(run);
     this.holds.close(run);
     const asks = this.#asks.get(run);
     this.#asks.delete(run);
@@ -202,10 +210,15 @@ export class LiveHub implements LiveApi {
       const key = await live.standing.ownerKey(user, chat, to);
       return key === undefined ? false : await live.standing.tell(user, chat, key, words, options);
     }
-    const said = await (await live.windows(user, chat)).say({ owner: true }, to, words);
-    if (!("hear" in said)) return false;
-    const life = (await live.life(user, chat, to)) ?? "turn";
-    return await live.standing.tellWindow(user, chat, to, life, said.hear, words, options);
+    // The windows of the chat's turn at work, or those at its head; then those of every other run of the chat going (an off-screen job's among them): the first that holds a window of that name takes the words.
+    const runs = [...this.#runs.values()].filter((view) => view.scope.user === user && view.scope.chat === chat).flatMap((view) => this.#shared.get(view.run) ?? []);
+    for (const windows of new Set([await live.windows(user, chat), ...runs])) {
+      const said = await windows.say({ owner: true }, to, words);
+      if (!("hear" in said)) continue;
+      const life = (await live.life(user, chat, to)) ?? "turn";
+      return await live.standing.tellWindow(user, chat, to, life, said.hear, words, options);
+    }
+    return false;
   }
 
   pauseSession(user: string, chat: string, key: string): boolean {

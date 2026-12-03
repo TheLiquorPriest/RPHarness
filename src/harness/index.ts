@@ -26,6 +26,7 @@ import { Seats } from "../durable/seats";
 import { sessionDatabase } from "../durable/sessions";
 import { LiveHub } from "./live";
 import { connectionOf, definitionRun, template } from "./means";
+import { connectionNamed } from "../model/runs-on";
 import { leadOpening, openingOf, ownFolderOf } from "./opening";
 import { listedTools, ownTexts } from "./own";
 import { keptOpening, type Opening, Sessions } from "./sessions";
@@ -176,6 +177,15 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     life: async (user, chat, window) => {
       const at = await head(user, chat);
       return (await readWindow({ user, chat, session: at.session, ...(at.turn !== undefined ? { turn: at.turn } : {}) }, window))?.life;
+    },
+    connection: async (user, connection) => connectionNamed(await layer.api.list(user), connection) !== undefined,
+    // A connection he named runs on its own model unless he named one; otherwise the agent stays on its own connection and model, each he changed taken in its place.
+    moves: async (scope, change, current) => {
+      const view = connectionNamed(await layer.api.list(scope.user), change.connection ?? current.connection);
+      if (change.connection !== undefined && view === undefined) throw new Error(`The connection ${change.connection} the owner chose for the rest of the run is gone.`);
+      const effort = change.effort ?? current.effortSet;
+      const made = await (options.models ?? layer).agentModel({ user: scope.user, scope, connectionId: view?.id ?? null, model: change.model ?? (change.connection !== undefined ? null : current.model.id), ...(effort !== undefined ? { effort } : {}) });
+      return { model: made.model, streamFn: made.streamFn, connection: view?.name ?? "default", thinkingLevel: made.thinkingLevel, ...(made.asked !== undefined ? { effortSet: made.asked } : {}) };
     },
   });
   const answering = new Set<Promise<unknown>>();

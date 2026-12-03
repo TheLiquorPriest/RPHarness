@@ -1,7 +1,7 @@
 // What the agent runner takes and gives, beyond the contract's own types.
 import type { AgentEvent, AgentMessage, AgentOptions, AgentTool, StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, Message, Model } from "@earendil-works/pi-ai";
-import type { AgentRef, AgentStatus, CallFailureKind, CallPermission, CallRefusal, Clock, Effort, JsonSchema, JsonValue, LimitHit, RequestPartKind, RunScope, Sampling, ToolContent, ToolCtx, ToolResult, Usage } from "../contract";
+import type { AgentRef, AgentStatus, CallFailureKind, CallPermission, CallRefusal, Clock, Effort, JsonSchema, JsonValue, LimitHit, RequestPartKind, RunOnChange, RunScope, Sampling, ToolContent, ToolCtx, ToolResult, Usage } from "../contract";
 import type { RetryTerms } from "../model/failure";
 import type { Fired } from "./rules";
 import type { ParentCall } from "./trace";
@@ -302,6 +302,13 @@ export interface RunHold {
    * wait is over. None: no press reaches the wait.
    */
   retrying?(agent: AgentRef, now: () => void): () => void;
+  /**
+   * What the owner changed `agent` to run on for the rest of the run (`LiveApi.runOn`), kept by its
+   * key where it has one (so its later stretches in the run take it too), else by its handle; its
+   * `version` grows with each change. `on` finds what it then runs on from what it runs on now. Asked
+   * before each request; undefined where he changed nothing.
+   */
+  runsOn?(agent: AgentRef, scope: RunScope): { version: number; change: RunOnChange; on(current: RunsOn): Promise<RunsOn> } | undefined;
 }
 
 /** A request about to go out, as the run's point is shown it. */

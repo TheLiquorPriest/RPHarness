@@ -652,6 +652,14 @@ export interface PartsApi {
 
 // ---------------------------------------------------------------- the live view
 
+/** What a session runs on from its next request to the end of its run, as the owner changed it: each absent stays as it is. */
+export interface RunOnChange {
+  /** A connection's name or id; its own model unless `model` is given. */
+  connection?: string;
+  model?: string;
+  effort?: Effort;
+}
+
 /** Words an agent put before the player with `say` to `@player`, waiting on his answer. */
 export interface PlayerAsk {
   /** The asking agent; its handle (`agent.id`) and `call` name the ask. */
@@ -738,6 +746,12 @@ export interface LiveApi {
    * the run, from where its window stood); null where neither holds. Owner's presses only, or the agent he talks with, on his word (C-24).
    */
   retry(user: string, run: string, agent: string): Promise<"now" | "again" | null>;
+  /**
+   * What `agent` of `run` runs on from its next request to the run's end, its later stretches in the run included; it stands above
+   * every setting for that run. False: no such agent in a run of his going on, or no such connection of his, and nothing is kept.
+   * Owner's presses only, or the agent he talks with, on his word (C-24).
+   */
+  runOn(user: string, run: string, agent: string, on: RunOnChange): Promise<boolean>;
 }
 
 // ---------------------------------------------------------------- usage

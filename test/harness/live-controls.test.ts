@@ -2,7 +2,8 @@
 // its next call, and let it go; and say something to its main agent, which hears it at its next call.
 // Both are his own presses (`live.pause`, `live.letGo`, `live.say`) and each is the trace's too. He
 // holds a lane of a chat too (`live.pauseLane`, `live.letGoLane`): an agent of it that begins after
-// the press waits before its first call. Everything here is invented.
+// the press waits before its first call. And he changes what an agent runs on for the rest of its
+// run (`live.runOn`), from its next request. Everything here is invented.
 import { afterEach, describe, expect, test } from "bun:test";
 import { gate } from "../../src/testing/rig";
 import { jobOf } from "../jobs/support";
@@ -126,5 +127,27 @@ describe("a lane the owner holds", () => {
       ["resumed", 1],
     ]);
     expect(live.stopLane(USER, CHAT, "record")).toBe(false);
+  });
+});
+
+describe("what an agent runs on, as the owner changes it", () => {
+  test("his change of an agent's effort is taken at its next request, stands above its settings for the rest of the run, and is traced there", async () => {
+    const held = gate();
+    const s = (open = await stage({ files: { ".agents/lead.md": LEAD }, answers: [{ pieces: [{ hold: held }, MORE] }, { pieces: [MORE] }, { pieces: [{ text: "<reply>The door is open.</reply>" }] }] }));
+    const turn = s.turn(request("t1", { lead: "lead" }));
+    await s.trace.seen((record) => record.event.kind === "call_started");
+    const [run] = s.harness.live.running(USER);
+    const lead = run!.agents[0]!.id;
+    const live = s.harness.live;
+    expect(await live.runOn("second-reader", run!.run, lead, { effort: "high" })).toBe(false);
+    expect(await live.runOn(USER, run!.run, "nobody", { effort: "high" })).toBe(false);
+    expect(await live.runOn(USER, run!.run, lead, { connection: "no-such-connection" })).toBe(false);
+    expect(await live.runOn(USER, run!.run, lead, { effort: "high" })).toBe(true);
+    held.open();
+    expect((await turn).outcome.status).toBe("released");
+
+    // Not the request already out; each after it, for the rest of the run.
+    expect(s.model.requests.map((request) => request.options.reasoning ?? "off")).toEqual(["off", "high", "high"]);
+    expect(s.trace.of("runs_on").map((record) => [record.agent?.id, record.event])).toEqual([[lead, { kind: "runs_on", call: 2, effort: "high" }]]);
   });
 });

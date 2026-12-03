@@ -394,6 +394,8 @@ export type TraceEvent =
   | { kind: "player_answered"; call: string; text: string }
   /** A failed call of this agent made again at his press (`LiveApi.retry`): at once, its wait cut short (`now`), or again in a new stretch after its last try (`again`), at call number `call`. */
   | { kind: "tried_again"; call: number; how: "now" | "again" }
+  /** His change of what this agent runs on (`LiveApi.runOn`) took effect at call number `call`: the connection and model it moved to, where he changed them, and the effort he set. */
+  | { kind: "runs_on"; call: number; connection?: string; model?: string; effort?: Effort }
   /** The reply was released (§10.7). */
   | { kind: "released"; release: Release }
   /**

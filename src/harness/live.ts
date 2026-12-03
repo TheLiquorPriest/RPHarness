@@ -13,9 +13,9 @@
 // chat's standing sessions (release 1.2.2): his words to one of them or into a shared window, his hold
 // of one session apart from its run, his stop of its stretch; and which of them work in each run. And
 // his hand on a lane of the chat: his hold of every agent of it, and his stop of its sessions at work.
-import type { AgentRef, JsonValue, LiveApi, LiveFilter, LiveItem, Log, PlayerAsk, RunScope, RunView, TracePort } from "../contract";
+import type { AgentRef, JsonValue, LiveApi, LiveFilter, LiveItem, Log, PlayerAsk, RunOnChange, RunScope, RunView, TracePort } from "../contract";
 import { Holds } from "../jobs/hold";
-import type { RunHold } from "../loop";
+import type { RunHold, RunsOn } from "../loop";
 import type { Standing } from "../standing/standing";
 import type { SharedWindows, WindowLife } from "../windows/api";
 import { TRACE } from "./settings/trace";
@@ -27,6 +27,10 @@ export interface LiveDeps {
   windows(user: string, chat: string): Promise<SharedWindows>;
   /** The life of a window of the chat, for the record of the owner's words said into it; undefined where it is not known at the chat's head (the window of a turn at work). */
   life(user: string, chat: string, window: string): Promise<WindowLife | undefined>;
+  /** Whether the user has a connection of that name or id (`LiveApi.runOn`). */
+  connection(user: string, connection: string): Promise<boolean>;
+  /** What an agent runs on once the owner changed it (`LiveApi.runOn`), found from what it runs on now: a connection by its name or id, on its own model unless one is named; the model layer's. */
+  moves(scope: RunScope, change: RunOnChange, current: RunsOn): Promise<RunsOn>;
 }
 
 export interface LiveHubOptions {
@@ -77,6 +81,7 @@ export class LiveHub implements LiveApi {
   /** The chat's standing sessions and shared windows, made after the hub (they hold its `holds`): until then, the owner's words reach none. */
   connect(live: LiveDeps): void {
     this.#live = live;
+    this.holds.moves = (scope, change, current) => live.moves(scope, change, current);
   }
 
   /**
@@ -177,6 +182,17 @@ export class LiveHub implements LiveApi {
     if (!this.#owns(user, run)) return null;
     if (this.holds.retryNow(run, agent)) return "now";
     return this.#live?.standing.again(run, agent) === true ? "again" : null;
+  }
+
+  async runOn(user: string, run: string, agent: string, on: RunOnChange): Promise<boolean> {
+    const live = this.#live;
+    const ref = this.#owns(user, run) ? this.#runs.get(run)?.agents.find((one) => one.id === agent) : undefined;
+    if (live === undefined || ref === undefined) return false;
+    if (on.connection !== undefined && !(await live.connection(user, on.connection))) return false;
+    // The run may have ended while his connections were read.
+    if (!this.#runs.has(run)) return false;
+    this.holds.runOn(run, ref.key ?? ref.id, on);
+    return true;
   }
 
   async tell(user: string, chat: string, to: string, words: string, options: { wake?: boolean; urgent?: boolean } = {}): Promise<"at-work" | "inbox" | "woken" | "window" | false> {

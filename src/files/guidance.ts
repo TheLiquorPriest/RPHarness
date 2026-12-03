@@ -434,6 +434,8 @@ class TreeGuidance implements Guidance {
         ...(d.writer !== undefined ? { writer: d.writer } : {}),
         ...(d.tier !== undefined ? { tier: d.tier } : {}),
         ...(d.lane !== undefined ? { lane: d.lane } : {}),
+        ...(d.standing !== undefined ? { standing: d.standing } : {}),
+        ...(d.speaks !== undefined ? { speaks: [...d.speaks] } : {}),
         outOfReach: [...d.outOfReach],
       });
     }

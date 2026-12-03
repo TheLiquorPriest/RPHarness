@@ -370,6 +370,17 @@ export function parseDefinition(file: FileText, name: string, replaces: Replaced
   const tier = named("tier");
   const lane = named("lane");
 
+  // Whether its agents stand: a session of the chat each, that goes on from its own work. Only `true` makes them so.
+  let standing: true | undefined;
+  if (h.standing === true) standing = true;
+  else if (h.standing !== undefined && h.standing !== null && h.standing !== false) problems.push(problemAt(at, line("standing"), `\`standing:\` is true or false; ${JSON.stringify(h.standing)} is neither, so it is left out and its agents are one-off.`));
+  // Whom its agents may speak to: absent, or written so it cannot be read, every session and every window it is a member of.
+  let speaks: string[] | undefined;
+  if (h.speaks !== undefined && h.speaks !== null) {
+    speaks = nameList(h.speaks);
+    if (speaks === undefined) problems.push(problemAt(at, line("speaks"), "`speaks:` is a list of whom its agents may speak to, `[\"@character:*\", \"@gm\", a-window]` or one `- \"@gm\"` line each, a pattern that starts with `@` or `*` in quotes; as written it is left out, and they may speak to every session and every window they are members of."));
+  }
+
   const body = parseTemplate(split.body, { ...at, firstLine: split.bodyLine });
   problems.push(...body.problems);
   if (body.template === undefined) return { problems };
@@ -399,6 +410,8 @@ export function parseDefinition(file: FileText, name: string, replaces: Replaced
       ...(writer !== undefined ? { writer } : {}),
       ...(tier !== undefined ? { tier } : {}),
       ...(lane !== undefined ? { lane } : {}),
+      ...(standing !== undefined ? { standing } : {}),
+      ...(speaks !== undefined ? { speaks } : {}),
       instructions: body.template,
       source: { path: file.path, level: file.level, hash: file.hash },
       replaces,

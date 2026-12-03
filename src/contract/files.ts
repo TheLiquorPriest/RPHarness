@@ -97,6 +97,8 @@ export interface Places {
    * rest of the chat's level, its root files among them, in reach as before. Absent: none.
    */
   unreached?: string[];
+  /** The folder of the chat's own shared windows (those whose life is the chat), ending in "/", which RPH writes as itself (`harness`). Absent: they are kept in the session's folder. */
+  windows?: string;
 }
 
 /** Lines of a file to read: from `start` to `end`, both counted from 1 and both included. `end` absent: to the file's end. */

@@ -191,7 +191,7 @@ describe("a definition's header", () => {
     expect(views.find((d) => d.name === "herald")).toMatchObject({ writer: "crier" });
   });
 
-  test("the reader exported from RPH's root reads every header field, `writer:`, `purposes:`, `starts:`, `skills:`, `tier:` and `lane:` included", () => {
+  test("the reader exported from RPH's root reads every header field, `writer:`, `purposes:`, `starts:`, `skills:`, `tier:`, `lane:`, `standing:` and `speaks:` included", () => {
     // A header as a host writes an imported agent's: every field of the list, in its order.
     const values: Record<(typeof DEFINITION_FIELDS)[number], string> = {
       name: "scout",
@@ -211,6 +211,8 @@ describe("a definition's header", () => {
       writer: "teller",
       tier: "staff",
       lane: "world",
+      standing: "true",
+      speaks: '["@character:*", "@gm", table]',
     };
     const text = `---\n${DEFINITION_FIELDS.map((field) => `${field}: ${values[field]}`).join("\n")}\n---\nYou walk ahead.\n`;
     const lines = text.split("\n").length - 1;
@@ -235,6 +237,8 @@ describe("a definition's header", () => {
       writer: "teller",
       tier: "staff",
       lane: "world",
+      standing: true,
+      speaks: ["@character:*", "@gm", "table"],
     });
     expect(read.definition?.instructions.text).toBe("You walk ahead.\n");
   });

@@ -94,4 +94,12 @@ export interface DurablePort {
  */
 export interface NamesPort {
   agent(scope: Scope, agent: AgentRef, nth: number): JsonObject;
+  /**
+   * What `plays`, as an agent wrote it (a name or an id), names: a character or a group the host
+   * keeps, its id and its name; none where the host knows none. `definition`, where the call names
+   * one, is the definition that would play it, so a group named as a person is named is not taken
+   * for that person. A standing session of a definition that plays one is keyed by the id. Without
+   * it, no call that names `plays` reaches a standing session: it starts a one-off agent.
+   */
+  played?(scope: Scope, plays: string, definition?: string): Promise<{ id: string; name: string } | undefined>;
 }

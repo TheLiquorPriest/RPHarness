@@ -278,5 +278,8 @@ export function sessionsApi(book: SessionBook, d: SessionsDeps): SessionsApi {
       }),
 
     copyStore: async (owner, to) => (d.copyStore !== undefined ? d.copyStore(owner, to) : { copied: false, reason: "none" }),
+    // No standing session is kept yet: a chat has none, and no turn holds a stretch.
+    standing: async () => [],
+    stretches: async () => [],
   };
 }

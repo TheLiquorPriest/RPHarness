@@ -101,4 +101,13 @@ export interface ChatPort {
    * read them (§4.2).
    */
   search(scope: Scope, query: ChatQuery): Promise<ChatHit[]>;
+  /**
+   * For each of `turns`, its place on the line `scope.turn` stands on (the turns it was made after,
+   * oldest first, from 0, and itself), or on the chat's line at its head where `scope.turn` is
+   * absent; null where it is not on it. A standing session's work follows the line so (a swipe, a
+   * delete, a flipped earlier swipe). Without it, every turn stands, in the order RPH first met it.
+   */
+  line?(scope: Scope, turns: readonly string[]): Promise<(number | null)[]>;
+  /** The chat this one was branched from; none for a chat made new. A branch's first words to a standing session copy that chat's database for it. Without it, no chat is a branch. */
+  source?(scope: Scope): Promise<{ chat: string } | undefined>;
 }

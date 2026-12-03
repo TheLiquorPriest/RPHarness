@@ -113,9 +113,30 @@ export interface TodoItem {
  * work (`sub`), an instance of a task (`task`), the reply's writer (`writer`), a job's agent (`job`),
  * a compaction's summary (`compaction`) and the call before it in which the agent saves what it wants
  * kept (`save`), a judging model's question (`judge`), a tag check's turn (`tag-check`), a reader's
- * answer about what it read (`reader`), a read that keeps the provider's cache warm (`warm`).
+ * answer about what it read (`reader`), a read that keeps the provider's cache warm (`warm`), a
+ * standing session's stretch (`stretch`).
  */
-export type AgentOperation = "lead" | "sub" | "task" | "writer" | "job" | "compaction" | "save" | "judge" | "tag-check" | "reader" | "warm";
+export type AgentOperation = "lead" | "sub" | "task" | "writer" | "job" | "compaction" | "save" | "judge" | "tag-check" | "reader" | "warm" | "stretch";
+
+/**
+ * A standing session's stretch as it begins (`stretch_began`): one fresh run of the session's agent
+ * on its own work, recorded under a turn of the chat.
+ */
+export interface StretchBegan {
+  id: string;
+  /** The session's key (`character:c-12`, `gm`). */
+  key: string;
+  /** The turn it is recorded under: the turn that caused it, or for one no turn caused, the chat's newest turn on its line when it began. */
+  turn: string;
+  /** The run that caused it (a turn's, a job's), or the owner's words. */
+  cause: { run: string; turn?: string; job?: string } | { owner: true };
+  /** The stretch whose end it goes on from; absent for the session's first. */
+  base?: string;
+  /** Stretches laid after its start by their own work alone (they were made on another line). */
+  replayed?: string[];
+  /** What it took from its inbox at its start: words that woke it, and payloads. */
+  took: { words: number; payloads: number };
+}
 
 /**
  * One item an agent was handed as it started, by its name, with its size in tokens by RPH's own
@@ -190,11 +211,13 @@ export interface WindowItem {
 /** What RPH did. Each kind's fields are the facts of it; every record carries who did it (`TraceRecord`). */
 export type TraceEvent =
   /**
-   * A run began: a turn, a job's run, or a talk with an agent; `lead` is the definition it started with.
-   * `resumes`: the run goes on with a turn's run that ended unfinished (`TurnRequest.resume`): why that
-   * one had stopped, and the lead's call it goes back to where the request named one (`ResumeOptions.from`).
+   * A run began: a turn, a job's run, a talk with an agent, or a stretch of a standing session that
+   * the owner's words alone woke (`stretch`, which ends with `run_ended` as a turn's does); `lead` is
+   * the definition it started with. `resumes`: the run goes on with a turn's run that ended unfinished
+   * (`TurnRequest.resume`): why that one had stopped, and the lead's call it goes back to where the
+   * request named one (`ResumeOptions.from`).
    */
-  | { kind: "run_started"; run: "turn" | "job" | "talk"; turn?: TurnKind; lead: string; resumes?: { after: HaltCause; from?: number } }
+  | { kind: "run_started"; run: "turn" | "job" | "talk" | "stretch"; turn?: TurnKind; lead: string; resumes?: { after: HaltCause; from?: number } }
   /**
    * A run went on with work that ended unfinished: after RPH started again (`after: "restart"`, build
    * 2, a host that gives each root session a database, the work the process that stopped had under
@@ -404,13 +427,32 @@ export type TraceEvent =
    * again: by the owner's undo of his own close (`by`), or because the turn that closed it left the
    * path (§11). `turn`: the turn whose work the change is, or that left or was shown again; `by`: the
    * change was the owner's own press (S-3, S-4). `unreadable`: its file could not be read, `reason`
-   * saying why (§17.2: failure is allowed, and visible).
+   * saying why (§17.2: failure is allowed, and visible). `key`: a standing session's key, where it is one.
    */
-  | { kind: "session"; session: string; change: "opened" | "closed" | "forked" | "reopened" | "unreadable"; from?: string; turn?: string; by?: "user"; reason?: string }
+  | { kind: "session"; session: string; change: "opened" | "closed" | "forked" | "reopened" | "unreadable"; from?: string; turn?: string; by?: "user"; reason?: string; key?: string }
   /** A job's state changed (§13.5). */
   | { kind: "job"; job: JobView }
   /** An agent's run ended. */
   | { kind: "agent_ended"; status: AgentStatus; limit?: LimitHit; usage: Usage }
+  /** A standing session's stretch began, on the record of its agent; the items it took follow as `heard`. */
+  | { kind: "stretch_began"; stretch: StretchBegan }
+  /**
+   * Words said, on the speaker's record (no agent for the owner's, `from: "owner"`): `to`, a session's
+   * or a lead's key, or a shared window's name (`window`). `callId`: the call that said them.
+   */
+  | { kind: "spoke"; to: string; window?: true; text: string; attach?: string[]; wait: boolean; wake: boolean; urgent: boolean; callId?: string; from?: "owner" }
+  /**
+   * One item taken by the hearing session, with its words: at its stretch's start, at a request
+   * (urgent words), or by `listen`. `from`: the speaker, a session's or a lead's key, a helper's
+   * handle, or `owner`; `window`: the window it was said into.
+   */
+  | { kind: "heard"; item: string; from: string; text: string; wake: boolean; urgent: boolean; window?: string; taken: "start" | "request" | "listen" }
+  /**
+   * A shared window changed, on the record of the agent that changed it; `by: "owner"` for the
+   * user's words said into it (`LiveApi.tell`), on a record of the host's word. `file`: where a turn's
+   * window keeps the part's newest text.
+   */
+  | { kind: "window_changed"; window: string; life: "turn" | "scene" | "chat"; op: "made" | "opened" | "closed" | "wrote" | "edited" | "locked" | "amended" | "said" | "members"; part?: string; version?: number; reason?: string; length?: number; file?: string; members?: { added?: { who: string; as: "owner" | "writer" | "reader" }[]; removed?: string[] }; by?: "owner"; callId?: string }
   /** The run ended. */
   | { kind: "run_ended"; outcome: RunOutcome };
 
@@ -444,6 +486,8 @@ export interface TraceDelta {
   text?: string;
   thinking?: string;
   at: number;
+  /** The `key` of the agent whose piece it is, where it has one (`AgentRef.key`). */
+  key?: string;
 }
 
 export interface TracePort {

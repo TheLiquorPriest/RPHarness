@@ -20,6 +20,9 @@ What it has:
 - **Sessions** as files: what a turn carries from the turns before it, in three ways; compaction only when a call would not fit, with the turns it summarizes kept; a cache of what holds across a scene's turns, the text of each lore entry that activated among it, each written once and listed to the lead with its size where the turn's prompt does not hold it.
 - **The window:** an agent that holds `window` sees what its requests carry, thing by thing with each one's size, and lets things go (one line in each one's place, or its own note), brings them back (whole, or with what inside them it let go still a line), or hands off to a fresh window with its note and what it keeps; each change goes in at its next request, with what it spares and costs told. A host can start a turn with things let go (`letGo`).
 - **Jobs:** background runs that go on after the reply, within the user's limits; a job's agent works through a list in batches with `task`, a piece for each, the pieces sharing a running note in the job's own session folder.
+- **Standing sessions:** a definition that says `standing: true` is a session of the chat that lives across turns, one for each character it plays, on its own database: it works in stretches, goes on from its own work as it stands on the chat's line (a swipe takes back what it lived in the swiped attempt), and loses nothing to a restart. `delegate`, `task` and `agent_message` reach it as they are written.
+- **Agents that speak to each other:** `say` to a session or into a shared window, waking it, leaving words that wait, or putting words before it while it works, and `listen` for what comes back; a definition's `speaks:` narrows whom its agents speak to.
+- **Shared windows:** named rooms of parts with versions, a conversation, members and a lock, whose life is a turn, a scene or the chat, opened into an agent's own window and given by name; the turn's reply draft is one of them.
 - **The prompt map:** any part of the assembled prompt read by name, from the first turn, each part with its size; the activated lore read as the lead keeps it, each entry it let go as its line.
 - **Approvals at the gate,** switches for anything that runs a command or calls out, and every limit a setting.
 - **A scripted-model rig and a kit** any host must pass (`src/testing/`).
@@ -41,6 +44,7 @@ What it has:
 | `src/durable/` | The seat on pi durable: a root session's database, the loop the runner runs on there, and the record its work is found again by. |
 | `src/reply/` | The reply and its forms. |
 | `src/windows/` | Shared windows: rooms several agents hold in their own windows, kept as files, the turn's reply draft among them as the window `reply`. |
+| `src/standing/` | Standing sessions: their keys, their stretches one at a time, their inboxes, the words said between them, and the owner's words to one. |
 | `src/files/` | File tools; definitions, skills, rules and prompt parts loaded from files; the rule engine. |
 | `src/agents/` | Sub-agents and what each owns. |
 | `src/tools/` | The base tools and the tool search. |

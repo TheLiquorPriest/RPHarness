@@ -12,8 +12,10 @@ with no chat application. It is also what RPH's own tests run on.
 <dir>/files/defaults/                 the shipped level: RPH's own files, laid there by the first command
 <dir>/files/chats/<character>/        a character level (agents/, rules/, skills/, workflows/)
 <dir>/files/chats/<character>/<chat>/ a chat level, the agents' root (agents/, rules/, skills/, workflows/, hooks/, config.yml,
-                                      persistent-workspace/, sessions/, PROMPT-MAP.md, LORE-INDEX.md)
-<dir>/host/chats/<chat>/chat.json     the chat: { "character": "<folder>", "preset": null, "user": "<name>", "lore": ["<source>"] }
+                                      persistent-workspace/, sessions/, windows/, PROMPT-MAP.md, LORE-INDEX.md)
+<dir>/host/chats/<chat>/chat.json     the chat: { "character": "<folder>", "preset": null, "user": "<name>", "lore": ["<source>"],
+                                      "characters": [{ "id", "name" }] }
+<dir>/host/chats/<chat>/turns.jsonl   each turn given a prompt, after the turn it follows, and each that left the path
 <dir>/host/chats/<chat>/system.md     what a turn's prompt opens with (the preset, the card); optional
 <dir>/host/chats/<chat>/messages.jsonl  the chat's path, one message a line: { "id", "role", "name", "text", "hidden"?, "turn"? }
 <dir>/host/lore/*.json                lore entries, one a file: { "id", "source", "title", "keys", "text", "gist"? }
@@ -36,7 +38,15 @@ chat under the user's jobs folder), and the harness runs its agents on pi durabl
 stored as it goes and goes on after the host starts again, and the session's lines are kept in it. A
 session an earlier build kept in `sessions/<session>/<session>.jsonl` is read from that file, which is
 never written again. Made with `durable: false`, the host runs every agent in memory and keeps each
-session in its `.jsonl` file, as before.
+session in its `.jsonl` file, as before, and has no standing sessions.
+
+A standing session is a root session too, `sessions/st-<key>/rph.sqlite` ([files.md](files.md),
+Standing sessions). Its key for a character is found among the chat's `characters` in `chat.json`,
+by id or by name (`names.played`); words that name nobody there are taken as both. The chat's line of
+turns (`chat.line`) is what the host was told: `givePrompt(scope, prompt, parent)` puts the turn
+after `parent` (null: after none; left out: after the newest turn on the line), and `turnLeft(scope)`
+marks it off the path, both written to `turns.jsonl`. The folder host makes no branches, so a chat
+has no source. The chat's own shared windows are kept in its `windows/` folder (`Places.windows`).
 
 The tools manifest is `{ "tools": [ { "name", "family", "tier": "read"|"write"|"external", "lane"?, "description" or "descriptionFile", "parameters" (an object schema), "command"? } ] }`.
 A tool with a `command` runs it as you with its arguments as JSON on stdin, once switched on; its JSON

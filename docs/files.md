@@ -101,9 +101,11 @@ You are the lead of this roleplay ...
 | `tools` | The tools it holds from its first call. Any other tool it reaches through `tool_search` and `tool_use`. |
 | `out_of_reach` | Families of tools it does not reach by searching. |
 | `reads` | The instruction files of its stack, and `rules` for the always-on rules it is named in. Their order in the stack is fixed: `ALL-AGENTS`, the rules, `AGENTS`, `WORLD`, `SIMULATION`, `WRITING`, then other files, the definition, then `TURN`, `PRESET`. |
-| `given` | What it is handed at the start of a run, by name (below): all of it where the start names no purpose. |
+| `given` | What it is handed at the start of a run, by name (below): all of it where the start names no purpose. A standing session's agent is handed it at each stretch; an item written `first:<name>` is handed on the session's first stretch alone ([Standing sessions](#standing-sessions)). |
 | `purposes` | What it is handed for each purpose a start may name, by the same names: `purposes: { take-in: [a, b], check: [c] }`, or one `take-in: [a, b]` line each under it. |
-| `opening` | What it is handed once, when its session opens, by the same names. |
+| `opening` | What it is handed once, when its session opens, by the same names. A standing session's opening is made again at every stretch, from what the names find then; what it should be handed once goes in `given:` written `first:`. |
+| `standing` | `true`: each agent of this definition is a session of the chat that lives across turns, one for each character it plays ([Standing sessions](#standing-sessions)). Left out, every start of it is an agent of its own, as before. |
+| `speaks` | Whom its agents may speak to with `say`, as patterns in quotes: `speaks: ["@character:*", "@gm", gm/table]`. Left out, every session and every shared window they are members of ([Saying and listening](#saying-and-listening)). |
 | `starts` | The profiles its agent may start, by their definitions' names (`starts: [character]`): a start of another, by `delegate`, a piece of `task` or `job_start`, is answered with why. Left out, it may start any. |
 | `limits` | Its own limits: `calls`, `tokensIn`, `tokensOut`, `time` (s), `callTokensIn`, `callTokensOut`, `callTime` (s), `toolRounds`, `toolsPerAnswer`, `toolsAtOnce`, `messages`. Each setting `agents.<definition>.limits.<limit>` stands over the header's, `~` lifting it; the settings for `time` and `callTime` are `seconds` and `callSeconds` ([settings](settings.md)). |
 | `skills` | How each skill stands before its agents, by the skill's name, `"*"` (in quotes: YAML reads a bare `*` as something else) for every skill it does not name: `skills: { "*": listed, combat: always, sandbox: off, verse: when }` ([Skills](#skills-skillsnameskillmd)). Left out, every skill is listed. |
@@ -119,8 +121,11 @@ Names `given:`, `purposes:` and `opening:` take: `prompt:<name>` (`prompt:*` the
 `prompt:history[-30:]`; `prompt:lore[e-112]`; `prompt:message[3]`; a slice by its marker),
 `session:carry` (what the session carries from earlier turns), `briefing`, `file:<path>`,
 `chat:history[scene]`, `chat:history[-30:]`, `chat:history[#120..#179]`, `lore:<id>`, `reply:<part>` and
-`reply:*` (a part of the turn's reply draft, and the whole draft, as they stand). Any other
-name is a view the host offers. `prompt:kind(lore)`, handed to an agent of a turn, holds the entries
+`reply:*` (a part of the turn's reply draft, and the whole draft, as they stand), and `window:<name>` and
+`window:<name>/<part>` (a shared window, or one part of it, as the agent handed it may read it:
+[Shared windows](#shared-windows)). Any name written `first:<name>` is that name, handed only where
+the agent is no standing session's or it is the session's first stretch. Any other name is a view the
+host offers. `prompt:kind(lore)`, handed to an agent of a turn, holds the entries
 the lead keeps whole in its window and, for each it let go, its line (`.prompts/prompt-map.md`,
 `entry_line`: its size, the `lore_read` call that reads it whole, and the lead's note where it wrote
 one, on the entry or on the part of the prompt it let go that holds it). An entry the lead's window
@@ -284,6 +289,138 @@ turn's folder and is not sent.
 
 A writer's own `limits:` count per stretch of its work, as a continued sub-agent's do, and the turn's
 limits count over all of them: each part a writer is asked for has its own.
+
+### Standing sessions
+
+A definition whose header says `standing: true` is a session of the chat that lives across turns: it
+goes on from its own work, remembers the last time, and is handed only what is new. There is one
+session for each key: the definition's name (`gm`), or, for an agent that plays someone, the
+definition's name and the host's id for whom it plays (`character:c-12`, whether the call named the
+character by name or by id). A host gives standing sessions only where it gives the `durable` port
+([hosts.md](hosts.md)); without it every start of the definition is an agent of its own, as before.
+
+```markdown
+---
+name: character
+description: Plays one character of the scene, from that character's own memory.
+standing: true
+tools: [say, window]
+given: ["first:file:persistent-workspace/cast.md", "chat:history[-6:]"]
+---
+You play {{plays}}. Answer as {{plays}} would, from what {{plays}} knows.
+```
+
+`delegate`, a piece of `task` and `agent_message` that name such a definition reach its session
+rather than start an agent: the call's brief is said to the session and waits for its answer, which
+is the call's answer, and `keep` changes nothing. A lead's `delegate {agent: "character", plays:
+"Mara", brief: "..."}` reaches Mara's session, the same one `@character:c-12` reaches. A session's own
+pieces of its own definition stay agents of their own. Where the host finds nobody by that name
+(`NamesPort.played`) or gives no such port, the call starts an agent of its own, as before.
+
+A session works in stretches, one at a time. Words that wake it begin one, recorded under the turn
+of the run that caused it (or, for the owner's words, the chat's newest turn); its input is what was
+said to it since it last worked, laid out by `.prompts/inbox.md`; the words it ends with answer each
+speaker that waited on it; and words that wait for it begin the next. Each stretch is handed its
+`given:` items, its opening is made again, and its definition's `run-start` and `run-end` rules run,
+as for every run of an agent. A view a host gives for a stretch is told the moment
+(`AttachMoment.stretch`: the key, whether it is the first, and the turn and time of the stretch its
+work goes on from), so it can give what is new since. The agents a stretch starts count their depth
+from it, as a lead's do, and run in memory.
+
+A stretch goes on from the session's work as it stands on its turn's line: a swipe takes back what
+the session lived in the swiped attempt and what was said to it under that turn, showing the attempt
+again brings both back, and a branched chat's sessions begin as the source chat's stood where it
+branched. That needs the host's `ChatPort.line` (and `ChatPort.source` for a branch); without them
+every turn stands, in the order the session first met it. A restart loses nothing: a stretch it cut
+off is kept `cut` with its work, nothing starts by itself, and the next words go on from it.
+
+A job whose agent's definition stands is that session's stretch, caused by the job and counted to
+it; its report is the stretch's last words. The owner's words to a session that is idle are a run of
+their own (`what: "stretch"` in the live view), with the limits of a job's run.
+
+### Saying and listening
+
+`say` and `listen` are tools of the `agents` family. A definition that does not list them reaches
+them through `tool_search`.
+
+`say {to, text, attach?, wait?, wake?, urgent?, for?, leave?}` speaks to a session or into a shared
+window. `to` is `@<key>` (`@gm`, and the turn's lead as `@<its definition>` while its run works),
+`@<definition>:<words>` (`@character:Mara`, found as `delegate`'s `plays` is), or a shared window's
+name. `attach` takes what `delegate`'s does, read when the words are said.
+
+- To a session: its words go into the session's inbox and wake it, unless `wake: false` makes them a
+  payload, which waits for its next stretch and wakes nothing. A session at work takes ordinary words
+  at its next stretch, and `urgent: true` words at its next request. With `wait: true` the call waits
+  for the session's answer, the words its stretch ends with; it ends early where the session says
+  something back with `wait` (a question), and the answer after that comes as before. Without `wait`
+  the answer comes back as words said to the speaker.
+- Into a window: the words are a line of its conversation and go to its owner and its writers, the
+  speaker never among them, as payloads unless `wake: true`. With `wait` the call answers once each
+  member it woke has ended its stretch, with their words, or early on a member's question into the
+  window. A reader of the window is never handed them and never woken: it sees them in the window,
+  with what else changed since it last looked.
+
+`listen {from?, until?}` gives the words said to the caller, and into the windows it owns or writes,
+that it has not heard. `from` names whose; `until` waits until the sessions it names are idle; with
+neither, it waits for the next words while what the caller woke is at work, and answers at once when
+nothing waits and nothing it woke is at work.
+
+`speaks:` narrows whom a definition's agents speak to: `@`-patterns of sessions (`"@character:*"`,
+`"@gm"`) and window names, `*` standing for any run of characters. A `say` to anyone it leaves out
+is answered with whom the agent speaks to, and reaches nobody. A job's first agent and a talk's speak
+as a lead does. An agent a run starts that is no session speaks only into the windows it is a member
+of. `ask_author` in a stretch is said, waiting, to whoever woke it (into the window, where it was
+woken there), and comes back to them as a question.
+
+```markdown
+---
+name: author
+description: Leads the turn and asks the GM's session for rulings.
+tools: [say, listen, delegate, window]
+speaks: ["@gm", "@character:*"]
+---
+```
+
+Its call `say {to: "@gm", text: "Rule on the jump to the far ledge.", wait: true}` comes back with the
+words the GM's stretch ended with.
+
+### Shared windows
+
+A shared window is a named room several agents open into their own windows ([The
+window](#the-window)): parts with versions, a conversation, members and a lock. Its name is a path
+(`gm/table` is inside `gm`). Its life is the turn, the scene or the chat, and it is read as the line
+of the turn it is read at stands: a version written under a swiped turn is off its sibling's line. Its
+maker is its owner; writers write and mend its parts; readers read; every member may speak into it
+([Saying and listening](#saying-and-listening)), and the user may speak into any window. A member is
+`@<key>` (a session), a definition's name (each of its agents), or `*` (every agent of the chat).
+
+The tool `window` (its family `window`) makes and opens them, beside what it does to the agent's
+own window:
+
+- `make {name, life, members?, parts?}`: `life` is `turn`, `scene` or `chat`; each member
+  `{who, as}`, `as` a `writer` or a `reader`; each part `{name, text}`.
+- `open`, `close`: names. An open window stands in the agent's window as one thing, `window:<name>`,
+  with a thing for each part and one for its conversation, held, let go and brought back as any
+  other; at each request what others wrote or said in it since, and who joined or left, comes after
+  the agent's work.
+- `lock {name, part?}`, `members {name, add?, remove?}`: the owner's. The owner stays a member.
+
+`window_write {window, part, text}` writes a part whole, `{window, part, old, new, all?}` mends it.
+A part that is locked is the owner's alone to write, with a `reason`, kept as an amendment; anyone
+else's write is refused, naming the owner. A lead that holds `window` makes the scene's table for the
+GM's session to write in and a character's session to read with these arguments:
+
+```json
+{ "make": { "name": "gm/table", "life": "scene",
+            "members": [{ "who": "@gm", "as": "writer" }, { "who": "@character:c-12", "as": "reader" }],
+            "parts": [{ "name": "rulings", "text": "Nothing ruled yet." }] } }
+```
+
+`window:<name>` and `window:<name>/<part>` are names `given:`, `opening:` and `attach` take: the
+window, or one part, as the agent handed it may read it; an agent that is no member is handed nothing
+of it. The turn's reply draft is the turn's window `reply` ([The reply draft](#the-reply-draft)): its
+owner the lead, its writers the lead's `writer:` and every definition that holds `reply_edit`, its
+readers everyone, its parts where the draft keeps them; the reply tools work on it as before.
 
 ## Instruction files (`<NAME>.md`)
 
@@ -588,3 +725,20 @@ turn's prompt or that an agent read in full, under its id, in a file named by th
 its own. The host keeps its own files beside them. The lead's briefing lists what the cache keeps that
 the turn's prompt does not hold, each with where it is and its size in tokens (`.prompts/briefing.md`):
 an entry the prompt holds is named, with its size, by the prompt map.
+
+A standing session is a root session of its own, `st-<key>`, each character of its key outside
+letters, digits, `_` and `-` written `-` (`st-character-c-12`). Its database is where the host's
+`durable` port places that session (on the folder host `sessions/st-<key>/rph.sqlite`), and its lines
+are kept there as any root session's, each stretch an entry under the last line of the stretch it
+goes on from. The database holds the session's work and, beside it, its stretches, its inbox and the
+window each stretch left. Words said to a turn's lead while no run of it works wait in the host's
+store (`standing/<chat>/<key>/`) for its next run, which is handed them in its first request.
+
+A shared window is kept as files, by its life: a turn's in the turn's folder (`windows/<name>/`), a
+scene's in the session's folder (`sessions/<session>/windows/<name>/`), and the chat's in the host's
+place for them (`Places.windows`), else in the session's folder as a scene's. Each holds
+`record.jsonl` (its making, members, locks and the order of its parts), `versions.jsonl` (each
+version of each part, with an amendment's reason) and `said.jsonl` (its conversation), every line
+naming the turn it was written in; a turn's window also keeps each part's newest text as
+`parts/<nn>-<part>.md`. The reply's record is `windows/reply/` in the turn's folder; its parts stay in
+`output/draft/`.

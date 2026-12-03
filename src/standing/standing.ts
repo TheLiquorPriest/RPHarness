@@ -401,6 +401,23 @@ export class Standing implements StandingApi {
     }
   }
 
+  async waiting<T>(scope: Scope, who: Speaker, work: Promise<T>): Promise<T> {
+    const chat = this.#chats.get(chatKey(scope.user, scope.chat));
+    const session = "key" in who ? chat?.sessions.get(who.key) : undefined;
+    const working = session?.stretch;
+    if (chat === undefined || session === undefined || working === undefined) return work;
+    session.waits += 1;
+    this.#away(working);
+    this.#pulse();
+    try {
+      return await work;
+    } finally {
+      session.waits -= 1;
+      await this.#back(chat, working);
+      this.#pulse();
+    }
+  }
+
   async listen(listen: { scope: Scope; who: Speaker; cause?: CauseHandle; from?: SessionKey[]; until?: SessionKey[]; windows?: string[]; signal: AbortSignal }): Promise<Heard[]> {
     const chat = this.#chat(listen.scope.user, listen.scope.chat);
     const whoId = speakerId(listen.who);

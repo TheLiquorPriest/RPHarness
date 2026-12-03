@@ -390,6 +390,8 @@ export type TraceEvent =
   | { kind: "resumed"; call: number; ms: number }
   /** The owner said something to the run's main agent (§14): it hears `text` at call number `call`, as his words. */
   | { kind: "said"; call: number; text: string }
+  /** His answer to this agent's `say` to `@player` (`call`), as its call is given it. None where he did not answer. (An ask is `spoke` with `to: "@player"`; its `callId` is the ask's `call`.) */
+  | { kind: "player_answered"; call: string; text: string }
   /** The reply was released (§10.7). */
   | { kind: "released"; release: Release }
   /**

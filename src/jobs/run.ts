@@ -406,6 +406,8 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
         }
       : {}),
     ...(shared !== undefined ? { sharedWindows: shared } : {}),
+    // The player, whom `say` reaches as `@player`: an ask waits in the run's live view for his answer.
+    asks: { ask: (asked, signal) => core.hub.ask(ask.id, asked, signal) },
   };
   const team = new Team(teamDeps);
   // The team one stretch of a standing session stands in: made with the run's own means, its helpers in memory (the run's seat is no session of theirs), its window kept in its session's record.

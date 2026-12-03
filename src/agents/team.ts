@@ -29,11 +29,13 @@
 // one-off helper only into the windows it is a member of. Words said carry what goes with them,
 // found when they are said, as a start's are. Each stretch of a session's work is an agent the
 // team makes (`stretch`), standing where a lead stands; its `ask_author` says the question to
-// whoever woke it, and waits.
+// whoever woke it, and waits. The player is an address of `say` too (`@player`): the words are put
+// before him, and with `wait` the call waits until he answers (`LiveApi.answer`), the speaker is
+// stopped or its run ends, its answer worded by `.prompts/tool-notices.md`.
 import { createHash } from "node:crypto";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ToolResultMessage } from "@earendil-works/pi-ai";
-import type { AgentRef, AttachMoment, BodyFields, ConsentGrant, Effort, Environment, JsonValue, LimitHit, Log, ModelLimits, Scope, SentItem, ToolCtx } from "../contract";
+import type { AgentRef, AttachMoment, BodyFields, ConsentGrant, Effort, Environment, JsonValue, LimitHit, Log, ModelLimits, PlayerAsk, Scope, SentItem, ToolCtx } from "../contract";
 import { givenFor, loadGuidance, purposeFields } from "../files";
 import type { AgentDefinition, DefinitionLimits, Fields, Guidance, LinesPart, PromptPart, RuleRun, SkillChoices, TemplatePart } from "../files/api";
 import { assistantMessage, promptMessages, systemMessage, userMessage } from "../harness/prompt";
@@ -71,6 +73,15 @@ const LINES_PART = "delegation";
 const GIVEN_PART = "given";
 /** The mark on a result that is a sub-agent's question (§10.5), which a rule's condition can name (`marked question`). */
 const QUESTION_MARK = "question";
+/** The answers to `say` to the player, among the tool answers every tool shares (`.prompts/tool-notices.md`). */
+const NOTICES_PART = "tool-notices";
+/** The player as an address of `say`: no session's key is `player`. */
+const PLAYER = "@player";
+
+/** The player as an address of `say` (`@player`, `LiveApi.answer`): an ask of an agent of the run, waiting on his answer, his words (`""`: go on) or undefined where none came. */
+export interface PlayerAsks {
+  ask(ask: PlayerAsk, signal: AbortSignal): Promise<string | undefined>;
+}
 
 /** Where the agents a call starts run, on a seat (`TeamDeps.loops`). Each answers none outside a seat's tool call. */
 export interface TeamLoops {
@@ -222,6 +233,8 @@ export interface TeamDeps {
   key?: SessionKey;
   /** The run's cause (`StandingApi.cause`): the words its agents say carry it, and a lead's or a job's first agent's `listen` waits on what it woke. None: they carry none. */
   cause?(): CauseHandle | undefined;
+  /** The player, whom `say` reaches as `@player` (`LiveHub.ask` for the run). None: an ask that waits is answered as unanswered. */
+  asks?: PlayerAsks;
 }
 
 interface Member {
@@ -367,6 +380,8 @@ interface Loaded {
   question: TemplatePart | undefined;
   lines: LinesPart | undefined;
   words: Words;
+  /** A line of `.prompts/tool-notices.md`, as the definition words it. */
+  notices: Words;
   given: TemplatePart | undefined;
 }
 
@@ -1524,10 +1539,12 @@ export class Team implements TeamWork {
     const { words } = loaded;
     const scope = this.#chat();
     const standing = d.standing;
-    if (call.to === "" || scope === undefined || standing === undefined) return answer(words("said_off", { to: call.to, no_session: true }), true);
-    const target = targetOf(call.to);
     const speaks = (await d.guidance.definition(ctx.agent.definition))?.speaks;
     const refused = (to: string): LoopToolResult => answer(words("speaks", { to, speaks: speaks ?? [], ...(speaks !== undefined && speaks.length > 0 ? { listed: true } : {}) }), true);
+    // The player is spoken to wherever he plays: no session or window stands for him.
+    if (call.to === PLAYER) return speaksTo(speaks, [PLAYER]) ? this.#toPlayer(call, ctx, loaded) : refused(PLAYER);
+    if (call.to === "" || scope === undefined || standing === undefined) return answer(words("said_off", { to: call.to, no_session: true }), true);
+    const target = targetOf(call.to);
     const wait = call.wait === true;
     const urgent = call.urgent === true;
     const purpose = { ...(call.for !== undefined ? { purpose: call.for } : {}), ...(call.leave !== undefined ? { leave: call.leave } : {}) };
@@ -1544,6 +1561,28 @@ export class Team implements TeamWork {
     const to: Reached = { key, ...(reached?.plays !== undefined ? { plays: reached.plays } : {}) };
     const { answer: back, reports } = await this.#tell(to, await this.#sessionRef(to), { text: call.text, attach: call.attach, wait, wake: call.wake !== false, urgent, ...purpose }, ctx, scope, standing, loaded);
     return this.#sayAnswer(back, addressOf(key), reports, loaded);
+  }
+
+  /**
+   * `say` to `@player`: the words put before the person whose chat it is, traced as every `say` is,
+   * with what they attach found for the speaker. Without `wait` the call answers at once; with it, it
+   * waits, in no place of the speaker's own (its session `waiting` meanwhile), until he answers, the
+   * speaker is stopped or its run ends. `wake`, `urgent`, `for` and `leave` mean nothing here.
+   */
+  async #toPlayer(call: SayCall, ctx: ToolCtx, loaded: Loaded): Promise<LoopToolResult> {
+    const d = this.#d;
+    const words = { text: call.text, attach: call.attach, wait: call.wait === true, wake: false, urgent: false };
+    const { attached, reports } = await this.#handed(words, ctx.agent, ctx, loaded);
+    this.#spoke(ctx, PLAYER, false, words, attached);
+    const extra = (became: string) => ({ details: { said: PLAYER, answer: became }, ...(reports.length > 0 ? { reports } : {}) });
+    if (!words.wait) return said(loaded.notices("player_shown") ?? "", extra("shown"));
+    const ask: PlayerAsk = { agent: ctx.agent, call: ctx.callId, text: call.text, ...(attached.length > 0 ? { attach: attached.map((item) => item.name) } : {}), at: d.trace.clock.now() };
+    const asking = d.asks?.ask(ask, ctx.signal) ?? Promise.resolve(undefined);
+    const scope = this.#chat();
+    const text = await this.#waited(ctx, "say", d.standing !== undefined && scope !== undefined ? d.standing.waiting(scope, this.#speaker(ctx.agent), asking) : asking);
+    if (text === undefined) return said(loaded.notices("player_unanswered") ?? "", { error: true, ...extra("unanswered") });
+    d.trace.event(ctx.agent, this.#members.get(ctx.agent.id)?.parent, { kind: "player_answered", call: ctx.callId, text });
+    return said(loaded.notices("player_answered", { text, ...(text.trim() === "" ? { go_on: true } : {}) }) ?? text, extra("answered"));
   }
 
   /**
@@ -1998,9 +2037,10 @@ export class Team implements TeamWork {
     if (loading !== undefined) return loading;
     loading = (async (): Promise<Loaded> => {
       const guidance = definition === undefined ? this.#d.guidance : this.#d.guidance.as(definition);
-      const [brief, jobBrief, question, lines, given] = await Promise.all([guidance.part(BRIEF_PART), guidance.part(JOB_BRIEF_PART), guidance.part(QUESTION_PART), guidance.part(LINES_PART), guidance.part(GIVEN_PART)]);
+      const [brief, jobBrief, question, lines, given, notices] = await Promise.all([guidance.part(BRIEF_PART), guidance.part(JOB_BRIEF_PART), guidance.part(QUESTION_PART), guidance.part(LINES_PART), guidance.part(GIVEN_PART), guidance.part(NOTICES_PART)]);
       const wordLines = lines?.format === "lines" ? lines : undefined;
-      return { brief: template(brief), jobBrief: template(jobBrief), question: template(question), lines: wordLines, given: template(given), words: (name, fields) => wordLines?.line(name, fields) };
+      const noticeLines = notices?.format === "lines" ? notices : undefined;
+      return { brief: template(brief), jobBrief: template(jobBrief), question: template(question), lines: wordLines, given: template(given), words: (name, fields) => wordLines?.line(name, fields), notices: (name, fields) => noticeLines?.line(name, fields) };
     })().catch((error: unknown) => {
       // A read that failed is tried again by the next call.
       this.#loaded.delete(key);

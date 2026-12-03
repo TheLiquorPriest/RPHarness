@@ -262,6 +262,8 @@ export interface StandingApi {
   say(say: Say): Promise<SayAnswer>;
   /** Words said to `who`, or into the windows given it is the owner or a writer of, not yet heard. */
   listen(listen: { scope: Scope; who: Speaker; cause?: CauseHandle; from?: SessionKey[]; until?: SessionKey[]; windows?: string[]; signal: AbortSignal }): Promise<Heard[]>;
+  /** A wait of `who` on something outside the sessions (the player's answer to its `say` to `@player`): a session at work is `waiting` meanwhile, and gives back its place in the chat's line, as in a say that waits. What `work` gives. */
+  waiting<T>(scope: Scope, who: Speaker, work: Promise<T>): Promise<T>;
   cause(run: CauseRun): CauseHandle;
   /** A turn's lead as session `<its definition>` while its run works: `waiting()`, the words said to it between its runs, laid out in its next run's first request. */
   lead(scope: Scope & { turn: string }, ref: AgentRef, runner: AgentRunner, cause: CauseHandle): { waiting(): Promise<Heard[]>; end(): void };

@@ -818,6 +818,8 @@ export class Turn {
       chatPlaces: () => standing.chatPlaces(scope.user, scope.chat, this.#settings.chat.agentsAtOnce),
       shared,
       cause: () => this.#cause,
+      // The player, whom `say` reaches as `@player`: an ask waits in the run's live view for his answer.
+      asks: { ask: (ask, signal) => this.#c.hub.ask(this.run, ask, signal) },
     };
     this.#teamDeps = teamDeps;
     const team = new Team(teamDeps);

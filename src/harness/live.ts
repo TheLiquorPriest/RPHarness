@@ -13,7 +13,7 @@
 // chat's standing sessions (release 1.2.2): his words to one of them or into a shared window, his hold
 // of one session apart from its run, his stop of its stretch; and which of them work in each run. And
 // his hand on a lane of the chat: his hold of every agent of it, and his stop of its sessions at work.
-import type { AgentRef, JsonValue, LiveApi, LiveFilter, LiveItem, Log, RunScope, RunView, TracePort } from "../contract";
+import type { AgentRef, JsonValue, LiveApi, LiveFilter, LiveItem, Log, PlayerAsk, RunScope, RunView, TracePort } from "../contract";
 import { Holds } from "../jobs/hold";
 import type { RunHold } from "../loop";
 import type { Standing } from "../standing/standing";
@@ -55,8 +55,15 @@ interface Subscriber {
   threw: boolean;
 }
 
+/** An ask's key in its run: the asking agent's handle and its call, which `ask` keeps it by and `answer` finds it by. */
+function askKey(agent: string, call: string): string {
+  return JSON.stringify([agent, call]);
+}
+
 export class LiveHub implements LiveApi {
-  readonly #runs = new Map<string, Omit<RunView, "held" | "sessions">>();
+  readonly #runs = new Map<string, Omit<RunView, "held" | "sessions" | "asking">>();
+  /** The asks of each run's agents waiting on the player (`say` to `@player` with `wait`), by the asking agent's handle and its call. */
+  readonly #asks = new Map<string, Map<string, { ask: PlayerAsk; answered(text: string | undefined): void }>>();
   /** The owner's hand on each run going on (C-19). */
   readonly holds = new Holds();
   readonly #subscribers = new Set<Subscriber>();
@@ -93,14 +100,40 @@ export class LiveHub implements LiveApi {
   }
 
   /** A run began. */
-  started(view: Omit<RunView, "held" | "sessions">): void {
+  started(view: Omit<RunView, "held" | "sessions" | "asking">): void {
     this.#runs.set(view.run, { ...view, agents: [...view.agents] });
   }
 
-  /** A run ended. */
+  /** A run ended: an ask of it still waiting is answered with nothing. */
   ended(run: string): void {
     this.#runs.delete(run);
     this.holds.close(run);
+    const asks = this.#asks.get(run);
+    this.#asks.delete(run);
+    for (const { answered } of asks?.values() ?? []) answered(undefined);
+  }
+
+  /**
+   * An agent of `run` puts words before the player and waits on his answer (`say` to `@player` with
+   * `wait`): listed in the run's view (`RunView.asking`) until he answers (`answer`), the agent's work
+   * stops (`signal`), or the run ends. His words, `""` where he says go on with none; undefined where
+   * no answer came, at once where the run is not going on.
+   */
+  ask(run: string, ask: PlayerAsk, signal: AbortSignal): Promise<string | undefined> {
+    if (!this.#runs.has(run) || signal.aborted) return Promise.resolve(undefined);
+    const { promise, resolve } = Promise.withResolvers<string | undefined>();
+    let asks = this.#asks.get(run);
+    if (asks === undefined) this.#asks.set(run, (asks = new Map()));
+    const key = askKey(ask.agent.id, ask.call);
+    const onAbort = (): void => answered(undefined);
+    const answered = (text: string | undefined): void => {
+      signal.removeEventListener("abort", onAbort);
+      if (this.#asks.get(run)?.get(key)?.answered === answered) this.#asks.get(run)?.delete(key);
+      resolve(text);
+    };
+    asks.set(key, { ask: { ...ask, agent: { ...ask.agent }, ...(ask.attach !== undefined ? { attach: [...ask.attach] } : {}) }, answered });
+    signal.addEventListener("abort", onAbort, { once: true });
+    return promise;
   }
 
   /** What the hub holds now: the runs going on, the listeners, and the items waiting in their queues. */
@@ -111,7 +144,9 @@ export class LiveHub implements LiveApi {
   }
 
   running(user: string): RunView[] {
-    return [...this.#runs.values()].filter((view) => view.scope.user === user).map((view) => ({ ...view, agents: [...view.agents], held: this.holds.held(view.run), sessions: this.#live?.standing.atWork(view.run) ?? [] }));
+    return [...this.#runs.values()]
+      .filter((view) => view.scope.user === user)
+      .map((view) => ({ ...view, agents: [...view.agents], held: this.holds.held(view.run), sessions: this.#live?.standing.atWork(view.run) ?? [], asking: [...(this.#asks.get(view.run)?.values() ?? [])].map(({ ask }) => ({ ...ask })) }));
   }
 
   /** The owner's hand on a run, for the runners that work in it. */
@@ -129,6 +164,13 @@ export class LiveHub implements LiveApi {
 
   say(user: string, run: string, words: string): boolean {
     return this.#owns(user, run) && this.holds.say(run, words);
+  }
+
+  answer(user: string, run: string, agent: string, call: string, text: string): boolean {
+    const asked = this.#owns(user, run) ? this.#asks.get(run)?.get(askKey(agent, call)) : undefined;
+    if (asked === undefined) return false;
+    asked.answered(text);
+    return true;
   }
 
   async tell(user: string, chat: string, to: string, words: string, options: { wake?: boolean; urgent?: boolean } = {}): Promise<"at-work" | "inbox" | "woken" | "window" | false> {

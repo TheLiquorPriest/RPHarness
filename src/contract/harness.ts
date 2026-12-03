@@ -652,6 +652,18 @@ export interface PartsApi {
 
 // ---------------------------------------------------------------- the live view
 
+/** Words an agent put before the player with `say` to `@player`, waiting on his answer. */
+export interface PlayerAsk {
+  /** The asking agent; its handle (`agent.id`) and `call` name the ask. */
+  agent: AgentRef;
+  /** The `say` call's id, as its `spoke` record carries it (`callId`). */
+  call: string;
+  text: string;
+  /** What it put before him with its words, as `say` attaches them. */
+  attach?: string[];
+  at: number;
+}
+
 /** A run going on now. */
 export interface RunView {
   run: string;
@@ -664,6 +676,8 @@ export interface RunView {
   held: boolean;
   /** The standing sessions whose stretches count to this run, at work now; empty where none. */
   sessions: SessionAtWork[];
+  /** The asks of its agents waiting on the player now; empty where none. */
+  asking: PlayerAsk[];
 }
 
 /** Which runs to follow: a user's, one chat's, or one run. */
@@ -716,6 +730,8 @@ export interface LiveApi {
   letGoLane(user: string, chat: string, lane: string): boolean;
   /** Stops each standing session of the lane at work in the chat now, and what each started, as stopSession stops one. False where none is at work. */
   stopLane(user: string, chat: string, lane: string): boolean;
+  /** His answer to the ask `call` of `agent` in `run` (`""`: go on, with no words of his). False: no such ask waits in a run of his. Owner's presses only, or the agent he talks with, on his word (C-24). */
+  answer(user: string, run: string, agent: string, call: string, text: string): boolean;
 }
 
 // ---------------------------------------------------------------- usage

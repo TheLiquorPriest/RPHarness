@@ -19,7 +19,7 @@ import type { DefinitionsApi, JobsApi, LiveApi, ModelsApi, RulesApi, SessionsApi
 
 /** The owner-only members, by the member of the harness they are on. */
 const MEMBERS = {
-  live: ["pause", "letGo", "say", "tell", "pauseSession", "letGoSession", "stopSession", "pauseLane", "letGoLane", "stopLane"],
+  live: ["pause", "letGo", "say", "tell", "pauseSession", "letGoSession", "stopSession", "pauseLane", "letGoLane", "stopLane", "answer"],
   definitions: ["apply"],
   jobs: ["start", "cancel", "setSwitches", "hold", "letGo", "again", "carryOn", "resume", "answer", "tagCheck"],
   sessions: ["compact", "reopen", "uncompact"],

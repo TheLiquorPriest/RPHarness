@@ -47,14 +47,33 @@ function laneHold(user: string, chat: string, lane: string): string {
 
 export class Holds {
   readonly #runs = new Map<string, RunState>();
+  /** The waits of agents to make a failed call again, each cut short by the owner's press, by the run and the agent's handle. */
+  readonly #retries = new Map<string, () => void>();
 
-  /** The hold of one run, for the runner that works in it: a run that is not held or has gone is simply not held. Its agent is held apart too where the owner held its session (by its key) or its lane. */
+  /** The hold of one run, for the runner that works in it: a run that is not held or has gone is simply not held. Its agent is held apart too where the owner held its session (by its key) or its lane; its wait to make a failed call again is his to cut short. */
   of(run: string): RunHold {
-    return this.#bare(run, (agent, scope) => {
-      if (scope.chat === undefined) return undefined;
-      const ids = [...(agent.key !== undefined ? [sessionHold(scope.user, scope.chat, agent.key)] : []), ...(agent.agentLane !== undefined ? [laneHold(scope.user, scope.chat, agent.agentLane)] : [])];
-      return ids.some((id) => this.held(id)) ? this.#any(ids) : undefined;
+    return this.#bare(run, {
+      agent: (agent, scope) => {
+        if (scope.chat === undefined) return undefined;
+        const ids = [...(agent.key !== undefined ? [sessionHold(scope.user, scope.chat, agent.key)] : []), ...(agent.agentLane !== undefined ? [laneHold(scope.user, scope.chat, agent.agentLane)] : [])];
+        return ids.some((id) => this.held(id)) ? this.#any(ids) : undefined;
+      },
+      retrying: (agent, now) => {
+        const key = JSON.stringify([run, agent.id]);
+        this.#retries.set(key, now);
+        return () => {
+          if (this.#retries.get(key) === now) this.#retries.delete(key);
+        };
+      },
     });
+  }
+
+  /** The owner's press to make an agent's failed call again now (`LiveApi.retry`): its wait ends. False where it waits for no such call. */
+  retryNow(run: string, agent: string): boolean {
+    const now = this.#retries.get(JSON.stringify([run, agent]));
+    if (now === undefined) return false;
+    now();
+    return true;
   }
 
   /** A hold that stands while any of `ids` holds: the agent goes on once each is let go. The owner's words are said to a run, never to a session or a lane. */
@@ -75,7 +94,7 @@ export class Holds {
     };
   }
 
-  #bare(id: string, agent?: RunHold["agent"]): RunHold {
+  #bare(id: string, extra: Pick<RunHold, "agent" | "retrying"> = {}): RunHold {
     const holds = this;
     return {
       get held(): boolean {
@@ -83,7 +102,7 @@ export class Holds {
       },
       until: (signal: AbortSignal) => holds.#until(id, signal),
       said: (who: AgentRef) => holds.#taken(id, who),
-      ...(agent !== undefined ? { agent } : {}),
+      ...extra,
     };
   }
 

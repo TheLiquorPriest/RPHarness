@@ -2,11 +2,14 @@
 // (the owner's word of 18 Nov): what the broken call produced leaves the transcript (no tool runs
 // from a call that did not end whole), a reply some of which was shown goes on from where it ends as
 // one reply with nothing twice, the broken call is booked, each try is a call against the limits, and
-// a failure no try can help is never made again.
+// a failure no try can help is never made again. The owner may cut the wait before a try short
+// (`LiveApi.retry`): the call goes out at once, and the trace says so.
 import { describe, expect, test } from "bun:test";
 import { callTerms, DEFAULT_SETTINGS, type Settings } from "../../src/harness/settings";
+import { Holds } from "../../src/jobs/hold";
+import { RunTrace } from "../../src/loop";
 import { TagReply } from "../../src/reply";
-import { FakeClock, type Reply, replyMissing, rigAgent, said, scriptedModel, SinkRecorder, textOf, tool, user } from "./support";
+import { FakeClock, type Reply, replyMissing, rigAgent, said, scope, scriptedModel, SinkRecorder, textOf, tool, TraceRecorder, user } from "./support";
 
 const author = { id: "author", definition: "author" };
 const tags = { reply: "reply", intent: "intent" };
@@ -89,6 +92,31 @@ describe("a call that broke off", () => {
       const outcome = await clock.settle(runner.start({ messages: [user("She enters the hall.")] }).done);
       expect([outcome.status, outcome.error, scripted.requests.length]).toEqual(["failed", error, 1]);
     }
+  });
+
+  test("the owner's press ends the wait before a try at once: the call goes out then, and is traced as tried again now", async () => {
+    const holds = new Holds();
+    const clock = new FakeClock();
+    const recorder = new TraceRecorder();
+    const trace = new RunTrace(recorder, scope, "run-1", clock, holds.of("run-1"));
+    const { runner, scripted } = rigAgent(author, [{ pieces: [], end: "cut" }, { pieces: [{ text: "Here." }] }], { clock, recorder, trace });
+    // Nothing waits to be tried again yet.
+    expect(holds.retryNow("run-1", "author")).toBe(false);
+
+    const done = runner.start({ messages: [user("She enters the hall.")] }).done;
+    while (recorder.records.every((record) => record.event.kind !== "call_failed")) {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setImmediate(resolve);
+      await promise;
+    }
+    expect(holds.retryNow("run-2", "author")).toBe(false);
+    expect(holds.retryNow("run-1", "author")).toBe(true);
+    const outcome = await clock.settle(done);
+
+    expect([outcome.status, outcome.text]).toEqual(["done", "Here."]);
+    expect(scripted.requests.map((request) => request.at)).toEqual([0, 0]);
+    expect(recorder.records.filter((record) => record.event.kind === "tried_again").map((record) => record.event)).toEqual([{ kind: "tried_again", call: 2, how: "now" }]);
+    expect(holds.retryNow("run-1", "author")).toBe(false);
   });
 });
 

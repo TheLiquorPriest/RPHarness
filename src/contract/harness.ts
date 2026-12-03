@@ -732,6 +732,12 @@ export interface LiveApi {
   stopLane(user: string, chat: string, lane: string): boolean;
   /** His answer to the ask `call` of `agent` in `run` (`""`: go on, with no words of his). False: no such ask waits in a run of his. Owner's presses only, or the agent he talks with, on his word (C-24). */
   answer(user: string, run: string, agent: string, call: string, text: string): boolean;
+  /**
+   * A failed call of `agent` in `run` tried again at his press: "now" where RPH waits to make it again (the wait ends now); "again" where
+   * the agent is a standing session whose stretch counted to the run ended failed and the run goes on (a new stretch of it, counted to
+   * the run, from where its window stood); null where neither holds. Owner's presses only, or the agent he talks with, on his word (C-24).
+   */
+  retry(user: string, run: string, agent: string): Promise<"now" | "again" | null>;
 }
 
 // ---------------------------------------------------------------- usage

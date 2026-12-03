@@ -25,7 +25,7 @@
 // end recorded, and the close waits for everything begun here that no caller waits for (a session's
 // stretches, a run of the owner's words to its end, an answer given back, words kept): nothing of it
 // writes after the close.
-import type { AgentRef, ChatPort, JsonValue, Log, NamesPort, RunOutcome, Scope, SessionAtWork, StandingView, StorePort, StretchView, TraceEvent } from "../contract";
+import type { AgentRef, CallFailureKind, ChatPort, JsonValue, Log, NamesPort, RunOutcome, Scope, SessionAtWork, StandingView, StorePort, StretchView, TraceEvent } from "../contract";
 import type { WindowLife } from "../windows/api";
 import { chatSegment, keySegment } from "../keys";
 import type { Guidance } from "../files/api";
@@ -36,6 +36,7 @@ import type { AgentRunner, Work } from "../loop/runner";
 import type { CauseHandle, CauseIds, CauseRun, Heard, InboxItem, LineOf, Say, SayAnswer, SessionKey, SessionRecord, SessionRecords, Speaker, StandingApi, StretchRecord, StretchStatus } from "./api";
 import { joined } from "../agents/attachments";
 import { entryOf, heardEntry, INBOX_PART, inboxText, speakerId } from "./inbox";
+import { lines } from "../harness/means";
 
 /** A run of its own for a stretch the owner's words alone woke (`run_started {run: "stretch"}`): a cause, which the harness ends once it is settled and its `run_ended` traced. */
 export interface OwnerRun extends CauseRun {
@@ -78,6 +79,9 @@ export interface StandingDeps {
 /** The turn of words said before the chat played any: on every line, before every turn. */
 const BEFORE_ANY = "";
 
+/** The notices a stretch begun again at the owner's press is told by (`.prompts/notices.md`, `tried_again`). */
+const NOTICES_PART = "notices";
+
 /** A key's safe form, for a handle: every character outside `[A-Za-z0-9_-]` written `-`. */
 function safeKey(key: SessionKey): string {
   return key.replace(/[^A-Za-z0-9_-]/g, "-");
@@ -104,6 +108,8 @@ interface CauseState {
   /** How many stretches of each session it began: a handle names one stretch. */
   readonly nth: Map<SessionKey, number>;
   stopped: boolean;
+  /** Its run is over: it was settled once, and what its run caused is ended (`settled`); nothing begins for it after. */
+  over: boolean;
 }
 
 /** A stretch at work. */
@@ -160,6 +166,25 @@ interface Session {
   giving: number;
   /** The items a stretch that failed before its input was laid gave back and were woken again for once: a second such failure leaves them waiting. */
   readonly again: Set<string>;
+  /** The owner's press to go on after its stretch failed for good (`again`): the next stretch is begun for it, counted to its cause, with no words needed. */
+  retry?: Retry;
+}
+
+/** A stretch begun again at the owner's press after one failed for good: the cause it counts to, the speakers the failed stretch answered, how the failed one's call failed, and the item its cause waits on until the stretch begins. */
+interface Retry {
+  readonly cause: CauseState;
+  readonly callers: ReadonlyMap<string, Speaker>;
+  readonly failure: CallFailureKind | "harness";
+  readonly id: string;
+}
+
+/** A stretch that failed for good while its cause works, by its run and its agent's handle: what the owner's press to go on (`again`) begins again. */
+interface Failed {
+  readonly user: string;
+  readonly chat: string;
+  readonly key: SessionKey;
+  readonly callers: ReadonlyMap<string, Speaker>;
+  readonly failure: CallFailureKind | "harness";
 }
 
 /** Words to a lead or a helper, which have no record: as heard, and whether they would wake. */
@@ -260,6 +285,8 @@ export class Standing implements StandingApi {
   #closed = false;
   /** What was begun here that no caller waits for, until it ends: `close` waits for each. */
   readonly #going = new Set<Promise<unknown>>();
+  /** The stretches that failed for good while their causes work, by their run and then their agent's handle. */
+  readonly #failed = new Map<string, Map<string, Failed>>();
 
   constructor(deps: StandingDeps) {
     this.#d = deps;
@@ -503,7 +530,7 @@ export class Standing implements StandingApi {
   /** Whether a session is idle: no stretch of it at work, none being begun, no waking words of it waiting in this process. */
   #idle(chat: ChatState, key: SessionKey): boolean {
     const session = chat.sessions.get(key);
-    return session === undefined || (session.stretch === undefined && !session.pumping && session.waking.size === 0 && session.answering === 0);
+    return session === undefined || (session.stretch === undefined && !session.pumping && session.waking.size === 0 && session.answering === 0 && session.retry === undefined);
   }
 
   /**
@@ -703,8 +730,13 @@ export class Standing implements StandingApi {
     );
   }
 
-  /** What the next stretch is caused by: the oldest waking words of a cause still at work, else the owner's; words of a cause that ended wait for the next words. */
-  #pick(session: Session): { cause: CauseState } | { owner: true } | undefined {
+  /** What the next stretch is caused by: the owner's press to go on after a failure, else the oldest waking words of a cause still at work, else the owner's; words of a cause that ended wait for the next words. */
+  #pick(session: Session): { cause: CauseState; retry?: Retry } | { owner: true } | undefined {
+    const retry = session.retry;
+    if (retry !== undefined) {
+      if (!retry.cause.stopped && !retry.cause.run.signal.aborted) return { cause: retry.cause, retry };
+      this.#unretry(session);
+    }
     let owner = false;
     for (const [id, waking] of session.waking) {
       if (waking.cause !== undefined && !waking.cause.stopped && !waking.cause.run.signal.aborted) return { cause: waking.cause };
@@ -712,6 +744,14 @@ export class Standing implements StandingApi {
       else this.#unwake(session, id);
     }
     return owner ? { owner: true } : undefined;
+  }
+
+  /** The owner's press to go on no longer waits: its stretch began, or its cause stopped. */
+  #unretry(session: Session): void {
+    const retry = session.retry;
+    if (retry === undefined) return;
+    session.retry = undefined;
+    retry.cause.pending.delete(retry.id);
   }
 
   /** An item no longer counts as waking in this process: a stretch took it, or it waits off the line or for its cause's next words. */
@@ -724,14 +764,15 @@ export class Standing implements StandingApi {
   }
 
   /** One stretch, from its start on its line to its end and its answers. */
-  async #stretch(chat: ChatState, session: Session, pick: { cause: CauseState } | { owner: true }): Promise<void> {
+  async #stretch(chat: ChatState, session: Session, pick: { cause: CauseState; retry?: Retry } | { owner: true }): Promise<void> {
     const record = await session.record;
     const turn = "cause" in pick ? (pick.cause.run.ids.turn ?? (await this.#d.head(chat.user, chat.chat)).turn ?? BEFORE_ANY) : ((await this.#d.head(chat.user, chat.chat)).turn ?? BEFORE_ANY);
     const line = this.#lineOf(chat, record.session, turn);
     const items = await record.waiting(line);
     const onLine = new Set(items.map((item) => item.id));
     for (const id of [...session.waking.keys()]) if (!onLine.has(id)) this.#unwake(session, id);
-    if (!items.some((item) => item.wake)) return;
+    const retry = "cause" in pick ? pick.retry : undefined;
+    if (!items.some((item) => item.wake) && retry === undefined) return;
     const scope: Scope & { turn: string } = { user: chat.user, chat: chat.chat, session: record.session, turn };
     // The host is asked with no turn where the stretch's is before any turn: the chat has played none.
     const asked: Scope = turn === BEFORE_ANY ? { user: chat.user, chat: chat.chat, session: record.session } : scope;
@@ -750,6 +791,11 @@ export class Standing implements StandingApi {
       begun.record.id,
     );
     const stretch: Stretch = { id: begun.record.id, key: session.key, turn, began: begun.record.began, cause, causes: new Set([cause]), session: record.session, stopped: false, took: [], callers: new Map(), wokenBy: new Set() };
+    // Begun again at the owner's press: what it ends with goes to those the failed stretch answered, as words said to them.
+    if (retry !== undefined) {
+      this.#unretry(session);
+      for (const [id, from] of retry.callers) stretch.callers.set(id, from);
+    }
     cause.stretches.add(stretch);
     session.stretch = stretch;
     // Begun as the harness closed: it ends stopped before its agent works. A stretch that ends before its input is laid, so, or by a stop, a failure or a kill, gives back the items it took here to the inbox (`SessionRecord.end`), where the next stretch takes them.
@@ -761,6 +807,7 @@ export class Standing implements StandingApi {
     let status: StretchStatus = "failed";
     let words = "";
     let failure: string | undefined;
+    let broke: CallFailureKind | "harness" | undefined;
     let ended: StretchRecord["status"] | undefined;
     let outcome: RunOutcome | undefined;
     const team = run.team(session.key);
@@ -803,7 +850,9 @@ export class Standing implements StandingApi {
       }
       const usage = emptyUsage();
       // What it is handed is part of its work: laid in its input, before its inbox's words, and recorded as handed, so the stretches after it on its line hold it there and are not handed it again. The record counts it held only while the work holds that input: a stop or a kill before the input is laid leaves it held by nothing, and the words it took go back to the inbox as it ends.
-      const input = stretch.stopped ? undefined : joined([made.handed, inboxText(await this.#inboxPart(asked), items.map((item) => entryOf(item, this.#waited(chat, item.id))))]);
+      // Begun again at the owner's press: the notice that says so, after what it is handed and the words it took.
+      const again = retry === undefined ? undefined : lines(await this.#d.guidance(asked).part(NOTICES_PART))?.line("tried_again", { kind: retry.failure, ...(retry.failure === "harness" ? { harness: true } : {}) });
+      const input = stretch.stopped ? undefined : joined([made.handed, items.length > 0 ? inboxText(await this.#inboxPart(asked), items.map((item) => entryOf(item, this.#waited(chat, item.id)))) : "", again ?? ""]);
       if (input !== undefined && !stretch.stopped) await record.handed(stretch.id, made.items);
       if (input === undefined || stretch.stopped) status = "stopped";
       else {
@@ -814,6 +863,7 @@ export class Standing implements StandingApi {
           stretch: { id: stretch.id, key: session.key, turn, cause: begun.record.cause, ...(begun.record.base !== undefined ? { base: begun.record.base } : {}), ...(begun.record.replayed.length > 0 ? { replayed: begun.record.replayed } : {}), took: { words: woke, payloads: items.length - woke } },
         });
         for (const item of items) trace.event(made.ref, undefined, heardEvent(heardOf(item), item.wake, "start"));
+        if (retry !== undefined) trace.event(made.ref, undefined, { kind: "tried_again", call: 1, how: "again" });
         stretch.work = made.runner.start({ message: input }, { given: made.given, sent: made.sent, ...(purposed?.purpose !== undefined ? { for: purposed.purpose } : {}) });
         const done = await stretch.work.done;
         status = stretch.stopped ? "stopped" : done.status;
@@ -824,6 +874,7 @@ export class Standing implements StandingApi {
           failure = done.error;
           this.#d.log.error("A standing session's stretch failed.", { user: chat.user, chat: chat.chat, key: session.key, stretch: stretch.id, error: failure });
         }
+        if (status === "failed") broke = done.failure === "model" ? (done.broke?.failure ?? "other") : "harness";
         if (owner !== undefined) outcome = { status: status === "done" || status === "asked" ? "no-reply" : status, released: false, ...(done.limit !== undefined ? { limit: done.limit } : {}), ...(status === "failed" ? { error: { code: done.failure === "model" ? "provider" : "failed", ...(failure !== undefined ? { detail: failure } : {}), ...(done.broke !== undefined ? { broke: done.broke } : {}) } } : {}), usage: done.usage };
       }
       const tokens = made.runner.windowSize().tokens;
@@ -835,6 +886,7 @@ export class Standing implements StandingApi {
       this.#d.log.error("A standing session's stretch failed.", { user: chat.user, chat: chat.chat, key: session.key, stretch: stretch.id, error: words });
       if (ended === undefined) await record.end(stretch.id, "failed", { usage: emptyUsage(), words, error: words }).catch(() => undefined);
       status = "failed";
+      broke = "harness";
       if (owner !== undefined) outcome ??= { status: "failed", released: false, usage: emptyUsage() };
     } finally {
       await team.over().catch((error: unknown) => this.#d.log.warn("A standing session's stretch's helpers did not end cleanly.", { key: session.key, stretch: stretch.id, error: errorText(error) }));
@@ -844,6 +896,12 @@ export class Standing implements StandingApi {
       for (const one of stretch.causes) one.stretches.delete(stretch);
       // A stretch that failed before its input was laid gave its words back: those that woke it wake the session again, once, and are answered by the stretch that takes them; never against a stop of it or a close.
       if ((ended ?? status) === "failed" && stretch.work === undefined && !stretch.stopped && !this.#closed) this.#again(session, stretch, wakings);
+      // One that failed for good with its agent at work, while its cause works, is the owner's to begin again (`again`).
+      else if ((ended ?? status) === "failed" && stretch.ref !== undefined && broke !== undefined && !cause.stopped && !cause.over) {
+        const of = this.#failed.get(cause.run.ids.run) ?? new Map<string, Failed>();
+        of.set(stretch.ref.id, { user: chat.user, chat: chat.chat, key: session.key, callers: new Map(stretch.callers), failure: broke });
+        this.#failed.set(cause.run.ids.run, of);
+      }
       this.#answer(chat, session, stretch, ended ?? status, words);
       this.#pulse();
       if (owner !== undefined) this.#hold(this.#ownerEnded(owner, cause, stretch.ref, outcome ?? { status: "failed", released: false, usage: emptyUsage() }));
@@ -972,19 +1030,43 @@ export class Standing implements StandingApi {
       settled: () => this.#settled(state),
       stop: () => this.#stopCause(state),
     };
-    const state: CauseState = { run, handle, pending: new Set(), stretches: new Set(), nth: new Map(), stopped: false };
+    const state: CauseState = { run, handle, pending: new Set(), stretches: new Set(), nth: new Map(), stopped: false, over: false };
     this.#causes.set(run.ids.run, state);
     if (run.signal.aborted) state.stopped = true;
     else run.signal.addEventListener("abort", () => this.#stopCause(state), { once: true });
     return handle;
   }
 
+  /** Settles once nothing of the cause works or waits; its run then ends, so nothing is begun for it after, and no stretch of it that failed is begun again. */
   async #settled(state: CauseState): Promise<void> {
     for (;;) {
       const changed = this.#changed.promise;
-      if (state.stretches.size === 0 && (state.stopped || state.pending.size === 0)) return;
+      if (state.stretches.size === 0 && (state.stopped || state.pending.size === 0)) break;
       await changed;
     }
+    state.over = true;
+    this.#failed.delete(state.run.ids.run);
+  }
+
+  /**
+   * The owner's press to go on after a standing session's stretch counted to `run` failed for good
+   * (`LiveApi.retry`): its next stretch is begun, counted to the same cause, from where its work
+   * stood, told why by `.prompts/notices.md`'s `tried_again`; what it ends with goes to those the
+   * failed stretch answered. False where no stretch of that agent failed so, or its run is over.
+   */
+  again(run: string, agent: string): boolean {
+    const failed = this.#failed.get(run)?.get(agent);
+    const cause = this.#causes.get(run);
+    if (failed === undefined || cause === undefined || cause.stopped || cause.over || cause.run.signal.aborted || this.#closed) return false;
+    const chat = this.#chat(failed.user, failed.chat);
+    const session = this.#session(chat, failed.key);
+    if (session.retry !== undefined) return false;
+    this.#failed.get(run)?.delete(agent);
+    session.retry = { cause, callers: failed.callers, failure: failed.failure, id: this.#d.ids() };
+    cause.pending.add(session.retry.id);
+    this.#pump(chat, session);
+    this.#pulse();
+    return true;
   }
 
   #stopCause(state: CauseState): void {
@@ -997,6 +1079,13 @@ export class Standing implements StandingApi {
           this.#unwake(session, item);
           this.#rest(chat, session);
         }
+      }
+    }
+    for (const chat of this.#chats.values()) {
+      for (const session of [...chat.sessions.values()]) {
+        if (session.retry?.cause !== state) continue;
+        this.#unretry(session);
+        this.#rest(chat, session);
       }
     }
     this.#pulse();
@@ -1161,7 +1250,7 @@ export class Standing implements StandingApi {
 
   /** Whether a session is at work: a stretch of it at work or being begun, words of it waking or being given, its last words on their way back, or a say waiting on it. */
   #busy(chat: ChatState, session: Session): boolean {
-    if (session.stretch !== undefined || session.pumping || session.waking.size > 0 || session.answering > 0 || session.giving > 0 || session.waits > 0 || session.listening > 0) return true;
+    if (session.stretch !== undefined || session.pumping || session.retry !== undefined || session.waking.size > 0 || session.answering > 0 || session.giving > 0 || session.waits > 0 || session.listening > 0) return true;
     for (const waiter of chat.waiters) if (!waiter.done && (waiter.target === session.key || waiter.members.has(session.key))) return true;
     return false;
   }

@@ -296,6 +296,12 @@ export interface RunHold {
    * nothing holds that agent apart.
    */
   agent?(agent: AgentRef, scope: RunScope): RunHold | undefined;
+  /**
+   * While `agent` waits to make a failed call again (§13.2), the owner may cut the wait short
+   * (`LiveApi.retry`): `now` is called at his press. The returned function ends the offer once the
+   * wait is over. None: no press reaches the wait.
+   */
+  retrying?(agent: AgentRef, now: () => void): () => void;
 }
 
 /** A request about to go out, as the run's point is shown it. */

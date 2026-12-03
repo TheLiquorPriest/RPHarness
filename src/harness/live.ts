@@ -173,6 +173,12 @@ export class LiveHub implements LiveApi {
     return true;
   }
 
+  async retry(user: string, run: string, agent: string): Promise<"now" | "again" | null> {
+    if (!this.#owns(user, run)) return null;
+    if (this.holds.retryNow(run, agent)) return "now";
+    return this.#live?.standing.again(run, agent) === true ? "again" : null;
+  }
+
   async tell(user: string, chat: string, to: string, words: string, options: { wake?: boolean; urgent?: boolean } = {}): Promise<"at-work" | "inbox" | "woken" | "window" | false> {
     const live = this.#live;
     if (live === undefined || words.trim() === "") return false;

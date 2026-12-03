@@ -392,6 +392,8 @@ export type TraceEvent =
   | { kind: "said"; call: number; text: string }
   /** His answer to this agent's `say` to `@player` (`call`), as its call is given it. None where he did not answer. (An ask is `spoke` with `to: "@player"`; its `callId` is the ask's `call`.) */
   | { kind: "player_answered"; call: string; text: string }
+  /** A failed call of this agent made again at his press (`LiveApi.retry`): at once, its wait cut short (`now`), or again in a new stretch after its last try (`again`), at call number `call`. */
+  | { kind: "tried_again"; call: number; how: "now" | "again" }
   /** The reply was released (§10.7). */
   | { kind: "released"; release: Release }
   /**

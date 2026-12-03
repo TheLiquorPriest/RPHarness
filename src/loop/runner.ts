@@ -973,13 +973,24 @@ export class AgentRunner {
     return piece === undefined ? "before" : piece.type === "toolCall" ? "tool-call" : piece.type === "thinking" ? "thinking" : "text";
   }
 
-  /** Waits `ms` on the host's clock, or until the work stops or reaches a limit: whether it may go on. */
+  /**
+   * Waits `ms` on the host's clock before a failed call is made again, or until the work stops or
+   * reaches a limit, or the owner presses to try it now (`LiveApi.retry`, through the run's hold),
+   * which is traced at the call it makes: whether it may go on.
+   */
   async #pause(stint: Stint, ms: number): Promise<boolean> {
     if (ms > 0 && stint.halt === undefined) {
       const { promise: waited, resolve } = Promise.withResolvers<void>();
       const timer = this.#clock.setTimeout(resolve, ms);
+      let pressed = false;
+      const off = this.#o.trace.hold?.retrying?.(this.agent, () => {
+        pressed = true;
+        resolve();
+      });
       await Promise.race([waited, stint.halted.promise]);
+      off?.();
       this.#clock.clearTimeout(timer);
+      if (pressed && stint.halt === undefined) this.#emit(stint, { kind: "tried_again", call: this.#calls + 1, how: "now" });
     }
     return stint.halt === undefined;
   }

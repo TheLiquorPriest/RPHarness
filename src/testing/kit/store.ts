@@ -181,6 +181,7 @@ function everyKind(agent: AgentRef): { [K in TraceKind]: Extract<TraceEvent, { k
     resumed: { kind: "resumed", call: 2, ms: 4_000 },
     said: { kind: "said", call: 2, text: "Keep it short." },
     player_answered: { kind: "player_answered", call: "kit-call-2", text: "Go to the harbour first." },
+    tried_again: { kind: "tried_again", call: 3, how: "now" },
     released: { kind: "released", release: { by: agent, form: "tags", length: 10 } },
     reply_part: { kind: "reply_part", part: "arrival", order: 1, op: "written", by: agent, callId: "kit-call-2", length: 10, file: "output/draft/01-arrival.md" },
     progress_missing: { kind: "progress_missing", time: 540_000 },

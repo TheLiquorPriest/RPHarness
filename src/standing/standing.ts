@@ -733,7 +733,7 @@ export class Standing implements StandingApi {
     const stretch: Stretch = { id: begun.record.id, key: session.key, turn, began: begun.record.began, cause, causes: new Set([cause]), session: record.session, stopped: false, took: [], callers: new Map(), wokenBy: new Set() };
     cause.stretches.add(stretch);
     session.stretch = stretch;
-    // Begun as the harness closed: it ends stopped before its agent works.
+    // Begun as the harness closed: it ends stopped before its agent works. A stretch that ends before its input is laid, so, or by a stop, a failure or a kill, gives back the items it took here to the inbox (`SessionRecord.end`), where the next stretch takes them.
     if (this.#closed) this.#stopStretch(stretch);
     for (const item of items) this.#took(chat, session, stretch, item);
     this.#pulse();

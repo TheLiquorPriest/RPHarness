@@ -114,11 +114,12 @@ export interface SessionRecord {
   begin(start: { turn: string; cause: StretchRecord["cause"]; line: LineOf; took: readonly string[] }): Promise<BegunStretch>;
   /** Keeps the stretch's window as it stands, for its successor and after a restart. */
   keepWindow(stretch: string, kept: KeptWindow): void;
+  /** Ends a stretch; one whose input is not in its work gives back every item it took to the inbox, untaken, in the order given. */
   end(stretch: string, status: StretchStatus, end: StretchEnd): Promise<void>;
   /** What the stretch was handed in its input, by name with each text's hash: its successors on its line hold them. */
   handed(stretch: string, items: HandedItems): Promise<void>;
   stretches(): Promise<StretchRecord[]>;
-  /** At the seat's open: a stretch left `working` marked `cut`, its work and the items it took kept. Answers those it settled. */
+  /** At the seat's open: a stretch left `working` marked `cut`, its work and the items it took kept (given back where its input was never laid). Answers those it settled. */
   settle(): Promise<StretchRecord[]>;
   /** Nothing of this process works on it now: its seat is closed where nothing holds it, and opened again at its next read or write. */
   letGo(): Promise<void>;

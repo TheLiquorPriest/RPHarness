@@ -11,7 +11,13 @@
 // item (`rph.inbox`, with the stretch that took it), and each stretch's window as it left it
 // (`rph.stretch-window`, the `KeptWindow` whole, as JSON, whatever fields it holds). Every write is
 // one commit, so a kill in the middle of one leaves the record as it stood before it or after it.
-// Nothing is deleted or rewritten but a stretch's record as it ends, and as it is handed its items.
+// Nothing is deleted or rewritten but a stretch's record as it ends, and as it is handed its items,
+// and an item a stretch gave back.
+//
+// A stretch that ends, for any reason, before its input is in its work (a stop, a close, a failure,
+// a kill, settled at the next open) gives back every item it took: each is untaken again and waits
+// in the inbox in the order given, so that the next stretch takes it; its record keeps none of them.
+// One whose input was laid keeps them.
 //
 // A stretch begins by the line rule: of the session's ended stretches, those whose turn stands on the
 // line of the stretch's turn (asked once of the host), in the line's order and then as they began.
@@ -349,7 +355,7 @@ class StandingRecord implements SessionRecord {
         held: heldOf(base, replayed, byId),
       };
     } catch (error) {
-      // A stretch recorded that cannot begin ends failed, its taken items kept with it, so nothing stays at work that is not.
+      // A stretch recorded that cannot begin ends failed, its taken items given back (its input was never laid), so nothing stays at work that is not.
       if (recorded) await this.#ended(held.seat, id, "failed", undefined).catch((failure: unknown) => this.#log.warn("A standing session's stretch that could not begin could not be ended; its seat's next open ends it.", { session: this.session, stretch: id, error: failure instanceof Error ? failure.message : String(failure) }));
       state.live.delete(id);
       held.release();
@@ -457,12 +463,14 @@ class StandingRecord implements SessionRecord {
     return held !== undefined ? work(held.seat) : this.#use(work);
   }
 
-  /** Marks every stretch left `working` that no stretch of this process works on `cut`, at its conversation's last entry. */
+  /** Marks every stretch left `working` that no stretch of this process works on `cut`, at its conversation's last entry; one whose input was never laid gives back what it took. */
   async #settleOn(seat: Seat): Promise<StretchRecord[]> {
     const live = stateOf(seat).live;
     const left = (await this.#stretches(seat)).filter((one) => one.status === "working" && !live.has(one.id));
     if (left.length === 0) return [];
     const last = await this.#lastEntry(seat);
+    const laid = new Map<string, boolean>();
+    for (const one of left) laid.set(one.id, await this.#laid(seat, one.from, last));
     const settled: StretchRecord[] = [];
     await seat.harness.commit(async (tx) => {
       for (const one of left) {
@@ -471,19 +479,21 @@ class StandingRecord implements SessionRecord {
         if (stored.status !== "working") continue;
         doc.status = "cut";
         doc.last = Math.max(last, stored.from);
-        settled.push(stretchRecord({ ...stored, status: "cut" }));
+        const kept = laid.get(one.id) === true ? stored : await this.#givingBack(tx, one.id, doc, stored);
+        settled.push(stretchRecord({ ...kept, status: "cut" }));
       }
     }, context);
-    if (settled.length > 0) this.#log.info("Stretches of a standing session an earlier process left at work were marked cut; their work and the words they took stand.", { session: this.session, stretches: settled.map((one) => one.id) });
+    if (settled.length > 0) this.#log.info("Stretches of a standing session an earlier process left at work were marked cut; their work stands, with the words each took once its input was laid, and each whose input was not gave its words back to the inbox.", { session: this.session, stretches: settled.map((one) => one.id) });
     return settled;
   }
 
-  /** Writes a stretch's end: its status, the time, what it ended with, its last entry, and the window it kept where that was not yet written. */
+  /** Writes a stretch's end: its status, the time, what it ended with, its last entry, and the window it kept where that was not yet written. One whose input is not in its work gives back what it took. */
   async #ended(seat: Seat, stretch: string, status: StretchStatus, end: StretchEnd | undefined, kept?: JsonObject): Promise<void> {
     const conversation = await seat.conversation(this.#conversationKey());
     // What was given to it while it worked is stored before its last entry is read.
     await seat.queued(conversation);
     const last = await this.#lastEntry(seat);
+    const laid = await this.#laid(seat, this.#stretch(stretch, await seat.harness.snapshot(STRETCH, stretch, context)).from, last);
     await seat.harness.commit(async (tx) => {
       const existing = await tx.doc(STRETCH, stretch, {});
       const stored = this.#stretch(stretch, existing);
@@ -499,7 +509,39 @@ class StandingRecord implements SessionRecord {
         const window = await tx.doc(WINDOW, stretch, null);
         window.kept = kept;
       }
+      if (!laid) await this.#givingBack(tx, stretch, existing, stored);
     }, context);
+  }
+
+  /** Whether a stretch's input is in its work: the conversation holds an input written after `from`, its start, up to `last`. */
+  async #laid(seat: Seat, from: number, last: number): Promise<boolean> {
+    const entries = await entriesOf(await this.#conversation(seat, await seat.conversation(this.#conversationKey())), context, from);
+    return entries.some((entry) => entry.kind === INPUT && entry.id <= last);
+  }
+
+  /**
+   * Gives back, in a commit, every item a stretch whose input was never laid took: each untaken again
+   * and among the items no stretch took, in the order given, so the next stretch takes it; the
+   * stretch's record then lists none of them. Answers the record as it stands after.
+   */
+  async #givingBack(tx: Parameters<Parameters<Seat["harness"]["commit"]>[0]>[0], stretch: string, doc: JsonObject, stored: StoredStretch): Promise<StoredStretch> {
+    const back = new Set<string>();
+    for (const id of stored.took) {
+      const item = await tx.doc(ITEM, id, {});
+      if (this.#item(id, item).taken?.stretch !== stretch) continue;
+      delete item.taken;
+      back.add(id);
+    }
+    const after: StoredStretch = { ...stored, took: stored.took.filter((id) => !back.has(id)), opening: 0 };
+    doc.took = after.took;
+    doc.opening = 0;
+    if (back.size > 0) {
+      const index = await tx.doc(INDEX, this.key, null);
+      const read = this.#index(index);
+      const open = new Set([...read.open, ...back]);
+      index.open = read.inbox.filter((id) => open.has(id));
+    }
+    return after;
   }
 
   /** Marks items taken by a stretch, in a commit: each from the items no stretch took, and onto the stretch's record, whose list of what it took it answers. One taken already stays with the stretch that took it. */

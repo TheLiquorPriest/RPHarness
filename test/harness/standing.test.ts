@@ -3,12 +3,14 @@
 // waits; the session works a stretch, writes into the window and answers; a third agent is given the
 // window by name and reads it; the owner leaves a payload in the session's inbox; and after a restart
 // the session, its inbox and the window are found. A stretch runs its definition's `run-start` and
-// `run-end` rules, as every run of an agent does. Every text is invented.
+// `run-end` rules, as every run of an agent does. Words a stretch took go back to its inbox where it
+// ends before its input is laid (a close, a stop), and stay with it where it was laid. Every text is
+// invented.
 import { afterEach, expect, test } from "bun:test";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { JobView, RuleFiring } from "../../src/contract";
-import { CHAT, request, type Stage, stage, textOf, USER, WatchedSink } from "./support";
+import { CHAT, gate, request, type Stage, stage, textOf, USER, WatchedSink } from "./support";
 
 let open: Stage | undefined;
 afterEach(async () => {
@@ -237,4 +239,86 @@ test("what a stretch is handed is part of its session's work: the next stretch h
   const after = warden(5);
   holds(after, { [NOTES]: 1, [SCENE_ONE]: 1, [SCENE_TWO]: 1, "Fixture warden 4.": 1 });
   expect(at(after, SCENE_ONE)).toBeLessThan(at(after, "Fixture warden 1."));
+});
+
+/** How many times `words` stand in a request's messages. */
+function times(request: { messages: readonly Parameters<typeof textOf>[0][] }, words: string): number {
+  return request.messages.map((message) => textOf(message)).join("\n").split(words).length - 1;
+}
+
+/**
+ * A stage whose chat has played a turn (the lead replied, saying nothing to anyone), and on which,
+ * once `hold.on` is set, the next agent's model is held when it is asked for until `hold.release`
+ * opens: a stretch so held has taken its words and its input is not yet laid.
+ */
+async function heldAtModel(answers: Parameters<typeof stage>[0]["answers"]) {
+  const hold = { on: false, asked: gate(), release: gate() };
+  const s = (open = await stage({
+    files: FILES,
+    modelAsked: async () => {
+      if (!hold.on || hold.asked.isOpen) return;
+      hold.asked.open();
+      await hold.release.opened;
+    },
+    answers: [{ pieces: [{ text: "<reply>Fixture reply: the night is calm.</reply>" }] }, ...answers],
+  }));
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome).toMatchObject({ status: "released" });
+  return { s, hold, ended: s.trace.of("run_ended").length };
+}
+
+test("words a stretch took go back to its inbox where the harness closes before its input is laid: a fresh harness over the same folder has them waiting and gives them to the next stretch, once", async () => {
+  const { s, hold, ended } = await heldAtModel([{ pieces: [{ text: "Fixture ruling: both gates are barred." }] }]);
+  hold.on = true;
+  expect(await s.harness.live.tell(USER, CHAT, "@gm", "Fixture words: bar the north gate.")).toBe("woken");
+  await hold.asked.opened;
+  // The close stops the stretch at once; only then is its model given.
+  const restarted = s.restart(true);
+  hold.release.open();
+  const after = await restarted;
+  expect(s.model.requests).toHaveLength(1);
+  expect((await after.sessions.standing(USER, CHAT))[0]).toMatchObject({ key: "gm", stretches: 1, waiting: { words: 1, payloads: 0 } });
+
+  const before = s.trace.of("run_ended").length;
+  expect(before).toBeGreaterThanOrEqual(ended);
+  expect(await after.live.tell(USER, CHAT, "@gm", "Fixture words: and the south gate.")).toBe("woken");
+  await s.trace.seen(() => s.trace.of("run_ended").length > before);
+  expect(s.model.requests).toHaveLength(2);
+  expect(times(s.model.requests[1]!, "Fixture words: bar the north gate.")).toBe(1);
+  expect(times(s.model.requests[1]!, "Fixture words: and the south gate.")).toBe(1);
+  expect((await after.sessions.standing(USER, CHAT))[0]).toMatchObject({ stretches: 2, waiting: { words: 0, payloads: 0 }, last: { status: "done", words: "Fixture ruling: both gates are barred." } });
+});
+
+test("words a stretch took go back to its inbox where the session is stopped before its input is laid, and the next stretch is given them, once", async () => {
+  const { s, hold, ended } = await heldAtModel([{ pieces: [{ text: "Fixture ruling: both gates are barred." }] }]);
+  hold.on = true;
+  expect(await s.harness.live.tell(USER, CHAT, "@gm", "Fixture words: bar the north gate.")).toBe("woken");
+  await hold.asked.opened;
+  expect(s.harness.live.stopSession(USER, CHAT, "gm")).toBe(true);
+  hold.release.open();
+  await s.trace.seen(() => s.trace.of("run_ended").length === ended + 1);
+  expect(s.model.requests).toHaveLength(1);
+  expect((await s.harness.sessions.standing(USER, CHAT))[0]).toMatchObject({ stretches: 1, waiting: { words: 1, payloads: 0 }, last: { status: "stopped" } });
+
+  expect(await s.harness.live.tell(USER, CHAT, "@gm", "Fixture words: and the south gate.")).toBe("woken");
+  await s.trace.seen(() => s.trace.of("run_ended").length === ended + 2);
+  expect(s.model.requests).toHaveLength(2);
+  expect(times(s.model.requests[1]!, "Fixture words: bar the north gate.")).toBe(1);
+  expect(times(s.model.requests[1]!, "Fixture words: and the south gate.")).toBe(1);
+});
+
+test("a stretch stopped after its input was laid keeps the words it took: they are in its work, and the next stretch is not given them again", async () => {
+  const held = gate();
+  const { s, ended } = await heldAtModel([{ pieces: [{ hold: held }, { text: "Fixture ruling: never reached." }] }, { pieces: [{ text: "Fixture ruling: the south gate is barred." }] }]);
+  expect(await s.harness.live.tell(USER, CHAT, "@gm", "Fixture words: bar the north gate.")).toBe("woken");
+  await s.trace.seen((record) => record.agent?.key === "gm" && record.event.kind === "call_started");
+  expect(s.harness.live.stopSession(USER, CHAT, "gm")).toBe(true);
+  await s.trace.seen(() => s.trace.of("run_ended").length === ended + 1);
+  expect((await s.harness.sessions.standing(USER, CHAT))[0]).toMatchObject({ stretches: 1, waiting: { words: 0, payloads: 0 }, last: { status: "stopped" } });
+
+  expect(await s.harness.live.tell(USER, CHAT, "@gm", "Fixture words: and the south gate.")).toBe("woken");
+  await s.trace.seen(() => s.trace.of("run_ended").length === ended + 2);
+  expect(s.model.requests).toHaveLength(3);
+  expect(times(s.model.requests[2]!, "Fixture words: bar the north gate.")).toBe(1);
+  expect(times(s.model.requests[2]!, "Fixture words: and the south gate.")).toBe(1);
+  expect(held.isOpen).toBe(false);
 });

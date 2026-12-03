@@ -157,6 +157,43 @@ if (process.env.STANDING_CHILD !== undefined) {
     expect(three.sent).toEqual(["user:Leave it dark.", "assistant:Dark.", "user:Trim the wick.", "assistant:Trimmed.", "user:Is it bright?"]);
   });
 
+  test("urgent words a stretch heard at work are laid with its work where it heard them, once; urgent words it took that no request carried go straight after its input", async () => {
+    const { records } = await made();
+    const record = await records.open(scopeOf("c-1"), KEY, async () => []);
+    await stretch(record, "t1", line("t1"), "Light the lamp.", "Lit.");
+    const two = await stretch(record, "t2", line("t1", "t2"), "Trim the wick.", "Trimmed.");
+    // A job of t1, run now: urgent words reach it at its second request, and other urgent words it takes are carried by none.
+    const given = await record.give({ to: KEY, from: { owner: true }, text: "Log the night.", attached: [], turn: "t1", wake: true, urgent: false });
+    const urgent = await record.give({ to: KEY, from: { owner: true }, text: "The dog is loose.", attached: [], turn: "t1", wake: true, urgent: true });
+    const lost = await record.give({ to: KEY, from: { owner: true }, text: "Mind the gate.", attached: [], turn: "t1", wake: true, urgent: true });
+    const job = await record.begin({ turn: "t1", cause: { run: "run-job", turn: "t1", job: "j-1" }, line: line("t1"), took: [given.id] });
+    let tell: ((text: string) => boolean) | undefined;
+    const tools = [tool("note_read", async () => {
+      await record.take([urgent.id, lost.id], job.record.id);
+      tell!("The dog is loose.");
+      return said("The log is open.");
+    })];
+    const rig = rigAgent({ id: "keeper-1", definition: "keeper" }, [{ pieces: [{ call: "note_read", args: { note: "log" }, id: "n-1" }] }, { pieces: [{ text: "Logged; the dog is in." }] }], { loop: job.loop, tools });
+    tell = (text) => rig.runner.tell(text);
+    await rig.runner.start({ messages: [user("Log the night.")] }).done;
+    await record.end(job.record.id, "done", { usage: USAGE, words: "Logged; the dog is in." });
+    const sentAt = (request: number) => rig.scripted.requests[request]!.messages.filter((message) => message.role !== "system").map((message) => `${message.role}:${textOf(message)}`);
+    expect(sentAt(1).slice(-3)).toEqual(["assistant:", "toolResult:The log is open.", "user:The dog is loose."]);
+    expect((await record.stretches()).find((one) => one.id === job.record.id)?.took).toEqual([given.id, urgent.id, lost.id]);
+
+    // On t3's line the job's work is laid after t2's by its own, the urgent words where it heard them.
+    const three = await stretch(record, "t3", line("t1", "t2", "t3"), "Is it bright?", "Bright.");
+    expect(three.begun.record).toMatchObject({ base: two.begun.record.id, replayed: [job.record.id] });
+    expect(three.sent).toEqual(["user:Light the lamp.", "assistant:Lit.", "user:Trim the wick.", "assistant:Trimmed.", "user:Log the night.", "user:Mind the gate.", "assistant:", "toolResult:The log is open.", "user:The dog is loose.", "assistant:Logged; the dog is in.", "user:Is it bright?"]);
+    // Starting from the stretch that heard them, or from one that laid them, they are there once.
+    const after = await stretch(record, "t1", line("t1"), "Again?", "Again.");
+    expect(after.begun.record).toMatchObject({ base: job.record.id, replayed: [] });
+    expect(after.sent).toEqual(["user:Light the lamp.", "assistant:Lit.", "user:Log the night.", "assistant:", "toolResult:The log is open.", "user:The dog is loose.", "assistant:Logged; the dog is in.", "user:Again?"]);
+    const four = await stretch(record, "t4", line("t1", "t2", "t3", "t4"), "Still?", "Still.");
+    expect(four.begun.record).toMatchObject({ base: three.begun.record.id });
+    expect(four.sent.filter((one) => one === "user:The dog is loose.")).toHaveLength(1);
+  });
+
   test("a stretch killed in the middle is settled `cut` when its database is opened again: its work and the item it took stand, the other waits, its window is kept", async () => {
     const { records } = await made();
     const child = Bun.spawn([process.execPath, import.meta.path], { env: { ...process.env, STANDING_CHILD: dir! }, stdout: "pipe", stderr: "inherit" });

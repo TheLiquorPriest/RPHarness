@@ -9,4 +9,4 @@ arguments:
   new: For edit, the text in its place.
   all: For edit, everywhere it is.
 ---
-Changes one file where agents may write, says what changed and the file's size, and shows what the file now says. Its guide holds where it may write and each op: tool_search with guide file_write.
+Changes one file where agents may write (the notes folder, and this turn's own folders), says what changed and the file's size, and shows what the file now says. Its guide holds the paths it may write at and each op: tool_search with guide file_write.

@@ -3,7 +3,7 @@ description: How the workflows in force are laid out for an agent whose fixed li
 ---
 ## Workflows
 
-A workflow is a turn's instructions, in phases. These are in force, each with when it fits and its phases in order. `workflow` with a name gives that workflow's instructions.
+A workflow is a turn's instructions, in phases. These are in force. Only each one's name, when it fits and its phases are listed here: its instructions are not before you until you load it. `workflow` with a name loads them; `workflow` with a phase marks the phase you are entering and gives what that phase brings.
 
 {{#workflows}}
 - {{name}}: {{when}}{{#phases}} Phases: {{phases}}.{{/phases}}

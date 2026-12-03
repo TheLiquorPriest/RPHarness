@@ -59,6 +59,8 @@ export interface KitSeed {
   preset: PresetRef;
   /** The prompts received: for `scope.turn`, for a second turn with the same prompt, and for a third with one message changed. */
   prompts: [KitPrompt, KitPrompt, KitPrompt];
+  /** The characters the chat keeps, each by the host's id and its name, which `NamesPort.played` finds by either: given in the seed the parts that play the harness are played on (`kitPlaySeed`). */
+  cast?: { id: string; name: string }[];
 }
 
 const MAIN_PROMPT = "You are the narrator of a quiet coastal story. Keep to what the characters can see.";

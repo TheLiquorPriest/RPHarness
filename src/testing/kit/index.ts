@@ -2,7 +2,11 @@
 // host's suite calls `runContractKit` with a factory that makes the whole host over an empty folder,
 // holding the kit's seed; the lead runs it in both suites (§18.2). A host whose ports are built
 // apart (each by its own lane) runs one area at a time against the one port it needs, with
-// `runKitPart`; the cases that need two ports at once run only for a whole host.
+// `runKitPart`; the cases that need two ports at once run only for a whole host. The parts that
+// play the harness over a whole host (`standing`, `say`, `windows`) run with the areas, or one at a
+// time with `runKitPlay`, each case on a host of its own over the play seed; the host declares what
+// it gives of the optional ports they need (`KitGives`), and a case that needs one it does not give
+// is not asked, and says so.
 
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -16,17 +20,27 @@ import { factCases, toolCases } from "./facts";
 import { durableCases } from "./durable";
 import { fileCases } from "./files";
 import { modelCases, secretCases } from "./models";
+import { gaveCases, type KitGives } from "./play";
 import { promptCases } from "./prompt";
+import { sayCases } from "./say";
 import { KIT_SEED } from "./seed";
+import { standingCases } from "./standing";
 import { storeCases, traceCases } from "./store";
+import { windowCases } from "./windows";
 
-export type { KitArea, KitFactory, KitHost, KitPartFactory, KitPorts } from "./context";
+export type { KitArea, KitFactory, KitHost, KitPartFactory, KitPlays, KitPorts } from "./context";
 export { KIT_AREAS } from "./context";
 export { KIT_AGENT } from "./files";
 export { BASE_TOOL_NAMES, factProblems } from "./facts";
+export { KIT_CAST, KIT_DEFINITIONS, kitPlaySeed, type KitGives } from "./play";
 export { schemaProblems } from "./schema";
 export type { KitFile, KitMessage, KitPrompt, KitPromptMessage, KitSeed } from "./seed";
 export { KIT_SEED } from "./seed";
+
+/** The parts that play the harness over a whole host, in the order a whole host runs them. */
+export const KIT_PLAY_PARTS = ["standing", "say", "windows"] as const;
+
+export type KitPlayPart = (typeof KIT_PLAY_PARTS)[number];
 
 /** Each area's cases, by the port it runs against. */
 const AREA_CASES: { [A in KitArea]: (ctx: KitContext<A>) => void } = {
@@ -42,13 +56,24 @@ const AREA_CASES: { [A in KitArea]: (ctx: KitContext<A>) => void } = {
   durable: durableCases,
 };
 
+/** Each part's cases that play the harness, over a whole host made for each case. */
+const PLAY_CASES: Record<KitPlayPart, (make: KitFactory, gives: KitGives) => void> = {
+  standing: standingCases,
+  say: sayCases,
+  windows: windowCases,
+};
+
 /** The ports of a whole host that the areas run against. */
 function portsOf(env: Environment): Pick<Environment, KitArea> {
   return { files: env.files, chat: env.chat, lore: env.lore, prompt: env.prompt, facts: env.facts, tools: env.tools, store: env.store, trace: env.trace, models: env.models, ...(env.durable !== undefined ? { durable: env.durable } : {}) };
 }
 
-/** Registers every area's cases for one whole host, under `name`. Each run makes the host over a new folder, and removes the folder after. */
-export function runContractKit(name: string, make: KitFactory): void {
+/**
+ * Registers every area's cases for one whole host, under `name`, and every part that plays the
+ * harness over it. Each run makes the host over a new folder, and removes the folder after. `gives`:
+ * the optional ports the host gives for the parts that play the harness; none where absent.
+ */
+export function runContractKit(name: string, make: KitFactory, gives: KitGives = {}): void {
   describe(`contract kit: ${name}`, () => {
     let host: KitHost | undefined;
     const reopen: KitPartFactory<KitArea> = async (seed, place) => {
@@ -70,6 +95,8 @@ export function runContractKit(name: string, make: KitFactory): void {
 
     for (const area of KIT_AREAS) describe(area, () => AREA_CASES[area](ctx));
     describe("models and files", () => secretCases(ctx));
+    describe("what the host gives", () => gaveCases(make, gives));
+    for (const part of KIT_PLAY_PARTS) describe(part, () => PLAY_CASES[part](make, gives));
   });
 }
 
@@ -95,5 +122,18 @@ export function runKitPart<A extends KitArea>(name: string, area: A, make: KitPa
     });
 
     describe(area, () => AREA_CASES[area](ctx));
+  });
+}
+
+/**
+ * Registers one part that plays the harness, under `name`, over a whole host: `make` makes it over a
+ * new folder holding the seed it is given (the play seed, `kitPlaySeed`), once for each case, and
+ * the folder is removed after. `gives`: what the host gives of the optional ports the part needs;
+ * the case that checks it runs with the part.
+ */
+export function runKitPlay(name: string, part: KitPlayPart, make: KitFactory, gives: KitGives = {}): void {
+  describe(`contract kit: ${name}`, () => {
+    describe("what the host gives", () => gaveCases(make, gives));
+    describe(part, () => PLAY_CASES[part](make, gives));
   });
 }

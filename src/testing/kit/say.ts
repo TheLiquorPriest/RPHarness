@@ -1,0 +1,114 @@
+// The kit's part `say` (release 1.2.2's design, section 6.2): agents speak to standing sessions and
+// into shared windows. A session of a definition that plays a character is reached by the host's id
+// for it, whether the words name the character or the id; words said into a window go to its owner
+// and its writers, and a reader is never woken by them and sees them in the window; an answer to a
+// `say` that did not wait comes back through `listen`; `speaks:` narrows whom an agent speaks to; a
+// one-off helper reaches no session and speaks into a window it is a member of. Every text is
+// invented.
+
+import { expect } from "bun:test";
+import type { KitFactory } from "./context";
+import { caseNeeding, type KitGives, played, requestText, resultText } from "./play";
+import { calls, reply, says, words } from "./standing";
+
+export function sayCases(make: KitFactory, gives: KitGives): void {
+  caseNeeding(gives, ["standing", "played"], "`@<definition>:<words>` reaches one session, keyed by the host's id, whether the words name the character or its id; `played` is told the definition", () =>
+    played(
+      make,
+      {
+        "kit-chief": [says({ to: "@kit-character:Wren Alder", text: "Kit words: what do you see?", wait: true }, "s-1"), says({ to: "@kit-character:kit-c-1", text: "Kit words: and now?", wait: true }, "s-2"), reply("Wren looks out.")],
+        "kit-character": [words("Kit Wren: a sail."), words("Kit Wren: two sails.")],
+      },
+      async (play) => {
+        await play.turn("kit-play-1", "kit-chief");
+        const began = play.of("stretch_began").map((r) => r.event.stretch);
+        expect(began.map((s) => s.key)).toEqual(["kit-character:kit-c-1", "kit-character:kit-c-1"]);
+        expect(began[1]!.base).toBe(began[0]!.id);
+        expect(play.played).toContainEqual({ plays: "Wren Alder", definition: "kit-character" });
+        expect(requestText(play.models["kit-character"]!, 0)).toContain("Wren Alder");
+        expect(resultText(play.of("tool_ended").find((r) => r.event.callId === "s-2"))).toContain("Kit Wren: two sails.");
+      },
+    ),
+  );
+
+  caseNeeding(gives, ["standing"], "words said into a window wake its writer, whose words answer the wait; its reader is never woken by them, and sees them when it opens the window", () =>
+    played(
+      make,
+      {
+        "kit-chief": [
+          calls("window", { make: { name: "kit-table", life: "turn", members: [{ who: "@kit-gm", as: "writer" }, { who: "@kit-watch", as: "reader" }], parts: [{ name: "notes", text: "Nothing ruled yet." }] } }, "w-1"),
+          says({ to: "kit-table", text: "Kit words into the table: who crosses first?", wake: true, wait: true }, "s-1"),
+          says({ to: "@kit-watch", text: "Kit words: what is on the table?", wait: true }, "s-2"),
+          reply("They cross."),
+        ],
+        "kit-gm": [words("Kit ruling at the table: the smith crosses first.")],
+        "kit-watch": [calls("window", { open: ["kit-table"] }, "w-2"), words("Kit watch: the table asks who crosses first.")],
+      },
+      async (play) => {
+        await play.turn("kit-play-1", "kit-chief");
+        expect(play.of("stretch_began").map((r) => r.event.stretch.key)).toEqual(["kit-gm", "kit-watch"]);
+        expect(resultText(play.of("tool_ended").find((r) => r.event.callId === "s-1"))).toContain("Kit ruling at the table: the smith crosses first.");
+        expect(play.of("heard").filter((r) => r.agent?.key === "kit-watch").map((r) => r.event.text)).toEqual(["Kit words: what is on the table?"]);
+        const watch = play.models["kit-watch"]!;
+        expect(requestText(watch, 0)).not.toContain("Kit words into the table: who crosses first?");
+        expect(requestText(watch, 1)).toContain("Kit words into the table: who crosses first?");
+        const table = await play.harness.windows.read(play.scope, "kit-table");
+        expect(table?.conversation.map((line) => [line.from, line.text])).toContainEqual(["kit-chief", "Kit words into the table: who crosses first?"]);
+      },
+    ),
+  );
+
+  caseNeeding(gives, ["standing"], "an answer to words said without waiting comes back to the speaker through `listen`", () =>
+    played(
+      make,
+      {
+        "kit-chief": [says({ to: "@kit-gm", text: "Kit words: count the boats, and tell me after." }, "s-1"), calls("listen", {}, "l-1"), reply("Three boats.")],
+        "kit-gm": [words("Kit count: three boats came in.")],
+      },
+      async (play) => {
+        await play.turn("kit-play-1", "kit-chief");
+        expect(play.of("stretch_began").map((r) => r.event.stretch.key)).toEqual(["kit-gm"]);
+        expect(resultText(play.of("tool_ended").find((r) => r.event.callId === "l-1"))).toContain("Kit count: three boats came in.");
+      },
+    ),
+  );
+
+  caseNeeding(gives, ["standing"], "`speaks:` narrows whom an agent speaks to: a session its header leaves out is answered with whom it speaks to and reached by nothing; one it names is reached", () =>
+    played(
+      make,
+      {
+        "kit-herald": [says({ to: "@kit-watch", text: "Kit words: keep watch.", wait: true }, "s-1"), says({ to: "@kit-gm", text: "Kit words: rule on the gate.", wait: true }, "s-2"), reply("The gate stays shut.")],
+        "kit-gm": [words("Kit ruling: the gate stays shut.")],
+      },
+      async (play) => {
+        await play.turn("kit-play-1", "kit-herald");
+        expect(play.of("stretch_began").map((r) => r.event.stretch.key)).toEqual(["kit-gm"]);
+        expect(resultText(play.of("tool_ended").find((r) => r.event.callId === "s-1"))).toContain("@kit-gm");
+        expect(resultText(play.of("tool_ended").find((r) => r.event.callId === "s-2"))).toContain("Kit ruling: the gate stays shut.");
+      },
+    ),
+  );
+
+  caseNeeding(gives, ["standing"], "a one-off helper reaches no session, and what it says into a window it is a member of reaches the window's writer as a payload that wakes nothing", () =>
+    played(
+      make,
+      {
+        "kit-chief": [
+          calls("window", { make: { name: "kit-desk", life: "turn", members: [{ who: "kit-scribe", as: "writer" }, { who: "@kit-gm", as: "writer" }] } }, "w-1"),
+          calls("delegate", { agent: "kit-scribe", brief: "Kit brief: leave the keeper of rulings a note." }, "d-1"),
+          reply("A note is left."),
+        ],
+        "kit-scribe": [says({ to: "@kit-gm", text: "Kit scribe to the keeper.", wait: true }, "s-1"), says({ to: "kit-desk", text: "Kit scribe's note: the ledger is short." }, "s-2"), words("Kit scribe: done.")],
+      },
+      async (play) => {
+        await play.turn("kit-play-1", "kit-chief");
+        expect(play.of("stretch_began")).toEqual([]);
+        expect(play.of("tool_ended").find((r) => r.event.callId === "s-1")?.event.result.error).toBe(true);
+        const desk = await play.harness.windows.read(play.scope, "kit-desk");
+        expect(desk?.conversation.map((line) => line.text)).toEqual(["Kit scribe's note: the ledger is short."]);
+        const [gm] = await play.harness.sessions.standing(play.scope.user, play.scope.chat);
+        expect(gm).toMatchObject({ key: "kit-gm", stretches: 0, waiting: { words: 0, payloads: 1 } });
+      },
+    ),
+  );
+}

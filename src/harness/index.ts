@@ -480,7 +480,10 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       for (const turn of turns.values()) turn.stop();
       // And every run of the owner's words to a standing session.
       owners.abort();
-      await Promise.allSettled([...answering, jobs.close(), talks?.close()]);
+      // Every stretch of a standing session at work is stopped too, and no other begins: the close waits for each to its end, recorded.
+      await Promise.allSettled([...answering, jobs.close(), talks?.close(), standing.close()]);
+      // What the turns' and jobs' ends gave the standing sessions (a lead's words kept for its next run, an answer given back) is written too, and the runs of the owner's words ended.
+      await standing.close();
       // What the turns and jobs rendered is still on its way to the store: a closed harness writes nothing more.
       await fields.settled();
       await external.close();

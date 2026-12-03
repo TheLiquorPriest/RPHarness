@@ -11,6 +11,7 @@ past_answer_count: {{tool}} was not run: the count of tool calls in one answer i
 past_message_count: {{agent}} was not run: the count of messages it is sent after its first answer is {{max}}, and this one is past it.
 said: The player said to you while you were at work: {{words}}
 not_held: You hold no tool named {{tool}}.
+not_held_reachable: {{tool}} is not in your own list of tools, but it is within your reach: call it through tool_use by that name, and tool_search tells you what it takes.
 withdrawn: {{tool}} was not run: it is not offered any more. It was among your tools when this session began.
 invalid: {{tool}} was not run: {{#unparsed}}the arguments you sent are not JSON, so none could be read.{{#parameters}} It takes {{parameters}}.{{/parameters}} What was sent: {{arguments}}{{/unparsed}}{{^unparsed}}the arguments you sent do not fit what it takes.{{#misfits}} {{argument}} {{#missing}}is missing{{/missing}}{{^missing}}does not fit{{/missing}}{{#choices}}; it takes one of {{choices}}{{/choices}}.{{/misfits}}{{#parameters}} It takes {{parameters}}.{{/parameters}}{{/unparsed}}
 cut_short: {{tool}} was not run: your message reached its length limit, so its arguments may be cut short. Call it again.

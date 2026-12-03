@@ -15,7 +15,7 @@ import type { DurablePort, Log, Scope } from "../../src/contract";
 import { type SeatSettings, Seats } from "../../src/durable/seats";
 import { StandingRecords } from "../../src/durable/standing";
 import type { KeptWindow } from "../../src/loop/window";
-import type { LineOf, SessionRecord } from "../../src/standing/api";
+import type { HandedItems, LineOf, SessionRecord } from "../../src/standing/api";
 import { rigAgent, said, textOf, tool, user } from "../loop/support";
 
 const KEY = "keeper:c-7";
@@ -36,10 +36,11 @@ function line(...turns: string[]): LineOf {
   return async (asked) => asked.map((turn) => (turns.includes(turn) ? turns.indexOf(turn) : null));
 }
 
-/** Words given to the session under `turn` and one stretch that takes them and answers `answer`: its start, and its first request's messages after the system's, as `role:text`. */
-async function stretch(record: SessionRecord, turn: string, on: LineOf, words: string, answer: string) {
+/** Words given to the session under `turn` and one stretch that takes them, is handed `handed`, and answers `answer`: its start, and its first request's messages after the system's, as `role:text`. */
+async function stretch(record: SessionRecord, turn: string, on: LineOf, words: string, answer: string, handed: HandedItems = {}) {
   const given = await record.give({ to: KEY, from: { owner: true }, text: words, attached: [], turn, wake: true, urgent: false });
   const begun = await record.begin({ turn, cause: { run: `run-${turn}`, turn }, line: on, took: [given.id] });
+  await record.handed(begun.record.id, handed);
   const rig = rigAgent({ id: "keeper-1", definition: "keeper" }, [{ pieces: [{ text: answer }] }], { loop: begun.loop });
   const outcome = await rig.runner.start({ messages: [user(words)] }).done;
   expect(outcome).toMatchObject({ status: "done", text: answer });
@@ -243,5 +244,30 @@ if (process.env.STANDING_CHILD !== undefined) {
     expect(begun.sent).toEqual(["user:Light the lamp.", "assistant:Lit.", "user:Is it lit?"]);
     // The source keeps its own record, untouched by the branch.
     expect((await source.stretches()).length).toBe(2);
+  });
+  test("what each stretch was handed is held by the work a later stretch is laid on its line, the later over the earlier; a swipe takes it back, the turn shown again and a reopened seat bring it back; a record kept before it opens holding none", async () => {
+    const { records } = await made();
+    const scope = scopeOf("c-1");
+    let record = await records.open(scope, KEY, async () => []);
+    const one = await stretch(record, "t1", line("t1"), "Light the lamp.", "Lit.", { "file:log.md": "h-log-1", "first:file:oath.md": "h-oath" });
+    expect(one.begun.held).toEqual({});
+    const two = await stretch(record, "t2", line("t1", "t2"), "Trim the wick.", "Trimmed.", { "file:log.md": "h-log-2" });
+    expect(two.begun.held).toEqual({ "file:log.md": "h-log-1", "first:file:oath.md": "h-oath" });
+    const on = await record.begin({ turn: "t3", cause: { run: "run-t3", turn: "t3" }, line: line("t1", "t2", "t3"), took: [] });
+    expect(on.held).toEqual({ "file:log.md": "h-log-2", "first:file:oath.md": "h-oath" });
+    await record.end(on.record.id, "done", { usage: USAGE, words: "" });
+    // The second turn swiped: its sibling holds the first's alone; a line without the first holds nothing.
+    const sibling = await record.begin({ turn: "t2b", cause: { run: "run-t2b", turn: "t2b" }, line: line("t1", "t2b"), took: [] });
+    expect(sibling.held).toEqual({ "file:log.md": "h-log-1", "first:file:oath.md": "h-oath" });
+    await record.end(sibling.record.id, "done", { usage: USAGE, words: "" });
+    const fresh = await record.begin({ turn: "u1", cause: { run: "run-u1", turn: "u1" }, line: line("u1"), took: [] });
+    expect(fresh).toMatchObject({ first: true, held: {} });
+    await record.end(fresh.record.id, "done", { usage: USAGE, words: "" });
+    // Its seat closed and opened again: the second turn shown again holds both, the later over the earlier.
+    await seats?.close();
+    record = await records.open(scope, KEY, async () => []);
+    const again = await record.begin({ turn: "t4", cause: { run: "run-t4", turn: "t4" }, line: line("t1", "t2", "t4"), took: [] });
+    expect(again.held).toEqual({ "file:log.md": "h-log-2", "first:file:oath.md": "h-oath" });
+    await record.end(again.record.id, "done", { usage: USAGE, words: "" });
   });
 }

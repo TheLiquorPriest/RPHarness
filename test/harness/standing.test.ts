@@ -5,8 +5,10 @@
 // the session, its inbox and the window are found. A stretch runs its definition's `run-start` and
 // `run-end` rules, as every run of an agent does. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
 import type { JobView, RuleFiring } from "../../src/contract";
-import { CHAT, request, type Stage, stage, textOf, USER } from "./support";
+import { CHAT, request, type Stage, stage, textOf, USER, WatchedSink } from "./support";
 
 let open: Stage | undefined;
 afterEach(async () => {
@@ -118,4 +120,121 @@ test("a job whose agent's definition stands is that session's stretch, caused by
   const began = s.trace.of("stretch_began");
   expect(began.map((record) => [record.run, record.event.stretch.key, record.event.stretch.cause])).toEqual([[started.id, "gm", { run: started.id, job: started.id }]]);
   expect(s.model.requests[0]!.messages.map((message) => textOf(message)).join("\n")).toContain("Fixture brief: count the boats.");
+});
+
+test("what a stretch that plays a character by the host's id starts, a piece of itself and a reader, is told the character's name, never the id; the host is still asked by the id", async () => {
+  const id = "kc-77";
+  const name = "Mara Venn";
+  const asked: string[] = [];
+  const LEAD = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [say]\n---\nFixture chief: you run the turn.\n";
+  const CHARACTER = "---\nname: character\ndescription: Fixture character.\nmodel: default\nstanding: true\ntools: [task, lore_read]\n---\nFixture character: you are {{plays}}.\n";
+  const READER = "---\nname: reader\ndescription: Fixture reader.\nmodel: default\ntools: []\n---\nFixture reader: you read for {{plays}}.\n";
+  const s = (open = await stage({
+    files: { ".agents/chief.md": LEAD, ".agents/character.md": CHARACTER, ".agents/reader.md": READER },
+    names: {
+      agent: () => ({}),
+      played: async (_scope, plays) => {
+        asked.push(plays);
+        return plays === name || plays === id ? { id, name } : undefined;
+      },
+    },
+    answers: [
+      { pieces: [{ call: "say", args: { to: `@character:${name}`, text: "Fixture words: think on the gate.", wait: true }, id: "s-1" }] },
+      { pieces: [{ call: "task", args: { pieces: [{ brief: "Fixture brief: weigh the gate." }] }, id: "t-1" }] },
+      { pieces: [{ text: "Fixture piece: the gate holds." }] },
+      { pieces: [{ call: "lore_read", args: { ids: ["e-1"], question: "Who keeps the gate?" }, id: "r-1" }] },
+      { pieces: [{ text: "Fixture reader: the wardens keep it." }] },
+      { pieces: [{ text: "Fixture ruling: the gate holds and the wardens keep it." }] },
+      { pieces: [{ text: "<reply>The gate holds.</reply>" }] },
+    ],
+  }));
+  const folder = join(s.dir, "host", "lore");
+  await mkdir(folder, { recursive: true });
+  await Bun.write(join(folder, "e-1.json"), JSON.stringify({ id: "e-1", source: "gate", title: "The gate wardens", keys: ["warden"], text: "Two wardens keep the gate." }));
+
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome).toMatchObject({ status: "released", reply: "The gate holds." });
+  expect(s.model.requests).toHaveLength(7);
+  const all = (index: number) => s.model.requests[index]!.messages.map((message) => textOf(message)).join("\n");
+  // The stretch, the piece of it and the reader answering for it: each told the name alone.
+  expect(all(1)).toContain(`Fixture character: you are ${name}.`);
+  expect(all(2)).toContain(`Fixture character: you are ${name}.`);
+  expect(all(4)).toContain(`Fixture reader: you read for ${name}.`);
+  for (const index of [1, 2, 4]) expect(all(index)).not.toContain(id);
+  // Each plays the id, as the host is asked by it.
+  const started = s.trace.of("agent_started").flatMap((record) => (record.agent !== undefined && record.agent.definition !== "chief" ? [[record.agent.definition, record.agent.plays]] : []));
+  expect(started).toEqual([
+    ["character", id],
+    ["character", id],
+    ["reader", id],
+  ]);
+  // The lead named the character as it wrote it; what the stretch starts reaches the host by the id.
+  expect(asked).toEqual([name, id]);
+});
+
+test("what a stretch is handed is part of its session's work: the next stretch holds it in place, once; an unchanged item is not laid again, a changed one is; a swipe takes it back, showing the turn again brings it back; a restart keeps it", async () => {
+  const NOTES = "Fixture notes: the old key fits the east door.";
+  const SCENE_ONE = "Fixture scene, first: rain on the roof.";
+  const SCENE_TWO = "Fixture scene, second: the rain has stopped.";
+  const PLACE = "chats/wren-hale/lighthouse/persistent-workspace/";
+  const LEAD = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [say]\n---\nFixture chief: you run the turn.\n";
+  const WARDEN = '---\nname: warden\ndescription: Fixture warden.\nmodel: default\nstanding: true\ntools: []\ngiven: ["first:file:persistent-workspace/notes.md", "file:persistent-workspace/scene.md"]\n---\nFixture warden: keep the door.\n';
+  // Each turn: the chief says its words to the warden and waits, the warden answers, the chief replies.
+  const turnOf = (n: string) => [
+    { pieces: [{ call: "say", args: { to: "@warden", text: `Fixture words ${n}.`, wait: true }, id: `s-${n}` }] },
+    { pieces: [{ text: `Fixture warden ${n}.` }] },
+    { pieces: [{ text: `<reply>Fixture reply ${n}.</reply>` }] },
+  ];
+  const s = (open = await stage({
+    files: { ".agents/chief.md": LEAD, ".agents/warden.md": WARDEN, [`${PLACE}notes.md`]: `${NOTES}\n`, [`${PLACE}scene.md`]: `${SCENE_ONE}\n` },
+    answers: ["1", "2", "3", "1b", "4", "5"].flatMap(turnOf),
+  }));
+  const play = async (turn: string, parent: string | null) => {
+    const req = request(turn, { lead: "chief", ...(parent !== null ? { parent } : {}) });
+    await s.host.givePrompt(req.scope, { messages: req.prompt }, parent);
+    expect((await s.harness.answer(req, new WatchedSink(s.clock), new AbortController().signal)).status).toBe("released");
+  };
+  // The warden's request of the nth turn played: its messages, the first its opening block.
+  const warden = (nth: number) => s.model.requests[nth * 3 + 1]!.messages.map((message) => textOf(message));
+  const count = (texts: readonly string[], words: string) => texts.join("\n").split(words).length - 1;
+  const at = (texts: readonly string[], words: string) => texts.join("\n").indexOf(words);
+  const holds = (texts: readonly string[], expected: Record<string, number>) => expect(Object.fromEntries(Object.keys(expected).map((words) => [words, count(texts, words)]))).toEqual(expected);
+
+  await play("t1", null);
+  await play("t2", "t1");
+  // The second stretch holds what the first was handed, in its place: before the words it took with them; once; and nothing of it in front of the work.
+  const second = warden(1);
+  holds(second, { [NOTES]: 1, [SCENE_ONE]: 1 });
+  expect(at(second, NOTES)).toBeLessThan(at(second, "Fixture words 1."));
+  expect(at(second, "Fixture words 1.")).toBeLessThan(at(second, "Fixture warden 1."));
+  expect(at(second, "Fixture warden 1.")).toBeLessThan(at(second, "Fixture words 2."));
+  expect(second[0]).not.toContain(NOTES);
+  expect(second[0]).not.toContain(SCENE_ONE);
+
+  // A changed item is laid again, as it stands, in the stretch it changed for; what was laid before stays where it was.
+  await Bun.write(join(s.dir, "files", PLACE, "scene.md"), `${SCENE_TWO}\n`);
+  await play("t3", "t2");
+  const third = warden(2);
+  holds(third, { [NOTES]: 1, [SCENE_ONE]: 1, [SCENE_TWO]: 1 });
+  expect(at(third, SCENE_TWO)).toBeGreaterThan(at(third, "Fixture warden 2."));
+
+  // A swipe of the first turn takes back what its stretches were handed: the session is new on that line, and is handed its items as they stand.
+  const first = { ...request("t1").scope };
+  await s.host.turnLeft(first);
+  await s.harness.turnLeft(first);
+  await play("t1b", null);
+  const swiped = warden(3);
+  holds(swiped, { [NOTES]: 1, [SCENE_ONE]: 0, [SCENE_TWO]: 1, "Fixture words 1.": 0, "Fixture words 2.": 0 });
+
+  // Shown again, the turn brings them back, each once, where they were.
+  await s.harness.turnShown(first);
+  await play("t4", "t3");
+  const shown = warden(4);
+  holds(shown, { [NOTES]: 1, [SCENE_ONE]: 1, [SCENE_TWO]: 1, "Fixture words 1.": 1, "Fixture words 1b.": 0 });
+
+  // After a restart, the same.
+  await s.restart(true);
+  await play("t5", "t4");
+  const after = warden(5);
+  holds(after, { [NOTES]: 1, [SCENE_ONE]: 1, [SCENE_TWO]: 1, "Fixture warden 4.": 1 });
+  expect(at(after, SCENE_ONE)).toBeLessThan(at(after, "Fixture warden 1."));
 });

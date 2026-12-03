@@ -30,6 +30,7 @@
 // found when they are said, as a start's are. Each stretch of a session's work is an agent the
 // team makes (`stretch`), standing where a lead stands; its `ask_author` says the question to
 // whoever woke it, and waits.
+import { createHash } from "node:crypto";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ToolResultMessage } from "@earendil-works/pi-ai";
 import type { AgentRef, AttachMoment, BodyFields, ConsentGrant, Effort, Environment, JsonValue, LimitHit, Log, ModelLimits, Scope, SentItem, ToolCtx } from "../contract";
@@ -47,14 +48,14 @@ import type { AgentModel, ModelSource, UserChoice } from "../model/source";
 import { answer, type Held, type HeldTool, type Words } from "../tools";
 import { worded } from "../tools/registry";
 import { keptReaches } from "../tools/files";
-import { TOOL_USE } from "../tools/search";
+import { reachableName, TOOL_USE } from "../tools/search";
 import { changedText, guidanceChange, guidanceChangedLine, type OpeningBlock, type OpeningMark, openingOf, ownFolderOf, pinsOf } from "../harness/opening";
 import { lines } from "../harness/means";
 import { attach, firstOff, type Given, type Hands, joined, type Wanted } from "./attachments";
 import { onConnection } from "../harness/means";
 import { briefPlaced, windowed, type Windows } from "../harness/window";
 import type { AskCall, ConsentArgument, DelegateCall, DropCall, ListenCall, MessageCall, SayCall, TaskCall, TaskPiece, TeamWork } from "./tools";
-import type { CauseHandle, Heard, MadeStretch, SayAnswer, SessionKey, Speaker, StandingApi, StretchInput, StretchWindows } from "../standing/api";
+import type { CauseHandle, HandedItems, Heard, MadeStretch, SayAnswer, SessionKey, Speaker, StandingApi, StretchInput, StretchWindows } from "../standing/api";
 import type { SharedWindows } from "../windows/api";
 import type { Hooks } from "../external/hooks";
 
@@ -212,9 +213,11 @@ export interface TeamDeps {
    * The count of agents started and the line of places the team shares with others (a run's own team
    * and each of its stretches' teams: `limits.turn.agents`, `limits.turn.agentsAtOnce`), and the
    * handles each session's stretches took in the run (`agent_drop` of a session drops each), which
-   * `stretch` adds to. None: the team counts and lines up its own.
+   * `stretch` adds to, and the name each character a stretch plays is told by, by the host's id its
+   * `plays` carries (`names`), which `stretch` adds to: what the stretch starts that plays the same is
+   * told the same name, and the host is asked by the id. None: the team counts and lines up its own.
    */
-  shared?: { started: { n: number }; places: PlaceLine; handles?: Map<SessionKey, string[]> };
+  shared?: { started: { n: number }; places: PlaceLine; handles?: Map<SessionKey, string[]>; names?: Map<string, string> };
   /** The standing session whose stretch the team's run works for (a stretch's team): its helpers' calls are that session's, so its own pieces of its own definition stay instances. None for a run's own team. */
   key?: SessionKey;
   /** The run's cause (`StandingApi.cause`): the words its agents say carry it, and a lead's or a job's first agent's `listen` waits on what it woke. None: they carry none. */
@@ -292,6 +295,8 @@ interface Made {
   start?: WorkInput;
   /** On a seat, a kept agent's hold. */
   anchor?: KeptLoop;
+  /** A stretch's: what it is handed, which its input lays before its inbox's words (`MadeStretch.handed`), and each item in it by name with its text's hash. */
+  handed?: { text: string; items: HandedItems };
 }
 
 /** Who an agent is made for: the agent whose call starts it, and the call its work hangs under; neither for a job the user started. */
@@ -316,7 +321,7 @@ interface Origin {
   /** Told the opening block it is made with, once made: a talk's agent's, which its thread compares with the one of its next message. */
   opening?(block: OpeningBlock): void;
   /** A standing session's stretch (`Team.stretch`): its key, the name of whom it plays (its body's `{{plays}}`), whether it is the session's first, what it goes on from, and its window as its start kept it. No brief, so no frame. */
-  standing?: { key: SessionKey; name?: string; first: boolean; since?: string; sinceAt?: number; window: StretchInput["window"] };
+  standing?: { key: SessionKey; name?: string; first: boolean; since?: string; sinceAt?: number; window: StretchInput["window"]; held?: HandedItems };
 }
 
 /** A start as the team makes it: a `delegate` call, or a piece of a `task` call with what every piece is told and the notes file they share, or a reader's, with the texts it is handed as they are. */
@@ -438,6 +443,11 @@ function template(part: PromptPart | undefined): TemplatePart | undefined {
 export function fieldsOf(ref: AgentRef): Fields {
   const fields: BodyFields = { agent: ref.id, definition: ref.definition, ...(ref.plays !== undefined ? { plays: ref.plays } : {}) };
   return { ...fields };
+}
+
+/** An item's text as a record keeps it to know it again: its sha-256, in hex. */
+function textHash(text: string): string {
+  return createHash("sha256").update(text).digest("hex");
 }
 
 /** What a sub-agent stopped short had done by then, for its line: its model calls, its tool calls that finished, and what it last wrote, where it wrote anything. */
@@ -969,8 +979,9 @@ export class Team implements TeamWork {
     // A stretch's agent is its session (`key`); every agent carries its definition's lane and tier.
     const ref: AgentRef = { id: origin.id ?? `${definition.name}-${number}`, definition: definition.name, ...(origin.agent !== undefined ? { parent: origin.agent } : {}), ...(d.job !== undefined ? { job: d.job } : {}), ...(call.plays !== undefined ? { plays: call.plays } : {}), ...(stand !== undefined ? { key: stand.key } : {}), ...laneOf(definition) };
     this.#definitions.set(ref.id, definition.name);
-    // A stretch's body names whom it plays by name; its ref, by the host's id.
-    const fields: Fields = stand?.name !== undefined ? { ...fieldsOf(ref), plays: stand.name } : fieldsOf(ref);
+    // A stretch's body names whom it plays by name; its ref, by the host's id. What a stretch starts that plays the same (a piece of it, a reader for it) is told the same name.
+    if (stand?.name !== undefined && call.plays !== undefined) d.shared?.names?.set(call.plays, stand.name);
+    const fields = this.#fields(ref, stand?.name);
     // The moment its items are for: a stretch's, with whether it is its session's first and what it goes on from.
     const moment: AttachMoment = stand === undefined ? momentOf(call) : { ...momentOf(call), stretch: { key: stand.key, first: stand.first, ...(stand.since !== undefined ? { since: stand.since } : {}), ...(stand.sinceAt !== undefined ? { sinceAt: stand.sinceAt } : {}) } };
     // Its tools as its definition words them, its block and its brief's frame as well (`Guidance.as`).
@@ -981,8 +992,8 @@ export class Team implements TeamWork {
     if (held.missing.length > 0) d.unregistered(definition.name, held.missing);
     // Its opening block, made as every agent's is (§5.2), by the one builder, naming its own folder where its host gives it one.
     const ownFolder = await ownFolderOf(d.env.files, d.trace.scope, ref, tools);
-    // A stretch's opening is made at each stretch, what its definition's `opening:` names found for it now, as its `given:` is.
-    const opened = stand === undefined || definition.opening.length === 0 ? undefined : await this.#opened(definition, ref, moment, own);
+    // What its definition's `opening:` names, found for it now, as its `given:` is, and laid in its opening block: every agent's, whether it stands or not (a stretch's at each stretch). A fork holds them already, in the block its caller's window holds.
+    const opened = definition.opening.length === 0 ? undefined : await this.#opened(definition, ref, moment, own);
     const block = await openingOf({ guidance: d.guidance, agent: definition.name, definition, tools, isTool: (name) => d.hold([name]).tools.length > 0, skills: d.skills(definition.name), fields, log: d.env.log, ...(ownFolder !== undefined ? { own: ownFolder } : {}), ...(opened !== undefined ? { items: { given: opened, layout: own.given } } : {}) });
     origin.opening?.(block);
     const instructions = block.text;
@@ -992,9 +1003,12 @@ export class Team implements TeamWork {
     // A name of the caller's own window (`call:<id>`, `briefing:<section>`, …) is handed over as the caller's window holds it.
     const callers = origin.agent === undefined ? undefined : d.windows?.of({ id: origin.agent });
     const given = await attach({ env: d.env, scope: d.trace.scope, lines: own.lines, most: d.perCall(), moment, ...(slice !== undefined ? { slice } : {}), ...this.#draft(), ...this.#sharedText(), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(origin.hands !== undefined ? { hands: origin.hands } : {}) }, ref, wanted.list);
+    // A stretch is handed what its session's work on its line does not hold already with the same text: an item it holds as it stands now is not laid again; one whose text changed is laid as it stands.
+    const fresh = stand === undefined ? undefined : given.blocks.map((block) => ({ block, hash: textHash(block.text) })).filter(({ block, hash }) => stand.held?.[block.name] !== hash);
+    const blocks = fresh?.map(({ block }) => block) ?? given.blocks;
     // After them, the texts a tool hands a reader as they are.
     const sources = (call.sources ?? []).map(({ name, text }) => ({ name, text }));
-    const attachments = [...given.blocks.map((block) => ({ name: block.name, text: block.text })), ...sources];
+    const attachments = [...blocks.map((block) => ({ name: block.name, text: block.text })), ...sources];
     // What its requests' parts find in them by name: what it is handed now, and what it is given again as it is continued.
     const found: NamedText[] = [...attachments];
     // A job the user started has nobody above its agent: its brief has a frame of its own. Without the frame, what every piece is told, the brief and what it is given go as they are, one after another.
@@ -1009,10 +1023,12 @@ export class Team implements TeamWork {
     const questions = d.questions?.();
     const session = origin.session ?? d.ids();
     // Its brief and what it was given go with each of its requests from pi's request hook, after its opening block (§10.2).
+    // A stretch's are no message of its own before its work: what it is handed is laid in its input, with its inbox's words, and so is its work, which the stretches after it on its line are laid.
     const briefMessage = placed(userMessage(joined([brief]), d.trace.clock.now()), "brief");
+    const inBrief = brief !== "" && stand === undefined;
     // Its window, over its brief and each item given in it; a job's, which goes on in its own session, as that session's file kept it.
     // A stretch's, opened through the session's own windows, restored from what its start kept.
-    const placedBrief = brief === "" ? { homes: [], things: [] } : briefPlaced(briefMessage, found);
+    const placedBrief = inBrief ? briefPlaced(briefMessage, found) : { homes: [], things: [] };
     const ratio = d.terms(definition.name).charsPerToken;
     const agentWindow = stand !== undefined && d.stretchWindows !== undefined ? await d.stretchWindows.open(ref, { session, placed: placedBrief, ratio, ...(stand.window.kept !== undefined ? { kept: stand.window.kept } : {}), keep: stand.window.keep }) : await d.windows?.open(ref, { session, placed: placedBrief, ratio, again: origin.session !== undefined });
     const options: RunnerOptions = {
@@ -1026,8 +1042,10 @@ export class Team implements TeamWork {
       ...(model.asked !== undefined ? { effortSet: model.asked } : {}),
       terms: d.terms(definition.name),
       ...(instructions !== "" ? { instructions } : {}),
-      context: brief === "" ? [] : [briefMessage],
+      context: inBrief ? [briefMessage] : [],
       tools,
+      // A tool it does not hold, but reaches through `tool_use`, is answered so when it calls it by name.
+      reachable: reachableName(tools, definition.outOfReach, (name) => d.hold([name]).tools[0]),
       texts: await d.texts(definition.name),
       limits,
       turn: d.budget(),
@@ -1077,14 +1095,23 @@ export class Team implements TeamWork {
     const again = new Map<string, string | undefined>(wanted.named.map((name) => [name, given.blocks.find((block) => block.name === name)?.text]));
     // What its caller's answer ends with: a purpose its definition does not have, then each name nobody could give, then each its caller could not hand on.
     const unknown = wanted.unknown && call.for !== undefined ? [loaded.words("no_purpose", { ...fields, ...purposeFields(definition, call.for) })] : [];
-    const reports = [...unknown.filter((line): line is string => line !== undefined), ...this.#lost(given, fields, loaded)];
+    const reports = [...unknown.filter((line): line is string => line !== undefined), ...(opened !== undefined ? this.#lost(opened, fields, loaded) : []), ...this.#lost(given, fields, loaded)];
     // Its start record names only what it was handed, each with its size and who chose it.
     // A text handed as it is was chosen by the caller's call, as an item it names is.
     const chosen: Wanted[] = [...wanted.list, ...sources.map((source): Wanted => ({ ref: source.name, from: "delegate" }))];
-    return { ref, runner, given: attachments.map((block) => block.name), missing: given.missing, reports, sent: sentOf(attachments, chosen, options.terms.charsPerToken), found, limits: model.limits, again, session, model: model.model, ...(limits?.messages !== undefined ? { most: limits.messages } : {}), ...(anchor !== undefined ? { anchor } : {}) };
+    // Its opening block's items first, as a lead's start record names them.
+    const openedSent: SentItem[] = (opened?.blocks ?? []).map((block) => ({ name: block.name, tokens: tokensOf(block.text, options.terms.charsPerToken), from: "opening" }));
+    const handed = fresh !== undefined ? { handed: { text: brief, items: Object.fromEntries(fresh.map(({ block, hash }) => [block.name, hash])) } } : {};
+    return { ref, runner, given: attachments.map((block) => block.name), missing: given.missing, reports, sent: [...openedSent, ...sentOf(attachments, chosen, options.terms.charsPerToken)], found, limits: model.limits, again, session, model: model.model, ...(limits?.messages !== undefined ? { most: limits.messages } : {}), ...(anchor !== undefined ? { anchor } : {}), ...handed };
   }
 
-  /** What a stretch's definition's `opening:` names, found for the stretch's moment, each under its name as the definition writes it, so that its opening block finds it. */
+  /** An agent's fields as it and its caller are told them: whom it plays by the name a stretch of the run that plays the same was told (`name`, a stretch's own), never by the host's id its ref keeps. */
+  #fields(ref: AgentRef, name?: string): Fields {
+    const plays = name ?? (ref.plays !== undefined ? this.#d.shared?.names?.get(ref.plays) : undefined);
+    return plays !== undefined ? { ...fieldsOf(ref), plays } : fieldsOf(ref);
+  }
+
+  /** What a definition's `opening:` names, found for the agent's moment (a stretch's, or its call's), each under its name as the definition writes it, so that its opening block finds it. */
   async #opened(definition: AgentDefinition, ref: AgentRef, moment: AttachMoment, own: Loaded): Promise<Given> {
     const d = this.#d;
     const slice = d.slice?.bind(d);
@@ -1169,7 +1196,7 @@ export class Team implements TeamWork {
     this.#definitions.set(ref.id, definition.name);
     // Its count of messages after its first answer is its definition's as the user's settings have it, as an instance's is.
     const limits = d.limits(definition);
-    const fields = fieldsOf(ref);
+    const fields = this.#fields(ref);
     // It holds everything its caller held; what the piece attaches is handed beside its brief.
     const wanted: Wanted[] = start.attach.map((name) => ({ ref: name, from: "delegate" as const }));
     const slice = d.slice?.bind(d);
@@ -1362,7 +1389,7 @@ export class Team implements TeamWork {
     const cut = shown.split("\n");
     // The line the rest begins on: the one after the last shown, or the first where only a part of it is shown.
     const next = whole[cut.length - 1]?.trimEnd() === cut.at(-1) ? cut.length + 1 : cut.length;
-    const fields = fieldsOf(ref);
+    const fields = this.#fields(ref);
     const used = outcome.usage;
     const line = loaded.words("receipt", { ...fields, calls: used.calls, sent: used.input, written: used.output, file: kept, from: 1, to: whole.length, tokens: tokensOf(text, ratio), shown: tokensOf(shown, ratio), next });
     return { ...result, content: [{ type: "text", text: joined([loaded.words("answered", fields) ?? "", line ?? "", shown]) }], kept };
@@ -1437,7 +1464,7 @@ export class Team implements TeamWork {
   async stretch(input: StretchInput): Promise<MadeStretch | LoopToolResult> {
     const d = this.#d;
     const call: Start = { agent: input.definition, brief: "", attach: [], ...(input.purpose !== undefined ? { for: input.purpose } : {}), ...(input.leave !== undefined ? { leave: input.leave } : {}), ...(input.plays !== undefined ? { plays: input.plays.id } : {}) };
-    const standing = { key: input.key, ...(input.plays !== undefined ? { name: input.plays.name } : {}), first: input.stretch.first, ...(input.stretch.since !== undefined ? { since: input.stretch.since } : {}), ...(input.stretch.sinceAt !== undefined ? { sinceAt: input.stretch.sinceAt } : {}), window: input.window };
+    const standing = { key: input.key, ...(input.plays !== undefined ? { name: input.plays.name } : {}), first: input.stretch.first, ...(input.stretch.since !== undefined ? { since: input.stretch.since } : {}), ...(input.stretch.sinceAt !== undefined ? { sinceAt: input.stretch.sinceAt } : {}), window: input.window, ...(input.held !== undefined ? { held: input.held } : {}) };
     const made = await this.#make(call, { session: input.session, id: input.handle, operation: "stretch", loop: input.loop, ...(input.parent !== undefined ? { parent: input.parent } : {}), ...(input.purpose !== undefined ? { purpose: input.purpose } : {}), standing }, await this.#load());
     if (!("runner" in made)) return made;
     this.#stretches.set(made.ref.id, { key: input.key, ...(input.woke !== undefined ? { woke: input.woke } : {}) });
@@ -1449,7 +1476,7 @@ export class Team implements TeamWork {
     }
     d.gauge?.(made.ref, made.limits);
     d.session?.(made.ref, "standing", input.parent);
-    return { ref: made.ref, runner: made.runner, given: made.given, missing: made.missing, sent: made.sent };
+    return { ref: made.ref, runner: made.runner, given: made.given, missing: made.missing, sent: made.sent, handed: made.handed?.text ?? "", items: made.handed?.items ?? {} };
   }
 
   /**
@@ -2043,7 +2070,7 @@ export class Team implements TeamWork {
   /** How a stretch of a sub-agent's work came back: its answer, or its question, or why it ended without one; then `reports`, each line a call's answer ends with (a purpose its definition does not have, each attachment nobody could give). */
   #result(ref: AgentRef, outcome: AgentOutcome, reports: readonly string[], loaded: Loaded): LoopToolResult {
     const { words } = loaded;
-    const fields = fieldsOf(ref);
+    const fields = this.#fields(ref);
     const extra = { details: { agent: ref.id, status: outcome.status }, ...(reports.length > 0 ? { reports: [...reports] } : {}) };
     switch (outcome.status) {
       case "asked": {

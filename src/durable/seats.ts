@@ -181,6 +181,15 @@ export class Seats {
     };
   }
 
+  /** Closes the root session's seat where it is open and nothing holds it (a look that opened it is done): the next hold opens the database again. Resolves once it is closed. */
+  async letGo(owner: SeatOwner): Promise<void> {
+    const file = this.#files.get(ownerKey(owner));
+    if (file === undefined) return;
+    const open = OPEN.get(file);
+    if (open !== undefined && open.holds === 0) this.#drop(file, open);
+    await CLOSING.get(file);
+  }
+
   /** Lets a seat go and closes it: the next hold of its file opens the database again, once this close is done. */
   #drop(file: string, open: Open): void {
     if (OPEN.get(file) !== open) return;

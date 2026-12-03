@@ -5,11 +5,13 @@
 // never touches them: the session's index (its stretches in the order they began, its inbox in the
 // order given, and the items no stretch took), each stretch's record (`rph.stretch`: the turn it is
 // recorded under, what caused it, the stretch whose end it starts from, those laid after that start
-// by their own work, the items it took, its status and end, and its first and last entry), each inbox
+// by their own work, the items it took, the items it was handed in its input (each by name with its
+// text's hash, so a later stretch whose work holds them is not handed them again), its status and
+// end, and its first and last entry), each inbox
 // item (`rph.inbox`, with the stretch that took it), and each stretch's window as it left it
 // (`rph.stretch-window`, the `KeptWindow` whole, as JSON, whatever fields it holds). Every write is
 // one commit, so a kill in the middle of one leaves the record as it stood before it or after it.
-// Nothing is deleted or rewritten but a stretch's record as it ends.
+// Nothing is deleted or rewritten but a stretch's record as it ends, and as it is handed its items.
 //
 // A stretch begins by the line rule: of the session's ended stretches, those whose turn stands on the
 // line of the stretch's turn (asked once of the host), in the line's order and then as they began.
@@ -32,7 +34,7 @@ import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context"
 import { defineDocFamily, type Conversation, type ConversationId, type EntryRecord, type JsonObject } from "@earendil-works/pi-durable";
 import type { DurablePort, JsonValue, Log, Scope } from "../contract";
 import type { KeptWindow } from "../loop/window";
-import type { BegunStretch, InboxItem, LineOf, SessionKey, SessionRecord, SessionRecords, StretchEnd, StretchRecord, StretchStatus } from "../standing/api";
+import type { BegunStretch, HandedItems, InboxItem, LineOf, SessionKey, SessionRecord, SessionRecords, StretchEnd, StretchRecord, StretchStatus } from "../standing/api";
 import { itemsOf, type Seat } from "./seat";
 import type { HeldSeat, SeatOwner, SeatSettings, Seats } from "./seats";
 import type { Message } from "@earendil-works/pi-ai";
@@ -85,9 +87,10 @@ const WINDOW = defineDocFamily<JsonObject, null>({
 /**
  * A stretch as its document keeps it: its entries are those of the conversation after `from`, to
  * `last` once it ended; `opening`, how many of the items it took it took at its start (those after
- * were taken at work: urgent words at a request, or by `listen`).
+ * were taken at work: urgent words at a request, or by `listen`); `handed`, the items laid in its
+ * input, by name with each text's hash (absent in a record written before it was kept: none).
  */
-type StoredStretch = StretchRecord & { from: number; last?: number; opening?: number };
+type StoredStretch = StretchRecord & { from: number; last?: number; opening?: number; handed?: HandedItems };
 
 /** An inbox item as its document keeps it, with the stretch that took it. */
 type StoredItem = InboxItem & { taken?: { stretch: string; at: number } };
@@ -343,6 +346,7 @@ class StandingRecord implements SessionRecord {
         ...(window !== undefined ? { window } : {}),
         ...(base !== undefined ? { since: base.turn, sinceAt: base.began } : {}),
         first: base === undefined && replayed.length === 0,
+        held: heldOf(base, replayed, byId),
       };
     } catch (error) {
       // A stretch recorded that cannot begin ends failed, its taken items kept with it, so nothing stays at work that is not.
@@ -378,6 +382,20 @@ class StandingRecord implements SessionRecord {
         this.#log.warn("A standing session's window could not be kept now; its stretch's end keeps it.", { session: this.session, stretch, error: error instanceof Error ? error.message : String(error) });
       }
     });
+  }
+
+  async letGo(): Promise<void> {
+    await this.#seats.letGo(this.#owner);
+  }
+
+  async handed(stretch: string, items: HandedItems): Promise<void> {
+    if (Object.keys(items).length === 0) return;
+    await this.#onSeat(stretch, (seat) =>
+      seat.harness.commit(async (tx) => {
+        const doc = await tx.doc(STRETCH, stretch, {});
+        doc.handed = { ...(this.#stretch(stretch, doc).handed ?? {}), ...items };
+      }, context),
+    );
   }
 
   async end(stretch: string, status: StretchStatus, end: StretchEnd): Promise<void> {
@@ -573,6 +591,8 @@ function whyNotStretch(id: string, value: Readonly<{ [key: string]: JsonValue }>
   if (typeof value["from"] !== "number") return "names no entry its work begins after";
   if (value["last"] !== undefined && typeof value["last"] !== "number") return "names a last entry that is not one";
   if (value["opening"] !== undefined && typeof value["opening"] !== "number") return "says how many items it took at its start in a form that is not a count";
+  const handed = value["handed"];
+  if (handed !== undefined && (!isObject(handed) || !Object.values(handed).every((hash) => typeof hash === "string"))) return "names what it was handed in a form that is not each item's name with its text's hash";
   return undefined;
 }
 
@@ -590,7 +610,7 @@ function whyNotItem(id: string, value: Readonly<{ [key: string]: JsonValue }> | 
 }
 
 function stretchRecord(stored: StoredStretch): StretchRecord {
-  const { from: _from, last: _last, opening: _opening, ...record } = stored;
+  const { from: _from, last: _last, opening: _opening, handed: _handed, ...record } = stored;
   return record;
 }
 
@@ -633,6 +653,28 @@ function coverOf(stretch: StoredStretch, byId: ReadonlyMap<string, StoredStretch
     at = byId.get(at.base);
   }
   return undefined;
+}
+
+/**
+ * The items the work a new stretch is laid holds, by name with the hash of the text it holds: those
+ * handed to each stretch of its start's work (back to the first: its base's, those it laid after its
+ * start, its own), then to each stretch laid after the start, the later over the earlier; as the work
+ * itself is laid (`Work`).
+ */
+function heldOf(base: StoredStretch | undefined, replayed: readonly StoredStretch[], byId: ReadonlyMap<string, StoredStretch>): HandedItems {
+  const chain: StoredStretch[] = [];
+  const seen = new Set<string>();
+  for (let at = base; at !== undefined && !seen.has(at.id); at = at.base !== undefined ? byId.get(at.base) : undefined) {
+    seen.add(at.id);
+    chain.push(at);
+  }
+  const held: HandedItems = {};
+  for (const stretch of chain.reverse()) {
+    for (const id of stretch.replayed) Object.assign(held, byId.get(id)?.handed);
+    Object.assign(held, stretch.handed);
+  }
+  for (const stretch of replayed) Object.assign(held, stretch.handed);
+  return held;
 }
 
 /** A stretch's work as items of the conversation: as it stood at its last entry, or its own work alone. */

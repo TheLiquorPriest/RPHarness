@@ -33,6 +33,7 @@ export function runnerTexts(words: Words, goOn: TemplatePart | undefined, broke:
     continueAfterRule: (fields) => joined([goOn?.render(fields).text ?? ""]),
     continueAfterBreak: (fields) => joined([broke?.render(fields).text ?? ""]),
     notFound: (fields) => words("not_held", fields),
+    notHeldReachable: (fields) => words("not_held_reachable", fields),
     invalid: (fields) => words("invalid", invalidFields(fields, schemaShown)),
     cutShort: (fields) => words("cut_short", fields),
     failed: (fields) => words("failed", fields),

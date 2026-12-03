@@ -62,6 +62,8 @@ export interface RunnerTexts {
   continueAfterBreak?(fields: { shown: string } & Partial<ChannelMarks>): string;
   /** The answer to a call of a tool the agent does not hold. */
   notFound?(fields: { tool: string }): string | undefined;
+  /** The answer to a call of a tool the agent does not hold but can reach: not in its own list, and called through `tool_use` by that name (`RunnerOptions.reachable`). */
+  notHeldReachable?(fields: { tool: string }): string | undefined;
   /**
    * The answer to a call whose arguments do not fit what its tool takes: what was sent, and the
    * tool's parameters, both as JSON, and each argument that did not fit and why, as pi's check found
@@ -120,6 +122,8 @@ export interface RunnerOptions {
    */
   context?: AgentMessage[];
   tools?: LoopTool[];
+  /** Whether a tool it does not hold is within its reach through `tool_use`, by its name: a call of it by name is answered so. None: no name is. */
+  reachable?(name: string): boolean;
   /** The size of its fixed list as declared, in tokens, and the user's `tools.fixedTokens`, which its start record says (a lead's). */
   listSize?: { tokens: number; most: number };
   texts: RunnerTexts;
@@ -1299,7 +1303,7 @@ export class AgentRunner {
     const texts = this.#o.texts;
     const tool = this.#tools.get(toolName);
     let line: string | undefined;
-    if (tool === undefined) line = texts.notFound?.({ tool: toolName });
+    if (tool === undefined) line = this.#o.reachable?.(toolName) === true ? (texts.notHeldReachable?.({ tool: toolName }) ?? texts.notFound?.({ tool: toolName })) : texts.notFound?.({ tool: toolName });
     else if (stint.last?.stopReason === "length") line = texts.cutShort?.({ tool: toolName });
     else {
       const part = stint.last?.content.find((piece) => piece.type === "toolCall" && piece.id === callId);

@@ -1,6 +1,6 @@
 // RPH's own tools (§6), each described by its file in `.tools/`: made for a turn's agents, and made
 // for a page that lists what an agent holds (its stack on the Files page), where none of them runs.
-import { AGENT_TOOLS, agentDrop, agentMessage, askAuthor, delegate, task, type TeamWork } from "../agents";
+import { AGENT_TOOLS, agentDrop, agentMessage, askAuthor, delegate, listenTool, sayTool, task, type TeamWork } from "../agents";
 import type { Environment, Log, ToolsPort } from "../contract";
 import type { Guidance } from "../files/api";
 import { JOB_START, jobStart, type JobsWork } from "../jobs/tool";
@@ -12,11 +12,13 @@ import type { BaseToolsDeps } from "../tools/base/deps";
 import { SEARCH_TOOLS, searchTools, type ToolReach } from "../tools/search";
 import type { GuidesGiven } from "../tools/search/tools";
 import { WINDOW, windowTool } from "../tools/window";
+import { WINDOW_WRITE, windowWriteTool } from "../tools/window-write";
+import type { SharedWindows } from "../windows/api";
 import type { Settings } from "./settings";
 import type { Windows } from "./window";
 
-/** RPH's own tools a turn's agents may hold: the sub-agents', the base tools, tool search, `job_start`, the job tools behind the search, the prompt map's and the window among them. */
-export const OWN_TOOLS = ["file_read", "file_find", "file_write", "todo", "write_reply", "reply_edit", "reply_release", ...AGENT_TOOLS, ...BASE_TOOLS, ...SEARCH_TOOLS, JOB_START, ...JOB_SEARCHED, ...PROMPT_TOOLS, WINDOW] as const;
+/** RPH's own tools a turn's agents may hold: the sub-agents' and the standing sessions', the base tools, tool search, `job_start`, the job tools behind the search, the prompt map's, the window and `window_write` among them. */
+export const OWN_TOOLS = ["file_read", "file_find", "file_write", "todo", "write_reply", "reply_edit", "reply_release", ...AGENT_TOOLS, ...BASE_TOOLS, ...SEARCH_TOOLS, JOB_START, ...JOB_SEARCHED, ...PROMPT_TOOLS, WINDOW, WINDOW_WRITE] as const;
 
 /**
  * Of the tools an agent's definition lists that its run does not hold, those no registration knows
@@ -76,6 +78,8 @@ export interface OwnToolsDeps {
   guidesGiven?: GuidesGiven;
   /** Each agent's window this run, which the window tool changes; none: the tool finds none. */
   windows?: Windows;
+  /** The run's shared windows, which `window` opens and makes and `window_write` writes; none: there are none here. */
+  shared?: SharedWindows;
   /** Whether the turn's lead keeps an activated lore entry whole in its window (series 1.2's plan, its section 6.2): `prompt` gives one it let go as its line. None: every entry is given whole. */
   loreKept?: (id: string) => boolean | undefined;
   /** The chat's earlier sessions a database keeps (build 2), which `archive_search` searches with the files; none: every session is its file. */
@@ -106,6 +110,8 @@ export function ownTools(d: OwnToolsDeps): OwnTool[] {
     askAuthor(d.team, texts.get("ask_author")),
     agentMessage(d.team, texts.get("agent_message")),
     agentDrop(d.team, texts.get("agent_drop")),
+    sayTool(d.team, texts.get("say")),
+    listenTool(d.team, texts.get("listen")),
     jobStart(d.jobs, texts.get(JOB_START), settings.jobs.perRun, d.team),
     ...jobTools(d.jobs, texts, settings.perCall),
     ...baseTools({ env, guidance, texts, skills: (definition) => settings.agents[definition]?.skills, ids: () => d.ids(), gapHits: settings.gapHits, perCall: settings.perCall, sizes, ...(env.web !== undefined ? { web: env.web } : {}), ...(d.keepLore !== undefined ? { keepLore: d.keepLore } : {}), ...(d.keptSessions !== undefined ? { keptSessions: d.keptSessions } : {}), ...(d.skillsGiven !== undefined ? { skillsGiven: d.skillsGiven } : {}), ...(d.workflows !== undefined ? { workflows: d.workflows } : {}) }),
@@ -127,7 +133,9 @@ export function ownTools(d: OwnToolsDeps): OwnTool[] {
       words: async () => (d.windows === undefined ? () => undefined : (await d.windows.words()).lines),
       text: texts.get(WINDOW),
       weights: () => ({ cached: settings.cachedWeight, write: settings.cacheWriteWeight }),
+      ...(d.shared !== undefined ? { shared: d.shared } : {}),
     }),
+    windowWriteTool({ ...(d.shared !== undefined ? { shared: d.shared } : {}), words: async () => (d.windows === undefined ? () => undefined : (await d.windows.words()).lines), text: texts.get(WINDOW_WRITE) }),
   ];
 }
 

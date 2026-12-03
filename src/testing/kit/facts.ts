@@ -24,6 +24,8 @@ export const BASE_TOOL_NAMES = [
   "agent_drop",
   "task",
   "ask_author",
+  "say",
+  "listen",
   "prompt_map_write",
   "write_reply",
   "reply_edit",
@@ -40,6 +42,7 @@ export const BASE_TOOL_NAMES = [
   "suggest",
   "todo",
   "window",
+  "window_write",
   "tool_search",
   "tool_use",
 ];

@@ -17,6 +17,7 @@
 // every session those woke, has ended and no waking words of it wait.
 import type { AgentRef, ChatPort, JsonValue, Log, NamesPort, RunOutcome, Scope, SessionAtWork, StandingView, StorePort, StretchView, TraceEvent } from "../contract";
 import type { WindowLife } from "../windows/api";
+import { chatSegment, keySegment } from "../keys";
 import type { Guidance } from "../files/api";
 import type { Holds } from "../jobs/hold";
 import { emptyUsage } from "../loop/budget";
@@ -673,6 +674,8 @@ export class Standing implements StandingApi {
     for (const id of [...session.waking.keys()]) if (!onLine.has(id)) this.#unwake(session, id);
     if (!items.some((item) => item.wake)) return;
     const scope: Scope & { turn: string } = { user: chat.user, chat: chat.chat, session: record.session, turn };
+    // The host is asked with no turn where the stretch's is before any turn: the chat has played none.
+    const asked: Scope = turn === BEFORE_ANY ? { user: chat.user, chat: chat.chat, session: record.session } : scope;
     let cause: CauseState;
     let owner: OwnerRun | undefined;
     if ("cause" in pick) cause = pick.cause;
@@ -701,7 +704,7 @@ export class Standing implements StandingApi {
       if (chat.places !== undefined) stretch.place = await chat.places.take(run.signal, () => undefined);
       const nth = (cause.nth.get(session.key) ?? 0) + 1;
       cause.nth.set(session.key, nth);
-      const plays = session.plays ?? (await this.#plays(chat, scope, session));
+      const plays = session.plays ?? (await this.#plays(chat, asked, session));
       const purposed = items.findLast((item) => item.wake && item.purpose !== undefined);
       // The earliest of the items it begins with that wakes: who it answers a question to.
       const waker = items.find((item) => item.wake);
@@ -742,7 +745,7 @@ export class Standing implements StandingApi {
       const usage = emptyUsage();
       if (stretch.stopped) status = "stopped";
       else {
-        const input = inboxText(await this.#inboxPart(scope), items.map((item) => entryOf(item, this.#waited(chat, item.id))));
+        const input = inboxText(await this.#inboxPart(asked), items.map((item) => entryOf(item, this.#waited(chat, item.id))));
         stretch.work = made.runner.start({ message: input }, { given: made.given, sent: made.sent, ...(purposed?.purpose !== undefined ? { for: purposed.purpose } : {}) });
         const done = await stretch.work.done;
         status = stretch.stopped ? "stopped" : done.status;
@@ -949,7 +952,8 @@ export class Standing implements StandingApi {
     if (this.#d.records === undefined) return [];
     const state = this.#chat(user, chat);
     const known = await this.#keys(user, chat);
-    const line = this.#lineOf(state, "", undefined);
+    // The chat's line at its head, asked in its newest scene's session: a host keeps its chat's turns by the sessions it was asked them in.
+    const line = this.#lineOf(state, (await this.#d.head(user, chat)).session, undefined);
     const out: StandingView[] = [];
     for (const [key, about] of Object.entries(known)) {
       const live = state.sessions.has(key);
@@ -1155,6 +1159,11 @@ export class Standing implements StandingApi {
     return keysOf(await this.#d.store.get({ user }, chatKeys(chat)));
   }
 
+  /** Each turn's place on the line of `scope.turn` (the chat's head where none), as a stretch reads it: what the chat's shared windows are read by, so a window and a session follow one line. */
+  line(scope: Scope): LineOf {
+    return this.#lineOf(this.#chat(scope.user, scope.chat), scope.session, scope.turn);
+  }
+
   /** Each turn's place on the line of `turn` (the chat's head where none), from the host where it says; else every turn stands, in the order first met. Words said before any turn stand on every line, before all. */
   #lineOf(chat: ChatState, session: string, turn: string | undefined): LineOf {
     const port = this.#d.chat.line;
@@ -1201,12 +1210,13 @@ function chatKey(user: string, chat: string): string {
   return JSON.stringify([user, chat]);
 }
 
+/** The store key of a chat's standing keys: the chat's id and a session's key are written as key segments (`src/keys.ts`), whatever they hold. */
 function chatKeys(chat: string): string {
-  return `standing/${chat}/keys`;
+  return `standing/${chatSegment(chat)}/keys`;
 }
 
 function leadInbox(chat: string, key: SessionKey): string {
-  return `standing/${chat}/${key}/inbox`;
+  return `standing/${chatSegment(chat)}/${keySegment(key)}/inbox`;
 }
 
 function keysOf(value: JsonValue | undefined): Record<string, { definition: string; plays?: string }> {

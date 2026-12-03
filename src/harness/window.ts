@@ -9,8 +9,9 @@
 // in the turn's `cache/window/` (the session's for a run with no turn), a file for each agent's
 // session, so a run that goes on after a restart, or with a turn's run that ended unfinished, puts the
 // same changes in place again; a turn's lead's also a copy at each point of its work, for a run that
-// goes back to one. Every word is a file's: the lines of `.prompts/window.md` and the layout of
-// `.prompts/window-kept.md`.
+// goes back to one. A standing session's stretch keeps its window in its session's record instead, and
+// starts from what that kept. Every word is a file's: the lines of `.prompts/window.md`, the layout of
+// `.prompts/window-kept.md`, and what others changed in a shared window, `.prompts/window-changed.md`.
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AgentRef, ContextBlock, FilesPort, JsonObject, Log, Places, RunScope } from "../contract";
 import type { Guidance } from "../files/api";
@@ -18,6 +19,7 @@ import type { DescribeMessage, RunTrace } from "../loop";
 import { type KeptWindow, type PlacedHome, type PlacedThing, textOf, Window, type WindowWords } from "../loop/window";
 import type { TurnPrompt } from "../prompt/prompt";
 import type { Words } from "../tools/kit";
+import type { SharedWindows } from "../windows/api";
 import { lines, template } from "./means";
 import type { NamedText } from "./parts";
 import { placed, placedAs } from "./requests";
@@ -30,6 +32,9 @@ const LINES_PART = "window";
 
 /** How kept things are laid out (`.prompts/window-kept.md`). */
 const KEPT_PART = "window-kept";
+
+/** What others changed in a shared window an agent holds open (`.prompts/window-changed.md`). */
+const CHANGED_PART = "window-changed";
 
 /**
  * An activated lore entry, as the lead may read it: what finds it in the prompt (`carried`, its
@@ -210,6 +215,8 @@ export interface WindowsDeps {
   /** Each write of a kept file, which the run's end waits for. */
   track(write: Promise<unknown>): void;
   log: Log;
+  /** The run's shared windows, which every agent's window opens and shows the changes of; none: none opens. */
+  shared?: Pick<SharedWindows, "read" | "since">;
 }
 
 /** The windows of one run's agents, by the agent's handle. */
@@ -226,11 +233,12 @@ export class Windows {
 
   /** The lines of the window's answers, and the words a window lays out its lines and messages in, read once a run. */
   words(): Promise<{ lines: Words; window: WindowWords }> {
-    this.#words ??= Promise.all([this.#d.guidance.part(LINES_PART), this.#d.guidance.part(KEPT_PART)]).then(([part, kept]) => {
+    this.#words ??= Promise.all([this.#d.guidance.part(LINES_PART), this.#d.guidance.part(KEPT_PART), this.#d.guidance.part(CHANGED_PART)]).then(([part, kept, changed]) => {
       const said = lines(part);
       const layout = template(kept);
+      const changes = template(changed);
       const line: Words = (name, fields) => said?.line(name, fields);
-      return { lines: line, window: { line: (name, fields) => said?.line(name, fields), kept: (fields: JsonObject) => layout?.render(fields).text.trim() } };
+      return { lines: line, window: { line: (name, fields) => said?.line(name, fields), kept: (fields: JsonObject) => layout?.render(fields).text.trim(), changed: (fields: JsonObject) => changes?.render(fields).text.trim() } };
     });
     return this.#words;
   }
@@ -247,11 +255,12 @@ export class Windows {
    * agent's work, and the window is read back as it stood there (the copy kept at the latest point
    * not past it; none where it had changed at none). `point`: how many whole answers the agent's work
    * holds now, for an agent whose work can be gone back to: each write is kept as a copy at its point
-   * too.
+   * too. `keep`: a standing session's stretch, whose window its session's record keeps (`kept`, as
+   * its start kept it, and each change after into `keep`), and no file of the run's.
    */
-  async open(agent: AgentRef, made: { session: string; placed: Placed; ratio: number; again?: boolean; upTo?: number; point?: () => number }): Promise<Window> {
-    const path = await this.#path(made.session);
-    let kept: KeptFile | undefined;
+  async open(agent: AgentRef, made: { session: string; placed: Placed; ratio: number; again?: boolean; upTo?: number; point?: () => number; kept?: KeptWindow; keep?(kept: KeptWindow): void }): Promise<Window> {
+    const path = made.keep !== undefined ? undefined : await this.#path(made.session);
+    let kept: KeptFile | undefined = made.kept;
     if (made.again === true && path !== undefined) {
       kept = await this.#read(path);
       const { upTo } = made;
@@ -271,7 +280,8 @@ export class Windows {
         ratio: made.ratio,
         weights: () => this.#d.weights(),
         words: async () => (await this.words()).window,
-        ...(path !== undefined ? { keep: (state: KeptWindow) => this.#keep(path, state, pointed === undefined ? undefined : { at: pointed.at(), points: pointed.points }) } : {}),
+        ...(made.keep !== undefined ? { keep: made.keep } : path !== undefined ? { keep: (state: KeptWindow) => this.#keep(path, state, pointed === undefined ? undefined : { at: pointed.at(), points: pointed.points }) } : {}),
+        ...(this.#d.shared !== undefined ? { shared: this.#d.shared } : {}),
         copied: (from, to) => {
           const block = placedAs(from);
           if (block !== undefined) placed(to, block);

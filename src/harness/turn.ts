@@ -17,7 +17,7 @@
 // briefing, laid out by the given part.
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ThinkingContent } from "@earendil-works/pi-ai";
-import { attach, fieldsOf, Team, type TeamWork } from "../agents";
+import { attach, fieldsOf, laneOf, Team, type TeamDeps, type TeamWork } from "../agents";
 import type { DelegateCall } from "../agents/tools";
 import type { Wanted } from "../agents/attachments";
 import type { AgentRef, Effort, Environment, HaltCause, JsonObject, JsonValue, KeptMessage, LimitHit, LoreEntry, ModelsApi, Places, Release, ReleaseForm, ReplyError, ReplySink, ResumeOptions, ResumeRefusal, RuleFiring, RuleThen, RunOutcome, SentItem, ToolCtx, TurnMore, TurnOutcome, TurnRequest, Usage, Writer } from "../contract";
@@ -35,7 +35,7 @@ import { heldSentences, KeepAlive, MessageReply, outsideTags, ReplyDesk, TagRepl
 import { SILENCE_MOST_MS } from "../reply/progress";
 import type { ReleaseCheck } from "../reply/release";
 import { SilentReply } from "../reply/silent";
-import { isPartName, type PartEdit, readDraft, ReplyDraft, WHOLE_PART } from "../reply/draft";
+import { isPartName, type PartEdit, readDraft, WHOLE_PART } from "../reply/draft";
 import { SwitchedReply } from "../reply/switched";
 import { type HeldFile, MIB, type SessionBook, type SessionFile, sessionScope, type Unreadable } from "../sessions/book";
 import { type CarriedInput, carriedFields, compactionAt, compactionMaterial, materialFields, pathTurns, recordsTokens } from "../sessions/carry";
@@ -74,6 +74,12 @@ import { folderBatches, type TurnBatches, turnBatches } from "../durable/turns";
 import { connectionNamed } from "../model/runs-on";
 import { keptWork, workPoints } from "../sessions/work";
 import { answerUnanswered, cutAt, type HaltedRun, haltedRun, holdsCutOff, tooOld, writesIn } from "./resume";
+import { PlaceLine } from "../loop/line";
+import type { CauseHandle, SessionKey, StretchTeam } from "../standing/api";
+import { heardEntry, INBOX_PART, inboxText } from "../standing/inbox";
+import type { Standing } from "../standing/standing";
+import type { ReplyWindow, SharedWindows } from "../windows/api";
+import { openWindows } from "../windows/open";
 
 /** Where the released reply is kept, inside the turn's `output/` folder (§5.3). */
 export const RELEASED_FILE = "output/reply.md";
@@ -241,6 +247,8 @@ export interface TurnCore {
   fields: PartFields;
   /** The root sessions' databases (build 2), where the host gives them a place: the turn's agents run on its session's seat. */
   seats?: Seats;
+  /** The chat's standing sessions: the turn's run is the cause of the stretches its words wake, and its lead is the session `<its definition>` while it works. */
+  standing: Standing;
 }
 
 function errorWords(error: unknown): string {
@@ -306,6 +314,14 @@ export class Turn {
   #workflowsHanded: string[] = [];
   /** Every agent's work in flight, with its runner, so a stop or the turn's time reaches each. */
   readonly #working = new Set<{ runner: AgentRunner; work: Work }>();
+  /** The runner of each stretch of a standing session the turn's words woke, while it works, by its agent's handle: the turn's time reaches it, and a fork of it starts from its work. */
+  readonly #stretchRunners = new Map<string, AgentRunner>();
+  /** The turn's run as the cause of the stretches its words wake (`Standing.cause`). */
+  #cause: CauseHandle | undefined;
+  /** What every team of the turn is made with: its own, and each stretch's. */
+  #teamDeps: TeamDeps | undefined;
+  /** The shared windows the turn reaches: its own, its scene's and its chat's, and its reply as the window `reply`. */
+  #shared: SharedWindows | undefined;
   /** What the host is being told, and what is being written for the turn, until it settles. */
   readonly #pending = new Set<Promise<unknown>>();
   /** The call each writer's work hangs under. */
@@ -366,8 +382,8 @@ export class Turn {
   #unreadable: Unreadable | undefined;
   /** Why the session's file could not be written when the lines held passed `sessions.maxUnwrittenMiB` and the turn was stopped, where they did. */
   #full: string | undefined;
-  /** The turn's reply draft (RPH 1.2.1.3.05), once the turn's folder is known: what an earlier run of the turn left in that folder, read back. */
-  #draft: ReplyDraft | undefined;
+  /** The turn's reply draft (RPH 1.2.1.3.05), the window `reply`, once the turn's folder is known: what an earlier run of the turn left in that folder, read back. */
+  #draft: ReplyWindow | undefined;
   /** The turn's one writer, once `write_reply` made it: every later call goes on with it. */
   #writer: TurnWriter | undefined;
   /** A `write_reply` of this turn named a part: from then on a message to the writer writes no part but the one its own question left owed. */
@@ -440,7 +456,8 @@ export class Turn {
     this.#trace = new RunTrace(core.hub.tee(core.env.trace, req.scope, () => this.#settings.liveBacklog), req.scope, this.run, core.env.clock, core.hub.hold(this.run));
     this.#trace.watch((record) => this.#watch(record));
     this.#trace.watchThinking((agent, call, thinking) => this.#thinking?.piece(agent, call, thinking));
-    this.#lead = { id: core.ids(), definition: req.lead };
+    // The lead is spoken to by its definition's name (`@<definition>`): its session's key while its run works.
+    this.#lead = { id: core.ids(), definition: req.lead, key: req.lead };
     const files = core.env.files;
     this.#env = {
       ...core.env,
@@ -491,6 +508,8 @@ export class Turn {
     }
     // Every sub-agent ends with the turn's work, once what of it is still going has ended: its session closes.
     await this.#team?.over();
+    // The stretches its words woke, through every session those woke, end before the turn does.
+    await this.#cause?.settled();
     signal.removeEventListener("abort", onAbort);
     if (this.#timer !== undefined) env.clock.clearTimeout(this.#timer);
     // What the turn's runs have spent, this run's added: a later run of the turn counts on from it (N-22).
@@ -518,6 +537,11 @@ export class Turn {
     const unsent = this.#released?.parts === undefined ? (this.#draft?.parts().map((part) => part.name) ?? []) : [];
     const resumed = this.#resumed === undefined ? undefined : { ...this.#resumed, ...(unsent.length > 0 ? { draft: unsent } : {}) };
     return { ...outcome, reply: this.#released?.text ?? "", ...(this.#released !== undefined ? { form: this.#released.form } : {}), ...(resumed !== undefined ? { resumed } : {}) };
+  }
+
+  /** The shared windows the turn reaches, once its folder is known: where the owner's words into a window of the chat go while the turn is at work. */
+  get windows(): SharedWindows | undefined {
+    return this.#shared;
   }
 
   /** Stops every agent of the turn where it stands (the signal, or the turn left the path), and nothing more of it starts. */
@@ -560,6 +584,8 @@ export class Turn {
       (this.#holding = this.#c.book.hold(scope)).then((held) => held.file),
     ]);
     this.#settings = settings;
+    // Its definition's lane and tier on the lead's ref, before its first record.
+    Object.assign(this.#lead, laneOf(definition));
     const seats = this.#c.seats;
     if (seats !== undefined) {
       this.#seat = await seats
@@ -577,10 +603,18 @@ export class Turn {
     this.#c.book.heldMost = settings.sessions.unwrittenMost * MIB;
     this.#roleMark = roleMark(roleNote);
     this.#places = places;
-    // The reply draft, with what an earlier run of this turn left in its folder (a turn gone on with).
-    this.#draft = new ReplyDraft({ files: env.files, scope, turn: places.turn, log: env.log, track: (write) => void this.#tell(write) }, places.turn === undefined ? [] : await readDraft(env.files, scope, places.turn));
+    // The shared windows the turn reaches, as the chat's line stands; its reply draft is the window `reply`, with what an earlier run of this turn left in its folder (a turn gone on with).
+    const sharedWindows = openWindows(
+      { files: env.files, scope, ...(places.turn !== undefined ? { turn: places.turn } : {}), places: async () => places, line: this.#c.standing.line(scope), trace: this.#trace, track: (write) => void this.#tell(write), log: env.log, draft: places.turn === undefined ? [] : await readDraft(env.files, scope, places.turn) },
+      async () => {
+        const layout = template(await guidance.part("window-kept"));
+        return layout === undefined ? undefined : (fields) => layout.render(fields).text;
+      },
+    );
+    this.#shared = sharedWindows;
+    this.#draft = sharedWindows.reply();
     const hooks = new Hooks({ hooks: () => guidance.hooks(), switches: env.switches, user: scope.user, settings: hookSettings(settings), trace: this.#trace, log: env.log });
-    const windows = new Windows({ files: env.files, scope, places: async () => places, guidance, trace: this.#trace, weights: () => ({ cached: this.#settings.cachedWeight, write: this.#settings.cacheWriteWeight }), track: (write) => void this.#tell(write), log: env.log });
+    const windows = new Windows({ files: env.files, scope, places: async () => places, guidance, trace: this.#trace, weights: () => ({ cached: this.#settings.cachedWeight, write: this.#settings.cacheWriteWeight }), track: (write) => void this.#tell(write), log: env.log, shared: sharedWindows });
     this.#windows = windows;
     this.#hooks = hooks;
     this.#runs = new AgentRuns({
@@ -663,6 +697,9 @@ export class Turn {
       else this.#timer = env.clock.setTimeout(() => this.#outOfTime(time), left);
     }
     if (definition === undefined) return this.#outcome({ status: "failed", error: { code: "no-definition", agent: req.lead } });
+    // The window `reply`: the lead its owner, its writers the definition its `writer:` names and every definition that holds `reply_edit`.
+    const replyWriters = (await guidance.definitions()).filter((view) => !view.off && view.tools.includes("reply_edit")).map((view) => view.name);
+    this.#draft.made(this.#lead, [...new Set([...(definition.writer !== undefined ? [definition.writer] : []), ...replyWriters])]);
 
     const session = this.#c.sessions.of(scope);
     // When the session's turn before this one began: the chat is in play where this one began within the cache's long lifetime of it, judged once the lead's model is known.
@@ -708,7 +745,10 @@ export class Turn {
     // The turn's `task` batches, kept on its session's seat as each ends, or with no seat in the turn's folder: a run that goes on with one that ended unfinished is given those it kept.
     if (this.#seat !== undefined) this.#batches = await turnBatches(this.#seat.seat, scope.turn, this.#resuming !== undefined, env.log);
     else if (places.turn !== undefined) this.#batches = await folderBatches(env.files, scope, places.turn, env.log, this.#resuming !== undefined);
-    const team = new Team({
+    // One count of the agents the turn starts and one line of its places, which its own team and each stretch's team share (`limits.turn.agents`, `limits.turn.agentsAtOnce`), beside the chat's line (`limits.chat.agentsAtOnce`).
+    const standing = this.#c.standing;
+    const shared = { started: { n: 0 }, places: new PlaceLine(settings.subAgents.agentsAtOnce), handles: new Map<SessionKey, string[]>() };
+    const teamDeps: TeamDeps = {
       env: this.#env,
       trace: this.#trace,
       guidance,
@@ -735,8 +775,8 @@ export class Turn {
       gauge: (agent, limits) => this.#c.usage.gauge(scope, this.run, agent.id, limits.contextWindow?.tokens ?? 0, limits.maxTokens?.tokens ?? 0),
       progress: (name, fields, about) => this.#say(name, about === undefined ? fields : { ...fields, ...this.#named(about) }),
       keep: (agent, kind) => this.#keeper(agent, kind).keep,
-      // A standing session's stretch is no session of this run's (RPH 3.6 wires it).
-      session: (agent, kind, by) => kind !== "standing" && this.#agentRuns().session(agent, kind, by),
+      // Each agent the team makes is a session of its own; a standing session's stretch writes its own root's file.
+      session: (agent, kind, by) => this.#agentRuns().session(agent, kind, by),
       // Each sub-agent the lead starts by `delegate`, kept in the turn's folder by the call that started it: a run that goes on with the turn makes one a stop cut off again.
       delegated: (parent, started) => {
         if (parent.agent === this.#lead.id && places.turn !== undefined) this.#tell(env.files.write(scope, `${places.turn}${DELEGATED_FILE}`, { op: "append", text: `${JSON.stringify({ callId: parent.call, ...started })}\n` }, "harness"));
@@ -751,15 +791,24 @@ export class Turn {
       end: (agent) => this.#agentRuns().end(agent),
       windows,
       // A fork of the lead starts from the lead's own work; a sub-agent's, the team keeps.
-      runnerOf: (agent) => (agent.id === this.#lead.id ? this.#leadRunner : undefined),
+      runnerOf: (agent) => (agent.id === this.#lead.id ? this.#leadRunner : this.#stretchRunners.get(agent.id)),
       receiptTokens: () => this.#settings.taskReceiptTokens,
       answerReceiptTokens: () => this.#settings.answerReceiptTokens,
       reader: () => this.#settings.reader ?? undefined,
       cache: () => ({ inPlay: this.#inPlay }),
       ...(this.#seat !== undefined ? { loops: this.#seat.seat.teamLoops() } : {}),
       ...(this.#batches !== undefined ? { batches: this.#batches.batches } : {}),
-    });
+      standing,
+      sharedWindows,
+      chatPlaces: () => standing.chatPlaces(scope.user, scope.chat, this.#settings.chat.agentsAtOnce),
+      shared,
+      cause: () => this.#cause,
+    };
+    this.#teamDeps = teamDeps;
+    const team = new Team(teamDeps);
     this.#team = team;
+    // The turn's run is the cause of every stretch its words wake: its trace, its budget, its stop, and a team for each stretch made with the turn's own means.
+    this.#cause = standing.cause({ ids: { run: this.run, turn: scope.turn }, scope, trace: this.#trace, signal: this.#halt.signal, budget: () => this.#budget, team: (key) => this.#stretchTeam(key) });
     const registry = new Registry(this.#ownTools(texts, team, guidance), await env.tools.all(scope), await this.#c.external.tools(guidance, settings, this.#words));
     this.#registry = registry;
     if (registry.shadowed.length > 0) this.#unheld("shadowed", req.lead, registry.shadowed, "Host tools that take the name of one of RPH's own are left out.");
@@ -1103,13 +1152,22 @@ export class Turn {
     else ({ loop, messages: first } = await this.#goingOn(resuming, req.resume, { seat, conversation, log: file.log, model: model.model, notices: lines(notices), connection: leadOn.label, channel }));
     const runner = new AgentRunner({ ...leadOptions, point, ...(loop !== undefined ? { loop } : {}) });
     this.#leadRunner = runner;
+    // While its run works the lead is the session `<its definition>`: words said to it while no run of it worked are laid out in its first request (`.prompts/inbox.md`).
+    const asLead = this.#cause === undefined ? undefined : this.#c.standing.lead(scope, this.#lead, runner, this.#cause);
     let outcome: AgentOutcome | undefined;
-    if (!this.#ended()) {
-      const work = runner.start({ messages: first }, { given: handed, sent, ...(resuming !== undefined ? { resumed: true } : {}) });
-      const entry = { runner, work };
-      this.#working.add(entry);
-      outcome = await work.done;
-      this.#working.delete(entry);
+    try {
+      if (!this.#ended()) {
+        const heard = (await asLead?.waiting()) ?? [];
+        const waited = heard.length === 0 ? "" : inboxText(await guidance.part(INBOX_PART), heard.map(heardEntry));
+        if (waited.trim() !== "") first = [...first, userMessage(waited, env.clock.now())];
+        const work = runner.start({ messages: first }, { given: handed, sent, ...(resuming !== undefined ? { resumed: true } : {}) });
+        const entry = { runner, work };
+        this.#working.add(entry);
+        outcome = await work.done;
+        this.#working.delete(entry);
+      }
+    } finally {
+      asLead?.end();
     }
     // Nothing more started: the turn was stopped, or its own time ran out on the way (during a compaction, say), and it ends at that limit.
     if (outcome === undefined) return this.#timeUp !== undefined ? this.#outcome({ status: "limit", limit: this.#timeUp }) : this.#outcome({ status: "stopped" });
@@ -1222,7 +1280,7 @@ export class Turn {
    */
   async #given(guidance: Guidance, reader: AgentRef, wanted: readonly Wanted[], slice: (ref: string, reader: AgentRef) => Promise<string | undefined>): Promise<{ text: string; handed: string[]; found: NamedText[] }> {
     const [layout, delegation] = await Promise.all([guidance.part(GIVEN_PART), guidance.part(DELEGATION_PART)]);
-    const given = await attach({ env: this.#env, scope: this.scope, lines: lines(delegation), most: this.#settings.perCall, moment: { task: "" }, slice }, reader, wanted);
+    const given = await attach({ env: this.#env, scope: this.scope, lines: lines(delegation), most: this.#settings.perCall, moment: { task: "" }, slice, ...this.#sharedText() }, reader, wanted);
     const handed = given.blocks.map((block) => block.name);
     const found = given.blocks.map((block) => ({ name: block.name, text: block.text }));
     const part = template(layout);
@@ -1406,6 +1464,7 @@ export class Turn {
       sceneMap: this.#sceneMap(),
       guidesGiven: this.#guidesGiven(),
       ...(this.#windows !== undefined ? { windows: this.#windows } : {}),
+      ...(this.#shared !== undefined ? { shared: this.#shared } : {}),
       loreKept: (id) => this.#loreKept(id),
       skillsGiven: (agent) => this.#rules?.skillsGiven(agent) ?? [],
       workflows: {
@@ -1496,9 +1555,49 @@ export class Turn {
   /** A tool found by `tool_use`, run as itself by the runner of the agent whose call carries it. */
   #runAs(tool: LoopTool, args: JsonValue, ctx: ToolCtx): Promise<LoopToolResult> {
     for (const { runner } of this.#working) if (runner.agent.id === ctx.agent.id) return runner.runAs(tool, args, ctx);
+    const stretch = this.#stretchRunners.get(ctx.agent.id);
+    if (stretch !== undefined) return stretch.runAs(tool, args, ctx);
     // Every agent's work is tracked from its start, before it can call anything: a call from any other runs nothing.
     this.#c.env.log.error("A tool found by tool_use was called by an agent the turn has no work of.", { agent: ctx.agent.id, tool: tool.name });
     return Promise.resolve({ content: [], error: true });
+  }
+
+  /**
+   * The team one stretch of a standing session stands in (`CauseRun.team`): made with the turn's own
+   * means, counting its agents and taking their places with the turn's, its session's key the one its
+   * helpers' calls are made as, its window kept in its session's record. Its helpers run in memory:
+   * the turn's seat is no session of theirs.
+   */
+  #stretchTeam(key: SessionKey): StretchTeam {
+    const deps = this.#teamDeps;
+    if (deps === undefined || this.#windows === undefined) throw new Error("A stretch's team was asked for before the turn's team was made.");
+    const { loops: _loops, batches: _batches, delegated: _delegated, ...own } = deps;
+    const windows = this.#windows;
+    const team = new Team({ ...own, key, stretchWindows: { open: (agent, made) => windows.open(agent, made) } });
+    const made: string[] = [];
+    return {
+      make: async (input) => {
+        const stretch = await team.stretch(input);
+        if ("runner" in stretch) {
+          this.#stretchRunners.set(stretch.ref.id, stretch.runner);
+          made.push(stretch.ref.id);
+        }
+        return stretch;
+      },
+      over: async () => {
+        try {
+          await team.over();
+        } finally {
+          for (const id of made) this.#stretchRunners.delete(id);
+        }
+      },
+    };
+  }
+
+  /** How an item named `window:<name>` or `window:<name>/<part>` is found for the lead and the writer: as the agent given it may read that shared window. */
+  #sharedText(): { windows?: (name: string, part: string | undefined, reader: AgentRef) => Promise<string | undefined> } {
+    const shared = this.#shared;
+    return shared === undefined ? {} : { windows: (name, part, reader) => shared.text(reader, name, part) };
   }
 
   #agentRuns(): AgentRuns {
@@ -2096,7 +2195,7 @@ export class Turn {
     const wanted: Wanted[] = call.attach.map((name) => ({ ref: name, from: "delegate" }));
     const callers = this.#windows?.of(ctx.agent);
     const slice = promptSlice(async () => this.#prompt, guidance, this.#reading());
-    const given = await attach({ env: this.#env, scope: this.scope, lines: said, most: this.#settings.perCall, moment: { task: call.brief }, slice, draft: (name) => this.#draftText(name), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}) }, ref, wanted);
+    const given = await attach({ env: this.#env, scope: this.scope, lines: said, most: this.#settings.perCall, moment: { task: call.brief }, slice, draft: (name) => this.#draftText(name), ...this.#sharedText(), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}) }, ref, wanted);
     const fresh = given.blocks.filter((block) => handed.get(block.name) !== block.text).map((block) => ({ name: block.name, text: block.text, had: handed.has(block.name) }));
     for (const block of fresh) handed.set(block.name, block.text);
     const found = fresh.map(({ name, text }) => ({ name, text }));
@@ -2182,7 +2281,7 @@ export class Turn {
     if (draft === undefined || draft.part(call.part) === undefined) return answer(words("no_part", { part: call.part, ...(names.length > 0 ? { parts: names } : {}) }), true);
     const edit: PartEdit | undefined = call.text !== undefined ? { text: call.text } : call.old !== undefined && call.new !== undefined ? { old: call.old, new: call.new, all: call.all } : undefined;
     if (edit === undefined) return answer(words("part_unasked", { part: call.part }), true);
-    const edited = draft.edit(call.part, edit);
+    const edited = draft.edit(call.part, edit, ctx.agent);
     if (!edited.ok) return answer(words(edited.why === "ambiguous" ? "part_several" : "part_unmatched", { part: call.part, ...(edited.times !== undefined ? { times: edited.times } : {}) }), true);
     const { part } = edited;
     const file = draft.file(part);
@@ -2292,6 +2391,7 @@ export class Turn {
     const hit = { limit: "time" as const, per: "turn" as const, max, value: (this.#earlier?.ms ?? 0) + this.#c.env.clock.now() - this.#startedAt };
     this.#timeUp = hit;
     for (const { runner } of this.#working) runner.limit(hit);
+    for (const runner of this.#stretchRunners.values()) runner.limit(hit);
   }
 
   /** Every record of the run: the usage, the lead's entries in the session file, progress lines, and what each fired rule's agent did next. */

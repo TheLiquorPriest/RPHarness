@@ -6,5 +6,5 @@
 export { attach } from "./attachments";
 export { listenTool } from "./listen";
 export { sayTool } from "./say";
-export { fieldsOf, Team, type TeamDeps, type TeamLoops } from "./team";
+export { fieldsOf, laneOf, Team, type TeamDeps, type TeamLoops } from "./team";
 export { AGENT_TOOLS, agentDrop, agentMessage, askAuthor, type AskCall, type ConsentArgument, delegate, type DelegateCall, type DropCall, type ListenCall, type MessageCall, type SayCall, task, type TaskCall, type TaskPiece, type TeamWork } from "./tools";

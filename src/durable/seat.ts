@@ -23,7 +23,7 @@ import type { LoopMaker } from "../loop/types";
 import { DurableLoop } from "./loop";
 import { type BunSqliteDatabase, openBunSqlite } from "./sqlite";
 import { keptLoop } from "./kept";
-import { CUT_RESULTS, entriesOf, INPUT, type Item, natural, placedOf, QUEUED, rebuilt, START, unplaced, VIEW } from "./view";
+import { CUT_RESULTS, entriesOf, INPUT, type Item, messageOf, natural, placedOf, QUEUED, rebuilt, START, unplaced, VIEW } from "./view";
 import type { Joins } from "../loop/types";
 
 /** What a seat is opened with: the database's path and the user's settings for pi durable's own pacing and limits. */
@@ -302,6 +302,24 @@ export class Seat {
    */
   async work(conversation: ConversationId): Promise<AgentMessage[]> {
     return (await this.#rebuild(conversation)).view.filter((message) => message.role !== "assistant" || (message.stopReason !== "error" && message.stopReason !== "aborted"));
+  }
+
+  /**
+   * The messages of `items`, read from `entries` of one conversation (`entriesOf`), each an entry's
+   * message known by its place: a fresh loop whose view they are (`loop`) names them in its first
+   * record and copies none. An item whose entry is not among `entries` fails with its place, since
+   * entries are never removed: the record that names it is read as it is, never shortened.
+   */
+  byReference(entries: readonly EntryRecord[], items: readonly Item[]): AgentMessage[] {
+    const byId = new Map(entries.map((entry) => [entry.id as number, entry]));
+    return items.map((item) => {
+      if ("m" in item) return item.m;
+      const entry = byId.get(item.e);
+      const message = entry !== undefined ? messageOf(entry, item.i) : undefined;
+      if (message === undefined) throw new Error(`The seat's conversation holds no message at entry ${item.e}, place ${item.i}, which a record of its work names.`);
+      this.#items.set(message, { e: item.e, i: item.i });
+      return message;
+    });
   }
 
   /** The work the conversation holds, the record it was read from, and what was given to it that went into no request. */
@@ -666,7 +684,8 @@ export class Seat {
   }
 }
 
-function itemsOf(entry: EntryRecord | undefined): Item[] {
+/** The items of a record of the work (`rph.view`): each an entry's message by its place, or a message whole. */
+export function itemsOf(entry: EntryRecord | undefined): Item[] {
   const data = entry?.data;
   if (data === undefined || data === null || typeof data !== "object" || !("items" in data) || !Array.isArray(data.items)) return [];
   const items: Item[] = [];

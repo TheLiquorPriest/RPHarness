@@ -1,0 +1,735 @@
+// A standing session's record on its own seat (release 1.2.2's design, §6.1; build 3's tasks, 2.0):
+// each standing session is a root session of its own, `st-<key>`, whose database the host's
+// `DurablePort` places. On it, one conversation, `standing:<key>`, holds every stretch's entries in
+// the order they ran, and pi durable documents beside it hold the rest, so that a fresh loop's start
+// never touches them: the session's index (its stretches in the order they began, its inbox in the
+// order given, and the items no stretch took), each stretch's record (`rph.stretch`: the turn it is
+// recorded under, what caused it, the stretch whose end it starts from, those laid after that start
+// by their own work, the items it took, its status and end, and its first and last entry), each inbox
+// item (`rph.inbox`, with the stretch that took it), and each stretch's window as it left it
+// (`rph.stretch-window`, the `KeptWindow` whole, as JSON, whatever fields it holds). Every write is
+// one commit, so a kill in the middle of one leaves the record as it stood before it or after it.
+// Nothing is deleted or rewritten but a stretch's record as it ends.
+//
+// A stretch begins by the line rule: of the session's ended stretches, those whose turn stands on the
+// line of the stretch's turn (asked once of the host), in the line's order and then as they began.
+// The start is the last of them whose work stands whole on that line: itself, the stretch it started
+// from, and those laid after that start, back to the first, every one on the line. Its work as it
+// stood at its last entry is where the new stretch begins, by reference; each other stretch on the
+// line is laid after it by its own work alone (its input, its answers, its calls' results, and the
+// urgent words its agent heard at work, where it heard them), in the line's order. So a swipe begins
+// from where the session stood before the swiped turn, an attempt shown again from its own last
+// stretch, a flipped earlier swipe from where the unbroken chain ends
+// with the later turns' stretches laid again on it, and a stretch of an earlier turn that ran after a
+// later one is laid after that later one's work on its line.
+//
+// A record that cannot be read fails with what it holds and why (`StandingRecordUnreadable`): it is
+// never passed over or made again empty. An older seat holds none of these documents, and opens as it is.
+import { existsSync } from "node:fs";
+import { mkdir, rename, rm } from "node:fs/promises";
+import { dirname } from "node:path";
+import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+import { defineDocFamily, type Conversation, type ConversationId, type EntryRecord, type JsonObject } from "@earendil-works/pi-durable";
+import type { DurablePort, JsonValue, Log, Scope } from "../contract";
+import type { KeptWindow } from "../loop/window";
+import type { BegunStretch, InboxItem, LineOf, SessionKey, SessionRecord, SessionRecords, StretchEnd, StretchRecord, StretchStatus } from "../standing/api";
+import { itemsOf, type Seat } from "./seat";
+import type { HeldSeat, SeatOwner, SeatSettings, Seats } from "./seats";
+import type { Message } from "@earendil-works/pi-ai";
+import { entriesOf, INPUT, type Item, natural, QUEUED, VIEW } from "./view";
+
+const context: Context = BACKGROUND_CONTEXT;
+
+/** A session's index, by its key: its stretches as they began, its inbox as given, and the items of it no stretch took. */
+type IndexDoc = { stretches: string[]; inbox: string[]; open: string[] };
+
+const INDEX = defineDocFamily<IndexDoc, null>({
+  kind: "rph.standing",
+  version: 1,
+  scope: "session",
+  family: true,
+  initial: () => ({ stretches: [], inbox: [], open: [] }),
+  checkpointWhen: () => true,
+});
+
+/** A stretch's record, by its id (`StoredStretch`). */
+const STRETCH = defineDocFamily<JsonObject, JsonObject>({
+  kind: "rph.stretch",
+  version: 1,
+  scope: "session",
+  family: true,
+  initial: (seed) => seed,
+  checkpointWhen: () => true,
+});
+
+/** An inbox item, by its id (`StoredItem`). */
+const ITEM = defineDocFamily<JsonObject, JsonObject>({
+  kind: "rph.inbox",
+  version: 1,
+  scope: "session",
+  family: true,
+  initial: (seed) => seed,
+  checkpointWhen: () => true,
+});
+
+/** A stretch's window as it left it, by the stretch's id: `{ kept }`, the `KeptWindow` as JSON. */
+const WINDOW = defineDocFamily<JsonObject, null>({
+  kind: "rph.stretch-window",
+  version: 1,
+  scope: "session",
+  family: true,
+  initial: () => ({}),
+  checkpointWhen: () => true,
+});
+
+/**
+ * A stretch as its document keeps it: its entries are those of the conversation after `from`, to
+ * `last` once it ended; `opening`, how many of the items it took it took at its start (those after
+ * were taken at work: urgent words at a request, or by `listen`).
+ */
+type StoredStretch = StretchRecord & { from: number; last?: number; opening?: number };
+
+/** An inbox item as its document keeps it, with the stretch that took it. */
+type StoredItem = InboxItem & { taken?: { stretch: string; at: number } };
+
+/** A part of a session's record that cannot be read: which, what it holds, and why. Nothing is made in its place. */
+export class StandingRecordUnreadable extends Error {
+  readonly code = "standing_record_unreadable";
+  readonly session: string;
+  readonly part: "index" | "stretch" | "item" | "window" | "work";
+  readonly id: string;
+  readonly why: string;
+  readonly value: unknown;
+
+  constructor(session: string, part: StandingRecordUnreadable["part"], id: string, why: string, value: unknown) {
+    super(`The record of standing session ${session} cannot be read: its ${part} ${id} ${why}.`);
+    this.session = session;
+    this.part = part;
+    this.id = id;
+    this.why = why;
+    this.value = value;
+  }
+}
+
+const STATUSES: Record<StretchStatus, true> = { working: true, done: true, asked: true, limit: true, stopped: true, failed: true, cut: true };
+
+function isObject(value: unknown): value is { [key: string]: unknown } {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isStrings(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((one) => typeof one === "string");
+}
+
+/** A value as JSON, copied whole: what a document stores. */
+function plain<T>(value: T): JsonObject {
+  return JSON.parse(JSON.stringify(value)) as JsonObject;
+}
+
+/** Each process's state of a seat holding standing sessions: its stretches at work here, and its settle at its open. */
+interface SeatState {
+  live: Set<string>;
+  settled?: Promise<void>;
+  /** What the open's settle marked `cut`, until a record's `settle` answers it. */
+  unanswered: StretchRecord[];
+}
+
+const STATES = new WeakMap<Seat, SeatState>();
+
+function stateOf(seat: Seat): SeatState {
+  let state = STATES.get(seat);
+  if (state === undefined) {
+    state = { live: new Set(), unanswered: [] };
+    STATES.set(seat, state);
+  }
+  return state;
+}
+
+/** The copies of an ancestor's database under way, by the file they make: a second open of the same key waits for the first. */
+const COPYING = new Map<string, Promise<void>>();
+
+/** The records of a process's standing sessions, each on its own seat, held through the harness's seats and the host's port. */
+export class StandingRecords implements SessionRecords {
+  readonly #seats: Seats;
+  readonly #port: DurablePort;
+  readonly #settings: () => SeatSettings;
+  readonly #log: Log;
+
+  constructor(seats: Seats, port: DurablePort, settings: () => SeatSettings, log: Log) {
+    this.#seats = seats;
+    this.#port = port;
+    this.#settings = settings;
+    this.#log = log;
+  }
+
+  sessionOf(key: SessionKey): string {
+    return `st-${key.replace(/[^A-Za-z0-9_-]/g, "-")}`;
+  }
+
+  async exists(scope: Scope, key: SessionKey): Promise<boolean> {
+    return existsSync(await this.#port.file(this.#owner(scope.user, scope.chat, key)));
+  }
+
+  async open(scope: Scope, key: SessionKey, ancestors: () => Promise<string[]>): Promise<SessionRecord> {
+    const owner = this.#owner(scope.user, scope.chat, key);
+    const file = await this.#port.file(owner);
+    for (;;) {
+      const copying = COPYING.get(file);
+      if (copying === undefined) break;
+      await copying;
+    }
+    if (!existsSync(file) && this.#port.readOnly !== true) {
+      const copy = this.#copy(scope.user, key, file, ancestors);
+      COPYING.set(file, copy);
+      try {
+        await copy;
+      } finally {
+        if (COPYING.get(file) === copy) COPYING.delete(file);
+      }
+    }
+    const record = new StandingRecord(key, owner, this.#seats, this.#settings, this.#log);
+    // Its database made where there is none, and a stretch an earlier process left at work settled.
+    await record.ready();
+    return record;
+  }
+
+  /**
+   * The nearest ancestor chat's database for the key, copied whole where the chat has none: written
+   * beside the file and moved into its place once whole, so a kill in the middle of it leaves no
+   * database the next open would take for one.
+   */
+  async #copy(user: string, key: SessionKey, file: string, ancestors: () => Promise<string[]>): Promise<void> {
+    for (const chat of await ancestors()) {
+      const source = this.#owner(user, chat, key);
+      if (!existsSync(await this.#port.file(source))) continue;
+      const making = `${file}.copying`;
+      await mkdir(dirname(file), { recursive: true });
+      await rm(making, { force: true });
+      const copied = await this.#seats.copy(source, making);
+      if (!copied.copied) continue;
+      await rename(making, file);
+      this.#log.info("A standing session's database was copied from the chat its chat was branched from.", { user, key, from: chat });
+      return;
+    }
+  }
+
+  #owner(user: string, chat: string, key: SessionKey): SeatOwner {
+    return { user, chat, session: this.sessionOf(key) };
+  }
+}
+
+/** One standing session's record: its seat held for each read and write, and from a stretch's begin to its end. */
+class StandingRecord implements SessionRecord {
+  readonly key: SessionKey;
+  readonly session: string;
+  readonly #owner: SeatOwner;
+  readonly #seats: Seats;
+  readonly #settings: () => SeatSettings;
+  readonly #log: Log;
+  /** The seat each stretch begun here holds until it ends. */
+  readonly #held = new Map<string, HeldSeat>();
+  /** Each stretch's window to keep, the newest only, and its writes one after another. */
+  readonly #windows = new Map<string, { pending?: JsonObject; chain: Promise<void> }>();
+
+  constructor(key: SessionKey, owner: SeatOwner, seats: Seats, settings: () => SeatSettings, log: Log) {
+    this.key = key;
+    this.session = owner.session;
+    this.#owner = owner;
+    this.#seats = seats;
+    this.#settings = settings;
+    this.#log = log;
+  }
+
+  /** Opens the seat (its database made where there is none), settled as its open settles it. */
+  async ready(): Promise<void> {
+    await this.#use(async () => undefined);
+  }
+
+  async give(item: Omit<InboxItem, "id" | "at">): Promise<InboxItem> {
+    const stored: InboxItem = { ...item, id: crypto.randomUUID(), at: Date.now() };
+    await this.#use((seat) =>
+      seat.harness.commit(async (tx) => {
+        await tx.doc(ITEM, stored.id, plain(stored));
+        const index = await tx.doc(INDEX, this.key, null);
+        const read = this.#index(index);
+        index.inbox = [...read.inbox, stored.id];
+        index.open = [...read.open, stored.id];
+      }, context),
+    );
+    return stored;
+  }
+
+  async waiting(line: LineOf): Promise<InboxItem[]> {
+    const items = await this.#use(async (seat) => {
+      const index = this.#index(await seat.harness.snapshot(INDEX, this.key, context));
+      return Promise.all(index.open.map(async (id) => this.#item(id, await seat.harness.snapshot(ITEM, id, context))));
+    });
+    const open = items.filter((item) => item.taken === undefined);
+    if (open.length === 0) return [];
+    const turns = [...new Set(open.map((item) => item.turn))];
+    const places = await line(turns);
+    const on = new Set(turns.filter((_, at) => places[at] !== null && places[at] !== undefined));
+    // Oldest first; those given at the same moment as they were given.
+    return open
+      .filter((item) => on.has(item.turn))
+      .map((item, at) => ({ item, at }))
+      .sort((a, b) => a.item.at - b.item.at || a.at - b.at)
+      .map(({ item: { taken: _taken, ...item } }) => item);
+  }
+
+  async take(ids: readonly string[], stretch: string): Promise<void> {
+    if (ids.length === 0) return;
+    await this.#onSeat(stretch, (seat) => seat.harness.commit((tx) => this.#taking(tx, ids, stretch), context));
+  }
+
+  async begin(start: { turn: string; cause: StretchRecord["cause"]; line: LineOf; took: readonly string[] }): Promise<BegunStretch> {
+    const held = await this.#hold();
+    const id = crypto.randomUUID();
+    const state = stateOf(held.seat);
+    // Live before it is written, so no settle of this process takes it for one an earlier process left.
+    state.live.add(id);
+    let recorded = false;
+    try {
+      const seat = held.seat;
+      const conversation = await seat.conversation(this.#conversationKey());
+      const all = await this.#stretches(seat);
+      const ended = all.filter((one) => one.status !== "working");
+      const turns = [...new Set(ended.map((one) => one.turn))];
+      const placed = turns.length > 0 ? await start.line(turns) : [];
+      const places = new Map<string, number>();
+      turns.forEach((turn, at) => {
+        const place = placed[at];
+        if (place !== null && place !== undefined) places.set(turn, place);
+      });
+      const byId = new Map(all.map((one) => [one.id, one]));
+      const { base, replayed } = lineRule(ended, places, byId);
+      const entries = await entriesOf(await this.#conversation(seat, conversation), context);
+      // The items each stretch on the line took at work, for the words its own work is laid with.
+      const takenAtWork = new Map<string, StoredItem>();
+      for (const one of ended) {
+        if (!places.has(one.turn)) continue;
+        for (const item of one.took.slice(one.opening ?? one.took.length)) takenAtWork.set(item, this.#item(item, await seat.harness.snapshot(ITEM, item, context)));
+      }
+      const work = new Work(this.session, entries, byId, takenAtWork);
+      const items = [...(base !== undefined ? work.of(base) : []), ...replayed.flatMap((one) => work.own(one))];
+      const view = seat.byReference(entries, items);
+      const window = base !== undefined ? await this.#kept(seat, base.id) : undefined;
+      const record: StoredStretch = {
+        id,
+        turn: start.turn,
+        cause: start.cause,
+        ...(base !== undefined ? { base: base.id } : {}),
+        replayed: replayed.map((one) => one.id),
+        took: [],
+        status: "working",
+        began: Date.now(),
+        from: entries.at(-1)?.id ?? 0,
+      };
+      record.took = await seat.harness.commit(async (tx) => {
+        await tx.doc(STRETCH, id, plain(record));
+        const index = await tx.doc(INDEX, this.key, null);
+        index.stretches = [...this.#index(index).stretches, id];
+        const took = await this.#taking(tx, start.took, id);
+        (await tx.doc(STRETCH, id, {})).opening = took.length;
+        return took;
+      }, context);
+      record.opening = record.took.length;
+      recorded = true;
+      const loop = await seat.loop(conversation, { fresh: true, view });
+      this.#held.set(id, held);
+      return {
+        record: stretchRecord(record),
+        loop,
+        ...(window !== undefined ? { window } : {}),
+        ...(base !== undefined ? { since: base.turn, sinceAt: base.began } : {}),
+        first: base === undefined && replayed.length === 0,
+      };
+    } catch (error) {
+      // A stretch recorded that cannot begin ends failed, its taken items kept with it, so nothing stays at work that is not.
+      if (recorded) await this.#ended(held.seat, id, "failed", undefined).catch((failure: unknown) => this.#log.warn("A standing session's stretch that could not begin could not be ended; its seat's next open ends it.", { session: this.session, stretch: id, error: failure instanceof Error ? failure.message : String(failure) }));
+      state.live.delete(id);
+      held.release();
+      throw error;
+    }
+  }
+
+  keepWindow(stretch: string, kept: KeptWindow): void {
+    let window = this.#windows.get(stretch);
+    if (window === undefined) {
+      window = { chain: Promise.resolve() };
+      this.#windows.set(stretch, window);
+    }
+    const one = window;
+    one.pending = plain(kept);
+    one.chain = one.chain.then(async () => {
+      const value = one.pending;
+      if (value === undefined) return;
+      one.pending = undefined;
+      try {
+        await this.#onSeat(stretch, (seat) =>
+          seat.harness.commit(async (tx) => {
+            const doc = await tx.doc(WINDOW, stretch, null);
+            doc.kept = value;
+          }, context),
+        );
+      } catch (error) {
+        // Kept for the stretch's end, which writes it with its record.
+        one.pending ??= value;
+        this.#log.warn("A standing session's window could not be kept now; its stretch's end keeps it.", { session: this.session, stretch, error: error instanceof Error ? error.message : String(error) });
+      }
+    });
+  }
+
+  async end(stretch: string, status: StretchStatus, end: StretchEnd): Promise<void> {
+    const window = this.#windows.get(stretch);
+    await window?.chain;
+    const held = this.#held.get(stretch);
+    try {
+      await this.#onSeat(stretch, (seat) => this.#ended(seat, stretch, status, end, window?.pending));
+      this.#windows.delete(stretch);
+    } finally {
+      if (held !== undefined) {
+        this.#held.delete(stretch);
+        stateOf(held.seat).live.delete(stretch);
+        held.release();
+      }
+    }
+  }
+
+  async stretches(): Promise<StretchRecord[]> {
+    return this.#use(async (seat) => (await this.#stretches(seat)).map(stretchRecord));
+  }
+
+  async settle(): Promise<StretchRecord[]> {
+    return this.#use(async (seat) => {
+      const state = stateOf(seat);
+      const now = await this.#settleOn(seat);
+      const settled = [...state.unanswered, ...now];
+      state.unanswered = [];
+      return settled;
+    });
+  }
+
+  /** The seat held, settled at its open: a stretch an earlier process left `working` is marked `cut` before anything else reads the record. */
+  async #hold(): Promise<HeldSeat> {
+    const held = await this.#seats.hold(this.#owner, this.#settings());
+    try {
+      const state = stateOf(held.seat);
+      state.settled ??= this.#settleOn(held.seat).then((settled) => void state.unanswered.push(...settled));
+      await state.settled;
+      return held;
+    } catch (error) {
+      held.release();
+      throw error;
+    }
+  }
+
+  async #use<T>(work: (seat: Seat) => Promise<T>): Promise<T> {
+    const held = await this.#hold();
+    try {
+      return await work(held.seat);
+    } finally {
+      held.release();
+    }
+  }
+
+  /** On the seat a stretch begun here holds, else held for this alone. */
+  async #onSeat<T>(stretch: string, work: (seat: Seat) => Promise<T>): Promise<T> {
+    const held = this.#held.get(stretch);
+    return held !== undefined ? work(held.seat) : this.#use(work);
+  }
+
+  /** Marks every stretch left `working` that no stretch of this process works on `cut`, at its conversation's last entry. */
+  async #settleOn(seat: Seat): Promise<StretchRecord[]> {
+    const live = stateOf(seat).live;
+    const left = (await this.#stretches(seat)).filter((one) => one.status === "working" && !live.has(one.id));
+    if (left.length === 0) return [];
+    const last = await this.#lastEntry(seat);
+    const settled: StretchRecord[] = [];
+    await seat.harness.commit(async (tx) => {
+      for (const one of left) {
+        const doc = await tx.doc(STRETCH, one.id, plain(one));
+        const stored = this.#stretch(one.id, doc);
+        if (stored.status !== "working") continue;
+        doc.status = "cut";
+        doc.last = Math.max(last, stored.from);
+        settled.push(stretchRecord({ ...stored, status: "cut" }));
+      }
+    }, context);
+    if (settled.length > 0) this.#log.info("Stretches of a standing session an earlier process left at work were marked cut; their work and the words they took stand.", { session: this.session, stretches: settled.map((one) => one.id) });
+    return settled;
+  }
+
+  /** Writes a stretch's end: its status, the time, what it ended with, its last entry, and the window it kept where that was not yet written. */
+  async #ended(seat: Seat, stretch: string, status: StretchStatus, end: StretchEnd | undefined, kept?: JsonObject): Promise<void> {
+    const conversation = await seat.conversation(this.#conversationKey());
+    // What was given to it while it worked is stored before its last entry is read.
+    await seat.queued(conversation);
+    const last = await this.#lastEntry(seat);
+    await seat.harness.commit(async (tx) => {
+      const existing = await tx.doc(STRETCH, stretch, {});
+      const stored = this.#stretch(stretch, existing);
+      existing.status = status;
+      existing.ended = Date.now();
+      existing.last = Math.max(last, stored.from);
+      if (end !== undefined) {
+        existing.usage = plain(end.usage);
+        existing.words = end.words;
+        if (end.window !== undefined) existing.window = plain(end.window);
+      }
+      if (kept !== undefined) {
+        const window = await tx.doc(WINDOW, stretch, null);
+        window.kept = kept;
+      }
+    }, context);
+  }
+
+  /** Marks items taken by a stretch, in a commit: each from the items no stretch took, and onto the stretch's record, whose list of what it took it answers. One taken already stays with the stretch that took it. */
+  async #taking(tx: Parameters<Parameters<Seat["harness"]["commit"]>[0]>[0], ids: readonly string[], stretch: string): Promise<string[]> {
+    const doc = await tx.doc(STRETCH, stretch, {});
+    const took = [...this.#stretch(stretch, doc).took];
+    if (ids.length === 0) return took;
+    const index = await tx.doc(INDEX, this.key, null);
+    const read = this.#index(index);
+    const taken = new Set<string>();
+    const at = Date.now();
+    for (const id of ids) {
+      if (!read.inbox.includes(id)) throw new Error(`Standing session ${this.session} was given no item ${id} to take.`);
+      const item = await tx.doc(ITEM, id, {});
+      if (this.#item(id, item).taken !== undefined) continue;
+      item.taken = { stretch, at };
+      took.push(id);
+      taken.add(id);
+    }
+    if (taken.size === 0) return took;
+    index.open = read.open.filter((id) => !taken.has(id));
+    doc.took = took;
+    return took;
+  }
+
+  /** Every stretch of the session, as they began. */
+  async #stretches(seat: Seat): Promise<StoredStretch[]> {
+    const index = this.#index(await seat.harness.snapshot(INDEX, this.key, context));
+    return Promise.all(index.stretches.map(async (id) => this.#stretch(id, await seat.harness.snapshot(STRETCH, id, context))));
+  }
+
+  async #kept(seat: Seat, stretch: string): Promise<KeptWindow | undefined> {
+    const doc = await seat.harness.snapshot(WINDOW, stretch, context);
+    if (doc === undefined || doc["kept"] === undefined) return undefined;
+    const kept = doc["kept"];
+    if (!isObject(kept)) throw new StandingRecordUnreadable(this.session, "window", stretch, "is not an object", doc);
+    return JSON.parse(JSON.stringify(kept)) as KeptWindow;
+  }
+
+  async #lastEntry(seat: Seat): Promise<number> {
+    const conversation = await this.#conversation(seat, await seat.conversation(this.#conversationKey()));
+    const page = await conversation.entries({ order: "descending" }, 1, undefined, context);
+    return (page.items[0]?.id as number | undefined) ?? 0;
+  }
+
+  async #conversation(seat: Seat, id: ConversationId): Promise<Conversation> {
+    const handle = await seat.harness.conversation(id, context);
+    if (handle === undefined) throw new Error(`The seat of standing session ${this.session} holds no conversation ${id}.`);
+    return handle;
+  }
+
+  #conversationKey(): string {
+    return `standing:${this.key}`;
+  }
+
+  #index(value: Readonly<JsonObject> | undefined): IndexDoc {
+    if (value === undefined) return { stretches: [], inbox: [], open: [] };
+    const { stretches, inbox, open } = value;
+    if (!isStrings(stretches) || !isStrings(inbox) || !isStrings(open)) throw new StandingRecordUnreadable(this.session, "index", this.key, "does not list its stretches, its inbox and its open items as ids", value);
+    return { stretches: [...stretches], inbox: [...inbox], open: [...open] };
+  }
+
+  #stretch(id: string, value: Readonly<JsonObject> | undefined): StoredStretch {
+    const why = whyNotStretch(id, value);
+    if (why !== undefined) throw new StandingRecordUnreadable(this.session, "stretch", id, why, value ?? null);
+    const stored = JSON.parse(JSON.stringify(value)) as StoredStretch;
+    return stored;
+  }
+
+  #item(id: string, value: Readonly<JsonObject> | undefined): StoredItem {
+    const why = whyNotItem(id, value);
+    if (why !== undefined) throw new StandingRecordUnreadable(this.session, "item", id, why, value ?? null);
+    return JSON.parse(JSON.stringify(value)) as StoredItem;
+  }
+}
+
+/** Why a stored stretch cannot be read; none where it can. Fields it holds besides these are kept as they are. */
+function whyNotStretch(id: string, value: Readonly<{ [key: string]: JsonValue }> | undefined): string | undefined {
+  if (value === undefined) return "is not stored";
+  if (value["id"] !== id) return "names another id";
+  if (typeof value["turn"] !== "string") return "names no turn";
+  if (!isObject(value["cause"])) return "names no cause";
+  if (value["base"] !== undefined && typeof value["base"] !== "string") return "names a base that is not an id";
+  if (!isStrings(value["replayed"])) return "does not list what it laid after its start";
+  if (!isStrings(value["took"])) return "does not list the items it took";
+  const status = value["status"];
+  if (typeof status !== "string" || STATUSES[status as StretchStatus] !== true) return "has no status this build knows";
+  if (typeof value["began"] !== "number") return "has no time it began";
+  if (typeof value["from"] !== "number") return "names no entry its work begins after";
+  if (value["last"] !== undefined && typeof value["last"] !== "number") return "names a last entry that is not one";
+  if (value["opening"] !== undefined && typeof value["opening"] !== "number") return "says how many items it took at its start in a form that is not a count";
+  return undefined;
+}
+
+/** Why a stored inbox item cannot be read; none where it can. */
+function whyNotItem(id: string, value: Readonly<{ [key: string]: JsonValue }> | undefined): string | undefined {
+  if (value === undefined) return "is not stored";
+  if (value["id"] !== id) return "names another id";
+  if (typeof value["to"] !== "string" || !isObject(value["from"])) return "names no speaker or no session";
+  if (typeof value["text"] !== "string" || !Array.isArray(value["attached"])) return "holds no words";
+  if (typeof value["turn"] !== "string") return "names no turn";
+  if (typeof value["wake"] !== "boolean" || typeof value["urgent"] !== "boolean") return "does not say whether it wakes or is urgent";
+  if (typeof value["at"] !== "number") return "has no time it was given";
+  if (value["taken"] !== undefined && (!isObject(value["taken"]) || typeof value["taken"]["stretch"] !== "string")) return "names a taker that is not a stretch";
+  return undefined;
+}
+
+function stretchRecord(stored: StoredStretch): StretchRecord {
+  const { from: _from, last: _last, opening: _opening, ...record } = stored;
+  return record;
+}
+
+/** A message's words, its text parts joined: what is matched against an item's words. */
+function wordsOf(message: Message): string {
+  if (typeof message.content === "string") return message.content;
+  return message.content.map((part) => (part.type === "text" ? part.text : "")).join("");
+}
+
+/**
+ * The line rule: of the ended stretches whose turn stands on the line (`places`), in the line's order
+ * and then as they began, the start is the last whose work stands whole on the line (`coverOf`); every
+ * other one on the line is laid after it by its own work, in that order. None where none stands.
+ */
+export function lineRule(ended: readonly StoredStretch[], places: ReadonlyMap<string, number>, byId: ReadonlyMap<string, StoredStretch>): { base?: StoredStretch; replayed: StoredStretch[] } {
+  const on = ended
+    .map((stretch, at) => ({ stretch, at, place: places.get(stretch.turn) }))
+    .filter((one): one is { stretch: StoredStretch; at: number; place: number } => one.place !== undefined)
+    .sort((a, b) => a.place - b.place || a.stretch.began - b.stretch.began || a.at - b.at)
+    .map(({ stretch }) => stretch);
+  const onLine = new Set(on.map((stretch) => stretch.id));
+  for (let at = on.length - 1; at >= 0; at -= 1) {
+    const candidate = on[at]!;
+    const cover = coverOf(candidate, byId);
+    if (cover === undefined || ![...cover].every((id) => onLine.has(id))) continue;
+    return { base: candidate, replayed: on.filter((stretch) => !cover.has(stretch.id)) };
+  }
+  return { replayed: on };
+}
+
+/** The stretches a stretch's work holds: itself, those it laid after its start, and its base's, back to the first; none where one of them is not recorded. */
+function coverOf(stretch: StoredStretch, byId: ReadonlyMap<string, StoredStretch>): Set<string> | undefined {
+  const cover = new Set<string>();
+  let at: StoredStretch | undefined = stretch;
+  while (at !== undefined) {
+    if (cover.has(at.id)) return undefined;
+    cover.add(at.id);
+    for (const id of at.replayed) cover.add(id);
+    if (at.base === undefined) return cover;
+    at = byId.get(at.base);
+  }
+  return undefined;
+}
+
+/** A stretch's work as items of the conversation: as it stood at its last entry, or its own work alone. */
+class Work {
+  readonly #session: string;
+  readonly #entries: readonly EntryRecord[];
+  readonly #byId: ReadonlyMap<string, StoredStretch>;
+  /** The items stretches took at work, by their ids. */
+  readonly #takenAtWork: ReadonlyMap<string, StoredItem>;
+  readonly #of = new Map<string, Item[]>();
+
+  constructor(session: string, entries: readonly EntryRecord[], byId: ReadonlyMap<string, StoredStretch>, takenAtWork: ReadonlyMap<string, StoredItem>) {
+    this.#session = session;
+    this.#entries = entries;
+    this.#byId = byId;
+    this.#takenAtWork = takenAtWork;
+  }
+
+  /** Its work as it stood at its last entry: its last record of its work and the entries after it, or, where it wrote none, the work it began from. */
+  of(stretch: StoredStretch): Item[] {
+    const known = this.#of.get(stretch.id);
+    if (known !== undefined) return known;
+    const range = this.#range(stretch);
+    const at = range.findLastIndex((entry) => entry.kind === VIEW);
+    let items: Item[];
+    if (at >= 0) items = [...itemsOf(range[at]), ...natural(range.slice(at + 1)).map(({ item }) => item)];
+    else {
+      const base = stretch.base !== undefined ? this.#stretch(stretch.base) : undefined;
+      items = [...(base !== undefined ? this.of(base) : []), ...stretch.replayed.flatMap((id) => this.own(this.#stretch(id))), ...this.own(stretch)];
+    }
+    this.#of.set(stretch.id, items);
+    return items;
+  }
+
+  /**
+   * Its own work alone: its input, its answers and its calls' results, in their natural order, with
+   * what was given to its agent at work and went into a request (`rph.queued`, held whole by a record
+   * of its work) after the message of its own it followed there. Urgent words it took at work that no
+   * message of that work holds go straight after its input, in the order taken, so that its work
+   * never reads as if it turned without cause.
+   */
+  own(stretch: StoredStretch): Item[] {
+    const range = this.#range(stretch);
+    const found = natural(range);
+    const queued = new Set<string>();
+    for (const entry of range) {
+      const message = isObject(entry.data) ? entry.data["message"] : undefined;
+      if (entry.kind === QUEUED && message !== undefined) queued.add(JSON.stringify(message));
+    }
+    // Each one heard, once, where a record of the work first held it: after the message of this stretch's own before it there.
+    const heard: { m: Message; after?: { e: number; i: number } }[] = [];
+    const placed = new Set<string>();
+    for (const entry of range) {
+      if (entry.kind !== VIEW) continue;
+      let after: { e: number; i: number } | undefined;
+      for (const item of itemsOf(entry)) {
+        if ("e" in item) {
+          if (item.e > stretch.from) after = item;
+          continue;
+        }
+        const key = JSON.stringify(item.m);
+        if (!queued.has(key) || placed.has(key)) continue;
+        placed.add(key);
+        heard.push({ m: item.m, ...(after !== undefined ? { after } : {}) });
+      }
+    }
+    const told = [...found.map(({ message }) => wordsOf(message)), ...heard.map(({ m }) => wordsOf(m))];
+    const unheard: Item[] = [];
+    for (const id of stretch.took.slice(stretch.opening ?? stretch.took.length)) {
+      const item = this.#takenAtWork.get(id);
+      if (item === undefined || !item.urgent || item.text === "" || told.some((words) => words.includes(item.text))) continue;
+      unheard.push({ m: { role: "user", content: item.text, timestamp: item.taken?.at ?? item.at } });
+    }
+    const own = found.map(({ item }) => item);
+    const input = range.find((entry) => entry.kind === INPUT)?.id;
+    let inputEnd = 0;
+    while (inputEnd < own.length && own[inputEnd]!.e === input) inputEnd += 1;
+    const anchored = new Set(own.map(({ e, i }) => `${e}:${i}`));
+    const afterInput = [...heard.filter(({ after }) => after === undefined || !anchored.has(`${after.e}:${after.i}`)).map(({ m }) => ({ m })), ...unheard];
+    const out: Item[] = inputEnd === 0 ? [...afterInput] : [];
+    own.forEach((item, at) => {
+      out.push(item);
+      if (at === inputEnd - 1) out.push(...afterInput);
+      for (const one of heard) if (one.after !== undefined && one.after.e === item.e && one.after.i === item.i) out.push({ m: one.m });
+    });
+    return out;
+  }
+
+  #range(stretch: StoredStretch): EntryRecord[] {
+    const last = stretch.last;
+    if (last === undefined) throw new StandingRecordUnreadable(this.#session, "work", stretch.id, "has ended with no last entry", stretch);
+    return this.#entries.filter((entry) => entry.id > stretch.from && entry.id <= last);
+  }
+
+  #stretch(id: string): StoredStretch {
+    const stretch = this.#byId.get(id);
+    if (stretch === undefined) throw new StandingRecordUnreadable(this.#session, "work", id, "is named as a stretch but is not recorded", null);
+    return stretch;
+  }
+}

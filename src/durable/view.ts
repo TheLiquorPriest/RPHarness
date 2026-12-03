@@ -81,7 +81,7 @@ export function resultOf(entry: EntryRecord): ToolResultMessage | undefined {
 }
 
 /** An entry's message at its place, as RPH's agent reads it. */
-function messageOf(entry: EntryRecord, i: number): Message | undefined {
+export function messageOf(entry: EntryRecord, i: number): Message | undefined {
   return entry.kind === "pi.tool-result" && i === 0 ? resultOf(entry) : entry.model?.[i];
 }
 

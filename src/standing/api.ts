@@ -5,14 +5,17 @@
 // life of a session (`Standing`), the team that makes a stretch's agent and the harness that puts them
 // together meet here.
 
-import type { AgentRef, RunScope, Scope, SentItem, SessionAtWork, StandingView, StretchStatus, StretchView, Usage } from "../contract/index";
+import type { AgentRef, PromptMessage, RunScope, Sampling, Scope, SentItem, SessionAtWork, StandingView, StretchStatus, StretchView, Usage } from "../contract/index";
+import type { RoleMark } from "../harness/prompt";
 import type { Placed } from "../harness/window";
 import type { Budget } from "../loop/budget";
 import type { PlaceLine } from "../loop/line";
+import type { TextChannel } from "../loop/channel";
 import type { AgentRunner } from "../loop/runner";
 import type { ParentCall, RunTrace } from "../loop/trace";
 import type { LoopMaker, LoopToolResult } from "../loop/types";
 import type { KeptWindow, Window } from "../loop/window";
+import type { TurnPrompt } from "../prompt/prompt";
 
 export type { StretchStatus };
 
@@ -163,6 +166,17 @@ export interface StretchInput {
    * Absent where that item was the owner's word, or where nothing said woke it.
    */
   woke?: { from: Speaker; window?: string };
+  /**
+   * Laid before the stretch's work at each request and kept in neither its conversation nor its
+   * record's view: a writer's prompt as sent (`messages`, the host's, converted for the model the
+   * stretch runs on, each message whose role no model's API places marked by `mark`; `prompt`, the
+   * turn's prompt with its slices found, for each request's parts), with the preset's sampling, the
+   * reply's longest answer and the prefilled start, which is laid after the work while the stretch
+   * has written nothing yet. The definition's `prompt:*` items are not handed besides.
+   */
+  fixed?: { messages: readonly PromptMessage[]; mark?: RoleMark; prompt?: TurnPrompt; sampling?: Sampling; maxTokens?: number; prefill?: string };
+  /** Where its text goes as it streams, where it writes the turn's reply (a writer's stretch). */
+  channel?: TextChannel;
 }
 
 /** A stretch's agent, made: its ref and runner, and what it was handed by name. */

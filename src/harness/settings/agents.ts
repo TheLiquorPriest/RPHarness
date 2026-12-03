@@ -19,6 +19,12 @@
 // 1.2.1's design of agents, item 5): a mapping of skills' names, `*` for the rest, each to a mode.
 // The levels merge it skill by skill, so each skill's nearest level decides it; with none set, the
 // definition's `skills:` holds (`skillStanding` in `src/files/definitions.ts` puts the two in order).
+//
+// And an agent of a definition as a job's first agent (release 1.2.2's design, section 7): the
+// profile it runs on there (`agents.<definition>.jobs.profile`), over its own settings and the
+// profile in force, field by field as `profiles.ts` orders them; and how many jobs whose first agent
+// is of that definition run at once (`agents.<definition>.jobs.atOnce`): one past it waits for a
+// place, as one past `jobs.atOnce` does, and `jobs.atOnce` still counts every job.
 
 import type { Effort } from "../../contract";
 import { SKILL_MODES } from "../../files/api";
@@ -30,6 +36,7 @@ export const EFFORTS: Record<Effort, true> = { off: true, minimal: true, low: tr
 
 const OWN = `agents.${DEFINITION}` as const;
 const LIMIT = `${OWN}.limits` as const;
+const JOBS = `${OWN}.jobs` as const;
 const NO_LIMIT = "no limit";
 const AS_ITS_DEFINITION = "as its definition says";
 
@@ -45,6 +52,10 @@ export const AGENTS = worded(
     cacheRetention: { key: `${OWN}.cacheRetention`, takes: { type: "oneOf", values: ["none", "short", "long", "auto"] }, default: null, orNone: true, none: "as its connection's, else calls.cacheRetention", perConnection: false, at: `${OWN}.cacheRetention` },
     // `~` at a level takes back what the farther levels set, every skill as its definition says.
     skills: { key: `${OWN}.skills`, takes: { type: "choices", values: SKILL_MODES }, default: null, orNone: true, none: AS_ITS_DEFINITION, perConnection: false, at: `${OWN}.skills` },
+    // A job's first agent of this definition runs on this profile, its rows over the agent's own settings and the profile in force; a name no table has is no profile.
+    jobsProfile: { key: `${JOBS}.profile`, takes: { type: "text" }, default: null, orNone: true, none: "no profile of its own", perConnection: false, at: `${JOBS}.profile` },
+    // Jobs whose first agent is of this definition at work at once; one past it waits for a place. At least 1: a job waiting keeps the settings it was queued with, so at 0 it would wait for good.
+    jobsAtOnce: { key: `${JOBS}.atOnce`, takes: { type: "whole", least: 1 }, default: null, orNone: true, none: "no limit of its own", perConnection: false, at: `${JOBS}.atOnce` },
     calls: { key: `${LIMIT}.calls`, takes: { type: "whole", least: 0 }, advise: { below: 1 }, default: null, orNone: true, none: NO_LIMIT, unset: AS_ITS_DEFINITION, perConnection: false, at: `${LIMIT}.calls`, noneKept: true },
     tokensIn: { key: `${LIMIT}.tokensIn`, takes: { type: "whole", least: 0 }, advise: { below: 1 }, default: null, orNone: true, none: NO_LIMIT, unset: AS_ITS_DEFINITION, perConnection: false, at: `${LIMIT}.tokensIn`, noneKept: true },
     tokensOut: { key: `${LIMIT}.tokensOut`, takes: { type: "whole", least: 0 }, advise: { below: 1 }, default: null, orNone: true, none: NO_LIMIT, unset: AS_ITS_DEFINITION, perConnection: false, at: `${LIMIT}.tokensOut`, noneKept: true },

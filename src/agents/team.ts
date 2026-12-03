@@ -39,7 +39,7 @@ import type { AgentDefinition, DefinitionLimits, Fields, Guidance, LinesPart, Pr
 import { userMessage } from "../harness/prompt";
 import { type NamedText, partsOf, sentOf } from "../harness/parts";
 import { placed } from "../harness/requests";
-import type { AgentSettings } from "../harness/settings";
+import type { AgentSettings, RunAt } from "../harness/settings";
 import { type AgentOutcome, AgentRunner, type Budget, type CallTerms, type DescribeMessage, type KeepRequest, type LoopMaker, type LoopToolResult, type ParentCall, type QuestionRules, type RunnerOptions, type RunnerTexts, type RunTrace, type ToolGate, type Work, type WorkInput, type WorkOptions } from "../loop";
 import { PlaceLine } from "../loop/line";
 import { type CompactFacts, Compactor, saveBeforeCompaction } from "../sessions/compact";
@@ -119,8 +119,8 @@ export interface TeamDeps {
   ids(): string;
   /** The models agents run on. */
   models: ModelSource;
-  /** The connection a definition names, found as the lead's is: the model layer's choice, and the name the trace gives it. */
-  connection(definition: AgentDefinition): Promise<{ choice: UserChoice; label: string }>;
+  /** The connection a definition names, found as the lead's is: the model layer's choice, and the name the trace gives it. `at` is where the agent runs that a profile of its own may be set for: a standing session's stretch (its key) or a job's first agent (`connectionOf`). */
+  connection(definition: AgentDefinition, at?: RunAt): Promise<{ choice: UserChoice; label: string }>;
   /** Where an agent of that definition goes on once a call of its was refused under its provider's policy and its retries are spent (`calls.refusalFallback`). None: such a call ends its work. */
   fallback?(definition: AgentDefinition): RunnerOptions["fallback"];
   /** The tools an agent whose definition lists `names` holds: the turn's registry, which holds these three tools too. */
@@ -964,7 +964,8 @@ export class Team implements TeamWork {
     const definition = await d.guidance.definition(call.agent);
     if (definition === undefined) return answer(loaded.words("no_agent", { agent: call.agent }), true);
     const on = origin.on;
-    const connection = await d.connection(on?.connection !== undefined ? onConnection(definition, on.connection) : definition);
+    // A stretch runs on its session's own profile, a job's first agent on its definition's profile for jobs, where they are set.
+    const connection = await d.connection(on?.connection !== undefined ? onConnection(definition, on.connection) : definition, origin.standing !== undefined ? { key: origin.standing.key } : origin.operation === "job" ? { job: true } : undefined);
     let model: AgentModel;
     try {
       model = await d.models.agentModel({ ...connection.choice, ...(on?.model !== undefined ? { model: on.model } : {}), ...(on?.effort !== undefined ? { effort: on.effort } : {}) });

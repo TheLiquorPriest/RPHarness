@@ -31,7 +31,7 @@ import { checkSettingValue, valueWords } from "./check";
 import { CALLS } from "./calls";
 import { COMPACTION } from "./compaction";
 import { DURABLE } from "./durable";
-import { CONNECTION, DEFINITION, frozen, type Group, isNamed, keyParts, type ListedSetting, PROFILE, SELECTOR, type SettingEntry } from "./entry";
+import { CONNECTION, DEFINITION, frozen, type Group, isNamed, KEY, keyParts, type ListedSetting, PROFILE, SELECTOR, type SettingEntry } from "./entry";
 import { HOOKS } from "./hooks";
 import { JOBS } from "./jobs";
 import { LIMITS } from "./limits";
@@ -44,14 +44,15 @@ import { RULES } from "./rules";
 import { TOOLS } from "./tools";
 import { RESUME } from "./resume";
 import { SESSIONS } from "./sessions";
+import { STANDING } from "./standing";
 import { TALK } from "./talk";
 import { TRACE, TRACE_GONE } from "./trace";
 import { USAGE } from "./usage";
 
-export { agentConnection, agentEffort, agentModel, isConnectionOwn, profileInForce, type RunConnection, type RunOf, type Sourced } from "./profiles";
+export { agentConnection, agentEffort, agentModel, isConnectionOwn, profileInForce, type RunAt, type RunConnection, type RunOf, type Sourced } from "./profiles";
 
 /** The groups of settings RPH reads, in the order the list gives them. A new group is one line here. */
-export const GROUPS = [LIMITS, AGENTS, PROFILES, USAGE, JOBS, MODELS, CALLS, REPLY, TOOLS, MCP, HOOKS, RULES, TRACE, PROMPT, COMPACTION, SESSIONS, RESUME, DURABLE, TALK] as const;
+export const GROUPS = [LIMITS, AGENTS, PROFILES, STANDING, USAGE, JOBS, MODELS, CALLS, REPLY, TOOLS, MCP, HOOKS, RULES, TRACE, PROMPT, COMPACTION, SESSIONS, RESUME, DURABLE, TALK] as const;
 
 /** Keys the harness once read and reads no longer, each with what holds in its place. */
 const GONE: Readonly<Record<string, string>> = { ...TRACE_GONE };
@@ -75,8 +76,8 @@ type Taken<D extends SettingEntry> = TakenBy<D["takes"]> | (D extends { readonly
 /** A setting's value: one a level sets, or its default, which is one it takes or none (null). */
 type ValueOf<D extends SettingEntry> = Taken<D> | (null extends D["default"] ? null : never);
 
-/** The named parts of a key: a connection's, a definition's, a profile's or a profile row's name. */
-type Named = typeof CONNECTION | typeof DEFINITION | typeof PROFILE | typeof SELECTOR;
+/** The named parts of a key: a connection's, a definition's, a profile's or a profile row's name, or a standing session's key. */
+type Named = typeof CONNECTION | typeof DEFINITION | typeof PROFILE | typeof SELECTOR | typeof KEY;
 
 /** Where a value lands at the path `P` of `Settings`: none leaves the field out, so a field that may be none is optional, where it is not kept (`K`, the entry's `noneKept`) as null; connections, definitions, profiles and a profile's rows are keyed by name, as the files write them. */
 type Land<P extends string, V, K extends boolean = false> = P extends `${Named}.${infer Rest}`
@@ -185,7 +186,7 @@ function decides(config: JsonObject, path: readonly string[]): boolean {
   return true;
 }
 
-/** Each value a config sets at a key's path, with the path it is set at: one for each name it sets, where the key has named parts (`<connection>`, `<definition>`, `<profile>`, `<selector>`). */
+/** Each value a config sets at a key's path, with the path it is set at: one for each name it sets, where the key has named parts (`<connection>`, `<definition>`, `<profile>`, `<selector>`, `<key>`). */
 function valuesAt(config: JsonValue, parts: readonly string[], path: readonly string[] = []): { path: string[]; value: JsonValue }[] {
   if (parts.length === 0) return [{ path: [...path], value: config }];
   if (!isMapping(config)) return [];

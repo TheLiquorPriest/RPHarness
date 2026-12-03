@@ -6,8 +6,9 @@ level's value stands over a farther one's. `~` sets none where a setting takes i
 does not take is logged and its default holds; a key RPH does not read, in a section where it reads
 others, is logged, but the host's own (`Environment.settingKeys`). `<connection>` stands for a
 connection's name or id, `<definition>` for an agent definition's name, `<profile>` for a profile's
-name and `<selector>` for what a profile's row is for (a definition's name, `lane:<lane>`,
-`tier:<tier>` or `*`).
+name, `<selector>` for what a profile's row is for (a definition's name, `lane:<lane>`,
+`tier:<tier>` or `*`) and `<key>` for a standing session's key (`gm`, `character:<id>`,
+`ensemble:<slug>`; a key with a colon is quoted in YAML: `"character:c-12": { profile: night }`).
 
 Every key follows one convention. Its first part is its group, the section it is shown in. Every part
 is lowerCamel. A time or a size ends with its unit (`Ms`, `Seconds`, `Minutes`, `Hours`, `Days`,
@@ -16,7 +17,8 @@ beside the number; under `limits` the names are the things limited (`limits.turn
 names what it counts. A ceiling is `max<Thing>`, a floor `min<Thing>`; how many run at the same time
 is `atOnce`. A value set for one connection is `connections.<connection>.` and the key it stands for
 there; one set for one agent, `agents.<definition>.` and its key; one set in a profile's row,
-`profiles.<profile>.<selector>.` and its key.
+`profiles.<profile>.<selector>.` and its key; one set for one standing session, `standing.<key>.` and
+its key.
 
 A host lists these from `rp-harness/helpers` (`SETTINGS`: each key, what it takes, its default, its
 name and what it is for) and checks a value with `checkSettingValue`; RPE shows them on its Settings
@@ -61,6 +63,8 @@ words say after "`~`:".
 | `agents.<definition>.effort` | off \\| minimal \\| low \\| medium \\| high \\| xhigh \\| max | as the profile in force, its connection's effort setting, else its definition, says | all | **Effort.** How hard this agent's model reasons, in place of the profile's and its definition's effort: off to max; a level its model does not have is the nearest it has. `~`: its connection's. |
 | `agents.<definition>.cacheRetention` | none \\| short \\| long \\| auto | as its connection's, else calls.cacheRetention | all | **Prompt cache retention of an agent.** How long a provider is asked to keep the prompts of this agent's calls (none, short, long or auto), in place of its connection's setting and calls.cacheRetention. Without it, those hold. |
 | `agents.<definition>.skills` | names, each off \\| listed \\| brief \\| always \\| when, or `~` | as its definition says | all | **Skills.** How each skill stands before this agent, by the skill's name, * for every skill not named: off (not shown, not loaded), listed (in its list of skills), brief (its brief in the agent's opening, its whole text on load), always (its whole text in the agent's opening) or when (loaded by name, or put before it by a rule). Each skill not set here is as its definition says. The levels merge it skill by skill: the nearest that names a skill decides it, and an entry none of the five is passed over. `~`: every skill as its definition says, whatever a farther level sets. |
+| `agents.<definition>.jobs.profile` | text | no profile of its own | all | **Profile as a job's agent.** The profile this agent runs on as a job's first agent: its rows set the agent's connection, model and effort, over the agent's own settings and the profile in force; what its rows leave unset is as for every agent. A name no profile has is no profile. `~`: no profile of its own. |
+| `agents.<definition>.jobs.atOnce` | whole ≥ 1 | no limit of its own | all | **Jobs of this agent at once.** Jobs whose first agent is this agent that run at the same time, across all your chats; a job started past it waits for a place. Jobs at once still counts every job. `~`: no limit of its own. |
 | `agents.<definition>.limits.calls` | whole ≥ 0 | as its definition says | all | **Calls.** Model calls this agent may make in one stretch of its work; past it its work ends at this limit. `~`: no limit. Below 1: At 0 this agent makes no call: its work ends as it starts. |
 | `agents.<definition>.limits.tokensIn` | whole ≥ 0 | as its definition says | all | **Tokens sent.** Tokens this agent's calls may send in one stretch of its work. `~`: no limit. Below 1: At 0 no call of this agent can be sent. |
 | `agents.<definition>.limits.tokensOut` | whole ≥ 0 | as its definition says | all | **Tokens written.** Tokens this agent's model may write in one stretch of its work. `~`: no limit. Below 1: At 0 this agent's model can write nothing. |
@@ -85,12 +89,17 @@ A profile is a named table of rows, each for the agents its selector names, each
 agent's connection, model and effort; `profile` names the one in force, in the global file for every
 chat or in a chat's for that chat alone. Each of the three is resolved on its own, nearest first:
 
-- connection: `agents.<definition>.connection`; the profile in force, its nearest row that names one
-  (the definition's own row, then `lane:<lane>`, `tier:<tier>`, `*`); the definition's `model:`; your
-  default connection.
-- model: `agents.<definition>.model`; the profile's nearest row that names one; the connection's own.
-- effort: `agents.<definition>.effort`; the profile's nearest row that names one;
-  `connections.<connection>.effort`; the definition's `effort:`; the connection's own.
+- connection: for a standing session's stretch, the profile its `standing.<key>.profile` names, its
+  nearest row that names one; for a job's first agent, the one its `agents.<definition>.jobs.profile`
+  names, likewise (a job whose agent stands is its session's stretch: the session's profile first,
+  then the job's); `agents.<definition>.connection`; the profile in force, its nearest row that names
+  one (the definition's own row, then `lane:<lane>`, `tier:<tier>`, `*`); the definition's `model:`;
+  your default connection.
+- model: the session's and the job's profiles, as for the connection; `agents.<definition>.model`;
+  the profile's nearest row that names one; the connection's own.
+- effort: the session's and the job's profiles, as for the connection; `agents.<definition>.effort`;
+  the profile's nearest row that names one; `connections.<connection>.effort`; the definition's
+  `effort:`; the connection's own.
 
 A row that leaves a field unset, or sets it to `~`, hands it to the next row. A `profile` that names
 no table is no profile. A definition whose header has no lane or tier is selected by no `lane:` or
@@ -111,6 +120,16 @@ new name wherever `profile` names the old; and removes one by deleting its table
 | `profiles.<profile>.<selector>.connection` | text | as the profile's next row says | global | **Connection of a profile's row.** The connection, by its name or id, the agents this row is for run on while the profile is in force (default for your default connection); an agent's own setting stands over it. A row is for an agent definition by its name, lane:<lane>, tier:<tier> or * for every agent; the nearest row that sets it holds: the definition's, its lane's, its tier's, then *. |
 | `profiles.<profile>.<selector>.model` | text | as the profile's next row says | global | **Model of a profile's row.** The model, by its id, the agents this row is for are sent on their connection while the profile is in force, in place of the connection's own; an agent's own setting stands over it. |
 | `profiles.<profile>.<selector>.effort` | off \\| minimal \\| low \\| medium \\| high \\| xhigh \\| max | as the profile's next row says | global | **Effort of a profile's row.** How hard the agents this row is for reason while the profile is in force, off to max, over their connection's effort setting and their definition's effort; an agent's own setting stands over it. |
+
+## `standing`
+
+A standing session's own settings, by its key, in the global file for that session in every chat or
+in a chat's for that chat alone. A session's profile stands over its agent's own settings and the
+profile in force, field by field (see `profile` and `profiles`).
+
+| Key | Takes | Default | Levels | What it is |
+|---|---|---|---|---|
+| `standing.<key>.profile` | text | no profile of its own | global, chat | **Profile of a session.** The profile this standing session runs on, by the session's key (gm, character:<id>, ensemble:<slug>): its rows set the session's connection, model and effort, over the agent's own settings and the profile in force; what its rows leave unset is as for every agent. Set in your global file for every chat, or in a chat's for that chat alone; a name no profile has is no profile. `~`: no profile of its own. |
 
 ## `connections`
 

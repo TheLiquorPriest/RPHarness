@@ -1575,7 +1575,7 @@ export class Turn {
     if (deps === undefined || this.#windows === undefined) throw new Error("A stretch's team was asked for before the turn's team was made.");
     const { loops: _loops, batches: _batches, delegated: _delegated, ...own } = deps;
     const windows = this.#windows;
-    const team = new Team({ ...own, key, stretchWindows: { open: (agent, made) => windows.open(agent, made) } });
+    const team = new Team({ ...own, key, connection: (definition, at) => connectionOf(this.#c.connections, this.scope, definition, this.#c.env.log, this.#settings, at), stretchWindows: { open: (agent, made) => windows.open(agent, made) } });
     const made: string[] = [];
     return {
       make: async (input) => {

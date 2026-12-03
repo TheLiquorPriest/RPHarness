@@ -421,7 +421,8 @@ test("a stretch whose request hook throws on its seat ends failed with the cause
   await s.trace.seen(() => s.trace.of("run_ended").length === ended + 1);
   expect(s.trace.of("run_ended").at(-1)?.event.outcome).toMatchObject({ status: "failed", error: { code: "failed", detail: "Fixture: the disk is full." } });
   expect(s.logged.filter((line) => line.message === "A standing session's stretch failed.").map((line) => line.fields?.["error"])).toEqual(["Fixture: the disk is full."]);
-  expect((await s.harness.sessions.standing(USER, CHAT))[0]).toMatchObject({ state: "idle", stretches: 1, waiting: { words: 0, payloads: 0 }, last: { status: "failed" } });
+  expect((await s.harness.sessions.standing(USER, CHAT))[0]).toMatchObject({ state: "idle", stretches: 1, waiting: { words: 0, payloads: 0 }, last: { status: "failed", error: "Fixture: the disk is full." } });
+  expect(await s.harness.sessions.stretches(USER, CHAT, "t1")).toMatchObject([{ key: "gm", status: "failed", error: "Fixture: the disk is full." }]);
   expect(s.model.requests).toHaveLength(2);
 
   expect(await s.harness.live.tell(USER, CHAT, "@gm", "Fixture words: and now?")).toBe("woken");

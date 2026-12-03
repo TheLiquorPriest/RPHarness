@@ -1,9 +1,9 @@
 // The kit's part `standing` (release 1.2.2's design, section 6): a definition whose header says
 // `standing: true` is a session of the chat that lives across turns, on a database the host places
 // by its session id. Words reach it, wake it, wait for it without waking it, or go before it while it
-// works; a restart loses nothing of it; and where the host keeps the turns the kit plays on its line,
-// a swipe takes back what the session lived under the swiped turn and what was said under it, and
-// the turn shown again brings them back. Every text is invented.
+// works; a stretch that fails shows its cause in the views; a restart loses nothing of it; and where
+// the host keeps the turns the kit plays on its line, a swipe takes back what the session lived under
+// the swiped turn and what was said under it, and the turn shown again brings them back. Every text is invented.
 
 import { existsSync } from "node:fs";
 import { expect } from "bun:test";
@@ -30,6 +30,15 @@ export function standingCases(make: KitFactory, gives: KitGives): void {
       const [gm] = await play.harness.sessions.standing(play.scope.user, play.scope.chat);
       expect(gm).toMatchObject({ key: "kit-gm", definition: "kit-gm", stretches: 1, state: "idle", last: { turn: "kit-play-1", status: "done", words: "Kit ruling: the jump fails." } });
       expect(existsSync(await play.host.env.durable!.file({ user: play.scope.user, chat: play.scope.chat, session: gm!.session }))).toBe(true);
+    }),
+  );
+
+  caseNeeding(gives, ["standing"], "a stretch that fails shows its cause whole in the session's view and among its turn's stretches", () =>
+    played(make, { "kit-chief": [says({ to: "@kit-gm", text: "Kit words: rule on the jump.", wait: true }, "s-1"), reply("She waits.")], "kit-gm": [{ pieces: [], end: { error: "400: Kit provider error: a bad request." } }] }, async (play) => {
+      await play.turn("kit-play-1", "kit-chief");
+      const [gm] = await play.harness.sessions.standing(play.scope.user, play.scope.chat);
+      expect(gm).toMatchObject({ key: "kit-gm", state: "idle", last: { turn: "kit-play-1", status: "failed", error: "400: Kit provider error: a bad request." } });
+      expect(await play.harness.sessions.stretches(play.scope.user, play.scope.chat, "kit-play-1")).toMatchObject([{ key: "kit-gm", status: "failed", error: "400: Kit provider error: a bad request." }]);
     }),
   );
 

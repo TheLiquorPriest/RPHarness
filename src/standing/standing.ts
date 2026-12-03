@@ -767,7 +767,7 @@ export class Standing implements StandingApi {
       });
       if (!("runner" in made)) {
         words = made.content.map((part) => (part.type === "text" ? part.text : "")).join("");
-        await record.end(stretch.id, "failed", { usage: emptyUsage(), words });
+        await record.end(stretch.id, "failed", { usage: emptyUsage(), words, ...(words !== "" ? { error: words } : {}) });
         ended = "failed";
         if (owner !== undefined) outcome = { status: "failed", released: false, usage: emptyUsage() };
         return;
@@ -811,7 +811,7 @@ export class Standing implements StandingApi {
     } catch (error) {
       words = errorText(error);
       this.#d.log.error("A standing session's stretch failed.", { user: chat.user, chat: chat.chat, key: session.key, stretch: stretch.id, error: words });
-      if (ended === undefined) await record.end(stretch.id, "failed", { usage: emptyUsage(), words }).catch(() => undefined);
+      if (ended === undefined) await record.end(stretch.id, "failed", { usage: emptyUsage(), words, error: words }).catch(() => undefined);
       status = "failed";
       if (owner !== undefined) outcome ??= { status: "failed", released: false, usage: emptyUsage() };
     } finally {
@@ -1043,7 +1043,7 @@ export class Standing implements StandingApi {
         state: this.#stateOf(user, chat, key, held),
         stretches: stretches.length,
         ...(newest !== undefined
-          ? { last: { stretch: newest.id, turn: newest.turn, ...("job" in newest.cause && newest.cause.job !== undefined ? { job: newest.cause.job } : {}), status: newest.status, began: newest.began, ...(newest.ended !== undefined ? { ended: newest.ended } : {}), usage: newest.usage ?? emptyUsage(), words: newest.words ?? "" } }
+          ? { last: { stretch: newest.id, turn: newest.turn, ...("job" in newest.cause && newest.cause.job !== undefined ? { job: newest.cause.job } : {}), status: newest.status, began: newest.began, ...(newest.ended !== undefined ? { ended: newest.ended } : {}), usage: newest.usage ?? emptyUsage(), words: newest.words ?? "", ...(newest.error !== undefined ? { error: newest.error } : {}) } }
           : {}),
         ...(newest?.window !== undefined ? { window: newest.window } : {}),
         waiting: { words, payloads: waiting.length - words },
@@ -1060,7 +1060,7 @@ export class Standing implements StandingApi {
     for (const key of Object.keys(await this.#keys(user, chat))) {
       for (const stretch of await this.#read(state, key, (record) => record.stretches())) {
         if (stretch.turn !== turn) continue;
-        out.push({ key, stretch: stretch.id, turn: stretch.turn, cause: stretch.cause, status: stretch.status, began: stretch.began, ...(stretch.ended !== undefined ? { ended: stretch.ended } : {}) });
+        out.push({ key, stretch: stretch.id, turn: stretch.turn, cause: stretch.cause, status: stretch.status, began: stretch.began, ...(stretch.ended !== undefined ? { ended: stretch.ended } : {}), ...(stretch.error !== undefined ? { error: stretch.error } : {}) });
       }
     }
     return out;

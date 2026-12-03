@@ -437,6 +437,8 @@ export interface StretchView {
   status: StretchStatus;
   began: number;
   ended?: number;
+  /** Where it failed, whatever caused it: its cause, whole, as its record keeps it. */
+  error?: string;
 }
 
 /** A standing session of a chat (`SessionsApi.standing`). */
@@ -450,8 +452,8 @@ export interface StandingView {
   state: "idle" | "working" | "waiting" | "listening" | "paused";
   /** Stretches recorded, on every line. */
   stretches: number;
-  /** Its newest stretch on the chat's line at its head that has ended, whole. */
-  last?: { stretch: string; turn: string; job?: string; status: StretchStatus; began: number; ended?: number; usage: Usage; words: string };
+  /** Its newest stretch on the chat's line at its head that has ended, whole; `error`, where it failed, its cause, whole, as its record keeps it. */
+  last?: { stretch: string; turn: string; job?: string; status: StretchStatus; began: number; ended?: number; usage: Usage; words: string; error?: string };
   /** The tokens of its own work at that stretch's last request, and its model's window (null: not known). */
   window?: { tokens: number; of: number | null };
   /** Words no stretch took that stand on the chat's line at its head. */

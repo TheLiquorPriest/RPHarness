@@ -3,7 +3,7 @@
 // cancel a job, switch jobs off or hold them all, hold one that waits, start one again, answer a job
 // that asks; compact a session on his word; make the opening blocks afresh (Apply now). The helpers module lists those members once, and both
 // repositories' tests read the list: here, that every name on it is a member of the harness, and
-// that no source of RPH but the folder host's command line calls one. Everything here is invented.
+// that no source of RPH but the folder host's command line and the kit's play parts calls one. Everything here is invented.
 import { afterEach, expect, test } from "bun:test";
 import { readdir, readFile } from "node:fs/promises";
 import { join, relative } from "node:path";
@@ -19,6 +19,8 @@ afterEach(async () => {
 const SRC = join(import.meta.dir, "..", "..", "src");
 /** The one place a press may come from inside RPH: the folder host's command line. */
 const COMMAND_LINE = /^src\/hosts\/folder\/(command|cli)/;
+/** The kit's play parts stand in for the owner, as the command line does: they play his own words to a session, which the contract asks a host to carry. */
+const KIT_PLAY: Record<string, true> = { "src/testing/kit/standing.ts": true, "src/testing/kit/say.ts": true, "src/testing/kit/windows.ts": true };
 /** The names a harness member is held under in RPH's own source: the live view's hub too. */
 const HELD_AS: Record<string, string[]> = { live: ["live", "hub"], jobs: ["jobs"], sessions: ["sessions"], definitions: ["definitions"] };
 
@@ -56,7 +58,7 @@ test("the scan sees a call of a member on the list, and passes over a comment, a
   expect(calls("// harness.jobs.cancel(user, id)\n/* sessions.compact(scope) */\nstart(scope: Scope): void;\nrunner.start(input);\nholds.add(run, 'paused');")).toEqual([]);
 });
 
-test("no RPH source but the folder host's command line calls a member of the owner-only list, and every name on the list is a member of the harness's API", async () => {
+test("no RPH source but the folder host's command line and the kit's play parts calls a member of the owner-only list, and every name on the list is a member of the harness's API", async () => {
   const s = (open = await stage({ answers: [] }));
   const harness = s.harness as unknown as Record<string, Record<string, unknown>>;
   expect(OWNER_ONLY.length).toBeGreaterThan(0);
@@ -70,7 +72,7 @@ test("no RPH source but the folder host's command line calls a member of the own
   const callers: Record<string, string[]> = {};
   for (const path of await sources(SRC)) {
     const where = relative(join(SRC, ".."), path);
-    if (COMMAND_LINE.test(where)) continue;
+    if (COMMAND_LINE.test(where) || KIT_PLAY[where] === true) continue;
     const found = calls(await readFile(path, "utf8"));
     if (found.length > 0) callers[where] = found;
   }

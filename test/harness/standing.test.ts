@@ -457,3 +457,59 @@ test("a stop of the session frees a stretch whose model never answers and does n
   await s.harness.close();
   expect(never.isOpen).toBe(false);
 });
+
+/** The words a stretch whose agent cannot be made ends failed with, as its record keeps them. */
+const NO_MODEL = "gm was not started: there is no model for it to run on.";
+
+/** A stage whose chat has played a turn, on which, once armed, the model is not found for the asks after the first `skip`, as often as `fails` says: a stretch so failed has taken its words, and its input is not laid. */
+async function failingModel(fails: number, answers: Parameters<typeof stage>[0]["answers"]) {
+  const failed = { n: 0, armed: false, skip: 0 };
+  const s = (open = await stage({
+    files: FILES,
+    modelAsked: () => {
+      if (!failed.armed || failed.n >= fails) return;
+      if (failed.skip > 0) {
+        failed.skip -= 1;
+        return;
+      }
+      failed.n += 1;
+      throw new Error("Fixture: the model's connection is gone.");
+    },
+    answers: [{ pieces: [{ text: "<reply>Fixture reply: the night is calm.</reply>" }] }, ...answers],
+  }));
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome).toMatchObject({ status: "released" });
+  failed.armed = true;
+  return { s, failed };
+}
+
+test("words a stretch took that failed before its input was laid wake the session again, once: the next stretch works them, once", async () => {
+  const { s, failed } = await failingModel(1, [{ pieces: [{ text: "Fixture ruling: the gate is barred." }] }]);
+  const ended = s.trace.of("run_ended").length;
+  expect(await s.harness.live.tell(USER, CHAT, "@gm", "Fixture words: bar the gate.")).toBe("woken");
+  await s.trace.seen(() => s.trace.of("run_ended").length === ended + 1);
+  expect(failed.n).toBe(1);
+  expect(s.model.requests).toHaveLength(2);
+  expect(times(s.model.requests[1]!, "Fixture words: bar the gate.")).toBe(1);
+  expect((await s.harness.sessions.standing(USER, CHAT))[0]).toMatchObject({ stretches: 2, waiting: { words: 0, payloads: 0 }, last: { status: "done", words: "Fixture ruling: the gate is barred." } });
+  expect((await s.harness.sessions.stretches(USER, CHAT, "t1")).map((one) => [one.status, one.error])).toEqual([
+    ["failed", NO_MODEL],
+    ["done", undefined],
+  ]);
+});
+
+test("words woken again after a failure before the input was laid wait if the stretch that takes them fails so too: no third try, the cause on the record and in the view", async () => {
+  const { s, failed } = await failingModel(Number.POSITIVE_INFINITY, [
+    { pieces: [{ call: "say", args: { to: "@gm", text: "Fixture words: bar the gate.", wait: true }, id: "s-1" }] },
+    { pieces: [{ text: "<reply>Fixture reply: the gate stays open.</reply>" }] },
+  ]);
+  // The lead's own model is found; the GM's is not, each time its stretch asks. The turn ends once every stretch its words began has ended.
+  failed.skip = 1;
+  expect((await s.turn(request("t2", { lead: "chief", parent: "t1" }))).outcome).toMatchObject({ status: "released", reply: "Fixture reply: the gate stays open." });
+  expect(failed.n).toBe(2);
+  expect(s.model.requests).toHaveLength(3);
+  expect((await s.harness.sessions.standing(USER, CHAT))[0]).toMatchObject({ state: "idle", stretches: 2, waiting: { words: 1, payloads: 0 }, last: { status: "failed", error: NO_MODEL } });
+  expect((await s.harness.sessions.stretches(USER, CHAT, "t2")).map((one) => [one.status, one.error])).toEqual([
+    ["failed", NO_MODEL],
+    ["failed", NO_MODEL],
+  ]);
+});

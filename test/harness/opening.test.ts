@@ -223,6 +223,34 @@ test("a given item marked for the opening is in the Author's opening block once;
   expect(parts.find((part) => part.kind === "given")).toEqual({ kind: "given", part: "map:drawn", path: "@global/.agents/chief.md", level: "global", where: "opening" });
 });
 
+test("what a definition's opening names is handed once, in its opening block, to a one-off sub-agent as to a lead and a standing session's stretch", async () => {
+  const drawn = "Fixture drawn layer: three rooms and a stair.";
+  const def = (name: string, header: string) => `---\nname: ${name}\ndescription: Fixture ${name}.\nmodel: default\n${header}opening: [map:drawn]\n---\nFixture ${name}: do as you are asked.\n`;
+  const s = (open = await stage({
+    files: { ...TREE, ".agents/chief.md": def("chief", "tools: [delegate, say]\ngiven: [prompt:*]\n"), ".agents/scout.md": def("scout", "tools: []\n"), ".agents/warden.md": def("warden", "standing: true\ntools: []\n") },
+    events: (inner) => ({
+      ...inner,
+      attachments: async (scope, agent, refs, moment) => [...(await inner.attachments(scope, agent, refs, moment)), ...refs.filter((ref) => ref.ref === "map:drawn").map((ref) => ({ name: ref.ref, text: drawn }))],
+    }),
+    answers: [
+      { pieces: [{ call: "delegate", args: { agent: "scout", brief: "Fixture brief: look at the stair." }, id: "d-1" }] },
+      { pieces: [{ text: "Fixture scout: the stair is clear." }] },
+      { pieces: [{ call: "say", args: { to: "@warden", text: "Fixture words: keep the door.", wait: true }, id: "s-1" }] },
+      { pieces: [{ text: "Fixture warden: the door is kept." }] },
+      RELEASE,
+    ],
+  }));
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  expect(s.model.requests).toHaveLength(5);
+  for (const call of s.model.requests) {
+    const sent = call.messages.map((message) => textOf(message));
+    expect(sent[0]!.split(drawn)).toHaveLength(2);
+    expect(sent.slice(1).join("\n")).not.toContain(drawn);
+  }
+  const told = s.told.filter((told) => told.kind === "attachments").flatMap((told) => (told.payload as AttachmentRef[]).filter((ref) => ref.ref === "map:drawn").map((ref) => ref.from));
+  expect(told).toEqual(["opening", "opening", "opening"]);
+});
+
 test("a pinned file is told to the host with from pin, and the definition view's given holds no pin; deleted in the middle of a session, the lead's next run logs it as a file pinned for the lead and is handed nothing for it", async () => {
   const s = (open = await stage({
     files: { ...TREE, [`${CHAT}config.yml`]: "stack:\n  pins:\n    - { file: persistent-workspace/plan.md, agent: chief }\n", [`${CHAT}persistent-workspace/plan.md`]: `${PLAN}\n` },

@@ -981,8 +981,8 @@ export class Team implements TeamWork {
     if (held.missing.length > 0) d.unregistered(definition.name, held.missing);
     // Its opening block, made as every agent's is (§5.2), by the one builder, naming its own folder where its host gives it one.
     const ownFolder = await ownFolderOf(d.env.files, d.trace.scope, ref, tools);
-    // A stretch's opening is made at each stretch, what its definition's `opening:` names found for it now, as its `given:` is.
-    const opened = stand === undefined || definition.opening.length === 0 ? undefined : await this.#opened(definition, ref, moment, own);
+    // What its definition's `opening:` names, found for it now, as its `given:` is, and laid in its opening block: every agent's, whether it stands or not (a stretch's at each stretch). A fork holds them already, in the block its caller's window holds.
+    const opened = definition.opening.length === 0 ? undefined : await this.#opened(definition, ref, moment, own);
     const block = await openingOf({ guidance: d.guidance, agent: definition.name, definition, tools, isTool: (name) => d.hold([name]).tools.length > 0, skills: d.skills(definition.name), fields, log: d.env.log, ...(ownFolder !== undefined ? { own: ownFolder } : {}), ...(opened !== undefined ? { items: { given: opened, layout: own.given } } : {}) });
     origin.opening?.(block);
     const instructions = block.text;
@@ -1077,14 +1077,16 @@ export class Team implements TeamWork {
     const again = new Map<string, string | undefined>(wanted.named.map((name) => [name, given.blocks.find((block) => block.name === name)?.text]));
     // What its caller's answer ends with: a purpose its definition does not have, then each name nobody could give, then each its caller could not hand on.
     const unknown = wanted.unknown && call.for !== undefined ? [loaded.words("no_purpose", { ...fields, ...purposeFields(definition, call.for) })] : [];
-    const reports = [...unknown.filter((line): line is string => line !== undefined), ...this.#lost(given, fields, loaded)];
+    const reports = [...unknown.filter((line): line is string => line !== undefined), ...(opened !== undefined ? this.#lost(opened, fields, loaded) : []), ...this.#lost(given, fields, loaded)];
     // Its start record names only what it was handed, each with its size and who chose it.
     // A text handed as it is was chosen by the caller's call, as an item it names is.
     const chosen: Wanted[] = [...wanted.list, ...sources.map((source): Wanted => ({ ref: source.name, from: "delegate" }))];
-    return { ref, runner, given: attachments.map((block) => block.name), missing: given.missing, reports, sent: sentOf(attachments, chosen, options.terms.charsPerToken), found, limits: model.limits, again, session, model: model.model, ...(limits?.messages !== undefined ? { most: limits.messages } : {}), ...(anchor !== undefined ? { anchor } : {}) };
+    // Its opening block's items first, as a lead's start record names them.
+    const openedSent: SentItem[] = (opened?.blocks ?? []).map((block) => ({ name: block.name, tokens: tokensOf(block.text, options.terms.charsPerToken), from: "opening" }));
+    return { ref, runner, given: attachments.map((block) => block.name), missing: given.missing, reports, sent: [...openedSent, ...sentOf(attachments, chosen, options.terms.charsPerToken)], found, limits: model.limits, again, session, model: model.model, ...(limits?.messages !== undefined ? { most: limits.messages } : {}), ...(anchor !== undefined ? { anchor } : {}) };
   }
 
-  /** What a stretch's definition's `opening:` names, found for the stretch's moment, each under its name as the definition writes it, so that its opening block finds it. */
+  /** What a definition's `opening:` names, found for the agent's moment (a stretch's, or its call's), each under its name as the definition writes it, so that its opening block finds it. */
   async #opened(definition: AgentDefinition, ref: AgentRef, moment: AttachMoment, own: Loaded): Promise<Given> {
     const d = this.#d;
     const slice = d.slice?.bind(d);

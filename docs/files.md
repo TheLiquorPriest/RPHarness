@@ -386,8 +386,8 @@ words the GM's stretch ended with.
 
 ### Shared windows
 
-A shared window is a named room several agents open into their own windows ([The
-window](#the-window)): parts with versions, a conversation, members and a lock. Its name is a path
+A shared window is a text that several agents hold in their own windows ([The window](#the-window)),
+each seeing what the others write in it: parts with versions, a conversation, members and a lock. Its name is a path
 (`gm/table` is inside `gm`). Its life is the turn, the scene or the chat, and it is read as the line
 of the turn it is read at stands: a version written under a swiped turn is off its sibling's line. Its
 maker is its owner; writers write and mend its parts; readers read; every member may speak into it

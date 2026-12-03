@@ -279,8 +279,14 @@ against one port with `runKitPart(name, area, make)`.
 Then it plays the harness over the whole host, in three parts, each case on a host made again over a
 place of its own holding the play seed (`kitPlaySeed()`: the kit's chat, RPH's shipped files as its
 shipped level, the kit's agent definitions at the global level, and `cast`, the characters the chat
-keeps, which your `names.played` finds by id or by name). Each definition answers from a script, so
-no model is called.
+keeps). Lay it as you lay `KIT_SEED`. Where your shipped level has its own copy of a file the seed
+also lays, yours is laid over the seed's and stands; no case holds the wording of a shipped file.
+Each definition answers from a script, so no model is called.
+
+You keep your own ids. The kit never expects a character's id to be the one `cast` gives: it asks
+your `names.played` for the character by its name (`Wren Alder`, told the definition) and reads the
+id you answer, and expects that character's session at `<definition>:<your id>` and a call naming
+either the name or your id to reach it.
 
 - `standing`: a lead's words wake a session's stretch and its last words answer the wait, its
   database where your `durable` port places it; the owner's payload waits without waking, words that
@@ -288,21 +294,28 @@ no model is called.
   session, its inbox and its work, and a `delegate` to its definition goes on from it; a swipe takes
   back what the session lived and what was said under the swiped turn, and the turn shown again
   brings them back; a chat made new has no source.
-- `say`: `@<definition>:<name>` and `@<definition>:<id>` reach one session, `played` told the
+- `say`: `@<definition>:<name>` and `@<definition>:<your id>` reach one session, `played` told the
   definition; words into a window wake its writer and never its reader, who sees them when it opens
   the window; an answer comes back through `listen`; `speaks:` narrows whom an agent speaks to; an
   agent a run starts reaches no session and speaks into a window it is a member of.
 - `windows`: a turn's window made, written, locked, refused to a writer, amended with a reason and its
-  members changed, read whole; a scene's and the chat's window read after a restart; the chat's
-  windows kept in your `Places.windows`; a scene's window read as the line stands; the reply as the
-  window `reply` under the reply tools; `window:<name>` given to a member and not to another.
+  members changed, read whole; what another agent writes in a window an agent holds open, shown to it
+  once and not again; a scene's and the chat's window read after a restart, and the window a session's
+  stretch made, wrote in and spoke into found whole after one; the chat's windows kept in your
+  `Places.windows`; a scene's window read as the line stands; the reply as the window `reply` under
+  the reply tools; `window:<name>` given to a member and not to another.
+
+The kit does not check that a branched chat's sessions begin as its source's stood: that needs a host
+that makes a branch, and no host the kit plays makes one. Its `source` case asks only that a chat made
+new has none.
 
 Tell it what you give of the optional ports (`KitGives`): `standing` (your `durable` port), `line`
 (`chat.line`, with your factory's `plays`), `source`, `played` and `windows` (`Places.windows`). A
 case that needs what you do not declare is skipped, its name ending `(not asked: …)` with what it
-wants, and counted among the skips; a host that gives `chat.line`, `chat.source`, `names.played` or
-`Places.windows` without declaring it, or declares one it does not give, fails the case "the host
-gives the optional ports its run of the kit declares". A host that keeps the line of turns gives
+wants, and counted among the skips. A host that gives one of them without declaring it, or declares
+one it does not give, fails the case "the host gives the optional ports its run of the kit
+declares"; giving `durable` is giving standing sessions, since the harness runs them on any host that
+gives it, so a host with `durable` declares `standing`. A host that keeps the line of turns gives
 `plays` beside its environment: `turn(scope, prompt, parent?)`, the turn the kit is about to play,
 made after `parent`, with the prompt your chat application would have sent; `left(scope)`, a turn
 swiped away. The kit tells the harness itself.

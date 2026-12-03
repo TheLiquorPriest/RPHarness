@@ -1,9 +1,10 @@
-// The kit's part `windows` (release 1.2.2's design, section 6.4): shared windows, named rooms of parts
-// with versions, a conversation, members the owner changes and a lock the owner amends with a reason,
-// whose life is a turn, a scene or the chat; the reply as the turn's window `reply`, written by the
-// reply tools; a window given to an agent by name (`window:<name>`); and every window read whole by
-// the host (`Harness.windows.read`), after a restart too, as the line of the turn it is read at
-// stands. Every text is invented.
+// The kit's part `windows` (release 1.2.2's design, section 6.4): shared windows, each a text that
+// several agents hold in their own windows, each seeing what the others write in it: parts with
+// versions, a conversation, members the owner changes and a lock the owner amends with a reason, its
+// life a turn, a scene or the chat; what changed in one shown once to an agent that holds it open;
+// the reply as the turn's window `reply`, written by the reply tools; a window given to an agent by
+// name (`window:<name>`); and every window read whole by the host (`Harness.windows.read`), after a
+// restart too, as the line of the turn it is read at stands. Every text is invented.
 
 import { expect } from "bun:test";
 import type { KitFactory } from "./context";
@@ -105,6 +106,60 @@ export function windowCases(make: KitFactory, gives: KitGives): void {
         const sky = async (turn: string) => (await play.harness.windows.read({ ...play.scope, turn }, "kit-shore"))?.parts[0]?.versions.map((v) => v.text);
         expect(await sky("kit-play-2b")).toEqual(["Kit sky: grey."]);
         expect(await sky("kit-play-2")).toEqual(["Kit sky: grey.", "Kit sky: clear."]);
+      },
+    ),
+  );
+
+  caseNeeding(gives, [], "what another agent writes in a window an agent holds open is shown to it at its next request, once, and not again at the call after", () =>
+    played(
+      make,
+      {
+        "kit-chief": [
+          calls("window", { make: { name: "kit-board", life: "turn", members: [{ who: "kit-scribe", as: "writer" }], parts: [{ name: "tide", text: "Kit board: low." }] }, open: ["kit-board"] }, "w-1"),
+          calls("delegate", { agent: "kit-scribe", brief: "Kit brief: mark the tide on the board." }, "d-1"),
+          calls("window", {}, "w-2"),
+          reply("The tide is marked."),
+        ],
+        "kit-scribe": [write("kit-board", "tide", "Kit board: high at noon.", "ws-1"), words("Kit scribe: done.")],
+      },
+      async (play) => {
+        await play.turn("kit-play-1", "kit-chief");
+        const seen = (index: number) => requestText(play.models["kit-chief"]!, index).split("Kit board: high at noon.").length - 1;
+        expect(seen(1)).toBe(0);
+        expect(seen(2)).toBeGreaterThan(0);
+        expect(seen(3)).toBe(seen(2));
+      },
+    ),
+  );
+
+  caseNeeding(gives, ["standing"], "the shared window a standing session's stretch made, wrote in and spoke into is found whole by a harness over the host made again", () =>
+    played(
+      make,
+      {
+        "kit-chief": [calls("say", { to: "@kit-gm", text: "Kit words: count the boats into a ledger.", wait: true }, "s-1"), reply("The boats are counted.")],
+        "kit-gm": [
+          calls("window", { make: { name: "kit-ledger", life: "scene", parts: [{ name: "count", text: "Kit count: none yet." }] } }, "w-1"),
+          write("kit-ledger", "count", "Kit count: three boats.", "ww-1"),
+          calls("say", { to: "kit-ledger", text: "Kit ledger: counted at dusk." }, "s-2"),
+          words("Kit ruling: three boats."),
+        ],
+      },
+      async (play) => {
+        await play.turn("kit-play-1", "kit-chief");
+        await play.restart();
+        const { turn: _turn, ...head } = play.scope;
+        const ledger = await play.harness.windows.read(head, "kit-ledger");
+        expect(ledger).toMatchObject({ life: "scene", members: { owner: "@kit-gm" } });
+        expect(ledger?.parts.map((p) => [p.name, p.versions.map((v) => [v.by, v.text])])).toEqual([
+          [
+            "count",
+            [
+              ["kit-gm", "Kit count: none yet."],
+              ["kit-gm", "Kit count: three boats."],
+            ],
+          ],
+        ]);
+        expect(ledger?.conversation.map((line) => [line.from, line.text])).toEqual([["kit-gm", "Kit ledger: counted at dusk."]]);
       },
     ),
   );

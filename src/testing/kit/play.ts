@@ -17,9 +17,9 @@ import { KIT_SEED, type KitFile, type KitSeed } from "./seed";
 
 /**
  * The optional ports for standing sessions and shared windows a host gives, as its run of the kit
- * declares them. The kit holds a host to each it declares, and fails a host that gives one of the
- * chat's line, its source, `played` or the windows' place without declaring it; a case that needs
- * one the host does not declare is not asked, and says so in its name.
+ * declares them. The kit holds a host to each it declares, and fails a host that gives one without
+ * declaring it (giving `durable` is giving standing sessions: the harness runs them on any host that
+ * gives it); a case that needs one the host does not declare is not asked, and says so in its name.
  */
 export interface KitGives {
   /** Standing sessions: the host gives `durable`, and the kit's standing sessions are played on it. */
@@ -252,13 +252,12 @@ export function caseNeeding(gives: KitGives, needs: readonly (keyof KitGives)[],
 }
 
 /**
- * The case every run of a part asks: the host gives what its run of the kit declares, and of the
- * chat's line, its source, `played` and the windows' place nothing it does not declare, so a host
- * that has a port is held to it. A host that gives `durable` and does not declare standing
- * sessions is let be: its standing cases are not asked.
+ * The case every run of a part asks: the host gives what its run of the kit declares, and nothing
+ * of these ports it does not declare, so a host that has one is held to it. A host that gives
+ * `durable` gives standing sessions, since the harness runs them on any host that gives it.
  */
 export function gaveCases(make: KitFactory, gives: KitGives): void {
-  test("the host gives the optional ports its run of the kit declares, and none of the new ones it does not", async () => {
+  test("the host gives the optional ports its run of the kit declares, and none it does not", async () => {
     const seed = await kitPlaySeed();
     const place = await mkdtemp(join(tmpdir(), "rph-kit-gives-"));
     const host = await make(seed, place);
@@ -266,14 +265,14 @@ export function gaveCases(make: KitFactory, gives: KitGives): void {
       const env = host.env;
       const places = await env.files.places(seed.scope);
       const given = {
+        standing: env.durable !== undefined,
         line: env.chat.line !== undefined,
         source: env.chat.source !== undefined,
         played: env.names?.played !== undefined,
         windows: places.windows !== undefined,
       };
-      const declared = { line: gives.line === true, source: gives.source === true, played: gives.played === true, windows: gives.windows === true };
+      const declared = { standing: gives.standing === true, line: gives.line === true, source: gives.source === true, played: gives.played === true, windows: gives.windows === true };
       expect(given).toEqual(declared);
-      if (gives.standing === true) expect(env.durable).toBeDefined();
       if (gives.line === true) expect(host.plays).toBeDefined();
     } finally {
       await host.close();

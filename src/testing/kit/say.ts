@@ -12,24 +12,32 @@ import { caseNeeding, type KitGives, played, requestText, resultText } from "./p
 import { calls, reply, says, words } from "./standing";
 
 export function sayCases(make: KitFactory, gives: KitGives): void {
-  caseNeeding(gives, ["standing", "played"], "`@<definition>:<words>` reaches one session, keyed by the host's id, whether the words name the character or its id; `played` is told the definition", () =>
-    played(
+  caseNeeding(gives, ["standing", "played"], "`@<definition>:<words>` reaches one session, keyed by the host's own id for the character, whether the words name the character or that id; `played` is told the definition", () => {
+    // The host keeps its own ids: the character the seed's cast names, as the host's `played` finds it by name.
+    let wren: { id: string; name: string } | undefined;
+    return played(
       make,
       {
-        "kit-chief": [says({ to: "@kit-character:Wren Alder", text: "Kit words: what do you see?", wait: true }, "s-1"), says({ to: "@kit-character:kit-c-1", text: "Kit words: and now?", wait: true }, "s-2"), reply("Wren looks out.")],
+        "kit-chief": [
+          says({ to: "@kit-character:Wren Alder", text: "Kit words: what do you see?", wait: true }, "s-1"),
+          () => says({ to: `@kit-character:${wren!.id}`, text: "Kit words: and now?", wait: true }, "s-2") as never,
+          reply("Wren looks out."),
+        ],
         "kit-character": [words("Kit Wren: a sail."), words("Kit Wren: two sails.")],
       },
       async (play) => {
+        wren = await play.host.env.names!.played!(play.scope, "Wren Alder", "kit-character");
+        expect(wren).toBeDefined();
         await play.turn("kit-play-1", "kit-chief");
         const began = play.of("stretch_began").map((r) => r.event.stretch);
-        expect(began.map((s) => s.key)).toEqual(["kit-character:kit-c-1", "kit-character:kit-c-1"]);
+        expect(began.map((s) => s.key)).toEqual([`kit-character:${wren!.id}`, `kit-character:${wren!.id}`]);
         expect(began[1]!.base).toBe(began[0]!.id);
         expect(play.played).toContainEqual({ plays: "Wren Alder", definition: "kit-character" });
-        expect(requestText(play.models["kit-character"]!, 0)).toContain("Wren Alder");
+        expect(requestText(play.models["kit-character"]!, 0)).toContain(wren!.name);
         expect(resultText(play.of("tool_ended").find((r) => r.event.callId === "s-2"))).toContain("Kit Wren: two sails.");
       },
-    ),
-  );
+    );
+  });
 
   caseNeeding(gives, ["standing"], "words said into a window wake its writer, whose words answer the wait; its reader is never woken by them, and sees them when it opens the window", () =>
     played(

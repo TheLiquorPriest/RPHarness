@@ -117,12 +117,15 @@ export function workflowTool(deps: BaseToolsDeps, own: WorkflowDeps): OwnTool {
       const phase = text(given, "phase")?.trim() || undefined;
       const agent = ctx.agent;
       const words = await linesOf(guidance, WORKFLOW_PART);
-      const names = async (): Promise<string[]> => (await guidance.workflows()).map((workflow) => workflow.name);
+      const inForce = async (): Promise<{ names: string[]; workflow_count: number }> => {
+        const names = (await guidance.workflows()).map((workflow) => workflow.name);
+        return { names, workflow_count: names.length };
+      };
       const chosen = own.runs.chosen(agent);
       const target = named ?? chosen;
-      if (target === undefined) return answer(words(phase === undefined ? "nothing_named" : "none_chosen", { names: await names() }), true);
+      if (target === undefined) return answer(words(phase === undefined ? "nothing_named" : "none_chosen", await inForce()), true);
       const workflow = await guidance.workflow(target);
-      if (workflow === undefined) return answer(words("not_found", { name: target, names: await names() }), true);
+      if (workflow === undefined) return answer(words("not_found", { name: target, ...(await inForce()) }), true);
       const phases = workflow.phases.map((p) => p.name);
       const entered = phase === undefined ? undefined : workflow.phases.find((p) => p.name === phase);
       if (phase !== undefined && entered === undefined) return answer(words("no_phase", { name: workflow.name, phase, phases, phase_count: phases.length }), true);

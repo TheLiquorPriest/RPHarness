@@ -131,3 +131,27 @@ test("the sentence about a workflow's phases is said once in each answer that ha
   expect(times("w-6", "Its phases")).toBe(0);
   expect(times("w-6", "It names no phases.")).toBe(1);
 });
+
+test("the workflows in force are named once in each answer that names them when three are in force, and not at all when none is", async () => {
+  const CALLS = [
+    { pieces: [{ call: "workflow", args: { phase: "watch" }, id: "w-1" }] },
+    { pieces: [{ call: "workflow", args: {}, id: "w-2" }] },
+    { pieces: [{ call: "workflow", args: { name: "day-watch" }, id: "w-3" }] },
+    RELEASE,
+  ];
+  const three = (open = await stage({ files: { ...FILES, ".workflows/quiet-hour.md": "---\nwhen: an hour with nothing to keep\n---\nFixture quiet hour.\n", ".workflows/dawn-call.md": "---\nwhen: the first light\n---\nFixture dawn call.\n" }, answers: CALLS }));
+  expect((await three.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  const sentence = /The workflows in force: ([^.]*)\./g;
+  for (const id of ["w-1", "w-2", "w-3"]) {
+    const found = [...answerTo(three, id).text.matchAll(sentence)];
+    expect(found).toHaveLength(1);
+    expect(found[0]![1]!.split(", ").sort()).toEqual(["dawn-call", "night-watch", "quiet-hour"]);
+  }
+  expect(answerTo(three, "w-3").text).not.toContain("No workflow is in force.");
+  await three.close();
+
+  const none = (open = await stage({ files: { ".agents/chief.md": CHIEF }, answers: CALLS }));
+  expect((await none.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  for (const id of ["w-1", "w-2", "w-3"]) expect(answerTo(none, id).text).not.toContain("The workflows in force");
+  expect(answerTo(none, "w-3").text.split("No workflow is in force.")).toHaveLength(2);
+});

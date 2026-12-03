@@ -6,7 +6,7 @@ loaded: You chose the workflow {{name}}. Its instructions follow.{{#phase_count}
 phase_listed: - {{phase}}: {{line}}{{#skills}} (it gives you the skills {{skills}} whole){{/skills}}
 already: You chose the workflow {{name}}. Its instructions are already before you{{#handed}}, in this turn's briefing{{/handed}}.{{#phase_count}} Its phases: {{phases}}.{{/phase_count}}
 phase: You are in the phase {{phase}} of the workflow {{name}}: {{line}}{{#skills}} It gives you the skills {{skills}} whole; they follow.{{/skills}}{{#before}} The skills {{before}} are already before you.{{/before}}
-nothing_named: workflow did nothing: it was given neither a workflow's name nor a phase.{{#names}} The workflows in force: {{names}}.{{/names}}
-none_chosen: workflow did nothing: no workflow has been chosen in this run, so it has no phases to enter. Name one with name.{{#names}} The workflows in force: {{names}}.{{/names}}
+nothing_named: workflow did nothing: it was given neither a workflow's name nor a phase.{{#workflow_count}} The workflows in force: {{names}}.{{/workflow_count}}
+none_chosen: workflow did nothing: no workflow has been chosen in this run, so it has no phases to enter. Name one with name.{{#workflow_count}} The workflows in force: {{names}}.{{/workflow_count}}
 no_phase: workflow did nothing: the workflow {{name}} has no phase {{phase}}.{{#phase_count}} Its phases: {{phases}}.{{/phase_count}}{{^phases}} It names no phases.{{/phases}}
-not_found: workflow did nothing: there is no workflow {{name}} in force.{{#names}} The workflows in force: {{names}}.{{/names}}{{^names}} No workflow is in force.{{/names}}
+not_found: workflow did nothing: there is no workflow {{name}} in force.{{#workflow_count}} The workflows in force: {{names}}.{{/workflow_count}}{{^names}} No workflow is in force.{{/names}}

@@ -1,6 +1,7 @@
 // The agents' thinking in the chat's thinking block (§10.7, as the setting `progress.thinking` lets it go there): each piece of a
 // turn's agents' thinking goes to the sink as the model writes it, a stretch at a time, one agent's call from its first piece to its
-// end. A call that thinks while another's stretch is shown is held, then given whole once that stretch ends, and goes on as it is
+// end. A call that thinks while another's stretch is shown is held, then given whole once that stretch ends, the oldest held of the
+// ended stretch's lane first (agents of no lane are one lane) and, where its lane holds none, the oldest held; a call goes on as it is
 // written if it has not ended by then, so no stretch's pieces come inside another's and none is given twice. A progress line between
 // two pieces of a stretch heads its next piece again; after the reply has begun to go out, nothing more is given.
 import type { AgentRef, ReplySink } from "../contract";
@@ -60,7 +61,7 @@ export class ThinkingFeed {
     const key = keyOf(agent, call);
     if (this.#shown === key) {
       this.#shown = null;
-      this.#next();
+      this.#next(agent.agentLane);
     } else {
       const held = this.#held.get(key);
       if (held !== undefined) held.ended = true;
@@ -72,7 +73,7 @@ export class ThinkingFeed {
     for (const held of this.#held.values()) if (held.agent.id === agent.id) held.ended = true;
     if (this.#shown?.startsWith(`${agent.id}\u0000`) === true) {
       this.#shown = null;
-      this.#next();
+      this.#next(agent.agentLane);
     }
   }
 
@@ -85,17 +86,28 @@ export class ThinkingFeed {
     return this.#o.shown === "all" || (this.#o.shown === "lead" && agent.id === this.#o.lead);
   }
 
-  /** The held calls in the order they began, each given whole, until one whose call goes on: its stretch is shown from there. */
-  #next(): void {
+  /** The held calls given whole, each time the oldest of the ended stretch's lane, else the oldest, until one whose call goes on: its stretch is shown from there. */
+  #next(lane: string | undefined): void {
     while (this.#shown === null) {
-      const first = this.#held.entries().next();
-      if (first.done === true) return;
-      const [key, held] = first.value;
+      const next = this.#oldest(lane);
+      if (next === undefined) return;
+      const [key, held] = next;
       this.#held.delete(key);
       if (!this.#o.open()) continue;
       this.#give(held.agent, held.text, true);
-      if (!held.ended) this.#shown = key;
+      if (held.ended) lane = held.agent.agentLane;
+      else this.#shown = key;
     }
+  }
+
+  /** The oldest held call whose agent is of the lane, else the oldest held one. */
+  #oldest(lane: string | undefined): [string, Held] | undefined {
+    let first: [string, Held] | undefined;
+    for (const entry of this.#held) {
+      if (entry[1].agent.agentLane === lane) return entry;
+      first ??= entry;
+    }
+    return first;
   }
 
   #give(agent: AgentRef, text: string, first: boolean): void {

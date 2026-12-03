@@ -10,6 +10,12 @@ import { FakeClock, SinkRecorder } from "../loop/support";
 const LEAD: AgentRef = { id: "lead-1", definition: "lead" };
 const GM: AgentRef = { id: "gm-2", definition: "gm" };
 const WREN: AgentRef = { id: "character-3", definition: "character", plays: "char-wren" };
+// Agents of two lanes, as a team of departments gives them; the lead and the GM are of none.
+const PLANNER: AgentRef = { id: "planner-4", definition: "planner", agentLane: "plan" };
+const OUTLINER: AgentRef = { id: "outliner-5", definition: "outliner", agentLane: "plan" };
+const VOICE: AgentRef = { id: "voice-6", definition: "voice", agentLane: "cast" };
+const CHORUS: AgentRef = { id: "chorus-7", definition: "chorus", agentLane: "cast" };
+const ECHO: AgentRef = { id: "echo-8", definition: "echo", agentLane: "cast" };
 
 function feed(shown: ThinkingShown, open: () => boolean = () => true): { thinking: ThinkingFeed; given: [string, string, boolean][] } {
   const given: [string, string, boolean][] = [];
@@ -73,6 +79,49 @@ describe("the thinking a turn's agents give the chat", () => {
     closing.thinking.piece(LEAD, 1, "After.");
     closing.thinking.ended(LEAD, 1);
     expect(closing.given).toEqual([["lead", "Before.", true]]);
+  });
+
+  test("a stretch ended gives the oldest held of its own lane next, and only where its lane holds none the oldest held", () => {
+    const { thinking, given } = feed("all");
+    thinking.piece(VOICE, 1, "Voice.");
+    thinking.piece(PLANNER, 1, "Plan one.");
+    thinking.piece(CHORUS, 1, "Chorus.");
+    thinking.piece(OUTLINER, 1, "Plan two.");
+    thinking.piece(LEAD, 1, "Lead.");
+    thinking.piece(ECHO, 1, "Echo.");
+    for (const held of [PLANNER, CHORUS, OUTLINER, LEAD, ECHO]) thinking.ended(held, 1);
+    thinking.agentEnded(VOICE);
+    expect(given).toEqual([
+      ["voice", "Voice.", true],
+      ["chorus", "Chorus.", true],
+      ["echo", "Echo.", true],
+      ["planner", "Plan one.", true],
+      ["outliner", "Plan two.", true],
+      ["lead", "Lead.", true],
+    ]);
+  });
+
+  test("agents of no lane are one group, and the held stretch of the lane that goes on is shown as it is written, then its lane's next follows", () => {
+    const { thinking, given } = feed("all");
+    thinking.piece(LEAD, 1, "Lead.");
+    thinking.piece(PLANNER, 1, "Plan one.");
+    thinking.piece(GM, 1, "GM begins.");
+    thinking.piece(OUTLINER, 1, "Plan two.");
+    thinking.piece(WREN, 1, "Wren.");
+    thinking.ended(PLANNER, 1);
+    thinking.ended(OUTLINER, 1);
+    thinking.ended(WREN, 1);
+    thinking.ended(LEAD, 1);
+    thinking.piece(GM, 1, " GM goes on.");
+    thinking.ended(GM, 1);
+    expect(given).toEqual([
+      ["lead", "Lead.", true],
+      ["gm", "GM begins.", true],
+      ["gm", " GM goes on.", false],
+      ["character", "Wren.", true],
+      ["planner", "Plan one.", true],
+      ["outliner", "Plan two.", true],
+    ]);
   });
 });
 

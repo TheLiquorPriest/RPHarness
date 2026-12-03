@@ -722,7 +722,7 @@ export class Turn {
       // Whether a rule that interrupts stops the agent's call, by its connection's setting (`remind` reminds instead).
       stops: async (agent) => {
         const own = agent.id === this.#lead.id ? definition : await guidance.definition(agent.definition);
-        return interruptFor(settings, own === undefined ? { id: null, name: null } : await this.#connection(own)) === "stop";
+        return interruptFor(settings, own === undefined ? { id: null, name: null } : await connectionOf(this.#c.connections, this.scope, own, this.#c.env.log, this.#settings, agent.key !== undefined ? { key: agent.key } : undefined)) === "stop";
       },
       // An agent started by one of its own definition (a fork, an instance handed a piece) is its caller's work: the rules of a moment speak to the caller.
       instance: (agent) => agent.parent !== undefined && (agent.parent === this.#lead.id ? this.#lead.definition : this.#team?.definitionOf(agent.parent)) === agent.definition,

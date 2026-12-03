@@ -144,3 +144,16 @@ test("a job's first agent runs on its definition's profile for jobs, and the job
   expect(startedOn(s, "counter")).toEqual(["ledger-line"]);
   expect(await s.harness.jobs.dayCount({ user: started.scope.user }, "ledger-line")).toMatchObject({ count: 1, max: 5 });
 });
+
+test("a stream rule that interrupts a stretch reads the connection of its session's profile: set there to remind, it reminds", async () => {
+  const rule = "---\ndescription: Fixture lamp-talk.\nagents: [seer]\nscope: [text]\ncondition: 'lamp shows'\n---\nFixture: say what the lamp lights.\n";
+  const s = (open = await stage({
+    config: [...PROFILE_TABLES, "agents:", "  seer: { connection: own-line }", "standing:", "  seer: { profile: lamplight }", "connections:", "  lamp-line:", "    rules: { interrupt: remind }", ""].join("\n"),
+    files: { ...FILES, ".rules/lamp-talk.md": rule },
+    answers: [{ pieces: [{ call: "say", args: { to: "@seer", text: "Fixture words: what does the lamp show?", wait: true }, id: "s-1" }] }, { pieces: [{ text: "The lamp shows the harbour." }] }, { pieces: [{ text: "It lights the quay." }] }, { pieces: [{ text: "<reply>The lamp shows the harbour.</reply>" }] }],
+  }));
+
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  expect(startedOn(s, "seer")).toEqual(["lamp-line"]);
+  expect(s.trace.of("rule_fired").map((record) => `${record.event.firing.rule} ${record.event.firing.action}`)).toEqual(["lamp-talk remind"]);
+});

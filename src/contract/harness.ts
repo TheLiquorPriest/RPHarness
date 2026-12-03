@@ -456,7 +456,7 @@ export interface StandingView {
   window?: { tokens: number; of: number | null };
   /** Words no stretch took that stand on the chat's line at its head. */
   waiting: { words: number; payloads: number };
-  /** Its database is open in this process (as `SessionView.live`). */
+  /** It is held in this process now, which it is only while it is at work, waited on, or being given words. */
   live?: true;
 }
 

@@ -5,7 +5,7 @@ description: How the words others said to a standing session since it last worke
 ## Said to you since you last worked
 
 {{#items}}
-### From {{#owner}}the owner{{/owner}}{{^owner}}{{from}}{{/owner}}{{#window}}, into the window {{window}}{{/window}}, at {{at}}{{#urgent}} (urgent){{/urgent}}{{#waits}} (waits for your answer){{/waits}}
+### From {{#owner}}the player{{/owner}}{{^owner}}{{from}}{{/owner}}{{#window}}, into the window {{window}}{{/window}}, at {{at}}{{#urgent}} (urgent){{/urgent}}{{#waits}} (waits for your answer){{/waits}}
 
 {{text}}
 {{#attached}}
@@ -21,7 +21,7 @@ description: How the words others said to a standing session since it last worke
 ## What reached you without asking anything
 
 {{#items}}
-### From {{#owner}}the owner{{/owner}}{{^owner}}{{from}}{{/owner}}{{#window}}, into the window {{window}}{{/window}}, at {{at}}
+### From {{#owner}}the player{{/owner}}{{^owner}}{{from}}{{/owner}}{{#window}}, into the window {{window}}{{/window}}, at {{at}}
 
 {{text}}
 {{#attached}}

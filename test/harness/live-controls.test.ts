@@ -173,3 +173,31 @@ describe("his words into a window of a run going", () => {
     expect(s.trace.of("window_changed").some((record) => record.event.window === "far-shore" && record.event.op === "said" && record.event.by === "owner")).toBe(true);
   });
 });
+
+describe("his pause of a turn's lead", () => {
+  test("holds the lead by its key before its next request, at work and in the next run, until he lets it go", async () => {
+    const held = gate();
+    const s = (open = await stage({ files: { ".agents/lead.md": LEAD }, answers: [{ pieces: [{ hold: held }, MORE] }, { pieces: [{ text: "<reply>The door is open.</reply>" }] }, { pieces: [{ text: "<reply>The door shuts.</reply>" }] }] }));
+    const live = s.harness.live;
+    // No lead of that key has worked here yet.
+    expect(live.pauseSession(USER, CHAT, "lead")).toBe(false);
+    const first = s.turn(request("t1", { lead: "lead" }));
+    await s.trace.seen((record) => record.event.kind === "call_started");
+    expect(live.pauseSession(USER, CHAT, "lead")).toBe(true);
+    expect(live.pauseSession(USER, CHAT, "lead")).toBe(false);
+    held.open();
+    await s.trace.seen((record) => record.event.kind === "paused");
+    expect(s.model.requests).toHaveLength(1);
+    expect(live.letGoSession(USER, CHAT, "lead")).toBe(true);
+    expect((await first).outcome.status).toBe("released");
+    expect(s.trace.of("paused").map((record) => [record.agent?.key, record.event.call])).toEqual([["lead", 2]]);
+
+    // Paused between its runs: the next turn's lead waits before its first request.
+    expect(live.pauseSession(USER, CHAT, "lead")).toBe(true);
+    const second = s.turn(request("t2", { lead: "lead", parent: "t1" }));
+    await s.trace.seen((record) => record.event.kind === "paused" && record.event.call === 1);
+    expect(s.model.requests).toHaveLength(2);
+    expect(live.letGoSession(USER, CHAT, "lead")).toBe(true);
+    expect((await second).outcome).toMatchObject({ status: "released", reply: "The door shuts." });
+  });
+});

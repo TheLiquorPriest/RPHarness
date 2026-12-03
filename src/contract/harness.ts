@@ -716,7 +716,7 @@ export interface LiveApi {
   say(user: string, run: string, words: string): boolean;
   /**
    * The owner's words, as `say` puts words: `to` as `say` writes it (`@<key>`, `@<definition>:<words>`,
-   * or a shared window's name: those of the chat's turn at work, its scenes' and its own). To a
+   * or a shared window's name: those of the chat's turn at work, its scenes' and its own, and those of every run of the chat going, an off-screen job's among them). To a
    * session: into its inbox, waking it unless `wake` is false, before it at its next request where
    * `urgent` and it is at work; between turns they are recorded under the chat's newest turn, so a
    * swipe of that reply takes them back. Into a window: a line of its conversation, and to its owner
@@ -726,9 +726,9 @@ export interface LiveApi {
    * are stored. Owner's presses only.
    */
   tell(user: string, chat: string, to: string, words: string, options?: { wake?: boolean; urgent?: boolean }): Promise<"at-work" | "inbox" | "woken" | "window" | false>;
-  /** Holds one standing session: its agent waits before its next request, a stretch begun meanwhile before its first, each emitting `paused`, and the call-level `resumed` when let go. False where it was held already or there is no such session. Owner's presses only. */
+  /** Holds one standing session, or a turn's lead by its key (`author`): its agent waits before its next request, a stretch or a lead's run begun meanwhile before its first, each emitting `paused`, and the call-level `resumed` when let go. False where it was held already or there is no such session or lead. Owner's presses only. */
   pauseSession(user: string, chat: string, key: string): boolean;
-  /** Lets his hold of one standing session go; false where there was none. Owner's presses only. */
+  /** Lets his hold of one standing session or lead go; false where there was none. Owner's presses only. */
   letGoSession(user: string, chat: string, key: string): boolean;
   /** Stops the stretch of one session under way, and what it started; its inbox and its work so far stay. False where no stretch of it is at work. Owner's presses only. */
   stopSession(user: string, chat: string, key: string): boolean;

@@ -245,7 +245,7 @@ interface ChatState {
   readonly untold: Map<string, TraceEvent[]>;
   /** Without the host's line: each turn in the order first met. */
   readonly met: Map<string, number>;
-  /** Every session key this process has met in the chat (spoken to, or listed), held or not: what the owner may pause. */
+  /** Every session key this process has met in the chat (spoken to, or listed), and every turn's lead's key once its run worked here, held or not: what the owner may pause. */
   readonly known: Set<SessionKey>;
   places?: PlaceLine;
 }
@@ -1103,6 +1103,8 @@ export class Standing implements StandingApi {
     const key = ref.key ?? ref.definition;
     const lead: Lead = { key, ref, runner, cause: this.#causes.get(cause.ids.run), scope, mail: [] };
     chat.leads.set(key, lead);
+    // The owner may pause a turn's lead by its key, at work or between its runs: the next run's lead waits before its first request.
+    chat.known.add(key);
     this.#pulse();
     return {
       waiting: async () => {

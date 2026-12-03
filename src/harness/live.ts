@@ -42,7 +42,7 @@ interface Subscriber {
 }
 
 export class LiveHub implements LiveApi {
-  readonly #runs = new Map<string, Omit<RunView, "held">>();
+  readonly #runs = new Map<string, Omit<RunView, "held" | "sessions">>();
   /** The owner's hand on each run going on (C-19). */
   readonly holds = new Holds();
   readonly #subscribers = new Set<Subscriber>();
@@ -73,7 +73,7 @@ export class LiveHub implements LiveApi {
   }
 
   /** A run began. */
-  started(view: Omit<RunView, "held">): void {
+  started(view: Omit<RunView, "held" | "sessions">): void {
     this.#runs.set(view.run, { ...view, agents: [...view.agents] });
   }
 
@@ -91,7 +91,8 @@ export class LiveHub implements LiveApi {
   }
 
   running(user: string): RunView[] {
-    return [...this.#runs.values()].filter((view) => view.scope.user === user).map((view) => ({ ...view, agents: [...view.agents], held: this.holds.held(view.run) }));
+    // No standing session works in this build of the hub yet, so none counts to a run.
+    return [...this.#runs.values()].filter((view) => view.scope.user === user).map((view) => ({ ...view, agents: [...view.agents], held: this.holds.held(view.run), sessions: [] }));
   }
 
   /** The owner's hand on a run, for the runners that work in it. */
@@ -109,6 +110,23 @@ export class LiveHub implements LiveApi {
 
   say(user: string, run: string, words: string): boolean {
     return this.#owns(user, run) && this.holds.say(run, words);
+  }
+
+  // No standing session is kept yet: the owner's words reach none, and there is none to hold or stop.
+  async tell(): Promise<false> {
+    return false;
+  }
+
+  pauseSession(): boolean {
+    return false;
+  }
+
+  letGoSession(): boolean {
+    return false;
+  }
+
+  stopSession(): boolean {
+    return false;
   }
 
   #owns(user: string, run: string): boolean {

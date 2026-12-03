@@ -7,7 +7,7 @@ import type { Environment } from "./environment";
 import type { RuleFiring } from "./events";
 import type { LayerLevel, SkillMode } from "./files";
 import type { ModelsApi, ToolsAs } from "./models";
-import type { AgentOperation, TraceDelta, TraceRecord } from "./trace";
+import type { AgentOperation, StretchBegan, TraceDelta, TraceRecord } from "./trace";
 import type { JobPage, JobQuery } from "./store";
 import type { Carry, LimitHit, ReplySink, ResumableTurn, ResumePoint, TurnOutcome, TurnRequest } from "./turn";
 import type { ListedFact } from "./facts";
@@ -62,6 +62,8 @@ export interface JobView {
   leave?: string[];
   /** The character its agent plays, by name, as its start named it (`plays`); kept so a job started again, or waiting again after a restart, plays it too. */
   plays?: string;
+  /** The standing session its agent ran as, where its definition stands (`standing: true`): the job's run is that session's stretch. */
+  key?: string;
   /** The limits of its own its start gave. */
   limits?: JobLimits;
   /** What its agent was not given: the names in `attach` nobody could find (§4.8). */
@@ -319,8 +321,10 @@ export interface SessionView {
   id: string;
   user: string;
   chat: string;
-  /** What it is (S-5): a scene's, a sub-agent's run, a job's run, or a talk thread. */
-  kind: "scene" | "agent" | "job" | "talk";
+  /** What it is (S-5): a scene's, a sub-agent's run, a job's run, a talk thread, or a standing session (its root, with its database, keyed by `key`). */
+  kind: "scene" | "agent" | "job" | "talk" | "standing";
+  /** For a standing session: its key (`character:c-12`, `gm`). */
+  key?: string;
   /** For an agent's, a job's or a talk's: what started it (S-5). */
   parent?: SessionParent;
   /** For an agent's, a job's or a talk's: the agent's definition. */
@@ -411,10 +415,100 @@ export interface SessionsApi {
    * (`SeatHeld`): a store open in a process is copied by asking that process.
    */
   copyStore(owner: { user: string; chat?: string; session: string }, to: string): Promise<StoreCopy>;
+  /** The chat's standing sessions, from their records, none read whole. */
+  standing(user: string, chat: string): Promise<StandingView[]>;
+  /** The stretches recorded under `turn`, session by session: who lived that turn. */
+  stretches(user: string, chat: string, turn: string): Promise<StretchView[]>;
 }
 
 /** What `SessionsApi.copyStore` did: the copy's size in bytes, or that the session has no store. */
 export type StoreCopy = { copied: true; bytes: number } | { copied: false; reason: "none" };
+
+/** How a standing session's stretch ended, or that it is at work (`working`); `cut`: a restart cut it off, its work kept. */
+export type StretchStatus = "working" | "done" | "asked" | "limit" | "stopped" | "failed" | "cut";
+
+/** One stretch of a standing session, as its record keeps it. */
+export interface StretchView {
+  key: string;
+  stretch: string;
+  /** The turn it is recorded under. */
+  turn: string;
+  cause: StretchBegan["cause"];
+  status: StretchStatus;
+  began: number;
+  ended?: number;
+}
+
+/** A standing session of a chat (`SessionsApi.standing`). */
+export interface StandingView {
+  key: string;
+  /** Its root session's id, which its database is placed by (`DurablePort.file`). */
+  session: string;
+  definition: string;
+  /** The host's id of the character or group it plays, where it plays one. */
+  plays?: string;
+  state: "idle" | "working" | "waiting" | "listening" | "paused";
+  /** Stretches recorded, on every line. */
+  stretches: number;
+  /** Its newest stretch on the chat's line at its head that has ended, whole. */
+  last?: { stretch: string; turn: string; job?: string; status: StretchStatus; began: number; ended?: number; usage: Usage; words: string };
+  /** The tokens of its own work at that stretch's last request, and its model's window (null: not known). */
+  window?: { tokens: number; of: number | null };
+  /** Words no stretch took that stand on the chat's line at its head. */
+  waiting: { words: number; payloads: number };
+  /** Its database is open in this process (as `SessionView.live`). */
+  live?: true;
+}
+
+/** A standing session at work in a run (`RunView.sessions`). */
+export interface SessionAtWork {
+  key: string;
+  /** Its stretch's agent's handle in this run. */
+  agent: string;
+  agentLane?: string;
+  tier?: string;
+  state: "working" | "waiting" | "listening" | "paused";
+  /** The stretch's id. */
+  stretch: string;
+  /** When its stretch began. */
+  since: number;
+}
+
+// ---------------------------------------------------------------- shared windows
+
+/**
+ * A shared window as it stands on the line of the scope's turn (a turn's window: that turn's; at the
+ * chat's head where the scope names none). Each `by` and `from` is a session's or a lead's key, a
+ * helper's handle, or `owner`.
+ */
+export interface SharedWindowView {
+  name: string;
+  life: "turn" | "scene" | "chat";
+  /**
+   * Each a session's key written `@<key>`, a definition's name (its every agent), or `*` (every agent
+   * of the chat). Words said into the window go to its owner and its writers; a reader sees them as
+   * part of the window, with what changed since it last looked, and is never woken by them.
+   */
+  members: { owner: string; writers: string[]; readers: string[] };
+  /** Locked whole; null where it is not. */
+  lock: { by: string; at: number } | null;
+  parts: {
+    name: string;
+    order: number;
+    /** Locked alone, where the window is not locked whole. */
+    lock?: { by: string; at: number };
+    /** Every version, oldest first, each whole; an amendment of a locked part with its owner's reason. */
+    versions: { version: number; by: string; at: number; turn: string; text: string; reason?: string }[];
+  }[];
+  conversation: { from: string; text: string; at: number; turn: string }[];
+  /** The windows inside it, by their names. */
+  inside: string[];
+}
+
+export interface WindowsApi {
+  /** A shared window read whole, as the line of `scope.turn` stands (at the chat's head where it names none); undefined where there is none of that name. A read: it changes nothing. */
+  read(scope: Scope, name: string): Promise<SharedWindowView | undefined>;
+}
 
 /** A compaction as the Sessions page shows it (S-8). */
 export interface CompactionView {
@@ -560,11 +654,14 @@ export interface PartsApi {
 export interface RunView {
   run: string;
   scope: RunScope;
-  what: "turn" | "job" | "talk";
+  /** A turn's run, a job's, a talk's, or a stretch of a standing session the owner's words woke (`stretch`). */
+  what: "turn" | "job" | "talk" | "stretch";
   agents: AgentRef[];
   started: number;
   /** Whether it is held now: by the owner's pause, by all jobs held, or by a job that asks. */
   held: boolean;
+  /** The standing sessions whose stretches count to this run, at work now; empty where none. */
+  sessions: SessionAtWork[];
 }
 
 /** Which runs to follow: a user's, one chat's, or one run. */
@@ -593,6 +690,24 @@ export interface LiveApi {
   letGo(user: string, run: string): boolean;
   /** Says something to the run's main agent, which hears it at its next call as the owner's words and the trace shows it (C-19); false: he has no such run, or the words are empty. Owner's presses only, or the agent the owner talks with, on his word in a talk (C-24). */
   say(user: string, run: string, words: string): boolean;
+  /**
+   * The owner's words, as `say` puts words: `to` as `say` writes it (`@<key>`, `@<definition>:<words>`,
+   * or a shared window's name: those of the chat's turn at work, its scenes' and its own). To a
+   * session: into its inbox, waking it unless `wake` is false, before it at its next request where
+   * `urgent` and it is at work; between turns they are recorded under the chat's newest turn, so a
+   * swipe of that reply takes them back. Into a window: a line of its conversation, and to its owner
+   * and writer sessions as payloads unless `wake`. Answers what became of them (`at-work`: heard at
+   * its next request; `inbox`: taken at its next stretch; `woken`: a stretch begun; `window`: said
+   * into the window), false where `to` names no standing session and no window; settles once they
+   * are stored. Owner's presses only.
+   */
+  tell(user: string, chat: string, to: string, words: string, options?: { wake?: boolean; urgent?: boolean }): Promise<"at-work" | "inbox" | "woken" | "window" | false>;
+  /** Holds one standing session: its agent waits before its next request, a stretch begun meanwhile before its first, each emitting `paused`, and the call-level `resumed` when let go. False where it was held already or there is no such session. Owner's presses only. */
+  pauseSession(user: string, chat: string, key: string): boolean;
+  /** Lets his hold of one standing session go; false where there was none. Owner's presses only. */
+  letGoSession(user: string, chat: string, key: string): boolean;
+  /** Stops the stretch of one session under way, and what it started; its inbox and its work so far stay. False where no stretch of it is at work. Owner's presses only. */
+  stopSession(user: string, chat: string, key: string): boolean;
 }
 
 // ---------------------------------------------------------------- usage
@@ -682,6 +797,10 @@ export interface DefinitionView {
   /** Its tier and lane as its header names them (`tier:`, `lane:`); absent where it names none. Code refuses nothing by either. */
   tier?: string;
   lane?: string;
+  /** Its header's `standing:`: its agents are standing sessions of the chat, keyed by what they play. Absent where it does not stand. */
+  standing?: true;
+  /** Its header's `speaks:`: the sessions and windows its agents may speak to (`@character:*`, `@gm`, a window's name). Absent: every session, and every window it is a member of. */
+  speaks?: string[];
   /** The families of tools its search does not reach (`out_of_reach:`). */
   outOfReach: string[];
 }
@@ -1029,8 +1148,9 @@ export interface Harness {
   /**
    * Answers one turn. The reply goes to `sink` as it is written, ending at release with `finish`;
    * the lead's run may go on after (§10.9), and a kept sub-agent past it (§13.4). `TurnEvents.ended`
-   * is told once the lead's run is over; resolves once every agent of the turn has ended. The signal
-   * stops every agent of the turn.
+   * is told once the lead's run is over; resolves once every agent of the turn has ended, and every
+   * stretch of a standing session the turn caused, through the sessions those woke. The signal
+   * stops every agent of the turn and those stretches.
    */
   answer(req: TurnRequest, sink: ReplySink, signal: AbortSignal): Promise<TurnOutcome>;
   /**
@@ -1045,7 +1165,8 @@ export interface Harness {
    * The host: this turn is off the path (swiped away, deleted, or dropped by the host because it kept
    * nothing of it: a stop before the reply's first word, a failure). Its work is cancelled, its jobs
    * too, and a session it closed is open again (§11, §13.5). Nothing else tells RPH a turn is gone: a
-   * turn's own end, stopped or failed, leaves its jobs running.
+   * turn's own end, stopped or failed, leaves its jobs running. The stretches of standing sessions it
+   * caused are stopped; what was said under it stays, off every line without it.
    */
   turnLeft(scope: Scope): Promise<void>;
   /**
@@ -1075,6 +1196,8 @@ export interface Harness {
   /** Jobs and sessions are always there (Appendix A): a host offers them without asking. */
   jobs: JobsApi;
   sessions: SessionsApi;
+  /** The chat's shared windows, read whole: always there. */
+  windows: WindowsApi;
   rules: RulesApi;
   live: LiveApi;
   usage: UsageApi;

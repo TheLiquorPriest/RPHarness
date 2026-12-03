@@ -28,6 +28,8 @@ export const LIMITS = worded(
     agents: { key: "limits.turn.agents", takes: { type: "whole", least: 0 }, default: null, orNone: true, none: NO_LIMIT, perConnection: false, at: "subAgents.agents" },
     // Series 1.2 (its plan's section 7.3) ships six where the build before had three (LumiAH's `delegation.atOnce`): a task's pieces run side by side, and an agent waiting for its own holds none. One more waits for a place; at 0 none would ever start.
     agentsAtOnce: { key: "limits.turn.agentsAtOnce", takes: { type: "whole", least: 1 }, default: 6, perConnection: false, at: "subAgents.agentsAtOnce" },
+    // Release 1.2.2's design (its section 6): the agents at work at once in one chat, across its turn, its jobs and its standing sessions' stretches, with all they start; eight, today's six of a turn's team and two jobs. One more waits for a place, and an agent waiting on another holds none; at 0 none would ever start.
+    chatAgentsAtOnce: { key: "limits.chat.agentsAtOnce", takes: { type: "whole", least: 1 }, default: 8, perConnection: false, at: "chat.agentsAtOnce" },
     // Today's build's own (LumiAH's `concurrency`, 4): an answer's tools that run at once, for an agent whose definition sets none; one more waits for a place; at 0 none would ever run.
     toolsAtOnce: { key: "limits.toolsAtOnce", takes: { type: "whole", least: 1 }, default: 4, perConnection: false, at: "toolsAtOnce" },
     // The same call with the same arguments this many times in a row, nothing written between, ends the agent's run: the one guard against a run that loops, at 10 so it does not end a run that was working (§2.1, 17 Nov).

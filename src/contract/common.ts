@@ -76,6 +76,17 @@ export interface AgentRef {
    * the GM). A host that keeps who may know a lore entry reads by it (`LorePort`, §9.4).
    */
   plays?: string;
+  /**
+   * The standing session the agent is (`character:c-12`, `gm`), or for a turn's lead its definition's
+   * name (`author`): the address it is spoken to by. Absent for every other agent: a one-off helper
+   * (the session it works for is the one its `parent` names), a job's first agent of a definition
+   * that does not stand, a talk's agent. A warm read made for an agent carries that agent's.
+   */
+  key?: string;
+  /** Its definition's department: its header's `lane:`, absent where it gives none or `none`. */
+  agentLane?: string;
+  /** Its definition's tier: its header's `tier:` (as shipped `top`, `head`, `staff`, `cast`), absent where it gives none or `none`. */
+  tier?: string;
 }
 
 /**

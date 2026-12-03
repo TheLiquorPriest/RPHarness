@@ -55,6 +55,12 @@ export interface AttachMoment {
    * keeps no account of what a character may know gives as it gave before.
    */
   handedBy?: string;
+  /**
+   * For a standing session's stretch: its key, whether it is the session's first, and the turn of
+   * the stretch its work goes on from (`since`) with when that stretch began (`sinceAt`: its items
+   * were read then), so the host may give what is new since. Absent for every other agent.
+   */
+  stretch?: { key: string; first: boolean; since?: string; sinceAt?: number };
 }
 
 /**

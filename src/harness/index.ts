@@ -292,6 +292,8 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     },
 
     live: hub,
+    // No shared window is kept yet: none is there to read.
+    windows: { read: async () => undefined },
     usage,
     jobs,
 

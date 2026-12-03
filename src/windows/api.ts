@@ -1,0 +1,86 @@
+// The types shared windows are built on (release 1.2.2's design, section 6): named rooms whose life
+// is a turn, a scene or the chat, with members (an owner, writers, readers), parts with versions, a
+// conversation and a lock, kept as files through the files port and read as the line stands. Types
+// only: the windows themselves (`src/windows/`), the tools that work on them, `say`, and the harness
+// that puts them together meet here. A window is read whole in the contract's `SharedWindowView`.
+
+import type { AgentRef, FilesPort, Log, Places, Scope, SharedWindowView } from "../contract/index";
+import type { RunTrace } from "../loop/trace";
+import type { PartEdit, ReplyDraft } from "../reply/draft";
+import type { LineOf, SessionKey } from "../standing/api";
+
+export type WindowLife = SharedWindowView["life"];
+
+/** A member's role: the owner (its maker) changes members and amends what is locked; writers write and edit parts; readers read. Words said into a window go to its owner and writers; a reader sees them in the window, with what changed since it last looked. */
+export type MemberRole = "owner" | "writer" | "reader";
+
+/** who: "@<key>" a session; a definition's name, every agent of it; "*" every agent of the chat. */
+export interface WindowMember {
+  who: string;
+  as: MemberRole;
+}
+
+export type SaidLine = SharedWindowView["conversation"][number];
+
+/** Why a window refused a change, with its data; the words are the guidance's. */
+export type WindowRefusal = "no_window" | "exists" | "not_member" | "not_writer" | "not_owner" | "owner_stays" | "locked" | "no_part" | "unmatched" | "ambiguous" | "no_reason";
+
+export type WindowAnswer = { ok: SharedWindowView } | { refused: WindowRefusal; window: string; part?: string; owner?: string; times?: number };
+
+/** What changed in a window between two of its versions, as one who last looked at `from` is shown it. */
+export interface WindowChange {
+  window: string;
+  part?: string;
+  from: number;
+  to: number;
+  by: string;
+  edits?: PartEdit[];
+  text?: string;
+  said?: SaidLine[];
+  reason?: string;
+  members?: { add?: WindowMember[]; remove?: string[] };
+}
+
+/** The shared windows a run reaches. */
+export interface SharedWindows {
+  make(by: AgentRef, name: string, made: { life: WindowLife; members?: WindowMember[]; parts?: { name: string; text: string }[] }): Promise<WindowAnswer>;
+  read(by: AgentRef, name: string): Promise<WindowAnswer>;
+  /** The window, or one part, laid out as an agent is handed it (`.prompts/window-kept.md`); undefined where `reader` may not read it or there is none. */
+  text(reader: AgentRef, name: string, part?: string): Promise<string | undefined>;
+  write(by: AgentRef, name: string, part: string, change: PartEdit, reason?: string): Promise<WindowAnswer>;
+  lock(by: AgentRef, name: string, part?: string): Promise<WindowAnswer>;
+  /** The owner's alone; the owner stays (`owner_stays`). */
+  members(by: AgentRef, name: string, change: { add?: WindowMember[]; remove?: string[] }): Promise<WindowAnswer>;
+  /**
+   * Into its conversation; `hear`: the sessions its words go to, its owner and its writers that are
+   * sessions, never a reader and never the speaker. The user's words (`{ owner: true }`, through
+   * `LiveApi.tell`) may be said into any window, member or not.
+   */
+  say(by: AgentRef | { owner: true }, name: string, text: string): Promise<{ hear: SessionKey[] } | WindowAnswer>;
+  role(agent: AgentRef, name: string): MemberRole | undefined;
+  since(name: string, seen: number): Promise<WindowChange[]>;
+  reply(): ReplyWindow;
+}
+
+/** The reply draft's public members (`ReplyDraft`), unchanged, so the reply tools, `readDraft` and the desk read it as they read the draft. */
+export type ReplyWindow = { [K in keyof ReplyDraft]: ReplyDraft[K] };
+
+/** What a run's shared windows are opened with (`openWindows`). */
+export interface OpenWindowsDeps {
+  files: FilesPort;
+  scope: Scope;
+  turn?: string;
+  places(): Promise<Places>;
+  line: LineOf;
+  trace: RunTrace;
+  track(write: Promise<unknown>): void;
+  log: Log;
+  draft?: readonly { name: string; order: number; text: string }[];
+}
+
+/** What reads a window whole outside any run (`Harness.windows.read`). */
+export interface WindowReaderDeps {
+  files: FilesPort;
+  places(scope: Scope): Promise<Places>;
+  line(scope: Scope): LineOf;
+}

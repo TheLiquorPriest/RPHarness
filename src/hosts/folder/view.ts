@@ -19,6 +19,8 @@ export const NOTES_FOLDER = "persistent-workspace";
 export const SESSIONS_FOLDER = "sessions";
 /** The agents' own folders of a chat, one by each agent's definition (`Places.own`). */
 export const AGENTS_WORKSPACE = "workspace/agents";
+/** The chat's own shared windows (`Places.windows`), which RPH writes as itself. */
+export const WINDOWS_FOLDER = "windows";
 /** A definition's name as a folder's: what a definition file's name is. */
 const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
@@ -65,14 +67,16 @@ export function folderPlaces(scope: RunScope, agent?: Pick<AgentRef, "definition
   // An agent of a chat has a folder of its own there, by its definition, which lasts from turn to turn and session to session.
   const own = scope.chat !== undefined && agent !== undefined && SAFE_NAME.test(agent.definition) ? `${AGENTS_WORKSPACE}/${agent.definition}/` : undefined;
   const mine = own !== undefined ? { own } : {};
-  if (scope.chat === undefined || scope.turn === undefined) return { notes, session, writable: [notes, `${session}scratch/`, ...(own !== undefined ? [own] : [])], ...mine };
+  if (scope.chat === undefined) return { notes, session, writable: [notes, `${session}scratch/`, ...(own !== undefined ? [own] : [])], ...mine };
+  const windows = `${WINDOWS_FOLDER}/`;
+  if (scope.turn === undefined) return { notes, session, writable: [notes, `${session}scratch/`, ...(own !== undefined ? [own] : [])], ...mine, windows };
   const turn = `${session}turns/${scope.turn}/`;
-  return { notes, session, turn, writable: [notes, ...TURN_FOLDERS.map((f) => `${turn}${f}/`), ...(own !== undefined ? [own] : [])], ...mine };
+  return { notes, session, turn, writable: [notes, ...TURN_FOLDERS.map((f) => `${turn}${f}/`), ...(own !== undefined ? [own] : [])], ...mine, windows };
 }
 
-/** Where a writer may write: its places, and for RPH itself the session's folder too (`Writer`). */
+/** Where a writer may write: its places, and for RPH itself the session's folder and the chat's windows too (`Writer`). */
 export function writableFor(places: Places, writer: Writer): string[] {
-  return writer === "harness" ? [...places.writable, places.session] : places.writable;
+  return writer === "harness" ? [...places.writable, places.session, ...(places.windows !== undefined ? [places.windows] : [])] : places.writable;
 }
 
 /** Where a chat's levels are on disk: the tree's folder, the chat's character folder under `chats/`, and the chat's own folder in it. */

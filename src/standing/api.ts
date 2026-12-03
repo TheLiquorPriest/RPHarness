@@ -1,0 +1,237 @@
+// The types a standing session is built on (release 1.2.2's design, section 6): an agent that lives
+// across turns as a session of the chat, keyed by what it is (`character:c-12`, `gm`), with its own
+// work on a seat of its own, an inbox, and stretches (each a fresh run of its agent on that work)
+// recorded under the turn that caused them. Types only: the record on its seat (`src/durable/`), the
+// life of a session (`Standing`), the team that makes a stretch's agent and the harness that puts them
+// together meet here.
+
+import type { AgentRef, RunScope, Scope, SentItem, SessionAtWork, StandingView, StretchStatus, StretchView, Usage } from "../contract/index";
+import type { Placed } from "../harness/window";
+import type { Budget } from "../loop/budget";
+import type { PlaceLine } from "../loop/line";
+import type { AgentRunner } from "../loop/runner";
+import type { ParentCall, RunTrace } from "../loop/trace";
+import type { LoopMaker, LoopToolResult } from "../loop/types";
+import type { KeptWindow, Window } from "../loop/window";
+
+export type { StretchStatus };
+
+/** A standing session's key: `<definition>` (`gm`, `author` for a turn's lead), or `<definition>:<id>` for one that plays a character or a group (`character:c-12`). */
+export type SessionKey = string;
+
+/** The run that caused a stretch: a turn's (with its turn), or a job's (with the job, and its turn where it has one). */
+export interface CauseIds {
+  run: string;
+  turn?: string;
+  job?: string;
+}
+
+/** Who said words: a session or a lead (its key and its agent), a one-off helper, or the owner. */
+export type Speaker = { key: SessionKey; agent: AgentRef } | { helper: AgentRef } | { owner: true };
+
+/** Words in a session's inbox, stored before anything else happens to them. */
+export interface InboxItem {
+  id: string;
+  to: SessionKey;
+  from: Speaker;
+  text: string;
+  /** What was handed with the words, resolved when they were said. */
+  attached: { name: string; text: string }[];
+  /** The turn it was said under: the speaker's; for the owner's words between turns, the chat's newest turn on its line, so a swipe of that reply takes them back. */
+  turn: string;
+  /** Whether it wakes an idle session (false: a payload, read at the next stretch). */
+  wake: boolean;
+  /** Whether it goes before a session at work at its next request. */
+  urgent: boolean;
+  /** The shared window it was said into, where it was. */
+  window?: string;
+  /** What the stretch is given for (`for`), and the names of its definition's list it leaves out (`leave`). */
+  purpose?: string;
+  leave?: string[];
+  /** The run whose work said it; absent for the owner's words. */
+  cause?: CauseIds;
+  at: number;
+}
+
+/** What a stretch ends with: its usage, its last words, and its window's size at its last request. */
+export interface StretchEnd {
+  usage: Usage;
+  words: string;
+  window?: { tokens: number; of: number | null };
+}
+
+/** One stretch as the session's record keeps it. */
+export interface StretchRecord extends Partial<StretchEnd> {
+  id: string;
+  /** The turn it is recorded under. */
+  turn: string;
+  cause: CauseIds | { owner: true };
+  /** The stretch whose end it starts from; absent for the session's first. */
+  base?: string;
+  /** Stretches laid after its start by their own work alone. */
+  replayed: string[];
+  /** The inbox items it took. */
+  took: string[];
+  status: StretchStatus;
+  began: number;
+  ended?: number;
+}
+
+/** Each turn's place on a line (oldest first, from 0), or null where it is not on it. */
+export type LineOf = (turns: readonly string[]) => Promise<(number | null)[]>;
+
+/** `since`, `sinceAt`: the turn of the stretch whose end is the start, and when that stretch began (its items were read then). */
+export interface BegunStretch {
+  record: StretchRecord;
+  loop: LoopMaker;
+  window?: KeptWindow;
+  since?: string;
+  sinceAt?: number;
+  first: boolean;
+}
+
+/** One standing session's record on its own seat. */
+export interface SessionRecord {
+  readonly key: SessionKey;
+  /** Its root session's id. */
+  readonly session: string;
+  /** Stores words for it, settled before it answers. */
+  give(item: Omit<InboxItem, "id" | "at">): Promise<InboxItem>;
+  /** The items no stretch took whose turn stands on the line, oldest first. */
+  waiting(line: LineOf): Promise<InboxItem[]>;
+  /** Marks items taken by a stretch (at its start, at a request, or by `listen`). */
+  take(ids: readonly string[], stretch: string): Promise<void>;
+  /** Begins a stretch on the line: its start by the line rule, recorded `working`. */
+  begin(start: { turn: string; cause: StretchRecord["cause"]; line: LineOf; took: readonly string[] }): Promise<BegunStretch>;
+  /** Keeps the stretch's window as it stands, for its successor and after a restart. */
+  keepWindow(stretch: string, kept: KeptWindow): void;
+  end(stretch: string, status: StretchStatus, end: StretchEnd): Promise<void>;
+  stretches(): Promise<StretchRecord[]>;
+  /** At the seat's open: a stretch left `working` marked `cut`, its work and the items it took kept. Answers those it settled. */
+  settle(): Promise<StretchRecord[]>;
+}
+
+/** The records of a process's standing sessions, each on its own seat. */
+export interface SessionRecords {
+  /** The root session's id a key is kept under (`st-character-c-12`). */
+  sessionOf(key: SessionKey): string;
+  exists(scope: Scope, key: SessionKey): Promise<boolean>;
+  /** Opens a key's record, its database made at the first; where the chat has none and an ancestor chat (`ancestors`, nearest first) has one, that one is copied first. */
+  open(scope: Scope, key: SessionKey, ancestors: () => Promise<string[]>): Promise<SessionRecord>;
+}
+
+/** Opens a stretch's own window, restored from what its start kept. */
+export interface StretchWindows {
+  open(agent: AgentRef, made: { session: string; placed: Placed; ratio: number; kept?: KeptWindow; keep(kept: KeptWindow): void }): Promise<Window>;
+}
+
+/** What a stretch's agent is made from (`StretchTeam.make`). */
+export interface StretchInput {
+  definition: string;
+  key: SessionKey;
+  session: string;
+  plays?: { id: string; name: string };
+  /** Its handle in the run: the key's safe form, `-<n>` added for the session's nth stretch in the same run. */
+  handle: string;
+  loop: LoopMaker;
+  parent?: ParentCall;
+  purpose?: string;
+  leave?: string[];
+  stretch: { first: boolean; since?: string; sinceAt?: number };
+  window: { kept?: KeptWindow; keep(kept: KeptWindow): void };
+}
+
+/** A stretch's agent, made: its ref and runner, and what it was handed by name. */
+export interface MadeStretch {
+  ref: AgentRef;
+  runner: AgentRunner;
+  given: string[];
+  missing: string[];
+  sent: SentItem[];
+}
+
+/** The team a stretch's agent stands in, made from its cause: a refusal comes back as a tool's answer. */
+export interface StretchTeam {
+  make(input: StretchInput): Promise<MadeStretch | LoopToolResult>;
+  over(): Promise<void>;
+}
+
+/** What a run that causes stretches gives them: its ids, scope, trace, signal, budget, and a team for each stretch. */
+export interface CauseRun {
+  ids: CauseIds;
+  scope: RunScope;
+  trace: RunTrace;
+  signal: AbortSignal;
+  budget(): Budget;
+  team(key: SessionKey): StretchTeam;
+}
+
+/** A cause as its run holds it: settled once every stretch it caused, through every session those woke, has ended with no waking words of it left waiting. */
+export interface CauseHandle {
+  readonly ids: CauseIds;
+  settled(): Promise<void>;
+  stop(): void;
+}
+
+/** Words said to a session, or into a shared window. */
+export interface Say {
+  scope: Scope;
+  cause?: CauseHandle;
+  from: Speaker;
+  /** A session, or a window with the sessions its words go to: its owner and its writers that are sessions, never a reader and never the speaker. */
+  to: SessionKey | { window: string; hear: SessionKey[] };
+  text: string;
+  attached: { name: string; text: string }[];
+  wait: boolean;
+  wake: boolean;
+  urgent: boolean;
+  purpose?: string;
+  leave?: string[];
+  signal: AbortSignal;
+}
+
+/**
+ * What became of words said: the stretch that took them answered (`answered`), each woken member of a
+ * window did (`window`), the one waited on asked back first (`asked`), they were given and the call
+ * did not wait (`given`), or they reached nobody (`off`).
+ */
+export type SayAnswer =
+  | { kind: "answered"; by: SessionKey; stretch: string; status: StretchStatus; words: string }
+  | { kind: "window"; window: string; answers: { by: SessionKey; stretch: string; status: StretchStatus; words: string }[] }
+  | { kind: "asked"; by: SessionKey; words: string; window?: string }
+  | { kind: "given"; item: string; became: "at-work" | "inbox" | "woken" }
+  | { kind: "off"; why: "left" | "stopped" | "no-session" };
+
+/** Words heard (`listen`): each with who said them, under which turn, and the window they were said into. */
+export interface Heard {
+  item: string;
+  from: Speaker;
+  text: string;
+  turn: string;
+  window?: string;
+  urgent: boolean;
+  at: number;
+}
+
+/** The standing sessions of a process (`Standing`). */
+export interface StandingApi {
+  /** The key a call reaches: where `definition` stands, the host gives `durable`, and `plays` (where named) is named by `NamesPort.played(scope, plays, definition)`; none where the key is the caller's own, or any of these is missing. */
+  route(scope: Scope, definition: string, plays: string | undefined, caller: AgentRef): Promise<{ key: SessionKey; plays?: { id: string; name: string } } | undefined>;
+  say(say: Say): Promise<SayAnswer>;
+  /** Words said to `who`, or into the windows given it is the owner or a writer of, not yet heard. */
+  listen(listen: { scope: Scope; who: Speaker; cause?: CauseHandle; from?: SessionKey[]; until?: SessionKey[]; windows?: string[]; signal: AbortSignal }): Promise<Heard[]>;
+  cause(run: CauseRun): CauseHandle;
+  /** A turn's lead as session `<its definition>` while its run works: `waiting()`, the words said to it between its runs, laid out in its next run's first request. */
+  lead(scope: Scope & { turn: string }, ref: AgentRef, runner: AgentRunner, cause: CauseHandle): { waiting(): Promise<Heard[]>; end(): void };
+  /** The chat's line of places (`limits.chat.agentsAtOnce`). */
+  chatPlaces(user: string, chat: string, size: number): PlaceLine;
+  views(user: string, chat: string): Promise<StandingView[]>;
+  stretches(user: string, chat: string, turn: string): Promise<StretchView[]>;
+  atWork(run: string): SessionAtWork[];
+  tell(user: string, chat: string, key: SessionKey, words: string, options?: { wake?: boolean; urgent?: boolean }): Promise<"at-work" | "inbox" | "woken" | false>;
+  pause(user: string, chat: string, key: SessionKey): boolean;
+  letGo(user: string, chat: string, key: SessionKey): boolean;
+  stop(user: string, chat: string, key: SessionKey): boolean;
+  /** Stops what the turn caused; its words stay, off every line without it. */
+  turnLeft(scope: Scope): Promise<void>;
+}

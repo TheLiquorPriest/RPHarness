@@ -285,7 +285,7 @@ export function fileCases(ctx: KitContext<"files">): void {
       for (const op of ops) {
         const result = await ctx.env.files.write(ctx.scope, c.path, op, c.by ?? KIT_AGENT);
         expect({ path: c.path, op: op.op, result }).toMatchObject({ result: { status: "refused", reason: c.reason } });
-        if (result.status === "refused") expect(result.writable).toEqual(c.by === "harness" ? [...places.writable, places.session] : agentPlaces.writable);
+        if (result.status === "refused") expect(result.writable).toEqual(c.by === "harness" ? [...places.writable, places.session, ...(places.windows !== undefined ? [places.windows] : [])] : agentPlaces.writable);
       }
     }
     expect(await viewPicture(ctx.env.files, ctx.scope)).toEqual(before);

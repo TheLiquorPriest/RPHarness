@@ -355,3 +355,27 @@ test("what a stretch was handed is laid again, though its text is unchanged, onc
   expect(times(second, NOTES)).toBe(1);
   expect(times(second, "Fixture words 2.")).toBe(1);
 });
+
+test("a stretch that plays a character by the host's id, refused a piece that plays someone else, is told whom it plays by name, never the id; a piece that names it by that name plays it", async () => {
+  const id = "kc-77";
+  const name = "Mara Venn";
+  const LEAD = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [say]\n---\nFixture chief: you run the turn.\n";
+  const CHARACTER = "---\nname: character\ndescription: Fixture character.\nmodel: default\nstanding: true\ntools: [task]\n---\nFixture character: you are {{plays}}.\n";
+  const s = (open = await stage({
+    files: { ".agents/chief.md": LEAD, ".agents/character.md": CHARACTER },
+    names: { agent: () => ({}), played: async (_scope, plays) => (plays === name || plays === id ? { id, name } : undefined) },
+    answers: [
+      { pieces: [{ call: "say", args: { to: `@character:${name}`, text: "Fixture words: think on the gate.", wait: true }, id: "s-1" }] },
+      { pieces: [{ call: "task", args: { pieces: [{ brief: "Fixture brief: weigh the gate.", plays: name }, { brief: "Fixture brief: be the warden.", plays: "kc-88" }] }, id: "t-1" }] },
+      { pieces: [{ text: "Fixture piece: the gate holds." }] },
+      { pieces: [{ text: "Fixture ruling: the gate holds." }] },
+      { pieces: [{ text: "<reply>The gate holds.</reply>" }] },
+    ],
+  }));
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome).toMatchObject({ status: "released", reply: "The gate holds." });
+  const answered = s.trace.of("tool_ended").find((record) => record.event.callId === "t-1");
+  const text = answered!.event.result.content.map((part) => (part.type === "text" ? part.text : "")).join("");
+  expect(text).toContain(`you play ${name}, so what you start plays ${name} too, not kc-88`);
+  expect(text).not.toContain(id);
+  expect(s.trace.of("agent_started").flatMap((record) => (record.agent?.definition === "character" ? [record.agent.plays] : []))).toEqual([id, id]);
+});

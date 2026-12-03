@@ -4,8 +4,8 @@
 // window by name and reads it; the owner leaves a payload in the session's inbox; and after a restart
 // the session, its inbox and the window are found. A stretch runs its definition's `run-start` and
 // `run-end` rules, as every run of an agent does. Words a stretch took go back to its inbox where it
-// ends before its input is laid (a close, a stop), and stay with it where it was laid. Every text is
-// invented.
+// ends before its input is laid (a close, a stop), and stay with it where it was laid; what it was
+// handed is laid again once a handoff has put something in place of it. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
@@ -321,4 +321,37 @@ test("a stretch stopped after its input was laid keeps the words it took: they a
   expect(times(s.model.requests[2]!, "Fixture words: bar the north gate.")).toBe(1);
   expect(times(s.model.requests[2]!, "Fixture words: and the south gate.")).toBe(1);
   expect(held.isOpen).toBe(false);
+});
+
+test("what a stretch was handed is laid again, though its text is unchanged, once a handoff has put something in place of the work that held it", async () => {
+  const NOTES = "Fixture notes: the old key fits the east door.";
+  const PLACE = "chats/wren-hale/lighthouse/persistent-workspace/";
+  const LEAD = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [say]\n---\nFixture chief: you run the turn.\n";
+  const WARDEN = '---\nname: warden\ndescription: Fixture warden.\nmodel: default\nstanding: true\ntools: [window]\ngiven: ["file:persistent-workspace/notes.md"]\n---\nFixture warden: keep the door.\n';
+  const s = (open = await stage({
+    files: { ".agents/chief.md": LEAD, ".agents/warden.md": WARDEN, [`${PLACE}notes.md`]: `${NOTES}\n` },
+    answers: [
+      { pieces: [{ call: "say", args: { to: "@warden", text: "Fixture words 1.", wait: true }, id: "s-1" }] },
+      { pieces: [{ call: "window", args: { handoff: { note: "Fixture handoff: the door is kept." } }, id: "w-1" }] },
+      { pieces: [{ text: "Fixture warden 1." }] },
+      { pieces: [{ text: "<reply>Fixture reply 1.</reply>" }] },
+      { pieces: [{ call: "say", args: { to: "@warden", text: "Fixture words 2.", wait: true }, id: "s-2" }] },
+      { pieces: [{ text: "Fixture warden 2." }] },
+      { pieces: [{ text: "<reply>Fixture reply 2.</reply>" }] },
+    ],
+  }));
+  const play = async (turn: string, parent: string | null) => {
+    const req = request(turn, { lead: "chief", ...(parent !== null ? { parent } : {}) });
+    await s.host.givePrompt(req.scope, { messages: req.prompt }, parent);
+    expect((await s.harness.answer(req, new WatchedSink(s.clock), new AbortController().signal)).status).toBe("released");
+  };
+  await play("t1", null);
+  // Handed in its input, then gone from its work with the handoff.
+  expect(times(s.model.requests[1]!, NOTES)).toBe(1);
+  expect(times(s.model.requests[2]!, NOTES)).toBe(0);
+  expect(times(s.model.requests[2]!, "Fixture handoff: the door is kept.")).toBe(1);
+  await play("t2", "t1");
+  const second = s.model.requests[5]!;
+  expect(times(second, NOTES)).toBe(1);
+  expect(times(second, "Fixture words 2.")).toBe(1);
 });

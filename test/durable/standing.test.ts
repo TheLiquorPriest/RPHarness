@@ -5,7 +5,9 @@
 // a later one laid after the later one's work on its line; a flipped earlier swipe; a stretch killed
 // in the middle, settled `cut` with its inbox whole when its database is opened again (this file run
 // again as the process that is killed, `STANDING_CHILD`); and a branch's first open, which copies the
-// source's database and starts as it stood at the branch point. Every text is invented.
+// source's database and starts as it stood at the branch point. What a stretch was handed is held
+// only while the work holds the input that carried it: a compaction's summary in its place holds
+// none of it. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -14,6 +16,7 @@ import { join } from "node:path";
 import type { DurablePort, Log, Scope } from "../../src/contract";
 import { type SeatSettings, Seats } from "../../src/durable/seats";
 import { StandingRecords } from "../../src/durable/standing";
+import type { RequestPoint } from "../../src/loop/types";
 import type { KeptWindow } from "../../src/loop/window";
 import type { HandedItems, LineOf, SessionRecord } from "../../src/standing/api";
 import { rigAgent, said, textOf, tool, user } from "../loop/support";
@@ -269,5 +272,26 @@ if (process.env.STANDING_CHILD !== undefined) {
     const again = await record.begin({ turn: "t4", cause: { run: "run-t4", turn: "t4" }, line: line("t1", "t2", "t4"), took: [] });
     expect(again.held).toEqual({ "file:log.md": "h-log-2", "first:file:oath.md": "h-oath" });
     await record.end(again.record.id, "done", { usage: USAGE, words: "" });
+  });
+
+  test("what a stretch was handed is held no more once a compaction has put a summary in place of the input that carried it, though its text is unchanged; what was handed in an input the summary left is held still", async () => {
+    const { records } = await made();
+    const record = await records.open(scopeOf("c-1"), KEY, async () => []);
+    await stretch(record, "t1", line("t1"), "Light the lamp.", "Lit.", { "file:log.md": "h-log", "first:file:oath.md": "h-oath" });
+    const given = await record.give({ to: KEY, from: { owner: true }, text: "Trim the wick.", attached: [], turn: "t2", wake: true, urgent: false });
+    const two = await record.begin({ turn: "t2", cause: { run: "run-t2", turn: "t2" }, line: line("t1", "t2"), took: [given.id] });
+    expect(two.held).toEqual({ "file:log.md": "h-log", "first:file:oath.md": "h-oath" });
+    await record.handed(two.record.id, { "file:scene.md": "h-scene" });
+    // At its first request the first stretch's work, its input with it, is summarized; its own input stays.
+    const summary = user("Fixture summary: the lamp was lit.");
+    const point: RequestPoint = { reserve: 0, resend: 0, check: (request) => (request.call === 1 ? [{ from: request.context.to, to: request.messages.length - 1, messages: [summary] }] : undefined) };
+    const rig = rigAgent({ id: "keeper-1", definition: "keeper" }, [{ pieces: [{ text: "Trimmed." }] }], { loop: two.loop, point });
+    await rig.runner.start({ messages: [user("Trim the wick.")] }).done;
+    expect(rig.scripted.requests[0]!.messages.filter((message) => message.role !== "system").map((message) => `${message.role}:${textOf(message)}`)).toEqual(["user:Fixture summary: the lamp was lit.", "user:Trim the wick."]);
+    await record.end(two.record.id, "done", { usage: USAGE, words: "Trimmed." });
+
+    const three = await record.begin({ turn: "t3", cause: { run: "run-t3", turn: "t3" }, line: line("t1", "t2", "t3"), took: [] });
+    expect(three.held).toEqual({ "file:scene.md": "h-scene" });
+    await record.end(three.record.id, "done", { usage: USAGE, words: "" });
   });
 }

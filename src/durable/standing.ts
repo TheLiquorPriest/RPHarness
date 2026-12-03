@@ -6,8 +6,7 @@
 // order given, and the items no stretch took), each stretch's record (`rph.stretch`: the turn it is
 // recorded under, what caused it, the stretch whose end it starts from, those laid after that start
 // by their own work, the items it took, the items it was handed in its input (each by name with its
-// text's hash, so a later stretch whose work holds them is not handed them again), its status and
-// end, and its first and last entry), each inbox
+// text's hash), its status and end, and its first and last entry), each inbox
 // item (`rph.inbox`, with the stretch that took it), and each stretch's window as it left it
 // (`rph.stretch-window`, the `KeptWindow` whole, as JSON, whatever fields it holds). Every write is
 // one commit, so a kill in the middle of one leaves the record as it stood before it or after it.
@@ -17,7 +16,10 @@
 // A stretch that ends, for any reason, before its input is in its work (a stop, a close, a failure,
 // a kill, settled at the next open) gives back every item it took: each is untaken again and waits
 // in the inbox in the order given, so that the next stretch takes it; its record keeps none of them.
-// One whose input was laid keeps them.
+// One whose input was laid keeps them. An item handed to a stretch is held
+// by the work a later stretch begins from only while that work still holds the input that carried it
+// by its place in the conversation: once a compaction or a handoff put something in place of that
+// input (the record of the work they wrote names it no more), the item is laid again as it stands.
 //
 // A stretch begins by the line rule: of the session's ended stretches, those whose turn stands on the
 // line of the stretch's turn (asked once of the host), in the line's order and then as they began.
@@ -94,7 +96,8 @@ const WINDOW = defineDocFamily<JsonObject, null>({
  * A stretch as its document keeps it: its entries are those of the conversation after `from`, to
  * `last` once it ended; `opening`, how many of the items it took it took at its start (those after
  * were taken at work: urgent words at a request, or by `listen`); `handed`, the items laid in its
- * input, by name with each text's hash (absent in a record written before it was kept: none).
+ * input, by name with each text's hash (absent in a record written before it was kept: none; held by
+ * a later stretch only while its work holds that input).
  */
 type StoredStretch = StretchRecord & { from: number; last?: number; opening?: number; handed?: HandedItems };
 
@@ -321,6 +324,8 @@ class StandingRecord implements SessionRecord {
       }
       const work = new Work(this.session, entries, byId, takenAtWork);
       const items = [...(base !== undefined ? work.of(base) : []), ...replayed.flatMap((one) => work.own(one))];
+      // The entries the work holds by their place: what a stretch was handed is held while its input is among them.
+      const holding = new Set(items.flatMap((item) => ("e" in item ? [item.e] : [])));
       const view = seat.byReference(entries, items);
       const window = base !== undefined ? await this.#kept(seat, base.id) : undefined;
       const record: StoredStretch = {
@@ -352,7 +357,10 @@ class StandingRecord implements SessionRecord {
         ...(window !== undefined ? { window } : {}),
         ...(base !== undefined ? { since: base.turn, sinceAt: base.began } : {}),
         first: base === undefined && replayed.length === 0,
-        held: heldOf(base, replayed, byId),
+        held: heldOf(base, replayed, byId, (one) => {
+          const input = work.input(one);
+          return input !== undefined && holding.has(input);
+        }),
       };
     } catch (error) {
       // A stretch recorded that cannot begin ends failed, its taken items given back (its input was never laid), so nothing stays at work that is not.
@@ -701,9 +709,10 @@ function coverOf(stretch: StoredStretch, byId: ReadonlyMap<string, StoredStretch
  * The items the work a new stretch is laid holds, by name with the hash of the text it holds: those
  * handed to each stretch of its start's work (back to the first: its base's, those it laid after its
  * start, its own), then to each stretch laid after the start, the later over the earlier; as the work
- * itself is laid (`Work`).
+ * itself is laid (`Work`). Only a stretch whose input that work still holds (`holds`) counts: what a
+ * compaction or a handoff put in place of its input is held no more.
  */
-function heldOf(base: StoredStretch | undefined, replayed: readonly StoredStretch[], byId: ReadonlyMap<string, StoredStretch>): HandedItems {
+function heldOf(base: StoredStretch | undefined, replayed: readonly StoredStretch[], byId: ReadonlyMap<string, StoredStretch>, holds: (stretch: StoredStretch) => boolean): HandedItems {
   const chain: StoredStretch[] = [];
   const seen = new Set<string>();
   for (let at = base; at !== undefined && !seen.has(at.id); at = at.base !== undefined ? byId.get(at.base) : undefined) {
@@ -711,11 +720,14 @@ function heldOf(base: StoredStretch | undefined, replayed: readonly StoredStretc
     chain.push(at);
   }
   const held: HandedItems = {};
+  const add = (stretch: StoredStretch | undefined): void => {
+    if (stretch?.handed !== undefined && holds(stretch)) Object.assign(held, stretch.handed);
+  };
   for (const stretch of chain.reverse()) {
-    for (const id of stretch.replayed) Object.assign(held, byId.get(id)?.handed);
-    Object.assign(held, stretch.handed);
+    for (const id of stretch.replayed) add(byId.get(id));
+    add(stretch);
   }
-  for (const stretch of replayed) Object.assign(held, stretch.handed);
+  for (const stretch of replayed) add(stretch);
   return held;
 }
 
@@ -803,6 +815,13 @@ class Work {
       for (const one of heard) if (one.after !== undefined && one.after.e === item.e && one.after.i === item.i) out.push({ m: one.m });
     });
     return out;
+  }
+
+  /** The entry its input was written in: the first after its start within its work; none where it laid none. */
+  input(stretch: StoredStretch): number | undefined {
+    const last = stretch.last;
+    if (last === undefined) return undefined;
+    return this.#entries.find((entry) => entry.kind === INPUT && entry.id > stretch.from && entry.id <= last)?.id;
   }
 
   #range(stretch: StoredStretch): EntryRecord[] {

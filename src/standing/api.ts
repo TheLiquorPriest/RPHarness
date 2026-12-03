@@ -94,7 +94,8 @@ export interface BegunStretch {
   /**
    * The items the session's work on the stretch's line holds, each by its name with the hash of the
    * text it holds (`HandedItems`): what each stretch of that work was handed in its input, the later
-   * over the earlier. An item held with the same text is not laid again.
+   * over the earlier, where that work still holds the input (a compaction or a handoff that put
+   * something in place of it holds none). An item held with the same text is not laid again.
    */
   held: HandedItems;
 }
@@ -116,7 +117,7 @@ export interface SessionRecord {
   keepWindow(stretch: string, kept: KeptWindow): void;
   /** Ends a stretch; one whose input is not in its work gives back every item it took to the inbox, untaken, in the order given. */
   end(stretch: string, status: StretchStatus, end: StretchEnd): Promise<void>;
-  /** What the stretch was handed in its input, by name with each text's hash: its successors on its line hold them. */
+  /** What the stretch was handed in its input, by name with each text's hash: its successors on its line hold them while their work holds that input. */
   handed(stretch: string, items: HandedItems): Promise<void>;
   stretches(): Promise<StretchRecord[]>;
   /** At the seat's open: a stretch left `working` marked `cut`, its work and the items it took kept (given back where its input was never laid). Answers those it settled. */

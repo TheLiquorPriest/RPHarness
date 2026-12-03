@@ -182,7 +182,12 @@ export interface Suggestion {
 /** What the host did with a suggestion: kept as open, under its id; or not kept, its chat's open suggestions being at their most. */
 export type SuggestionFiled = { kept: true; id: string } | { kept: false; openMost: number };
 
-/** RPH tells the host. None of these returns a decision; a suggestion is answered with whether it was kept. */
+/** A staged change whose outcome a drop of other changes turned (`TurnEvents.dropStaged`): one an agent was told had applied that now does not, or the reverse. `text` is the host's, compiled from its own template, as `SinceItem.text` is. */
+export interface FlippedChange {
+  text: string;
+}
+
+/** RPH tells the host. None of these returns a decision; a suggestion is answered with whether it was kept, and a drop with what it turned. */
 export interface TurnEvents {
   /** The lead's intent record for the turn (§10.3): kept and shown, never read by code. */
   intent(scope: Scope, text: string): Promise<void>;
@@ -200,8 +205,13 @@ export interface TurnEvents {
   consent(scope: RunScope, grant: ConsentGrant): Promise<void>;
   /** A gap check run, with its evidence. */
   gapCheck(scope: Scope, check: GapCheck): Promise<void>;
-  /** The lead drops a sub-agent's writes, which the host staged under the turn (§13.4). */
-  dropStaged(scope: RunScope, agent: AgentRef): Promise<void>;
+  /**
+   * The lead drops a sub-agent's writes, which the host staged under the turn (§13.4). The host
+   * checks what is left again; where that turns the outcome of another staged change, it may answer
+   * each such change in its own words, and the lead's answer to `agent_drop` carries them. Nothing,
+   * or an empty list: nothing turned.
+   */
+  dropStaged(scope: RunScope, agent: AgentRef): Promise<void | FlippedChange[]>;
   /** A rule fired: which, on what, and what the agent did next. Told once the agent's next step is known (or its run ended). */
   ruleFired(scope: Scope, firing: RuleFiring): Promise<void>;
   /** An agent's suggestion, for the user to accept, edit or dismiss; answered with whether it was kept, which the agent is told. */

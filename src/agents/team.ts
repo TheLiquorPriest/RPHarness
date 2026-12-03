@@ -35,7 +35,7 @@
 import { createHash } from "node:crypto";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ToolResultMessage } from "@earendil-works/pi-ai";
-import type { AgentRef, AttachMoment, BodyFields, ConsentGrant, Effort, Environment, JsonValue, LimitHit, Log, ModelLimits, PlayerAsk, Scope, SentItem, ToolCtx } from "../contract";
+import type { AgentRef, AttachMoment, BodyFields, ConsentGrant, Effort, Environment, FlippedChange, JsonValue, LimitHit, Log, ModelLimits, PlayerAsk, Scope, SentItem, ToolCtx } from "../contract";
 import { givenFor, loadGuidance, purposeFields } from "../files";
 import type { AgentDefinition, DefinitionLimits, Fields, Guidance, LinesPart, PromptPart, RuleRun, SkillChoices, TemplatePart } from "../files/api";
 import { assistantMessage, promptMessages, systemMessage, userMessage } from "../harness/prompt";
@@ -437,6 +437,12 @@ function addressOf(key: SessionKey): string {
 function speakerFields(from: Speaker): Fields {
   if ("owner" in from) return { owner: true };
   return "key" in from ? { from: addressOf(from.key) } : { from: from.helper.id };
+}
+
+/** What `agent_drop` answers: its `dropped` line, and where the host said the drop turned other staged changes, a `drop_flipped` line for each in the host's words. With none turned, the `dropped` line alone, as it always was. */
+function dropped(words: Words, fields: Fields, flipped: readonly FlippedChange[]): string | undefined {
+  const line = words("dropped", fields);
+  return flipped.length === 0 ? line : joined([line ?? "", ...flipped.map((one) => words("drop_flipped", { ...fields, text: one.text }) ?? one.text)]);
 }
 
 /** What a member is given as a message continues it (`Team.#again`): laid out, each item with its size and who chose it, and the lines its caller's answer ends with. */
@@ -1998,13 +2004,14 @@ export class Team implements TeamWork {
     if (member === undefined || member.ref.parent !== ctx.agent.id) return answer(words("no_handle", { agent: call.agent }), true);
     // What it writes while it works would come after the drop.
     if (member.runner.working) return answer(words("busy", fieldsOf(member.ref)), true);
+    let flipped: void | FlippedChange[];
     try {
-      await d.env.events.dropStaged(d.trace.scope, member.ref);
+      flipped = await d.env.events.dropStaged(d.trace.scope, member.ref);
     } catch (error) {
       d.env.log.error("The host could not drop a sub-agent's writes.", { agent: member.ref.id, error: error instanceof Error ? error.message : String(error) });
       return answer(words("not_dropped", fieldsOf(member.ref)), true);
     }
-    return answer(words("dropped", fieldsOf(member.ref)));
+    return answer(dropped(words, fieldsOf(member.ref), flipped ?? []));
   }
 
   /** Drops what each stretch of a session wrote this turn, by the handles its stretches took in the run (`TeamDeps.shared`); none known: no handle of it. */
@@ -2015,13 +2022,14 @@ export class Team implements TeamWork {
     const handles = d.shared?.handles?.get(session.key) ?? [];
     // Only a session the caller said words to this run, as only the agent that started one drops its writes.
     if (handles.length === 0 || this.#spoken.get(ctx.agent.id)?.has(session.key) !== true) return answer(words("no_handle", { agent: addressOf(session.key) }), true);
+    const flipped: FlippedChange[] = [];
     try {
-      for (const id of handles) await d.env.events.dropStaged(d.trace.scope, { ...ref, id });
+      for (const id of handles) flipped.push(...((await d.env.events.dropStaged(d.trace.scope, { ...ref, id })) ?? []));
     } catch (error) {
       d.env.log.error("The host could not drop a standing session's writes.", { agent: session.key, error: error instanceof Error ? error.message : String(error) });
       return answer(words("not_dropped", fields), true);
     }
-    return answer(words("dropped", fields));
+    return answer(dropped(words, fields, flipped));
   }
 
   /** How an item named `reply:<part>` or `reply:*` is found: in the turn's draft, where the team was given it. */

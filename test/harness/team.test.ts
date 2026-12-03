@@ -250,3 +250,19 @@ test("the agent that started a sub-agent drops what it wrote: the host is told, 
   expect(answerTo(s, "x-1")).toBe("What keeper-1 wrote this turn was dropped.");
   expect(answerTo(s, "x-2")).toBe("No agent you started this turn goes by keeper-9.");
 });
+
+test("a drop the host says turned other staged changes: the lead's answer carries a line for each in the host's words", async () => {
+  const s = (open = await stage({
+    files: { ".agents/keeper.md": KEEPER, ".agents/warden.md": WARDEN },
+    // The host checks what is left again: the bell's change, told it applied, now does not.
+    events: (inner) => ({ ...inner, dropStaged: async (scope, agent) => (await inner.dropStaged(scope, agent), [{ text: "Fixture: the bell's repair no longer applies." }]) }),
+    answers: [
+      { pieces: [{ call: "delegate", args: { agent: "keeper", brief: "Log the storm." }, id: "d-1" }] },
+      { pieces: [{ text: "Logged." }] },
+      { pieces: [{ call: "agent_drop", args: { agent: "keeper-1" }, id: "x-1" }] },
+      { pieces: [{ text: "<reply>The log stays blank.</reply>" }] },
+    ],
+  }));
+  expect((await s.turn(request("t1", { lead: "warden" }))).outcome.status).toBe("released");
+  expect(answerTo(s, "x-1")).toBe("What keeper-1 wrote this turn was dropped.\n\nWith that dropped, another change stands otherwise than you were told: Fixture: the bell's repair no longer applies.");
+});

@@ -235,7 +235,7 @@ export async function attach(deps: AttachDeps, reader: AgentRef, wanted: readonl
   const loreText = async (scope: Scope, id: string): Promise<string | undefined> => {
     const [entry] = await env.lore.read(scope, [id], reader);
     if (entry === undefined) return undefined;
-    const head = lines?.line("lore_entry", { id: entry.id, title: entry.title, source: entry.source, keys: entry.keys }) ?? "";
+    const head = lines?.line("lore_entry", { id: entry.id, title: entry.title, source: entry.source, keys: entry.keys.join(", ") }) ?? "";
     // Who may know it, as `lore_read` marks it (§9.4: every entry "marked with who may know it").
     const { knowing } = entry;
     const known = knowing?.by === "characters" ? lines?.line("lore_known_by", { names: knowing.names }) : knowing?.by === "gate" ? lines?.line("lore_gate", { gate: knowing.gate, ...(knowing.open ? { open: true } : {}) }) : undefined;

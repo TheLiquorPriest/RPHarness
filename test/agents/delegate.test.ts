@@ -286,4 +286,28 @@ describe("delegate", () => {
     const told = s.told.flatMap((item) => (item.kind === "attachments" && item.agent?.plays === "Mara" ? item.refs : []));
     expect(told).toEqual([{ ref: "lore:w-31", from: "delegate", own: true }]);
   });
+
+  test("the keys of a lore entry an agent is given are laid out once, by a line of the host's that names them, with three keys, and not at all for an entry with none", async () => {
+    const gm = definition("gm", { model: "gm-model", tools: [] }, "Fixture GM.");
+    // The host's own lines for what an agent is given: its head of an entry names the entry's keys, as the lore tool's does.
+    const LINES = "---\ndescription: Fixture lines for what an agent is given by name.\nformat: lines\n---\nlore_entry: [{{id}}] {{title}} ({{source}}){{#keys}}. Keys: {{.}}{{/keys}}\n";
+    const s = (open = await stage({
+      files: { ".agents/lead.md": LEAD, ".agents/gm.md": gm, ".prompts/delegation.md": LINES },
+      lore: [
+        { id: "w-31", source: "Fixture world", title: "The keeper's fall", keys: ["keeper", "tower", "storm"], text: "The old keeper was pushed." },
+        { id: "w-32", source: "Fixture world", title: "The tower", keys: [], text: "The tower stands on the skerry." },
+      ],
+      models: {
+        "lead-model": [{ pieces: [{ call: "delegate", args: { agent: "gm", brief: "Rule.", attach: ["lore:w-31", "lore:w-32"] }, id: "d-1" }] }, { pieces: [{ text: "Settled." }] }],
+        "gm-model": [{ pieces: [{ text: "Ruled." }] }],
+      },
+    }));
+
+    await (await s.play(PLAYER)).done;
+
+    const brief = textOf(s.models["gm-model"]!.requests[0]!.messages[1] ?? { content: "" });
+    expect(brief).toContain("### lore:w-31\n\n[w-31] The keeper's fall (Fixture world). Keys: keeper, tower, storm\n\nThe old keeper was pushed.");
+    expect(brief.split("Keys:")).toHaveLength(2);
+    expect(brief).toContain("### lore:w-32\n\n[w-32] The tower (Fixture world)\n\nThe tower stands on the skerry.");
+  });
 });

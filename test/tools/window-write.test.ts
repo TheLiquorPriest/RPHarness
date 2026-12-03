@@ -6,6 +6,7 @@ import { expect, test } from "bun:test";
 import type { JsonObject, ToolCtx } from "../../src/contract";
 import { windowTool } from "../../src/tools/window";
 import { windowWriteTool } from "../../src/tools/window-write";
+import { shippedParts } from "../prompt/support";
 import { folder, GM, MARA, windows } from "../windows/support";
 
 /** Each line as its name and fields, so an answer says which line it is. */
@@ -28,4 +29,24 @@ test("the owner makes and locks; a writer writes and mends, and is refused what 
   expect(await run(write, { window: "camp", part: "fire", text: "Out.", reason: "Rain." }, GM)).toBe('amended {"window":"camp","part":"fire","version":2,"reason":"Rain.","length":4}');
   expect(await run(write, { window: "camp", part: "fire" })).toBe('write_nothing {"window":"camp","part":"fire"}');
   expect(await run(window, { members: { name: "camp", remove: ["@gm"] } }, GM)).toBe('shared_owner_stays {"window":"camp","owner":"@gm"}');
+});
+
+test("the members a call added or removed are named once each, with three of them, and neither is said where the call changed none", async () => {
+  const part = await shippedParts().part("window");
+  if (part?.format !== "lines") throw new Error(".prompts/window.md is not a lines part");
+  const shipped = async () => (name: string, fields?: object) => part.line(name, fields as never);
+  const f = folder();
+  const { shared } = windows(f, "t1", () => ["t1"]);
+  const window = windowTool({ of: () => undefined, words: shipped, text: undefined, weights: () => ({ cached: 0.1, write: 1.25 }), shared });
+  const run = async (args: JsonObject) => text(await window.run(args, ctx(GM)));
+  const times = (said: string, sentence: string): number => said.split(sentence).length - 1;
+
+  expect(await run({ make: { name: "camp", life: "scene" } })).toContain("You made the shared window camp");
+  const added = await run({ members: { name: "camp", add: [{ who: "@character:c-1", as: "writer" }, { who: "@character:c-2", as: "reader" }, { who: "scribe", as: "writer" }] } });
+  expect(added).toBe("The members of camp changed: added @character:c-1 (writer), @character:c-2 (reader), scribe (writer); the members it has now are in it when it is opened.");
+  const removed = await run({ members: { name: "camp", remove: ["@character:c-1", "@character:c-2", "scribe"] } });
+  expect(removed).toBe("The members of camp changed: removed @character:c-1, @character:c-2, scribe; the members it has now are in it when it is opened.");
+  expect(times(added, " added ") + times(removed, " removed ")).toBe(2);
+  const none = await run({ members: { name: "camp" } });
+  expect(none).toBe("The members of camp changed: the members it has now are in it when it is opened.");
 });

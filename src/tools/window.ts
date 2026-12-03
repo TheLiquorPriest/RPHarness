@@ -82,7 +82,7 @@ async function sharedAsked(given: Readonly<Record<string, JsonValue>>, agent: Ag
     const add = membersOf(members["add"]);
     const remove = names(members["remove"]).map((item) => item.name.trim());
     const got = await shared.members(agent, name, { ...(add.length > 0 ? { add } : {}), ...(remove.length > 0 ? { remove } : {}) });
-    said(got, "members_changed", { window: name, ...(add.length > 0 ? { added: add.map((member) => `${member.who} (${member.as})`) } : {}), ...(remove.length > 0 ? { removed: remove } : {}) });
+    said(got, "members_changed", { window: name, ...(add.length > 0 ? { added: add.map((member) => `${member.who} (${member.as})`).join(", ") } : {}), ...(remove.length > 0 ? { removed: remove.join(", ") } : {}) });
   }
   if (lock !== undefined) {
     const name = text(lock, "name")?.trim() ?? "";

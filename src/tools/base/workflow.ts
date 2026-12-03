@@ -117,15 +117,18 @@ export function workflowTool(deps: BaseToolsDeps, own: WorkflowDeps): OwnTool {
       const phase = text(given, "phase")?.trim() || undefined;
       const agent = ctx.agent;
       const words = await linesOf(guidance, WORKFLOW_PART);
-      const names = async (): Promise<string[]> => (await guidance.workflows()).map((workflow) => workflow.name);
+      const inForce = async (): Promise<{ names: string[]; workflow_count: number }> => {
+        const names = (await guidance.workflows()).map((workflow) => workflow.name);
+        return { names, workflow_count: names.length };
+      };
       const chosen = own.runs.chosen(agent);
       const target = named ?? chosen;
-      if (target === undefined) return answer(words(phase === undefined ? "nothing_named" : "none_chosen", { names: await names() }), true);
+      if (target === undefined) return answer(words(phase === undefined ? "nothing_named" : "none_chosen", await inForce()), true);
       const workflow = await guidance.workflow(target);
-      if (workflow === undefined) return answer(words("not_found", { name: target, names: await names() }), true);
+      if (workflow === undefined) return answer(words("not_found", { name: target, ...(await inForce()) }), true);
       const phases = workflow.phases.map((p) => p.name);
       const entered = phase === undefined ? undefined : workflow.phases.find((p) => p.name === phase);
-      if (phase !== undefined && entered === undefined) return answer(words("no_phase", { name: workflow.name, phase, phases }), true);
+      if (phase !== undefined && entered === undefined) return answer(words("no_phase", { name: workflow.name, phase, phases, phase_count: phases.length }), true);
 
       const out: (string | undefined)[] = [];
       // A name with no phase, or a workflow other than the one it follows, is a choice: the body is given, or said to be before it already.
@@ -134,11 +137,11 @@ export function workflowTool(deps: BaseToolsDeps, own: WorkflowDeps): OwnTool {
         const before = handed || own.runs.loaded(agent, workflow.name);
         own.runs.choose(agent, workflow.name);
         own.traced?.(agent, { kind: "workflow", workflow: workflow.name, by: "chosen" });
-        if (before) out.push(words("already", { name: workflow.name, ...(handed ? { handed: true } : {}), ...(phases.length > 0 ? { phases } : {}) }));
+        if (before) out.push(words("already", { name: workflow.name, ...(handed ? { handed: true } : {}), ...(phases.length > 0 ? { phases, phase_count: phases.length } : {}) }));
         else {
-          out.push(words("loaded", { name: workflow.name, ...(phases.length > 0 ? { phases } : {}) }));
+          out.push(words("loaded", { name: workflow.name, ...(phases.length > 0 ? { phases, phase_count: phases.length } : {}) }));
           out.push(workflow.body.replace(/^\n+/, "").trimEnd());
-          const listed = workflow.phases.flatMap((p) => words("phase_listed", { phase: p.name, line: p.line, ...(p.skills !== undefined ? { skills: p.skills } : {}) }) ?? []);
+          const listed = workflow.phases.flatMap((p) => words("phase_listed", { phase: p.name, line: p.line, ...(p.skills !== undefined ? { skills: p.skills.join(", ") } : {}) }) ?? []);
           if (listed.length > 0) out.push(listed.join("\n"));
         }
       }
@@ -155,7 +158,7 @@ export function workflowTool(deps: BaseToolsDeps, own: WorkflowDeps): OwnTool {
         const before = skills.filter(isBefore);
         own.runs.gave(agent, gave);
         own.traced?.(agent, { kind: "workflow", workflow: workflow.name, by: "chosen", phase: entered.name, ...(gave.length > 0 ? { skills: gave } : {}) });
-        out.push(words("phase", { name: workflow.name, phase: entered.name, line: entered.line, ...(gave.length > 0 ? { skills: gave } : {}), ...(before.length > 0 ? { before } : {}) }));
+        out.push(words("phase", { name: workflow.name, phase: entered.name, line: entered.line, ...(gave.length > 0 ? { skills: gave.join(", ") } : {}), ...(before.length > 0 ? { before: before.join(", ") } : {}) }));
         if (whole.length > 0) out.push(await skillsLaidOut(guidance, { loaded: whole }));
       }
       const said = joined(out.flatMap((line) => (line === undefined ? [] : [line])));

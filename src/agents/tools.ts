@@ -2,16 +2,18 @@
 // what it is given, for the purpose it names, or with `preview` says what a start would hand over and
 // starts nobody; `task` starts several pieces of work at once, each an instance of a profile or a
 // fork of the caller, and answers once they have all ended (series 1.2's plan, its section 7.3);
-// `ask_author` ends a sub-agent's work with its question for the agent that set it going;
+// `ask_author` ends a sub-agent's work with its question for the agent that set it going (in a
+// standing session's stretch, it says the question to whoever woke it, and waits);
 // `agent_message` goes on with one where it stopped; `agent_drop` drops what one wrote, which the
-// host staged under the turn. Each is described by its file in `.tools/`; what they do is the turn's
-// team's (`TeamWork`).
+// host staged under the turn; `say` speaks to a standing session or into a shared window, and
+// `listen` takes what was said back (`say.ts`, `listen.ts`). Each is described by its file in
+// `.tools/`; what they do is the turn's team's (`TeamWork`).
 import type { JsonValue, ToolCtx } from "../contract";
 import type { LoopToolResult } from "../loop/types";
 import { argumentsOf, fieldsOf, type OwnTool, text, type ToolText } from "../tools/kit";
 
 /** The names of these tools, whose files the harness reads with its other tools' (`.tools/<name>.md`). */
-export const AGENT_TOOLS = ["delegate", "task", "ask_author", "agent_message", "agent_drop"] as const;
+export const AGENT_TOOLS = ["delegate", "task", "ask_author", "agent_message", "agent_drop", "say", "listen"] as const;
 
 /**
  * A `delegate` call: which definition, the brief, what it is given by name, the purpose it is
@@ -89,6 +91,29 @@ export interface DropCall {
   agent: string;
 }
 
+/**
+ * A `say` call: to whom (`@<key>`, `@<definition>:<words>`, or a shared window's name), the words,
+ * what goes with them by name, whether the call waits for the answer, whether they wake a session
+ * that is idle (absent: to a session yes, into a window no), whether they go before a session at
+ * work at its next request, and the purpose its stretch is given for and the names it leaves out.
+ */
+export interface SayCall {
+  to: string;
+  text: string;
+  attach: string[];
+  wait?: boolean;
+  wake?: boolean;
+  urgent?: boolean;
+  for?: string;
+  leave?: string[];
+}
+
+/** A `listen` call: whose words to take (sessions as `say` writes them, windows by name; none: anyone's), and the sessions to wait for until they are idle. */
+export interface ListenCall {
+  from: string[];
+  until: string[];
+}
+
 /** What the tools do, which is the turn's team's. */
 export interface TeamWork {
   delegate(call: DelegateCall, ctx: ToolCtx): Promise<LoopToolResult>;
@@ -99,6 +124,8 @@ export interface TeamWork {
   ask(call: AskCall, ctx: ToolCtx): Promise<LoopToolResult>;
   message(call: MessageCall, ctx: ToolCtx): Promise<LoopToolResult>;
   drop(call: DropCall, ctx: ToolCtx): Promise<LoopToolResult>;
+  say(call: SayCall, ctx: ToolCtx): Promise<LoopToolResult>;
+  listen(call: ListenCall, ctx: ToolCtx): Promise<LoopToolResult>;
 }
 
 /** A text argument with something in it. */

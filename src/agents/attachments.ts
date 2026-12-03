@@ -11,6 +11,11 @@
 //                               a thing of the caller's own window, as it came into that window
 //                               (one its window does not hold is asked of the host, as a view)
 //   reply:<part>, reply:*       a part of the turn's reply draft, or the whole draft, as it stands now
+//   window:<name>, window:<name>/<part>
+//                               a shared window, or one part of it, as the agent given it may read it
+//                               (its member's read), never as the caller's own window holds it
+//   first:<item>                any of these, given where the moment is no standing session's stretch
+//                               or its first, and left out of a later stretch (neither given nor missing)
 // Every other name is a view the host offers: the host gives its text. A `lore:` name the lore does
 // not give the agent stays RPH's own, with no text: the lore leaves out what a character may not
 // know as if there were no such entry (§9.4), so no other place is asked for it. The whole list goes
@@ -62,6 +67,8 @@ export interface AttachDeps {
   window?(name: string): string | undefined;
   /** A part of the turn's reply draft by its name (`reply:<part>`), or the whole draft (`reply:*`), as it stands now; none: such a name is not found. */
   draft?(name: string): string | undefined;
+  /** A shared window (`window:<name>`), or one part of it (`window:<name>/<part>`), laid out as `reader` may read it (`SharedWindows.text`); undefined where it may not, or there is none. None: such a name is not found. */
+  windows?(name: string, part: string | undefined, reader: AgentRef): Promise<string | undefined>;
   /** How many messages one read of the chat asks for (the user's `tools.perCall`): a stretch is read in pages of so many, all of them. */
   most: number;
   /** The moment the items are for (C-T13, R-144): the task the brief gave the agent, and on a continuation the message that continues it; told to the host with the list. */
@@ -81,7 +88,7 @@ export interface AttachDeps {
 type Stretch = { named: string } | { last: number } | { from: number; to: number };
 
 /** What RPH makes of a name. */
-type Kind = { kind: "file"; path: string } | { kind: "chat"; stretch: Stretch } | { kind: "lore"; id: string } | { kind: "prompt" } | { kind: "window" } | { kind: "reply" } | { kind: "host" };
+type Kind = { kind: "file"; path: string } | { kind: "chat"; stretch: Stretch } | { kind: "lore"; id: string } | { kind: "prompt" } | { kind: "window" } | { kind: "shared"; name: string; part?: string } | { kind: "reply" } | { kind: "host" };
 
 /** RPH's own answer for a name: its text, or none (not found, or `withheld` from an agent that plays a character and could not read it itself); or the host is asked. */
 type Own = { own: true; text: string | undefined; withheld?: true } | { own: false };
@@ -92,12 +99,23 @@ const BETWEEN = /^#(\d+)\.\.#(\d+)$/;
 const NAMED = /^[\w-]+$/;
 /** A name of a thing of an agent's own window that no other kind of name has (`window`). */
 const WINDOW = /^(?:call:.+|work:.+\.\..+|briefing:.+|given:.+|carry)$/;
+/** A shared window by its name, or one part of it (`window`). */
+const SHARED = /^window:([^/]+)(?:\/(.+))?$/;
+/** The mark of an item given on a standing session's first stretch alone. */
+const FIRST = "first:";
+
+/** An item's name as it is found: without its `first:` mark, where it has one. */
+export function firstOff(ref: string): string {
+  return ref.startsWith(FIRST) ? ref.slice(FIRST.length) : ref;
+}
 
 function kindOf(ref: string): Kind {
   if (ref.startsWith("file:") && ref.length > "file:".length) return { kind: "file", path: ref.slice("file:".length) };
   if (ref.startsWith("lore:") && ref.length > "lore:".length) return { kind: "lore", id: ref.slice("lore:".length) };
   if (ref.startsWith("prompt:")) return { kind: "prompt" };
   if (ref.startsWith("reply:") && ref.length > "reply:".length) return { kind: "reply" };
+  const shared = SHARED.exec(ref);
+  if (shared?.[1] !== undefined) return { kind: "shared", name: shared[1], ...(shared[2] !== undefined ? { part: shared[2] } : {}) };
   if (WINDOW.test(ref)) return { kind: "window" };
   const inner = HISTORY.exec(ref)?.[1]?.trim();
   if (inner !== undefined) {
@@ -139,7 +157,10 @@ export async function startedRef(files: Pick<FilesPort, "read" | "places">, scop
 export async function attach(deps: AttachDeps, reader: AgentRef, wanted: readonly Wanted[]): Promise<Given> {
   const { env, scope, lines } = deps;
   const seen = new Set<string>();
+  // An item marked `first:` is given where the moment is no stretch or a session's first, and left out of a later stretch, counted neither as given nor as missing.
+  const later = deps.moment.stretch !== undefined && !deps.moment.stretch.first;
   const list = wanted.filter((item) => {
+    if (later && item.ref.startsWith(FIRST)) return false;
     if (seen.has(item.ref)) return false;
     seen.add(item.ref);
     return true;
@@ -223,7 +244,8 @@ export async function attach(deps: AttachDeps, reader: AgentRef, wanted: readonl
 
   /** The tool that reads each kind of thing RPH finds itself and a character's own knowledge does not bound. */
   const reads = { file: "file_read", chat: "chat_read", prompt: "prompt" } as const;
-  const own = async ({ ref, from }: Wanted): Promise<Own> => {
+  const own = async ({ ref: written, from }: Wanted): Promise<Own> => {
+    const ref = firstOff(written);
     const kind = kindOf(ref);
     // A name of the call of an agent that plays a character, of a kind it holds no tool to read: not its to hand on.
     if (deps.hands !== undefined && from === "delegate" && (kind.kind === "file" || kind.kind === "chat" || kind.kind === "prompt") && !deps.hands.holds(reads[kind.kind])) return { own: true, text: undefined, withheld: true };
@@ -239,6 +261,9 @@ export async function attach(deps: AttachDeps, reader: AgentRef, wanted: readonl
           return { own: true, text: await deps.slice?.(ref, reader) };
         case "reply":
           return { own: true, text: deps.draft?.(ref) };
+        case "shared":
+          // Read as the agent given it may read the window: a window it may not read, or none, is not found.
+          return { own: true, text: await deps.windows?.(kind.name, kind.part, reader) };
         case "window": {
           // What the caller's window does not hold may be a view of the host's by that name.
           const text = deps.window?.(ref);
@@ -254,7 +279,7 @@ export async function attach(deps: AttachDeps, reader: AgentRef, wanted: readonl
   };
 
   const found = await Promise.all(list.map((item) => own(item)));
-  const refs: AttachmentRef[] = list.map((item, at) => ({ ref: item.ref, from: item.from, own: found[at]?.own ?? false }));
+  const refs: AttachmentRef[] = list.map((item, at) => ({ ref: firstOff(item.ref), from: item.from, own: found[at]?.own ?? false }));
   // The host is told where the call's names come from an agent that plays a character, so that it gives only what that character may hold.
   const moment: AttachMoment = deps.hands !== undefined && list.some((item) => item.from === "delegate") ? { ...deps.moment, handedBy: deps.hands.plays } : deps.moment;
   let hosted: ContextBlock[] = [];
@@ -268,7 +293,8 @@ export async function attach(deps: AttachDeps, reader: AgentRef, wanted: readonl
   const given: Given = { blocks: [], missing: [], withheld: [] };
   for (const [at, item] of list.entries()) {
     const mine = found[at];
-    const text = mine?.own === true ? mine.text : hosted.find((block) => block.name === item.ref)?.text;
+    // Each under its name as written, a `first:` mark and all, so that what named it finds it.
+    const text = mine?.own === true ? mine.text : hosted.find((block) => block.name === firstOff(item.ref))?.text;
     if (mine?.own === true && mine.withheld === true) given.withheld.push(item.ref);
     else if (text === undefined) given.missing.push(item.ref);
     else given.blocks.push({ name: item.ref, text });

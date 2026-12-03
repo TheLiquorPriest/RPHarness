@@ -13,7 +13,7 @@ import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { AgentRef, ApprovalsPort, AttachMoment, AttachmentRef, ConsentGrant, Environment, FilesPort, JsonValue, Log, Scope, StorePort, ToolResult, TurnEvents } from "../../src/contract";
-import { agentMessage, AGENT_TOOLS, askAuthor, delegate, task, Team, type TeamDeps } from "../../src/agents";
+import { agentMessage, AGENT_TOOLS, askAuthor, delegate, listenTool, sayTool, task, Team, type TeamDeps } from "../../src/agents";
 import { createFacts, loadGuidance } from "../../src/files";
 import type { AgentDefinition, PromptPart } from "../../src/files/api";
 import { TurnGate } from "../../src/harness/gate";
@@ -85,6 +85,10 @@ export interface StageOptions {
   filesPort?: (inner: FilesPort) => FilesPort;
   /** The seat the turn's agents run on (build 2): the lead on the session's conversation, what its calls start on conversations its calls own. None: in memory. */
   seat?: Seat;
+  /** What else the turn's team is given (standing sessions, shared windows, a shared count…), over the stage's. */
+  team?: Partial<TeamDeps>;
+  /** What else the lead's ref carries (its key, as a turn's lead has one). */
+  lead?: Partial<AgentRef>;
 }
 
 /** A turn under way: the lead's outcome when its run ends, and a stop for every agent of the turn. */
@@ -307,6 +311,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
       answerReceiptTokens: () => settings.answerReceiptTokens,
       reader: () => settings.reader ?? undefined,
       ...(options.seat !== undefined ? { loops: options.seat.teamLoops() } : {}),
+      ...options.team,
     });
     const own = new Map<string, ToolText>();
     for (const name of ["file_read", "file_find", "file_write", ...AGENT_TOOLS]) {
@@ -314,11 +319,11 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
       if (text !== undefined) own.set(name, text);
     }
     const fileDeps: FileToolsDeps = { files: env.files, words, texts: own, most: settings.perCall, sizes: { partTokens: settings.partTokens, charsPerToken: settings.tokens.charsPerToken } };
-    registry = new Registry([fileRead(fileDeps), fileFind(fileDeps), fileWrite(fileDeps), delegate(team, own.get("delegate")), task(team, own.get("task")), askAuthor(team, own.get("ask_author")), agentMessage(team, own.get("agent_message"))], await env.tools.all(scope));
+    registry = new Registry([fileRead(fileDeps), fileFind(fileDeps), fileWrite(fileDeps), delegate(team, own.get("delegate")), task(team, own.get("task")), askAuthor(team, own.get("ask_author")), agentMessage(team, own.get("agent_message")), sayTool(team, own.get("say")), listenTool(team, own.get("listen"))], await env.tools.all(scope));
 
     const leadDefinition = await guidance.definition("lead");
     if (leadDefinition === undefined) throw new Error("The stage has no lead definition.");
-    const lead: AgentRef = { id: ids(), definition: "lead" };
+    const lead: AgentRef = { id: ids(), definition: "lead", ...options.lead };
     const connection = await connectionOf(leadDefinition);
     const model = await source.agentModel(connection.choice);
     const held = registry.hold(leadDefinition.tools);

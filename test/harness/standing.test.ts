@@ -513,3 +513,34 @@ test("words woken again after a failure before the input was laid wait if the st
     ["failed", NO_MODEL],
   ]);
 });
+
+test("a stretch the owner stopped that then fails before its input was laid is not tried again: its words wait", async () => {
+  const gm = { asks: 0, asked: gate(), release: gate() };
+  let armed = false;
+  const s = (open = await stage({
+    files: FILES,
+    // The lead's model is found; the GM's is held while it is being made, then not found.
+    modelAsked: async (count) => {
+      if (!armed || count === 2) return;
+      gm.asks += 1;
+      gm.asked.open();
+      await gm.release.opened;
+      throw new Error("Fixture: the model's connection is gone.");
+    },
+    answers: [
+      { pieces: [{ text: "<reply>Fixture reply: the night is calm.</reply>" }] },
+      { pieces: [{ call: "say", args: { to: "@gm", text: "Fixture words: bar the gate.", wait: true }, id: "s-1" }] },
+      { pieces: [{ text: "<reply>Fixture reply: the gate stays open.</reply>" }] },
+    ],
+  }));
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome).toMatchObject({ status: "released" });
+  armed = true;
+  const turn = s.turn(request("t2", { lead: "chief", parent: "t1" }));
+  await gm.asked.opened;
+  expect(s.harness.live.stopSession(USER, CHAT, "gm")).toBe(true);
+  gm.release.open();
+  // The turn ends once every stretch its words began has ended, a try again among them.
+  expect((await turn).outcome).toMatchObject({ status: "released", reply: "Fixture reply: the gate stays open." });
+  expect(gm.asks).toBe(1);
+  expect((await s.harness.sessions.standing(USER, CHAT))[0]).toMatchObject({ state: "idle", stretches: 1, waiting: { words: 1, payloads: 0 }, last: { status: "failed", error: NO_MODEL } });
+});

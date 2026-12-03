@@ -825,8 +825,8 @@ export class Standing implements StandingApi {
       stretch.place = undefined;
       session.stretch = undefined;
       for (const one of stretch.causes) one.stretches.delete(stretch);
-      // A stretch that failed before its input was laid gave its words back: those that woke it wake the session again, once, and are answered by the stretch that takes them.
-      if ((ended ?? status) === "failed" && stretch.work === undefined && !this.#closed) this.#again(session, stretch, wakings);
+      // A stretch that failed before its input was laid gave its words back: those that woke it wake the session again, once, and are answered by the stretch that takes them; never against a stop of it or a close.
+      if ((ended ?? status) === "failed" && stretch.work === undefined && !stretch.stopped && !this.#closed) this.#again(session, stretch, wakings);
       this.#answer(chat, session, stretch, ended ?? status, words);
       this.#pulse();
       if (owner !== undefined) this.#hold(this.#ownerEnded(owner, cause, stretch.ref, outcome ?? { status: "failed", released: false, usage: emptyUsage() }));

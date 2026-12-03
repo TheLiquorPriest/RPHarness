@@ -80,6 +80,9 @@ export interface StretchRecord extends Partial<StretchEnd> {
 /** Each turn's place on a line (oldest first, from 0), or null where it is not on it. */
 export type LineOf = (turns: readonly string[]) => Promise<(number | null)[]>;
 
+/** Items an agent was handed, each by its name with the sha-256 of its text, in hex. */
+export type HandedItems = Record<string, string>;
+
 /** `since`, `sinceAt`: the turn of the stretch whose end is the start, and when that stretch began (its items were read then). */
 export interface BegunStretch {
   record: StretchRecord;
@@ -88,6 +91,12 @@ export interface BegunStretch {
   since?: string;
   sinceAt?: number;
   first: boolean;
+  /**
+   * The items the session's work on the stretch's line holds, each by its name with the hash of the
+   * text it holds (`HandedItems`): what each stretch of that work was handed in its input, the later
+   * over the earlier. An item held with the same text is not laid again.
+   */
+  held: HandedItems;
 }
 
 /** One standing session's record on its own seat. */
@@ -106,6 +115,8 @@ export interface SessionRecord {
   /** Keeps the stretch's window as it stands, for its successor and after a restart. */
   keepWindow(stretch: string, kept: KeptWindow): void;
   end(stretch: string, status: StretchStatus, end: StretchEnd): Promise<void>;
+  /** What the stretch was handed in its input, by name with each text's hash: its successors on its line hold them. */
+  handed(stretch: string, items: HandedItems): Promise<void>;
   stretches(): Promise<StretchRecord[]>;
   /** At the seat's open: a stretch left `working` marked `cut`, its work and the items it took kept. Answers those it settled. */
   settle(): Promise<StretchRecord[]>;
@@ -138,6 +149,8 @@ export interface StretchInput {
   purpose?: string;
   leave?: string[];
   stretch: { first: boolean; since?: string; sinceAt?: number };
+  /** The items its session's work on its line holds already (`BegunStretch.held`): one held with the same text is not handed again. */
+  held?: HandedItems;
   window: { kept?: KeptWindow; keep(kept: KeptWindow): void };
   /**
    * Who said the words that woke the stretch, and the shared window they were said into where they
@@ -154,6 +167,10 @@ export interface MadeStretch {
   given: string[];
   missing: string[];
   sent: SentItem[];
+  /** What it is handed, laid at the head of its input before its inbox's words: its items as it is given them now, those its work holds with the same text left out. Empty where it is handed none. */
+  handed: string;
+  /** Each item laid in `handed`, by name with its text's hash, for its record (`SessionRecord.handed`). */
+  items: HandedItems;
 }
 
 /** The team a stretch's agent stands in, made from its cause: a refusal comes back as a tool's answer. */

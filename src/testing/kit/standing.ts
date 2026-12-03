@@ -10,6 +10,7 @@ import { expect } from "bun:test";
 import type { Answer } from "../rig/index";
 import type { KitFactory } from "./context";
 import { caseNeeding, type KitGives, played, requestText, resultText } from "./play";
+import { KIT_SEED } from "./seed";
 
 /** A lead's reply, as the reply contract marks it. */
 export const reply = (text: string): Answer => ({ pieces: [{ text: `<reply>${text}</reply>` }] });
@@ -80,6 +81,27 @@ export function standingCases(make: KitFactory, gives: KitGives): void {
       },
     );
   });
+
+  caseNeeding(gives, ["standing"], "what a stretch is handed is part of its session's work: the next stretch holds what the first was handed, in its place before the words it took, once", () =>
+    played(
+      make,
+      {
+        "kit-chief": [says({ to: "@kit-keeper", text: "Kit words: one.", wait: true }, "s-1"), reply("One."), says({ to: "@kit-keeper", text: "Kit words: two.", wait: true }, "s-2"), reply("Two.")],
+        "kit-keeper": [words("Kit keeper: one."), words("Kit keeper: two.")],
+      },
+      async (play) => {
+        await play.turn("kit-play-1", "kit-chief");
+        await play.turn("kit-play-2", "kit-chief", "kit-play-1");
+        const threads = KIT_SEED.files.find((file) => file.path === "persistent-workspace/story/threads.md")!.text.trim();
+        const first = requestText(play.models["kit-keeper"]!, 0);
+        const second = requestText(play.models["kit-keeper"]!, 1);
+        expect(first.split(threads)).toHaveLength(2);
+        expect(second.split(threads)).toHaveLength(2);
+        expect(second.indexOf(threads)).toBeLessThan(second.indexOf("Kit words: one."));
+        expect(second.indexOf("Kit keeper: one.")).toBeLessThan(second.indexOf("Kit words: two."));
+      },
+    ),
+  );
 
   caseNeeding(gives, ["standing"], "a restart loses nothing: a harness over the host made again finds the session, its inbox and its work, and the next call to its definition goes on from that work", () =>
     played(

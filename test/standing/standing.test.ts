@@ -48,9 +48,10 @@ class FakeRecord implements SessionRecord {
     const base = this.kept.at(-1);
     const record: StretchRecord = { id: `${this.key}/s${this.kept.length + 1}`, turn: start.turn, cause: start.cause, ...(base !== undefined ? { base: base.id } : {}), replayed: [], took: [...start.took], status: "working", began: this.kept.length + 1 };
     this.kept.push(record);
-    return { record, loop: (() => undefined) as never, first: base === undefined, ...(base !== undefined ? { since: base.turn, sinceAt: base.began } : {}) };
+    return { record, loop: (() => undefined) as never, first: base === undefined, held: {}, ...(base !== undefined ? { since: base.turn, sinceAt: base.began } : {}) };
   }
   keepWindow(): void {}
+  async handed(): Promise<void> {}
   async end(stretch: string, status: StretchRecord["status"], end: { words: string }): Promise<void> {
     const record = this.kept.find((one) => one.id === stretch)!;
     record.status = status;
@@ -123,7 +124,7 @@ function rig(options: { line?: boolean } = {}) {
         modelWindow: () => 100,
       } as unknown as AgentRunner;
       void run;
-      return { ref, runner, given: [], missing: [], sent: [] };
+      return { ref, runner, given: [], missing: [], sent: [], handed: "", items: {} };
     },
     over: async () => undefined,
   });

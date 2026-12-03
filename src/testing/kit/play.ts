@@ -50,6 +50,7 @@ export const KIT_DEFINITIONS: readonly KitFile[] = [
   definition("kit-herald", 'tools: [say]\nspeaks: ["@kit-gm"]\n', "The kit's herald: it leads a turn and speaks to the keeper of rulings alone."),
   definition("kit-gm", "standing: true\ntools: [say, window, window_write]\n", "The kit's keeper of rulings: it rules on what it is asked."),
   definition("kit-watch", "standing: true\ntools: [window]\n", "The kit's watch: it keeps an eye on the harbor."),
+  definition("kit-keeper", 'standing: true\ntools: []\ngiven: ["first:file:persistent-workspace/story/threads.md"]\n', "The kit's keeper: it keeps the story's threads."),
   definition("kit-character", "standing: true\ntools: [say]\n", "The kit's character: it plays {{plays}}."),
   definition("kit-scribe", "tools: [say, window, window_write]\n", "The kit's scribe: it writes down what it is asked to."),
   definition("kit-runner", "tools: []\n", "The kit's runner: it carries what it is handed."),

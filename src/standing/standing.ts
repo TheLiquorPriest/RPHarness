@@ -29,6 +29,7 @@ import { emptyUsage } from "../loop/budget";
 import { PlaceLine } from "../loop/line";
 import type { AgentRunner, Work } from "../loop/runner";
 import type { CauseHandle, CauseIds, CauseRun, Heard, InboxItem, LineOf, Say, SayAnswer, SessionKey, SessionRecord, SessionRecords, Speaker, StandingApi, StretchRecord, StretchStatus } from "./api";
+import { joined } from "../agents/attachments";
 import { entryOf, heardEntry, INBOX_PART, inboxText, speakerId } from "./inbox";
 
 /** A run of its own for a stretch the owner's words alone woke (`run_started {run: "stretch"}`): a cause, which the harness ends once it is settled and its `run_ended` traced. */
@@ -732,6 +733,7 @@ export class Standing implements StandingApi {
         ...(purposed?.purpose !== undefined ? { purpose: purposed.purpose } : {}),
         ...(purposed?.leave !== undefined ? { leave: purposed.leave } : {}),
         stretch: { first: begun.first, ...(begun.since !== undefined ? { since: begun.since } : {}), ...(begun.sinceAt !== undefined ? { sinceAt: begun.sinceAt } : {}) },
+        held: begun.held,
         window: { ...(begun.window !== undefined ? { kept: begun.window } : {}), keep: (kept) => record.keepWindow(stretch.id, kept) },
         ...(waker !== undefined && !("owner" in waker.from) ? { woke: { from: waker.from, ...(waker.window !== undefined ? { window: waker.window } : {}) } } : {}),
       });
@@ -759,7 +761,9 @@ export class Standing implements StandingApi {
       const usage = emptyUsage();
       if (stretch.stopped) status = "stopped";
       else {
-        const input = inboxText(await this.#inboxPart(asked), items.map((item) => entryOf(item, this.#waited(chat, item.id))));
+        // What it is handed is part of its work: laid in its input, before its inbox's words, and recorded as handed, so the stretches after it on its line hold it there and are not handed it again.
+        const input = joined([made.handed, inboxText(await this.#inboxPart(asked), items.map((item) => entryOf(item, this.#waited(chat, item.id))))]);
+        await record.handed(stretch.id, made.items);
         stretch.work = made.runner.start({ message: input }, { given: made.given, sent: made.sent, ...(purposed?.purpose !== undefined ? { for: purposed.purpose } : {}) });
         const done = await stretch.work.done;
         status = stretch.stopped ? "stopped" : done.status;

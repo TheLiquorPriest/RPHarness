@@ -12,6 +12,9 @@ import { mergedLineSet } from "./worded";
 /** A line of a `format: lines` part: a name of letters, digits, `_` and `-`, a colon, and its text. */
 const LINE = /^([A-Za-z0-9_-]+):[ \t]?(.*)$/;
 
+/** The header field of a tool's file that names the arguments an agent that reads it is not handed. */
+const LEAVES_OUT = "leaves_out";
+
 /** A part from its file; `of`, the definition whose own wording it is, where it is one (`<prompts>/<definition>/<name>.md`). */
 export function parsePart(file: FileText, name: string, kind: PartKind, replaces: Replaced[], of?: string): { part?: PromptPart; problems: Problem[] } {
   const at = { path: file.path, level: file.level };
@@ -19,6 +22,14 @@ export function parsePart(file: FileText, name: string, kind: PartKind, replaces
   const problems: Problem[] = [...split.problems];
   if (split.has && split.header === undefined) return { problems };
   const header = (split.header ?? {}) as JsonObject;
+  // A tool's file may name arguments an agent that reads it is not handed: a list of names, each checked against the tool where the tool is known.
+  let leavesOut: { names: string[]; line?: number } | undefined;
+  const named = kind === "tools" ? header[LEAVES_OUT] : undefined;
+  if (named !== undefined && named !== null) {
+    const line = fieldLine(split.lines, LEAVES_OUT);
+    if (Array.isArray(named) && named.every((one) => typeof one === "string" && one.trim() !== "")) leavesOut = { names: [...new Set(named.map((one) => (one as string).trim()))], ...(line !== undefined ? { line } : {}) };
+    else problems.push(problemAt(at, line, `\`${LEAVES_OUT}:\` is a list of the tool's arguments an agent that reads this file is not handed (\`${LEAVES_OUT}: [who]\`); this one is not, so the file leaves none out.`));
+  }
   const base = {
     name,
     kind,
@@ -27,6 +38,7 @@ export function parsePart(file: FileText, name: string, kind: PartKind, replaces
     source: { path: file.path, level: file.level, hash: file.hash },
     replaces,
     ...(of !== undefined ? { of } : {}),
+    ...(leavesOut !== undefined ? { leavesOut } : {}),
   };
 
   if (header.format === "lines") {

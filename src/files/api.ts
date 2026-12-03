@@ -306,6 +306,12 @@ interface PartBase {
   replaces: Replaced[];
   /** The definition whose own wording it is (`<prompts>/<definition>/<name>.md`, `<tools>/<definition>/<name>.md`); none for a general file. */
   of?: string;
+  /**
+   * A tool's file: the arguments its header's `leaves_out:` names, which an agent that reads this
+   * file for the tool is not handed, and the header's line that names them. None where the header
+   * names none, or names them in a form that is not a list of names (a problem).
+   */
+  leavesOut?: { names: readonly string[]; line?: number };
 }
 
 /** A part whose body is one template. */
@@ -650,6 +656,12 @@ export interface Guidance {
   part(name: string): Promise<PromptPart | undefined>;
   /** A tool's description in force, from the tools folders (`<tools>/<tool's name>.md`). */
   tool(name: string): Promise<PromptPart | undefined>;
+  /**
+   * Every tool's file in force that names arguments it leaves out (`leaves_out:`), the general files
+   * and each definition's own, with the tool each is of: what the harness checks against the tools
+   * themselves, which a guidance read does not know.
+   */
+  leavingOut(): Promise<{ tool: string; part: PromptPart }[]>;
   /**
    * The same guidance as one definition reads it: its own wording of a prompt part, a tool's text or
    * a rule (`<prompts>/<definition>/<name>.md`, `<tools>/<definition>/<name>.md`,

@@ -41,8 +41,9 @@ export interface Opening {
    * Each tool it held when the block was made, by name, as it was declared then: a change to the
    * file of one of RPH's tools has the block made afresh at the next run's start, and with it the
    * tools declared again; a host's tool's own wording waits until the block is next made (§5.2, §6.8).
+   * `leftOut`: the arguments its file left out of the declaration, dropped from a call that sends them.
    */
-  declared: Record<string, { description: string; parameters: JsonSchema }>;
+  declared: Record<string, { description: string; parameters: JsonSchema; leftOut?: string[] }>;
   /** The form its reply takes, whether a two-step reply streams anyway, and what the contract it was told names. */
   form: ReplyFormSetting;
   stream: boolean;

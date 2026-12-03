@@ -351,7 +351,7 @@ export async function leadOpening(o: LeadOpeningOf): Promise<Opening | "no-tags"
     given: [...definition.given],
     ...(opened.length > 0 ? { items: opened } : {}),
     outOfReach: [...definition.outOfReach],
-    declared: Object.fromEntries(held.map((tool) => [tool.name, { description: tool.description, parameters: tool.parameters }])),
+    declared: Object.fromEntries(held.map((tool) => [tool.name, { description: tool.description, parameters: tool.parameters, ...(tool.leftOut !== undefined ? { leftOut: [...tool.leftOut] } : {}) }])),
     form,
     stream,
     ...(tags !== undefined ? { tags } : {}),

@@ -8,7 +8,7 @@
 // opening block is kept in the session's file, and what the rules remembered at each turn's end in
 // the host's store, so a restart, or a session open again after a close, goes on with both. A job a
 // restart cut off is found in the host's store.
-import type { Environment, HandedPart, Harness, HarnessOptions, JsonObject, JsonSchema, ReplySink, RunScope, Scope } from "../contract";
+import type { Environment, HandedPart, Harness, HarnessOptions, JsonObject, JsonSchema, ReplySink, RunScope, Scope, UserScope } from "../contract";
 import { hookSettings, Hooks, type HookTrace, scopeJson } from "../external/hooks";
 import { listFacts, loadGuidance, PartFields, partsApi } from "../files";
 import { limitsWritten } from "../files/definitions";
@@ -38,7 +38,7 @@ import { Turn, type TurnCore } from "./turn";
 import { haltedRun, resumableOf, tooOld } from "./resume";
 import { Talks } from "./talk";
 import { Registry } from "../tools";
-import { worded } from "../tools/registry";
+import { leavingOutProblems, worded } from "../tools/registry";
 import { UsageBook } from "./usage";
 import { StandingRecords } from "../durable/standing";
 import { Standing } from "../standing/standing";
@@ -189,11 +189,11 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     core.sessions.drop(scope);
     core.models.ended?.(scope.user, scope.session);
   };
-  // The registry as a run builds it for a scope, for the pages: RPH's own tools as a page lists them, and the host's.
-  const registryOf = async (scope: Scope) => {
+  // The registry as a run builds it for a scope, for the pages: RPH's own tools as a page lists them, and the host's. A scope of no chat is given no host tool.
+  const registryOf = async (scope: Scope | UserScope) => {
     const guidance = loadGuidance(env.files, scope);
     const [settings, texts] = await Promise.all([readSettings(guidance, env, scope), ownTexts(guidance)]);
-    return { guidance, settings, registry: new Registry(listedTools(env, guidance, texts, settings, jobs), await env.tools.all(scope), await external.tools(guidance, settings, () => undefined)) };
+    return { guidance, settings, registry: new Registry(listedTools(env, guidance, texts, settings, jobs), "chat" in scope ? await env.tools.all(scope) : [], await external.tools(guidance, settings, () => undefined)) };
   };
   // An agent's opening block as the one builder makes it for a run starting now, for the pages: its stack, for a lead (the agent given
   // the briefing) the reply contract in the form its connection's replies take, its tools as its definition words them, each family
@@ -471,8 +471,12 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       return rebuildRequest(env.files, scope, file);
     },
 
-    problems(scope) {
-      return loadGuidance(env.files, scope).problems();
+    async problems(scope) {
+      const guidance = loadGuidance(env.files, scope);
+      const [found, leaving] = await Promise.all([guidance.problems(), guidance.leavingOut()]);
+      if (leaving.length === 0) return found;
+      // A tool file that leaves arguments out is judged against its tool as this scope's runs are given it.
+      return [...found, ...leavingOutProblems(leaving, (await registryOf(scope)).registry.all())];
     },
 
     async close() {

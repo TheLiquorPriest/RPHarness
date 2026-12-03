@@ -42,6 +42,7 @@ export function runnerTexts(words: Words, goOn: TemplatePart | undefined, broke:
     pastAnswerCount: (fields) => words("past_answer_count", fields),
     pastMessageCount: (fields) => words("past_message_count", fields),
     said: (fields) => words("said", fields),
+    leftOut: (fields) => words("left_out", fields),
   };
 }
 

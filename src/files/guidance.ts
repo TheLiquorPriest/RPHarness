@@ -697,6 +697,15 @@ class TreeGuidance implements Guidance {
     return this.#worded("tools", name);
   }
 
+  async leavingOut(): Promise<{ tool: string; part: PromptPart }[]> {
+    const names = [...(await this.#tree.found("tools")).keys()].sort();
+    const found = await Promise.all(names.map((name) => this.#part("tools", name)));
+    return names.flatMap((name, at) => {
+      const part = found[at];
+      return part === undefined || part.off || part.item?.leavesOut === undefined ? [] : [{ tool: listedOf(name).name, part: part.item }];
+    });
+  }
+
   async manifests(): Promise<ToolManifest[]> {
     const names = [...(await this.#tree.found("manifests")).keys()].filter((name) => name !== MCP).sort();
     return (await Promise.all(names.map((name) => this.#manifest(name)))).flatMap((found) => (found === undefined || found.off || found.item === undefined ? [] : [found.item]));

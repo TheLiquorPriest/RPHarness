@@ -3,11 +3,14 @@
 // A lead's session holds the list it opened with (`opened`): RPH, not the host, holds what its
 // requests carry, so a tool the host withdraws mid-session stays declared and answers that it is gone.
 // An agent whose definition has its own wording of a tool (`<tools>/<definition>/<name>.md`) holds
-// that tool as its own file describes it (`worded`).
+// that tool as its own file describes it (`worded`); an agent holds a tool without the arguments the
+// file of it that it reads leaves out (`leaves_out:`), and what such a file names that cannot be left
+// out is a problem of the file (`leavingOutProblems`).
 import type { HostTool, JsonObject, JsonSchema, Switchable, ToolTier } from "../contract";
-import type { Guidance } from "../files/api";
+import type { Guidance, Problem, PromptPart } from "../files/api";
+import { problemAt } from "../files/header";
 import type { LoopTool, LoopToolResult } from "../loop/types";
-import { type OwnTool, toolTextOf } from "./kit";
+import { leftOutOf, type OwnTool, toolTextOf, withoutLeftOut } from "./kit";
 
 /** A tool as an agent holds it, with what the user's permissions are judged by. */
 export interface HeldTool extends LoopTool {
@@ -74,11 +77,12 @@ export class Registry {
 
   /**
    * The tools a session declared as it opened (§6.8), in that order, each as declared then whatever
-   * the registry holds now. One the host no longer offers (withdrawn, or its file switched off)
+   * the registry holds now, with the arguments it was declared without (`leftOut`) dropped from a
+   * call that sends them. One the host no longer offers (withdrawn, or its file switched off)
    * answers with `withdrawn` and runs nothing; `withdrawn` names them. A name the session never
    * declared stays out, as it was at the opening.
    */
-  opened(names: readonly string[], declared: Readonly<Record<string, { description: string; parameters: JsonSchema }>>, withdrawn: (name: string) => Promise<LoopToolResult>): { tools: HeldTool[]; withdrawn: string[] } {
+  opened(names: readonly string[], declared: Readonly<Record<string, { description: string; parameters: JsonSchema; leftOut?: readonly string[] }>>, withdrawn: (name: string) => Promise<LoopToolResult>): { tools: HeldTool[]; withdrawn: string[] } {
     const tools: HeldTool[] = [];
     const gone: string[] = [];
     for (const name of new Set(names)) {
@@ -86,7 +90,7 @@ export class Registry {
       if (as === undefined) continue;
       const now = this.#tools.get(name);
       if (now !== undefined) {
-        tools.push({ ...now, description: as.description, parameters: as.parameters });
+        tools.push({ ...now, description: as.description, parameters: as.parameters, ...(as.leftOut !== undefined && as.leftOut.length > 0 ? { leftOut: [...as.leftOut] } : {}) });
         continue;
       }
       gone.push(name);
@@ -100,15 +104,18 @@ export class Registry {
  * The tools an agent holds, as its definition words them: `guidance` read as that definition
  * (`Guidance.as`). A tool its definition has its own file of (`<tools>/<definition>/<name>.md`) is
  * declared with that file's description, and each argument the file's `arguments:` describes with
- * that description; RPH's tools and the host's alike. Its name, the rest of its schema and how it
- * runs stay as they are; every other tool is as the registry holds it.
+ * that description; RPH's tools and the host's alike. The file in force for it, its own or the
+ * general one, leaves out of its schema the arguments its `leaves_out:` names (`withoutLeftOut`).
+ * Its name, the rest of its schema and how it runs stay as they are; every other tool is as the
+ * registry holds it.
  */
 export async function worded(tools: readonly HeldTool[], guidance: Guidance): Promise<HeldTool[]> {
   return Promise.all(
     tools.map(async (tool) => {
       const file = await guidance.tool(tool.name);
+      const leaves = file?.format === "template" ? file.leavesOut?.names : undefined;
       const text = file?.of === undefined ? undefined : toolTextOf(file);
-      if (text === undefined) return tool;
+      if (text === undefined) return withoutLeftOut(tool, leaves);
       const properties = tool.parameters["properties"];
       if (typeof properties !== "object" || properties === null || Array.isArray(properties)) return { ...tool, description: text.description };
       const described: JsonObject = {};
@@ -117,7 +124,29 @@ export async function worded(tools: readonly HeldTool[], guidance: Guidance): Pr
         described[name] = said !== undefined && typeof schema === "object" && schema !== null && !Array.isArray(schema) ? { ...schema, description: said } : schema;
       }
       const parameters: JsonSchema = { ...tool.parameters, properties: described };
-      return { ...tool, description: text.description, parameters };
+      return withoutLeftOut({ ...tool, description: text.description, parameters }, leaves);
     }),
   );
+}
+
+/**
+ * What is wrong with the tool files that leave arguments out (`Guidance.leavingOut`), against the
+ * tools they are of: each name in `leaves_out:` that is no argument of its tool, and each its tool
+ * requires, which is handed all the same. A file of a tool not among `tools` is not judged.
+ */
+export function leavingOutProblems(files: readonly { tool: string; part: PromptPart }[], tools: readonly Pick<LoopTool, "name" | "parameters">[]): Problem[] {
+  const byName = new Map(tools.map((tool) => [tool.name, tool]));
+  return files.flatMap(({ tool: name, part }) => {
+    const tool = byName.get(name);
+    const named = part.leavesOut?.names ?? [];
+    if (tool === undefined) return [];
+    const can = new Set(leftOutOf(tool.parameters, named));
+    const properties = tool.parameters["properties"];
+    const at = { path: part.source.path, level: part.source.level };
+    return named.flatMap((argument) => {
+      if (can.has(argument)) return [];
+      const has = typeof properties === "object" && properties !== null && !Array.isArray(properties) && Object.hasOwn(properties, argument);
+      return [problemAt(at, part.leavesOut?.line, has ? `\`leaves_out:\` names ${argument}, which ${name} must be given, so an agent that reads this file is handed it all the same.` : `\`leaves_out:\` names ${argument}, and ${name} takes no argument of that name, so it leaves nothing out there.`)];
+    });
+  });
 }

@@ -571,7 +571,8 @@ each name the text shows that nothing gives is reported, with the list it stands
 
 ## Prompt parts and tool descriptions (`.prompts/<name>.md`, `.tools/<name>.md`)
 
-An optional header (any fields; `description` and `format` are read) and a body that is a template.
+An optional header (any fields; `description` and `format` are read, and in a tool's file
+`arguments`, `doing` and `leaves_out`) and a body that is a template.
 A part whose header says `format: lines` holds one `name: text` line per message; a line you delete is
 a message that is not shown. Every text RPH sends a model besides your definitions comes from one of
 these: the reply contract (`reply-contract.md`, whose header names the reply's tags), the briefing,
@@ -584,6 +585,19 @@ operation, worked calls) may stand in a guide of its own, `.tools/<tool>.guide.m
 handed until it asks: `tool_search {"guide": "<tool>"}` gives it whole (for a tool with none, its
 description with each argument it takes), and `tool_search {"guide": "<family>"}` a family's guide. A
 description whose tool has a guide ends by naming it.
+
+A tool's file may name arguments its readers are not handed: `leaves_out: [who]` in its header, a list
+of the tool's own optional arguments. An agent that reads that file for the tool holds the tool
+without them: they are not in the schema its requests declare, their words with them, nor in what
+`tool_search` shows it of the tool (what a search finds it takes, and the description with each
+argument that `{"guide": "<tool>"}` gives for a tool with no guide; a guide file is given as written),
+and the size of its fixed list (`tools.fixedTokens`, and what a host is shown of each tool's size)
+counts the tool without them. A definition's own file of the tool decides for that definition, as it
+does for the words: the general file can leave `who` out, and a definition's own file that does not
+name it in `leaves_out` and gives its words in `arguments:` hands it to that definition's agents. A
+call that sends a left-out argument anyway runs without it, and its answer ends with the
+`tool-notices.md` line `left_out`. A required argument is never left out, and a name that is no
+argument of the tool leaves nothing out: each is a problem of the file on the Files page.
 
 `.prompts/own-folder.md` (a lines part) words the line of an agent's opening that names its own
 folder: `own_folder`, with the folder as `{{path}}`. It is given, after the guides of the tools'

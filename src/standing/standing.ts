@@ -1428,15 +1428,22 @@ export class Standing implements StandingApi {
     return session;
   }
 
-  /** The chats this one was branched from, nearest first; none for a key the owner forgot here, whose source is never copied again. */
+  /**
+   * The chats this one was branched from, nearest first, whose database for `key` a first open may
+   * copy: none where the owner forgot the key here; and the walk ends at a chat on the way that forgot
+   * it, which is the last given (what it made of the key since is its own), so a source further back
+   * never brings a forgotten session back.
+   */
   async #ancestors(scope: Scope, key: SessionKey): Promise<string[]> {
     const out: string[] = [];
     const source = this.#d.chat.source;
-    if (source === undefined || namesOf(await this.#d.store.get({ user: scope.user }, chatForgotten(scope.chat))).includes(key)) return out;
+    const forgot = async (chat: string): Promise<boolean> => namesOf(await this.#d.store.get({ user: scope.user }, chatForgotten(chat))).includes(key);
+    if (source === undefined || (await forgot(scope.chat))) return out;
     for (let at = scope.chat; ; ) {
       const from = await source.call(this.#d.chat, { ...scope, chat: at });
       if (from === undefined || from.chat === scope.chat || out.includes(from.chat)) return out;
       out.push(from.chat);
+      if (await forgot(from.chat)) return out;
       at = from.chat;
     }
   }

@@ -45,6 +45,7 @@ export function viewOf(file: SessionFile, scope: Scope, now: number): SessionVie
     kind,
     ...(header?.parent !== undefined ? { parent: header.parent } : {}),
     ...(header?.agent !== undefined ? { agent: header.agent } : {}),
+    ...(header?.key !== undefined ? { key: header.key } : {}),
     state: closing === undefined ? "open" : "closed",
     opened: log.opened?.at ?? header?.at ?? now,
     ...(closing?.turn !== undefined ? { closedBy: closing.turn } : {}),

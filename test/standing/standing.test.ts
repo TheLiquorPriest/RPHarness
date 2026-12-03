@@ -1,0 +1,376 @@
+// A standing session's life, with a fake record and a fake team: what wakes it, what it is given,
+// one stretch at a time, waits and their early ends, listen, causes, the owner's controls.
+import { describe, expect, test } from "bun:test";
+import type { AgentRef, JsonValue, Scope, StorePort, TraceEvent, TraceRecord } from "../../src/contract";
+import { Holds } from "../../src/jobs/hold";
+import { emptyUsage } from "../../src/loop/budget";
+import type { AgentRunner } from "../../src/loop/runner";
+import { RunTrace } from "../../src/loop/trace";
+import type { AgentOutcome } from "../../src/loop/types";
+import type { BegunStretch, CauseRun, InboxItem, LineOf, SessionRecord, SessionRecords, StretchInput, StretchRecord } from "../../src/standing/api";
+import { type OwnerRun, Standing } from "../../src/standing/standing";
+
+const USER = "u1";
+const CHAT = "c1";
+
+function deferred<T>() {
+  return Promise.withResolvers<T>();
+}
+
+/** Lets every step already queued run, with no timer: each await yields to the queued microtasks. */
+async function settle(): Promise<void> {
+  for (let i = 0; i < 500; i += 1) await null;
+}
+
+/** A record kept in memory, as `SessionRecord` says. */
+class FakeRecord implements SessionRecord {
+  readonly items: (InboxItem & { taken?: string })[] = [];
+  readonly kept: StretchRecord[] = [];
+  #n = 0;
+  constructor(
+    readonly key: string,
+    readonly session: string,
+  ) {}
+  async give(item: Omit<InboxItem, "id" | "at">): Promise<InboxItem> {
+    const full = { ...item, id: `${this.key}#${++this.#n}`, at: this.#n };
+    this.items.push(full);
+    return full;
+  }
+  async waiting(line: LineOf): Promise<InboxItem[]> {
+    const open = this.items.filter((item) => item.taken === undefined);
+    const places = await line(open.map((item) => item.turn));
+    return open.filter((_, at) => places[at] !== null);
+  }
+  async take(ids: readonly string[], stretch: string): Promise<void> {
+    for (const item of this.items) if (ids.includes(item.id)) item.taken ??= stretch;
+  }
+  async begin(start: { turn: string; cause: StretchRecord["cause"]; took: readonly string[] }): Promise<BegunStretch> {
+    const base = this.kept.at(-1);
+    const record: StretchRecord = { id: `${this.key}/s${this.kept.length + 1}`, turn: start.turn, cause: start.cause, ...(base !== undefined ? { base: base.id } : {}), replayed: [], took: [...start.took], status: "working", began: this.kept.length + 1 };
+    this.kept.push(record);
+    return { record, loop: (() => undefined) as never, first: base === undefined, ...(base !== undefined ? { since: base.turn, sinceAt: base.began } : {}) };
+  }
+  keepWindow(): void {}
+  async end(stretch: string, status: StretchRecord["status"], end: { words: string }): Promise<void> {
+    const record = this.kept.find((one) => one.id === stretch)!;
+    record.status = status;
+    record.words = end.words;
+    record.ended = 99;
+  }
+  async stretches(): Promise<StretchRecord[]> {
+    return this.kept;
+  }
+  async settle(): Promise<StretchRecord[]> {
+    return [];
+  }
+}
+
+/** What a stretch's agent does, given its input: its last words, once `done` settles. */
+type Script = (made: { input: string; key: string; handle: string; steered: string[]; woke: StretchInput["woke"] }) => Promise<string>;
+
+type Rig = ReturnType<typeof rig>;
+
+function rig(options: { line?: boolean } = {}) {
+  const records = new Map<string, FakeRecord>();
+  const events: TraceRecord[] = [];
+  const host: TraceEvent[][] = [];
+  const inputs: StretchInput[] = [];
+  const scripts = new Map<string, Script>();
+  const steered = new Map<string, string[]>();
+  const values = new Map<string, JsonValue>();
+  const store: StorePort = {
+    get: async (_s, key) => values.get(key),
+    set: async (_s, key, value) => void values.set(key, value),
+    update: async (_s, key, change) => {
+      const next = change(values.get(key));
+      if (next === undefined) values.delete(key);
+      else values.set(key, next);
+      return next;
+    },
+    delete: async (_s, key) => void values.delete(key),
+    list: async (_s, prefix) => [...values.keys()].filter((key) => key.startsWith(prefix)),
+    jobs: {} as never,
+  };
+  const port = { event: (record: TraceRecord) => void events.push(record), delta: () => undefined, flush: async () => undefined };
+  const clock = { now: () => 1, setTimeout: () => 0 as never, clearTimeout: () => undefined };
+  const holds = new Holds();
+  let ids = 0;
+  const team = (run: () => CauseRun) => ({
+    make: async (input: StretchInput) => {
+      inputs.push(input);
+      const ref: AgentRef = { id: input.handle, definition: input.definition, key: input.key };
+      const mine: string[] = [];
+      steered.set(input.handle, mine);
+      let working = false;
+      const runner = {
+        get working() {
+          return working;
+        },
+        start: ({ message }: { message: string }) => {
+          working = true;
+          const script = scripts.get(input.key) ?? (async () => `${input.key} answers`);
+          const done = script({ input: message, key: input.key, handle: input.handle, steered: mine, woke: input.woke }).then((text): AgentOutcome => {
+            working = false;
+            return { agent: ref, status: "done", text, usage: emptyUsage() };
+          });
+          return { done, stop: () => undefined };
+        },
+        tell: (text: string) => {
+          mine.push(text);
+          return true;
+        },
+        windowSize: () => ({ tokens: 10, results: 0 }),
+        modelWindow: () => 100,
+      } as unknown as AgentRunner;
+      void run;
+      return { ref, runner, given: [], missing: [], sent: [] };
+    },
+    over: async () => undefined,
+  });
+  const causeRun = (id: string, turn?: string): CauseRun & { stop: AbortController } => {
+    const stop = new AbortController();
+    const run: CauseRun & { stop: AbortController } = {
+      ids: { run: id, ...(turn !== undefined ? { turn } : {}) },
+      scope: { user: USER, chat: CHAT, session: "scene", ...(turn !== undefined ? { turn } : {}) },
+      trace: new RunTrace(port, { user: USER, chat: CHAT, session: "scene" }, id, clock, holds.of(id)),
+      signal: stop.signal,
+      budget: () => ({}) as never,
+      team: () => team(() => run),
+      stop,
+    };
+    return run;
+  };
+  const ended: string[] = [];
+  const sessionRecords: SessionRecords = {
+    sessionOf: (key) => `st-${key.replace(/[^A-Za-z0-9_-]/g, "-")}`,
+    exists: async (_s, key) => records.has(key),
+    open: async (scope, key) => {
+      let record = records.get(key);
+      if (record === undefined) records.set(key, (record = new FakeRecord(key, scope.session)));
+      return record;
+    },
+  };
+  const standing = new Standing({
+    chat: options.line === true ? { line: async (scope, turns) => turns.map((turn) => (turn === "t2" && scope.turn === "t2b" ? null : turn === "t1" ? 0 : turn === scope.turn ? 1 : null)) } : {},
+    names: { played: async (_s, plays) => (plays === "Mara" || plays === "c-12" ? { id: "c-12", name: "Mara" } : undefined) },
+    store,
+    now: () => 5,
+    ids: () => `i${++ids}`,
+    log: { debug: () => undefined, info: () => undefined, warn: () => undefined, error: () => undefined },
+    records: sessionRecords,
+    guidance: () => ({ definition: async (name: string) => (name === "gm" || name === "character" || name === "head" ? ({ standing: true } as never) : name === "author" ? ({} as never) : undefined), part: async () => undefined }),
+    head: async () => ({ session: "scene", turn: "t1" }),
+    ownerRun: async (scope) => {
+      const run = causeRun(`owner-${++ids}`, scope.turn) as CauseRun as OwnerRun;
+      run.end = async () => void ended.push(run.ids.run);
+      return run;
+    },
+    hostWord: (_scope, list) => void host.push([...list]),
+    holds,
+  });
+  const scope: Scope = { user: USER, chat: CHAT, session: "scene", turn: "t1" };
+  const lead: AgentRef = { id: "author", definition: "author", key: "author" };
+  const helper: AgentRef = { id: "author.1", definition: "scout" };
+  const ofKind = <K extends TraceEvent["kind"]>(kind: K) => events.filter((record) => record.event.kind === kind).map((record) => ({ ...record, event: record.event as Extract<TraceEvent, { kind: K }> }));
+  return { standing, records, events, host, inputs, scripts, steered, causeRun, scope, lead, helper, ofKind, holds, ended, values };
+}
+
+function words(r: Rig, to: string, text: string, more: Partial<Parameters<Standing["say"]>[0]> = {}) {
+  return r.standing.say({ scope: r.scope, from: { key: "author", agent: r.lead }, to, text, attached: [], wait: false, wake: true, urgent: false, signal: new AbortController().signal, ...more });
+}
+
+describe("a standing session's life", () => {
+  test("waking words begin a stretch; a payload waits for the next, which takes both", async () => {
+    const r = rig();
+    const run = r.causeRun("run1", "t1");
+    const cause = r.standing.cause(run);
+    expect(await words(r, "gm", "a note", { cause, wake: false })).toMatchObject({ kind: "given", became: "inbox" });
+    await settle();
+    expect(r.inputs).toHaveLength(0);
+    expect(await words(r, "gm", "what now?", { cause })).toMatchObject({ kind: "given", became: "woken" });
+    await cause.settled();
+    expect(r.inputs).toHaveLength(1);
+    expect(r.inputs[0]).toMatchObject({ key: "gm", handle: "gm", stretch: { first: true }, woke: { from: { key: "author" } } });
+    const began = r.ofKind("stretch_began")[0]!.event.stretch;
+    expect(began.took).toEqual({ words: 1, payloads: 1 });
+    expect(r.ofKind("heard").map((one) => one.event.taken)).toEqual(["start", "start"]);
+    // Its last words come back to the lead that did not wait, into its store between its runs.
+    expect(r.values.get("standing/c1/author/inbox")).toMatchObject([{ text: "gm answers", wake: false }]);
+  });
+
+  test("a say that waits is answered by the stretch's last words; the second stretch in a run has its own handle", async () => {
+    const r = rig();
+    const cause = r.standing.cause(r.causeRun("run1", "t1"));
+    expect(await words(r, "gm", "first", { cause, wait: true })).toMatchObject({ kind: "answered", by: "gm", status: "done", words: "gm answers" });
+    expect(await words(r, "gm", "second", { cause, wait: true })).toMatchObject({ kind: "answered", by: "gm" });
+    expect(r.inputs.map((input) => input.handle)).toEqual(["gm", "gm-2"]);
+    expect(r.inputs[1]!.stretch).toMatchObject({ first: false, since: "t1" });
+  });
+
+  test("one stretch at a time: words to it at work wait, and urgent words go before it", async () => {
+    const r = rig();
+    const cause = r.standing.cause(r.causeRun("run1", "t1"));
+    const hold = deferred<string>();
+    let stretches = 0;
+    r.scripts.set("gm", async () => {
+      stretches += 1;
+      return stretches === 1 ? await hold.promise : "second";
+    });
+    await words(r, "gm", "go", { cause });
+    await settle();
+    expect(await words(r, "gm", "later", { cause })).toMatchObject({ became: "inbox" });
+    expect(await words(r, "gm", "now!", { cause, urgent: true })).toMatchObject({ became: "at-work" });
+    expect(r.steered.get("gm")!.join("")).toContain("now!");
+    expect(r.ofKind("heard").at(-1)!.event).toMatchObject({ taken: "request", text: "now!" });
+    hold.resolve("first");
+    await cause.settled();
+    expect(r.inputs.map((input) => input.handle)).toEqual(["gm", "gm-2"]);
+  });
+
+  test("a wait ends early where the one waited on asks back, and the answer goes into its wait", async () => {
+    const r = rig();
+    const cause = r.standing.cause(r.causeRun("run1", "t1"));
+    let asked: unknown;
+    r.scripts.set("gm", async (made) => {
+      asked = await r.standing.say({ scope: r.scope, cause, from: { key: "gm", agent: { id: made.handle, definition: "gm", key: "gm" } }, to: "author", text: "which door?", attached: [], wait: true, wake: true, urgent: false, signal: new AbortController().signal });
+      return "took the left door";
+    });
+    const lead = r.standing.lead({ ...r.scope, turn: "t1" }, r.lead, { tell: () => false } as unknown as AgentRunner, cause);
+    expect(await words(r, "gm", "open a door", { cause, wait: true })).toEqual({ kind: "asked", by: "gm", words: "which door?" });
+    const answer = await words(r, "gm", "the left", { cause, wait: true });
+    expect(asked).toEqual({ kind: "asked", by: "author", words: "the left" });
+    expect(answer).toMatchObject({ kind: "answered", by: "gm", words: "took the left door" });
+    lead.end();
+  });
+
+  test("a wait into a window answers each woken member, and ends early on a member's question there", async () => {
+    const r = rig();
+    const cause = r.standing.cause(r.causeRun("run1", "t1"));
+    const window = { window: "campfire", hear: ["character:c-12", "gm"] };
+    expect(await words(r, window as never, "round one", { cause, wait: true })).toMatchObject({ kind: "window", window: "campfire", answers: [{ by: "character:c-12" }, { by: "gm" }] });
+    r.scripts.set("gm", async (made) => {
+      await r.standing.say({ scope: r.scope, cause, from: { key: "gm", agent: { id: made.handle, definition: "gm", key: "gm" } }, to: { window: "campfire", hear: ["author"] }, text: "who goes first?", attached: [], wait: true, wake: true, urgent: false, signal: new AbortController().signal });
+      return "done";
+    });
+    const lead = r.standing.lead({ ...r.scope, turn: "t1" }, r.lead, { tell: () => false } as unknown as AgentRunner, cause);
+    expect(await words(r, window as never, "round two", { cause, wait: true })).toEqual({ kind: "asked", by: "gm", words: "who goes first?", window: "campfire" });
+    lead.end();
+  });
+
+  test("listen: with from, with neither while a stretch it woke works, and with until", async () => {
+    const r = rig();
+    const cause = r.standing.cause(r.causeRun("run1", "t1"));
+    const first = deferred<void>();
+    const last = deferred<string>();
+    r.scripts.set("gm", async (made) => {
+      const say = (text: string) => r.standing.say({ scope: r.scope, cause, from: { key: "gm", agent: { id: made.handle, definition: "gm", key: "gm" } }, to: "author", text, attached: [], wait: false, wake: true, urgent: false, signal: new AbortController().signal });
+      await say("halfway");
+      await first.promise;
+      await say("almost");
+      return await last.promise;
+    });
+    const lead = r.standing.lead({ ...r.scope, turn: "t1" }, r.lead, { tell: () => false } as unknown as AgentRunner, cause);
+    await words(r, "gm", "go", { cause });
+    await settle();
+    const listen = (more: object) => r.standing.listen({ scope: r.scope, who: { key: "author", agent: r.lead }, signal: new AbortController().signal, ...more });
+    expect((await listen({ from: ["gm"] })).map((one) => one.text)).toEqual(["halfway"]);
+    // Nothing waits, and the stretch its words woke works: it waits for the next words.
+    const next = listen({});
+    first.resolve();
+    expect((await next).map((one) => one.text)).toEqual(["almost"]);
+    const until = listen({ until: ["gm"] });
+    last.resolve("finished");
+    expect((await until).map((one) => one.text)).toEqual(["finished"]);
+    // Nothing waits and nothing it woke works: at once, empty.
+    expect(await listen({})).toEqual([]);
+    expect(r.ofKind("heard").filter((one) => one.event.taken === "listen")).toHaveLength(3);
+    lead.end();
+  });
+
+  test("a cause is settled only after the stretch of a session its sessions woke", async () => {
+    const r = rig();
+    const cause = r.standing.cause(r.causeRun("run1", "t1"));
+    const hold = deferred<string>();
+    r.scripts.set("gm", async (made) => {
+      await r.standing.say({ scope: r.scope, from: { key: "gm", agent: { id: made.handle, definition: "gm", key: "gm" } }, to: "character:c-12", text: "you're up", attached: [], wait: false, wake: true, urgent: false, signal: new AbortController().signal });
+      return "passed it on";
+    });
+    r.scripts.set("character:c-12", async () => await hold.promise);
+    await words(r, "gm", "go", { cause });
+    let settled = false;
+    void cause.settled().then(() => (settled = true));
+    await settle();
+    expect(settled).toBe(false);
+    hold.resolve("did it");
+    await settle();
+    expect(settled).toBe(true);
+    expect(r.inputs.map((input) => input.woke?.from)).toMatchObject([{ key: "author" }, { key: "gm" }]);
+  });
+
+  test("stop, turnLeft, pause and let go", async () => {
+    const r = rig();
+    const run = r.causeRun("run1", "t1");
+    const cause = r.standing.cause(run);
+    const hold = deferred<string>();
+    r.scripts.set("gm", async () => await hold.promise);
+    await words(r, "gm", "go", { cause });
+    await settle();
+    expect(r.standing.pause(USER, CHAT, "gm")).toBe(true);
+    expect(r.standing.atWork("run1")).toMatchObject([{ key: "gm", agent: "gm", state: "paused" }]);
+    expect(r.holds.of("run1").agent?.({ id: "gm", definition: "gm", key: "gm" }, run.scope)?.held).toBe(true);
+    expect(r.standing.letGo(USER, CHAT, "gm")).toBe(true);
+    expect(r.standing.atWork("run1")).toMatchObject([{ state: "working" }]);
+    expect(r.standing.stop(USER, CHAT, "gm")).toBe(true);
+    hold.resolve("cut short");
+    await cause.settled();
+    expect(r.records.get("gm")!.kept[0]!.status).toBe("stopped");
+    expect(r.standing.stop(USER, CHAT, "gm")).toBe(false);
+    // A turn that left the path stops what it caused; its words stay.
+    const second = deferred<string>();
+    r.scripts.set("gm", async () => await second.promise);
+    await words(r, "gm", "again", { cause });
+    await settle();
+    await r.standing.turnLeft(r.scope);
+    second.resolve("x");
+    await cause.settled();
+    expect(r.records.get("gm")!.kept[1]!.status).toBe("stopped");
+    expect(r.records.get("gm")!.items.map((item) => item.text)).toEqual(["go", "again"]);
+  });
+
+  test("the owner's words: a run of their own to an idle session, a window, and a lead between its runs", async () => {
+    const r = rig();
+    expect(await r.standing.tell(USER, CHAT, (await r.standing.ownerKey(USER, CHAT, "@character:Mara"))!, "look up", {})).toBe("woken");
+    await settle();
+    expect(r.inputs[0]).toMatchObject({ key: "character:c-12", plays: { id: "c-12", name: "Mara" } });
+    expect(r.inputs[0]!.woke).toBeUndefined();
+    const kinds = r.events.filter((record) => record.run.startsWith("owner")).map((record) => record.event.kind);
+    expect(kinds[0]).toBe("run_started");
+    expect(kinds[1]).toBe("spoke");
+    expect(kinds).toContain("stretch_began");
+    expect(kinds.at(-1)).toBe("run_ended");
+    expect(r.ofKind("run_ended")[0]!.event.outcome).toMatchObject({ status: "no-reply", released: false });
+    expect(r.ended).toHaveLength(1);
+    expect(await r.standing.tell(USER, CHAT, "character:c-12", "a thought", { wake: false })).toBe("inbox");
+    expect(r.host.at(-1)![0]).toMatchObject({ kind: "spoke", from: "owner", wake: false });
+    expect(await r.standing.tellWindow(USER, CHAT, "campfire", "turn", ["gm"], "quiet now")).toBe("window");
+    expect(r.host.at(-1)!.map((event) => event.kind)).toEqual(["spoke", "window_changed"]);
+    expect(await r.standing.ownerKey(USER, CHAT, "@nobody")).toBeUndefined();
+    // Words to the lead while no run of it works wait for its next run on its line.
+    expect(await r.standing.tell(USER, CHAT, "author", "remember the boat")).toBe("inbox");
+    const cause = r.standing.cause(r.causeRun("run2", "t1"));
+    const lead = r.standing.lead({ ...r.scope, turn: "t1" }, r.lead, { tell: () => false } as unknown as AgentRunner, cause);
+    expect((await lead.waiting()).map((heard) => heard.text)).toEqual(["remember the boat"]);
+    expect(await lead.waiting()).toEqual([]);
+    lead.end();
+  });
+
+  test("routing: a standing definition by what it plays; none for the caller's own key or a name nobody knows", async () => {
+    const r = rig();
+    const character: AgentRef = { id: "c", definition: "character", key: "character:c-12" };
+    expect(await r.standing.route(r.scope, "character", "Mara", r.lead)).toEqual({ key: "character:c-12", plays: { id: "c-12", name: "Mara" } });
+    expect(await r.standing.route(r.scope, "character", "c-12", character)).toBeUndefined();
+    expect(await r.standing.route(r.scope, "character", "Nobody", r.lead)).toBeUndefined();
+    expect(await r.standing.route(r.scope, "scout", undefined, r.lead)).toBeUndefined();
+    expect(await r.standing.route(r.scope, "gm", undefined, r.helper)).toEqual({ key: "gm" });
+  });
+});

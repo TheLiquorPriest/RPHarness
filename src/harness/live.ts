@@ -9,11 +9,24 @@
 // read it, so a listener following a turn and a job at once is held to each run's own for that
 // run's items, and a change to the setting is taken by the next run. The owner's hand on each run
 // going on is here too (C-19): he pauses a run of his, lets it go, or says something to its main
-// agent, and every runner of the run asks the run's hold before each request.
+// agent, and every runner of the run asks the run's hold before each request. And his hand on the
+// chat's standing sessions (release 1.2.2): his words to one of them or into a shared window, his hold
+// of one session apart from its run, his stop of its stretch; and which of them work in each run.
 import type { AgentRef, JsonValue, LiveApi, LiveFilter, LiveItem, Log, RunScope, RunView, TracePort } from "../contract";
 import { Holds } from "../jobs/hold";
 import type { RunHold } from "../loop";
+import type { Standing } from "../standing/standing";
+import type { SharedWindows, WindowLife } from "../windows/api";
 import { TRACE } from "./settings/trace";
+
+/** What the hub reaches the chat's standing sessions and shared windows by (RPH 3.6 gives it, once they are made: `LiveHub.connect`). */
+export interface LiveDeps {
+  standing: Standing;
+  /** The shared windows the chat holds now: those of its turn at work, else its scenes' and its own at its head. */
+  windows(user: string, chat: string): Promise<SharedWindows>;
+  /** The life of a window of the chat, for the record of the owner's words said into it; undefined where it is not known at the chat's head (the window of a turn at work). */
+  life(user: string, chat: string, window: string): Promise<WindowLife | undefined>;
+}
 
 export interface LiveHubOptions {
   /** Where a listener that throws, or that is cut off, is reported. */
@@ -47,9 +60,15 @@ export class LiveHub implements LiveApi {
   readonly holds = new Holds();
   readonly #subscribers = new Set<Subscriber>();
   readonly #log: Log | undefined;
+  #live: LiveDeps | undefined;
 
   constructor(options: LiveHubOptions = {}) {
     this.#log = options.log;
+  }
+
+  /** The chat's standing sessions and shared windows, made after the hub (they hold its `holds`): until then, the owner's words reach none. */
+  connect(live: LiveDeps): void {
+    this.#live = live;
   }
 
   /**
@@ -91,8 +110,7 @@ export class LiveHub implements LiveApi {
   }
 
   running(user: string): RunView[] {
-    // No standing session works in this build of the hub yet, so none counts to a run.
-    return [...this.#runs.values()].filter((view) => view.scope.user === user).map((view) => ({ ...view, agents: [...view.agents], held: this.holds.held(view.run), sessions: [] }));
+    return [...this.#runs.values()].filter((view) => view.scope.user === user).map((view) => ({ ...view, agents: [...view.agents], held: this.holds.held(view.run), sessions: this.#live?.standing.atWork(view.run) ?? [] }));
   }
 
   /** The owner's hand on a run, for the runners that work in it. */
@@ -112,21 +130,29 @@ export class LiveHub implements LiveApi {
     return this.#owns(user, run) && this.holds.say(run, words);
   }
 
-  // No standing session is kept yet: the owner's words reach none, and there is none to hold or stop.
-  async tell(): Promise<false> {
-    return false;
+  async tell(user: string, chat: string, to: string, words: string, options: { wake?: boolean; urgent?: boolean } = {}): Promise<"at-work" | "inbox" | "woken" | "window" | false> {
+    const live = this.#live;
+    if (live === undefined || words.trim() === "") return false;
+    if (to.startsWith("@")) {
+      const key = await live.standing.ownerKey(user, chat, to);
+      return key === undefined ? false : await live.standing.tell(user, chat, key, words, options);
+    }
+    const said = await (await live.windows(user, chat)).say({ owner: true }, to, words);
+    if (!("hear" in said)) return false;
+    const life = (await live.life(user, chat, to)) ?? "turn";
+    return await live.standing.tellWindow(user, chat, to, life, said.hear, words, options);
   }
 
-  pauseSession(): boolean {
-    return false;
+  pauseSession(user: string, chat: string, key: string): boolean {
+    return this.#live?.standing.pause(user, chat, key) ?? false;
   }
 
-  letGoSession(): boolean {
-    return false;
+  letGoSession(user: string, chat: string, key: string): boolean {
+    return this.#live?.standing.letGo(user, chat, key) ?? false;
   }
 
-  stopSession(): boolean {
-    return false;
+  stopSession(user: string, chat: string, key: string): boolean {
+    return this.#live?.standing.stop(user, chat, key) ?? false;
   }
 
   #owns(user: string, run: string): boolean {

@@ -1,0 +1,329 @@
+// A shared window as its files keep it (release 1.2.2's design, section 6): a folder of three
+// files of JSON lines, each line with the number of the change it is, when, and the turn it was
+// written in. `record.jsonl` holds the window's making, its members added and removed, its locks and
+// the order of its parts; `versions.jsonl` each version of each part, a whole text or an edit (with
+// the owner's reason, for an amendment of what is locked); `said.jsonl` its conversation. A turn's
+// window also keeps each part's newest text as `parts/<nn>-<part>.md` (the reply its parts in the
+// draft's folder, `output/draft/`).
+//
+// Every change to a window is numbered in the window's own order, from 1, one count across its three
+// files: that number is what an agent "has seen" of a window (`SharedWindows.since(name, seen)`, the
+// `seen` its own window keeps), the newest change it was shown. A new change takes the number after
+// the highest any line of the folder holds, on the line of the reading or not, so no two changes
+// share one. A scene's or the chat's window reads as the line of the reading's turn stands: a line
+// whose turn is off it is not there, its making, members, locks, versions and words alike.
+import type { AgentRef, FilesPort, JsonObject, Scope, SharedWindowView } from "../contract/index";
+import { mend, type PartEdit } from "../reply/draft";
+import type { LineOf } from "../standing/api";
+import type { MemberRole, SaidLine, WindowChange, WindowLife, WindowMember } from "./api";
+
+export const RECORD = "record.jsonl";
+export const VERSIONS = "versions.jsonl";
+export const SAID = "said.jsonl";
+/** Where a turn's window keeps each part's newest text, inside its folder. */
+export const PARTS = "parts/";
+/** The reply's own window: the turn's draft is its parts. */
+export const REPLY = "reply";
+
+/** A window's name: a path of names of letters, digits, `-` and `_` (`gm/table` is inside `gm`). */
+const NAME = /^[A-Za-z0-9_-]+(\/[A-Za-z0-9_-]+)*$/;
+
+export function isWindowName(name: string): boolean {
+  return NAME.test(name);
+}
+
+/** Who did a thing, as a window's lines and views name them: a session's or a lead's key, else a helper's handle. */
+export function whoOf(agent: AgentRef): string {
+  return agent.key ?? agent.id;
+}
+
+/** How an agent is written as a member: its session's key (`@<key>`), else its definition's name (its every agent). */
+export function memberOf(agent: AgentRef): string {
+  return agent.key !== undefined ? `@${agent.key}` : agent.definition;
+}
+
+/** What a line of a window's files holds beside its own fields: its change's number, when, and the turn it was written in (none for work of no turn, which stands on every line). */
+interface Line {
+  n: number;
+  at: number;
+  turn?: string;
+}
+
+export type RecordLine = Line &
+  (
+    | { op: "made"; by: string; life: WindowLife; owner: string; writers: string[]; readers: string[] }
+    | { op: "members"; by: string; add?: WindowMember[]; remove?: string[] }
+    | { op: "locked"; by: string; part?: string }
+    | { op: "part"; part: string; order: number }
+  );
+
+export type VersionLine = Line & { by?: string; part: string; version: number; text?: string; edit?: { old: string; new: string; all: boolean }; reason?: string };
+
+export type SaidEntry = Line & { from: string; text: string };
+
+/** A window's three files read. */
+export interface Raw {
+  records: RecordLine[];
+  versions: VersionLine[];
+  said: SaidEntry[];
+}
+
+export const EMPTY: Raw = { records: [], versions: [], said: [] };
+
+/** The lines of a file of JSON lines that are lines of a window (each with its number); any other is passed over. */
+function linesOf<T extends Line>(text: string | undefined): T[] {
+  if (text === undefined) return [];
+  const out: T[] = [];
+  for (const row of text.split("\n")) {
+    if (row.trim() === "") continue;
+    try {
+      const value = JSON.parse(row) as unknown;
+      if (typeof value === "object" && value !== null && typeof (value as Line).n === "number") out.push(value as T);
+    } catch {
+      // A line cut short by a stop is no change.
+    }
+  }
+  return out;
+}
+
+/** A window's folder read: its three files, each missing one empty. */
+export async function load(files: Pick<FilesPort, "read">, scope: Scope, folder: string): Promise<Raw> {
+  const read = async (file: string): Promise<string | undefined> => {
+    const got = await files.read(scope, `${folder}${file}`).catch(() => undefined);
+    return got?.status === "read" ? got.text : undefined;
+  };
+  const [records, versions, said] = await Promise.all([read(RECORD), read(VERSIONS), read(SAID)]);
+  return { records: linesOf<RecordLine>(records), versions: linesOf<VersionLine>(versions), said: linesOf<SaidEntry>(said) };
+}
+
+/** The highest change's number a window's folder holds, on any line. */
+export function newest(raw: Raw): number {
+  let n = 0;
+  for (const line of [...raw.records, ...raw.versions, ...raw.said]) n = Math.max(n, line.n);
+  return n;
+}
+
+/** What stands of a window on a line: every line of it whose turn stands there, or that names none. */
+export async function standing(raw: Raw, line: LineOf): Promise<Raw> {
+  const turns = [...new Set([...raw.records, ...raw.versions, ...raw.said].flatMap((entry) => (entry.turn !== undefined ? [entry.turn] : [])))];
+  if (turns.length === 0) return raw;
+  const places = await line(turns);
+  const off = new Set(turns.filter((_, at) => places[at] === null || places[at] === undefined));
+  if (off.size === 0) return raw;
+  const stands = (entry: Line): boolean => entry.turn === undefined || !off.has(entry.turn);
+  return { records: raw.records.filter(stands), versions: raw.versions.filter(stands), said: raw.said.filter(stands) };
+}
+
+/** The members of a window as it stands, from its making and each change of them after. */
+function membersOf(made: Extract<RecordLine, { op: "made" }> | undefined, records: readonly RecordLine[]): SharedWindowView["members"] {
+  const members = { owner: made?.owner ?? "", writers: [...(made?.writers ?? [])], readers: [...(made?.readers ?? [])] };
+  for (const record of records) {
+    if (record.op !== "members") continue;
+    for (const who of record.remove ?? []) {
+      members.writers = members.writers.filter((other) => other !== who);
+      members.readers = members.readers.filter((other) => other !== who);
+    }
+    for (const added of record.add ?? []) {
+      if (added.who === members.owner) continue;
+      members.writers = members.writers.filter((other) => other !== added.who);
+      members.readers = members.readers.filter((other) => other !== added.who);
+      (added.as === "reader" ? members.readers : members.writers).push(added.who);
+    }
+  }
+  return members;
+}
+
+/**
+ * The window a folder holds, as it stands (`standing`): undefined where it was not made on that line.
+ * `reply`: the reply's window, which stands with every turn whether or not its making was recorded
+ * yet (every agent of the chat reads it), with the draft's parts as the folder of the draft keeps
+ * them where its versions do not hold them (a draft written by the build before).
+ */
+export function viewOf(name: string, raw: Raw, inside: string[], reply?: { turn: string; parts: readonly { name: string; order: number; text: string }[] }): SharedWindowView | undefined {
+  const made = raw.records.find((record): record is Extract<RecordLine, { op: "made" }> => record.op === "made");
+  if (made === undefined && reply === undefined) return undefined;
+  const members = made === undefined ? { owner: "", writers: [], readers: ["*"] } : membersOf(made, raw.records);
+  let lock: SharedWindowView["lock"] = null;
+  const partLocks = new Map<string, { by: string; at: number }>();
+  const orders = new Map<string, number>();
+  for (const record of raw.records) {
+    if (record.op === "locked") {
+      if (record.part === undefined) lock ??= { by: record.by, at: record.at };
+      else if (!partLocks.has(record.part)) partLocks.set(record.part, { by: record.by, at: record.at });
+    } else if (record.op === "part" && !orders.has(record.part)) orders.set(record.part, record.order);
+  }
+  const parts = new Map<string, SharedWindowView["parts"][number]>();
+  for (const version of [...raw.versions].sort((a, b) => a.n - b.n)) {
+    let part = parts.get(version.part);
+    if (part === undefined) {
+      part = { name: version.part, order: orders.get(version.part) ?? Math.max(0, ...[...orders.values()]) + parts.size + 1, versions: [] };
+      parts.set(version.part, part);
+    }
+    const before = part.versions.at(-1)?.text ?? "";
+    let text = before;
+    if (version.text !== undefined) text = version.text;
+    else if (version.edit !== undefined) {
+      const mended = mend(before, version.edit);
+      if (mended.ok) text = mended.text;
+    }
+    part.versions.push({ version: version.version, by: version.by ?? "", at: version.at, turn: version.turn ?? "", text, ...(version.reason !== undefined ? { reason: version.reason } : {}) });
+  }
+  for (const kept of reply?.parts ?? []) {
+    if (!parts.has(kept.name)) parts.set(kept.name, { name: kept.name, order: kept.order, versions: [{ version: 1, by: "", at: 0, turn: reply?.turn ?? "", text: kept.text }] });
+  }
+  return {
+    name,
+    life: made?.life ?? "turn",
+    members,
+    lock,
+    parts: [...parts.values()].sort((a, b) => a.order - b.order).map((part) => {
+      const locked = partLocks.get(part.name);
+      return lock === null && locked !== undefined ? { ...part, lock: locked } : part;
+    }),
+    conversation: raw.said.map((line): SaidLine => ({ from: line.from, text: line.text, at: line.at, turn: line.turn ?? "" })),
+    inside,
+  };
+}
+
+/** The role an agent has in a window: the first its members give it, owner then writer then reader; none where it is no member. */
+export function roleIn(members: SharedWindowView["members"], agent: AgentRef): MemberRole | undefined {
+  const forms = new Set(["*", agent.definition, ...(agent.key !== undefined ? [`@${agent.key}`] : [])]);
+  if (forms.has(members.owner)) return "owner";
+  if (members.writers.some((who) => forms.has(who))) return "writer";
+  if (members.readers.some((who) => forms.has(who))) return "reader";
+  return undefined;
+}
+
+/** The sessions words said into a window go to: its owner and its writers written `@<key>`, never a reader and never the speaker. */
+export function hearers(members: SharedWindowView["members"], speaker: string | undefined): string[] {
+  const keys = [members.owner, ...members.writers].flatMap((who) => (who.startsWith("@") ? [who.slice(1)] : []));
+  return [...new Set(keys)].filter((key) => key !== speaker);
+}
+
+/** A part's newest text, where the window has the part. */
+export function partText(view: SharedWindowView, part: string): string | undefined {
+  return view.parts.find((candidate) => candidate.name === part)?.versions.at(-1)?.text;
+}
+
+/**
+ * What changed in a window after the change numbered `seen`, as it stands, in order: each version of
+ * a part (an edit as its passage, a text whole, an amendment with its reason), each line said, each
+ * change of members. Its making, its locks and the order of its parts are none of them.
+ */
+export function changesSince(name: string, raw: Raw, seen: number): WindowChange[] {
+  const out: { n: number; change: WindowChange }[] = [];
+  for (const version of raw.versions) {
+    if (version.n <= seen) continue;
+    out.push({
+      n: version.n,
+      change: { window: name, part: version.part, from: seen, to: version.n, by: version.by ?? "", ...(version.edit !== undefined ? { edits: [version.edit] } : { text: version.text ?? "" }), ...(version.reason !== undefined ? { reason: version.reason } : {}) },
+    });
+  }
+  for (const line of raw.said) {
+    if (line.n > seen) out.push({ n: line.n, change: { window: name, from: seen, to: line.n, by: line.from, said: [{ from: line.from, text: line.text, at: line.at, turn: line.turn ?? "" }] } });
+  }
+  for (const record of raw.records) {
+    if (record.n <= seen || record.op !== "members") continue;
+    out.push({ n: record.n, change: { window: name, from: seen, to: record.n, by: record.by, members: { ...(record.add !== undefined ? { add: record.add } : {}), ...(record.remove !== undefined ? { remove: record.remove } : {}) } } });
+  }
+  return out.sort((a, b) => a.n - b.n).map((item) => item.change);
+}
+
+/** Where `sought` stands in `text` overlapping none of `taken`, from `from` on, else before it; -1 where nowhere. */
+function placeIn(text: string, sought: string, from: number, taken: readonly (readonly [number, number])[]): number {
+  for (const start of [from, 0]) {
+    for (let at = text.indexOf(sought, start); at >= 0; at = text.indexOf(sought, at + 1)) {
+      if (!taken.some(([s, e]) => at < e && at + sought.length > s)) return at;
+    }
+  }
+  return -1;
+}
+
+/** The fields `.prompts/window-kept.md` lays a shared window out by (its `window` block): the window, or one part of it (`part`), as `role` holds it. */
+export function windowFields(view: SharedWindowView, role: MemberRole | undefined, part?: string): JsonObject {
+  const parts = view.parts.filter((candidate) => part === undefined || candidate.name === part);
+  const { lock } = view;
+  return {
+    window: {
+      name: view.name,
+      life: view.life,
+      [view.life]: true,
+      owner: view.members.owner,
+      writers: view.members.writers,
+      readers: view.members.readers,
+      ...(role !== undefined ? { role, [role]: true } : {}),
+      ...(lock !== null ? { locked: true, locked_by: lock.by } : {}),
+      ...(part !== undefined ? { one_part: part } : {}),
+      parts: parts.map((one) => {
+        const newest = one.versions.at(-1);
+        return { name: one.name, order: one.order, text: newest?.text ?? "", version: newest?.version ?? 0, by: newest?.by ?? "", ...(one.lock !== undefined ? { locked: true, locked_by: one.lock.by } : {}) };
+      }),
+      ...(part === undefined && view.conversation.length > 0 ? { said: view.conversation.map((line) => ({ from: line.from, text: line.text })), said_count: view.conversation.length } : {}),
+      ...(part === undefined && view.inside.length > 0 ? { inside: view.inside } : {}),
+    },
+  };
+}
+
+/**
+ * A shared window laid out as `.prompts/window-kept.md` lays it (`kept`, its template filled in), with
+ * where each part's text and its conversation stand in it: what an opened window's message is, and
+ * what a window given or attached by name is. What the layout leaves out of them follows it, each
+ * whole and plain, so nothing of the window is lost whatever the layout; with no layout, that is all
+ * of it.
+ */
+export function laidOut(view: SharedWindowView, role: MemberRole | undefined, kept: ((fields: JsonObject) => string | undefined) | undefined, part?: string): { text: string; parts: Map<string, [number, number]>; said?: [number, number] } {
+  let text = kept?.(windowFields(view, role, part)) ?? "";
+  const taken: [number, number][] = [];
+  const at = new Map<string, [number, number]>();
+  const lacking: { part?: string; text: string }[] = [];
+  let from = 0;
+  for (const one of view.parts.filter((candidate) => part === undefined || candidate.name === part)) {
+    const whole = (one.versions.at(-1)?.text ?? "").trim();
+    if (whole === "") continue;
+    const found = placeIn(text, whole, from, taken);
+    if (found < 0) {
+      lacking.push({ part: one.name, text: whole });
+      continue;
+    }
+    at.set(one.name, [found, found + whole.length]);
+    taken.push([found, found + whole.length]);
+    from = found + whole.length;
+  }
+  let said: [number, number] | undefined;
+  if (part === undefined && view.conversation.length > 0) {
+    const first = view.conversation[0]!.text.trim();
+    const last = view.conversation.at(-1)!.text.trim();
+    const start = first === "" ? -1 : placeIn(text, first, from, taken);
+    const end = start < 0 || last === "" ? -1 : text.indexOf(last, start);
+    if (start >= 0 && end >= 0) said = [start, end + last.length];
+    else lacking.push({ text: view.conversation.map((line) => line.text.trim()).filter((line) => line !== "").join("\n") });
+  }
+  for (const piece of lacking) {
+    if (piece.text === "") continue;
+    text = `${text.trimEnd()}${text.trim() === "" ? "" : "\n\n"}${piece.text}`;
+    const range: [number, number] = [text.length - piece.text.length, text.length];
+    if (piece.part !== undefined) at.set(piece.part, range);
+    else said = range;
+  }
+  return { text, parts: at, ...(said !== undefined ? { said } : {}) };
+}
+
+/** A part's edit as a version line keeps it. */
+export function editOf(change: PartEdit): { text: string } | { edit: { old: string; new: string; all: boolean } } {
+  return "text" in change ? { text: change.text } : { edit: { old: change.old, new: change.new, all: change.all } };
+}
+
+/** The windows made inside a window's folder that stand on the line (`gm/table` inside `gm`), by their names. */
+export async function insideOf(files: Pick<FilesPort, "find" | "read">, scope: Scope, folder: string, name: string, line: LineOf): Promise<string[]> {
+  const found = await files.find(scope, { by: "glob", pattern: `*/${RECORD}`, path: folder, limit: Number.POSITIVE_INFINITY }).catch(() => undefined);
+  if (found?.status !== "found") return [];
+  const inside: string[] = [];
+  for (const hit of found.hits) {
+    if (!hit.path.startsWith(folder)) continue;
+    const child = hit.path.slice(folder.length, -`/${RECORD}`.length);
+    if (!isWindowName(child) || child.includes("/")) continue;
+    const raw = await standing(await load(files, scope, `${folder}${child}/`), line);
+    if (raw.records.some((record) => record.op === "made")) inside.push(`${name}/${child}`);
+  }
+  return inside.sort();
+}

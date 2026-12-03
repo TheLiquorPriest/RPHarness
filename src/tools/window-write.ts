@@ -1,0 +1,59 @@
+// `window_write` (release 1.2.2's design, section 6): a part of a shared window written whole, or
+// mended by a passage and what replaces it, by its owner or a writer; a part locked is the owner's
+// alone to write, with a reason, kept as an amendment. The reply's parts are written so through the
+// window `reply`, as `reply_edit` mends them. Its answers are the lines of `.prompts/window.md`; its
+// description and arguments are `.tools/window_write.md`.
+import type { PartEdit } from "../reply/draft";
+import type { SharedWindows } from "../windows/api";
+import { answer, argumentsOf, fieldsOf, type OwnTool, text, type ToolText, type Words } from "./kit";
+import { refusedLine, WINDOW } from "./window";
+
+/** The tool's name; its family is `window`'s. */
+export const WINDOW_WRITE = "window_write";
+
+export interface WindowWriteDeps {
+  /** The run's shared windows; none: there are none here. */
+  shared?: SharedWindows;
+  /** The lines of its answers (`.prompts/window.md`). */
+  words(): Promise<Words>;
+  text: ToolText | undefined;
+}
+
+export function windowWriteTool(deps: WindowWriteDeps): OwnTool {
+  return {
+    name: WINDOW_WRITE,
+    family: WINDOW,
+    tier: "read",
+    description: deps.text?.description ?? "",
+    parameters: argumentsOf(
+      {
+        window: { type: "string" },
+        part: { type: "string" },
+        text: { type: "string" },
+        old: { type: "string" },
+        new: { type: "string" },
+        all: { type: "boolean" },
+        reason: { type: "string" },
+      },
+      ["window", "part"],
+      deps.text,
+    ),
+    async run(args, ctx) {
+      const words = await deps.words();
+      if (deps.shared === undefined) return answer(words("no_shared"), true);
+      const given = fieldsOf(args);
+      const window = text(given, "window")?.trim() ?? "";
+      const part = text(given, "part")?.trim() ?? "";
+      const whole = text(given, "text");
+      const old = text(given, "old");
+      const change: PartEdit | undefined = whole !== undefined ? { text: whole } : old !== undefined ? { old, new: text(given, "new") ?? "", all: given["all"] === true } : undefined;
+      if (change === undefined) return answer(words("write_nothing", { window, part }), true);
+      const reason = text(given, "reason")?.trim();
+      const got = await deps.shared.write(ctx.agent, window, part, change, reason === "" ? undefined : reason);
+      if (!("ok" in got)) return answer(refusedLine(got, words), true);
+      const newest = got.ok.parts.find((one) => one.name === part)?.versions.at(-1);
+      const line = newest?.reason !== undefined ? "amended" : "text" in change ? "wrote" : "edited";
+      return answer(words(line, { window, part, version: newest?.version ?? 0, ...(newest?.reason !== undefined ? { reason: newest.reason } : {}), ...(newest !== undefined ? { length: newest.text.length } : {}) }));
+    },
+  };
+}

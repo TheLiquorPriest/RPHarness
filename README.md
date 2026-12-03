@@ -40,6 +40,7 @@ What it has:
 | `src/loop/` | The agent runner on pi: limits, stop codes, rules in the loop, trace. |
 | `src/durable/` | The seat on pi durable: a root session's database, the loop the runner runs on there, and the record its work is found again by. |
 | `src/reply/` | The reply and its forms. |
+| `src/windows/` | Shared windows: rooms several agents hold in their own windows, kept as files, the turn's reply draft among them as the window `reply`. |
 | `src/files/` | File tools; definitions, skills, rules and prompt parts loaded from files; the rule engine. |
 | `src/agents/` | Sub-agents and what each owns. |
 | `src/tools/` | The base tools and the tool search. |

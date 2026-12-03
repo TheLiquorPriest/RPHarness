@@ -173,3 +173,34 @@ test("the tool list holds through a session while its tools' files stand; a tool
   expect(opening(3)).toBe(opening(2));
   expect(textOf(s.model.requests[3]!.messages.at(-1)!)).not.toContain("Changed:");
 });
+
+/** The answer each call of the lead's first message got, where it called by name a tool within its reach (`tide_read`), one out of it (`weather_set`), and a name no tool answers to. */
+async function calledByName(): Promise<{ reached: string; outOfReach: string; none: string; ran: string[] }> {
+  const lead = LEAD_FILE.replace(/^tools: .*$/m, (line) => `${line}\nout_of_reach: [weather]`);
+  const ran: string[] = [];
+  const tool = (name: string, family: string, description: string) => ({ tier: "read" as const, family, description, run: async () => (ran.push(name), said(`${name} ran`)) });
+  const s = (open = await stage({
+    files: { ".agents/lead.md": lead },
+    tools: { weather_set: tool("weather_set", "weather", "Fixture: sets the weather."), tide_read: tool("tide_read", "tides", "Fixture: reads the tide table.") },
+    answers: [
+      { pieces: [{ call: "tide_read", args: {}, id: "t-1" }, { call: "weather_set", args: {}, id: "w-1" }, { call: "kelp_count", args: {}, id: "k-1" }] },
+      { pieces: [{ text: "<reply>The tide turns.</reply>" }] },
+    ],
+  }));
+  expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
+  return { reached: answerTo(s, "t-1"), outOfReach: answerTo(s, "w-1"), none: answerTo(s, "k-1"), ran };
+}
+
+test("a tool called by name that is not in the agent's own list but within its reach is answered so: tool_use calls it by that name, tool_search says what it takes", async () => {
+  const { reached, ran } = await calledByName();
+  expect(reached).toBe("tide_read is not in your own list of tools, but it is within your reach: call it through tool_use by that name, and tool_search tells you what it takes.");
+  expect(ran).toEqual([]);
+});
+
+test("a tool called by name whose family the agent's definition keeps out of its reach is answered as one it does not hold", async () => {
+  expect((await calledByName()).outOfReach).toBe("You hold no tool named weather_set.");
+});
+
+test("a name no tool answers to is answered as a tool the agent does not hold", async () => {
+  expect((await calledByName()).none).toBe("You hold no tool named kelp_count.");
+});

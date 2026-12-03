@@ -46,7 +46,7 @@ import { worded } from "../tools/registry";
 import { type PullSizes, tokensOf as tokensIn } from "../tools/pull";
 import { DELEGATION_PART, GIVEN_PART, guidanceChange, guidanceChangedLine, leadOpening, type OpeningBlock, openingOf, ownFolderOf, pinsOf } from "./opening";
 import { ABSENT_TOOLS, ownTexts, ownTools, unheldTools } from "./own";
-import type { AgentReach } from "../tools/search";
+import { type AgentReach, reachableName } from "../tools/search";
 import type { GuidesGiven } from "../tools/search/tools";
 import { type WorkflowEvent, WorkflowRuns } from "../tools/base/workflow";
 import { workflowsChangedText } from "./opening";
@@ -1110,6 +1110,8 @@ export class Turn {
       instructions: opening.text,
       context: messages,
       tools: declared,
+      // A tool it does not hold, but reaches through `tool_use`, is answered so when it calls it by name.
+      reachable: reachableName(declared, opening.outOfReach, (name) => this.#registry?.hold([name]).tools[0]),
       texts: this.#texts,
       settings: () => (settings.leadSampling === "preset" && req.presetSampling !== undefined ? { sampling: req.presetSampling } : undefined),
       limits: agentLimits(settings, definition),

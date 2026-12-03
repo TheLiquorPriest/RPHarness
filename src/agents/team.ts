@@ -48,7 +48,7 @@ import type { AgentModel, ModelSource, UserChoice } from "../model/source";
 import { answer, type Held, type HeldTool, type Words } from "../tools";
 import { worded } from "../tools/registry";
 import { keptReaches } from "../tools/files";
-import { TOOL_USE } from "../tools/search";
+import { reachableName, TOOL_USE } from "../tools/search";
 import { changedText, guidanceChange, guidanceChangedLine, type OpeningBlock, type OpeningMark, openingOf, ownFolderOf, pinsOf } from "../harness/opening";
 import { lines } from "../harness/means";
 import { attach, firstOff, type Given, type Hands, joined, type Wanted } from "./attachments";
@@ -1044,6 +1044,8 @@ export class Team implements TeamWork {
       ...(instructions !== "" ? { instructions } : {}),
       context: inBrief ? [briefMessage] : [],
       tools,
+      // A tool it does not hold, but reaches through `tool_use`, is answered so when it calls it by name.
+      reachable: reachableName(tools, definition.outOfReach, (name) => d.hold([name]).tools[0]),
       texts: await d.texts(definition.name),
       limits,
       turn: d.budget(),

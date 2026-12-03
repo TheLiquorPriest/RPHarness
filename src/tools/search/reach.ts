@@ -43,6 +43,24 @@ export interface ToolReach {
   run(tool: ReachableTool, args: JsonValue, ctx: ToolCtx): Promise<LoopToolResult>;
 }
 
+/**
+ * Whether a name an agent called, which is not in its own list, is within its reach through
+ * `tool_use`: it holds both `tool_search` and `tool_use`, a tool answers to the name (`find`, the
+ * registry), and that tool's family is not one its definition keeps out of its reach. A tool that runs
+ * a command or calls out is not counted (whether the host's switches have it on is asked at its call,
+ * and its call by name is answered as before).
+ */
+export function reachableName(held: readonly { name: string }[], outOfReach: readonly string[], find: (name: string) => { family: string; switchable?: Switchable } | undefined): (name: string) => boolean {
+  const names = new Set(held.map((tool) => tool.name));
+  if (!names.has(TOOL_SEARCH) || !names.has(TOOL_USE)) return () => false;
+  const out = new Set(outOfReach);
+  return (name) => {
+    if (name === TOOL_SEARCH || name === TOOL_USE || names.has(name)) return false;
+    const tool = find(name);
+    return tool !== undefined && tool.switchable === undefined && !out.has(tool.family);
+  };
+}
+
 /** Where a tool stands for one agent: in its fixed list, found by search, waiting to be switched on, or out of its reach. */
 export type Standing = { at: "fixed" | "found"; tool: ReachableTool } | { at: "waiting"; tool: ReachableTool; thing: Switchable } | { at: "unreached" };
 

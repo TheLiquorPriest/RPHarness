@@ -98,7 +98,7 @@ You are the lead of this roleplay ...
 | `model` | The connection it runs on, by name or id; `default` (or left out) is the user's default connection. |
 | `effort` | How hard its model reasons: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; a level its model does not have is the nearest it has, so `max` is its highest; left out, the connection's own. The setting `connections.<connection>.effort` stands over it for every agent on that connection, and `agents.<definition>.effort` over both ([settings](settings.md)). |
 | `tools_as` | How its tools are offered: `auto` (natively until the connection refuses them, then as text), `native`, `text`. |
-| `tools` | The tools it holds from its first call. Any other tool it reaches through `tool_search` and `tool_use`. |
+| `tools` | The tools it holds from its first call. Any other tool it reaches through `tool_search` and `tool_use`; a call of one by its name is answered that it is not in the agent's own list, and that `tool_use` calls it by that name. |
 | `out_of_reach` | Families of tools it does not reach by searching. |
 | `reads` | The instruction files of its stack, and `rules` for the always-on rules it is named in. Their order in the stack is fixed: `ALL-AGENTS`, the rules, `AGENTS`, `WORLD`, `SIMULATION`, `WRITING`, then other files, the definition, then `TURN`, `PRESET`. |
 | `given` | What it is handed at the start of a run, by name (below): all of it where the start names no purpose. A standing session's agent is handed it at each stretch; an item written `first:<name>` is handed on the session's first stretch alone ([Standing sessions](#standing-sessions)). |
@@ -322,7 +322,11 @@ of the run that caused it (or, for the owner's words, the chat's newest turn); i
 said to it since it last worked, laid out by `.prompts/inbox.md`; the words it ends with answer each
 speaker that waited on it; and words that wait for it begin the next. Each stretch is handed its
 `given:` items, its opening is made again, and its definition's `run-start` and `run-end` rules run,
-as for every run of an agent. A view a host gives for a stretch is told the moment
+as for every run of an agent. What a stretch is handed is part of its work: laid in its input, before
+what was said to it, so the stretches after it on its line hold it where it was handed. An item the
+session's work on the line holds already with the same text is not handed again; one whose text
+changed is handed as it stands now. Nothing comes before the session's work but its opening.
+A view a host gives for a stretch is told the moment
 (`AttachMoment.stretch`: the key, whether it is the first, and the turn and time of the stretch its
 work goes on from), so it can give what is new since. The agents a stretch starts count their depth
 from it, as a lead's do, and run in memory.

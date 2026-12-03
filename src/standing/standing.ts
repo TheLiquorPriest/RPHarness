@@ -733,7 +733,7 @@ export class Standing implements StandingApi {
     const stretch: Stretch = { id: begun.record.id, key: session.key, turn, began: begun.record.began, cause, causes: new Set([cause]), session: record.session, stopped: false, took: [], callers: new Map(), wokenBy: new Set() };
     cause.stretches.add(stretch);
     session.stretch = stretch;
-    // Begun as the harness closed: it ends stopped before its agent works.
+    // Begun as the harness closed: it ends stopped before its agent works. A stretch that ends before its input is laid, so, or by a stop, a failure or a kill, gives back the items it took here to the inbox (`SessionRecord.end`), where the next stretch takes them.
     if (this.#closed) this.#stopStretch(stretch);
     for (const item of items) this.#took(chat, session, stretch, item);
     this.#pulse();
@@ -788,7 +788,7 @@ export class Standing implements StandingApi {
       const usage = emptyUsage();
       if (stretch.stopped) status = "stopped";
       else {
-        // What it is handed is part of its work: laid in its input, before its inbox's words, and recorded as handed, so the stretches after it on its line hold it there and are not handed it again.
+        // What it is handed is part of its work: laid in its input, before its inbox's words, and recorded as handed, so the stretches after it on its line hold it there and are not handed it again. The record counts it held only while the work holds that input: a stop or a kill before the input is laid leaves it held by nothing, and the words it took go back to the inbox as it ends.
         const input = joined([made.handed, inboxText(await this.#inboxPart(asked), items.map((item) => entryOf(item, this.#waited(chat, item.id))))]);
         await record.handed(stretch.id, made.items);
         stretch.work = made.runner.start({ message: input }, { given: made.given, sent: made.sent, ...(purposed?.purpose !== undefined ? { for: purposed.purpose } : {}) });

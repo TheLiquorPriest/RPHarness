@@ -828,7 +828,8 @@ export class AgentRunner {
    * a tool call from its result puts nothing in place: the work fails on it.
    */
   #apply(stint: Stint, spans: readonly RequestSpan[], messages: readonly AgentMessage[], from: number, to: number): void {
-    const ordered = [...spans].sort((a, b) => b.from - a.from);
+    // From the end of the request back: of two that begin together (an empty fixed context's span, and one of the work after it), the one that reaches further first.
+    const ordered = [...spans].sort((a, b) => b.from - a.from || b.to - a.to);
     let end = messages.length;
     for (const span of ordered) {
       const where = `${span.from} to ${span.to}`;

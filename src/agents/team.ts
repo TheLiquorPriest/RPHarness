@@ -853,7 +853,9 @@ export class Team implements TeamWork {
     if (starts !== undefined && !starts.includes(agent)) return words("not_allowed", { agent, starts: [...starts], ...(starts.length > 0 ? { listed: true } : {}) }) ?? "";
     if (piece.fork === true && agent !== ctx.agent.definition) return words("fork_other", { agent, definition: ctx.agent.definition }) ?? "";
     if (piece.fork === true && piece.plays !== undefined && ctx.agent.plays === undefined) return words("fork_plays", { agent, asked: piece.plays }) ?? "";
-    if (ctx.agent.plays !== undefined && piece.plays !== undefined && piece.plays !== ctx.agent.plays) return words("plays_held", { agent, plays: ctx.agent.plays, asked: piece.plays }) ?? "";
+    // Whom the caller plays, by the name it is told (`#fields`), never by the host's id its ref keeps: a piece that names it by that name plays the same.
+    const own = ctx.agent.plays !== undefined ? this.#fields(ctx.agent)["plays"] : undefined;
+    if (ctx.agent.plays !== undefined && piece.plays !== undefined && piece.plays !== ctx.agent.plays && piece.plays !== own) return words("plays_held", { agent, plays: own, asked: piece.plays }) ?? "";
     if (agents !== undefined && this.#started >= agents) {
       this.#d.trace.event(ctx.agent, this.#members.get(ctx.agent.id)?.parent, { kind: "limit", hit: { limit: "agents", per, max: agents, value: this.#started } });
       return words("agents", { agent, max: agents, value: this.#started }) ?? "";

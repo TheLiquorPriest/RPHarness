@@ -3,12 +3,14 @@
 // waits; the session works a stretch, writes into the window and answers; a third agent is given the
 // window by name and reads it; the owner leaves a payload in the session's inbox; and after a restart
 // the session, its inbox and the window are found. A stretch runs its definition's `run-start` and
-// `run-end` rules, as every run of an agent does. Every text is invented.
+// `run-end` rules, as every run of an agent does. Words a stretch took go back to its inbox where it
+// ends before its input is laid (a close, a stop), and stay with it where it was laid; what it was
+// handed is laid again once a handoff has put something in place of it. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { JobView, RuleFiring } from "../../src/contract";
-import { CHAT, request, type Stage, stage, textOf, USER, WatchedSink } from "./support";
+import { CHAT, gate, request, type Stage, stage, textOf, USER, WatchedSink } from "./support";
 
 let open: Stage | undefined;
 afterEach(async () => {
@@ -237,4 +239,143 @@ test("what a stretch is handed is part of its session's work: the next stretch h
   const after = warden(5);
   holds(after, { [NOTES]: 1, [SCENE_ONE]: 1, [SCENE_TWO]: 1, "Fixture warden 4.": 1 });
   expect(at(after, SCENE_ONE)).toBeLessThan(at(after, "Fixture warden 1."));
+});
+
+/** How many times `words` stand in a request's messages. */
+function times(request: { messages: readonly Parameters<typeof textOf>[0][] }, words: string): number {
+  return request.messages.map((message) => textOf(message)).join("\n").split(words).length - 1;
+}
+
+/**
+ * A stage whose chat has played a turn (the lead replied, saying nothing to anyone), and on which,
+ * once `hold.on` is set, the next agent's model is held when it is asked for until `hold.release`
+ * opens: a stretch so held has taken its words and its input is not yet laid.
+ */
+async function heldAtModel(answers: Parameters<typeof stage>[0]["answers"]) {
+  const hold = { on: false, asked: gate(), release: gate() };
+  const s = (open = await stage({
+    files: FILES,
+    modelAsked: async () => {
+      if (!hold.on || hold.asked.isOpen) return;
+      hold.asked.open();
+      await hold.release.opened;
+    },
+    answers: [{ pieces: [{ text: "<reply>Fixture reply: the night is calm.</reply>" }] }, ...answers],
+  }));
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome).toMatchObject({ status: "released" });
+  return { s, hold, ended: s.trace.of("run_ended").length };
+}
+
+test("words a stretch took go back to its inbox where the harness closes before its input is laid: a fresh harness over the same folder has them waiting and gives them to the next stretch, once", async () => {
+  const { s, hold, ended } = await heldAtModel([{ pieces: [{ text: "Fixture ruling: both gates are barred." }] }]);
+  hold.on = true;
+  expect(await s.harness.live.tell(USER, CHAT, "@gm", "Fixture words: bar the north gate.")).toBe("woken");
+  await hold.asked.opened;
+  // The close stops the stretch at once; only then is its model given.
+  const restarted = s.restart(true);
+  hold.release.open();
+  const after = await restarted;
+  expect(s.model.requests).toHaveLength(1);
+  expect((await after.sessions.standing(USER, CHAT))[0]).toMatchObject({ key: "gm", stretches: 1, waiting: { words: 1, payloads: 0 } });
+
+  const before = s.trace.of("run_ended").length;
+  expect(before).toBeGreaterThanOrEqual(ended);
+  expect(await after.live.tell(USER, CHAT, "@gm", "Fixture words: and the south gate.")).toBe("woken");
+  await s.trace.seen(() => s.trace.of("run_ended").length > before);
+  expect(s.model.requests).toHaveLength(2);
+  expect(times(s.model.requests[1]!, "Fixture words: bar the north gate.")).toBe(1);
+  expect(times(s.model.requests[1]!, "Fixture words: and the south gate.")).toBe(1);
+  expect((await after.sessions.standing(USER, CHAT))[0]).toMatchObject({ stretches: 2, waiting: { words: 0, payloads: 0 }, last: { status: "done", words: "Fixture ruling: both gates are barred." } });
+});
+
+test("words a stretch took go back to its inbox where the session is stopped before its input is laid, and the next stretch is given them, once", async () => {
+  const { s, hold, ended } = await heldAtModel([{ pieces: [{ text: "Fixture ruling: both gates are barred." }] }]);
+  hold.on = true;
+  expect(await s.harness.live.tell(USER, CHAT, "@gm", "Fixture words: bar the north gate.")).toBe("woken");
+  await hold.asked.opened;
+  expect(s.harness.live.stopSession(USER, CHAT, "gm")).toBe(true);
+  hold.release.open();
+  await s.trace.seen(() => s.trace.of("run_ended").length === ended + 1);
+  expect(s.model.requests).toHaveLength(1);
+  expect((await s.harness.sessions.standing(USER, CHAT))[0]).toMatchObject({ stretches: 1, waiting: { words: 1, payloads: 0 }, last: { status: "stopped" } });
+
+  expect(await s.harness.live.tell(USER, CHAT, "@gm", "Fixture words: and the south gate.")).toBe("woken");
+  await s.trace.seen(() => s.trace.of("run_ended").length === ended + 2);
+  expect(s.model.requests).toHaveLength(2);
+  expect(times(s.model.requests[1]!, "Fixture words: bar the north gate.")).toBe(1);
+  expect(times(s.model.requests[1]!, "Fixture words: and the south gate.")).toBe(1);
+});
+
+test("a stretch stopped after its input was laid keeps the words it took: they are in its work, and the next stretch is not given them again", async () => {
+  const held = gate();
+  const { s, ended } = await heldAtModel([{ pieces: [{ hold: held }, { text: "Fixture ruling: never reached." }] }, { pieces: [{ text: "Fixture ruling: the south gate is barred." }] }]);
+  expect(await s.harness.live.tell(USER, CHAT, "@gm", "Fixture words: bar the north gate.")).toBe("woken");
+  await s.trace.seen((record) => record.agent?.key === "gm" && record.event.kind === "call_started");
+  expect(s.harness.live.stopSession(USER, CHAT, "gm")).toBe(true);
+  await s.trace.seen(() => s.trace.of("run_ended").length === ended + 1);
+  expect((await s.harness.sessions.standing(USER, CHAT))[0]).toMatchObject({ stretches: 1, waiting: { words: 0, payloads: 0 }, last: { status: "stopped" } });
+
+  expect(await s.harness.live.tell(USER, CHAT, "@gm", "Fixture words: and the south gate.")).toBe("woken");
+  await s.trace.seen(() => s.trace.of("run_ended").length === ended + 2);
+  expect(s.model.requests).toHaveLength(3);
+  expect(times(s.model.requests[2]!, "Fixture words: bar the north gate.")).toBe(1);
+  expect(times(s.model.requests[2]!, "Fixture words: and the south gate.")).toBe(1);
+  expect(held.isOpen).toBe(false);
+});
+
+test("what a stretch was handed is laid again, though its text is unchanged, once a handoff has put something in place of the work that held it", async () => {
+  const NOTES = "Fixture notes: the old key fits the east door.";
+  const PLACE = "chats/wren-hale/lighthouse/persistent-workspace/";
+  const LEAD = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [say]\n---\nFixture chief: you run the turn.\n";
+  const WARDEN = '---\nname: warden\ndescription: Fixture warden.\nmodel: default\nstanding: true\ntools: [window]\ngiven: ["file:persistent-workspace/notes.md"]\n---\nFixture warden: keep the door.\n';
+  const s = (open = await stage({
+    files: { ".agents/chief.md": LEAD, ".agents/warden.md": WARDEN, [`${PLACE}notes.md`]: `${NOTES}\n` },
+    answers: [
+      { pieces: [{ call: "say", args: { to: "@warden", text: "Fixture words 1.", wait: true }, id: "s-1" }] },
+      { pieces: [{ call: "window", args: { handoff: { note: "Fixture handoff: the door is kept." } }, id: "w-1" }] },
+      { pieces: [{ text: "Fixture warden 1." }] },
+      { pieces: [{ text: "<reply>Fixture reply 1.</reply>" }] },
+      { pieces: [{ call: "say", args: { to: "@warden", text: "Fixture words 2.", wait: true }, id: "s-2" }] },
+      { pieces: [{ text: "Fixture warden 2." }] },
+      { pieces: [{ text: "<reply>Fixture reply 2.</reply>" }] },
+    ],
+  }));
+  const play = async (turn: string, parent: string | null) => {
+    const req = request(turn, { lead: "chief", ...(parent !== null ? { parent } : {}) });
+    await s.host.givePrompt(req.scope, { messages: req.prompt }, parent);
+    expect((await s.harness.answer(req, new WatchedSink(s.clock), new AbortController().signal)).status).toBe("released");
+  };
+  await play("t1", null);
+  // Handed in its input, then gone from its work with the handoff.
+  expect(times(s.model.requests[1]!, NOTES)).toBe(1);
+  expect(times(s.model.requests[2]!, NOTES)).toBe(0);
+  expect(times(s.model.requests[2]!, "Fixture handoff: the door is kept.")).toBe(1);
+  await play("t2", "t1");
+  const second = s.model.requests[5]!;
+  expect(times(second, NOTES)).toBe(1);
+  expect(times(second, "Fixture words 2.")).toBe(1);
+});
+
+test("a stretch that plays a character by the host's id, refused a piece that plays someone else, is told whom it plays by name, never the id; a piece that names it by that name plays it", async () => {
+  const id = "kc-77";
+  const name = "Mara Venn";
+  const LEAD = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [say]\n---\nFixture chief: you run the turn.\n";
+  const CHARACTER = "---\nname: character\ndescription: Fixture character.\nmodel: default\nstanding: true\ntools: [task]\n---\nFixture character: you are {{plays}}.\n";
+  const s = (open = await stage({
+    files: { ".agents/chief.md": LEAD, ".agents/character.md": CHARACTER },
+    names: { agent: () => ({}), played: async (_scope, plays) => (plays === name || plays === id ? { id, name } : undefined) },
+    answers: [
+      { pieces: [{ call: "say", args: { to: `@character:${name}`, text: "Fixture words: think on the gate.", wait: true }, id: "s-1" }] },
+      { pieces: [{ call: "task", args: { pieces: [{ brief: "Fixture brief: weigh the gate.", plays: name }, { brief: "Fixture brief: be the warden.", plays: "kc-88" }] }, id: "t-1" }] },
+      { pieces: [{ text: "Fixture piece: the gate holds." }] },
+      { pieces: [{ text: "Fixture ruling: the gate holds." }] },
+      { pieces: [{ text: "<reply>The gate holds.</reply>" }] },
+    ],
+  }));
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome).toMatchObject({ status: "released", reply: "The gate holds." });
+  const answered = s.trace.of("tool_ended").find((record) => record.event.callId === "t-1");
+  const text = answered!.event.result.content.map((part) => (part.type === "text" ? part.text : "")).join("");
+  expect(text).toContain(`you play ${name}, so what you start plays ${name} too, not kc-88`);
+  expect(text).not.toContain(id);
+  expect(s.trace.of("agent_started").flatMap((record) => (record.agent?.definition === "character" ? [record.agent.plays] : []))).toEqual([id, id]);
 });

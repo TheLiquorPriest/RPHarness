@@ -23,9 +23,11 @@ export interface SessionHeader {
   chat?: string;
   at: number;
   from?: { chat: string; session: string; turn: string };
-  kind?: "agent" | "job" | "talk";
+  kind?: "agent" | "job" | "talk" | "standing";
   parent?: SessionParent;
   agent?: string;
+  /** For a standing session (`kind: "standing"`): its key (`character:c-12`). */
+  key?: string;
 }
 
 interface EntryBase {
@@ -63,6 +65,23 @@ export interface TurnEntry extends EntryBase {
   follows?: string;
   /** Where the turn was played, for a turn a branch took over from another session; absent, in this file's own session. */
   played?: { chat: string; session: string };
+}
+
+/**
+ * A standing session's stretch began (release 1.2.2): the stretch, recorded under `turn`, what
+ * caused it, and the stretch it goes on from (`base`), under whose last line it hangs; the
+ * session's first hangs under none. Its work follows it, entry by entry, so the file's tree is the
+ * stretches' bases, and each stretch's own entries are its branch.
+ */
+export interface StretchEntry extends EntryBase {
+  type: "stretch";
+  turn: string;
+  stretch: string;
+  key: string;
+  base?: string;
+  /** Stretches laid after its start by their own work alone. */
+  replayed?: string[];
+  cause: { run: string; turn?: string; job?: string } | { owner: true };
 }
 
 /** The lead's intent record (§10.3), as it was written. */
@@ -254,7 +273,7 @@ export interface HaltedEntry extends EntryBase {
   whole: boolean;
 }
 
-export type SessionEntry = OpeningEntry | OpenedEntry | OpensWithEntry | TurnEntry | IntentEntry | MessageEntry | CallEntry | ResultEntry | CachedEntry | ClosedEntry | ReopenedEntry | LeftEntry | ShownEntry | CompactedEntry | UncompactedEntry | CompactEntry | AppliedEntry | SpentEntry | HaltedEntry;
+export type SessionEntry = StretchEntry | OpeningEntry | OpenedEntry | OpensWithEntry | TurnEntry | IntentEntry | MessageEntry | CallEntry | ResultEntry | CachedEntry | ClosedEntry | ReopenedEntry | LeftEntry | ShownEntry | CompactedEntry | UncompactedEntry | CompactEntry | AppliedEntry | SpentEntry | HaltedEntry;
 
 /** The entries of a turn's runs as they work, by which the newest run of a session is found, and what it ended with. */
 const WORKED: Readonly<Record<string, true>> = { turn: true, intent: true, message: true, call: true, result: true, compacted: true, spent: true, halted: true };
@@ -287,6 +306,8 @@ function isEntry(v: Record<string, unknown>): boolean {
       return str(v["turn"]) && str(v["kind"]) && Object.hasOwn(KINDS, v["kind"]) && str(v["lead"]) && optional(v["follows"], str) && optional(v["played"], (p) => isMapping(p) && str(p["chat"]) && str(p["session"]));
     case "intent":
       return str(v["turn"]) && str(v["text"]);
+    case "stretch":
+      return str(v["turn"]) && str(v["stretch"]) && str(v["key"]) && optional(v["base"], str) && optional(v["replayed"], (r) => Array.isArray(r) && r.every(str)) && isMapping(v["cause"]);
     case "message":
       return str(v["turn"]) && typeof v["call"] === "number" && str(v["text"]) && str(v["stop"]) && optional(v["error"], str);
     case "call":
@@ -416,6 +437,9 @@ export class SessionLog {
   readonly #undone = new Map<string, UncompactedEntry>();
   /** The host's newest word on the summary the session opens with, in the order of the file. */
   #opensWith: OpensWithEntry | undefined;
+  /** For a standing session: the stretch each entry of a stretch's work belongs to, and each stretch's last entry. */
+  readonly #stretchOf = new Map<string, string>();
+  readonly #stretchTips = new Map<string, string>();
 
   constructor(entries: readonly SessionEntry[] = []) {
     for (const entry of entries) this.add(entry);
@@ -427,6 +451,11 @@ export class SessionLog {
     this.entries.push(entry);
     this.#byId.set(entry.id, entry);
     this.#work(entry);
+    const stretch = entry.type === "stretch" ? entry.stretch : entry.parent === null ? undefined : this.#stretchOf.get(entry.parent);
+    if (stretch !== undefined) {
+      this.#stretchOf.set(entry.id, stretch);
+      this.#stretchTips.set(stretch, entry.id);
+    }
     switch (entry.type) {
       case "opened":
         this.#opened ??= entry;
@@ -564,6 +593,11 @@ export class SessionLog {
   /** A turn's first entry. */
   turn(turn: string): TurnEntry | undefined {
     return this.#turns.get(turn);
+  }
+
+  /** A standing session's stretch's last entry: where a stretch that goes on from it hangs. */
+  stretchTip(stretch: string): string | undefined {
+    return this.#stretchTips.get(stretch);
   }
 
   /** A turn's newest entry. */

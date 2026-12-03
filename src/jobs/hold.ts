@@ -4,7 +4,9 @@
 // apart: the owner paused it, every job is held (the Jobs page's switch), or a job reached the point
 // it asks the owner about. Held for one, let go of that one, it stays held for the others. Nothing
 // here decides anything by itself: each change is the owner's press, or a job's own start naming an
-// ask point; the runner only waits where it is told to.
+// ask point; the runner only waits where it is told to. Beside the runs, the owner holds one standing
+// session of a chat apart (release 1.2.2): its agent waits before each request, in whatever run its
+// stretch counts to, while the rest of the run goes on.
 import type { AgentRef } from "../contract";
 import type { RunHold } from "../loop";
 
@@ -31,19 +33,50 @@ function aborted(signal: AbortSignal): { promise: Promise<void>; off(): void } {
   return { promise, off: () => signal.removeEventListener("abort", onAbort) };
 }
 
+/** What a standing session's hold is kept by, apart from every run's id. */
+function sessionHold(user: string, chat: string, key: string): string {
+  return `session ${JSON.stringify([user, chat, key])}`;
+}
+
 export class Holds {
   readonly #runs = new Map<string, RunState>();
 
-  /** The hold of one run, for the runner that works in it: a run that is not held or has gone is simply not held. */
+  /** The hold of one run, for the runner that works in it: a run that is not held or has gone is simply not held. Its agent with a key is held apart too where the owner held that session. */
   of(run: string): RunHold {
+    return this.#bare(run, (agent, scope) => {
+      const id = agent.key === undefined || scope.chat === undefined ? undefined : sessionHold(scope.user, scope.chat, agent.key);
+      return id !== undefined && this.held(id) ? this.#bare(id) : undefined;
+    });
+  }
+
+  #bare(id: string, agent?: RunHold["agent"]): RunHold {
     const holds = this;
     return {
       get held(): boolean {
-        return holds.held(run);
+        return holds.held(id);
       },
-      until: (signal: AbortSignal) => holds.#until(run, signal),
-      said: (agent: AgentRef) => holds.#taken(run, agent),
+      until: (signal: AbortSignal) => holds.#until(id, signal),
+      said: (who: AgentRef) => holds.#taken(id, who),
+      ...(agent !== undefined ? { agent } : {}),
     };
+  }
+
+  /** Holds one standing session of a chat apart (`LiveApi.pauseSession`): false where it was held already. */
+  holdSession(user: string, chat: string, key: string): boolean {
+    return this.add(sessionHold(user, chat, key), "paused");
+  }
+
+  /** Lets the owner's hold of one standing session go: false where there was none. */
+  letGoSession(user: string, chat: string, key: string): boolean {
+    const id = sessionHold(user, chat, key);
+    const dropped = this.drop(id, "paused");
+    if (dropped && !this.held(id)) this.close(id);
+    return dropped;
+  }
+
+  /** Whether the owner holds one standing session now. */
+  sessionHeld(user: string, chat: string, key: string): boolean {
+    return this.held(sessionHold(user, chat, key));
   }
 
   /** Whether the run is held, for any reason. */

@@ -1,7 +1,7 @@
 // What the agent runner takes and gives, beyond the contract's own types.
 import type { AgentEvent, AgentMessage, AgentOptions, AgentTool, StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, Message, Model } from "@earendil-works/pi-ai";
-import type { AgentRef, AgentStatus, CallFailureKind, CallPermission, CallRefusal, Clock, Effort, JsonSchema, JsonValue, LimitHit, RequestPartKind, Sampling, ToolContent, ToolCtx, ToolResult, Usage } from "../contract";
+import type { AgentRef, AgentStatus, CallFailureKind, CallPermission, CallRefusal, Clock, Effort, JsonSchema, JsonValue, LimitHit, RequestPartKind, RunScope, Sampling, ToolContent, ToolCtx, ToolResult, Usage } from "../contract";
 import type { RetryTerms } from "../model/failure";
 import type { Fired } from "./rules";
 import type { ParentCall } from "./trace";
@@ -284,6 +284,12 @@ export interface RunHold {
   until(signal: AbortSignal): Promise<void>;
   /** What the owner said to this agent since it last asked, in the order he said it, taken out: only the run's main agent is given any. */
   said(agent: AgentRef): string[];
+  /**
+   * The hold of one agent of the run besides the run's own: a standing session's, by its key, which
+   * the owner pauses apart from the run (`LiveApi.pauseSession`). Asked at each request after the
+   * run's own; undefined where nothing holds that agent apart.
+   */
+  agent?(agent: AgentRef, scope: RunScope): RunHold | undefined;
 }
 
 /** A request about to go out, as the run's point is shown it. */

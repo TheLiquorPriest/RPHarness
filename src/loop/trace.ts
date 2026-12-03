@@ -52,8 +52,15 @@ export class RunTrace {
     for (const watcher of this.#watchers) watcher(record);
   }
 
+  /** A record of the host's word in the run, with no agent (the owner's words said to a standing session or into a window): numbered with the run's records; no watcher is given it. */
+  host(event: TraceEvent): void {
+    this.#seq += 1;
+    this.port.event({ seq: this.#seq, run: this.run, scope: this.scope, at: this.clock.now(), event });
+  }
+
+  /** A piece of an agent's streaming text or thinking, carrying the agent's key where it has one (a standing session's, a lead's). */
   delta(agent: AgentRef, call: number, piece: { text: string } | { thinking: string }): void {
-    this.port.delta({ run: this.run, agent: agent.id, call, ...piece, at: this.clock.now() });
+    this.port.delta({ run: this.run, agent: agent.id, call, ...piece, at: this.clock.now(), ...(agent.key !== undefined ? { key: agent.key } : {}) });
     if ("thinking" in piece) for (const watcher of this.#thinkers) watcher(agent, call, piece.thinking);
     else for (const watcher of this.#writers) watcher(agent, call, piece.text);
   }

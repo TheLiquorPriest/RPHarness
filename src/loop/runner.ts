@@ -465,6 +465,11 @@ export class AgentRunner {
     return { tokens: requestTokens(this.#request(), ratio, this.#counted), results: promptTokens(results, ratio) };
   }
 
+  /** Its model's window, in tokens, as the run's point weighs its requests against it; undefined where nobody knows it. */
+  modelWindow(): number | undefined {
+    return this.#o.point?.window;
+  }
+
   /** Whether it is working now. */
   get working(): boolean {
     return this.#stint !== undefined;
@@ -726,7 +731,12 @@ export class AgentRunner {
     const stint = this.#stint;
     try {
       const hold = this.#o.trace.hold;
-      if (stint !== undefined && hold !== undefined && stint.halt === undefined) await this.#held(stint, hold);
+      if (stint !== undefined && hold !== undefined && stint.halt === undefined) {
+        await this.#held(stint, hold);
+        // Its own hold besides the run's: a standing session the owner paused apart.
+        const own = stint.halt === undefined ? hold.agent?.(this.agent, this.#o.trace.scope) : undefined;
+        if (own !== undefined) await this.#held(stint, own);
+      }
       const changed = this.#o.changed;
       if (stint !== undefined && changed !== undefined && stint.halt === undefined && this.#calls > 0) await this.#tellChanged(changed);
       const point = this.#o.point;

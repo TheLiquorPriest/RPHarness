@@ -4,7 +4,9 @@
 // the owner); then, as the work goes, what the agent wrote in each call, its calls and what came
 // back, never its thinking (`entryOf`, the one way a record becomes an entry, the lead's too).
 // `agent_message` writes on in the same file. The run's end closes each of its sessions, whatever
-// the end, so a job a restart cut off leaves every entry written before it.
+// the end, so a job a restart cut off leaves every entry written before it. A standing session's
+// stretch (release 1.2.2) writes into its session's own file, which no run's end closes: a `stretch`
+// entry under the last line of the stretch it goes on from, then its work under it.
 import type { AgentRef, Log, RunScope, SessionParent, TraceEvent } from "../contract";
 import type { AgentRecord, ParentCall, RunTrace } from "../loop/trace";
 import { type HeldFile, type NewEntry, type SessionBook, sessionScope } from "./book";
@@ -54,9 +56,14 @@ export interface RunSessionsDeps {
 interface Opened {
   scope: RunScope;
   held: Promise<HeldFile>;
-  /** A talk's thread: its run's end leaves it open. */
+  /** A talk's thread, or a standing session: its run's end leaves it open. */
   open?: true;
+  /** A standing session's stretch: the stretch, and its last entry so far, which its next hangs under. */
+  stretch?: { id: string; turn: string; last: string | null };
 }
+
+/** What a standing session's stretch is, as its `stretch_began` record says it. */
+type Began = Extract<TraceEvent, { kind: "stretch_began" }>["stretch"];
 
 /** The sessions of one run's agents (a turn's sub-agents; a job's agent and its sub-agents). */
 export class RunSessions {
@@ -64,7 +71,7 @@ export class RunSessions {
   /** Each agent's session, by its id, as its start record names it: what a sub-agent's file names as the session it was started from. */
   readonly #sessions = new Map<string, string>();
   /** The runs that are sessions of their own, by agent id: what they are, until each begins. */
-  readonly #asked = new Map<string, { kind: "agent" | "job" | "talk"; parent: SessionParent }>();
+  readonly #asked = new Map<string, { kind: "agent" | "job" | "talk" | "standing"; parent: SessionParent; stretch?: Began }>();
   readonly #opened = new Map<string, Opened>();
   /** The turn their work is kept under: the run's turn, or the run itself where it has none. */
   readonly #turn: string;
@@ -85,15 +92,22 @@ export class RunSessions {
    * of it. `by` is the call that started it, none for a job the owner started or a talk. Its file
    * begins when its work does.
    */
-  open(agent: AgentRef, kind: "agent" | "job" | "talk", by: ParentCall | undefined): void {
+  open(agent: AgentRef, kind: "agent" | "job" | "talk" | "standing", by: ParentCall | undefined): void {
     const session = by === undefined ? undefined : this.#sessions.get(by.agent);
     const turn = this.#d.scope.turn;
     const parent: SessionParent = by === undefined ? { owner: true } : { agent: by.agent, call: by.call, ...(session !== undefined ? { session } : {}), ...(turn !== undefined ? { turn } : {}) };
-    this.#asked.set(agent.id, { kind, parent });
+    const asked = this.#asked.get(agent.id);
+    this.#asked.set(agent.id, { kind, parent, ...(asked?.stretch !== undefined ? { stretch: asked.stretch } : {}) });
   }
 
   #take(record: AgentRecord): void {
     const { event, agent } = record;
+    if (event.kind === "stretch_began") {
+      // A standing session's stretch is a session of its own whatever opened it: its file is its session's.
+      const asked = this.#asked.get(agent.id);
+      this.#asked.set(agent.id, { kind: "standing", parent: asked?.parent ?? (record.parent !== undefined ? { agent: record.parent.agent, call: record.parent.call } : { owner: true }), stretch: event.stretch });
+      return;
+    }
     if (event.kind === "agent_started") {
       this.#sessions.set(agent.id, event.session);
       this.#begin(agent, event.session);
@@ -102,8 +116,11 @@ export class RunSessions {
     const opened = this.#opened.get(agent.id);
     if (opened === undefined) return;
     this.#on(opened, (file) => {
-      const entry = entryOf(event, this.#turn, file.log.tip(this.#turn) ?? null);
-      if (entry !== undefined) file.add(entry);
+      const stretch = opened.stretch;
+      const entry = entryOf(event, stretch?.turn ?? this.#turn, stretch !== undefined ? stretch.last : (file.log.tip(this.#turn) ?? null));
+      if (entry === undefined) return;
+      const added = file.add(entry);
+      if (stretch !== undefined) stretch.last = added.id;
     });
   }
 
@@ -112,6 +129,19 @@ export class RunSessions {
     const asked = this.#asked.get(agent.id);
     if (asked === undefined || this.#opened.has(agent.id)) return;
     const own = sessionScope(this.#d.scope, session);
+    const began = asked.stretch;
+    if (began !== undefined) {
+      // A standing session is a root of its own: its lines are kept in its own database.
+      const opened: Opened = { scope: own, held: this.#d.book.hold(own), open: true, stretch: { id: began.id, turn: began.turn, last: null } };
+      this.#opened.set(agent.id, opened);
+      this.#on(opened, (file) => {
+        file.begin({ kind: "standing", parent: asked.parent, agent: agent.definition, key: began.key });
+        const base = began.base === undefined ? null : (file.log.stretchTip(began.base) ?? null);
+        const added = file.add({ type: "stretch", parent: base, turn: began.turn, stretch: began.id, key: began.key, ...(began.base !== undefined ? { base: began.base } : {}), ...(began.replayed !== undefined && began.replayed.length > 0 ? { replayed: began.replayed } : {}), cause: began.cause });
+        opened.stretch!.last = added.id;
+      });
+      return;
+    }
     // Its lines are kept with its run's root session, where a database keeps them: the turn's session, or a job's own.
     const opened: Opened = { scope: own, held: this.#d.book.hold(own, this.#d.scope.session), ...(asked.kind === "talk" ? { open: true as const } : {}) };
     this.#opened.set(agent.id, opened);

@@ -139,6 +139,12 @@ export interface StretchInput {
   leave?: string[];
   stretch: { first: boolean; since?: string; sinceAt?: number };
   window: { kept?: KeptWindow; keep(kept: KeptWindow): void };
+  /**
+   * Who said the words that woke the stretch, and the shared window they were said into where they
+   * were said into one: taken from the item that woke it, the earliest of the items it begins with.
+   * Absent where that item was the owner's word, or where nothing said woke it.
+   */
+  woke?: { from: Speaker; window?: string };
 }
 
 /** A stretch's agent, made: its ref and runner, and what it was handed by name. */

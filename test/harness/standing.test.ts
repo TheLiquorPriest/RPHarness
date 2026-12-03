@@ -5,12 +5,14 @@
 // the session, its inbox and the window are found. A stretch runs its definition's `run-start` and
 // `run-end` rules, as every run of an agent does. Words a stretch took go back to its inbox where it
 // ends before its input is laid (a close, a stop), and stay with it where it was laid; what it was
-// handed is laid again once a handoff has put something in place of it. Every text is invented.
+// handed is laid again once a handoff has put something in place of it. A stretch whose request hook
+// throws on its seat ends failed with the cause, and its session is free; a stop and a close free a
+// stretch whose model never answers. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import type { JobView, RuleFiring } from "../../src/contract";
-import { CHAT, gate, request, type Stage, stage, textOf, USER, WatchedSink } from "./support";
+import type { FilesPort, JobView, RuleFiring } from "../../src/contract";
+import { CHAT, gate, request, said, type Stage, stage, textOf, USER, WatchedSink } from "./support";
 
 let open: Stage | undefined;
 afterEach(async () => {
@@ -378,4 +380,76 @@ test("a stretch that plays a character by the host's id, refused a piece that pl
   expect(text).toContain(`you play ${name}, so what you start plays ${name} too, not kc-88`);
   expect(text).not.toContain(id);
   expect(s.trace.of("agent_started").flatMap((record) => (record.agent?.definition === "character" ? [record.agent.plays] : []))).toEqual([id, id]);
+});
+
+test("a stretch whose request hook throws on its seat ends failed with the cause whole, and its session is free: the next words said to it are worked", async () => {
+  const GM_TIDES = "---\nname: gm\ndescription: Fixture GM.\nmodel: default\nstanding: true\ntools: [tide_table]\n---\nFixture GM: rule on what you are asked.\n";
+  // Once the tide table has run, the next read of the agents' files that the runner's request hook makes before the stretch's next request fails, once, as a full disk would.
+  const disk = { full: false };
+  const failing = (files: FilesPort): FilesPort =>
+    new Proxy(files, {
+      get(target, key, receiver) {
+        const value = Reflect.get(target, key, receiver) as unknown;
+        if (typeof value !== "function") return value;
+        return (...args: unknown[]) => {
+          if (disk.full && (new Error().stack ?? "").includes("#prepare")) {
+            disk.full = false;
+            throw new Error("Fixture: the disk is full.");
+          }
+          return (value as (...given: unknown[]) => unknown).apply(target, args);
+        };
+      },
+    });
+  const s = (open = await stage({
+    files: { ...FILES, ".agents/gm.md": GM_TIDES },
+    tools: {
+      tide_table: {
+        tier: "read",
+        description: "Fixture: gives the tide table.",
+        run: async () => {
+          disk.full = true;
+          return said("Fixture tides: high water at six.");
+        },
+      },
+    },
+    around: (env) => ({ ...env, files: failing(env.files) }),
+    answers: [{ pieces: [{ text: "<reply>Fixture reply: the night is calm.</reply>" }] }, { pieces: [{ call: "tide_table", args: {}, id: "c-1" }] }, { pieces: [{ text: "Fixture ruling: the tide is high." }] }],
+  }));
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome).toMatchObject({ status: "released" });
+  const ended = s.trace.of("run_ended").length;
+  expect(await s.harness.live.tell(USER, CHAT, "@gm", "Fixture words: look at the tide.")).toBe("woken");
+  await s.trace.seen(() => s.trace.of("run_ended").length === ended + 1);
+  expect(s.trace.of("run_ended").at(-1)?.event.outcome).toMatchObject({ status: "failed", error: { code: "failed", detail: "Fixture: the disk is full." } });
+  expect(s.logged.filter((line) => line.message === "A standing session's stretch failed.").map((line) => line.fields?.["error"])).toEqual(["Fixture: the disk is full."]);
+  expect((await s.harness.sessions.standing(USER, CHAT))[0]).toMatchObject({ state: "idle", stretches: 1, waiting: { words: 0, payloads: 0 }, last: { status: "failed" } });
+  expect(s.model.requests).toHaveLength(2);
+
+  expect(await s.harness.live.tell(USER, CHAT, "@gm", "Fixture words: and now?")).toBe("woken");
+  await s.trace.seen(() => s.trace.of("run_ended").length === ended + 2);
+  expect((await s.harness.sessions.standing(USER, CHAT))[0]).toMatchObject({ state: "idle", stretches: 2, last: { status: "done", words: "Fixture ruling: the tide is high." } });
+  expect(times(s.model.requests[2]!, "Fixture words: and now?")).toBe(1);
+});
+
+test("a stop of the session frees a stretch whose model never answers and does not heed the stop, and the harness closes with one at work", async () => {
+  const never = gate();
+  const { s, ended } = await heldAtModel([
+    { ignoreAbort: true, pieces: [{ hold: never }, { text: "Fixture ruling: never said." }] },
+    { pieces: [{ text: "Fixture ruling: the gate is barred." }] },
+    { ignoreAbort: true, pieces: [{ hold: never }, { text: "Fixture ruling: never said either." }] },
+  ]);
+  const atWork = (n: number) => s.trace.seen(() => s.trace.records.filter((record) => record.agent?.key === "gm" && record.event.kind === "call_started").length === n);
+  expect(await s.harness.live.tell(USER, CHAT, "@gm", "Fixture words: bar the gate.")).toBe("woken");
+  await atWork(1);
+  expect(s.harness.live.stopSession(USER, CHAT, "gm")).toBe(true);
+  await s.trace.seen(() => s.trace.of("run_ended").length === ended + 1);
+  expect((await s.harness.sessions.standing(USER, CHAT))[0]).toMatchObject({ state: "idle", last: { status: "stopped" } });
+
+  expect(await s.harness.live.tell(USER, CHAT, "@gm", "Fixture words: is it barred?")).toBe("woken");
+  await s.trace.seen(() => s.trace.of("run_ended").length === ended + 2);
+  expect((await s.harness.sessions.standing(USER, CHAT))[0]).toMatchObject({ last: { status: "done", words: "Fixture ruling: the gate is barred." } });
+
+  expect(await s.harness.live.tell(USER, CHAT, "@gm", "Fixture words: and the other gate?")).toBe("woken");
+  await atWork(3);
+  await s.harness.close();
+  expect(never.isOpen).toBe(false);
 });

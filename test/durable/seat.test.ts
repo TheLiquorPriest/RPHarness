@@ -14,8 +14,9 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Message } from "@earendil-works/pi-ai";
 import type { ConversationRecord } from "@earendil-works/pi-durable";
 import type { LoopMaker } from "../../src/loop";
+import type { RequestPoint } from "../../src/loop/types";
 import { Seat } from "../../src/durable/seat";
-import { rigAgent, said, tool, user } from "../loop/support";
+import { gate, rigAgent, said, tool, user } from "../loop/support";
 import { CHARACTER, CHAT, definition, type Stage, stage, textOf } from "../agents/support";
 
 /** A seat over `file`, with pi durable's own defaults for its pacing and limits, whose cut-off runs are taken up, as a job's are. */
@@ -160,6 +161,52 @@ if (process.env.SEAT_CHILD !== undefined) {
     expect(textOf(again!.messages.at(-1)!)).toBe("Fixture: note_read did not finish.");
     // The run taken up again ends the call in the trace, so a page that follows it shows it ended.
     expect(rig.recorder.of("tool_ended").map((record) => [record.event.callId, record.event.tool, record.event.result.error, textOf(record.event.result)])).toEqual([["n-1", "note_read", true, "Fixture: note_read did not finish."]]);
+  });
+
+  test("a run whose point throws on a seat ends failed with the cause whole, as it ends off a seat, and its agent's next run goes on", async () => {
+    dir = await mkdtemp(join(tmpdir(), "rph-seat-"));
+    seat = await open(join(dir, "sessions", "s1", "rph.sqlite"));
+    const thrown = (): RequestPoint => {
+      let once = true;
+      return {
+        reserve: 0,
+        resend: 0,
+        check: () => {
+          if (!once) return undefined;
+          once = false;
+          throw new Error("Fixture: the disk is full.");
+        },
+      };
+    };
+    const answers = [{ pieces: [{ text: "The lamp is lit." }] }];
+    const off = rigAgent({ id: "lead-1", definition: "lead" }, answers, { point: thrown() });
+    const offSeat = await off.runner.start({ messages: [user("Light the lamp.")] }).done;
+    expect(offSeat).toMatchObject({ status: "failed", error: "Fixture: the disk is full." });
+
+    const loop = await seat.loop(await seat.conversation("lead-1"), { fresh: true });
+    const rig = rigAgent({ id: "lead-1", definition: "lead" }, answers, { point: thrown(), loop });
+    const onSeat = await rig.runner.start({ messages: [user("Light the lamp.")] }).done;
+    expect(onSeat).toMatchObject({ status: offSeat.status, error: offSeat.error, failure: offSeat.failure });
+    expect(rig.scripted.requests).toHaveLength(0);
+    expect(await rig.runner.start({ messages: [user("Light it again.")] }).done).toMatchObject({ status: "done", text: "The lamp is lit." });
+  });
+
+  test("a stop ends a run on a seat whose model never answers and does not heed the stop, and the seat closes", async () => {
+    dir = await mkdtemp(join(tmpdir(), "rph-seat-"));
+    seat = await open(join(dir, "sessions", "s1", "rph.sqlite"));
+    const loop = await seat.loop(await seat.conversation("lead-1"), { fresh: true });
+    const asked = gate();
+    const never = gate();
+    const rig = rigAgent({ id: "lead-1", definition: "lead" }, [() => {
+      asked.open();
+      return { ignoreAbort: true, pieces: [{ hold: never }, { text: "Never said." }] };
+    }], { loop });
+    const work = rig.runner.start({ messages: [user("Light the lamp.")] });
+    await asked.opened;
+    work.stop();
+    expect(await work.done).toMatchObject({ status: "stopped" });
+    await seat.close();
+    seat = undefined;
   });
 }
 

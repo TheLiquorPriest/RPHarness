@@ -55,6 +55,8 @@ export class DurableLoop implements AgentLoop {
   #added: AgentMessage[] = [];
   /** Set by `abort`: the run under way ends, and nothing it queued is placed. */
   #aborted = false;
+  /** What threw before a request (`fail`): the request is not made, and the run fails with it, whole. */
+  #failed: { error: unknown } | undefined;
   /** The runner's words for a call cut off before it finished. */
   readonly #unfinished: (tool: string) => string | undefined;
 
@@ -196,9 +198,20 @@ export class DurableLoop implements AgentLoop {
     this.#seat.abort(this.conversation);
   }
 
+  /**
+   * Something threw before a request (its hook: the run's point, the runner's request hook, the
+   * seat's record of the work): the request is not made, pi durable ends the run as it ends one whose
+   * call failed, and the run fails with this cause, whole, as it does off a seat.
+   */
+  fail(error: unknown): void {
+    this.#failed = { error };
+    this.#prepared = undefined;
+  }
+
   /** One run of its conversation: `messages` written first where given, then a run on the context as it is; a run already under way (after a reopen) is waited for instead. */
   async #run(messages: AgentMessage[] | undefined): Promise<void> {
     this.#aborted = false;
+    this.#failed = undefined;
     this.#added = [];
     this.#emit({ type: "agent_start" });
     let given = 0;
@@ -212,12 +225,19 @@ export class DurableLoop implements AgentLoop {
         this.#added.push(message);
       }
     }
+    let thrown: { error: unknown } | undefined;
     try {
       await this.#seat.run(this, messages, given > 0);
+    } catch (error) {
+      thrown = { error };
     } finally {
       this.#streaming = false;
       this.#emit({ type: "agent_end", messages: this.#added });
     }
+    // What threw before a request is the run's failure, over whatever pi durable made of the call it ended.
+    const failed = this.#failed ?? thrown;
+    this.#failed = undefined;
+    if (failed !== undefined) throw failed.error;
   }
 
   /** Before each request (pi durable's `beforeRequest`): what was left from before this loop (where a run that goes on after a reopen first places it), then what was steered in, then the runner's request hook, whose answer is the whole request. */
@@ -238,7 +258,9 @@ export class DurableLoop implements AgentLoop {
     const out = createAssistantMessageEventStream();
     const prepared = this.#prepared;
     if (prepared === undefined) {
-      out.end();
+      // A request whose hook failed is not made: it ends as a call that failed, with the cause whole, so pi durable ends the run, and the run fails with that cause (`#run`).
+      if (this.#failed !== undefined) void this.#pump(Promise.reject(this.#failed.error), out, this.#thinkingLevel);
+      else out.end();
       return out;
     }
     this.#prepared = undefined;

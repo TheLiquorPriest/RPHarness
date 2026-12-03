@@ -739,6 +739,7 @@ export class Standing implements StandingApi {
     this.#pulse();
     let status: StretchStatus = "failed";
     let words = "";
+    let failure: string | undefined;
     let ended: StretchRecord["status"] | undefined;
     let outcome: RunOutcome | undefined;
     const team = run.team(session.key);
@@ -796,10 +797,15 @@ export class Standing implements StandingApi {
         status = stretch.stopped ? "stopped" : done.status;
         words = done.text !== "" ? done.text : (done.worked?.wrote ?? "");
         Object.assign(usage, done.usage);
-        if (owner !== undefined) outcome = { status: status === "done" || status === "asked" ? "no-reply" : status, released: false, ...(done.limit !== undefined ? { limit: done.limit } : {}), usage: done.usage };
+        // A stretch that failed keeps its cause whole: on its record, in the outcome of the owner's run that caused it, and in the log; never in its words, which go back to whoever spoke to it.
+        if (status === "failed" && done.error !== undefined && done.error !== "") {
+          failure = done.error;
+          this.#d.log.error("A standing session's stretch failed.", { user: chat.user, chat: chat.chat, key: session.key, stretch: stretch.id, error: failure });
+        }
+        if (owner !== undefined) outcome = { status: status === "done" || status === "asked" ? "no-reply" : status, released: false, ...(done.limit !== undefined ? { limit: done.limit } : {}), ...(status === "failed" ? { error: { code: done.failure === "model" ? "provider" : "failed", ...(failure !== undefined ? { detail: failure } : {}), ...(done.broke !== undefined ? { broke: done.broke } : {}) } } : {}), usage: done.usage };
       }
       const tokens = made.runner.windowSize().tokens;
-      await record.end(stretch.id, status, { usage, words, window: { tokens, of: made.runner.modelWindow() ?? null } });
+      await record.end(stretch.id, status, { usage, words, ...(failure !== undefined ? { error: failure } : {}), window: { tokens, of: made.runner.modelWindow() ?? null } });
       ended = status;
       this.#d.ended?.(chat.user, record.session);
     } catch (error) {

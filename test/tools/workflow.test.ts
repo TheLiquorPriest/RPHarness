@@ -101,3 +101,33 @@ test("a phase before any workflow is chosen, a name not in force and a phase the
   expect(phase.text).toContain("trim, watch, log");
   expect(traced(s)).toEqual([]);
 });
+
+test("the sentence about a workflow's phases is said once in each answer that has it, whether the workflow has three phases or none, and not at all where it has none", async () => {
+  const QUIET = "---\nwhen: an hour with nothing to keep\n---\nFixture quiet hour: let the lamp be.\n";
+  const s = (open = await stage({
+    files: { ...FILES, ".workflows/quiet-hour.md": QUIET },
+    answers: [
+      { pieces: [{ call: "workflow", args: { name: "night-watch" }, id: "w-1" }] },
+      { pieces: [{ call: "workflow", args: { name: "night-watch" }, id: "w-2" }] },
+      { pieces: [{ call: "workflow", args: { name: "night-watch", phase: "sleep" }, id: "w-3" }] },
+      { pieces: [{ call: "workflow", args: { name: "quiet-hour" }, id: "w-4" }] },
+      { pieces: [{ call: "workflow", args: { name: "quiet-hour" }, id: "w-5" }] },
+      { pieces: [{ call: "workflow", args: { name: "quiet-hour", phase: "sleep" }, id: "w-6" }] },
+      RELEASE,
+    ],
+  }));
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  const times = (id: string, said: string): number => answerTo(s, id).text.split(said).length - 1;
+
+  const listed = "Its phases, in order, are listed after them; call workflow with phase as you enter each.";
+  const names = "Its phases: trim, watch, log.";
+  expect(times("w-1", listed)).toBe(1);
+  expect(times("w-2", names)).toBe(1);
+  expect(times("w-3", names)).toBe(1);
+
+  expect(times("w-4", "Its phases")).toBe(0);
+  expect(answerTo(s, "w-4").text).toContain(QUIET.split("---\n")[2]!.trim());
+  expect(times("w-5", "Its phases")).toBe(0);
+  expect(times("w-6", "Its phases")).toBe(0);
+  expect(times("w-6", "It names no phases.")).toBe(1);
+});

@@ -125,7 +125,7 @@ export function workflowTool(deps: BaseToolsDeps, own: WorkflowDeps): OwnTool {
       if (workflow === undefined) return answer(words("not_found", { name: target, names: await names() }), true);
       const phases = workflow.phases.map((p) => p.name);
       const entered = phase === undefined ? undefined : workflow.phases.find((p) => p.name === phase);
-      if (phase !== undefined && entered === undefined) return answer(words("no_phase", { name: workflow.name, phase, phases }), true);
+      if (phase !== undefined && entered === undefined) return answer(words("no_phase", { name: workflow.name, phase, phases, phase_count: phases.length }), true);
 
       const out: (string | undefined)[] = [];
       // A name with no phase, or a workflow other than the one it follows, is a choice: the body is given, or said to be before it already.
@@ -134,9 +134,9 @@ export function workflowTool(deps: BaseToolsDeps, own: WorkflowDeps): OwnTool {
         const before = handed || own.runs.loaded(agent, workflow.name);
         own.runs.choose(agent, workflow.name);
         own.traced?.(agent, { kind: "workflow", workflow: workflow.name, by: "chosen" });
-        if (before) out.push(words("already", { name: workflow.name, ...(handed ? { handed: true } : {}), ...(phases.length > 0 ? { phases } : {}) }));
+        if (before) out.push(words("already", { name: workflow.name, ...(handed ? { handed: true } : {}), ...(phases.length > 0 ? { phases, phase_count: phases.length } : {}) }));
         else {
-          out.push(words("loaded", { name: workflow.name, ...(phases.length > 0 ? { phases } : {}) }));
+          out.push(words("loaded", { name: workflow.name, ...(phases.length > 0 ? { phases, phase_count: phases.length } : {}) }));
           out.push(workflow.body.replace(/^\n+/, "").trimEnd());
           const listed = workflow.phases.flatMap((p) => words("phase_listed", { phase: p.name, line: p.line, ...(p.skills !== undefined ? { skills: p.skills } : {}) }) ?? []);
           if (listed.length > 0) out.push(listed.join("\n"));

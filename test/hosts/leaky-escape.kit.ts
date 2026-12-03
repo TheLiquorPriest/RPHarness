@@ -5,10 +5,10 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { runContractKit } from "../../src/testing/kit/index";
-import { levelDir, makeFolderHost } from "./folder-kit";
+import { FOLDER_GIVES, folderKitHost, levelDir, makeFolderHost } from "./folder-kit";
 
 runContractKit("folder host that writes a path climbing out of the view", async (seed, place) => {
-  const env = await makeFolderHost(seed, place);
+  const env = await makeFolderHost(seed, place, true);
   const write = env.files.write.bind(env.files);
   env.files.write = async (scope, path, op, by) => {
     const result = await write(scope, path, op, by);
@@ -19,5 +19,5 @@ runContractKit("folder host that writes a path climbing out of the view", async 
     }
     return result;
   };
-  return { env, close: () => env.close() };
-});
+  return folderKitHost(env);
+}, FOLDER_GIVES);

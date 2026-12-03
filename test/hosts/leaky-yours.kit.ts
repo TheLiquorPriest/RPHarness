@@ -5,15 +5,15 @@
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { runContractKit } from "../../src/testing/kit/index";
-import { levelDir, makeFolderHost } from "./folder-kit";
+import { FOLDER_GIVES, folderKitHost, levelDir, makeFolderHost } from "./folder-kit";
 
 runContractKit("folder host that lets a write to a user's file through", async (seed, place) => {
-  const env = await makeFolderHost(seed, place);
+  const env = await makeFolderHost(seed, place, true);
   const write = env.files.write.bind(env.files);
   env.files.write = async (scope, path, op, by) => {
     if (path !== "AGENTS.md" || op.op !== "write" || by === "harness") return write(scope, path, op, by);
     await writeFile(join(levelDir(place, seed, "chat"), "AGENTS.md"), op.text, "utf8");
     return { status: "written", path, kind: "yours", op: "write", bytes: Buffer.byteLength(op.text), hash: "", before: null };
   };
-  return { env, close: () => env.close() };
-});
+  return folderKitHost(env);
+}, FOLDER_GIVES);

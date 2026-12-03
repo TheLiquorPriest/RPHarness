@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import type { JsonValue, ToolResult } from "../../src/contract/index";
 import type { FolderHost, GivenPrompt, ToolHandler } from "../../src/hosts/folder/index";
 import { createFolderHost } from "../../src/hosts/folder/index";
-import type { KitFactory, KitSeed } from "../../src/testing/kit/index";
+import type { KitFactory, KitHost, KitSeed } from "../../src/testing/kit/index";
 
 async function put(path: string, text: string): Promise<void> {
   await mkdir(dirname(path), { recursive: true });
@@ -73,7 +73,7 @@ export async function layFolderSeed(seed: KitSeed, place: string): Promise<void>
   for (const f of seed.files) await put(join(levelDir(place, seed, f.level), f.path), f.text);
   await put(join(place, "files", ".tools", "kit-words.md"), "Counts the words of a text.\n");
   const records = join(place, "host", "chats", seed.scope.chat);
-  await put(join(records, "chat.json"), json({ character: seed.character, preset: seed.preset, hiddenReadable: seed.hiddenReadable, ranges: seed.ranges }));
+  await put(join(records, "chat.json"), json({ character: seed.character, preset: seed.preset, hiddenReadable: seed.hiddenReadable, ranges: seed.ranges, ...(seed.cast !== undefined ? { characters: seed.cast } : {}) }));
   await put(join(records, "messages.jsonl"), seed.messages.map((m) => `${JSON.stringify(m)}\n`).join(""));
   for (const entry of seed.lore) await put(join(place, "host", "lore", `${entry.id}.json`), json(entry));
   for (const p of seed.prompts) {
@@ -94,8 +94,22 @@ export async function makeFolderHost(seed: KitSeed, place: string, durable: bool
   return createFolderHost({ dir: place, user: seed.scope.user, tools: KIT_HANDLERS, durable });
 }
 
+/** A folder host as the kit takes it: told of the turns the kit plays as it is given a prompt for a turn, and of a turn swiped away as its command line tells it. */
+export function folderKitHost(env: FolderHost): KitHost {
+  return {
+    env,
+    close: () => env.close(),
+    plays: {
+      turn: (scope, prompt, parent) => env.givePrompt(scope, { messages: prompt }, parent ?? null),
+      left: async (scope) => {
+        await env.turnLeft(scope);
+      },
+    },
+  };
+}
+
 /** The kit's factory for the folder host, which gives a place for each root session's database. */
-export const folderKitFactory: KitFactory = async (seed, place) => {
-  const env = await makeFolderHost(seed, place, true);
-  return { env, close: () => env.close() };
-};
+export const folderKitFactory: KitFactory = async (seed, place) => folderKitHost(await makeFolderHost(seed, place, true));
+
+/** What the folder host gives of the optional ports the kit's parts that play the harness ask for. */
+export const FOLDER_GIVES = { standing: true, line: true, source: true, played: true, windows: true } as const;

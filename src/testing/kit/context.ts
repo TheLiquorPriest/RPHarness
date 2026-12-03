@@ -4,7 +4,7 @@
 import { createHash } from "node:crypto";
 import { access, readdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import type { Environment, FileHit, FilesPort, Found, Layer, LayerLevel, Refused, Scope } from "../../contract/index";
+import type { Environment, FileHit, FilesPort, Found, Layer, LayerLevel, PromptMessage, Refused, Scope } from "../../contract/index";
 import type { KitSeed } from "./seed";
 
 /** A host made for the kit. */
@@ -12,6 +12,16 @@ export interface KitHost {
   env: Environment;
   /** Ends the host: everything it keeps is written, so a new host over the same place sees it. */
   close(): Promise<void>;
+  /** What the host is told of the turns the kit plays, where it keeps them for its `chat.line`. */
+  plays?: KitPlays;
+}
+
+/** What the host is told of the turns the kit plays, as its chat application would tell it. */
+export interface KitPlays {
+  /** A turn the kit is about to play, with the prompt the chat application sent: the host holds it as made after `parent` (the turn its request follows; none for the chat's first), so that its `chat.line` places it there. */
+  turn(scope: Scope & { turn: string }, prompt: PromptMessage[], parent?: string): Promise<void>;
+  /** A turn that left the path (a swipe): the host holds it so, as its chat application would. The kit tells the harness itself (`Harness.turnLeft`). */
+  left(scope: Scope & { turn: string }): Promise<void>;
 }
 
 /**

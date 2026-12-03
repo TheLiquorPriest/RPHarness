@@ -4,7 +4,7 @@
 
 import type { Scope } from "../../src/contract/index";
 import { KIT_SEED, runContractKit } from "../../src/testing/kit/index";
-import { makeFolderHost } from "./folder-kit";
+import { FOLDER_GIVES, folderKitHost, makeFolderHost } from "./folder-kit";
 
 /** A port whose every call is made for the kit's user, whoever's scope it was given. */
 function asKitUser<T extends object>(port: T): T {
@@ -18,10 +18,10 @@ function asKitUser<T extends object>(port: T): T {
 }
 
 runContractKit("folder host that reads every user's scope as one user's", async (seed, place) => {
-  const env = await makeFolderHost(seed, place);
+  const env = await makeFolderHost(seed, place, true);
   env.files = asKitUser(env.files);
   env.chat = asKitUser(env.chat);
   env.lore = asKitUser(env.lore);
   env.prompt = asKitUser(env.prompt);
-  return { env, close: () => env.close() };
-});
+  return folderKitHost(env);
+}, FOLDER_GIVES);

@@ -38,7 +38,8 @@ the user and its session.
 | Port | Members | What it must do |
 |---|---|---|
 | `files` (`FilesPort`) | `layers`, `places`, `read`, `find`, `write` | The agents' file tree (§5): the levels farthest first (shipped, global, character, chat), each with its mount and its folders of each kind and its config file; the chat's places (notes, session, turn folders), and the folders an agent of the scope may write in (`writable`): the notes and the turn's own folders, and for a scope that names no turn (a job's run) its session's `scratch/` where the host gives it, which is where the pieces of a job's task share their notes (a host that gives no such place leaves them to work each alone; the kit takes either). Asked for an agent (`places(scope, agent)`), a host may give that agent a folder of its own that lasts (`own`, listed in `writable` too, which the agent's writes there must be taken in; the folder host gives `workspace/agents/<definition>/`), which the agent's opening names where it holds a file tool (`.prompts/own-folder.md`), and may name the only folders of the chat's level that agent's file tools reach (`reads`): RPH's file tools then read, list, glob, search and write nothing else at the chat's level, while the other levels stay in reach. It may instead, or as well, name folders of the chat's level the agent's file tools do not reach (`unreached`, each ending in "/"): a folder another agent keeps private (RPE keeps a character's own folder from every agent but that character's), which no read, find, grep or write of the agent's reaches, and which a listing above it shows only as there, with nothing of what it holds; the rest of the chat's level, its root files among it, stays in reach. A refusal of one says the path is outside what the agent can see, and nothing of what is in it. A host still refuses a write there by its own rule (`writable`); `unreached` is what the agent's file tools do not try. A file RPH keeps for an agent in the turn's folder (a clipped answer's whole, a task's answers) is named to it only where its reach takes the file in; where it does not, the clipped line says how much was shown and left out and names nowhere, a task's receipts hold each piece's whole answer, and the file is kept either way. A host that gives none of them works as before. Reads by line range with a hash; finds by list, glob or pattern, saying where it stopped; writes held to where each writer may write, every agent's write in a turn recorded against the turn so a swipe or delete puts it back. A scope that names only the user sees the shipped and global levels, and writes nothing but the global config by the owner's own press. `SHIPPED_GUIDANCE` is the shipped level. |
-| `chat` (`ChatPort`) | `info`, `read`, `position`, `search` | The chat's active path: read by position, hidden messages marked and their text withheld unless the chat lets agents read them, summarized ones marked, and, where the host keeps a choice of whose messages are the story, those it leaves out marked `story: false` (messages and hits alike); searched by words. |
+| `chat` (`ChatPort`) | `info`, `read`, `position`, `search`, `line` and `source` (optional) | The chat's active path: read by position, hidden messages marked and their text withheld unless the chat lets agents read them, summarized ones marked, and, where the host keeps a choice of whose messages are the story, those it leaves out marked `story: false` (messages and hits alike); searched by words. The line of turns and the chat a branch came from ([Standing sessions and shared windows](#standing-sessions-and-shared-windows)). |
+| `names` (`NamesPort`, optional) | `agent`, `played` (optional) | The fields that name an agent in the lines a person reads, progress lines among them, as the host names it in its own pages; what an agent's `plays` names, by the host's id and name ([below](#standing-sessions-and-shared-windows)). |
 | `lore` (`LorePort`) | `read`, `search`, `activated` | Entries of every source the chat is bound to, as the reading agent may know them; what activated for the turn's prompt. An entry may carry its `gist`, the line the host's own index keeps for it: `lore_read` gives it when an agent asks for an entry's gist, and says there is none where the host keeps none, and a lore entry's line in an agent's window names it. At each turn's start RPH reads the entries that activated as the lead reads them and keeps each one's text in the session's cache, in the file `keptLoreFile(id, text)` names; an entry whose text stands is not written again. An activated entry may say its text as the prompt carries it (`carried`), where the chat application's rendering differs from what an agent reads (a macro resolved, a secret worded otherwise): the lead's window finds the entry in the prompt by it, else by its text as read, and an entry found by neither is no thing of the window, so it cannot be let go. RPH never lets an entry go by itself: a turn starts with an entry let go only where the host names it in `TurnRequest.letGo`. |
 | `prompt` (`PromptPort`) | `layout`, `map`, `saveMap`, `saveLocated` | The raw layout of the prompt the chat application assembled for the turn, and where prompt maps are kept. RPH finds the slices itself. |
 | `tools` (`ToolsPort`) | `all`, `known` (optional) | The host's own tools, each with its family, tier, lane, schema and what runs it; one that runs a command or calls out names what it runs (`switchable`). A tool that keeps its whole answer in a file of its own says where in its answer's `kept`, the path as agents see it: RPH then keeps no second copy, and names that file where it cuts the answer to fit and where a session carries it into later turns. A tool that takes a question hands what it read to a reader with `ctx.reader(question, sources)`, each source a `{name, text}`, and returns what comes back (the reader's answer, or the line that says why nobody answered, marked `error`); `ctx.reader` is absent where the caller can ask none, which a reader itself cannot. A host that gives some tools only to some kinds of run (a chat's, not a thread's or a job's of no chat) names every tool it gives any run in `known()`: a name an agent's definition lists that this run's `all` leaves out, but that `known` has (or that is one of RPH's own), is no fault, the agent holds the rest, and the log has it at debug alone; a name neither knows is warned as registered by nobody, as a misspelt one. Without `known`, every name `all` leaves out that is not RPH's own is warned so. |
@@ -196,22 +197,144 @@ the user and its session.
   and traces `resumed` with `after: "restart"`. Any other running job is kept as interrupted
   (`stoppedBy` `stopping`). A job that only waited is queued again at the next start.
 
+## Standing sessions and shared windows
+
+A definition whose header says `standing: true` is a session of the chat that lives across turns, and
+agents speak to such sessions and into shared windows ([files.md](files.md), Standing sessions,
+Saying and listening, Shared windows). Everything here is optional to a host: one that gives none of
+it runs as before, with no standing session and shared windows kept in its session folders.
+
+What a host gives for them:
+
+- **`durable`**, without which there are no standing sessions. Each is a root session of its own,
+  `st-<key>` (`st-gm`, `st-character-c-12`), and `durable.file({user, chat, session})` places its
+  database as any root session's. Hold a session id to your own length; a definition's name and a
+  character's id stay well inside one of 128.
+- **`ChatPort.line(scope, turns)`**: for each turn, its place on the line `scope.turn` stands on (the
+  turns it was made after, oldest first, from 0, and itself), or on the chat's line at its head where
+  the scope names no turn; null where it is not on it. A session goes on from its work as it stands on
+  that line, so a swipe takes back what it lived in the swiped attempt, and a scene's or the chat's
+  window is read as that line stands. Without it every turn stands, in the order RPH first met it.
+- **`ChatPort.source(scope)`**: the chat this one was branched from, none for a chat made new. A
+  branch's session begins at its first words as a copy of the nearest source chat's database, the
+  line keeping out what came after the branch point.
+- **`NamesPort.played(scope, plays, definition?)`**: what an agent's `plays` names (a name or an id),
+  a character or a group you keep: your id for it and its name, none where you know none. It is told
+  the definition that asks, so a group named as a person is named is not taken for that person. A
+  session of a definition that plays someone is keyed `<definition>:<id>`; without the port, or where
+  it finds nobody, the call starts an agent of its own.
+- **`Places.windows`**: the folder of the chat's own shared windows, ending in `/`, which RPH writes
+  as itself (`by: "harness"`). Without it they are kept in the session's folder.
+- **`AttachMoment.stretch`**, told to `events.attachments` for a stretch's items: its key, whether it
+  is the session's first, and the turn and time of the stretch its work goes on from, so a view can
+  give what is new since.
+- The `store` port keeps the chat's standing keys and the words said to a turn's lead while no run of
+  it works, under `standing/<chat>/`.
+
+What every host sees, whether or not it gives the ports: every record's agent carries `agentLane`
+and `tier` from its definition, and `key` on a standing session's own agent and on a turn's lead
+(its definition's name), and a streamed piece carries its agent's `key` (`TraceDelta.key`); the
+trace has `stretch_began`, `spoke`, `heard` and `window_changed`, and `run_started` may say `run:
+"stretch"` (the owner's words to an idle session), which ends with `run_ended` as a turn's run does;
+every turn writes the reply window's record, `windows/reply/record.jsonl` in its folder.
+
+What the harness gives for them:
+
+- `harness.answer` resolves once every stretch the turn caused has ended, through every session those
+  woke; `harness.turnLeft` stops them, and what was said under the turn stays, off every line without
+  it. The words between turns that the owner gives a session are recorded under the chat's newest
+  turn, so a swipe of that turn's reply takes them back.
+- `harness.sessions.standing(user, chat)`: each standing session (`StandingView`: its key, session id,
+  definition, whom it plays, its state, its stretches, its last stretch on the chat's line at its
+  head, the window that stretch left, and the words and payloads waiting). `sessions.stretches(user,
+  chat, turn)`: the stretches recorded under a turn. `sessions.list` shows each with `kind:
+  "standing"` and its `key`.
+- `JobView.key`: the session a job's agent ran as, where its definition stands; such a job is that
+  session's stretch, its report the stretch's last words.
+- `RunView.sessions`: the sessions whose stretches count to a run, at work now (`SessionAtWork`: the
+  key, its stretch's agent handle in the run, its lane and tier, `working`, `waiting`, `listening` or
+  `paused`), and `RunView.what` `"stretch"`.
+- `harness.windows.read(scope, name)`: a shared window read whole (`SharedWindowView`: its life, its
+  members, its lock, each part with every version whole, its conversation, the windows inside it), as
+  the line of the scope's turn stands, at the chat's head where the scope names no turn; undefined
+  where there is none. `name` `reply` is the turn's reply draft.
+- On `live`, the owner's presses alone (`OWNER_ONLY`): `tell(user, chat, to, words, {wake?,
+  urgent?})`, the owner's words to `@<key>`, `@<definition>:<words>` or a shared window by name,
+  answering what became of them (`at-work`, heard at its next request; `inbox`, taken at its next
+  stretch; `woken`, a stretch begun; `window`, said into the window; false where `to` names neither);
+  `pauseSession` and `letGoSession`, which hold one session before its next request (`paused`, then
+  `resumed`); `stopSession`, which stops the stretch at work and what it started, its inbox and work
+  kept (false where none is at work).
+- The setting `limits.chat.agentsAtOnce` counts the agents at work at once across a chat's turn, its
+  jobs and its sessions' stretches ([settings.md](settings.md)).
+
 ## Checking a host: the kit
 
 `rp-harness/testing/kit` checks each port against what the contract asks, area by area (`files`,
 `chat`, `lore`, `prompt`, `facts`, `tools`, `store`, `trace`, `models`, `durable`; the last asks nothing of a host that gives no `durable` port, and holds the resumable cases: a lead's work and a turn's ended batches found again after a close). Give it a factory that lays
 the kit's seed (`KIT_SEED`: a user, a chat, its files, messages, lore) into a fresh place in your
-host's own way and makes the environment over it:
+host's own way and makes the environment over it. A host whose ports are built apart runs one area
+against one port with `runKitPart(name, area, make)`.
+
+Then it plays the harness over the whole host, in three parts, each case on a host made again over a
+place of its own holding the play seed (`kitPlaySeed()`: the kit's chat, RPH's shipped files as its
+shipped level, the kit's agent definitions at the global level, and `cast`, the characters the chat
+keeps). Lay it as you lay `KIT_SEED`. Where your shipped level has its own copy of a file the seed
+also lays, yours is laid over the seed's and stands; no case holds the wording of a shipped file.
+Each definition answers from a script, so no model is called.
+
+You keep your own ids. The kit never expects a character's id to be the one `cast` gives: it asks
+your `names.played` for the character by its name (`Wren Alder`, told the definition) and reads the
+id you answer, and expects that character's session at `<definition>:<your id>` and a call naming
+either the name or your id to reach it.
+
+- `standing`: a lead's words wake a session's stretch and its last words answer the wait, its
+  database where your `durable` port places it; the owner's payload waits without waking, words that
+  wake begin a stretch run, urgent words go before it at its next request; a restart finds the
+  session, its inbox and its work, and a `delegate` to its definition goes on from it; a swipe takes
+  back what the session lived and what was said under the swiped turn, and the turn shown again
+  brings them back; a chat made new has no source.
+- `say`: `@<definition>:<name>` and `@<definition>:<your id>` reach one session, `played` told the
+  definition; words into a window wake its writer and never its reader, who sees them when it opens
+  the window; an answer comes back through `listen`; `speaks:` narrows whom an agent speaks to; an
+  agent a run starts reaches no session and speaks into a window it is a member of.
+- `windows`: a turn's window made, written, locked, refused to a writer, amended with a reason and its
+  members changed, read whole; what another agent writes in a window an agent holds open, shown to it
+  once and not again; a scene's and the chat's window read after a restart, and the window a session's
+  stretch made, wrote in and spoke into found whole after one; the chat's windows kept in your
+  `Places.windows`; a scene's window read as the line stands; the reply as the window `reply` under
+  the reply tools; `window:<name>` given to a member and not to another.
+
+The kit does not check that a branched chat's sessions begin as its source's stood: that needs a host
+that makes a branch, and no host the kit plays makes one. Its `source` case asks only that a chat made
+new has none.
+
+Tell it what you give of the optional ports (`KitGives`): `standing` (your `durable` port), `line`
+(`chat.line`, with your factory's `plays`), `source`, `played` and `windows` (`Places.windows`). A
+case that needs what you do not declare is skipped, its name ending `(not asked: …)` with what it
+wants, and counted among the skips. A host that gives one of them without declaring it, or declares
+one it does not give, fails the case "the host gives the optional ports its run of the kit
+declares"; giving `durable` is giving standing sessions, since the harness runs them on any host that
+gives it, so a host with `durable` declares `standing`. A host that keeps the line of turns gives
+`plays` beside its environment: `turn(scope, prompt, parent?)`, the turn the kit is about to play,
+made after `parent`, with the prompt your chat application would have sent; `left(scope)`, a turn
+swiped away. The kit tells the harness itself.
 
 ```ts
 import { runContractKit, type KitFactory } from "rp-harness/testing/kit";
 
 const make: KitFactory = async (seed, place) => {
   const env = await myHost(seed, place);       // lay the seed, build the environment
-  return { env, close: () => env.close() };
+  return {
+    env,
+    close: () => env.close(),
+    plays: { turn: (scope, prompt, parent) => env.turnAsked(scope, prompt, parent), left: (scope) => env.turnLeft(scope) },
+  };
 };
-runContractKit("my host", make);              // under `bun test`
+runContractKit("my host", make, { standing: true, line: true, played: true }); // under `bun test`
 ```
 
-`test/hosts/folder-kit.ts` is the folder host's factory. `rp-harness/testing/rig` gives a scripted
-model and a clock for a host's own tests of whole turns.
+A host whose ports are built apart runs a part alone with `runKitPlay(name, part, make, gives)`, its
+factory making the whole environment. `test/hosts/folder-kit.ts` is the folder host's factory; it
+gives `plays` and declares every optional port. `rp-harness/testing/rig` gives a scripted model and
+a clock for a host's own tests of whole turns.

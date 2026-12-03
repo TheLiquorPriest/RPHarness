@@ -3,13 +3,13 @@
 // and gives no more than its cap of hits, as a host that stops in silence would.
 
 import { runContractKit } from "../../src/testing/kit/index";
-import { makeFolderHost } from "./folder-kit";
+import { FOLDER_GIVES, folderKitHost, makeFolderHost } from "./folder-kit";
 
 /** The most hits this host gives to any find, whatever the query's limit. */
 const CAP = 200;
 
 runContractKit("folder host that stops a find in silence", async (seed, place) => {
-  const env = await makeFolderHost(seed, place);
+  const env = await makeFolderHost(seed, place, true);
   const find = env.files.find.bind(env.files);
   env.files.find = async (scope, query) => {
     const found = await find(scope, query);
@@ -17,5 +17,5 @@ runContractKit("folder host that stops a find in silence", async (seed, place) =
     const hits = found.hits.slice(0, CAP);
     return Object.assign([...hits], { status: "found" as const, hits });
   };
-  return { env, close: () => env.close() };
-});
+  return folderKitHost(env);
+}, FOLDER_GIVES);

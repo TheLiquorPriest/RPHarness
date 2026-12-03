@@ -2387,7 +2387,7 @@ export class Turn {
     if (!isPartName(call.part)) return answer(words("part_name", { part: call.part }), true);
     const draft = this.#draft;
     const names = draft?.parts().map((part) => part.name) ?? [];
-    if (draft === undefined || draft.part(call.part) === undefined) return answer(words("no_part", { part: call.part, ...(names.length > 0 ? { parts: names } : {}) }), true);
+    if (draft === undefined || draft.part(call.part) === undefined) return answer(words("no_part", { part: call.part, ...(names.length > 0 ? { parts: names, part_count: names.length } : {}) }), true);
     const edit: PartEdit | undefined = call.text !== undefined ? { text: call.text } : call.old !== undefined && call.new !== undefined ? { old: call.old, new: call.new, all: call.all } : undefined;
     if (edit === undefined) return answer(words("part_unasked", { part: call.part }), true);
     const edited = draft.edit(call.part, edit, ctx.agent);

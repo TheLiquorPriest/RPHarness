@@ -69,7 +69,7 @@ part_replaced: The part {{part}} now holds the text you gave: {{chars}} characte
 part_unmatched: The part {{part}} is not changed: the passage in old does not stand in it as written.
 part_several: The passage in old stands in the part {{part}} {{times}} times. Give more of the text around it, or replace them all.
 part_unasked: The part {{part}} is not changed: give old and new, or text.
-no_part: There is no part {{part}} in this turn's reply draft{{#parts}}; its parts are {{parts}}{{/parts}}{{^parts}}; it has none yet{{/parts}}.
+no_part: There is no part {{part}} in this turn's reply draft{{#part_count}}; its parts are {{parts}}{{/part_count}}{{^parts}}; it has none yet{{/parts}}.
 part_name: {{part}} cannot name a part of the reply: a part's name is letters, digits, - and _.
 writer_busy: {{writer}} is still at work on what it was last asked; what it writes comes back to that call.
 second_reply: The reply for this turn has already gone out. Nothing more goes to the chat.

@@ -15,8 +15,8 @@
 //
 // A stretch that ends, for any reason, before its input is in its work (a stop, a close, a failure,
 // a kill, settled at the next open) gives back every item it took: each is untaken again and waits
-// in the inbox in the order given, so that the next stretch takes it; its record keeps none of them.
-// One whose input was laid keeps them. An item handed to a stretch is held
+// in the inbox in the order given, so that the next stretch takes it; its record keeps none of them
+// and nothing it was handed. One whose input was laid keeps them. An item handed to a stretch is held
 // by the work a later stretch begins from only while that work still holds the input that carried it
 // by its place in the conversation: once a compaction or a handoff put something in place of that
 // input (the record of the work they wrote names it no more), the item is laid again as it stands.
@@ -530,7 +530,7 @@ class StandingRecord implements SessionRecord {
   /**
    * Gives back, in a commit, every item a stretch whose input was never laid took: each untaken again
    * and among the items no stretch took, in the order given, so the next stretch takes it; the
-   * stretch's record then lists none of them. Answers the record as it stands after.
+   * stretch's record then lists none of them, nor anything it was handed. Answers the record as it stands after.
    */
   async #givingBack(tx: Parameters<Parameters<Seat["harness"]["commit"]>[0]>[0], stretch: string, doc: JsonObject, stored: StoredStretch): Promise<StoredStretch> {
     const back = new Set<string>();
@@ -540,9 +540,11 @@ class StandingRecord implements SessionRecord {
       delete item.taken;
       back.add(id);
     }
-    const after: StoredStretch = { ...stored, took: stored.took.filter((id) => !back.has(id)), opening: 0 };
+    const { handed: _handed, ...rest } = stored;
+    const after: StoredStretch = { ...rest, took: stored.took.filter((id) => !back.has(id)), opening: 0 };
     doc.took = after.took;
     doc.opening = 0;
+    delete doc.handed;
     if (back.size > 0) {
       const index = await tx.doc(INDEX, this.key, null);
       const read = this.#index(index);
@@ -710,7 +712,8 @@ function coverOf(stretch: StoredStretch, byId: ReadonlyMap<string, StoredStretch
  * handed to each stretch of its start's work (back to the first: its base's, those it laid after its
  * start, its own), then to each stretch laid after the start, the later over the earlier; as the work
  * itself is laid (`Work`). Only a stretch whose input that work still holds (`holds`) counts: what a
- * compaction or a handoff put in place of its input is held no more.
+ * compaction or a handoff put in place of its input, or what was handed to one whose input was never
+ * laid, is held no more.
  */
 function heldOf(base: StoredStretch | undefined, replayed: readonly StoredStretch[], byId: ReadonlyMap<string, StoredStretch>, holds: (stretch: StoredStretch) => boolean): HandedItems {
   const chain: StoredStretch[] = [];

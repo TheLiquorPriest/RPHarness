@@ -1,0 +1,210 @@
+// A standing session's record on its own seat (build 3, task 3.2): stretches recorded under the turns
+// that caused them, each starting from the session's work as the line of its turn stands. Two
+// stretches under two turns, the second from the first's work; a swiped turn's sibling from the first
+// alone, and the swiped attempt shown again from its own; a stretch of an earlier turn that ran after
+// a later one laid after the later one's work on its line; a flipped earlier swipe; a stretch killed
+// in the middle, settled `cut` with its inbox whole when its database is opened again (this file run
+// again as the process that is killed, `STANDING_CHILD`); and a branch's first open, which copies the
+// source's database and starts as it stood at the branch point. Every text is invented.
+import { afterEach, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { DurablePort, Log, Scope } from "../../src/contract";
+import { type SeatSettings, Seats } from "../../src/durable/seats";
+import { StandingRecords } from "../../src/durable/standing";
+import type { KeptWindow } from "../../src/loop/window";
+import type { LineOf, SessionRecord } from "../../src/standing/api";
+import { rigAgent, said, textOf, tool, user } from "../loop/support";
+
+const KEY = "keeper:c-7";
+const SETTINGS: SeatSettings = { progressMs: 100, persistWithinMs: 1000, resumeJobs: false, synchronous: "normal" };
+const LOG: Log = { debug: () => undefined, info: () => undefined, warn: () => undefined, error: () => undefined };
+const USAGE = { calls: 1, input: 10, cacheRead: 0, cacheWrite: 0, output: 5 };
+
+function portOver(dir: string): DurablePort {
+  return { file: async (owner) => join(dir, owner.user, owner.chat ?? "_", owner.session, "rph.sqlite") };
+}
+
+function scopeOf(chat: string): Scope {
+  return { user: "u-1", chat, session: "scene-1" };
+}
+
+/** The line the turns make, oldest first: each turn's place on it, or null. */
+function line(...turns: string[]): LineOf {
+  return async (asked) => asked.map((turn) => (turns.includes(turn) ? turns.indexOf(turn) : null));
+}
+
+/** Words given to the session under `turn` and one stretch that takes them and answers `answer`: its start, and its first request's messages after the system's, as `role:text`. */
+async function stretch(record: SessionRecord, turn: string, on: LineOf, words: string, answer: string) {
+  const given = await record.give({ to: KEY, from: { owner: true }, text: words, attached: [], turn, wake: true, urgent: false });
+  const begun = await record.begin({ turn, cause: { run: `run-${turn}`, turn }, line: on, took: [given.id] });
+  const rig = rigAgent({ id: "keeper-1", definition: "keeper" }, [{ pieces: [{ text: answer }] }], { loop: begun.loop });
+  const outcome = await rig.runner.start({ messages: [user(words)] }).done;
+  expect(outcome).toMatchObject({ status: "done", text: answer });
+  await record.end(begun.record.id, "done", { usage: USAGE, words: answer });
+  return { begun, sent: rig.scripted.requests[0]!.messages.filter((message) => message.role !== "system").map((message) => `${message.role}:${textOf(message)}`) };
+}
+
+if (process.env.STANDING_CHILD !== undefined) {
+  // The process that is killed: two items given, a stretch that takes the first, a call that ran, and its next request, where it says so and waits.
+  const port = portOver(process.env.STANDING_CHILD);
+  const records = new StandingRecords(new Seats(port, LOG, SETTINGS), port, () => SETTINGS, LOG);
+  const record = await records.open(scopeOf("c-1"), KEY, async () => []);
+  const first = await record.give({ to: KEY, from: { owner: true }, text: "Light the lamp.", attached: [], turn: "t1", wake: true, urgent: false });
+  await record.give({ to: KEY, from: { owner: true }, text: "And trim the wick.", attached: [], turn: "t1", wake: false, urgent: false });
+  const begun = await record.begin({ turn: "t1", cause: { run: "run-t1", turn: "t1" }, line: line("t1"), took: [first.id] });
+  record.keepWindow(begun.record.id, { things: [], opened: ["log"] } as KeptWindow);
+  const tools = [tool("note_read", async () => said("The oil is low."))];
+  const rig = rigAgent({ id: "keeper-1", definition: "keeper" }, [{ pieces: [{ call: "note_read", args: { note: "oil" }, id: "n-1" }] }, () => {
+    process.stdout.write("asked\n");
+    return new Promise(() => undefined);
+  }], { loop: begun.loop, tools });
+  rig.runner.start({ messages: [user("Light the lamp.")] });
+} else {
+  let dir: string | undefined;
+  let seats: Seats | undefined;
+  afterEach(async () => {
+    await seats?.close();
+    if (dir !== undefined) await rm(dir, { recursive: true, force: true });
+    seats = undefined;
+    dir = undefined;
+  });
+
+  async function made(): Promise<{ records: StandingRecords; port: DurablePort }> {
+    dir = await mkdtemp(join(tmpdir(), "rph-standing-"));
+    const port = portOver(dir);
+    seats = new Seats(port, LOG, SETTINGS);
+    return { records: new StandingRecords(seats, port, () => SETTINGS, LOG), port };
+  }
+
+  test("a key's root session is `st-` and the key, every character outside [A-Za-z0-9_-] written `-`", async () => {
+    const { records } = await made();
+    expect(records.sessionOf("character:c-12")).toBe("st-character-c-12");
+    expect(records.sessionOf("gm")).toBe("st-gm");
+  });
+
+  test("two stretches under two turns: the second starts from the first's work and its window, whole; the inbox keeps what no stretch took", async () => {
+    const { records } = await made();
+    const scope = scopeOf("c-1");
+    expect(await records.exists(scope, KEY)).toBe(false);
+    const record = await records.open(scope, KEY, async () => []);
+    expect(await records.exists(scope, KEY)).toBe(true);
+
+    const one = await stretch(record, "t1", line("t1"), "Light the lamp.", "Lit.");
+    expect(one.begun).toMatchObject({ first: true });
+    expect(one.begun.since).toBeUndefined();
+    expect(one.sent).toEqual(["user:Light the lamp."]);
+    // A window kept with a field this build does not know comes back whole.
+    record.keepWindow(one.begun.record.id, { things: [], opened: ["lamp"] } as KeptWindow);
+    await record.give({ to: KEY, from: { owner: true }, text: "The gulls are back.", attached: [], turn: "t2", wake: false, urgent: false });
+
+    const two = await stretch(record, "t2", line("t1", "t2"), "Trim the wick.", "Trimmed.");
+    expect(two.begun).toMatchObject({ first: false, since: "t1", sinceAt: one.begun.record.began, window: { things: [], opened: ["lamp"] } });
+    expect(two.begun.record).toMatchObject({ base: one.begun.record.id, replayed: [], status: "working" });
+    expect(two.sent).toEqual(["user:Light the lamp.", "assistant:Lit.", "user:Trim the wick."]);
+
+    expect((await record.waiting(line("t1", "t2"))).map((item) => item.text)).toEqual(["The gulls are back."]);
+    expect((await record.waiting(line("t1"))).map((item) => item.text)).toEqual([]);
+    expect((await record.stretches()).map((one) => [one.turn, one.status, one.words, one.took.length])).toEqual([["t1", "done", "Lit.", 1], ["t2", "done", "Trimmed.", 1]]);
+  });
+
+  test("a swiped turn's sibling starts from the first stretch alone, and the swiped attempt shown again from its own", async () => {
+    const { records } = await made();
+    const record = await records.open(scopeOf("c-1"), KEY, async () => []);
+    const one = await stretch(record, "t1", line("t1"), "Light the lamp.", "Lit.");
+    const two = await stretch(record, "t2", line("t1", "t2"), "Trim the wick.", "Trimmed.");
+
+    const sibling = await stretch(record, "t2b", line("t1", "t2b"), "Let it burn low.", "Low.");
+    expect(sibling.begun.record).toMatchObject({ base: one.begun.record.id, replayed: [] });
+    expect(sibling.sent).toEqual(["user:Light the lamp.", "assistant:Lit.", "user:Let it burn low."]);
+
+    const again = await stretch(record, "t3", line("t1", "t2", "t3"), "Is it bright?", "Bright.");
+    expect(again.begun).toMatchObject({ since: "t2" });
+    expect(again.begun.record).toMatchObject({ base: two.begun.record.id, replayed: [] });
+    expect(again.sent).toEqual(["user:Light the lamp.", "assistant:Lit.", "user:Trim the wick.", "assistant:Trimmed.", "user:Is it bright?"]);
+  });
+
+  test("a stretch recorded under an earlier turn that ran after a later one is laid after the later one's work, by its own, on the later turn's line", async () => {
+    const { records } = await made();
+    const record = await records.open(scopeOf("c-1"), KEY, async () => []);
+    const one = await stretch(record, "t1", line("t1"), "Light the lamp.", "Lit.");
+    const two = await stretch(record, "t2", line("t1", "t2"), "Trim the wick.", "Trimmed.");
+    // A job of turn t1, which runs now: it starts from t1's line, without t2's stretch.
+    const job = await stretch(record, "t1", line("t1"), "Log the night.", "Logged.");
+    expect(job.begun.record).toMatchObject({ base: one.begun.record.id, replayed: [] });
+    expect(job.sent).toEqual(["user:Light the lamp.", "assistant:Lit.", "user:Log the night."]);
+
+    const three = await stretch(record, "t3", line("t1", "t2", "t3"), "Is it bright?", "Bright.");
+    expect(three.begun.record).toMatchObject({ base: two.begun.record.id, replayed: [job.begun.record.id] });
+    expect(three.sent).toEqual(["user:Light the lamp.", "assistant:Lit.", "user:Trim the wick.", "assistant:Trimmed.", "user:Log the night.", "assistant:Logged.", "user:Is it bright?"]);
+    // Its work holds them all, so the next starts from it with nothing laid again.
+    const four = await stretch(record, "t4", line("t1", "t2", "t3", "t4"), "Still bright?", "Still.");
+    expect(four.begun.record).toMatchObject({ base: three.begun.record.id, replayed: [] });
+  });
+
+  test("after a flipped earlier swipe, the start is where the unbroken chain ends and the later turns' stretches are laid again on it by their own work", async () => {
+    const { records } = await made();
+    const record = await records.open(scopeOf("c-1"), KEY, async () => []);
+    await stretch(record, "t1", line("t1"), "Light the lamp.", "Lit.");
+    const two = await stretch(record, "t2", line("t1", "t2"), "Trim the wick.", "Trimmed.");
+    const flipped = await stretch(record, "t1b", line("t1b"), "Leave it dark.", "Dark.");
+    expect(flipped.begun).toMatchObject({ first: true });
+
+    const three = await stretch(record, "t3", line("t1b", "t2", "t3"), "Is it bright?", "Dim.");
+    expect(three.begun.record).toMatchObject({ base: flipped.begun.record.id, replayed: [two.begun.record.id] });
+    expect(three.sent).toEqual(["user:Leave it dark.", "assistant:Dark.", "user:Trim the wick.", "assistant:Trimmed.", "user:Is it bright?"]);
+  });
+
+  test("a stretch killed in the middle is settled `cut` when its database is opened again: its work and the item it took stand, the other waits, its window is kept", async () => {
+    const { records } = await made();
+    const child = Bun.spawn([process.execPath, import.meta.path], { env: { ...process.env, STANDING_CHILD: dir! }, stdout: "pipe", stderr: "inherit" });
+    const reader = child.stdout.getReader();
+    let heard = "";
+    while (!heard.includes("asked")) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      heard += new TextDecoder().decode(value);
+    }
+    child.kill(9);
+    await child.exited;
+    expect(heard).toContain("asked");
+
+    const record = await records.open(scopeOf("c-1"), KEY, async () => []);
+    const [cut] = await record.settle();
+    expect(cut).toMatchObject({ turn: "t1", status: "cut" });
+    expect(cut!.took).toHaveLength(1);
+    expect(await record.settle()).toEqual([]);
+    const waiting = await record.waiting(line("t1"));
+    expect(waiting.map((item) => item.text)).toEqual(["And trim the wick."]);
+
+    const begun = await record.begin({ turn: "t1", cause: { run: "run-t1b", turn: "t1" }, line: line("t1"), took: waiting.map((item) => item.id) });
+    expect(begun).toMatchObject({ first: false, since: "t1", window: { things: [], opened: ["log"] } });
+    expect(begun.record).toMatchObject({ base: cut!.id, took: [waiting[0]!.id] });
+    const rig = rigAgent({ id: "keeper-1", definition: "keeper" }, [{ pieces: [{ text: "Trimmed." }] }], { loop: begun.loop, tools: [tool("note_read", async () => said("The oil is low."))] });
+    await rig.runner.start({ messages: [user("And trim the wick.")] }).done;
+    await record.end(begun.record.id, "done", { usage: USAGE, words: "Trimmed." });
+    expect(rig.scripted.requests[0]!.messages.filter((message) => message.role !== "system").map((message) => `${message.role}:${textOf(message)}`)).toEqual(["user:Light the lamp.", "assistant:", "toolResult:The oil is low.", "user:And trim the wick."]);
+    expect(await record.waiting(line("t1"))).toEqual([]);
+  });
+
+  test("a branch's first open copies the source chat's database, and its stretch starts as the source stood at the branch point", async () => {
+    const { records, port } = await made();
+    const source = await records.open(scopeOf("c-1"), KEY, async () => []);
+    const one = await stretch(source, "t1", line("t1"), "Light the lamp.", "Lit.");
+    await stretch(source, "t2", line("t1", "t2"), "Trim the wick.", "Trimmed.");
+
+    const branch = scopeOf("c-2");
+    expect(await records.exists(branch, KEY)).toBe(false);
+    const record = await records.open(branch, KEY, async () => ["c-1"]);
+    expect(existsSync(await port.file({ user: branch.user, chat: "c-2", session: records.sessionOf(KEY) }))).toBe(true);
+    expect((await record.stretches()).length).toBe(2);
+
+    const begun = await stretch(record, "t5", line("t1", "t5"), "Is it lit?", "Yes.");
+    expect(begun.begun.record).toMatchObject({ base: one.begun.record.id, replayed: [] });
+    expect(begun.sent).toEqual(["user:Light the lamp.", "assistant:Lit.", "user:Is it lit?"]);
+    // The source keeps its own record, untouched by the branch.
+    expect((await source.stretches()).length).toBe(2);
+  });
+}

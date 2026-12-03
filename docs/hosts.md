@@ -265,14 +265,48 @@ What the harness gives for them:
   the line of the scope's turn stands, at the chat's head where the scope names no turn; undefined
   where there is none. `name` `reply` is the turn's reply draft.
 - On `live`, the owner's presses alone (`OWNER_ONLY`): `tell(user, chat, to, words, {wake?,
-  urgent?})`, the owner's words to `@<key>`, `@<definition>:<words>` or a shared window by name,
-  answering what became of them (`at-work`, heard at its next request; `inbox`, taken at its next
-  stretch; `woken`, a stretch begun; `window`, said into the window; false where `to` names neither);
-  `pauseSession` and `letGoSession`, which hold one session before its next request (`paused`, then
-  `resumed`); `stopSession`, which stops the stretch at work and what it started, its inbox and work
-  kept (false where none is at work).
+  urgent?})`, the owner's words to `@<key>`, `@<definition>:<words>` or a shared window by name (of
+  the chat's turn at work or its head, and of every run of the chat going, an off-screen job's
+  among them), answering what became of them (`at-work`, heard at its next request; `inbox`, taken
+  at its next stretch; `woken`, a stretch begun; `window`, said into the window; false where `to`
+  names neither); `pauseSession` and `letGoSession`, which hold one session, or a turn's lead by its
+  key (`author`) once a run of it has worked in this process, before its next request (`paused`,
+  then `resumed`); `stopSession`, which stops the stretch at work and what it started, its inbox and
+  work kept (false where none is at work).
 - The setting `limits.chat.agentsAtOnce` counts the agents at work at once across a chat's turn, its
   jobs and its sessions' stretches ([settings.md](settings.md)).
+
+## Watching and steering a run
+
+Every member here is optional to call: a host that calls none of them runs as before. Each press is
+the owner's alone (`OWNER_ONLY`), or the agent he talks with, on his word in a talk.
+
+- **A lane** of a chat: `live.pauseLane(user, chat, lane)` holds every agent whose `agentLane` is that
+  lane (a standing session, a one-off helper, a job's agent) before its next request, and one that
+  begins while it stands before its first, each tracing `paused` and, let go, the call-level
+  `resumed`; it stands until `letGoLane`. An agent held by its session's pause and its lane's goes
+  on once both are let go. `stopLane` stops each standing session of the lane at work now, as
+  `stopSession` stops one; one that begins later is not stopped. `SessionAtWork.state` reads
+  `paused` for a session held by its lane.
+- **The player as an address of `say`** (`@player`): an agent's words are put before the person whose
+  chat it is, traced as every `say` (`spoke` with `to: "@player"`, its `callId`). Show them where he
+  reads. With `wait`, the agent waits (its session's state `waiting`), and the ask is listed in
+  `RunView.asking` (`PlayerAsk`: the asking agent, the call, the words, what it attached by name,
+  when) until `live.answer(user, run, agent, call, text)` gives his answer (`""`: go on, with no
+  words of his), traced `player_answered` on the asking agent; or until its agent's work stops or its
+  run ends, which takes it from the view. A definition named `player` is a problem of its file.
+- **A failed call tried again**: `live.retry(user, run, agent)` answers `"now"` where the agent waits
+  to make a failed call again (the wait ends now), `"again"` where it is a standing session whose
+  stretch counted to the run failed for good and the run goes on (a new stretch of it, counted to the
+  run, from where its work stood, told why by `notices.md`'s `tried_again`; what it ends with goes to
+  those the failed stretch answered), else null. Traced `tried_again {call, how}` on that agent.
+- **What an agent runs on**: `live.runOn(user, run, agent, {connection?, model?, effort?})` (a
+  connection by name or id, on its own model unless one is named) holds from the agent's next request
+  to its run's end, its later stretches in the run included, above every setting; traced `runs_on`
+  at the call it took effect. It answers false, keeping nothing, for an agent not in a run of his
+  going on or a connection he has none of.
+- A talk's run ends with `run_ended` as a turn's does (`no-reply` where its answer ended, else
+  `stopped`, `limit` or `failed`).
 
 ## Checking a host: the kit
 

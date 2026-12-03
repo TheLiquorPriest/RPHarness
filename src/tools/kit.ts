@@ -15,13 +15,15 @@ export interface OwnTool extends LoopTool {
 }
 
 /**
- * A tool's file: its description for the model, and each argument's, by name; and, from its header's `doing`, what a person is told
- * the tool is doing while it runs, in a few words ("reading a file"), where the file gives it.
+ * A tool's file: its description for the model, and each argument's, by name; from its header's `doing`, what a person is told
+ * the tool is doing while it runs, in a few words ("reading a file"), where the file gives it; and from its header's `leaves_out`,
+ * the arguments an agent that reads the file is not handed, where it names any.
  */
 export interface ToolText {
   description: string;
   arguments: Readonly<Record<string, string>>;
   doing?: string;
+  leavesOut?: readonly string[];
 }
 
 /** A tool's file as the tool takes it: its body for the model, its header's `arguments`, and its header's `doing` for a person. None for a part of lines. */
@@ -34,7 +36,30 @@ export function toolTextOf(part: PromptPart | undefined): ToolText | undefined {
   }
   const doing = part.header["doing"];
   const body = part.render().text;
-  return { description: body.trim() === "" ? "" : body.trimEnd(), arguments: args, ...(typeof doing === "string" && doing.trim() !== "" ? { doing: doing.trim() } : {}) };
+  return { description: body.trim() === "" ? "" : body.trimEnd(), arguments: args, ...(typeof doing === "string" && doing.trim() !== "" ? { doing: doing.trim() } : {}), ...(part.leavesOut !== undefined ? { leavesOut: part.leavesOut.names } : {}) };
+}
+
+/** Of the arguments a tool's file leaves out (`leaves_out`), those it can: each an argument the tool's schema has and does not require. */
+export function leftOutOf(parameters: JsonSchema, named: readonly string[] | undefined): string[] {
+  const properties = parameters["properties"];
+  if (named === undefined || named.length === 0 || typeof properties !== "object" || properties === null || Array.isArray(properties)) return [];
+  const required = parameters["required"];
+  return named.filter((name) => Object.hasOwn(properties, name) && !(Array.isArray(required) && required.includes(name)));
+}
+
+/**
+ * A tool as an agent that reads a file of it naming `named` in `leaves_out` is handed it: without
+ * those of them it can leave out (`leftOutOf`) in its schema, so neither they nor their words reach
+ * the agent, and with them as its `leftOut`, dropped from a call that sends them anyway. The tool
+ * itself where it leaves nothing out.
+ */
+export function withoutLeftOut<T extends LoopTool>(tool: T, named: readonly string[] | undefined): T {
+  const out = leftOutOf(tool.parameters, named);
+  if (out.length === 0) return tool;
+  const properties = tool.parameters["properties"] as JsonObject;
+  const kept: JsonObject = {};
+  for (const [name, schema] of Object.entries(properties)) if (!out.includes(name)) kept[name] = schema;
+  return { ...tool, parameters: { ...tool.parameters, properties: kept }, leftOut: [...(tool.leftOut ?? []), ...out] };
 }
 
 /** A line of the tool answers' file, filled in; undefined when the file has no line of that name. */

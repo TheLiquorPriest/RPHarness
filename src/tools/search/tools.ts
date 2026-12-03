@@ -7,7 +7,7 @@
 import type { AgentRef, JsonValue, Switchable, SwitchesPort } from "../../contract";
 import type { Guidance, PromptPart } from "../../files/api";
 import { fit } from "../../loop/fit";
-import { answer, argumentsOf, fieldsOf, invalidFields, type OwnTool, text, type ToolText, whole, type Words } from "../kit";
+import { answer, argumentsOf, fieldsOf, invalidFields, type OwnTool, text, type ToolText, whole, withoutLeftOut, type Words } from "../kit";
 import { plainRank, type Rank } from "./rank";
 import { type AgentReach, Reach, type ReachableTool, TOOL_SEARCH, TOOL_USE, type ToolReach } from "./reach";
 import { takes } from "./takes";
@@ -24,8 +24,13 @@ export interface ToolSearchDeps {
   reach: ToolReach;
   /** The host's switches; without them everything that runs a command or calls out is off. */
   switches?: SwitchesPort;
-  /** The guidance of the scope the tools serve: the lines they answer in, each family's guide (`.tools/<family>.md`) and each tool's (`.tools/<tool>.guide.md`). */
-  guidance: Pick<Guidance, "part" | "tool">;
+  /**
+   * The guidance of the scope the tools serve: the lines they answer in, each family's guide
+   * (`.tools/<family>.md`) and each tool's (`.tools/<tool>.guide.md`); and, read as the calling
+   * agent's definition (`as`, the guidance itself where absent), the file of each tool that agent
+   * reads, whose `leaves_out:` it is shown and called without.
+   */
+  guidance: Pick<Guidance, "part" | "tool"> & Partial<Pick<Guidance, "as">>;
   /**
    * The tool answers' lines (`.prompts/tool-notices.md`): a found tool's arguments that do not fit
    * are answered with the same line as a fixed tool's (`invalid`).
@@ -73,6 +78,19 @@ async function wordsOf(guidance: Pick<Guidance, "part">): Promise<Words> {
   const part = await guidance.part(SEARCH_PART);
   const lines = part?.format === "lines" ? part : undefined;
   return (name, fields) => lines?.line(name, fields);
+}
+
+/** What an agent may reach, each tool as that agent is handed it: without the arguments the file of it that the agent reads leaves out (`leaves_out:`). */
+async function handedReach(deps: Pick<ToolSearchDeps, "reach" | "guidance">, agent: AgentRef): Promise<AgentReach> {
+  const reach = await deps.reach.of(agent);
+  const mine = deps.guidance.as?.(agent.definition) ?? deps.guidance;
+  const tools = await Promise.all(
+    reach.tools.map(async (tool) => {
+      const file = await mine.tool(tool.name);
+      return withoutLeftOut(tool, file?.format === "template" ? file.leavesOut?.names : undefined);
+    }),
+  );
+  return { ...reach, tools };
 }
 
 /** What a tool's guide file is named after: `.tools/<tool>.guide.md`, no family's name and no tool's. */
@@ -135,7 +153,7 @@ export function toolSearch(deps: ToolSearchDeps): OwnTool {
       const given = fieldsOf(args);
       const asked = (text(given, "words") ?? "").trim();
       const named = (text(given, "guide") ?? "").trim();
-      const [words, reach] = await Promise.all([wordsOf(deps.guidance), deps.reach.of(ctx.agent)]);
+      const [words, reach] = await Promise.all([wordsOf(deps.guidance), handedReach(deps, ctx.agent)]);
       if (asked === "" && named === "") return answer(words("no_words"), true);
       const view = new Reach(reach, deps.switches, ctx.scope.user);
       // A guide asked for is given whole each time it is asked; a name with none is said so.
@@ -205,7 +223,7 @@ export function toolUse(deps: ToolSearchDeps): OwnTool {
     async run(args, ctx) {
       const given = fieldsOf(args);
       const name = (text(given, "name") ?? "").trim();
-      const [words, reach] = await Promise.all([wordsOf(deps.guidance), deps.reach.of(ctx.agent)]);
+      const [words, reach] = await Promise.all([wordsOf(deps.guidance), handedReach(deps, ctx.agent)]);
       const at = await new Reach(reach, deps.switches, ctx.scope.user).named(name);
       if (at.at === "unreached") return answer(words("no_tool", { tool: name }), true);
       if (at.at === "waiting") return { ...answer(words("not_switched_on", { tool: name, name: at.thing.name }), true), refused: { by: "switch", thing: at.thing, state: "waiting" } };

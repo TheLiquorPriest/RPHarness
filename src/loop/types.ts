@@ -70,6 +70,11 @@ export interface LoopTool {
    * and is traced only when it ran nothing.
    */
   carrier?: boolean;
+  /**
+   * The arguments its schema leaves out of what the agent is handed (a tool file's `leaves_out`):
+   * one a call sends anyway is dropped before the tool runs, and the answer says so.
+   */
+  leftOut?: readonly string[];
 }
 
 /** A tool's answer, with what only RPH's own tools may add. */

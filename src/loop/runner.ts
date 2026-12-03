@@ -32,7 +32,7 @@
 // files. A text the file does not have leaves the answer empty.
 import { Agent, runToolCall, type AfterToolCallContext, type AfterToolCallResult, type AgentEvent, type AgentMessage, type AgentOptions, type AgentRequestUpdate, type AgentTool, type AgentToolResult, type AgentTurnContext, type AgentTurnDecision, type BeforeToolCallContext, type BeforeToolCallResult, type StreamFn, type ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { contentText, createAssistantMessageEventStream, createInitialSystemMessage, getCurrentTools, isContextOverflow, toToolDeclaration, type Api, type AssistantMessage, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type SystemMessage, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
-import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonSchema, JsonValue, LimitHit, ReaderSource, RequestPart, RuleAction, SentItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
+import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, ReaderSource, RequestPart, RuleAction, SentItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
 import { failureOf, retried, retriesOf, retryWait, type CallFailure, type FailureFacts } from "../model/failure";
 import type { CacheShape, LayerEvent, LayerOptions } from "../model/source";
 import { estimateOf, promptTokens, type ProviderCount, requestTokens, tokensOf } from "../model/tokens";
@@ -85,6 +85,8 @@ export interface RunnerTexts {
   pastMessageCount?(fields: { agent: string; max: number }): string | undefined;
   /** What the owner said to the run's main agent, as the agent is given it: his words marked as his. Absent, the words go in bare. */
   said?(fields: { words: string }): string | undefined;
+  /** Added to the answer of a call that sent arguments its tool's file leaves out (`LoopTool.leftOut`), which were dropped before it ran: the tool, and those arguments' names. */
+  leftOut?(fields: { tool: string; arguments: string }): string | undefined;
 }
 
 export interface RunnerOptions {
@@ -1802,10 +1804,21 @@ export class AgentRunner {
     };
   }
 
-  /** Runs the tool. One that throws is answered with the runner's text for it; the error's own words are kept in the call's details, for the trace alone. */
+  /**
+   * Runs the tool, without the arguments it was handed without (`LoopTool.leftOut`): one the call
+   * sent anyway is dropped first, and the answer ends with the runner's text for it. One that throws
+   * is answered with the runner's text for it; the error's own words are kept in the call's details,
+   * for the trace alone.
+   */
   async #run(tool: LoopTool, args: JsonValue, ctx: ToolCtx): Promise<LoopToolResult> {
+    const sent = tool.leftOut === undefined || typeof args !== "object" || args === null || Array.isArray(args) ? [] : tool.leftOut.filter((name) => Object.hasOwn(args, name));
     try {
-      return await tool.run(args, ctx);
+      if (sent.length === 0) return await tool.run(args, ctx);
+      const kept: JsonObject = {};
+      for (const [name, value] of Object.entries(args as JsonObject)) if (!sent.includes(name)) kept[name] = value;
+      const ran = await tool.run(kept, ctx);
+      const line = this.#o.texts.leftOut?.({ tool: tool.name, arguments: sent.join(", ") });
+      return line === undefined || line === "" ? ran : { ...ran, content: [...ran.content, { type: "text", text: line }] };
     } catch (error) {
       return this.#failed(tool.name, error);
     }

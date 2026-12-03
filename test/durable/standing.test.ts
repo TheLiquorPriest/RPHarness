@@ -55,7 +55,7 @@ if (process.env.STANDING_CHILD !== undefined) {
   const first = await record.give({ to: KEY, from: { owner: true }, text: "Light the lamp.", attached: [], turn: "t1", wake: true, urgent: false });
   await record.give({ to: KEY, from: { owner: true }, text: "And trim the wick.", attached: [], turn: "t1", wake: false, urgent: false });
   const begun = await record.begin({ turn: "t1", cause: { run: "run-t1", turn: "t1" }, line: line("t1"), took: [first.id] });
-  record.keepWindow(begun.record.id, { things: [], opened: ["log"] } as KeptWindow);
+  record.keepWindow(begun.record.id, { things: [], opened: [{ name: "log", seen: 0 }] } as KeptWindow);
   const tools = [tool("note_read", async () => said("The oil is low."))];
   const rig = rigAgent({ id: "keeper-1", definition: "keeper" }, [{ pieces: [{ call: "note_read", args: { note: "oil" }, id: "n-1" }] }, () => {
     process.stdout.write("asked\n");
@@ -96,12 +96,12 @@ if (process.env.STANDING_CHILD !== undefined) {
     expect(one.begun).toMatchObject({ first: true });
     expect(one.begun.since).toBeUndefined();
     expect(one.sent).toEqual(["user:Light the lamp."]);
-    // A window kept with a field this build does not know comes back whole.
-    record.keepWindow(one.begun.record.id, { things: [], opened: ["lamp"] } as KeptWindow);
+    // A kept window comes back whole, whatever it holds.
+    record.keepWindow(one.begun.record.id, { things: [], opened: [{ name: "lamp", seen: 0 }] } as KeptWindow);
     await record.give({ to: KEY, from: { owner: true }, text: "The gulls are back.", attached: [], turn: "t2", wake: false, urgent: false });
 
     const two = await stretch(record, "t2", line("t1", "t2"), "Trim the wick.", "Trimmed.");
-    expect(two.begun).toMatchObject({ first: false, since: "t1", sinceAt: one.begun.record.began, window: { things: [], opened: ["lamp"] } });
+    expect(two.begun).toMatchObject({ first: false, since: "t1", sinceAt: one.begun.record.began, window: { things: [], opened: [{ name: "lamp", seen: 0 }] } });
     expect(two.begun.record).toMatchObject({ base: one.begun.record.id, replayed: [], status: "working" });
     expect(two.sent).toEqual(["user:Light the lamp.", "assistant:Lit.", "user:Trim the wick."]);
 
@@ -217,7 +217,7 @@ if (process.env.STANDING_CHILD !== undefined) {
     expect(waiting.map((item) => item.text)).toEqual(["And trim the wick."]);
 
     const begun = await record.begin({ turn: "t1", cause: { run: "run-t1b", turn: "t1" }, line: line("t1"), took: waiting.map((item) => item.id) });
-    expect(begun).toMatchObject({ first: false, since: "t1", window: { things: [], opened: ["log"] } });
+    expect(begun).toMatchObject({ first: false, since: "t1", window: { things: [], opened: [{ name: "log", seen: 0 }] } });
     expect(begun.record).toMatchObject({ base: cut!.id, took: [waiting[0]!.id] });
     const rig = rigAgent({ id: "keeper-1", definition: "keeper" }, [{ pieces: [{ text: "Trimmed." }] }], { loop: begun.loop, tools: [tool("note_read", async () => said("The oil is low."))] });
     await rig.runner.start({ messages: [user("And trim the wick.")] }).done;

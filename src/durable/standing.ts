@@ -512,6 +512,7 @@ class StandingRecord implements SessionRecord {
         existing.usage = plain(end.usage);
         existing.words = end.words;
         if (end.window !== undefined) existing.window = plain(end.window);
+        if (end.error !== undefined) existing.error = end.error;
       }
       if (kept !== undefined) {
         const window = await tx.doc(WINDOW, stretch, null);

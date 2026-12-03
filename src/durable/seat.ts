@@ -618,10 +618,17 @@ export class Seat {
             beforeRequest: async (_request, api, hookContext) => {
               const loop = this.#loops.get(api.conversationId);
               if (loop === undefined) return undefined;
-              // What waits before a request (an agent held while its job asks the owner) ends with its invocation, so a close of the seat is not held up by it: the run is left as the close leaves it.
-              const messages = await awaitWithContext(loop.beforeRequest(), hookContext);
-              await this.record(loop);
-              return { messages };
+              try {
+                // What waits before a request (an agent held while its job asks the owner) ends with its invocation, so a close of the seat is not held up by it: the run is left as the close leaves it.
+                const messages = await awaitWithContext(loop.beforeRequest(), hookContext);
+                await this.record(loop);
+                return { messages };
+              } catch (error) {
+                if (hookContext.abortSignal?.aborted === true) throw error;
+                // Anything else that throws here (the run's point, the runner's request hook, this record of the work) pi durable would pass over and make the request with nothing prepared for it: it is kept, and the run fails with it, whole, as it does off a seat.
+                loop.fail(error);
+                return undefined;
+              }
             },
             afterTools: async (_assistant, _results, api) => {
               const loop = this.#loops.get(api.conversationId);

@@ -53,11 +53,12 @@ export interface InboxItem {
   at: number;
 }
 
-/** What a stretch ends with: its usage, its last words, and its window's size at its last request. */
+/** What a stretch ends with: its usage, its last words, its window's size at its last request, and, where it failed, its cause whole (absent in a record written before it was kept). */
 export interface StretchEnd {
   usage: Usage;
   words: string;
   window?: { tokens: number; of: number | null };
+  error?: string;
 }
 
 /** One stretch as the session's record keeps it. */

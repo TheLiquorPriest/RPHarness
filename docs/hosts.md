@@ -247,8 +247,10 @@ What the harness gives for them:
 - `harness.sessions.standing(user, chat)`: each standing session (`StandingView`: its key, session id,
   definition, whom it plays, its state, its stretches, its last stretch on the chat's line at its
   head, the window that stretch left, and the words and payloads waiting). `sessions.stretches(user,
-  chat, turn)`: the stretches recorded under a turn. `sessions.list` shows each with `kind:
-  "standing"` and its `key`.
+  chat, turn)`: the stretches recorded under a turn (`StretchView`). A stretch that failed, whatever
+  caused it (a turn, a job, the owner's words), carries its cause whole in `error` (`StretchView.error`,
+  `StandingView.last.error`), as its record keeps it: the words a page shows for why it failed.
+  `sessions.list` shows each with `kind: "standing"` and its `key`.
 - `JobView.key`: the session a job's agent ran as, where its definition stands; such a job is that
   session's stretch, its report the stretch's last words.
 - `RunView.sessions`: the sessions whose stretches count to a run, at work now (`SessionAtWork`: the

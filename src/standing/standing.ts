@@ -158,6 +158,8 @@ interface Session {
   answering: number;
   /** Words being given to it now, until its record holds them. */
   giving: number;
+  /** The items a stretch that failed before its input was laid gave back and were woken again for once: a second such failure leaves them waiting. */
+  readonly again: Set<string>;
 }
 
 /** Words to a lead or a helper, which have no record: as heard, and whether they would wake. */
@@ -735,6 +737,8 @@ export class Standing implements StandingApi {
     session.stretch = stretch;
     // Begun as the harness closed: it ends stopped before its agent works. A stretch that ends before its input is laid, so, or by a stop, a failure or a kill, gives back the items it took here to the inbox (`SessionRecord.end`), where the next stretch takes them.
     if (this.#closed) this.#stopStretch(stretch);
+    // How each item woke the session, should a failure before its input give it back to be tried again.
+    const wakings = new Map(items.flatMap((item) => (session.waking.has(item.id) ? [[item.id, session.waking.get(item.id)!] as const] : [])));
     for (const item of items) this.#took(chat, session, stretch, item);
     this.#pulse();
     let status: StretchStatus = "failed";
@@ -767,7 +771,7 @@ export class Standing implements StandingApi {
       });
       if (!("runner" in made)) {
         words = made.content.map((part) => (part.type === "text" ? part.text : "")).join("");
-        await record.end(stretch.id, "failed", { usage: emptyUsage(), words });
+        await record.end(stretch.id, "failed", { usage: emptyUsage(), words, ...(words !== "" ? { error: words } : {}) });
         ended = "failed";
         if (owner !== undefined) outcome = { status: "failed", released: false, usage: emptyUsage() };
         return;
@@ -780,18 +784,19 @@ export class Standing implements StandingApi {
         for (const event of chat.untold.get(item.id) ?? []) trace.host(event);
         chat.untold.delete(item.id);
       }
-      const woke = items.filter((item) => item.wake).length;
-      trace.event(made.ref, undefined, {
-        kind: "stretch_began",
-        stretch: { id: stretch.id, key: session.key, turn, cause: begun.record.cause, ...(begun.record.base !== undefined ? { base: begun.record.base } : {}), ...(begun.record.replayed.length > 0 ? { replayed: begun.record.replayed } : {}), took: { words: woke, payloads: items.length - woke } },
-      });
-      for (const item of items) trace.event(made.ref, undefined, heardEvent(heardOf(item), item.wake, "start"));
       const usage = emptyUsage();
-      if (stretch.stopped) status = "stopped";
+      // What it is handed is part of its work: laid in its input, before its inbox's words, and recorded as handed, so the stretches after it on its line hold it there and are not handed it again. The record counts it held only while the work holds that input: a stop or a kill before the input is laid leaves it held by nothing, and the words it took go back to the inbox as it ends.
+      const input = stretch.stopped ? undefined : joined([made.handed, inboxText(await this.#inboxPart(asked), items.map((item) => entryOf(item, this.#waited(chat, item.id))))]);
+      if (input !== undefined && !stretch.stopped) await record.handed(stretch.id, made.items);
+      if (input === undefined || stretch.stopped) status = "stopped";
       else {
-        // What it is handed is part of its work: laid in its input, before its inbox's words, and recorded as handed, so the stretches after it on its line hold it there and are not handed it again. The record counts it held only while the work holds that input: a stop or a kill before the input is laid leaves it held by nothing, and the words it took go back to the inbox as it ends.
-        const input = joined([made.handed, inboxText(await this.#inboxPart(asked), items.map((item) => entryOf(item, this.#waited(chat, item.id))))]);
-        await record.handed(stretch.id, made.items);
+        // Begun and heard where its input is laid, in the same step: a stretch stopped before it is never shown to have heard the words it gives back.
+        const woke = items.filter((item) => item.wake).length;
+        trace.event(made.ref, undefined, {
+          kind: "stretch_began",
+          stretch: { id: stretch.id, key: session.key, turn, cause: begun.record.cause, ...(begun.record.base !== undefined ? { base: begun.record.base } : {}), ...(begun.record.replayed.length > 0 ? { replayed: begun.record.replayed } : {}), took: { words: woke, payloads: items.length - woke } },
+        });
+        for (const item of items) trace.event(made.ref, undefined, heardEvent(heardOf(item), item.wake, "start"));
         stretch.work = made.runner.start({ message: input }, { given: made.given, sent: made.sent, ...(purposed?.purpose !== undefined ? { for: purposed.purpose } : {}) });
         const done = await stretch.work.done;
         status = stretch.stopped ? "stopped" : done.status;
@@ -811,7 +816,7 @@ export class Standing implements StandingApi {
     } catch (error) {
       words = errorText(error);
       this.#d.log.error("A standing session's stretch failed.", { user: chat.user, chat: chat.chat, key: session.key, stretch: stretch.id, error: words });
-      if (ended === undefined) await record.end(stretch.id, "failed", { usage: emptyUsage(), words }).catch(() => undefined);
+      if (ended === undefined) await record.end(stretch.id, "failed", { usage: emptyUsage(), words, error: words }).catch(() => undefined);
       status = "failed";
       if (owner !== undefined) outcome ??= { status: "failed", released: false, usage: emptyUsage() };
     } finally {
@@ -820,10 +825,35 @@ export class Standing implements StandingApi {
       stretch.place = undefined;
       session.stretch = undefined;
       for (const one of stretch.causes) one.stretches.delete(stretch);
+      // A stretch that failed before its input was laid gave its words back: those that woke it wake the session again, once, and are answered by the stretch that takes them; never against a stop of it or a close.
+      if ((ended ?? status) === "failed" && stretch.work === undefined && !stretch.stopped && !this.#closed) this.#again(session, stretch, wakings);
       this.#answer(chat, session, stretch, ended ?? status, words);
       this.#pulse();
       if (owner !== undefined) this.#hold(this.#ownerEnded(owner, cause, stretch.ref, outcome ?? { status: "failed", released: false, usage: emptyUsage() }));
     }
+  }
+
+  /**
+   * Wakes the session again, once, for the words a stretch that failed before its input was laid gave
+   * back: each that woke it and was not woken again so before. They leave the stretch's answers, so
+   * whoever said them is answered by the stretch that takes them; words woken again once already wait.
+   */
+  #again(session: Session, stretch: Stretch, wakings: ReadonlyMap<string, Waking>): void {
+    const again = new Set<string>();
+    for (const [id, waking] of wakings) {
+      if (session.again.has(id) || (waking.cause !== undefined && (waking.cause.stopped || waking.cause.run.signal.aborted))) continue;
+      session.again.add(id);
+      again.add(id);
+      session.waking.set(id, waking);
+      if (waking.cause !== undefined) {
+        waking.cause.pending.add(id);
+        this.#itemCause.set(id, waking.cause);
+      }
+    }
+    if (again.size === 0) return;
+    const kept = stretch.took.filter((item) => !again.has(item.id));
+    stretch.took.splice(0, stretch.took.length, ...kept);
+    for (const id of [...stretch.callers.keys()]) if (!kept.some((item) => speakerId(item.from) === id)) stretch.callers.delete(id);
   }
 
   /** A run of the owner's words is over once it is settled: its `run_ended`, then its end. */
@@ -1043,7 +1073,7 @@ export class Standing implements StandingApi {
         state: this.#stateOf(user, chat, key, held),
         stretches: stretches.length,
         ...(newest !== undefined
-          ? { last: { stretch: newest.id, turn: newest.turn, ...("job" in newest.cause && newest.cause.job !== undefined ? { job: newest.cause.job } : {}), status: newest.status, began: newest.began, ...(newest.ended !== undefined ? { ended: newest.ended } : {}), usage: newest.usage ?? emptyUsage(), words: newest.words ?? "" } }
+          ? { last: { stretch: newest.id, turn: newest.turn, ...("job" in newest.cause && newest.cause.job !== undefined ? { job: newest.cause.job } : {}), status: newest.status, began: newest.began, ...(newest.ended !== undefined ? { ended: newest.ended } : {}), usage: newest.usage ?? emptyUsage(), words: newest.words ?? "", ...(newest.error !== undefined ? { error: newest.error } : {}) } }
           : {}),
         ...(newest?.window !== undefined ? { window: newest.window } : {}),
         waiting: { words, payloads: waiting.length - words },
@@ -1060,7 +1090,7 @@ export class Standing implements StandingApi {
     for (const key of Object.keys(await this.#keys(user, chat))) {
       for (const stretch of await this.#read(state, key, (record) => record.stretches())) {
         if (stretch.turn !== turn) continue;
-        out.push({ key, stretch: stretch.id, turn: stretch.turn, cause: stretch.cause, status: stretch.status, began: stretch.began, ...(stretch.ended !== undefined ? { ended: stretch.ended } : {}) });
+        out.push({ key, stretch: stretch.id, turn: stretch.turn, cause: stretch.cause, status: stretch.status, began: stretch.began, ...(stretch.ended !== undefined ? { ended: stretch.ended } : {}), ...(stretch.error !== undefined ? { error: stretch.error } : {}) });
       }
     }
     return out;
@@ -1215,7 +1245,7 @@ export class Standing implements StandingApi {
       return opened;
     })();
     const plays = chat.named.get(key);
-    const session: Session = { key, definition, session: sessionId, ...(plays !== undefined ? { plays } : {}), record, pumping: false, waking: new Map(), waits: 0, waitingOn: new Map(), listening: 0, answering: 0, giving: 0 };
+    const session: Session = { key, definition, session: sessionId, ...(plays !== undefined ? { plays } : {}), record, pumping: false, waking: new Map(), waits: 0, waitingOn: new Map(), listening: 0, answering: 0, giving: 0, again: new Set() };
     chat.sessions.set(key, session);
     // Its key is kept for the chat once: a session met again after it was let go is listed already.
     const met = chat.known.has(key);

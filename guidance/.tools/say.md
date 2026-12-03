@@ -6,7 +6,7 @@ arguments:
   text: What you say, in full. The one you speak to sees only this and what you attach.
   attach: What to give with your words in full, each by name, as delegate takes it (file:<path>, chat:history[-30:], lore:<id>, window:<name>).
   wait: true to wait for the answer - the last words of the stretch your words began, or in a window the words of each member they woke. A question back ends the wait early.
-  wake: false to leave your words to be read at the session's next stretch of work, waking nobody. Into a window, true wakes its members; left out, they read your words at their next stretch.
+  wake: false to leave your words to be read at the session's next stretch of work, waking nobody. Into a window, true wakes its owner and its writers; left out, they read your words at their next stretch. A reader of a window is never woken.
   urgent: true to put your words before a session at work at its next step, rather than at its next stretch.
   for: The purpose of the stretch your words begin, when the session's definition names purposes.
   leave: Names the session's definition gives it, not to give this time.

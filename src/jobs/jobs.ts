@@ -715,6 +715,7 @@ export class Jobs implements JobsApi, JobsWork {
       ...(ask.repeats !== undefined ? { repeats: ask.repeats } : {}),
       ...(ask.afterRestart !== undefined ? { afterRestart: ask.afterRestart } : {}),
       ...(prepared.missing.length > 0 ? { missing: prepared.missing } : {}),
+      ...(prepared.key !== undefined ? { key: prepared.key } : {}),
     };
     // As it stands once it had its chance at a place: running, or still waiting.
     return { view: this.#enqueue(view, prepared, own).view };

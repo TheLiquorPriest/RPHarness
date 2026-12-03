@@ -380,7 +380,7 @@ function momentOf(call: DelegateCall): AttachMoment {
 }
 
 /** Its definition's lane and tier on an agent's ref, each absent where its header gives none or `none`. */
-function laneOf(definition: AgentDefinition | undefined): Pick<AgentRef, "agentLane" | "tier"> {
+export function laneOf(definition: AgentDefinition | undefined): Pick<AgentRef, "agentLane" | "tier"> {
   const lane = definition?.lane;
   const tier = definition?.tier;
   return { ...(lane !== undefined && lane !== "none" ? { agentLane: lane } : {}), ...(tier !== undefined && tier !== "none" ? { tier } : {}) };
@@ -547,8 +547,6 @@ export class Team implements TeamWork {
   readonly #count: { n: number };
   /** The stretches' agents the team made (`stretch`), by handle: the session each is, and who woke it. */
   readonly #stretches = new Map<string, { key: SessionKey; woke?: StretchInput["woke"] }>();
-  /** The shared windows each agent met this run, by its handle (said into, given by name, named to `listen`): those `listen` reads where they are its own or it writes them. */
-  readonly #rooms = new Map<string, Set<string>>();
   /** The sessions each agent said words to this run, by its handle: whose writes its `agent_drop` may drop. */
   readonly #spoken = new Map<string, Set<SessionKey>>();
   /** What the team reads, as each definition words it (the general files under ""): read the first time it is asked. */
@@ -994,7 +992,6 @@ export class Team implements TeamWork {
     // A name of the caller's own window (`call:<id>`, `briefing:<section>`, …) is handed over as the caller's window holds it.
     const callers = origin.agent === undefined ? undefined : d.windows?.of({ id: origin.agent });
     const given = await attach({ env: d.env, scope: d.trace.scope, lines: own.lines, most: d.perCall(), moment, ...(slice !== undefined ? { slice } : {}), ...this.#draft(), ...this.#sharedText(), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(origin.hands !== undefined ? { hands: origin.hands } : {}) }, ref, wanted.list);
-    this.#met(ref.id, given.blocks.flatMap((block) => /^window:([^/]+)/.exec(firstOff(block.name))?.[1] ?? []));
     // After them, the texts a tool hands a reader as they are.
     const sources = (call.sources ?? []).map(({ name, text }) => ({ name, text }));
     const attachments = [...given.blocks.map((block) => ({ name: block.name, text: block.text })), ...sources];
@@ -1098,14 +1095,6 @@ export class Team implements TeamWork {
   #sharedText(): { windows?: (name: string, part: string | undefined, reader: AgentRef) => Promise<string | undefined> } {
     const windows = this.#d.sharedWindows;
     return windows === undefined ? {} : { windows: (name, part, reader) => windows.text(reader, name, part) };
-  }
-
-  /** The shared windows an agent met by name (given as `window:<name>`, said into, named to `listen`), which its `listen` follows where it owns or writes them. */
-  #met(agent: string, windows: readonly string[]): void {
-    if (windows.length === 0) return;
-    const rooms = this.#rooms.get(agent) ?? new Set<string>();
-    for (const name of windows) rooms.add(name);
-    this.#rooms.set(agent, rooms);
   }
 
   /** The lines a call's answer ends with for what was named and not handed over: each name nobody could give (a shared window it may not read, or none, apart), then each its caller could not hand on. */
@@ -1500,8 +1489,8 @@ export class Team implements TeamWork {
   }
 
   /**
-   * `listen`: the words said to the caller, or into the shared windows it owns or writes (those it
-   * met this run, or those `from` names), that it has not heard: from whom `from` names, and waiting
+   * `listen`: the words said to the caller, or into the shared windows it owns or writes (every one
+   * of them, or those `from` names), that it has not heard: from whom `from` names, and waiting
    * until the sessions `until` names are idle. A lead's or a job's first agent's waits on what its
    * run woke (its cause); a stretch's and a helper's on what was said to it. While it waits, its
    * place among the agents at once is another's.
@@ -1525,11 +1514,9 @@ export class Team implements TeamWork {
       ).flat();
     const [from, until] = await Promise.all([sessions(call.from), sessions(call.until)]);
     const named = call.from.filter((name) => !name.startsWith("@"));
-    this.#met(ctx.agent.id, named);
     // Words said into a window reach its owner and its writers alone: a reader is delivered nothing.
     const shared = d.sharedWindows;
-    const asked = call.from.length === 0 ? [...(this.#rooms.get(ctx.agent.id) ?? [])] : named;
-    const windows = shared === undefined ? [] : asked.filter((name) => ["owner", "writer"].includes(shared.role(ctx.agent, name) ?? ""));
+    const windows = shared === undefined ? [] : call.from.length === 0 ? await shared.writes(ctx.agent) : named.filter((name) => ["owner", "writer"].includes(shared.role(ctx.agent, name) ?? ""));
     const first = !this.#members.has(ctx.agent.id) && !this.#stretches.has(ctx.agent.id);
     const cause = first ? d.cause?.() : undefined;
     const heard: Heard[] = await this.#waited(ctx, "listen", standing.listen({ scope, who: this.#speaker(ctx.agent), ...(cause !== undefined ? { cause } : {}), ...(from.length > 0 ? { from } : {}), ...(until.length > 0 ? { until } : {}), ...(windows.length > 0 ? { windows } : {}), signal: ctx.signal }));
@@ -1617,13 +1604,30 @@ export class Team implements TeamWork {
     const scope = this.#chat();
     const standing = this.#d.standing;
     if (scope === undefined || standing === undefined) return answer(loaded.words("said_off", { to: addressOf(to.key), no_session: true }), true);
+    const { answer: back, reports } = await this.#said(to, start, ctx, scope, standing, loaded, away, framed);
+    return this.#sayAnswer(back, addressOf(to.key), reports, loaded);
+  }
+
+  /**
+   * A job whose agent's definition stands (RPH 3.6): its brief said to that session as `delegate`
+   * says one, with `wait`, by the job itself (`ctx.agent`, a one-off speaker), the session's stretch
+   * its work. What came of it whole, and the lines for what was not handed over with it.
+   */
+  async startSession(to: Reached, start: DelegateCall, ctx: ToolCtx): Promise<{ answer: SayAnswer; reports: string[] }> {
+    const scope = this.#chat();
+    const standing = this.#d.standing;
+    if (scope === undefined || standing === undefined) return { answer: { kind: "off", why: "no-session" }, reports: [] };
+    return this.#said(to, start, ctx, scope, standing, await this.#load(ctx.agent.definition), false, true);
+  }
+
+  /** A call's brief said to a session with `wait`, laid out by the frame a start's is (`framed`; a message goes as it is), with its purpose and what it leaves out for the stretch: what came of it. */
+  async #said(to: Reached, start: Start, ctx: ToolCtx, scope: Scope, standing: StandingApi, loaded: Loaded, away: boolean, framed: boolean): Promise<{ answer: SayAnswer; reports: string[] }> {
     const reader = await this.#sessionRef(to);
     const own = await this.#load(reader.definition);
     const fields = { ...fieldsOf(reader), ...(to.plays !== undefined ? { plays: to.plays.name } : {}) };
     const text = framed ? (own.brief?.render({ ...fields, task: start.brief, attachments: [], ...briefFields(start) }).text ?? joined([start.shared ?? "", start.brief])) : start.brief;
     const words = { text, attach: start.attach, wait: true, wake: true, urgent: false, ...(start.for !== undefined ? { purpose: start.for } : {}), ...(start.leave !== undefined ? { leave: start.leave } : {}) };
-    const { answer: back, reports } = await this.#tell(to, reader, words, ctx, scope, standing, loaded, away);
-    return this.#sayAnswer(back, addressOf(to.key), reports, loaded);
+    return this.#tell(to, reader, words, ctx, scope, standing, loaded, away);
   }
 
   /** Words to one session, with what goes with them found for `reader` (the session) as the caller may hand it on: traced on the caller's record, said, and, with `wait`, waited for in no place of the caller's own. */
@@ -1649,7 +1653,6 @@ export class Team implements TeamWork {
     if ("refused" in into) return answer(lines("said_refused", { window: name, [into.refused]: true, ...(into.owner !== undefined ? { owner: into.owner } : {}) }), true);
     // A speaker is never woken by its own words.
     const hear = "hear" in into ? into.hear.filter((key) => key !== ctx.agent.key) : [];
-    this.#met(ctx.agent.id, [name]);
     this.#spoke(ctx, name, true, words, attached);
     const cause = this.#d.cause?.();
     const saying = standing.say({ scope, ...(cause !== undefined ? { cause } : {}), from: this.#speaker(ctx.agent), to: { window: name, hear }, text: words.text, attached, wait: words.wait, wake: words.wake, urgent: words.urgent, ...(words.purpose !== undefined ? { purpose: words.purpose } : {}), ...(words.leave !== undefined ? { leave: words.leave } : {}), signal: ctx.signal });

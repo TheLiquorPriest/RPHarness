@@ -58,6 +58,8 @@ export interface SharedWindows {
    */
   say(by: AgentRef | { owner: true }, name: string, text: string): Promise<{ hear: SessionKey[] } | WindowAnswer>;
   role(agent: AgentRef, name: string): MemberRole | undefined;
+  /** The names of the windows `agent` owns or writes, from each window's own record of its members as the line stands: those whose words reach it, which `listen` follows. */
+  writes(agent: AgentRef): Promise<string[]>;
   since(name: string, seen: number): Promise<WindowChange[]>;
   reply(): ReplyWindow;
 }

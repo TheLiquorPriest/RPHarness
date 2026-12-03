@@ -73,7 +73,7 @@ class Opened implements SharedWindows {
     return this.#bases;
   }
 
-  /** Every window the turn, the scene and the chat keep, read as the line stands: where each is, and its members. */
+  /** Every window the turn, the scene and the chat keep that this run does not know yet, read as the line stands: where each is, and its members. */
   async #index(): Promise<void> {
     const bases = await this.#folders();
     if (bases === undefined) return;
@@ -333,6 +333,19 @@ class Opened implements SharedWindows {
       if (!owner) this.#tell(by, { window: name, life: where.life, op: "said", length: text.length });
       return { hear: hearers(fresh.view.members, owner ? undefined : by.key) };
     });
+  }
+
+  async writes(agent: AgentRef): Promise<string[]> {
+    await this.#ready;
+    // Windows another run made since this one opened them are found first.
+    await this.#index();
+    const out: string[] = [];
+    for (const name of [...this.#where.keys()]) {
+      const fresh = await this.#fresh(name);
+      const role = fresh === undefined ? undefined : roleIn(fresh.view.members, agent);
+      if (role === "owner" || role === "writer") out.push(name);
+    }
+    return out;
   }
 
   role(agent: AgentRef, name: string): MemberRole | undefined {

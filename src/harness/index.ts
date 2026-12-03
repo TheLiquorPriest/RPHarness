@@ -40,6 +40,12 @@ import { Talks } from "./talk";
 import { Registry } from "../tools";
 import { worded } from "../tools/registry";
 import { UsageBook } from "./usage";
+import { StandingRecords } from "../durable/standing";
+import { Standing } from "../standing/standing";
+import { openWindows, type SharedWindows, windowReader } from "../windows";
+import { RunTrace } from "../loop";
+import { type JobCore, prepareJob } from "../jobs/run";
+import { pathTurns } from "../sessions/carry";
 
 export { SHIPPED_GUIDANCE } from "./shipped";
 export { DEFAULT_SETTINGS, type Settings } from "./settings";
@@ -56,6 +62,10 @@ export interface CreateHarnessOptions extends HarnessOptions {
 
 function turnKey(scope: Scope): string {
   return JSON.stringify([scope.user, scope.chat, scope.turn ?? null]);
+}
+
+function chatKey(user: string, chat: string): string {
+  return JSON.stringify([user, chat]);
 }
 
 /** Whether two scopes are of one session: a run of it under way keeps an earlier one of it from being gone on with. */
@@ -100,11 +110,74 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   const external = new External({ files: env.files, switches: env.switches, secret: (user, name) => layer.toolSecret(user, name), log: env.log });
   // The values parts were rendered with are written a moment after the render; they are held here until they have landed.
   const fields = new PartFields();
-  const jobs = new Jobs({ env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, book, external, fields, ...(seats !== undefined ? { seats } : {}) });
-  const core: TurnCore = { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, sessions: new Sessions(), book, jobs, external, fields, ...(seats !== undefined ? { seats } : {}) };
+  // The chat's standing sessions (release 1.2.2), each a root of its own with its record on its own seat, where the host gives each root session a database.
+  const records = seats !== undefined && env.durable !== undefined ? new StandingRecords(seats, env.durable, () => seats.latest, env.log) : undefined;
+  // The newest turn each chat was asked in this process, and its scene's session: the chat's head as the harness knows it; after a restart, its newest scene's file says.
+  const heads = new Map<string, { session: string; turn: string }>();
+  const head = async (user: string, chat: string): Promise<{ session: string; turn?: string }> => {
+    const known = heads.get(chatKey(user, chat));
+    if (known !== undefined) return known;
+    const scene = ((await listing.all(user, chat)) ?? []).filter((view) => view.kind === "scene").sort((a, b) => b.opened - a.opened)[0];
+    if (scene === undefined) return { session: "" };
+    const turn = await book.with({ user, chat, session: scene.id }, (file) => pathTurns(file.log, file.log.leaf).at(-1)?.entry.turn).catch(() => undefined);
+    return { session: scene.id, ...(turn !== undefined ? { turn } : {}) };
+  };
+  // The chat's shared windows as they stand at its head (its scenes' and its own), on the line of `scope`'s turn where it names one: a job's, and the owner's words into one while no turn of the chat works.
+  const windowsAt = async (scope: Scope, trace: RunTrace, track: (write: Promise<unknown>) => void): Promise<SharedWindows> => {
+    const at = await head(scope.user, scope.chat);
+    const turn = scope.turn ?? at.turn;
+    const where: Scope = { user: scope.user, chat: scope.chat, session: at.session !== "" ? at.session : scope.session, ...(turn !== undefined ? { turn } : {}) };
+    // What `text` lays a window out by: the window-kept part, as the files for the scope stand.
+    const layout = async () => {
+      const kept = template(await loadGuidance(env.files, where).part("window-kept"));
+      return kept === undefined ? undefined : (fields: JsonObject) => kept.render(fields).text;
+    };
+    return openWindows({ files: env.files, scope: where, places: () => env.files.places(where), line: standing.line(where), trace, track, log: env.log }, layout);
+  };
+  // What a window is read whole by, outside any run (`Harness.windows.read`): its files as the line of the scope's turn stands.
+  const readWindow = windowReader({ files: env.files, places: (scope) => env.files.places(scope), line: (scope) => standing.line(scope) });
+  // The owner's words to an idle standing session are a run of their own, stopped when the harness closes.
+  const owners = new AbortController();
+  const standing: Standing = new Standing({
+    chat: env.chat,
+    ...(env.names !== undefined ? { names: env.names } : {}),
+    store: env.store,
+    now: () => env.clock.now(),
+    ids,
+    log: env.log,
+    ...(records !== undefined ? { records } : {}),
+    guidance: (scope) => loadGuidance(env.files, scope),
+    head,
+    // Recorded under the chat's newest turn; one that has played none is a run of no turn.
+    ownerRun: async (scope, _key, definition) => prepareJob(jobCore, { id: ids(), scope: scope.turn !== "" ? scope : { user: scope.user, chat: scope.chat, session: scope.session }, call: { agent: definition, brief: "", attach: [] }, spend: await usage.spend(scope.user), owner: { signal: owners.signal } }),
+    hostWord: (scope, events) => {
+      const port = hub.tee(env.trace, scope);
+      const run = ids();
+      events.forEach((event, at) => port.event({ seq: at + 1, run, scope, at: env.clock.now(), event }));
+    },
+    holds: hub.holds,
+    ended: (user, session) => (options.models ?? layer).ended?.(user, session),
+  });
+  const jobs = new Jobs({ env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, book, external, fields, ...(seats !== undefined ? { seats } : {}), standing, sharedWindows: windowsAt });
+  const jobCore: JobCore = { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, book, external, fields, ...(seats !== undefined ? { seats } : {}), standing, sharedWindows: windowsAt, jobs };
+  const core: TurnCore = { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, sessions: new Sessions(), book, jobs, external, fields, ...(seats !== undefined ? { seats } : {}), standing };
   // A talk with an agent keeps its thread in a database of its own, so there is one only where the host gives each root session a place for one.
-  const talks = seats !== undefined ? new Talks({ core: { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, book, jobs, external, fields, seats }, seats, starting: (user) => layer.turnStarting(user) }) : undefined;
+  const talks = seats !== undefined ? new Talks({ core: { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, book, jobs, external, fields, seats, standing, sharedWindows: windowsAt }, seats, starting: (user) => layer.turnStarting(user) }) : undefined;
   const turns = new Map<string, Turn>();
+  // The owner's hand on the chat's standing sessions and its shared windows: those of its turn at work, else those at its head.
+  hub.connect({
+    standing,
+    windows: async (user, chat) => {
+      for (const turn of turns.values()) if (turn.scope.user === user && turn.scope.chat === chat && turn.windows !== undefined) return turn.windows;
+      const at = await head(user, chat);
+      const scope: Scope = { user, chat, session: at.session, ...(at.turn !== undefined ? { turn: at.turn } : {}) };
+      return windowsAt(scope, new RunTrace(hub.tee(env.trace, scope), scope, ids(), env.clock), () => undefined);
+    },
+    life: async (user, chat, window) => {
+      const at = await head(user, chat);
+      return (await readWindow({ user, chat, session: at.session, ...(at.turn !== undefined ? { turn: at.turn } : {}) }, window))?.life;
+    },
+  });
   const answering = new Set<Promise<unknown>>();
   // A change of a session made on the host's word, outside any agent's work, is a run of its own,
   // numbered 1, with no agent (S-1), told to the host's trace and the chat's live view as it happens.
@@ -173,6 +246,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
         return { status: "failed", released: false, error, usage: { calls: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, reply: "" };
       }
       const turn = new Turn(core, req, sink);
+      heads.set(chatKey(req.scope.user, req.scope.chat), { session: req.scope.session, turn: req.scope.turn });
       const key = turnKey(req.scope);
       turns.set(key, turn);
       // The connections are read again first, so a hand edit made since holds from this turn's first
@@ -213,6 +287,9 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     async turnLeft(scope) {
       turns.get(turnKey(scope))?.stop();
       await jobs.turnLeft(scope);
+      // What the turn's words woke stops; its words stay, off every line without it.
+      await standing.turnLeft(scope);
+      if (heads.get(chatKey(scope.user, scope.chat))?.turn === scope.turn) heads.delete(chatKey(scope.user, scope.chat));
       // The session file keeps the turn's entries, and marks it off the path: a session it closed is open again (§11), and that is told.
       const turn = scope.turn;
       if (turn === undefined) return;
@@ -257,6 +334,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       listing,
       closed: sessionClosed,
       ...(seats !== undefined ? { copyStore: (owner: { user: string; chat?: string; session: string }, to: string) => seats.copy(owner, to) } : {}),
+      standing,
       log: env.log,
       told,
       // His session-close hooks: a run of the host's word of its own, as `told`'s, with no agent.
@@ -292,8 +370,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     },
 
     live: hub,
-    // No shared window is kept yet: none is there to read.
-    windows: { read: async () => undefined },
+    windows: { read: readWindow },
     usage,
     jobs,
 
@@ -401,6 +478,8 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     async close() {
       // Every turn and every talk's run is stopped where it stands, never waited for to its answer.
       for (const turn of turns.values()) turn.stop();
+      // And every run of the owner's words to a standing session.
+      owners.abort();
       await Promise.allSettled([...answering, jobs.close(), talks?.close()]);
       // What the turns and jobs rendered is still on its way to the store: a closed harness writes nothing more.
       await fields.settled();

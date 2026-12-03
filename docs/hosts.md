@@ -8,9 +8,9 @@ beside this page.
 
 A host imports only `rp-harness` (`createHarness` and the contract's types), `rp-harness/contract`,
 `rp-harness/helpers` (the settings list and its check, the owner-only list, `placeOf`, `runPattern`,
-`renderTemplate`, `templateOf`, `SHIPPED_GUIDANCE`, `keptLoreFile`, and the rule of a definition's
-own wording: `ownName`, `wordingOf`, `mergedLineSet`), `rp-harness/hosts/folder`,
-`rp-harness/testing/rig` and `rp-harness/testing/kit`.
+`renderTemplate`, `templateOf`, `SHIPPED_GUIDANCE`, `keptLoreFile`, `firstOff` and `FIRST_MARK`, and
+the rule of a definition's own wording: `ownName`, `wordingOf`, `mergedLineSet`),
+`rp-harness/hosts/folder`, `rp-harness/testing/rig` and `rp-harness/testing/kit`.
 
 A host that reads guidance parts of its own (the answers of its tools, the layouts of its views) for
 an agent words them as RPH words the agent's own ([files.md](files.md), a definition's own
@@ -21,6 +21,10 @@ worded by the general file, by its own whole (a template, or a part of lines wit
 of lines), or by its own lines over the general ones, which `mergedLineSet` gives: each line its own
 file has, each other the general file's, the general lines first in their order. A line is filled
 with its own file's header.
+
+A host that lists what a definition is given (`given:`) names an item written `first:<item>`, given
+on a standing session's first stretch alone, by `firstOff(item)`, the item without `FIRST_MARK`, as
+RPH finds it; never by a rule of its own.
 
 ## The contract and how it changes
 

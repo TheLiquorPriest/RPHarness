@@ -101,12 +101,12 @@ const NAMED = /^[\w-]+$/;
 const WINDOW = /^(?:call:.+|work:.+\.\..+|briefing:.+|given:.+|carry)$/;
 /** A shared window by its name, or one part of it (`window`). */
 const SHARED = /^window:([^/]+)(?:\/(.+))?$/;
-/** The mark of an item given on a standing session's first stretch alone. */
-const FIRST = "first:";
+/** The mark of an item given on a standing session's first stretch alone (`given: [first:<item>]`). */
+export const FIRST_MARK = "first:";
 
 /** An item's name as it is found: without its `first:` mark, where it has one. */
 export function firstOff(ref: string): string {
-  return ref.startsWith(FIRST) ? ref.slice(FIRST.length) : ref;
+  return ref.startsWith(FIRST_MARK) ? ref.slice(FIRST_MARK.length) : ref;
 }
 
 function kindOf(ref: string): Kind {
@@ -160,7 +160,7 @@ export async function attach(deps: AttachDeps, reader: AgentRef, wanted: readonl
   // An item marked `first:` is given where the moment is no stretch or a session's first, and left out of a later stretch, counted neither as given nor as missing.
   const later = deps.moment.stretch !== undefined && !deps.moment.stretch.first;
   const list = wanted.filter((item) => {
-    if (later && item.ref.startsWith(FIRST)) return false;
+    if (later && item.ref.startsWith(FIRST_MARK)) return false;
     if (seen.has(item.ref)) return false;
     seen.add(item.ref);
     return true;

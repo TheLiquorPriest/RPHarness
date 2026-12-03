@@ -39,6 +39,9 @@
 //   goes by (`<definition>/<name>`), whether its agents are worded by the general file, its own
 //   whole, or its own lines over the general ones, and that merge, so a host's own reader of its
 //   texts gives a definition's agents what RPH would.
+// - `firstOff` and `FIRST_MARK`: the mark of a definition's `given:` item given on a standing
+//   session's first stretch alone (`first:<item>`), and the item's name without it, so a host that
+//   lists what a definition is given names each item as RPH finds it.
 
 export { mergedConfig, SETTINGS } from "./harness/settings";
 export { checkSettingValue } from "./harness/settings/check";
@@ -52,3 +55,4 @@ export { renderTemplate, templateOf, type TemplateRender } from "./files/templat
 export { SHIPPED_GUIDANCE } from "./harness/shipped";
 export { keptLoreFile } from "./sessions/cache";
 export { mergedLineSet, ownName, wordingOf, type LinesOf, type Wording, type WordedPart } from "./files/worded";
+export { FIRST_MARK, firstOff } from "./agents/attachments";

@@ -2,9 +2,10 @@
 // map with no names, each part with its size in tokens, and the text of any part by name. Its words
 // are lines of a file.
 import { expect, test } from "bun:test";
-import type { JsonValue } from "../../src/contract";
+import type { JsonValue, LoreEntry } from "../../src/contract";
 import { TurnPrompt } from "../../src/prompt/prompt";
 import { promptTool } from "../../src/prompt/tools";
+import { laid, promptWords } from "../../src/prompt/words";
 import { tokensOf } from "../../src/tools/pull";
 import { A_TEXT, B_TEXT, type BuiltPrompt, ctxOf, ENTRIES, memoryHost, presetA, presetB, SCOPE, shippedParts, shippedTool, SIZES } from "./support";
 
@@ -70,4 +71,22 @@ test("with no prompt in view, the tool says so", async () => {
   const tool = promptTool({ prompt: async () => undefined, guidance: shippedParts(), texts: new Map(), env: host.env, reading: { sizes: SIZES } });
   const result = await tool.run({}, ctxOf());
   expect(result).toEqual({ content: [{ type: "text", text: "There is no prompt to read: this work is not for a reply." }], error: true });
+});
+
+test("the people an entry is known only to are named once in its head and in its line, with three of them, and the sentence is not said where it is known to none", async () => {
+  const words = await promptWords(shippedParts());
+  const entry = (names: string[] | undefined): LoreEntry => ({ id: "e-9", source: "River Book", title: "The Toll", keys: ["toll"], text: "[The Toll] Two coppers a head.", ...(names !== undefined ? { knowing: { by: "characters" as const, names } } : {}) });
+  const known = "Known only to Wren, Tam, Bram.";
+  const times = (said: string): number => said.split("Known only to").length - 1;
+
+  const head = laid([{ type: "entry", entry: entry(["Wren", "Tam", "Bram"]) }], words);
+  expect(head).toBe(`[e-9] The Toll (River Book). ${known}\n[The Toll] Two coppers a head.`);
+  const line = laid([{ type: "entry", entry: entry(["Wren", "Tam", "Bram"]), letGo: { tokens: 12 } }], words);
+  expect(line).toBe(`[e-9] The Toll (River Book), 12 tokens, let go by the lead. ${known} lore_read {"ids": ["e-9"]} reads it whole.`);
+  expect([times(head), times(line)]).toEqual([1, 1]);
+
+  for (const none of [entry(undefined), entry([])]) {
+    expect(laid([{ type: "entry", entry: none }], words)).not.toContain("Known only to");
+    expect(laid([{ type: "entry", entry: none, letGo: { tokens: 12 } }], words)).not.toContain("Known only to");
+  }
 });

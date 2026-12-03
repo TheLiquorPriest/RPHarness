@@ -93,7 +93,7 @@ export function laid(items: readonly Item[], words: Words): string {
           id: entry.id,
           title: entry.title,
           source: entry.source,
-          ...(knowing?.by === "characters" ? { known_by: knowing.names } : {}),
+          ...(knowing?.by === "characters" ? { known_by: knowing.names.join(", ") } : {}),
           ...(knowing?.by === "gate" ? { gate: { name: knowing.gate, ...(knowing.open ? { open: true } : {}) } } : {}),
         };
         // An entry the lead let go is its line, with its size, the call that reads it whole and the lead's note on it; a file with no such line gives it whole.

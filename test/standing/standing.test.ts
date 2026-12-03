@@ -76,7 +76,7 @@ type Script = (made: { input: string; key: string; handle: string; steered: stri
 
 type Rig = ReturnType<typeof rig>;
 
-function rig(options: { line?: boolean; sources?: Record<string, string> } = {}) {
+function rig(options: { line?: boolean; sources?: Record<string, string>; forgets?: { reached(): void; go: Promise<void> } } = {}) {
   const records = new Map<string, FakeRecord>();
   const events: TraceRecord[] = [];
   const host: TraceEvent[][] = [];
@@ -163,7 +163,11 @@ function rig(options: { line?: boolean; sources?: Record<string, string> } = {})
       return record;
     },
     readOnly: false,
-    forget: async (_s, key) => records.delete(key),
+    forget: async (_s, key) => {
+      options.forgets?.reached();
+      await options.forgets?.go;
+      return records.delete(key);
+    },
   };
   const standing = new Standing({
     chat: {
@@ -267,6 +271,27 @@ describe("a standing session's life", () => {
     await words(r, "character:c-12", "a note", { cause, wake: false });
     expect(r.ancestry.get("gm")).toEqual(["a"]);
     expect(r.ancestry.get("character:c-12")).toEqual(["a", "root"]);
+  });
+
+  test("words to a key during its forget open it anew once the forget is done: it is known and listed again, and the owner may pause it", async () => {
+    const reached = deferred<void>();
+    const go = deferred<void>();
+    const r = rig({ forgets: { reached: () => reached.resolve(), go: go.promise } });
+    expect(await words(r, "gm", "an old note", { cause: r.standing.cause(r.causeRun("run1", "t1")), wake: false })).toMatchObject({ became: "inbox" });
+    await settle();
+    const forgetting = r.standing.forget(USER, CHAT, "gm");
+    await reached.promise;
+    // Its record is being removed: these words wait for the forget, and begin the key afresh.
+    const said = words(r, "gm", "a new note", { cause: r.standing.cause(r.causeRun("run2", "t1")), wake: false });
+    await settle();
+    go.resolve();
+    expect(await forgetting).toEqual({ forgot: true, letGo: { words: 0, payloads: 1 } });
+    expect(await said).toMatchObject({ became: "inbox" });
+    await settle();
+    expect(r.records.get("gm")!.items.map((item) => item.text)).toEqual(["a new note"]);
+    expect((await r.standing.views(USER, CHAT)).map((view) => [view.key, view.waiting.payloads])).toEqual([["gm", 1]]);
+    expect(r.values.get("standing/c1/keys")).toEqual({ gm: { definition: "gm" } });
+    expect(r.standing.pause(USER, CHAT, "gm")).toBe(true);
   });
   test("waking words begin a stretch; a payload waits for the next, which takes both", async () => {
     const r = rig();

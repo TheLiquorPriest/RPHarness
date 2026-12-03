@@ -1355,6 +1355,13 @@ export class Standing implements StandingApi {
       state.known.delete(key);
       state.named.delete(key);
       this.#d.holds.letGoSession(user, chat, key);
+      // Words that reached the key during the forget open it anew, as its first record, once the forget is done: it is known and listed again.
+      const anew = state.sessions.get(key);
+      if (anew !== undefined) {
+        state.known.add(key);
+        if (anew.plays !== undefined) state.named.set(key, anew.plays);
+        await this.#remember(state, key, anew.definition, anew.plays?.id);
+      }
       for (const agents of this.#failed.values()) for (const [agent, failed] of agents) if (failed.user === user && failed.chat === chat && failed.key === key) agents.delete(agent);
       this.#pulse();
       return { forgot: true, letGo: { words, payloads: waiting.length - words } };

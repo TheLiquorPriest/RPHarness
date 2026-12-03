@@ -155,3 +155,28 @@ test("the workflows in force are named once in each answer that names them when 
   for (const id of ["w-1", "w-2", "w-3"]) expect(answerTo(none, id).text).not.toContain("The workflows in force");
   expect(answerTo(none, "w-3").text.split("No workflow is in force.")).toHaveLength(2);
 });
+
+test("the skills a phase gives, and those of it that stand before the lead already, are named once each in the lines that say so, with three of them, and not at all for a phase that names none", async () => {
+  const skill = (name: string) => `---\nname: ${name}\ndescription: Fixture - ${name}.\n---\nFixture body of ${name}.\n`;
+  const ROUND = "---\nwhen: the harbour is walked at dusk\nphases:\n  survey: { line: Survey the harbour., skills: [fixture-tides, fixture-moons, fixture-winds] }\n  recheck: { line: Survey it again., skills: [fixture-tides, fixture-moons, fixture-winds] }\n  rest: Rest.\n---\nFixture harbour round: walk the quay.\n";
+  const s = (open = await stage({
+    files: { ...FILES, ".skills/fixture-moons/SKILL.md": skill("fixture-moons"), ".skills/fixture-winds/SKILL.md": skill("fixture-winds"), ".workflows/harbour-round.md": ROUND },
+    answers: [
+      { pieces: [{ call: "workflow", args: { name: "harbour-round" }, id: "w-1" }] },
+      { pieces: [{ call: "workflow", args: { phase: "survey" }, id: "w-2" }] },
+      { pieces: [{ call: "workflow", args: { phase: "recheck" }, id: "w-3" }] },
+      { pieces: [{ call: "workflow", args: { phase: "rest" }, id: "w-4" }] },
+      RELEASE,
+    ],
+  }));
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  const three = "fixture-tides, fixture-moons, fixture-winds";
+  const lines = (id: string): string[] => answerTo(s, id).text.split("\n");
+
+  expect(lines("w-1").filter((line) => line.startsWith("- "))).toEqual([`- survey: Survey the harbour. (it gives you the skills ${three} whole)`, `- recheck: Survey it again. (it gives you the skills ${three} whole)`, "- rest: Rest."]);
+  expect(lines("w-2")).toContain(`You are in the phase survey of the workflow harbour-round: Survey the harbour. It gives you the skills ${three} whole; they follow.`);
+  expect(lines("w-3")).toContain(`You are in the phase recheck of the workflow harbour-round: Survey it again. The skills ${three} are already before you.`);
+  expect(lines("w-4")).toContain("You are in the phase rest of the workflow harbour-round: Rest.");
+  for (const id of ["w-3", "w-4"]) expect(answerTo(s, id).text).not.toContain("It gives you the skills");
+  expect(answerTo(s, "w-4").text).not.toContain("are already before you");
+});

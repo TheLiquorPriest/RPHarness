@@ -419,7 +419,21 @@ export interface SessionsApi {
   standing(user: string, chat: string): Promise<StandingView[]>;
   /** The stretches recorded under `turn`, session by session: who lived that turn. */
   stretches(user: string, chat: string, turn: string): Promise<StretchView[]>;
+  /**
+   * Removes one standing session of the chat at his press: its seat is let go and what this process
+   * holds of it, its key leaves the chat's standing keys, and its record is removed (the folder
+   * `DurablePort.file` places its database in, `sessions/st-<key>/`), so nothing makes it again: its
+   * next words begin a first stretch with nothing held, and a branch's source is not copied for it
+   * again. The words waiting in its inbox, which nobody waits on, go with it, counted in `letGo` (as
+   * `StandingView.waiting` counts them, on every line). Refused, with nothing changed, while it is at
+   * work, waited on or being given words (`at-work`), where the chat has no session of that key
+   * (`none`), or where the host's `durable` port only reads (`read-only`). Owner's presses only.
+   */
+  forget(user: string, chat: string, key: string): Promise<ForgetAnswer>;
 }
+
+/** What `SessionsApi.forget` did: the session is gone, with how many waiting words and payloads went with it; or why it was not. */
+export type ForgetAnswer = { forgot: true; letGo: { words: number; payloads: number } } | { forgot: false; why: "at-work" | "none" | "read-only" };
 
 /** What `SessionsApi.copyStore` did: the copy's size in bytes, or that the session has no store. */
 export type StoreCopy = { copied: true; bytes: number } | { copied: false; reason: "none" };

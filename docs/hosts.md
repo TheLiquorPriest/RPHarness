@@ -255,6 +255,16 @@ What the harness gives for them:
   caused it (a turn, a job, the owner's words), carries its cause whole in `error` (`StretchView.error`,
   `StandingView.last.error`), as its record keeps it: the words a page shows for why it failed.
   `sessions.list` shows each with `kind: "standing"` and its `key`.
+- `harness.sessions.forget(user, chat, key)`, the owner's press alone (`OWNER_ONLY`; a Storage page's
+  "forget this session"): it lets go of the session's seat, drops its key from the chat's standing
+  keys and removes its record, the folder your `durable.file` places its database in (keep nothing
+  else there), so that its next words begin a first stretch with nothing held, and a branch's source
+  is not copied for it again (a mark under `standing/<chat>/` in the `store` port says so). The words
+  and payloads waiting in its inbox, on every line, go with it, and the answer counts them (`{forgot:
+  true, letGo: {words, payloads}}`); `StandingView.waiting` counts those on the chat's line at its
+  head, for a page to say before he presses. It is refused, with nothing changed, while the session is at work, waited on or being
+  given words (`{forgot: false, why: "at-work"}`), where the chat has no session of that key
+  (`"none"`), or where your `durable` port only reads (`"read-only"`).
 - `JobView.key`: the session a job's agent ran as, where its definition stands; such a job is that
   session's stretch, its report the stretch's last words.
 - `RunView.sessions`: the sessions whose stretches count to a run, at work now (`SessionAtWork`: the
@@ -331,9 +341,10 @@ either the name or your id to reach it.
 - `standing`: a lead's words wake a session's stretch and its last words answer the wait, its
   database where your `durable` port places it; the owner's payload waits without waking, words that
   wake begin a stretch run, urgent words go before it at its next request; a restart finds the
-  session, its inbox and its work, and a `delegate` to its definition goes on from it; a swipe takes
-  back what the session lived and what was said under the swiped turn, and the turn shown again
-  brings them back; a chat made new has no source.
+  session, its inbox and its work, and a `delegate` to its definition goes on from it; the owner
+  forgets a session at rest, its database gone from your place, and its next words begin it afresh;
+  a swipe takes back what the session lived and what was said under the swiped turn, and the turn
+  shown again brings them back; a chat made new has no source.
 - `say`: `@<definition>:<name>` and `@<definition>:<your id>` reach one session, `played` told the
   definition; words into a window wake its writer and never its reader, who sees them when it opens
   the window; an answer comes back through `listen`; `speaks:` narrows whom an agent speaks to; an

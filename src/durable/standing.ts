@@ -11,7 +11,7 @@
 // (`rph.stretch-window`, the `KeptWindow` whole, as JSON, whatever fields it holds). Every write is
 // one commit, so a kill in the middle of one leaves the record as it stood before it or after it.
 // Nothing is deleted or rewritten but a stretch's record as it ends, and as it is handed its items,
-// and an item a stretch gave back.
+// and an item a stretch gave back; the whole record goes only at the owner's press (`forget`).
 //
 // A stretch that ends, for any reason, before its input is in its work (a stop, a close, a failure,
 // a kill, settled at the next open) gives back every item it took: each is untaken again and waits
@@ -203,6 +203,26 @@ export class StandingRecords implements SessionRecords {
     // Its database made where there is none, and a stretch an earlier process left at work settled.
     await record.ready();
     return record;
+  }
+
+  get readOnly(): boolean {
+    return this.#port.readOnly === true;
+  }
+
+  /** Removes a key's record whole: its seat closed where nothing holds it, then the folder its database is placed in. False, with nothing removed, where something still holds its seat. */
+  async forget(scope: Scope, key: SessionKey): Promise<boolean> {
+    const owner = this.#owner(scope.user, scope.chat, key);
+    const file = await this.#port.file(owner);
+    for (;;) {
+      const copying = COPYING.get(file);
+      if (copying === undefined) break;
+      await copying;
+    }
+    await this.#seats.letGo(owner);
+    if (this.#seats.live(owner)) return false;
+    await rm(dirname(file), { recursive: true, force: true });
+    this.#log.info("A standing session's record was removed at the owner's press.", { user: scope.user, key });
+    return true;
   }
 
   /**

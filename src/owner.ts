@@ -22,7 +22,7 @@ const MEMBERS = {
   live: ["pause", "letGo", "say", "tell", "pauseSession", "letGoSession", "stopSession", "pauseLane", "letGoLane", "stopLane", "answer", "retry", "runOn"],
   definitions: ["apply"],
   jobs: ["start", "cancel", "setSwitches", "hold", "letGo", "again", "carryOn", "resume", "answer", "tagCheck"],
-  sessions: ["compact", "reopen", "uncompact"],
+  sessions: ["compact", "reopen", "uncompact", "forget"],
   models: ["save", "setToolSecret"],
   rules: ["switch"],
 } as const satisfies { live: readonly (keyof LiveApi)[]; definitions: readonly (keyof DefinitionsApi)[]; jobs: readonly (keyof JobsApi)[]; sessions: readonly (keyof SessionsApi)[]; models: readonly (keyof ModelsApi)[]; rules: readonly (keyof RulesApi)[] };

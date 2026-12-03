@@ -5,7 +5,7 @@
 // life of a session (`Standing`), the team that makes a stretch's agent and the harness that puts them
 // together meet here.
 
-import type { AgentRef, PromptMessage, RunScope, Sampling, Scope, SentItem, SessionAtWork, StandingView, StretchStatus, StretchView, Usage } from "../contract/index";
+import type { AgentRef, ForgetAnswer, PromptMessage, RunScope, Sampling, Scope, SentItem, SessionAtWork, StandingView, StretchStatus, StretchView, Usage } from "../contract/index";
 import type { RoleMark } from "../harness/prompt";
 import type { Placed } from "../harness/window";
 import type { Budget } from "../loop/budget";
@@ -137,6 +137,10 @@ export interface SessionRecords {
   exists(scope: Scope, key: SessionKey): Promise<boolean>;
   /** Opens a key's record, its database made at the first; where the chat has none and an ancestor chat (`ancestors`, nearest first) has one, that one is copied first. */
   open(scope: Scope, key: SessionKey, ancestors: () => Promise<string[]>): Promise<SessionRecord>;
+  /** Whether every record is opened to read alone (the host's `durable` port only reads): none can be removed. */
+  readonly readOnly: boolean;
+  /** Removes a key's record whole, once its seat is let go: the folder its database is placed in. False, with nothing removed, where something of this process still holds its seat. */
+  forget(scope: Scope, key: SessionKey): Promise<boolean>;
 }
 
 /** Opens a stretch's own window, restored from what its start kept. */
@@ -280,6 +284,8 @@ export interface StandingApi {
   stopLane(user: string, chat: string, lane: string): boolean;
   /** The owner's press to go on after the stretch of agent `agent` counted to `run` failed for good: a new stretch of its session, counted to the run's cause. False where no such stretch failed, or the run is over. */
   again(run: string, agent: string): boolean;
+  /** Removes one standing session at the owner's press (`SessionsApi.forget`): refused while it is at work, waited on or being given words. */
+  forget(user: string, chat: string, key: SessionKey): Promise<ForgetAnswer>;
   /** Stops what the turn caused; its words stay, off every line without it. */
   turnLeft(scope: Scope): Promise<void>;
 }

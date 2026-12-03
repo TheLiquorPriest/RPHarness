@@ -157,6 +157,8 @@ function rig(options: { line?: boolean } = {}) {
       if (record === undefined) records.set(key, (record = new FakeRecord(key, scope.session)));
       return record;
     },
+    readOnly: false,
+    forget: async (_s, key) => records.delete(key),
   };
   const standing = new Standing({
     chat: options.line === true ? { line: async (scope, turns) => turns.map((turn) => (turn === "t2" && scope.turn === "t2b" ? null : turn === "t1" ? 0 : turn === scope.turn ? 1 : null)) } : {},
@@ -217,6 +219,35 @@ describe("a standing session's life", () => {
     await cause.settled();
     await settle();
     expect((await r.standing.views(USER, CHAT)).every((view) => view.live === undefined)).toBe(true);
+  });
+
+  test("the owner forgets a session at rest: its record and key go, the payloads that waited are counted, and its next words begin a first stretch; one at work is refused", async () => {
+    const r = rig();
+    const cause = r.standing.cause(r.causeRun("run1", "t1"));
+    const hold = deferred<string>();
+    r.scripts.set("gm", async () => await hold.promise);
+    expect(await r.standing.forget(USER, CHAT, "gm")).toEqual({ forgot: false, why: "none" });
+    await words(r, "gm", "go", { cause });
+    await settle();
+    expect(await r.standing.forget(USER, CHAT, "gm")).toEqual({ forgot: false, why: "at-work" });
+    hold.resolve("done");
+    await cause.settled();
+    expect(await words(r, "gm", "a note", { cause: r.standing.cause(r.causeRun("run2", "t1")), wake: false })).toMatchObject({ became: "inbox" });
+    await settle();
+    expect(r.records.get("gm")!.kept).toHaveLength(1);
+
+    expect(await r.standing.forget(USER, CHAT, "gm")).toEqual({ forgot: true, letGo: { words: 0, payloads: 1 } });
+    expect(r.records.has("gm")).toBe(false);
+    expect(r.values.get("standing/c1/keys")).toEqual({});
+    expect(r.values.get("standing/c1/forgotten")).toEqual(["gm"]);
+    expect(await r.standing.views(USER, CHAT)).toEqual([]);
+
+    r.scripts.delete("gm");
+    const again = r.standing.cause(r.causeRun("run3", "t1"));
+    expect(await words(r, "gm", "who are you?", { cause: again })).toMatchObject({ became: "woken" });
+    await again.settled();
+    expect(r.inputs.at(-1)).toMatchObject({ key: "gm", stretch: { first: true } });
+    expect(r.records.get("gm")!.items.map((item) => item.text)).toEqual(["who are you?"]);
   });
   test("waking words begin a stretch; a payload waits for the next, which takes both", async () => {
     const r = rig();

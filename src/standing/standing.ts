@@ -25,7 +25,7 @@
 // end recorded, and the close waits for everything begun here that no caller waits for (a session's
 // stretches, a run of the owner's words to its end, an answer given back, words kept): nothing of it
 // writes after the close.
-import type { AgentRef, CallFailureKind, ChatPort, JsonValue, Log, NamesPort, RunOutcome, Scope, SessionAtWork, StandingView, StorePort, StretchView, TraceEvent } from "../contract";
+import type { AgentRef, CallFailureKind, ChatPort, ForgetAnswer, JsonValue, Log, NamesPort, RunOutcome, Scope, SessionAtWork, StandingView, StorePort, StretchView, TraceEvent } from "../contract";
 import type { WindowLife } from "../windows/api";
 import { chatSegment, keySegment } from "../keys";
 import type { Guidance } from "../files/api";
@@ -247,6 +247,8 @@ interface ChatState {
   readonly met: Map<string, number>;
   /** Every session key this process has met in the chat (spoken to, or listed), and every turn's lead's key once its run worked here, held or not: what the owner may pause. */
   readonly known: Set<SessionKey>;
+  /** Keys being forgotten now (`forget`): a record asked for meanwhile opens once the forget is done, as the key's first. */
+  readonly forgetting: Map<SessionKey, Promise<void>>;
   places?: PlaceLine;
 }
 
@@ -1210,7 +1212,7 @@ export class Standing implements StandingApi {
     if (held !== undefined) return read(await held.record);
     const records = this.#d.records!;
     const scope: Scope = { user: state.user, chat: state.chat, session: records.sessionOf(key) };
-    const record = await records.open(scope, key, () => this.#ancestors(scope));
+    const record = await records.open(scope, key, () => this.#ancestors(scope, key));
     try {
       return await read(record);
     } finally {
@@ -1317,6 +1319,51 @@ export class Standing implements StandingApi {
     return stopped;
   }
 
+  async forget(user: string, chat: string, key: SessionKey): Promise<ForgetAnswer> {
+    const records = this.#d.records;
+    if (records === undefined) return { forgot: false, why: "none" };
+    if (records.readOnly) return { forgot: false, why: "read-only" };
+    const state = this.#chat(user, chat);
+    const atWork = (): boolean => {
+      const held = state.sessions.get(key);
+      return state.forgetting.has(key) || state.leads.has(key) || (held !== undefined && this.#busy(state, held));
+    };
+    if (atWork()) return { forgot: false, why: "at-work" };
+    const scope: Scope = { user, chat, session: records.sessionOf(key) };
+    if ((await this.#keys(user, chat))[key] === undefined && !(await records.exists(scope, key))) return { forgot: false, why: "none" };
+    if (atWork()) return { forgot: false, why: "at-work" };
+    const { promise, resolve } = Promise.withResolvers<void>();
+    state.forgetting.set(key, promise);
+    try {
+      // What waits in its inbox on any line goes with it: nobody waits on it, or it would be at work. A key listed with no record holds none.
+      const waiting = (await records.exists(scope, key)) ? await this.#read(state, key, (record) => record.waiting(async (turns) => turns.map(() => 0))) : [];
+      const words = waiting.filter((item) => item.wake).length;
+      // Words that reached it while it was read begin with it as it stands: it is at work again.
+      const held = state.sessions.get(key);
+      if (held !== undefined && this.#busy(state, held)) return { forgot: false, why: "at-work" };
+      if (held !== undefined) {
+        state.sessions.delete(key);
+        await (await held.record).letGo();
+      }
+      // Marked before the record goes, so a branch's source is never copied for the key again.
+      await this.#d.store.update({ user }, chatForgotten(chat), (current) => [...new Set([...namesOf(current), key])]);
+      if (!(await records.forget(scope, key))) return { forgot: false, why: "at-work" };
+      await this.#d.store.update({ user }, chatKeys(chat), (current) => {
+        const { [key]: _gone, ...kept } = keysOf(current);
+        return kept as unknown as JsonValue;
+      });
+      state.known.delete(key);
+      state.named.delete(key);
+      this.#d.holds.letGoSession(user, chat, key);
+      for (const agents of this.#failed.values()) for (const [agent, failed] of agents) if (failed.user === user && failed.chat === chat && failed.key === key) agents.delete(agent);
+      this.#pulse();
+      return { forgot: true, letGo: { words, payloads: waiting.length - words } };
+    } finally {
+      state.forgetting.delete(key);
+      resolve();
+    }
+  }
+
   async turnLeft(scope: Scope): Promise<void> {
     const turn = scope.turn;
     if (turn === undefined) return;
@@ -1345,7 +1392,7 @@ export class Standing implements StandingApi {
     const key = chatKey(user, chat);
     let state = this.#chats.get(key);
     if (state === undefined) {
-      state = { user, chat, sessions: new Map(), leads: new Map(), helpers: new Map(), waiters: new Set(), windows: new Map(), named: new Map(), untold: new Map(), met: new Map(), known: new Set() };
+      state = { user, chat, sessions: new Map(), leads: new Map(), helpers: new Map(), waiters: new Set(), windows: new Map(), named: new Map(), untold: new Map(), met: new Map(), known: new Set(), forgetting: new Map() };
       this.#chats.set(key, state);
     }
     return state;
@@ -1361,7 +1408,9 @@ export class Standing implements StandingApi {
     const sessionId = records.sessionOf(key);
     const scope: Scope = { user: chat.user, chat: chat.chat, session: sessionId };
     const record = (async () => {
-      const opened = await records.open(scope, key, () => this.#ancestors(scope));
+      // A key being forgotten opens once the forget is done, as the key's first record.
+      await chat.forgetting.get(key);
+      const opened = await records.open(scope, key, () => this.#ancestors(scope, key));
       await opened.settle();
       return opened;
     })();
@@ -1379,11 +1428,11 @@ export class Standing implements StandingApi {
     return session;
   }
 
-  /** The chats this one was branched from, nearest first. */
-  async #ancestors(scope: Scope): Promise<string[]> {
+  /** The chats this one was branched from, nearest first; none for a key the owner forgot here, whose source is never copied again. */
+  async #ancestors(scope: Scope, key: SessionKey): Promise<string[]> {
     const out: string[] = [];
     const source = this.#d.chat.source;
-    if (source === undefined) return out;
+    if (source === undefined || namesOf(await this.#d.store.get({ user: scope.user }, chatForgotten(scope.chat))).includes(key)) return out;
     for (let at = scope.chat; ; ) {
       const from = await source.call(this.#d.chat, { ...scope, chat: at });
       if (from === undefined || from.chat === scope.chat || out.includes(from.chat)) return out;
@@ -1490,6 +1539,15 @@ function chatKey(user: string, chat: string): string {
 /** The store key of a chat's standing keys: the chat's id and a session's key are written as key segments (`src/keys.ts`), whatever they hold. */
 function chatKeys(chat: string): string {
   return `standing/${chatSegment(chat)}/keys`;
+}
+
+/** The store key of the keys the owner forgot in a chat (`forget`): none of them is copied from a branch's source again. */
+function chatForgotten(chat: string): string {
+  return `standing/${chatSegment(chat)}/forgotten`;
+}
+
+function namesOf(value: JsonValue | undefined): string[] {
+  return Array.isArray(value) ? value.filter((one): one is string => typeof one === "string") : [];
 }
 
 function leadInbox(chat: string, key: SessionKey): string {

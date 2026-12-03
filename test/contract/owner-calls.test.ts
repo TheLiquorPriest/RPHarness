@@ -64,6 +64,8 @@ test("no RPH source but the folder host's command line and the kit's play parts 
   expect(OWNER_ONLY.length).toBeGreaterThan(0);
   // "Apply now" is the owner's press too: no source of RPH calls it (the harness's `index.ts` only defines it).
   expect(OWNER_ONLY).toContain("definitions.apply");
+  // His hand on a lane, his answer to an ask, a failed call tried again and what an agent runs on are his presses too.
+  for (const member of ["pauseLane", "letGoLane", "stopLane", "answer", "retry", "runOn"]) expect(OWNER_ONLY).toContain(`live.${member}`);
   for (const entry of OWNER_ONLY) {
     const [api = "", name = ""] = (entry.split(" ")[0] ?? "").split(".");
     expect({ entry, member: typeof harness[api]?.[name] }).toEqual({ entry, member: "function" });

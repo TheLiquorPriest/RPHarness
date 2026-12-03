@@ -247,3 +247,24 @@ test("a turn stopped leaves its draft in the turn's folder; the turn gone on wit
   expect(texts(made.messages).at(-1)).toBe("## What you have written of this reply so far\n\n### arrival\n\nWren reaches the quay.\n\n## The part turn\n\nFixture brief: the boat is gone.");
   expect(s.trace.of("released").at(-1)?.event.release.parts).toEqual(["arrival", "turn"]);
 });
+
+test("reply_edit on a part not in the draft names the draft's parts once, however many, and says it has none where it has none", async () => {
+  const s = (open = await stage({
+    files: FILES,
+    answers: [
+      call("reply_edit", "e0", { part: "harbour", text: "x" }),
+      call("write_reply", "w1", { part: "arrival", brief: "Fixture brief: the quay." }),
+      says("Wren reaches the quay."),
+      call("write_reply", "w2", { part: "turn", brief: "Fixture brief: the boat." }),
+      says("The boat is gone."),
+      call("write_reply", "w3", { part: "close", brief: "Fixture brief: the night." }),
+      says("Night falls."),
+      call("reply_edit", "e1", { part: "harbour", text: "x" }),
+      call("reply_release", "r1"),
+      says("Done."),
+    ],
+  }));
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  expect(answerTo(s, "e0")).toBe("There is no part harbour in this turn's reply draft; it has none yet.");
+  expect(answerTo(s, "e1")).toBe("There is no part harbour in this turn's reply draft; its parts are arrival, turn, close.");
+});

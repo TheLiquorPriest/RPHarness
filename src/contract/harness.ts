@@ -419,7 +419,23 @@ export interface SessionsApi {
   standing(user: string, chat: string): Promise<StandingView[]>;
   /** The stretches recorded under `turn`, session by session: who lived that turn. */
   stretches(user: string, chat: string, turn: string): Promise<StretchView[]>;
+  /**
+   * Removes one standing session of the chat at the owner's press: its seat is let go and what this
+   * process holds of it, its key leaves the chat's standing keys, and its record is removed: the
+   * database file `DurablePort.file` names and the `-wal` and `-shm` beside it, nothing else and never
+   * a folder. Its next words begin a first stretch with nothing held, and a branch's source is not
+   * copied for it again. What else the host keeps beside the database (its stretches' turn folders)
+   * is the host's to remove by its own press; the shared windows its stretches made are not the
+   * session's, and stay. The words waiting in its inbox, which nobody waits on, go with it, counted
+   * in `letGo` (as `StandingView.waiting` counts them, on every line). Refused, with nothing changed,
+   * while it is at work, waited on or being given words (`at-work`), where the chat has no session of
+   * that key (`none`), or where the host's `durable` port only reads (`read-only`). Owner's presses only.
+   */
+  forget(user: string, chat: string, key: string): Promise<ForgetAnswer>;
 }
+
+/** What `SessionsApi.forget` did: the session is gone, with how many waiting words and payloads went with it; or why it was not. */
+export type ForgetAnswer = { forgot: true; letGo: { words: number; payloads: number } } | { forgot: false; why: "at-work" | "none" | "read-only" };
 
 /** What `SessionsApi.copyStore` did: the copy's size in bytes, or that the session has no store. */
 export type StoreCopy = { copied: true; bytes: number } | { copied: false; reason: "none" };
@@ -652,6 +668,26 @@ export interface PartsApi {
 
 // ---------------------------------------------------------------- the live view
 
+/** What a session runs on from its next request to the end of its run, as the owner changed it: each absent stays as it is. */
+export interface RunOnChange {
+  /** A connection's name or id; its own model unless `model` is given. */
+  connection?: string;
+  model?: string;
+  effort?: Effort;
+}
+
+/** Words an agent put before the player with `say` to `@player`, waiting on his answer. */
+export interface PlayerAsk {
+  /** The asking agent; its handle (`agent.id`) and `call` name the ask. */
+  agent: AgentRef;
+  /** The `say` call's id, as its `spoke` record carries it (`callId`). */
+  call: string;
+  text: string;
+  /** What it put before him with its words, as `say` attaches them. */
+  attach?: string[];
+  at: number;
+}
+
 /** A run going on now. */
 export interface RunView {
   run: string;
@@ -664,6 +700,8 @@ export interface RunView {
   held: boolean;
   /** The standing sessions whose stretches count to this run, at work now; empty where none. */
   sessions: SessionAtWork[];
+  /** The asks of its agents waiting on the player now; empty where none. */
+  asking: PlayerAsk[];
 }
 
 /** Which runs to follow: a user's, one chat's, or one run. */
@@ -694,7 +732,7 @@ export interface LiveApi {
   say(user: string, run: string, words: string): boolean;
   /**
    * The owner's words, as `say` puts words: `to` as `say` writes it (`@<key>`, `@<definition>:<words>`,
-   * or a shared window's name: those of the chat's turn at work, its scenes' and its own). To a
+   * or a shared window's name: those of the chat's turn at work, its scenes' and its own, and those of every run of the chat going, an off-screen job's among them). To a
    * session: into its inbox, waking it unless `wake` is false, before it at its next request where
    * `urgent` and it is at work; between turns they are recorded under the chat's newest turn, so a
    * swipe of that reply takes them back. Into a window: a line of its conversation, and to its owner
@@ -704,12 +742,32 @@ export interface LiveApi {
    * are stored. Owner's presses only.
    */
   tell(user: string, chat: string, to: string, words: string, options?: { wake?: boolean; urgent?: boolean }): Promise<"at-work" | "inbox" | "woken" | "window" | false>;
-  /** Holds one standing session: its agent waits before its next request, a stretch begun meanwhile before its first, each emitting `paused`, and the call-level `resumed` when let go. False where it was held already or there is no such session. Owner's presses only. */
+  /** Holds one standing session, or a turn's lead by its key (`author`): its agent waits before its next request, a stretch or a lead's run begun meanwhile before its first, each emitting `paused`, and the call-level `resumed` when let go. False where it was held already or there is no such session or lead. Owner's presses only. */
   pauseSession(user: string, chat: string, key: string): boolean;
-  /** Lets his hold of one standing session go; false where there was none. Owner's presses only. */
+  /** Lets his hold of one standing session or lead go; false where there was none. Owner's presses only. */
   letGoSession(user: string, chat: string, key: string): boolean;
   /** Stops the stretch of one session under way, and what it started; its inbox and its work so far stay. False where no stretch of it is at work. Owner's presses only. */
   stopSession(user: string, chat: string, key: string): boolean;
+  /** Holds every agent of the chat whose agentLane is `lane` before its next request, and a stretch begun meanwhile before its first, each emitting `paused`. False: he holds it already. Owner's presses only, or the agent he talks with, on his word (C-24). */
+  pauseLane(user: string, chat: string, lane: string): boolean;
+  /** Lets his pause of the lane go; an agent held by it alone goes on, with the call-level `resumed`. False where there was none. */
+  letGoLane(user: string, chat: string, lane: string): boolean;
+  /** Stops each standing session of the lane at work in the chat now, and what each started, as stopSession stops one. False where none is at work. */
+  stopLane(user: string, chat: string, lane: string): boolean;
+  /** His answer to the ask `call` of `agent` in `run` (`""`: go on, with no words of his). False: no such ask waits in a run of his. Owner's presses only, or the agent he talks with, on his word (C-24). */
+  answer(user: string, run: string, agent: string, call: string, text: string): boolean;
+  /**
+   * A failed call of `agent` in `run` tried again at his press: "now" where RPH waits to make it again (the wait ends now); "again" where
+   * the agent is a standing session whose stretch counted to the run ended failed and the run goes on (a new stretch of it, counted to
+   * the run, from where its window stood); null where neither holds. Owner's presses only, or the agent he talks with, on his word (C-24).
+   */
+  retry(user: string, run: string, agent: string): Promise<"now" | "again" | null>;
+  /**
+   * What `agent` of `run` runs on from its next request to the run's end, its later stretches in the run included; it stands above
+   * every setting for that run. False: no such agent in a run of his going on, or no such connection of his, and nothing is kept.
+   * Owner's presses only, or the agent he talks with, on his word (C-24).
+   */
+  runOn(user: string, run: string, agent: string, on: RunOnChange): Promise<boolean>;
 }
 
 // ---------------------------------------------------------------- usage

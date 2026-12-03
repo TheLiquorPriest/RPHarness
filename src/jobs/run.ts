@@ -406,6 +406,8 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
         }
       : {}),
     ...(shared !== undefined ? { sharedWindows: shared } : {}),
+    // The player, whom `say` reaches as `@player`: an ask waits in the run's live view for his answer.
+    asks: { ask: (asked, signal) => core.hub.ask(ask.id, asked, signal) },
   };
   const team = new Team(teamDeps);
   // The team one stretch of a standing session stands in: made with the run's own means, its helpers in memory (the run's seat is no session of theirs), its window kept in its session's record.
@@ -496,6 +498,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
   if (ownerWords !== undefined) {
     // A run of the owner's words: the session's stretch, which the standing sessions begin, trace and end, is its work; it is over once that is settled.
     core.hub.started({ run: ask.id, scope, what: "stretch", agents: [], started: env.clock.now() });
+    if (shared !== undefined) core.hub.shared(ask.id, shared);
     core.usage.begin(ask.id);
     trace.watch((record) => core.usage.record(record));
     return {
@@ -581,6 +584,8 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     async run(signal, hearing) {
       const startedAt = env.clock.now();
       core.hub.started({ run: ask.id, scope, what: ask.talk !== undefined ? "talk" : "job", agents: [], started: startedAt });
+      // The owner's words reach its windows while it goes on (`LiveApi.tell`): an off-screen scene's among them.
+      if (shared !== undefined) core.hub.shared(ask.id, shared);
       core.usage.begin(ask.id);
       heard = hearing;
       // The job's own session file, held for the run: its lines are tried once more at the end, and the lines held past `sessions.maxUnwrittenMiB` while it cannot be written stop the run.
@@ -725,6 +730,12 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
         }
         // What was not handed over with the brief said to a session goes after its last words.
         if (unhanded.length > 0) ended = [...unhanded, ...ended];
+        // A talk's run ends in its trace as a turn's does, so a view of the runs going lets it go: with no reply where its answer ended, else as its agent's work ended.
+        if (ask.talk !== undefined) {
+          const reached = outcome.limit ?? hit;
+          const status = outcome.status === "done" || outcome.status === "asked" ? "no-reply" : outcome.status;
+          trace.event(ref, ask.parent, { kind: "run_ended", outcome: { status, released: false, ...(reached !== undefined ? { limit: reached } : {}), ...(status === "failed" ? { error: { code: outcome.failure === "model" ? "provider" : "failed", ...(outcome.error !== undefined && outcome.error !== "" ? { detail: outcome.error } : {}), ...(outcome.broke !== undefined ? { broke: outcome.broke } : {}) } } : {}), usage: { ...budget.used } } });
+        }
       } finally {
         // Its task in its database ends with it, before its seat is let go.
         await seated?.end();

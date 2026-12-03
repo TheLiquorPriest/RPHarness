@@ -54,7 +54,7 @@ the user and its session.
 | `models` (`ModelsPort`) | `loadConnections`, `saveConnections`, `loadSecrets`, `saveSecrets` | Storage for each user's connections document and secrets document, whole, never another user's. Keys are never in the connections, never in the file tree, a transcript or a page. |
 | `store` (`StorePort`) | `get`, `set`, `update`, `delete`, `list`, `jobs` | Small durable JSON per user under keys, and the job records (`jobs`: `get`, `set`, `list` a page at a time, `prune`). Every key RPH gives you holds the contract's rule (segments of letters, digits, `.`, `_` and `-`) whatever your ids are: an id of yours that is such a segment (not `.`, `..`, or one that starts with `x--`) is written as itself, and any other as `x--` and the hex of its UTF-8, so your chats' and sessions' ids need follow no rule. |
 | `trace` (`TracePort`) | `event`, `delta`, `flush` | Everything RPH does, as records in order; streamed text as deltas; `flush` waits for them to be written. Each agent's start says what its calls are for (`operation`: a lead's turn, a sub-agent, a piece of a task, the writer, a job, a compaction and the save before it, a judge, a tag check, a reader, a warm read), the purpose it was started for (`for`), each item it was handed with its size and who chose it (`sent`), its model's API (`api`), and, where the host gives the `durable` port, whether its work went on after RPH started again (`resumed`); each call's start, its request by part (`parts`, which add up to the whole request: the opening block, the tools, the frame, the chat's prompt by the host's own kinds, what the session carries, the briefing by the host's blocks, each item given by name, the brief, and the agent's own work: what it said and thought, its calls and their results by tool, rules' texts, reminders, a compaction's summary) and how long since the agent's last request ended (`sinceLast`); each call's end, what it asked of the provider's cache and whether it read nothing of a front the agent had sent before, and why (`cache`); a `window` record, what an agent did to its own window; a `reply_part` record, each part of the turn's reply draft written, written again or mended, by whom, under which call and in which file of the turn's folder (a release of the draft names its parts, `Release.parts`); and a `workflow` record, each workflow an agent chose with the `workflow` tool and each phase of it the agent marked as it entered it (`by: "chosen"`, a phase with the skills it gave whole), and each workflow the lead's briefing was handed for the turn's situations (`by: "situation"`, with those that hold it). A run that went on after RPH started again has a `resumed` record (`after: "restart"`) naming the agents whose work went on. A warm read of an agent's request comes as work of its own under the handle `<agent>-warm`, its parent that agent: a start with the operation `warm`, one call with what the read used, and its end; `warm_unmade` says once a session that an agent's requests cannot be read so. A host keeps every member as it keeps the rest; one that reads none of them works as before. |
-| `events` (`TurnEvents`) | `intent`, `attachments`, `consent`, `gapCheck`, `dropStaged`, `ruleFired`, `suggestion`, `released`, `ended`, `job` | What RPH tells the host as a turn runs: the lead's intent record, what a sub-agent is given (the host gives its own views' text; the moment names the purpose it was started for, marks a preview, whose list the host gives text for and keeps no record of, and, where the agent whose call named items plays a character, names that character in `handedBy`: the host then gives the call's names, those `from: "delegate"`, only where they are that character's own to hold), a consent grant, a gap check's results, an agent's writes to drop, a rule that fired, a suggestion to file, the reply released, the lead's run over, a job's change. |
+| `events` (`TurnEvents`) | `intent`, `attachments`, `consent`, `gapCheck`, `dropStaged`, `ruleFired`, `suggestion`, `released`, `ended`, `job` | What RPH tells the host as a turn runs: the lead's intent record, what a sub-agent is given (the host gives its own views' text; the moment names the purpose it was started for, marks a preview, whose list the host gives text for and keeps no record of, and, where the agent whose call named items plays a character, names that character in `handedBy`: the host then gives the call's names, those `from: "delegate"`, only where they are that character's own to hold), a consent grant, a gap check's results, an agent's writes to drop (where you check what is left again and that turns the outcome of another staged change, one an agent was told had applied and now does not or the reverse, answer each in your own words, `FlippedChange { text }`: the lead's answer to `agent_drop` carries a line for each; answer nothing and it says what it always did), a rule that fired, a suggestion to file, the reply released, the lead's run over, a job's change. |
 | `approvals` (`ApprovalsPort`, optional) | `permission`, `ask` | The user's Auto, Confirm or Never per lane, and his answer to a Confirm. Without it every lane is Auto. A Confirm holds every call of the same model message until it is answered. |
 | `switches` (`SwitchesPort`, optional) | `state` | Whether each thing that runs a command or calls out (a hook, a rule's command, a command or HTTP tool, an MCP server, a connection whose key was given for another place) is `on`, `off` or `waiting` for the user, asked by kind, name and exactly what it runs. Only the server's operator switches; a thing just written or changed waits. Without it, all are off. |
 | `durable` (`DurablePort`, optional) | `file` | The absolute path of each root session's database (a scene's session, a talk thread, a job started outside a turn), inside that session's own folder: `file({user, chat, session})`, the same every time it is asked. With it, RPH runs its agents on pi durable, each run stored as it goes and going on after RPH starts again; the database holds the session's conversation and everything owned beneath it, its sessions' lines included, so a prune of the session's folder takes it whole. A session an earlier build kept in its `.jsonl` file is read from that file until its next line, which carries the file into the database whole; the file is never written again, and stays as it was. `harness.sessions` reads both, and marks a session `live` while something works on its database, which a prune must leave. Without it, every agent runs in memory and every session is its file, as before. |
@@ -255,6 +255,19 @@ What the harness gives for them:
   caused it (a turn, a job, the owner's words), carries its cause whole in `error` (`StretchView.error`,
   `StandingView.last.error`), as its record keeps it: the words a page shows for why it failed.
   `sessions.list` shows each with `kind: "standing"` and its `key`.
+- `harness.sessions.forget(user, chat, key)`, the owner's press alone (`OWNER_ONLY`; a Storage page's
+  "forget this session"): it lets go of the session's seat, drops its key from the chat's standing
+  keys and removes its record, the database file your `durable.file` names and the `-wal` and `-shm`
+  beside it, nothing else and never a folder, so that its next words begin a first stretch with
+  nothing held, and a branch's source is not copied for it again (a mark under `standing/<chat>/` in
+  the `store` port says so). What else you keep beside the database (its stretches' turn folders) is
+  yours to remove by your own press; the shared windows its stretches made are not the session's,
+  and stay. The words and payloads waiting in its inbox, on every line, go with it, and the answer
+  counts them (`{forgot: true, letGo: {words, payloads}}`); `StandingView.waiting` counts those on
+  the chat's line at its head, for a page to say before the player presses. It is refused, with
+  nothing changed, while the session is at work, waited on or being given words (`{forgot: false,
+  why: "at-work"}`), where the chat has no session of that key (`"none"`), or where your `durable`
+  port only reads (`"read-only"`).
 - `JobView.key`: the session a job's agent ran as, where its definition stands; such a job is that
   session's stretch, its report the stretch's last words.
 - `RunView.sessions`: the sessions whose stretches count to a run, at work now (`SessionAtWork`: the
@@ -265,14 +278,48 @@ What the harness gives for them:
   the line of the scope's turn stands, at the chat's head where the scope names no turn; undefined
   where there is none. `name` `reply` is the turn's reply draft.
 - On `live`, the owner's presses alone (`OWNER_ONLY`): `tell(user, chat, to, words, {wake?,
-  urgent?})`, the owner's words to `@<key>`, `@<definition>:<words>` or a shared window by name,
-  answering what became of them (`at-work`, heard at its next request; `inbox`, taken at its next
-  stretch; `woken`, a stretch begun; `window`, said into the window; false where `to` names neither);
-  `pauseSession` and `letGoSession`, which hold one session before its next request (`paused`, then
-  `resumed`); `stopSession`, which stops the stretch at work and what it started, its inbox and work
-  kept (false where none is at work).
+  urgent?})`, the owner's words to `@<key>`, `@<definition>:<words>` or a shared window by name (of
+  the chat's turn at work or its head, and of every run of the chat going, an off-screen job's
+  among them), answering what became of them (`at-work`, heard at its next request; `inbox`, taken
+  at its next stretch; `woken`, a stretch begun; `window`, said into the window; false where `to`
+  names neither); `pauseSession` and `letGoSession`, which hold one session, or a turn's lead by its
+  key (`author`) once a run of it has worked in this process, before its next request (`paused`,
+  then `resumed`); `stopSession`, which stops the stretch at work and what it started, its inbox and
+  work kept (false where none is at work).
 - The setting `limits.chat.agentsAtOnce` counts the agents at work at once across a chat's turn, its
   jobs and its sessions' stretches ([settings.md](settings.md)).
+
+## Watching and steering a run
+
+Every member here is optional to call: a host that calls none of them runs as before. Each press is
+the owner's alone (`OWNER_ONLY`), or the agent the player talks with, on the player's word in a talk.
+
+- **A lane** of a chat: `live.pauseLane(user, chat, lane)` holds every agent whose `agentLane` is that
+  lane (a standing session, a one-off helper, a job's agent) before its next request, and one that
+  begins while it stands before its first, each tracing `paused` and, let go, the call-level
+  `resumed`; it stands until `letGoLane`. An agent held by its session's pause and its lane's goes
+  on once both are let go. `stopLane` stops each standing session of the lane at work now, as
+  `stopSession` stops one; one that begins later is not stopped. `SessionAtWork.state` reads
+  `paused` for a session held by its lane.
+- **The player as an address of `say`** (`@player`): an agent's words are put before the person whose
+  chat it is, traced as every `say` (`spoke` with `to: "@player"`, its `callId`). Show them where the
+  player reads. With `wait`, the agent waits (its session's state `waiting`), and the ask is listed in
+  `RunView.asking` (`PlayerAsk`: the asking agent, the call, the words, what it attached by name,
+  when) until `live.answer(user, run, agent, call, text)` gives the player's answer (`""`: go on, with
+  no words of their own), traced `player_answered` on the asking agent; or until its agent's work stops or its
+  run ends, which takes it from the view. A definition named `player` is a problem of its file.
+- **A failed call tried again**: `live.retry(user, run, agent)` answers `"now"` where the agent waits
+  to make a failed call again (the wait ends now), `"again"` where it is a standing session whose
+  stretch counted to the run failed for good and the run goes on (a new stretch of it, counted to the
+  run, from where its work stood, told why by `notices.md`'s `tried_again`; what it ends with goes to
+  those the failed stretch answered), else null. Traced `tried_again {call, how}` on that agent.
+- **What an agent runs on**: `live.runOn(user, run, agent, {connection?, model?, effort?})` (a
+  connection by name or id, on its own model unless one is named) holds from the agent's next request
+  to its run's end, its later stretches in the run included, above every setting; traced `runs_on`
+  at the call it took effect. It answers false, keeping nothing, for an agent not in a run of the
+  player's going on or a connection the player has none of.
+- A talk's run ends with `run_ended` as a turn's does (`no-reply` where its answer ended, else
+  `stopped`, `limit` or `failed`).
 
 ## Checking a host: the kit
 
@@ -297,9 +344,10 @@ either the name or your id to reach it.
 - `standing`: a lead's words wake a session's stretch and its last words answer the wait, its
   database where your `durable` port places it; the owner's payload waits without waking, words that
   wake begin a stretch run, urgent words go before it at its next request; a restart finds the
-  session, its inbox and its work, and a `delegate` to its definition goes on from it; a swipe takes
-  back what the session lived and what was said under the swiped turn, and the turn shown again
-  brings them back; a chat made new has no source.
+  session, its inbox and its work, and a `delegate` to its definition goes on from it; the owner
+  forgets a session at rest, its database gone from your place, and its next words begin it afresh;
+  a swipe takes back what the session lived and what was said under the swiped turn, and the turn
+  shown again brings them back; a chat made new has no source.
 - `say`: `@<definition>:<name>` and `@<definition>:<your id>` reach one session, `played` told the
   definition; words into a window wake its writer and never its reader, who sees them when it opens
   the window; an answer comes back through `listen`; `speaks:` narrows whom an agent speaks to; an

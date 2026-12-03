@@ -32,7 +32,7 @@
 // files. A text the file does not have leaves the answer empty.
 import { Agent, runToolCall, type AfterToolCallContext, type AfterToolCallResult, type AgentEvent, type AgentMessage, type AgentOptions, type AgentRequestUpdate, type AgentTool, type AgentToolResult, type AgentTurnContext, type AgentTurnDecision, type BeforeToolCallContext, type BeforeToolCallResult, type StreamFn, type ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { contentText, createAssistantMessageEventStream, createInitialSystemMessage, getCurrentTools, isContextOverflow, toToolDeclaration, type Api, type AssistantMessage, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type SystemMessage, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
-import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, ReaderSource, RequestPart, RuleAction, SentItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
+import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, ReaderSource, RequestPart, RunOnChange, RuleAction, SentItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
 import { failureOf, retried, retriesOf, retryWait, type CallFailure, type FailureFacts } from "../model/failure";
 import type { CacheShape, LayerEvent, LayerOptions } from "../model/source";
 import { estimateOf, promptTokens, type ProviderCount, requestTokens, tokensOf } from "../model/tokens";
@@ -421,6 +421,8 @@ export class AgentRunner {
   #on: RunsOn;
   /** It moved to the connection for refusals, or was told none could be had: never again in its life. */
   #fellBack = false;
+  /** The owner's change of what it runs on that it last took (`RunHold.runsOn`), by its version: what of it stands above the settings for the rest of the run. */
+  #ranOn: { version: number; change: RunOnChange } | undefined;
 
   constructor(options: RunnerOptions) {
     this.agent = options.agent;
@@ -745,9 +747,17 @@ export class AgentRunner {
       const hold = this.#o.trace.hold;
       if (stint !== undefined && hold !== undefined && stint.halt === undefined) {
         await this.#held(stint, hold);
-        // Its own hold besides the run's: a standing session the owner paused apart.
+        // Its own hold besides the run's: a standing session or a lane the owner paused apart.
         const own = stint.halt === undefined ? hold.agent?.(this.agent, this.#o.trace.scope) : undefined;
         if (own !== undefined) await this.#held(stint, own);
+        // What the owner changed it to run on, taken at the first request after his press, for the rest of its run: a failure to move fails the work with its cause.
+        const on = stint.halt === undefined ? hold.runsOn?.(this.agent, this.#o.trace.scope) : undefined;
+        if (on !== undefined && on.version !== this.#ranOn?.version) {
+          this.#on = await on.on(this.#on);
+          this.#ranOn = { version: on.version, change: on.change };
+          const { connection, model, effort } = on.change;
+          this.#emit(stint, { kind: "runs_on", call: this.#calls + 1, ...(connection !== undefined ? { connection: this.#on.connection } : {}), ...(connection !== undefined || model !== undefined ? { model: this.#on.model.id } : {}), ...(effort !== undefined ? { effort } : {}) });
+        }
       }
       const changed = this.#o.changed;
       if (stint !== undefined && changed !== undefined && stint.halt === undefined && this.#calls > 0) await this.#tellChanged(changed);
@@ -757,7 +767,11 @@ export class AgentRunner {
       await this.#o.stream?.fresh?.();
       const settings = this.#o.settings?.({ agent: this.agent, call: this.#calls + 1, model: this.#on.model.id }) ?? {};
       this.#settings = settings;
-      return { context: { messages: this.#prefilled(stint, this.#request()), tools: [...this.#tools.values()] }, model: settings.model ?? this.#on.model, thinkingLevel: settings.effort ?? this.#on.thinkingLevel ?? "off" };
+      // His change stands above every setting for the rest of the run: a model or a connection over the call's model, an effort over its effort.
+      const ran = this.#ranOn?.change;
+      const model = ran !== undefined && (ran.connection !== undefined || ran.model !== undefined) ? this.#on.model : (settings.model ?? this.#on.model);
+      const effort = ran?.effort !== undefined ? this.#on.thinkingLevel : (settings.effort ?? this.#on.thinkingLevel);
+      return { context: { messages: this.#prefilled(stint, this.#request()), tools: [...this.#tools.values()] }, model, thinkingLevel: effort ?? "off" };
     } catch (error) {
       if (stint !== undefined) stint.failure = error instanceof Error ? error.message : String(error);
       throw error;
@@ -973,13 +987,24 @@ export class AgentRunner {
     return piece === undefined ? "before" : piece.type === "toolCall" ? "tool-call" : piece.type === "thinking" ? "thinking" : "text";
   }
 
-  /** Waits `ms` on the host's clock, or until the work stops or reaches a limit: whether it may go on. */
+  /**
+   * Waits `ms` on the host's clock before a failed call is made again, or until the work stops or
+   * reaches a limit, or the owner presses to try it now (`LiveApi.retry`, through the run's hold),
+   * which is traced at the call it makes: whether it may go on.
+   */
   async #pause(stint: Stint, ms: number): Promise<boolean> {
     if (ms > 0 && stint.halt === undefined) {
       const { promise: waited, resolve } = Promise.withResolvers<void>();
       const timer = this.#clock.setTimeout(resolve, ms);
+      let pressed = false;
+      const off = this.#o.trace.hold?.retrying?.(this.agent, () => {
+        pressed = true;
+        resolve();
+      });
       await Promise.race([waited, stint.halted.promise]);
+      off?.();
       this.#clock.clearTimeout(timer);
+      if (pressed && stint.halt === undefined) this.#emit(stint, { kind: "tried_again", call: this.#calls + 1, how: "now" });
     }
     return stint.halt === undefined;
   }

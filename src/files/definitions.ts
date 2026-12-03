@@ -267,6 +267,8 @@ export function parseDefinition(file: FileText, name: string, replaces: Replaced
   if (h.name !== undefined && h.name !== name) {
     problems.push(problemAt(at, line("name"), `The header names the agent ${JSON.stringify(h.name)} and the file is ${name}.md: an agent goes by its file's name, so this one is ${name}.`));
   }
+  // `say` to `@player` speaks to the player, so no session can go by that name.
+  if (name === "player") problems.push(problemAt(at, line("name") ?? 1, "An agent cannot be named player: say to @player speaks to the player, so no agent of this definition would ever be spoken to by that name. Give it another name."));
   let description = "";
   if (typeof h.description === "string" && h.description.trim() !== "") description = h.description.trim();
   else problems.push(problemAt(at, line("description") ?? 2, "It needs a description: one line on what the agent is for, which is what a lead reads when it chooses whom to hand a task."));

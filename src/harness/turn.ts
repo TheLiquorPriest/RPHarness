@@ -626,6 +626,8 @@ export class Turn {
       },
     );
     this.#shared = sharedWindows;
+    // The owner's words reach its windows while it goes on (`LiveApi.tell`).
+    this.#c.hub.shared(this.run, sharedWindows);
     this.#draft = sharedWindows.reply();
     const hooks = new Hooks({ hooks: () => guidance.hooks(), switches: env.switches, user: scope.user, settings: hookSettings(settings), trace: this.#trace, log: env.log });
     const windows = new Windows({ files: env.files, scope, places: async () => places, guidance, trace: this.#trace, weights: () => ({ cached: this.#settings.cachedWeight, write: this.#settings.cacheWriteWeight }), track: (write) => void this.#tell(write), log: env.log, shared: sharedWindows });
@@ -818,6 +820,8 @@ export class Turn {
       chatPlaces: () => standing.chatPlaces(scope.user, scope.chat, this.#settings.chat.agentsAtOnce),
       shared,
       cause: () => this.#cause,
+      // The player, whom `say` reaches as `@player`: an ask waits in the run's live view for his answer.
+      asks: { ask: (ask, signal) => this.#c.hub.ask(this.run, ask, signal) },
     };
     this.#teamDeps = teamDeps;
     const team = new Team(teamDeps);
@@ -2383,7 +2387,7 @@ export class Turn {
     if (!isPartName(call.part)) return answer(words("part_name", { part: call.part }), true);
     const draft = this.#draft;
     const names = draft?.parts().map((part) => part.name) ?? [];
-    if (draft === undefined || draft.part(call.part) === undefined) return answer(words("no_part", { part: call.part, ...(names.length > 0 ? { parts: names } : {}) }), true);
+    if (draft === undefined || draft.part(call.part) === undefined) return answer(words("no_part", { part: call.part, ...(names.length > 0 ? { parts: names, part_count: names.length } : {}) }), true);
     const edit: PartEdit | undefined = call.text !== undefined ? { text: call.text } : call.old !== undefined && call.new !== undefined ? { old: call.old, new: call.new, all: call.all } : undefined;
     if (edit === undefined) return answer(words("part_unasked", { part: call.part }), true);
     const edited = draft.edit(call.part, edit, ctx.agent);

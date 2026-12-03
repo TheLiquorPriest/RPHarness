@@ -1,7 +1,7 @@
 // What the agent runner takes and gives, beyond the contract's own types.
 import type { AgentEvent, AgentMessage, AgentOptions, AgentTool, StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, Message, Model } from "@earendil-works/pi-ai";
-import type { AgentRef, AgentStatus, CallFailureKind, CallPermission, CallRefusal, Clock, Effort, JsonSchema, JsonValue, LimitHit, RequestPartKind, RunScope, Sampling, ToolContent, ToolCtx, ToolResult, Usage } from "../contract";
+import type { AgentRef, AgentStatus, CallFailureKind, CallPermission, CallRefusal, Clock, Effort, JsonSchema, JsonValue, LimitHit, RequestPartKind, RunOnChange, RunScope, Sampling, ToolContent, ToolCtx, ToolResult, Usage } from "../contract";
 import type { RetryTerms } from "../model/failure";
 import type { Fired } from "./rules";
 import type { ParentCall } from "./trace";
@@ -290,11 +290,25 @@ export interface RunHold {
   /** What the owner said to this agent since it last asked, in the order he said it, taken out: only the run's main agent is given any. */
   said(agent: AgentRef): string[];
   /**
-   * The hold of one agent of the run besides the run's own: a standing session's, by its key, which
-   * the owner pauses apart from the run (`LiveApi.pauseSession`). Asked at each request after the
-   * run's own; undefined where nothing holds that agent apart.
+   * The hold of one agent of the run besides the run's own: its standing session's, by its key
+   * (`LiveApi.pauseSession`), and its lane's, by its `agentLane` (`LiveApi.pauseLane`), which the
+   * owner pauses apart from the run. Asked at each request after the run's own; undefined where
+   * nothing holds that agent apart.
    */
   agent?(agent: AgentRef, scope: RunScope): RunHold | undefined;
+  /**
+   * While `agent` waits to make a failed call again (§13.2), the owner may cut the wait short
+   * (`LiveApi.retry`): `now` is called at his press. The returned function ends the offer once the
+   * wait is over. None: no press reaches the wait.
+   */
+  retrying?(agent: AgentRef, now: () => void): () => void;
+  /**
+   * What the owner changed `agent` to run on for the rest of the run (`LiveApi.runOn`), kept by its
+   * key where it has one (so its later stretches in the run take it too), else by its handle; its
+   * `version` grows with each change. `on` finds what it then runs on from what it runs on now. Asked
+   * before each request; undefined where he changed nothing.
+   */
+  runsOn?(agent: AgentRef, scope: RunScope): { version: number; change: RunOnChange; on(current: RunsOn): Promise<RunsOn> } | undefined;
 }
 
 /** A request about to go out, as the run's point is shown it. */

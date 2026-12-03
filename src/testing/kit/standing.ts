@@ -1,11 +1,14 @@
 // The kit's part `standing` (release 1.2.2's design, section 6): a definition whose header says
 // `standing: true` is a session of the chat that lives across turns, on a database the host places
 // by its session id. Words reach it, wake it, wait for it without waking it, or go before it while it
-// works; a stretch that fails shows its cause in the views; a restart loses nothing of it; and where
+// works; a stretch that fails shows its cause in the views; a restart loses nothing of it; the owner
+// forgets one at rest, its record gone from the host's place, and its next words begin it afresh; and where
 // the host keeps the turns the kit plays on its line, a swipe takes back what the session lived under
 // the swiped turn and what was said under it, and the turn shown again brings them back. Every text is invented.
 
 import { existsSync } from "node:fs";
+import { mkdir, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { expect } from "bun:test";
 import type { Answer } from "../rig/index";
 import type { KitFactory } from "./context";
@@ -40,6 +43,41 @@ export function standingCases(make: KitFactory, gives: KitGives): void {
       expect(gm).toMatchObject({ key: "kit-gm", state: "idle", last: { turn: "kit-play-1", status: "failed", error: "400: Kit provider error: a bad request." } });
       expect(await play.harness.sessions.stretches(play.scope.user, play.scope.chat, "kit-play-1")).toMatchObject([{ key: "kit-gm", status: "failed", error: "400: Kit provider error: a bad request." }]);
     }),
+  );
+
+  caseNeeding(gives, ["standing"], "the owner forgets a session at rest: its record leaves the host's place, the payloads that waited are counted, and its next words begin a first stretch with nothing of its earlier work", () =>
+    played(
+      make,
+      {
+        "kit-chief": [says({ to: "@kit-gm", text: "Kit words: rule on the jump.", wait: true }, "s-1"), reply("She falls short."), says({ to: "@kit-gm", text: "Kit words: who are you?", wait: true }, "s-2"), reply("A stranger.")],
+        "kit-gm": [words("Kit ruling: the jump fails."), words("Kit answer: I begin here.")],
+      },
+      async (play) => {
+        await play.turn("kit-play-1", "kit-chief");
+        const { user, chat } = play.scope;
+        expect(await play.harness.live.tell(user, chat, "@kit-gm", "Kit payload: the ledge crumbles at dawn.", { wake: false })).toBe("inbox");
+        const [gm] = await play.harness.sessions.standing(user, chat);
+        const file = await play.host.env.durable!.file({ user, chat, session: gm!.session });
+        expect(existsSync(file)).toBe(true);
+        // What the host keeps beside the database is the host's: a file and a folder there stay.
+        const beside = { file: join(dirname(file), "kit-beside.md"), folder: join(dirname(file), "kit-beside") };
+        await writeFile(beside.file, "Kit: kept beside the session's database.\n");
+        await mkdir(beside.folder, { recursive: true });
+        await writeFile(join(beside.folder, "kept.md"), "Kit: kept in a folder beside it.\n");
+        expect(await play.harness.sessions.forget(user, chat, "kit-gm")).toEqual({ forgot: true, letGo: { words: 0, payloads: 1 } });
+        expect([file, `${file}-wal`, `${file}-shm`].map((path) => existsSync(path))).toEqual([false, false, false]);
+        expect([existsSync(beside.file), existsSync(join(beside.folder, "kept.md"))]).toEqual([true, true]);
+        expect(await play.harness.sessions.standing(user, chat)).toEqual([]);
+        expect(await play.harness.sessions.forget(user, chat, "kit-gm")).toEqual({ forgot: false, why: "none" });
+
+        await play.turn("kit-play-2", "kit-chief");
+        const again = requestText(play.models["kit-gm"]!, 1);
+        expect(again).toContain("Kit words: who are you?");
+        expect(again).not.toContain("Kit words: rule on the jump.");
+        expect(again).not.toContain("Kit payload: the ledge crumbles at dawn.");
+        expect(await play.harness.sessions.standing(user, chat)).toMatchObject([{ key: "kit-gm", stretches: 1, last: { turn: "kit-play-2", status: "done" } }]);
+      },
+    ),
   );
 
   caseNeeding(gives, ["standing"], "the owner's words to a session: a payload waits in its inbox and wakes nothing, words that wake begin a stretch run of their own, and urgent words go before it at its next request while it works", () => {

@@ -76,7 +76,7 @@ type Script = (made: { input: string; key: string; handle: string; steered: stri
 
 type Rig = ReturnType<typeof rig>;
 
-function rig(options: { line?: boolean } = {}) {
+function rig(options: { line?: boolean; sources?: Record<string, string>; forgets?: { reached(): void; go: Promise<void> } } = {}) {
   const records = new Map<string, FakeRecord>();
   const events: TraceRecord[] = [];
   const host: TraceEvent[][] = [];
@@ -148,18 +148,32 @@ function rig(options: { line?: boolean } = {}) {
   };
   const ended: string[] = [];
   const opened: string[] = [];
+  /** The chats each first open of a key was told it may copy from, by key. */
+  const ancestry = new Map<string, string[]>();
   const sessionRecords: SessionRecords = {
     sessionOf: (key) => `st-${key.replace(/[^A-Za-z0-9_-]/g, "-")}`,
     exists: async (_s, key) => records.has(key),
-    open: async (scope, key) => {
+    open: async (scope, key, ancestors) => {
       opened.push(key);
       let record = records.get(key);
-      if (record === undefined) records.set(key, (record = new FakeRecord(key, scope.session)));
+      if (record === undefined) {
+        ancestry.set(key, await ancestors());
+        records.set(key, (record = new FakeRecord(key, scope.session)));
+      }
       return record;
+    },
+    readOnly: false,
+    forget: async (_s, key) => {
+      options.forgets?.reached();
+      await options.forgets?.go;
+      return records.delete(key);
     },
   };
   const standing = new Standing({
-    chat: options.line === true ? { line: async (scope, turns) => turns.map((turn) => (turn === "t2" && scope.turn === "t2b" ? null : turn === "t1" ? 0 : turn === scope.turn ? 1 : null)) } : {},
+    chat: {
+      ...(options.line === true ? { line: async (scope: Scope, turns: readonly string[]) => turns.map((turn) => (turn === "t2" && scope.turn === "t2b" ? null : turn === "t1" ? 0 : turn === scope.turn ? 1 : null)) } : {}),
+      ...(options.sources !== undefined ? { source: async (scope: Scope) => (options.sources![scope.chat] !== undefined ? { chat: options.sources![scope.chat]! } : undefined) } : {}),
+    },
     names: { played: async (_s, plays) => (plays === "Mara" || plays === "c-12" ? { id: "c-12", name: "Mara" } : undefined) },
     store,
     now: () => 5,
@@ -180,7 +194,7 @@ function rig(options: { line?: boolean } = {}) {
   const lead: AgentRef = { id: "author", definition: "author", key: "author" };
   const helper: AgentRef = { id: "author.1", definition: "scout" };
   const ofKind = <K extends TraceEvent["kind"]>(kind: K) => events.filter((record) => record.event.kind === kind).map((record) => ({ ...record, event: record.event as Extract<TraceEvent, { kind: K }> }));
-  return { standing, records, opened, events, host, inputs, scripts, steered, causeRun, scope, lead, helper, ofKind, holds, ended, values };
+  return { standing, records, opened, ancestry, events, host, inputs, scripts, steered, causeRun, scope, lead, helper, ofKind, holds, ended, values };
 }
 
 function words(r: Rig, to: string, text: string, more: Partial<Parameters<Standing["say"]>[0]> = {}) {
@@ -217,6 +231,67 @@ describe("a standing session's life", () => {
     await cause.settled();
     await settle();
     expect((await r.standing.views(USER, CHAT)).every((view) => view.live === undefined)).toBe(true);
+  });
+
+  test("the owner forgets a session at rest: its record and key go, the payloads that waited are counted, and its next words begin a first stretch; one at work is refused", async () => {
+    const r = rig();
+    const cause = r.standing.cause(r.causeRun("run1", "t1"));
+    const hold = deferred<string>();
+    r.scripts.set("gm", async () => await hold.promise);
+    expect(await r.standing.forget(USER, CHAT, "gm")).toEqual({ forgot: false, why: "none" });
+    await words(r, "gm", "go", { cause });
+    await settle();
+    expect(await r.standing.forget(USER, CHAT, "gm")).toEqual({ forgot: false, why: "at-work" });
+    hold.resolve("done");
+    await cause.settled();
+    expect(await words(r, "gm", "a note", { cause: r.standing.cause(r.causeRun("run2", "t1")), wake: false })).toMatchObject({ became: "inbox" });
+    await settle();
+    expect(r.records.get("gm")!.kept).toHaveLength(1);
+
+    expect(await r.standing.forget(USER, CHAT, "gm")).toEqual({ forgot: true, letGo: { words: 0, payloads: 1 } });
+    expect(r.records.has("gm")).toBe(false);
+    expect(r.values.get("standing/c1/keys")).toEqual({});
+    expect(r.values.get("standing/c1/forgotten")).toEqual(["gm"]);
+    expect(await r.standing.views(USER, CHAT)).toEqual([]);
+
+    r.scripts.delete("gm");
+    const again = r.standing.cause(r.causeRun("run3", "t1"));
+    expect(await words(r, "gm", "who are you?", { cause: again })).toMatchObject({ became: "woken" });
+    await again.settled();
+    expect(r.inputs.at(-1)).toMatchObject({ key: "gm", stretch: { first: true } });
+    expect(r.records.get("gm")!.items.map((item) => item.text)).toEqual(["who are you?"]);
+  });
+
+  test("a session forgotten in a chat on the way back is not copied from a source further back: the walk ends at the chat that forgot it", async () => {
+    // The chat is a branch of `a`, itself a branch of `root`; `a` forgot the GM and not the character.
+    const r = rig({ sources: { c1: "a", a: "root" } });
+    r.values.set("standing/a/forgotten", ["gm"]);
+    const cause = r.standing.cause(r.causeRun("run1", "t1"));
+    await words(r, "gm", "a note", { cause, wake: false });
+    await words(r, "character:c-12", "a note", { cause, wake: false });
+    expect(r.ancestry.get("gm")).toEqual(["a"]);
+    expect(r.ancestry.get("character:c-12")).toEqual(["a", "root"]);
+  });
+
+  test("words to a key during its forget open it anew once the forget is done: it is known and listed again, and the owner may pause it", async () => {
+    const reached = deferred<void>();
+    const go = deferred<void>();
+    const r = rig({ forgets: { reached: () => reached.resolve(), go: go.promise } });
+    expect(await words(r, "gm", "an old note", { cause: r.standing.cause(r.causeRun("run1", "t1")), wake: false })).toMatchObject({ became: "inbox" });
+    await settle();
+    const forgetting = r.standing.forget(USER, CHAT, "gm");
+    await reached.promise;
+    // Its record is being removed: these words wait for the forget, and begin the key afresh.
+    const said = words(r, "gm", "a new note", { cause: r.standing.cause(r.causeRun("run2", "t1")), wake: false });
+    await settle();
+    go.resolve();
+    expect(await forgetting).toEqual({ forgot: true, letGo: { words: 0, payloads: 1 } });
+    expect(await said).toMatchObject({ became: "inbox" });
+    await settle();
+    expect(r.records.get("gm")!.items.map((item) => item.text)).toEqual(["a new note"]);
+    expect((await r.standing.views(USER, CHAT)).map((view) => [view.key, view.waiting.payloads])).toEqual([["gm", 1]]);
+    expect(r.values.get("standing/c1/keys")).toEqual({ gm: { definition: "gm" } });
+    expect(r.standing.pause(USER, CHAT, "gm")).toBe(true);
   });
   test("waking words begin a stretch; a payload waits for the next, which takes both", async () => {
     const r = rig();

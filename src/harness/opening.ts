@@ -273,9 +273,9 @@ export function guidanceChange(made: OpeningMark, now: OpeningBlock): GuidanceCh
   return { changed: [...changed], off: [...off], ...(skills ? { skills: true as const } : {}) };
 }
 
-/** The `notices` part's `guidance_changed` line, for an agent whose opening was made afresh after a change: what changed, by name. Empty where the part words none. */
+/** The `notices` part's `guidance_changed` line, for an agent whose opening was made afresh after a change: what changed, by name, each list with a count of its own so its sentence is said once (`changed_count`, `off_count`). Empty where the part words none. */
 export function guidanceChangedLine(change: GuidanceChange, notices: LinesPart | undefined): string {
-  const fields = { ...(change.changed.length > 0 ? { changed: change.changed } : {}), ...(change.off.length > 0 ? { off: change.off } : {}), ...(change.skills === true ? { skills: true } : {}) };
+  const fields = { ...(change.changed.length > 0 ? { changed: change.changed, changed_count: change.changed.length } : {}), ...(change.off.length > 0 ? { off: change.off, off_count: change.off.length } : {}), ...(change.skills === true ? { skills: true } : {}) };
   return notices?.line("guidance_changed", fields)?.trimEnd() ?? "";
 }
 

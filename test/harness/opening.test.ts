@@ -10,6 +10,9 @@ import { join } from "node:path";
 import { joined } from "../../src/agents/attachments";
 import type { AttachmentRef, StackPart } from "../../src/contract";
 import { DEFAULT_SETTINGS } from "../../src/harness";
+import { lines } from "../../src/harness/means";
+import { guidanceChangedLine } from "../../src/harness/opening";
+import { loadGuidance } from "../../src/files";
 import { request, type Stage, stage, textOf } from "./support";
 
 let open: Stage | undefined;
@@ -323,4 +326,18 @@ test("the workflows' index is in the opening of an agent whose fixed list holds 
   expect(briefing).toContain("The list of workflows in the opening block no longer stands.");
   expect(briefing).toContain("night-watch: the lamp is kept through a calm");
   expect(first!.find((text) => text.startsWith("# Briefing for this turn"))).not.toContain("list of workflows");
+});
+
+test("guidance_changed names the files that changed, and those switched off, once each in its sentence, however many; a sentence of none is not said", async () => {
+  const s = (open = await stage({ answers: [] }));
+  const notices = await loadGuidance(s.env.files, request("t1").scope).part("notices");
+  const three = guidanceChangedLine({ changed: [".agents/a.md", ".agents/b.md", ".agents/c.md"], off: [".rules/x.md", ".rules/y.md", ".rules/z.md"] }, lines(notices));
+  expect(three.split("Changed:")).toHaveLength(2);
+  expect(three.split("Switched off:")).toHaveLength(2);
+  expect(three).toContain("Changed: .agents/a.md, .agents/b.md, .agents/c.md.");
+  expect(three).toContain("Switched off: .rules/x.md, .rules/y.md, .rules/z.md.");
+  const none = guidanceChangedLine({ changed: [], off: [], skills: true }, lines(notices));
+  expect(none).not.toContain("Changed:");
+  expect(none).not.toContain("Switched off:");
+  expect(none).toContain("The list of skills changed too.");
 });

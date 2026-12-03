@@ -56,6 +56,9 @@ test("a talk runs the agent in its thread: its answer streams to the sink, a mes
   // Each message was a run of its own, a talk's, in the live view and the trace.
   const runs = s.trace.records.filter((record) => record.event.kind === "run_started");
   expect(runs.map((record) => (record.event.kind === "run_started" ? record.event.run : undefined))).toEqual(["talk", "talk"]);
+  // And each ended, as a turn's run does: with no reply, its answer having ended.
+  const ended = s.trace.records.flatMap((record) => (record.event.kind === "run_ended" ? [[record.run, record.event.outcome.status]] : []));
+  expect(ended).toEqual(runs.map((record) => [record.run, "no-reply"]));
   const view = await s.harness.sessions.get(THREAD);
   expect(view).toMatchObject({ kind: "talk", state: "open", turns: 2 });
 

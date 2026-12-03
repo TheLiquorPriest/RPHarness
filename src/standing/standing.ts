@@ -15,6 +15,11 @@
 // over comes later as words said to the waiter, as the answer to a say that did not wait does. A
 // cause (a turn's run, a job's, the owner's words) is settled once every stretch it caused, through
 // every session those woke, has ended and no waking words of it wait.
+//
+// When the harness closes, no stretch begins after, each at work is stopped where it stands and its
+// end recorded, and the close waits for everything begun here that no caller waits for (a session's
+// stretches, a run of the owner's words to its end, an answer given back, words kept): nothing of it
+// writes after the close.
 import type { AgentRef, ChatPort, JsonValue, Log, NamesPort, RunOutcome, Scope, SessionAtWork, StandingView, StorePort, StretchView, TraceEvent } from "../contract";
 import type { WindowLife } from "../windows/api";
 import { chatSegment, keySegment } from "../keys";
@@ -239,6 +244,10 @@ export class Standing implements StandingApi {
   readonly #itemCause = new Map<string, CauseState>();
   /** Settles when anything of any session changes, and is replaced then. */
   #changed = Promise.withResolvers<void>();
+  /** The harness closed: no stretch begins, and a listen gives back what it has. */
+  #closed = false;
+  /** What was begun here that no caller waits for, until it ends: `close` waits for each. */
+  readonly #going = new Set<Promise<unknown>>();
 
   constructor(deps: StandingDeps) {
     this.#d = deps;
@@ -389,7 +398,7 @@ export class Standing implements StandingApi {
     }
     try {
       for (;;) {
-        if (listen.signal.aborted) return [];
+        if (listen.signal.aborted || this.#closed) return [];
         const changed = this.#changed.promise;
         const found = await this.#unheard(chat, listen.who, whoId, listen.from, listen.windows ?? []);
         if (listen.until !== undefined && listen.until.length > 0) {
@@ -628,20 +637,23 @@ export class Standing implements StandingApi {
   #pump(chat: ChatState, session: Session): void {
     if (session.stretch !== undefined || session.pumping) return;
     session.pumping = true;
-    void (async () => {
-      try {
-        for (;;) {
-          const pick = this.#pick(session);
-          if (pick === undefined) return;
-          await this.#stretch(chat, session, pick);
+    this.#hold(
+      (async () => {
+        try {
+          for (;;) {
+            if (this.#closed) return;
+            const pick = this.#pick(session);
+            if (pick === undefined) return;
+            await this.#stretch(chat, session, pick);
+          }
+        } catch (error) {
+          this.#d.log.error("A standing session's stretch could not be begun; its words wait in its inbox.", { user: chat.user, chat: chat.chat, key: session.key, error: errorText(error) });
+        } finally {
+          session.pumping = false;
+          this.#pulse();
         }
-      } catch (error) {
-        this.#d.log.error("A standing session's stretch could not be begun; its words wait in its inbox.", { user: chat.user, chat: chat.chat, key: session.key, error: errorText(error) });
-      } finally {
-        session.pumping = false;
-        this.#pulse();
-      }
-    })();
+      })(),
+    );
   }
 
   /** What the next stretch is caused by: the oldest waking words of a cause still at work, else the owner's; words of a cause that ended wait for the next words. */
@@ -693,6 +705,8 @@ export class Standing implements StandingApi {
     const stretch: Stretch = { id: begun.record.id, key: session.key, turn, began: begun.record.began, cause, causes: new Set([cause]), session: record.session, stopped: false, took: [], callers: new Map(), wokenBy: new Set() };
     cause.stretches.add(stretch);
     session.stretch = stretch;
+    // Begun as the harness closed: it ends stopped before its agent works.
+    if (this.#closed) this.#stopStretch(stretch);
     for (const item of items) this.#took(chat, session, stretch, item);
     this.#pulse();
     let status: StretchStatus = "failed";
@@ -771,7 +785,7 @@ export class Standing implements StandingApi {
       for (const one of stretch.causes) one.stretches.delete(stretch);
       this.#answer(chat, session, stretch, ended ?? status, words);
       this.#pulse();
-      if (owner !== undefined) void this.#ownerEnded(owner, cause, stretch.ref, outcome ?? { status: "failed", released: false, usage: emptyUsage() });
+      if (owner !== undefined) this.#hold(this.#ownerEnded(owner, cause, stretch.ref, outcome ?? { status: "failed", released: false, usage: emptyUsage() }));
     }
   }
 
@@ -840,12 +854,14 @@ export class Standing implements StandingApi {
     const scope: Scope = { user: chat.user, chat: chat.chat, session: stretch.session, turn: stretch.turn };
     for (const id of back.keys()) {
       session.answering += 1;
-      void this.#deliver(chat, id, { scope, from: { key: session.key, agent: ref }, text: words, attached: [], wake: false, urgent: false, turn: stretch.turn, cause: stretch.cause, answer: true })
-        .catch((error: unknown) => this.#d.log.error("A standing session's last words could not be given back to whoever spoke to it.", { key: session.key, to: id, error: errorText(error) }))
-        .finally(() => {
-          session.answering -= 1;
-          this.#pulse();
-        });
+      this.#hold(
+        this.#deliver(chat, id, { scope, from: { key: session.key, agent: ref }, text: words, attached: [], wake: false, urgent: false, turn: stretch.turn, cause: stretch.cause, answer: true })
+          .catch((error: unknown) => this.#d.log.error("A standing session's last words could not be given back to whoever spoke to it.", { key: session.key, to: id, error: errorText(error) }))
+          .finally(() => {
+            session.answering -= 1;
+            this.#pulse();
+          }),
+      );
     }
   }
 
@@ -930,9 +946,11 @@ export class Standing implements StandingApi {
         for (const waiter of chat.waiters) if (!waiter.done && waiter.target === key && waiter.window === undefined) this.#finish(waiter, { kind: "off", why: "left" });
         if (lead.mail.length > 0) {
           const kept = lead.mail.map(({ heard, wake }) => ({ ...heard, wake }));
-          void this.#d.store
-            .update({ user: chat.user }, leadInbox(chat.chat, key), (current) => [...storedWords(current), ...kept] as unknown as JsonValue)
-            .catch((error: unknown) => this.#d.log.error("Words said to a lead its run did not hear could not be kept for its next run.", { chat: chat.chat, key, error: errorText(error) }));
+          this.#hold(
+            this.#d.store
+              .update({ user: chat.user }, leadInbox(chat.chat, key), (current) => [...storedWords(current), ...kept] as unknown as JsonValue)
+              .catch((error: unknown) => this.#d.log.error("Words said to a lead its run did not hear could not be kept for its next run.", { chat: chat.chat, key, error: errorText(error) })),
+          );
         }
         this.#pulse();
       },
@@ -1125,7 +1143,8 @@ export class Standing implements StandingApi {
     record.catch(() => {
       if (chat.sessions.get(key) === session) chat.sessions.delete(key);
     });
-    void this.#remember(chat, key, definition, plays?.id);
+    this.#hold(record);
+    this.#hold(this.#remember(chat, key, definition, plays?.id));
     return session;
   }
 
@@ -1191,6 +1210,33 @@ export class Standing implements StandingApi {
     const changed = this.#changed;
     this.#changed = Promise.withResolvers<void>();
     changed.resolve();
+  }
+
+  /**
+   * The harness closes: no stretch begins after; each at work is stopped where it stands, and ends
+   * as a stop ends it, recorded `stopped`; each say still waiting is answered as stopped, and each
+   * listen gives back what it has. Resolves once all of it, and everything begun here that no caller
+   * waits for, has ended. Asked again, it stops what began meanwhile and waits for that too (the
+   * harness asks again once its turns' and jobs' ends have given their last words).
+   */
+  async close(): Promise<void> {
+    this.#closed = true;
+    for (const chat of this.#chats.values()) {
+      for (const session of chat.sessions.values()) if (session.stretch !== undefined) this.#stopStretch(session.stretch);
+      for (const waiter of chat.waiters) this.#finish(waiter, { kind: "off", why: "stopped" });
+    }
+    this.#pulse();
+    while (this.#going.size > 0) await Promise.allSettled([...this.#going]);
+  }
+
+  /** Work begun here that no caller waits for: `close` waits for it. */
+  #hold(work: Promise<unknown>): void {
+    const going = work.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.#going.add(going);
+    void going.then(() => this.#going.delete(going));
   }
 
   async #until(changed: Promise<void>, signal: AbortSignal): Promise<void> {

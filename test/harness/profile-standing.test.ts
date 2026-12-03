@@ -157,3 +157,17 @@ test("a stream rule that interrupts a stretch reads the connection of its sessio
   expect(startedOn(s, "seer")).toEqual(["lamp-line"]);
   expect(s.trace.of("rule_fired").map((record) => `${record.event.firing.rule} ${record.event.firing.action}`)).toEqual(["lamp-talk remind"]);
 });
+
+test("the lead, whose key is its definition's name, runs on no session's profile, and a rule's stop check reads the connection it runs on", async () => {
+  const rule = "---\ndescription: Fixture chief-talk.\nagents: [chief]\nscope: [text]\ncondition: 'harbour lies'\n---\nFixture: say where the harbour lies.\n";
+  const s = (open = await stage({
+    config: [...PROFILE_TABLES, "standing:", "  chief: { profile: lamplight }", "connections:", "  lamp-line:", "    rules: { interrupt: remind }", ""].join("\n"),
+    files: { ...FILES, ".rules/chief-talk.md": rule },
+    answers: [{ pieces: [{ text: "The harbour lies east." }] }, { pieces: [{ text: "<reply>East of the point.</reply>" }] }],
+  }));
+
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  expect(startedOn(s, "chief")).toEqual(["default"]);
+  // On its own connection a rule that interrupts stops the call; the session's profile, which it does not run on, would remind.
+  expect(s.trace.of("rule_fired").map((record) => `${record.event.firing.rule} ${record.event.firing.action}`)).toEqual(["chief-talk cut"]);
+});

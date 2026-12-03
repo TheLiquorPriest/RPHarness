@@ -1,7 +1,8 @@
 // Jobs (§13.5, Appendix A `JobsApi`): an agent's run that outlives the turn's reply. Nothing starts
 // one but an agent's `job_start` or the user (`Harness.jobs.start`); code never does. Code holds
 // jobs to the user's settings and to nothing else: how many run at once (one past it waits for a
-// place), how many may be started in the user's day, the same for the jobs on one connection, how
+// place), of all his jobs, of those on one connection and of those whose first agent is of one
+// definition; how many may be started in the user's day, the same for the jobs on one connection; how
 // many the agents of one run may start, the tokens all of the user's jobs may spend in the user's
 // day (none starts past it, and a running one is stopped at its next call), and what one job's run
 // may spend. A job an agent of another job started spends from that job's run as well as its own, so
@@ -57,6 +58,8 @@ interface Live {
   prepared: PreparedJob;
   /** The settings' keys of its connection's own counts, and their counts. */
   connections: { key: string; atOnce?: number }[];
+  /** How many jobs whose first agent is of its definition run at once (`agents.<definition>.jobs.atOnce`), where a level sets it. */
+  ofDefinition?: number;
   /** The point at which it asks the owner whether to go on, in tokens as `JobLimits.askAt` counts them; none once he answered that it asks no more. */
   askAt?: number;
   /** Stops its run; the state it ends in is the reason's. */
@@ -724,10 +727,12 @@ export class Jobs implements JobsApi, JobsWork {
   /** Puts a job of this process in the queue for a place, kept, traced and told as queued, and gives the places that are free. */
   #enqueue(view: JobView, prepared: PreparedJob, own: readonly ConnectionCounts[]): Live {
     const { promise, resolve } = Promise.withResolvers<JobView>();
+    const ofDefinition = Object.hasOwn(prepared.settings.agents, view.agent) ? prepared.settings.agents[view.agent]?.jobs?.atOnce : undefined;
     const live: Live = {
       view,
       prepared,
       connections: own.map(({ key, counts }) => ({ key, ...(counts.atOnce !== undefined ? { atOnce: counts.atOnce } : {}) })),
+      ...(ofDefinition !== undefined ? { ofDefinition } : {}),
       ...(view.limits?.askAt !== undefined ? { askAt: view.limits.askAt } : {}),
       controller: new AbortController(),
       done: promise,
@@ -761,7 +766,7 @@ export class Jobs implements JobsApi, JobsWork {
     return this.#core.usage.countJob(user, counts, own.map(({ key }) => key));
   }
 
-  /** Starts the waiting jobs that have a place: within the user's count at once, of every job of theirs and of those on each job's connection. */
+  /** Starts the waiting jobs that have a place: within the user's count at once, of every job of theirs, of those on each job's connection and of those whose first agent is of its definition. */
   #next(): void {
     for (const live of [...this.#queue]) {
       const user = live.view.scope.user;
@@ -772,7 +777,7 @@ export class Jobs implements JobsApi, JobsWork {
       const running = [...this.#live.values()].filter((other) => (other.view.state === "running" || other.view.state === "asking") && other.view.scope.user === user && !this.#queue.includes(other));
       if (running.length >= live.prepared.settings.jobs.atOnce) continue;
       const full = live.connections.some(({ key, atOnce }) => atOnce !== undefined && running.filter((other) => other.connections.some((c) => c.key === key)).length >= atOnce);
-      if (full) continue;
+      if (full || (live.ofDefinition !== undefined && running.filter((other) => other.view.agent === live.view.agent).length >= live.ofDefinition)) continue;
       this.#queue.splice(this.#queue.indexOf(live), 1);
       this.#run(live);
     }

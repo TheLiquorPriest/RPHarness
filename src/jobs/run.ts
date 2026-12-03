@@ -198,6 +198,8 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
   const textsBy = new Map<string, Promise<RunnerTexts>>();
   const trace = new RunTrace(core.hub.tee(env.trace, scope, () => settings.liveBacklog), scope, ask.id, env.clock, core.hub.hold(ask.id));
   const todos = new TodoLists();
+  /** Where the job's first agent runs, once it is made: its handle, and the key of the session whose stretch it is where its agent stands. A run of the owner's words has neither. */
+  const firstAt: { id?: string; key?: SessionKey } = {};
   const rules = await guidance.ruleRun({
     facts: createFacts(env.facts, (_scope, agent) => {
       const open = todos.get(agent.id).filter((item) => !item.done);
@@ -223,7 +225,9 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     stops: async (agent) => {
       const definition = await guidance.definition(agent.definition);
       if (definition === undefined) return interruptFor(settings, { id: null, name: null }) === "stop";
-      const connection = await connectionOf(core.connections, scope, definition, env.log, settings);
+      // On the connection it runs on where it runs: a stretch by its session's key, the job's first agent (or its own session's stretch) as a job's.
+      const job = agent.key !== undefined ? agent.key === firstAt.key : agent.id === firstAt.id;
+      const connection = await connectionOf(core.connections, scope, definition, env.log, settings, agent.key !== undefined || job ? { ...(agent.key !== undefined ? { key: agent.key } : {}), ...(job ? { job: true as const } : {}) } : undefined);
       return interruptFor(settings, connection) === "stop";
     },
     // A rule's command is asked under the user's `rules.commandTimeoutSeconds`; one that failed shows in the trace and the log, never as a "no".
@@ -335,7 +339,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     guidance,
     ids: () => core.ids(),
     models: core.models,
-    connection: (definition) => connectionOf(core.connections, scope, definition, env.log, settings),
+    connection: (definition, at) => connectionOf(core.connections, scope, definition, env.log, settings, at),
     fallback: (definition) => refusalFallback(settings.model.refusalFallback, definition, (named) => connectionOf(core.connections, scope, named, env.log, settings), core.models),
     hold: (names) => registry?.hold(names) ?? { tools: [], missing: [...names] },
     // A name no registration knows is warned, as a misspelt one; one the host gives other kinds of run (`ToolsPort.known`), or RPH a turn, is no fault, logged at debug.
@@ -407,7 +411,8 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
   // The team one stretch of a standing session stands in: made with the run's own means, its helpers in memory (the run's seat is no session of theirs), its window kept in its session's record.
   const stretchTeam = (key: SessionKey): StretchTeam => {
     const { loops: _loops, batches: _batches, ...own } = teamDeps;
-    const made = new Team({ ...own, key, stretchWindows: { open: (agent, opened) => windows.open(agent, opened) } });
+    // A stretch of the job's own session (a job whose agent stands) is the job's first agent: its definition's profile for jobs stands after its session's.
+    const made = new Team({ ...own, key, connection: (definition, at) => connectionOf(core.connections, scope, definition, env.log, settings, at?.key !== undefined && at.key === firstAt.key ? { ...at, job: true } : at), stretchWindows: { open: (agent, opened) => windows.open(agent, opened) } });
     const handles: string[] = [];
     return {
       make: async (input) => {
@@ -516,6 +521,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
   const call = starting.added.length > 0 ? { ...ask.call, brief: joined([ask.call.brief, ...starting.added]) } : ask.call;
   // A job whose agent's definition stands is that session's stretch, caused by the job: the job says its brief to the session and waits, and its report is the stretch's last words.
   const session = ask.talk === undefined && standing !== undefined && scope.chat !== undefined ? await standing.route(scope, ask.call.agent, ask.call.plays, ask.by ?? asJob) : undefined;
+  if (session !== undefined) firstAt.key = session.key;
   // Where the host gives each root session a database, the job's run is a task of its own session's (build 2), its first agent's work stored as it goes; a database that cannot be opened leaves it in memory. A talk's run works on its thread's conversation, which it is given.
   if (ask.talk === undefined && session === undefined && core.seats !== undefined && env.durable !== undefined) {
     const owner = { user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session };
@@ -536,9 +542,11 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
         return made;
       }
       first = made;
+      firstAt.id = made.ref.id;
     }
     const definition = await guidance.definition(ask.call.agent);
-    connection = definition === undefined ? { id: null, name: null } : await connectionOf(core.connections, scope, definition, env.log, settings);
+    // Its first agent's, where it runs: as a job's first agent, a stretch of its own session where its agent stands.
+    connection = definition === undefined ? { id: null, name: null } : await connectionOf(core.connections, scope, definition, env.log, settings, session !== undefined ? { key: session.key, job: true } : { job: true });
   } catch (error) {
     await seated?.end();
     throw error;

@@ -29,7 +29,7 @@ export type ListedSetting = SettingDef & SettingWords;
  * every value by its entry and the type of what it reads follows from the entries.
  */
 export interface Landing {
-  /** The path of field names, dotted; a named part (`<connection>`, `<definition>`, `<profile>`, `<selector>`) where the key has it, each in the key's order. A value that is none is left out. */
+  /** The path of field names, dotted; a named part (`<connection>`, `<definition>`, `<profile>`, `<selector>`, `<key>`) where the key has it, each in the key's order. A value that is none is left out. */
   readonly at: string;
   /** A number of seconds, kept as milliseconds. */
   readonly ms?: true;
@@ -51,9 +51,12 @@ export const PROFILE = "<profile>";
 /** Where the key of a profile's setting names what its row is for: a definition's name, `lane:<lane>`, `tier:<tier>` or `*`. */
 export const SELECTOR = "<selector>";
 
-/** Whether a part of a key stands for a name a file chooses: a connection's, a definition's, a profile's or a profile row's. */
+/** Where the key of a setting set for each standing session names the session by its key (`standing.<key>.profile`): `gm`, `character:<id>`, `ensemble:<slug>`. */
+export const KEY = "<key>";
+
+/** Whether a part of a key stands for a name a file chooses: a connection's, a definition's, a profile's, a profile row's or a standing session's key. */
 export function isNamed(part: string | undefined): boolean {
-  return part === CONNECTION || part === DEFINITION || part === PROFILE || part === SELECTOR;
+  return part === CONNECTION || part === DEFINITION || part === PROFILE || part === SELECTOR || part === KEY;
 }
 
 /**

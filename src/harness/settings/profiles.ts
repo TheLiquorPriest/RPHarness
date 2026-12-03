@@ -16,6 +16,13 @@
 // `~` set for an agent's model or effort leaves it at its connection's, over the profile and the
 // header (`agents.ts`); `~` in a profile's row leaves that field open, to the next row. A definition
 // with no lane or tier (a header that has none) is selected by no `lane:` or `tier:` row.
+//
+// Before all of these, field by field, stand the profiles of where the agent runs (`RunAt`; release
+// 1.2.2's design, section 4 and section 7): for a standing session's stretch, the one its session's
+// `standing.<key>.profile` names; for a job's first agent, the one its definition's
+// `agents.<definition>.jobs.profile` names; the session's first where both hold. Each is read at its
+// nearest row that sets the field, as the profile in force is; a field none of them sets goes to the
+// order above.
 
 import type { Effort, RunSource } from "../../contract";
 import { EFFORTS } from "./agents";
@@ -62,17 +69,26 @@ export interface RunConnection {
   readonly effort?: Effort;
 }
 
-type RunSettings = Pick<Settings, "agents" | "efforts" | "profile" | "profiles">;
+type RunSettings = Pick<Settings, "agents" | "efforts" | "profile" | "profiles" | "standing">;
 
-/** The profile in force: the one `profile` names, where a table by that name is there; else null. */
-export function profileInForce(settings: Pick<Settings, "profile" | "profiles">): string | null {
-  const name = settings.profile;
+/** Where an agent runs that a profile of its own may be set for: as one stretch of the standing session `key`, and as a job's first agent (`job`). */
+export interface RunAt {
+  readonly key?: string;
+  readonly job?: true;
+}
+
+/** The profile `name` names, where a table by that name is there; else null. */
+function profileNamed(settings: Pick<Settings, "profiles">, name: string | undefined): string | null {
   return name !== undefined && Object.hasOwn(settings.profiles, name) ? name : null;
 }
 
-/** The value of `field` in the nearest row of the profile in force that sets it, with that row. */
-function profiled<F extends "connection" | "model" | "effort">(settings: Pick<Settings, "profile" | "profiles">, definition: RunOf, field: F): Sourced<NonNullable<Settings["profiles"][string][string][F]>> | undefined {
-  const profile = profileInForce(settings);
+/** The profile in force: the one `profile` names, where a table by that name is there; else null. */
+export function profileInForce(settings: Pick<Settings, "profile" | "profiles">): string | null {
+  return profileNamed(settings, settings.profile);
+}
+
+/** The value of `field` in the nearest row of `profile` that sets it, with that row. */
+function profiled<F extends "connection" | "model" | "effort">(settings: Pick<Settings, "profiles">, profile: string | null, definition: RunOf, field: F): Sourced<NonNullable<Settings["profiles"][string][string][F]>> | undefined {
   if (profile === null) return undefined;
   const rows = settings.profiles[profile]!;
   // Nearest first: the definition's own row, its lane's, its tier's, every agent's.
@@ -85,35 +101,47 @@ function profiled<F extends "connection" | "model" | "effort">(settings: Pick<Se
   return undefined;
 }
 
+/** The value of `field` in the profiles of where the agent runs, nearest first (its session's, then a job's first agent's), each at its nearest row that sets it. */
+function placed<F extends "connection" | "model" | "effort">(settings: RunSettings, definition: RunOf, at: RunAt | undefined, field: F): Sourced<NonNullable<Settings["profiles"][string][string][F]>> | undefined {
+  if (at === undefined) return undefined;
+  const session = at.key !== undefined && Object.hasOwn(settings.standing, at.key) ? settings.standing[at.key]?.profile : undefined;
+  const job = at.job === true ? ownOf(settings, definition)?.jobs?.profile : undefined;
+  return profiled(settings, profileNamed(settings, session), definition, field) ?? profiled(settings, profileNamed(settings, job), definition, field);
+}
+
 /** The definition's own settings (`agents.<definition>`), where a level sets any. */
 function ownOf(settings: Pick<Settings, "agents">, definition: RunOf): Settings["agents"][string] | undefined {
   return definition.name !== undefined && Object.hasOwn(settings.agents, definition.name) ? settings.agents[definition.name] : undefined;
 }
 
 /** The connection an agent of the definition runs on, by its name or id; null for the user's default. */
-export function agentConnection(settings: RunSettings, definition: RunOf): Sourced<string | null> {
+export function agentConnection(settings: RunSettings, definition: RunOf, at?: RunAt): Sourced<string | null> {
   const own = ownOf(settings, definition)?.connection;
-  const named = own !== undefined ? { value: own, from: { by: "setting" } as const } : (profiled(settings, definition, "connection") ?? (definition.model !== undefined ? { value: definition.model, from: { by: "definition" } as const } : undefined));
+  const named = placed(settings, definition, at, "connection") ?? (own !== undefined ? { value: own, from: { by: "setting" } as const } : (profiled(settings, profileInForce(settings), definition, "connection") ?? (definition.model !== undefined ? { value: definition.model, from: { by: "definition" } as const } : undefined)));
   if (named === undefined) return { value: null, from: { by: "default" } };
   return { value: named.value === "default" ? null : named.value, from: named.from };
 }
 
-/** The model an agent of the definition is sent on `connection`; null where neither a setting nor the profile names one and the connection has none of its own (or is not there). */
-export function agentModel(settings: RunSettings, definition: RunOf, connection: Pick<RunConnection, "model"> | undefined): Sourced<string | null> {
+/** The model an agent of the definition is sent on `connection`; null where neither a setting nor a profile names one and the connection has none of its own (or is not there). */
+export function agentModel(settings: RunSettings, definition: RunOf, connection: Pick<RunConnection, "model"> | undefined, at?: RunAt): Sourced<string | null> {
+  const first = placed(settings, definition, at, "model");
+  if (first !== undefined) return first;
   const ownModel: Sourced<string | null> = { value: connection?.model ?? null, from: { by: "connection" } };
   const own = ownOf(settings, definition);
   if (own !== undefined && Object.hasOwn(own, "model")) return own.model === null || own.model === undefined ? ownModel : { value: own.model, from: { by: "setting" } };
-  return profiled(settings, definition, "model") ?? ownModel;
+  return profiled(settings, profileInForce(settings), definition, "model") ?? ownModel;
 }
 
 /** The effort an agent of the definition thinks at on `connection`; null for its provider's own. */
-export function agentEffort(settings: RunSettings, definition: RunOf, connection: RunConnection | undefined): Sourced<Effort | null> {
+export function agentEffort(settings: RunSettings, definition: RunOf, connection: RunConnection | undefined, at?: RunAt): Sourced<Effort | null> {
+  const first = placed(settings, definition, at, "effort");
+  if (first !== undefined) return first;
   const keys = connection === undefined ? [] : [connection.id, connection.name].filter((key): key is string => key !== null);
   const set = keys.map((key) => (Object.hasOwn(settings.efforts, key) ? settings.efforts[key] : undefined)).find((effort) => effort !== undefined);
   const onConnection = (): Sourced<Effort | null> => (set !== undefined ? { value: set, from: { by: "connection-setting" } } : connection?.effort !== undefined ? { value: connection.effort, from: { by: "connection" } } : { value: null, from: { by: "provider" } });
   const own = ownOf(settings, definition);
   if (own !== undefined && Object.hasOwn(own, "effort")) return own.effort === null || own.effort === undefined ? onConnection() : { value: own.effort, from: { by: "setting" } };
-  const fromProfile = profiled(settings, definition, "effort");
+  const fromProfile = profiled(settings, profileInForce(settings), definition, "effort");
   if (fromProfile !== undefined) return fromProfile;
   if (set === undefined && definition.effort !== undefined) return { value: definition.effort, from: { by: "definition" } };
   return onConnection();

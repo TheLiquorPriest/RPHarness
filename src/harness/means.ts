@@ -1,8 +1,8 @@
 // What a turn's run and a job's run (§13.5) both make their agents with: a part of a given
 // format, the texts the runners send a model from the tool answers' file, as each definition reads
-// them, the connection, model and effort an agent of a definition runs on (its settings, the profile
-// in force, its header, as `settings/profiles.ts` orders them), and the connection an agent of it goes
-// on once a call of its was refused under its provider's policy.
+// them, the connection, model and effort an agent of a definition runs on (the profiles of where it
+// runs, its settings, the profile in force, its header, as `settings/profiles.ts` orders them), and
+// the connection an agent of it goes on once a call of its was refused under its provider's policy.
 import { joined } from "../agents/attachments";
 import type { ConnectionList, DefinitionRun, Log, ModelsApi, RunScope } from "../contract";
 import type { AgentDefinition, Guidance, LinesPart, PromptPart, TemplatePart } from "../files/api";
@@ -11,7 +11,7 @@ import { connectionNamed } from "../model/runs-on";
 import type { ModelSource, UserChoice } from "../model/source";
 import { errorWords } from "../model/words";
 import { invalidFields, type Words } from "../tools";
-import { agentConnection, agentEffort, agentModel, isConnectionOwn, profileInForce, type RunOf, type Settings } from "./settings";
+import { agentConnection, agentEffort, agentModel, isConnectionOwn, profileInForce, type RunAt, type RunOf, type Settings } from "./settings";
 
 export function template(part: PromptPart | undefined): TemplatePart | undefined {
   return part?.format === "template" ? part : undefined;
@@ -62,7 +62,7 @@ export interface Connection {
 }
 
 /** What of the settings an agent's connection, model and effort are resolved by. */
-type RunSettings = Pick<Settings, "agents" | "efforts" | "profile" | "profiles">;
+type RunSettings = Pick<Settings, "agents" | "efforts" | "profile" | "profiles" | "standing">;
 
 /** Marks a definition whose `model:` is the connection it runs on, given outright (`onConnection`). */
 const GIVEN = Symbol("connection given outright");
@@ -78,20 +78,22 @@ export function onConnection<D extends object>(definition: D, connection: string
 
 /**
  * The connection an agent of a definition (or a rule's `judge:`) runs on among the scope's user's
- * connections (`connectionNamed`), as the settings resolve it (`agentConnection`): its own setting,
- * the profile in force, its header's `model:`, else his default connection; `default` is his default,
- * any other name a connection's name or id. The choice carries the run's scope, so its calls read
- * the model layer's settings at its chat's levels. The model is the one its setting or the profile
- * names (`agentModel`), the effort the one the settings and its header give (`agentEffort`); where
- * they give none, the connection's own. How long its prompts are kept is the definition's own
- * setting where it has one (`agents.<definition>.cacheRetention`); else the model layer reads its
- * connection's, then every call's. A judging call is no agent's (`settings` undefined): the
- * connection it names and its effort alone. A connection given outright (`onConnection`) stands over
- * the settings, with its own model.
+ * connections (`connectionNamed`), as the settings resolve it (`agentConnection`): where it runs
+ * (`at`: a standing session's stretch by its key, a job's first agent), the profile set for that
+ * (`standing.<key>.profile`, then `agents.<definition>.jobs.profile`); its own setting, the profile
+ * in force, its header's `model:`, else his default connection; `default` is his default, any other
+ * name a connection's name or id. The choice carries the run's scope, so its calls read the model
+ * layer's settings at its chat's levels. The model is the one those profiles, its setting or the
+ * profile in force names (`agentModel`), the effort the one they, the settings and its header give
+ * (`agentEffort`); where they give none, the connection's own. How long its prompts are kept is the
+ * definition's own setting where it has one (`agents.<definition>.cacheRetention`); else the model
+ * layer reads its connection's, then every call's. A judging call is no agent's (`settings`
+ * undefined): the connection it names and its effort alone. A connection given outright
+ * (`onConnection`) stands over the settings, with its own model.
  */
-export async function connectionOf(connections: ModelsApi, scope: RunScope, definition: Pick<AgentDefinition, "model" | "effort" | "toolsAs"> & RunOf, log: Log, settings: RunSettings | undefined): Promise<Connection> {
+export async function connectionOf(connections: ModelsApi, scope: RunScope, definition: Pick<AgentDefinition, "model" | "effort" | "toolsAs"> & RunOf, log: Log, settings: RunSettings | undefined, at?: RunAt): Promise<Connection> {
   const outright = settings === undefined || GIVEN in definition;
-  const named = outright ? (definition.model === undefined || definition.model === "default" ? null : definition.model) : agentConnection(settings, definition).value;
+  const named = outright ? (definition.model === undefined || definition.model === "default" ? null : definition.model) : agentConnection(settings, definition, at).value;
   const list = await connections.list(scope.user).catch((error: unknown) => {
     log.warn("The connections could not be listed.", { error: error instanceof Error ? error.message : String(error) });
     return undefined;
@@ -99,8 +101,8 @@ export async function connectionOf(connections: ModelsApi, scope: RunScope, defi
   const view = list === undefined ? undefined : connectionNamed(list, named);
   const id = view?.id ?? named;
   const name = view?.name ?? named;
-  const effort = settings === undefined ? { value: definition.effort ?? null, from: { by: "definition" } as const } : agentEffort(settings, definition, { id, name, ...(view?.effort !== undefined ? { effort: view.effort } : {}) });
-  const model = outright ? undefined : agentModel(settings, definition, view);
+  const effort = settings === undefined ? { value: definition.effort ?? null, from: { by: "definition" } as const } : agentEffort(settings, definition, { id, name, ...(view?.effort !== undefined ? { effort: view.effort } : {}) }, at);
+  const model = outright ? undefined : agentModel(settings, definition, view, at);
   const kept = settings !== undefined && definition.name !== undefined && Object.hasOwn(settings.agents, definition.name) ? settings.agents[definition.name]?.cacheRetention : undefined;
   return {
     choice: {

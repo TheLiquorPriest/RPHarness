@@ -306,6 +306,9 @@ test("words a stretch took go back to its inbox where the session is stopped bef
   expect(s.model.requests).toHaveLength(2);
   expect(times(s.model.requests[1]!, "Fixture words: bar the north gate.")).toBe(1);
   expect(times(s.model.requests[1]!, "Fixture words: and the south gate.")).toBe(1);
+  // The trace shows the words heard once, by the stretch that worked them; the one stopped before its input was laid never began in it.
+  expect(s.trace.of("stretch_began")).toHaveLength(1);
+  expect(s.trace.of("heard").map((record) => record.event.text)).toEqual(["Fixture words: bar the north gate.", "Fixture words: and the south gate."]);
 });
 
 test("a stretch stopped after its input was laid keeps the words it took: they are in its work, and the next stretch is not given them again", async () => {

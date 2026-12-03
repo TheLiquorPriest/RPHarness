@@ -727,6 +727,12 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
         }
         // What was not handed over with the brief said to a session goes after its last words.
         if (unhanded.length > 0) ended = [...unhanded, ...ended];
+        // A talk's run ends in its trace as a turn's does, so a view of the runs going lets it go: with no reply where its answer ended, else as its agent's work ended.
+        if (ask.talk !== undefined) {
+          const reached = outcome.limit ?? hit;
+          const status = outcome.status === "done" || outcome.status === "asked" ? "no-reply" : outcome.status;
+          trace.event(ref, ask.parent, { kind: "run_ended", outcome: { status, released: false, ...(reached !== undefined ? { limit: reached } : {}), ...(status === "failed" ? { error: { code: outcome.failure === "model" ? "provider" : "failed", ...(outcome.error !== undefined && outcome.error !== "" ? { detail: outcome.error } : {}), ...(outcome.broke !== undefined ? { broke: outcome.broke } : {}) } } : {}), usage: { ...budget.used } } });
+        }
       } finally {
         // Its task in its database ends with it, before its seat is let go.
         await seated?.end();

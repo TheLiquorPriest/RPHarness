@@ -120,6 +120,8 @@ export interface SessionRecord {
   stretches(): Promise<StretchRecord[]>;
   /** At the seat's open: a stretch left `working` marked `cut`, its work and the items it took kept. Answers those it settled. */
   settle(): Promise<StretchRecord[]>;
+  /** Nothing of this process works on it now: its seat is closed where nothing holds it, and opened again at its next read or write. */
+  letGo(): Promise<void>;
 }
 
 /** The records of a process's standing sessions, each on its own seat. */

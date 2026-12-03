@@ -384,6 +384,10 @@ class StandingRecord implements SessionRecord {
     });
   }
 
+  async letGo(): Promise<void> {
+    await this.#seats.letGo(this.#owner);
+  }
+
   async handed(stretch: string, items: HandedItems): Promise<void> {
     if (Object.keys(items).length === 0) return;
     await this.#onSeat(stretch, (seat) =>

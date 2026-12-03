@@ -16,6 +16,11 @@
 // cause (a turn's run, a job's, the owner's words) is settled once every stretch it caused, through
 // every session those woke, has ended and no waking words of it wait.
 //
+// This process holds a session only while it is at work: a stretch of it at work or being begun,
+// words being given to it or waking it, its last words on their way back, or a say waiting on it.
+// At rest it is let go, its seat closed where nothing else holds it, and the next words open it
+// again. A listing reads each session's record and holds none of it.
+//
 // When the harness closes, no stretch begins after, each at work is stopped where it stands and its
 // end recorded, and the close waits for everything begun here that no caller waits for (a session's
 // stretches, a run of the owner's words to its end, an answer given back, words kept): nothing of it
@@ -151,6 +156,8 @@ interface Session {
   listening: number;
   /** Its last words on their way back to those it answers: it is not idle until they are given. */
   answering: number;
+  /** Words being given to it now, until its record holds them. */
+  giving: number;
 }
 
 /** Words to a lead or a helper, which have no record: as heard, and whether they would wake. */
@@ -211,6 +218,8 @@ interface ChatState {
   readonly untold: Map<string, TraceEvent[]>;
   /** Without the host's line: each turn in the order first met. */
   readonly met: Map<string, number>;
+  /** Every session key this process has met in the chat (spoken to, or listed), held or not: what the owner may pause. */
+  readonly known: Set<SessionKey>;
   places?: PlaceLine;
 }
 
@@ -380,6 +389,11 @@ export class Standing implements StandingApi {
           else session.waitingOn.delete(target);
         }
         await this.#back(chat, working);
+      }
+      // A session no longer waited on, and at rest, is let go.
+      for (const target of targets) {
+        const waited = chat.sessions.get(target);
+        if (waited !== undefined) this.#rest(chat, waited);
       }
       this.#pulse();
     }
@@ -566,8 +580,20 @@ export class Standing implements StandingApi {
     return { id: one.heard.item, became: "at-work" };
   }
 
+  /** Words to a session, given while it counts them as being given (`Session.giving`): it is live meanwhile. */
   async #toSession(chat: ChatState, key: SessionKey, words: Words, heard: boolean, untold: TraceEvent[] | undefined): Promise<{ id: string; became: "at-work" | "inbox" | "woken" }> {
     const session = this.#session(chat, key);
+    session.giving += 1;
+    try {
+      return await this.#give(chat, session, words, heard, untold);
+    } finally {
+      session.giving -= 1;
+      this.#rest(chat, session);
+    }
+  }
+
+  async #give(chat: ChatState, session: Session, words: Words, heard: boolean, untold: TraceEvent[] | undefined): Promise<{ id: string; became: "at-work" | "inbox" | "woken" }> {
+    const key = session.key;
     const record = await session.record;
     const item = await record.give({
       to: key,
@@ -651,6 +677,7 @@ export class Standing implements StandingApi {
           this.#d.log.error("A standing session's stretch could not be begun; its words wait in its inbox.", { user: chat.user, chat: chat.chat, key: session.key, error: errorText(error) });
         } finally {
           session.pumping = false;
+          this.#rest(chat, session);
           this.#pulse();
         }
       })(),
@@ -863,6 +890,7 @@ export class Standing implements StandingApi {
           .catch((error: unknown) => this.#d.log.error("A standing session's last words could not be given back to whoever spoke to it.", { key: session.key, to: id, error: errorText(error) }))
           .finally(() => {
             session.answering -= 1;
+            this.#rest(chat, session);
             this.#pulse();
           }),
       );
@@ -910,7 +938,13 @@ export class Standing implements StandingApi {
     state.stopped = true;
     for (const stretch of state.stretches) if (stretch.cause === state) this.#stopStretch(stretch);
     for (const item of [...state.pending]) {
-      for (const chat of this.#chats.values()) for (const session of chat.sessions.values()) if (session.waking.has(item)) this.#unwake(session, item);
+      for (const chat of this.#chats.values()) {
+        for (const session of [...chat.sessions.values()]) {
+          if (!session.waking.has(item)) continue;
+          this.#unwake(session, item);
+          this.#rest(chat, session);
+        }
+      }
     }
     this.#pulse();
   }
@@ -970,6 +1004,7 @@ export class Standing implements StandingApi {
     return state.places;
   }
 
+  /** Each of the chat's sessions as its record stands, read and not held: one this process does not hold now is opened for the read and let go after it; `live` only for one at work, waited on, or being given words now. */
   async views(user: string, chat: string): Promise<StandingView[]> {
     if (this.#d.records === undefined) return [];
     const state = this.#chat(user, chat);
@@ -978,10 +1013,11 @@ export class Standing implements StandingApi {
     const line = this.#lineOf(state, (await this.#d.head(user, chat)).session, undefined);
     const out: StandingView[] = [];
     for (const [key, about] of Object.entries(known)) {
-      const live = state.sessions.has(key);
-      const session = this.#session(state, key);
-      const record = await session.record;
-      const [stretches, waiting] = await Promise.all([record.stretches(), record.waiting(line)]);
+      state.known.add(key);
+      const { session, stretches, waiting } = await this.#read(state, key, async (record) => {
+        const [stretches, waiting] = await Promise.all([record.stretches(), record.waiting(line)]);
+        return { session: record.session, stretches, waiting };
+      });
       const places = await line(stretches.map((stretch) => stretch.turn));
       let last: { stretch: StretchRecord; place: number } | undefined;
       stretches.forEach((stretch, at) => {
@@ -991,19 +1027,21 @@ export class Standing implements StandingApi {
       });
       const words = waiting.filter((item) => item.wake).length;
       const newest = last?.stretch;
+      // As it stands once the read is done: it may have been woken meanwhile.
+      const held = state.sessions.get(key);
       out.push({
         key,
-        session: record.session,
+        session,
         definition: about.definition,
         ...(about.plays !== undefined ? { plays: about.plays } : {}),
-        state: this.#stateOf(user, chat, session) ?? "idle",
+        state: this.#stateOf(user, chat, key, held),
         stretches: stretches.length,
         ...(newest !== undefined
           ? { last: { stretch: newest.id, turn: newest.turn, ...("job" in newest.cause && newest.cause.job !== undefined ? { job: newest.cause.job } : {}), status: newest.status, began: newest.began, ...(newest.ended !== undefined ? { ended: newest.ended } : {}), usage: newest.usage ?? emptyUsage(), words: newest.words ?? "" } }
           : {}),
         ...(newest?.window !== undefined ? { window: newest.window } : {}),
         waiting: { words, payloads: waiting.length - words },
-        ...(live ? { live: true as const } : {}),
+        ...(held !== undefined && this.#busy(state, held) ? { live: true as const } : {}),
       });
     }
     return out;
@@ -1014,13 +1052,27 @@ export class Standing implements StandingApi {
     const state = this.#chat(user, chat);
     const out: StretchView[] = [];
     for (const key of Object.keys(await this.#keys(user, chat))) {
-      const record = await this.#session(state, key).record;
-      for (const stretch of await record.stretches()) {
+      for (const stretch of await this.#read(state, key, (record) => record.stretches())) {
         if (stretch.turn !== turn) continue;
         out.push({ key, stretch: stretch.id, turn: stretch.turn, cause: stretch.cause, status: stretch.status, began: stretch.began, ...(stretch.ended !== undefined ? { ended: stretch.ended } : {}) });
       }
     }
     return out;
+  }
+
+  /** Reads a session's record: the one this process holds, or one opened for the read alone and let go after it, so a look holds nothing. */
+  async #read<T>(state: ChatState, key: SessionKey, read: (record: SessionRecord) => Promise<T>): Promise<T> {
+    const held = state.sessions.get(key);
+    if (held !== undefined) return read(await held.record);
+    const records = this.#d.records!;
+    const scope: Scope = { user: state.user, chat: state.chat, session: records.sessionOf(key) };
+    const record = await records.open(scope, key, () => this.#ancestors(scope));
+    try {
+      return await read(record);
+    } finally {
+      // Unless words reached it meanwhile and it is held now.
+      if (!state.sessions.has(key)) await record.letGo();
+    }
   }
 
   atWork(run: string): SessionAtWork[] {
@@ -1029,7 +1081,7 @@ export class Standing implements StandingApi {
       for (const session of chat.sessions.values()) {
         const stretch = session.stretch;
         if (stretch?.ref === undefined || stretch.cause.run.ids.run !== run) continue;
-        const state = this.#stateOf(chat.user, chat.chat, session);
+        const state = this.#stateOf(chat.user, chat.chat, session.key, session);
         out.push({
           key: session.key,
           agent: stretch.ref.id,
@@ -1044,12 +1096,26 @@ export class Standing implements StandingApi {
     return out;
   }
 
-  /** Where a session stands now: held by the owner, listening, waiting in a say, working; idle where none of these. */
-  #stateOf(user: string, chat: string, session: Session): StandingView["state"] | undefined {
-    if (this.#d.holds.sessionHeld(user, chat, session.key)) return "paused";
-    if (session.stretch === undefined) return "idle";
+  /** Where a session stands now: held by the owner, listening, waiting in a say, working; idle where none of these, or where this process holds none of it. */
+  #stateOf(user: string, chat: string, key: SessionKey, session: Session | undefined): StandingView["state"] {
+    if (this.#d.holds.sessionHeld(user, chat, key)) return "paused";
+    if (session?.stretch === undefined) return "idle";
     if (session.listening > 0) return "listening";
     return session.waits > 0 ? "waiting" : "working";
+  }
+
+  /** Whether a session is at work: a stretch of it at work or being begun, words of it waking or being given, its last words on their way back, or a say waiting on it. */
+  #busy(chat: ChatState, session: Session): boolean {
+    if (session.stretch !== undefined || session.pumping || session.waking.size > 0 || session.answering > 0 || session.giving > 0 || session.waits > 0 || session.listening > 0) return true;
+    for (const waiter of chat.waiters) if (!waiter.done && (waiter.target === session.key || waiter.members.has(session.key))) return true;
+    return false;
+  }
+
+  /** A session at rest is let go: this process holds nothing of it, and its seat is closed where nothing else holds it; the next words open it again. */
+  #rest(chat: ChatState, session: Session): void {
+    if (chat.sessions.get(session.key) !== session || this.#busy(chat, session)) return;
+    chat.sessions.delete(session.key);
+    this.#hold(session.record.then((record) => record.letGo()));
   }
 
   async tell(user: string, chat: string, key: SessionKey, words: string, options: { wake?: boolean; urgent?: boolean } = {}): Promise<"at-work" | "inbox" | "woken" | false> {
@@ -1102,17 +1168,18 @@ export class Standing implements StandingApi {
       if (at.user === scope.user && at.chat === scope.chat && cause.run.ids.turn === turn) this.#stopCause(cause);
     }
     const chat = this.#chats.get(chatKey(scope.user, scope.chat));
-    for (const session of chat?.sessions.values() ?? []) {
+    for (const session of [...(chat?.sessions.values() ?? [])]) {
       if (session.stretch?.turn === turn) this.#stopStretch(session.stretch);
       for (const [id, waking] of [...session.waking]) if (waking.turn === turn) this.#unwake(session, id);
+      this.#rest(chat!, session);
     }
     this.#pulse();
   }
 
-  /** Whether a key is a session or a lead this process holds. */
+  /** Whether a key is a session this process has met or a lead it holds. */
   #known(user: string, chat: string, key: SessionKey): boolean {
     const state = this.#chats.get(chatKey(user, chat));
-    return state !== undefined && (state.sessions.has(key) || state.leads.has(key));
+    return state !== undefined && (state.known.has(key) || state.leads.has(key));
   }
 
   // ---------------------------------------------------------------- the registry
@@ -1121,7 +1188,7 @@ export class Standing implements StandingApi {
     const key = chatKey(user, chat);
     let state = this.#chats.get(key);
     if (state === undefined) {
-      state = { user, chat, sessions: new Map(), leads: new Map(), helpers: new Map(), waiters: new Set(), windows: new Map(), named: new Map(), untold: new Map(), met: new Map() };
+      state = { user, chat, sessions: new Map(), leads: new Map(), helpers: new Map(), waiters: new Set(), windows: new Map(), named: new Map(), untold: new Map(), met: new Map(), known: new Set() };
       this.#chats.set(key, state);
     }
     return state;
@@ -1142,13 +1209,16 @@ export class Standing implements StandingApi {
       return opened;
     })();
     const plays = chat.named.get(key);
-    const session: Session = { key, definition, session: sessionId, ...(plays !== undefined ? { plays } : {}), record, pumping: false, waking: new Map(), waits: 0, waitingOn: new Map(), listening: 0, answering: 0 };
+    const session: Session = { key, definition, session: sessionId, ...(plays !== undefined ? { plays } : {}), record, pumping: false, waking: new Map(), waits: 0, waitingOn: new Map(), listening: 0, answering: 0, giving: 0 };
     chat.sessions.set(key, session);
+    // Its key is kept for the chat once: a session met again after it was let go is listed already.
+    const met = chat.known.has(key);
+    chat.known.add(key);
     record.catch(() => {
       if (chat.sessions.get(key) === session) chat.sessions.delete(key);
     });
     this.#hold(record);
-    this.#hold(this.#remember(chat, key, definition, plays?.id));
+    if (!met) this.#hold(this.#remember(chat, key, definition, plays?.id));
     return session;
   }
 

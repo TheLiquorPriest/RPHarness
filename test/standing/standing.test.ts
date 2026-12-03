@@ -52,6 +52,11 @@ class FakeRecord implements SessionRecord {
   }
   keepWindow(): void {}
   async handed(): Promise<void> {}
+  /** How many times this process let go of it. */
+  letGos = 0;
+  async letGo(): Promise<void> {
+    this.letGos += 1;
+  }
   async end(stretch: string, status: StretchRecord["status"], end: { words: string }): Promise<void> {
     const record = this.kept.find((one) => one.id === stretch)!;
     record.status = status;
@@ -142,10 +147,12 @@ function rig(options: { line?: boolean } = {}) {
     return run;
   };
   const ended: string[] = [];
+  const opened: string[] = [];
   const sessionRecords: SessionRecords = {
     sessionOf: (key) => `st-${key.replace(/[^A-Za-z0-9_-]/g, "-")}`,
     exists: async (_s, key) => records.has(key),
     open: async (scope, key) => {
+      opened.push(key);
       let record = records.get(key);
       if (record === undefined) records.set(key, (record = new FakeRecord(key, scope.session)));
       return record;
@@ -173,7 +180,7 @@ function rig(options: { line?: boolean } = {}) {
   const lead: AgentRef = { id: "author", definition: "author", key: "author" };
   const helper: AgentRef = { id: "author.1", definition: "scout" };
   const ofKind = <K extends TraceEvent["kind"]>(kind: K) => events.filter((record) => record.event.kind === kind).map((record) => ({ ...record, event: record.event as Extract<TraceEvent, { kind: K }> }));
-  return { standing, records, events, host, inputs, scripts, steered, causeRun, scope, lead, helper, ofKind, holds, ended, values };
+  return { standing, records, opened, events, host, inputs, scripts, steered, causeRun, scope, lead, helper, ofKind, holds, ended, values };
 }
 
 function words(r: Rig, to: string, text: string, more: Partial<Parameters<Standing["say"]>[0]> = {}) {
@@ -181,6 +188,36 @@ function words(r: Rig, to: string, text: string, more: Partial<Parameters<Standi
 }
 
 describe("a standing session's life", () => {
+
+  test("a listing reads each session and holds none: none is live after it, listed twice; one woken is live while its stretch runs, and not once it settles", async () => {
+    const r = rig();
+    const cause = r.standing.cause(r.causeRun("run1", "t1"));
+    const keys = ["character:c-12", "gm", "head"];
+    for (const key of keys) expect(await words(r, key, "a note", { cause, wake: false })).toMatchObject({ kind: "given", became: "inbox" });
+    await settle();
+    // Given its words and at rest, each was let go.
+    expect(keys.map((key) => r.records.get(key)!.letGos)).toEqual([1, 1, 1]);
+    const opened = r.opened.length;
+    for (let round = 0; round < 2; round += 1) {
+      const views = await r.standing.views(USER, CHAT);
+      expect(views.map((view) => [view.key, view.live ?? false, view.state, view.waiting.payloads]).sort()).toEqual(keys.map((key) => [key, false, "idle", 1]));
+    }
+    // Each listing opened each record for its read, as none was held, and let it go after.
+    expect(r.opened.length).toBe(opened + 6);
+    expect(keys.map((key) => r.records.get(key)!.letGos)).toEqual([3, 3, 3]);
+
+    const hold = deferred<string>();
+    r.scripts.set("gm", async () => await hold.promise);
+    expect(await words(r, "gm", "go", { cause })).toMatchObject({ became: "woken" });
+    await settle();
+    const working = await r.standing.views(USER, CHAT);
+    expect(working.map((view) => [view.key, view.live ?? false]).sort()).toEqual([["character:c-12", false], ["gm", true], ["head", false]]);
+    expect(working.find((view) => view.key === "gm")?.state).toBe("working");
+    hold.resolve("done");
+    await cause.settled();
+    await settle();
+    expect((await r.standing.views(USER, CHAT)).every((view) => view.live === undefined)).toBe(true);
+  });
   test("waking words begin a stretch; a payload waits for the next, which takes both", async () => {
     const r = rig();
     const run = r.causeRun("run1", "t1");

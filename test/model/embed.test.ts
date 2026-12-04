@@ -55,4 +55,35 @@ describe("embed", () => {
     expect(refused.status === "failed" && refused.words).not.toContain(KEY);
     await r.done();
   });
+
+  test("a text longer than one text may be is embedded from its start, with the others of its batch, and said in the log once; the text given stays whole; a model that refuses a text as too long is answered with the setting to change", async () => {
+    // Invented: one text far longer than the 16 characters (5 tokens at 3.2 characters each) the setting lets one text be.
+    const long = "The harbor master's ledger lists every boat that came in on the spring tide.";
+    const texts = Object.freeze(["a quay", long, "a gull"]);
+    const r = rig({
+      script: (sent) => {
+        const input = bodyOf(sent).input as string[];
+        if (input.some((t) => t.length > 20)) return failed(400, { error: { message: "This model's maximum context length is 8 tokens, however you requested 24 tokens. Please reduce your input." } });
+        return json({ model: "served-embed", data: input.map((t, index) => ({ index, embedding: [t.length, index] })) });
+      },
+      global: "embedding:\n  connection: Local\n  model: served-embed\n  inputTokens: 5\n",
+    });
+    await r.layer.api.save(USER, { name: "Local", provider: "openai-compatible", auth: "key", baseUrl: "http://127.0.0.1:8080/v1", model: "served-model" }, KEY);
+    expect(await r.clock.settle(r.layer.api.embed(USER, texts))).toEqual({ status: "embedded", connection: "Local", model: "served-embed", vectors: [[6, 0], [16, 1], [6, 2]] });
+    expect(r.sent.map((s) => bodyOf(s).input)).toEqual([["a quay", long.slice(0, 16), "a gull"]]);
+    expect(texts[1]).toBe(long);
+    const said = r.logs.filter((line) => line.includes("cut where it is sent"));
+    expect(said).toHaveLength(1);
+    expect(said[0]).toContain("text 2 of 3");
+    expect(said[0]).toContain(`${long.length} characters`);
+    expect(said[0]).toContain("its first 16 characters were embedded");
+    expect(said[0]).toContain('The setting "Tokens of one text embedded"');
+
+    r.configs.global = "embedding:\n  connection: Local\n  model: served-embed\n  inputTokens: ~\n";
+    const refused = await r.clock.settle(r.layer.api.embed(USER, texts));
+    expect(refused.status).toBe("failed");
+    expect(refused.status === "failed" && refused.words).toContain('The setting "Tokens of one text embedded" on the Settings page says how many tokens of one text are sent');
+    expect(refused.status === "failed" && refused.words).toContain('set it to what the model "served-embed" takes, or lower');
+    await r.done();
+  });
 });

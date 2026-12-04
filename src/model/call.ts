@@ -92,6 +92,8 @@ export interface CallDeps {
   id(): string;
   setTimeout(run: () => void, ms: number): unknown;
   clearTimeout(handle: unknown): void;
+  /** The layer's log, at info: what a call did that is no failure and should not run silent (a text cut where it is sent for its vectors). */
+  log(text: string): void;
   /** The model layer's settings at a scope's levels, read as each call is made. */
   settings(scope: Scope | UserScope): Promise<ModelSettings>;
   /** The model layer's texts at a scope's levels, read as each call is made. */

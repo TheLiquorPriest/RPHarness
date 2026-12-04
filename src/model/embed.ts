@@ -3,10 +3,13 @@
 // host calls a model to build its index. pi-ai has no embedding call, so the layer speaks each
 // provider's endpoint itself: OpenAI's shape (OpenAI, Mistral, OpenAI-compatible servers) and
 // Google's batch call; kinds.ts says which provider offers which. Texts go `embedding.batch` to a
-// request, and each request keeps the rules every call keeps: it follows no redirect, the
-// connection's key and headers go only where they were given for (book.ts), it waits no longer than
+// request, each as much of it as `embedding.inputTokens` lets one text be: a longer one is embedded
+// from its start and said in the log, the text itself the caller's, whole, so that one long text no
+// longer fails its batch on every search. Each request keeps the rules every call keeps: it follows
+// no redirect, the connection's key and headers go only where they were given for (book.ts), it waits no longer than
 // the provider wait, one that met no server or a 429 or 5xx is made again as a failed call is (its kind switched on, the wait as the settings say), it
-// holds its connection's throttle, and no secret is in its failure words.
+// holds its connection's throttle, and no secret is in its failure words. A provider's refusal of a
+// text as too long names the setting.
 
 import type { Embedded } from "../contract";
 import { MODELS } from "../harness/settings/models";
@@ -28,6 +31,8 @@ const OFFERING = KINDS.filter((k) => k.embeddings !== undefined)
   .join(", ");
 
 const STOPPED = "Making the vectors was stopped.";
+/** A provider's words for an input longer than its model takes, as OpenAI's, Mistral's and the compatible servers' refusals put it. */
+const TOO_LONG = /too long|too many tokens|context length|maximum.{0,40}tokens|token limit|exceeds?.{0,40}tokens|input length/i;
 
 function isVector(value: unknown): value is number[] {
   return Array.isArray(value) && value.length > 0 && value.every((n) => typeof n === "number" && Number.isFinite(n));
@@ -107,6 +112,19 @@ export async function embed(deps: CallDeps, texts: readonly string[], signal?: A
   if (set.model === undefined) return failed(`${settingWords(MODELS.embeddingModel)} names no model to make embeddings on the connection "${connection.name}": name one of its provider's embedding models.`);
   const model = set.model;
   if (texts.length === 0) return { status: "embedded", connection: connection.name, model, vectors: [] };
+  // A text longer than one text may be is sent from its start, cut where a character ends; each such text is said once, by its place among those asked for, its opening, its length and what was sent of it.
+  const most = set.inputTokens === undefined ? undefined : Math.max(1, Math.floor(set.inputTokens * settings.charsPerToken));
+  const sent =
+    most === undefined
+      ? texts
+      : texts.map((text, at) => {
+          if (text.length <= most) return text;
+          const high = text.charCodeAt(most - 1);
+          const end = most > 1 && high >= 0xd800 && high <= 0xdbff ? most - 1 : most;
+          const opening = text.slice(0, 60).replace(/\s+/g, " ").trim();
+          deps.log(`A text was cut where it is sent for its vectors on "${connection.name}" (${model}): text ${at + 1} of ${texts.length}, beginning "${opening}", is ${text.length} characters, about ${Math.ceil(text.length / settings.charsPerToken)} tokens, more than the ${set.inputTokens} one text may be; its first ${end} characters were embedded, and the text itself is kept whole. ${settingWords(MODELS.embeddingInputTokens)} says how much of one text is sent.`);
+          return text.slice(0, end);
+        });
   if (signal?.aborted === true) return failed(STOPPED);
 
   const signing = await deps.book.signing(connection);
@@ -139,7 +157,9 @@ export async function embed(deps: CallDeps, texts: readonly string[], signal?: A
       }
       const text = await response.text();
       if (!response.ok) {
-        const failed = failureWords(`${response.status}: ${text}`);
+        const said = failureWords(`${response.status}: ${text}`);
+        // A text the model takes less of than the setting lets one be: the words say what to set.
+        const failed = (response.status === 400 || response.status === 413 || response.status === 422) && TOO_LONG.test(text) ? `${said} ${settingWords(MODELS.embeddingInputTokens)} says how many tokens of one text are sent (${set.inputTokens ?? "none: each text whole"} now): set it to what the model "${model}" takes, or lower.` : said;
         if (response.status !== 429 && (response.status < 500 || response.status > 599)) return { failed };
         const asked = askedWait(response.headers, deps.now());
         return { failed, again: { status: response.status, ...(asked !== undefined ? { asked } : {}) } };
@@ -167,7 +187,7 @@ export async function embed(deps: CallDeps, texts: readonly string[], signal?: A
   const terms = retryTermsOf(settings);
   const forever = new AbortController().signal;
   for (let from = 0; from < texts.length; from += set.batch) {
-    const batch = texts.slice(from, from + set.batch);
+    const batch = sent.slice(from, from + set.batch);
     // Its connection's throttle: a place among its calls at once and room in its minute, the texts' tokens estimated as every call's are.
     const estimate = Math.ceil(batch.reduce((n, t) => n + t.length, 0) / settings.charsPerToken);
     const taken = await deps.throttles.take(connection.id, throttleOf(settings, connection), estimate, signal ?? forever, () => () => {});

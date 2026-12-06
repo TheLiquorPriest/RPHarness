@@ -26,6 +26,8 @@ export interface WindowToolDeps {
   weights(): { cached: number; write: number };
   /** The run's shared windows; none: there are none here. */
   shared?: SharedWindows;
+  /** A member as written (`@<definition>:<name>`, a definition's name, `*`), as the window keeps it: a session's name as the key the host finds for it, or nobody, with the nearest names it gives. None: kept as written. */
+  member?(who: string): Promise<{ who: string } | { nobody: true; near?: string[] }>;
 }
 
 const LIVES: readonly WindowLife[] = ["turn", "scene", "chat"];
@@ -43,11 +45,44 @@ function membersOf(value: JsonValue | undefined): WindowMember[] {
 
 /** A shared window's refusal as its line (`shared_<why>`), with what it names. */
 export function refusedLine(refused: Exclude<WindowAnswer, { ok: unknown }>, words: Words): string | undefined {
-  return words(`shared_${refused.refused}`, { window: refused.window, ...(refused.part !== undefined ? { part: refused.part } : {}), ...(refused.owner !== undefined ? { owner: refused.owner } : {}), ...(refused.times !== undefined ? { times: refused.times } : {}) });
+  return words(`shared_${refused.refused}`, { window: refused.window, ...(refused.part !== undefined ? { part: refused.part } : {}), ...(refused.owner !== undefined ? { owner: refused.owner } : {}), ...(refused.times !== undefined ? { times: refused.times } : {}), ...(refused.who !== undefined ? { who: refused.who } : {}), ...(refused.near !== undefined ? { near: refused.near } : {}) });
+}
+
+/** The members a change names, each as the window keeps it (`WindowToolDeps.member`); the first that names nobody refuses the whole change. */
+async function membersNamed(whos: readonly string[], window: string, member: WindowToolDeps["member"]): Promise<string[] | Exclude<WindowAnswer, { ok: unknown }>> {
+  if (member === undefined) return [...whos];
+  const kept: string[] = [];
+  for (const who of whos) {
+    const got = await member(who);
+    if ("nobody" in got) return { refused: "no_member", window, who, ...(got.near !== undefined ? { near: got.near } : {}) };
+    kept.push(got.who);
+  }
+  return kept;
+}
+
+/**
+ * The members a change takes out, each as the window keeps it: a session's name as the key the host
+ * finds for it, and as written too where the window holds it so; one the host finds nobody for, as
+ * written. Taking out is never refused for a name.
+ */
+async function removed(whos: readonly string[], agent: AgentRef, window: string, shared: SharedWindows, member: WindowToolDeps["member"]): Promise<string[]> {
+  if (member === undefined || whos.length === 0) return [...whos];
+  const view = await shared.read(agent, window);
+  const held = "ok" in view ? new Set([view.ok.members.owner, ...view.ok.members.writers, ...view.ok.members.readers]) : new Set<string>();
+  const out = new Set<string>();
+  for (const who of whos) {
+    const got = await member(who);
+    if ("nobody" in got) out.add(who);
+    else {
+      out.add(got.who);
+      if (held.has(who)) out.add(who);
+    }
+  }
+  return [...out];
 }
 
 /** What one call asks of shared windows, done in order: each answer's line, and whether any was refused. */
-async function sharedAsked(given: Readonly<Record<string, JsonValue>>, agent: AgentRef, window: Window | undefined, shared: SharedWindows | undefined, words: Words): Promise<{ lines: string[]; refused: boolean; asked: boolean }> {
+async function sharedAsked(given: Readonly<Record<string, JsonValue>>, agent: AgentRef, window: Window | undefined, shared: SharedWindows | undefined, member: WindowToolDeps["member"], words: Words): Promise<{ lines: string[]; refused: boolean; asked: boolean }> {
   const make = given["make"] === undefined || given["make"] === null ? undefined : fieldsOf(given["make"]);
   const members = given["members"] === undefined || given["members"] === null ? undefined : fieldsOf(given["members"]);
   const lock = given["lock"] === undefined || given["lock"] === null ? undefined : fieldsOf(given["lock"]);
@@ -74,15 +109,19 @@ async function sharedAsked(given: Readonly<Record<string, JsonValue>>, agent: Ag
       const part = text(fields, "name");
       return part === undefined ? [] : [{ name: part.trim(), text: text(fields, "text") ?? "" }];
     }) : [];
-    const got = await shared.make(agent, name, { life, members: membersOf(make["members"]), parts });
+    const asked = membersOf(make["members"]);
+    const named = await membersNamed(asked.map((one) => one.who), name, member);
+    const got = Array.isArray(named) ? await shared.make(agent, name, { life, members: asked.map((one, at) => ({ who: named[at] ?? one.who, as: one.as })), parts }) : named;
     said(got, "made", { window: name, life, [life]: true, parts: "ok" in got ? got.ok.parts.length : 0 });
   }
   if (members !== undefined) {
     const name = text(members, "name")?.trim() ?? "";
-    const add = membersOf(members["add"]);
-    const remove = names(members["remove"]).map((item) => item.name.trim());
-    const got = await shared.members(agent, name, { ...(add.length > 0 ? { add } : {}), ...(remove.length > 0 ? { remove } : {}) });
-    said(got, "members_changed", { window: name, ...(add.length > 0 ? { added: add.map((member) => `${member.who} (${member.as})`) } : {}), ...(remove.length > 0 ? { removed: remove } : {}) });
+    const asked = membersOf(members["add"]);
+    const named = await membersNamed(asked.map((one) => one.who), name, member);
+    const add = Array.isArray(named) ? asked.map((one, at) => ({ who: named[at] ?? one.who, as: one.as })) : [];
+    const remove = Array.isArray(named) ? await removed(names(members["remove"]).map((item) => item.name.trim()), agent, name, shared, member) : [];
+    const got = Array.isArray(named) ? await shared.members(agent, name, { ...(add.length > 0 ? { add } : {}), ...(remove.length > 0 ? { remove } : {}) }) : named;
+    said(got, "members_changed", { window: name, ...(add.length > 0 ? { added: add.map((one) => `${one.who} (${one.as})`) } : {}), ...(remove.length > 0 ? { removed: remove } : {}) });
   }
   if (lock !== undefined) {
     const name = text(lock, "name")?.trim() ?? "";
@@ -190,7 +229,7 @@ export function windowTool(deps: WindowToolDeps): OwnTool {
       const words = await deps.words();
       const window = deps.of(ctx.agent);
       const given = fieldsOf(args);
-      const shared = await sharedAsked(given, ctx.agent, window, deps.shared, words);
+      const shared = await sharedAsked(given, ctx.agent, window, deps.shared, deps.member, words);
       const handoff = given["handoff"] === undefined || given["handoff"] === null ? undefined : fieldsOf(given["handoff"]);
       const asked: WindowAsk = {
         letGo: names(given["let_go"]),

@@ -227,6 +227,9 @@ What a host gives for them:
   the definition that asks, so a group named as a person is named is not taken for that person. A
   session of a definition that plays someone is keyed `<definition>:<id>`; without the port, or where
   it finds nobody, the call starts an agent of its own.
+- `near(scope, definition, name)`, optional: the names the host holds for that definition that are
+  nearest to a name `played` found nobody for, nearest first. The harness asks it only then, and puts
+  them in its answer to whoever named nobody. A host without it is answered with no names.
 - **`Places.windows`**: the folder of the chat's own shared windows, ending in `/`, which RPH writes
   as itself (`by: "harness"`). Without it they are kept in the session's folder.
 - **`AttachMoment.stretch`**, told to `events.attachments` for a stretch's items: its key, whether it

@@ -6,7 +6,7 @@
 // which no model is asked, is not in force.
 
 import { afterEach, describe, expect, test } from "bun:test";
-import type { FactValue } from "../../src/contract/index";
+import type { AgentRef, FactValue } from "../../src/contract/index";
 import { createRuleRun } from "../../src/files/engine";
 import type { OwnFactValues, RuleMemory, RuleRun } from "../../src/files/index";
 import { createFacts, loadGuidance } from "../../src/files/index";
@@ -296,6 +296,35 @@ describe("`repeat:`", () => {
     const second = await run(first.memory());
     expect((await second.runEnd.due({ agent: author, call: 1 })).map((f) => f.firing.rule)).toEqual(["each"]);
     expect((await (await run()).runEnd.due({ agent: author, call: 1 })).map((f) => f.firing.rule)).toEqual(["each", "once"]);
+  });
+});
+
+describe("`repeat: once per session` for a standing session", () => {
+  test("counts for each session alone over its life; where a build before this one recorded part of its work, what the run's memory notes as given counts too", async () => {
+    b = await bench({ chat: { "rules/once.md": "---\ndescription: Once.\nagents: all\nat: run-end\nrepeat: once per session\n---\nOnce.\n" } });
+    const rules = async (r: RuleRun, agent: AgentRef) => (await r.runEnd.due({ agent, call: 1 })).map((f) => f.firing.rule);
+    const mara: AgentRef = { id: "keeper_mara", definition: "keeper", key: "keeper:mara" };
+    const tomas: AgentRef = { id: "keeper_tomas", definition: "keeper", key: "keeper:tomas" };
+    // A build before this one gave it to the definition's sessions and noted so in the run's memory.
+    const before = await run();
+    expect(await rules(before, mara)).toEqual(["once"]);
+    const memory = before.memory();
+    // A session whose work that build recorded is not given it again.
+    const upgraded = await run(memory);
+    upgraded.standing(mara, { fired: [], fire: () => undefined, older: true });
+    expect(await rules(upgraded, mara)).toEqual([]);
+    // Each session of this build's is given it once, by its own list.
+    const now = await run(memory);
+    const told: string[] = [];
+    now.standing(mara, { fired: [], fire: (key) => told.push(`mara ${key}`) });
+    now.standing(tomas, { fired: [], fire: (key) => told.push(`tomas ${key}`) });
+    expect(await rules(now, mara)).toEqual(["once"]);
+    expect(await rules(now, tomas)).toEqual(["once"]);
+    expect(await rules(now, mara)).toEqual([]);
+    expect(told).toEqual(["mara once keeper", "tomas once keeper"]);
+    const later = await run(now.memory());
+    later.standing(mara, { fired: ["once keeper"], fire: () => undefined });
+    expect(await rules(later, mara)).toEqual([]);
   });
 });
 

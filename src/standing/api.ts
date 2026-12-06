@@ -105,6 +105,8 @@ export interface BegunStretch {
   held: HandedItems;
   /** The rules `repeat: once per session` given to the session in the work the stretch is laid, by `<rule> <definition>`: none where it is opened afresh on its line. */
   fired: string[];
+  /** Some stretch of that work was recorded by a build before rules were kept with the record: what the run's rule memory notes as given counts too. */
+  older?: true;
 }
 
 /** One standing session's record on its own seat. */
@@ -165,7 +167,7 @@ export interface StretchInput {
   /** The items its session's work on its line holds already (`BegunStretch.held`): one held with the same text is not handed again. */
   held?: HandedItems;
   /** The rules `repeat: once per session` given to its session over its life (`BegunStretch.fired`), and where one given now is told: such a rule counts for this session alone. */
-  rules?: { fired: readonly string[]; fire(key: string): void };
+  rules?: { fired: readonly string[]; fire(key: string): void; older?: boolean };
   window: { kept?: KeptWindow; keep(kept: KeptWindow): void };
   /**
    * Who said the words that woke the stretch, and the shared window they were said into where they

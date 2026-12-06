@@ -340,6 +340,8 @@ class StandingRecord implements SessionRecord {
         status: "working",
         began: Date.now(),
         from: entries.at(-1)?.id ?? 0,
+        // Kept from its start, so a stretch with none was recorded by a build before rules were kept here.
+        fired: [],
       };
       record.took = await seat.harness.commit(async (tx) => {
         await tx.doc(STRETCH, id, plain(record));
@@ -363,7 +365,7 @@ class StandingRecord implements SessionRecord {
           const input = work.input(one);
           return input !== undefined && holding.has(input);
         }),
-        fired: firedOf(base, replayed, byId),
+        ...firedOf(base, replayed, byId),
       };
     } catch (error) {
       // A stretch recorded that cannot begin ends failed, its taken items given back (its input was never laid), so nothing stays at work that is not.
@@ -752,13 +754,17 @@ function heldOf(base: StoredStretch | undefined, replayed: readonly StoredStretc
 /**
  * The rules `repeat: once per session` given to the session in the work a new stretch is laid: those
  * given in each stretch of its start's work, back to the first, and in each stretch laid after the
- * start. A session opened afresh on its line (none of them) has been given none.
+ * start. A session opened afresh on its line (none of them) has been given none. `older`: one of them
+ * was recorded by a build before these were kept, which kept them in the run's rule memory instead.
  */
-function firedOf(base: StoredStretch | undefined, replayed: readonly StoredStretch[], byId: ReadonlyMap<string, StoredStretch>): string[] {
+function firedOf(base: StoredStretch | undefined, replayed: readonly StoredStretch[], byId: ReadonlyMap<string, StoredStretch>): { fired: string[]; older?: true } {
   const fired = new Set<string>();
   const seen = new Set<string>();
+  let older = false;
   const add = (stretch: StoredStretch | undefined): void => {
-    for (const key of stretch?.fired ?? []) fired.add(key);
+    if (stretch === undefined) return;
+    if (stretch.fired === undefined) older = true;
+    for (const key of stretch.fired ?? []) fired.add(key);
   };
   for (let at = base; at !== undefined && !seen.has(at.id); at = at.base !== undefined ? byId.get(at.base) : undefined) {
     seen.add(at.id);
@@ -766,7 +772,7 @@ function firedOf(base: StoredStretch | undefined, replayed: readonly StoredStret
     for (const id of at.replayed) add(byId.get(id));
   }
   for (const stretch of replayed) add(stretch);
-  return [...fired];
+  return { fired: [...fired], ...(older ? { older: true as const } : {}) };
 }
 
 /** A stretch's work as items of the conversation: as it stood at its last entry, or its own work alone. */

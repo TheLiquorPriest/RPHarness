@@ -583,9 +583,11 @@ export interface RuleRun {
   /**
    * `agent` is a standing session's stretch: a rule `repeat: once per session` counts for that
    * session alone, over its whole life, by the list its record keeps (`fired`, by `<rule>
-   * <definition>`), and each rule that fires for it first is told to that record (`fire`).
+   * <definition>`), and each rule that fires for it first is told to that record (`fire`). Where a
+   * build before this one recorded some of its work (`older`), a rule that build's memory notes as
+   * given in this session (`RuleMemory.session`) was given to it too.
    */
-  standing(agent: AgentRef, session: { fired: readonly string[]; fire(key: string): void }): void;
+  standing(agent: AgentRef, session: { fired: readonly string[]; fire(key: string): void; older?: boolean }): void;
 }
 
 // ---------------------------------------------------------------- config

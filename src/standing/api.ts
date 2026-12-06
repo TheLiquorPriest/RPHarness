@@ -254,14 +254,17 @@ export interface Say {
 /**
  * What became of words said: the stretch that took them answered (`answered`), each woken member of a
  * window did (`window`), the one waited on asked back first (`asked`), they were given and the call
- * did not wait (`given`), or they reached nobody (`off`).
+ * did not wait (`given`), or they reached nobody (`off`). Words into a window carry each member's name
+ * the host found nobody for (`nobody`), with the names nearest it where it gives them; where every
+ * name found nobody, the answer is `off` with them alone.
  */
-export type SayAnswer =
+export type SayAnswer = (
   | { kind: "answered"; by: SessionKey; stretch: string; status: StretchStatus; words: string }
   | { kind: "window"; window: string; answers: { by: SessionKey; stretch: string; status: StretchStatus; words: string }[] }
   | { kind: "asked"; by: SessionKey; words: string; window?: string }
   | { kind: "given"; item: string; became: "at-work" | "inbox" | "woken" }
-  | { kind: "off"; why: "left" | "stopped" | "no-session" };
+  | { kind: "off"; why: "left" | "stopped" | "no-session" }
+) & { nobody?: { who: SessionKey; near?: string[] }[] };
 
 /** Words heard (`listen`): each with who said them, under which turn, and the window they were said into. */
 export interface Heard {

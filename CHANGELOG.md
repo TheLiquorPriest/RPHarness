@@ -2,6 +2,20 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 1.2.2.4.03 (patch of "Michel Delving", alpha), 6 Dec 2026
+
+**Mended**
+
+- **A wait into a shared window holds every member it wakes.** Since 1.2.2.4.01 each member's name was looked up just before that member was given the words, and a member whose stretch ended while a later name was still being found ended the wait with its own answer alone. Every name is now found first, every member found is put on the wait together, and only then are the words given.
+- **A name among a window's members that finds nobody is told to the speaker.** That member is given nothing and makes no session; the others are given the words and answer as before; and after their answers the speaker reads, for each such name, the line a `say` to that name alone is answered with (`said_off`, with the nearest names where the host gives them). Where every name finds nobody, the answer is those lines alone and nobody is waited on.
+- A wait into a window whose words could be given to no member answers at once that no member was woken (the `none` form of `said_window`). It used to wait until other words came into the window, which in a window with no other member meant the owner's.
+- A wait is taken back when its words cannot be given (a lookup or a session's store that fails): the speaker's call fails with the cause, and the sessions it would have waited on are no longer held as busy.
+
+**For a host**
+
+- Nothing to do: the contract did not change. `say` into a window may now answer with one line more for each name `names.played` finds nobody for.
+- Known, and unchanged by this patch: a wait into a window that is given to members and wakes none of them (leads only, or `wake` false or left out) waits on the window's next words. Where the only other member is itself waiting on the speaker, both wait until the turn is stopped.
+
 ## 1.2.2.4.02 (patch of "Michel Delving", alpha), 6 Dec 2026
 
 **Mended**

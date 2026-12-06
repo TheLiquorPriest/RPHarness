@@ -435,3 +435,31 @@ test("what was let go stays listed at its true size and comes back whole when th
   const back = s.model.requests[11]!;
   expect([EAST, WEST, NORTH, LEDGER].map((text) => times(back, text))).toEqual([1, 1, 1, 1]);
 });
+
+test("a text a session's window keeps is stored once: an item at hand over five stretches is held once in the session's store, and brought back in a later stretch it is whole", async () => {
+  const MARK = "Fixture unique ledger mark";
+  const LEDGER = `${MARK}: ${"the north gate is barred at dusk. ".repeat(40)}`.trim();
+  const NAME = `given:file:${LEDGER_PATH}`;
+  const WARDEN = `---\nname: warden\ndescription: Fixture warden.\nmodel: default\nstanding: true\ntools: [window]\ngiven: ["at-hand:file:${LEDGER_PATH}"]\n---\nFixture warden: keep the door.\n`;
+  const { s, play } = await wardenStage(WARDEN, { [`${PLACE}ledger.md`]: `${LEDGER}\n` }, [
+    ...["1", "2", "3", "4", "5"].flatMap(turnOf),
+    { pieces: [{ call: "say", args: { to: "@warden", text: "Fixture words 6.", wait: true }, id: "s-6" }] },
+    { pieces: [{ call: "window", args: { bring_back: [NAME] }, id: "w-6" }] },
+    { pieces: [{ text: "Fixture warden 6." }] },
+    { pieces: [{ text: "<reply>Fixture reply 6.</reply>" }] },
+  ]);
+  let parent: string | null = null;
+  for (const n of ["1", "2", "3", "4", "5"]) {
+    await play(`t${n}`, parent);
+    parent = `t${n}`;
+  }
+  // The store as written: every file of the session's records, read as bytes.
+  await s.restart(true);
+  let stored = 0;
+  const sessions = join(s.dir, "files", "chats", "wren-hale", "lighthouse", "sessions");
+  for await (const path of new Bun.Glob("**/*").scan({ cwd: sessions, onlyFiles: true, dot: true })) stored += Buffer.from(await Bun.file(join(sessions, path)).arrayBuffer()).toString("latin1").split(MARK).length - 1;
+  expect(stored).toBe(1);
+  await play("t6", "t5");
+  expect(times(s.model.requests[16]!, LEDGER)).toBe(0);
+  expect(times(s.model.requests[17]!, LEDGER)).toBe(1);
+});

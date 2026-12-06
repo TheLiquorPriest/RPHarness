@@ -36,6 +36,7 @@
 //
 // A record that cannot be read fails with what it holds and why (`StandingRecordUnreadable`): it is
 // never passed over or made again empty. An older seat holds none of these documents, and opens as it is.
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, rename, rm } from "node:fs/promises";
 import { dirname } from "node:path";
@@ -83,9 +84,27 @@ const ITEM = defineDocFamily<JsonObject, JsonObject>({
   checkpointWhen: () => true,
 });
 
-/** A stretch's window as it left it, by the stretch's id: `{ kept }`, the `KeptWindow` as JSON. */
+/**
+ * A stretch's window as it left it, by the stretch's id: `{ kept }`, the `KeptWindow` as JSON, each
+ * thing's text named by the hash it is kept under (`textHash`, a `TEXT` document). One a build before
+ * this one wrote holds its texts inline (`text`), and is read as it is.
+ */
 const WINDOW = defineDocFamily<JsonObject, null>({
   kind: "rph.stretch-window",
+  version: 1,
+  scope: "session",
+  family: true,
+  initial: () => ({}),
+  checkpointWhen: () => true,
+});
+
+/**
+ * A text a stretch's window keeps of a thing let go or at hand, by its sha-256 in hex: `{ text }`.
+ * Written once, in the commit that writes the first window naming it, before that window; never
+ * removed while the seat stands, so every window that names it finds it.
+ */
+const TEXT = defineDocFamily<JsonObject, null>({
+  kind: "rph.window-text",
   version: 1,
   scope: "session",
   family: true,
@@ -136,6 +155,29 @@ function isStrings(value: unknown): value is string[] {
 }
 
 /** A value as JSON, copied whole: what a document stores. */
+/**
+ * A kept window as its document holds it, in the commit that writes it: each thing's text written
+ * once, as a document of its own under its sha-256 (one written already is not written again), and
+ * named in the window by that hash.
+ */
+async function storedWindow(tx: Parameters<Parameters<Seat["harness"]["commit"]>[0]>[0], kept: JsonObject): Promise<JsonObject> {
+  const things = kept["things"];
+  if (!Array.isArray(things)) return kept;
+  const stored: JsonValue[] = [];
+  for (const thing of things) {
+    if (!isObject(thing) || typeof thing["text"] !== "string") {
+      stored.push(thing as JsonValue);
+      continue;
+    }
+    const { text, ...rest } = thing;
+    const hash = createHash("sha256").update(text, "utf8").digest("hex");
+    const doc = await tx.doc(TEXT, hash, null);
+    if (typeof doc["text"] !== "string") doc["text"] = text;
+    stored.push({ ...(rest as JsonObject), textHash: hash });
+  }
+  return { ...kept, things: stored };
+}
+
 function plain<T>(value: T): JsonObject {
   return JSON.parse(JSON.stringify(value)) as JsonObject;
 }
@@ -391,8 +433,9 @@ class StandingRecord implements SessionRecord {
       try {
         await this.#onSeat(stretch, (seat) =>
           seat.harness.commit(async (tx) => {
+            const stored = await storedWindow(tx, value);
             const doc = await tx.doc(WINDOW, stretch, null);
-            doc.kept = value;
+            doc.kept = stored;
           }, context),
         );
       } catch (error) {
@@ -530,8 +573,9 @@ class StandingRecord implements SessionRecord {
         if (end.error !== undefined) existing.error = end.error;
       }
       if (kept !== undefined) {
+        const stored = await storedWindow(tx, kept);
         const window = await tx.doc(WINDOW, stretch, null);
-        window.kept = kept;
+        window.kept = stored;
       }
       if (!laid) await this.#givingBack(tx, stretch, existing, stored);
     }, context);
@@ -604,7 +648,22 @@ class StandingRecord implements SessionRecord {
     if (doc === undefined || doc["kept"] === undefined) return undefined;
     const kept = doc["kept"];
     if (!isObject(kept)) throw new StandingRecordUnreadable(this.session, "window", stretch, "is not an object", doc);
-    return JSON.parse(JSON.stringify(kept)) as KeptWindow;
+    const read = JSON.parse(JSON.stringify(kept)) as { things?: unknown };
+    // Each text named by its hash, read from its own document; one that cannot be read leaves its thing listed, and unreadable.
+    if (Array.isArray(read.things)) {
+      for (const thing of read.things) {
+        if (!isObject(thing) || typeof thing["textHash"] !== "string") continue;
+        const hash = thing["textHash"];
+        delete thing["textHash"];
+        const text = await seat.harness.snapshot(TEXT, hash, context).catch(() => undefined);
+        if (typeof text?.["text"] === "string") thing["text"] = text["text"];
+        else {
+          thing["unreadable"] = true;
+          this.#log.warn("A text a standing session's window keeps could not be read; its thing stays listed and cannot be brought back.", { session: this.session, stretch, hash });
+        }
+      }
+    }
+    return read as unknown as KeptWindow;
   }
 
   async #lastEntry(seat: Seat): Promise<number> {

@@ -610,3 +610,19 @@ test("after a restart a handoff keeps what it kept though the work the restart g
   expect(after.requests[0]!.messages.map((message) => textOf(message))).toEqual(fifth.messages.map((message) => textOf(message)));
   expect(after.ledgers[0]!.find((row) => row.name === "call:c1")).toMatchObject({ state: "carried" });
 });
+
+test("a thing whose kept text cannot be read back stays listed at its size, and bring_back says it cannot be brought back, changing nothing", async () => {
+  const before = rig([call("look", "c1"), call("window", "w1", { letGo: [{ name: "call:c1" }] }), done]);
+  await before.run;
+  const saved = before.kept.at(-1)!;
+  const tokens = saved.things.find((thing) => thing.name === "call:c1")!.tokens;
+  // A damaged store: the text of what was let go is not there to read.
+  const kept: KeptWindow = { ...saved, things: saved.things.map(({ text: _text, ...thing }) => ({ ...thing, unreadable: true as const })) };
+  // The work as the session's record keeps it: the result's line in its place.
+  const work = before.requests[2]!.messages.slice(2) as AgentMessage[];
+  const after = rig([call("window", "w2", {}), call("window", "w3", { bringBack: ["call:c1"] }), done], { kept, start: work });
+  await after.run;
+  expect(after.ledgers[0]?.find((row) => row.name === "call:c1")).toMatchObject({ tokens, state: "let_go" });
+  expect(after.answers[1]?.changes).toEqual([{ op: "bring_back", name: "call:c1", ok: false, why: "unreadable" }]);
+  expect(textOf(result(after.requests[2]!, "c1")!)).toContain("[let go: call:c1, ");
+});

@@ -77,8 +77,11 @@ type Script = (made: { input: string; key: string; handle: string; steered: stri
 
 type Rig = ReturnType<typeof rig>;
 
-/** `played`: what the host does before it answers a name (a lookup that takes its time); the host finds nobody for any name but Mara, and gives Mara as nearest to Nobody. */
-function rig(options: { line?: boolean; played?: (plays: string) => Promise<void> } = {}) {
+/**
+ * `played`: what the host does before it answers a name (a lookup that takes its time); the host finds nobody for any name but Mara, and gives Mara as nearest to Nobody.
+ * `gone`: whether a definition is gone when it is asked for (each ask counted), as one taken away between a member's lookup and its words.
+ */
+function rig(options: { line?: boolean; played?: (plays: string) => Promise<void>; gone?: (name: string) => boolean } = {}) {
   const records = new Map<string, FakeRecord>();
   const events: TraceRecord[] = [];
   const host: TraceEvent[][] = [];
@@ -174,7 +177,7 @@ function rig(options: { line?: boolean; played?: (plays: string) => Promise<void
     ids: () => `i${++ids}`,
     log: { debug: () => undefined, info: () => undefined, warn: () => undefined, error: () => undefined },
     records: sessionRecords,
-    guidance: () => ({ definition: async (name: string) => (name === "gm" || name === "character" || name === "head" ? ({ standing: true } as never) : name === "author" ? ({} as never) : undefined), part: async () => undefined }),
+    guidance: () => ({ definition: async (name: string) => (options.gone?.(name) === true ? undefined : name === "gm" || name === "character" || name === "head" ? ({ standing: true } as never) : name === "author" ? ({} as never) : undefined), part: async () => undefined }),
     head: async () => ({ session: "scene", turn: "t1" }),
     ownerRun: async (scope) => {
       const run = causeRun(`owner-${++ids}`, scope.turn) as CauseRun as OwnerRun;
@@ -353,6 +356,36 @@ describe("a standing session's life", () => {
     expect(got).toEqual({ kind: "off", why: "no-session", nobody: [{ who: "character:Nobody", near: ["Mara"] }, { who: "character:Ghost" }] });
     expect(r.inputs).toEqual([]);
     expect(r.records.size).toBe(0);
+  });
+
+  /** Each of `names` found the first `found` times its definition is asked for, and gone after: found at its lookup, gone when given the words. */
+  function goneAfter(found: Record<string, number>): (name: string) => boolean {
+    const asked = new Map<string, number>();
+    return (name) => {
+      if (found[name] === undefined) return false;
+      asked.set(name, (asked.get(name) ?? 0) + 1);
+      return asked.get(name)! > found[name]!;
+    };
+  }
+
+  test(
+    "a wait into a window whose every member is gone between its lookup and its words ends at once: no member was woken, and nobody is waited on",
+    async () => {
+      // `character:c-12` is asked for at its lookup twice (its name, then its target), the others once.
+      const r = rig({ gone: goneAfter({ gm: 1, head: 1, character: 2 }) });
+      const cause = r.standing.cause(r.causeRun("run1", "t1"));
+      expect(await words(r, { window: "campfire", hear: ["gm", "character:c-12", "head"] } as never, "round one", { cause, wait: true })).toEqual({ kind: "window", window: "campfire", answers: [] });
+      expect(r.inputs).toEqual([]);
+    },
+    1000,
+  );
+
+  test("a wait into a window with one member gone between its lookup and its words is answered by the others", async () => {
+    const r = rig({ gone: goneAfter({ head: 1 }) });
+    const cause = r.standing.cause(r.causeRun("run1", "t1"));
+    const got = await words(r, { window: "campfire", hear: ["gm", "character:c-12", "head"] } as never, "round one", { cause, wait: true });
+    expect(got.kind === "window" ? got.answers.map((one) => one.by) : got).toEqual(["gm", "character:c-12"]);
+    expect(r.inputs.map((input) => input.key)).toEqual(["gm", "character:c-12"]);
   });
 
   test("listen: with from, with neither while a stretch it woke works, and with until", async () => {

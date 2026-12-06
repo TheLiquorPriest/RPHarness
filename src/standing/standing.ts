@@ -349,25 +349,44 @@ export class Standing implements StandingApi {
     const words: Words = { scope: say.scope, from: say.from, text: say.text, attached: say.attached, wake: say.wake, urgent: say.urgent, turn, ...(say.purpose !== undefined ? { purpose: say.purpose } : {}), ...(say.leave !== undefined ? { leave: say.leave } : {}), ...(cause !== undefined ? { cause } : {}), ...(waiter !== undefined ? { waiter } : {}) };
     let given: { id: string; became: "at-work" | "inbox" | "woken" } | undefined;
     let nobody: { who: SessionKey; near?: string[] }[] = [];
-    if (typeof to === "string") {
-      given = await this.#deliver(chat, to, words);
-      if (given === undefined) {
-        if (waiter !== undefined) chat.waiters.delete(waiter);
-        return { kind: "off", why: "no-session" };
+    try {
+      if (typeof to === "string") {
+        given = await this.#deliver(chat, to, words);
+        if (given === undefined) {
+          this.#unwait(chat, waiter);
+          return { kind: "off", why: "no-session" };
+        }
+      } else {
+        const into = await this.#intoWindow(chat, to.window, to.hear, words, say.wait);
+        nobody = into.nobody;
+        if (into.reached === 0) {
+          // Given to no member: every name found nobody, the answer is that alone; else, waited for, that no member was woken. Nobody is waited on.
+          if (nobody.length > 0) {
+            this.#unwait(chat, waiter);
+            return { kind: "off", why: "no-session", nobody };
+          }
+          if (waiter !== undefined) {
+            this.#unwait(chat, waiter);
+            return { kind: "window", window: to.window, answers: [] };
+          }
+        }
+        given = into;
       }
-    } else {
-      const into = await this.#intoWindow(chat, to.window, to.hear, words, say.wait);
-      nobody = into.nobody;
-      // Every name found nobody: the answer is that alone, and nobody is waited on.
-      if (into.reached === 0 && nobody.length > 0) {
-        if (waiter !== undefined) chat.waiters.delete(waiter);
-        return { kind: "off", why: "no-session", nobody };
-      }
-      given = into;
+    } catch (error) {
+      // Words that could not be given are waited on by nobody: the speaker is told of the failure, and no wait is left behind it.
+      this.#unwait(chat, waiter);
+      throw error;
     }
     const unfound = nobody.length > 0 ? { nobody } : {};
     if (waiter === undefined) return { kind: "given", item: given.id, became: given.became, ...unfound };
     return { ...(await this.#waitOn(chat, say.from, waiter, say.signal)), ...unfound };
+  }
+
+  /** A wait taken back before it was waited on: it ends, and is gone from the chat's waits. */
+  #unwait(chat: ChatState, waiter: Waiter | undefined): void {
+    if (waiter === undefined) return;
+    waiter.done = true;
+    chat.waiters.delete(waiter);
   }
 
   /**
@@ -419,7 +438,7 @@ export class Standing implements StandingApi {
     }
     if (waiter !== undefined && !waiter.done && waiter.members.size > 0 && [...waiter.members.values()].every((one) => one !== undefined)) this.#finish(waiter, { kind: "window", window, answers: [...waiter.members.values()].map((one) => one!) });
     this.#pulse();
-    return { id: line.id, became, reached: members.size, nobody };
+    return { id: line.id, became, reached: line.delivered.size, nobody };
   }
 
   /** A say that waits, registered before its words go anywhere, so no stretch can end before it is known. */

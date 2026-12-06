@@ -2,6 +2,7 @@
 // one stretch is listed in a later one with its true size, and `bring_back` there brings it whole.
 // Every text is invented.
 import { afterEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { join } from "node:path";
 import { type RecordedRequest, request, type Stage, stage, textOf, WatchedSink } from "./support";
 
@@ -462,4 +463,36 @@ test("a text a session's window keeps is stored once: an item at hand over five 
   await play("t6", "t5");
   expect(times(s.model.requests[16]!, LEDGER)).toBe(0);
   expect(times(s.model.requests[17]!, LEDGER)).toBe(1);
+});
+
+test("a thing whose kept text cannot be read back from a damaged store stays listed as it was, and bring_back says so in the window's words", async () => {
+  const LEDGER = `Fixture ledger: ${"the north gate is barred at dusk. ".repeat(40)}`.trim();
+  const NAME = `given:file:${LEDGER_PATH}`;
+  const WARDEN = `---\nname: warden\ndescription: Fixture warden.\nmodel: default\nstanding: true\ntools: [window]\ngiven: ["at-hand:file:${LEDGER_PATH}"]\n---\nFixture warden: keep the door.\n`;
+  const { s, play } = await wardenStage(WARDEN, { [`${PLACE}ledger.md`]: `${LEDGER}\n` }, [
+    ...turnOf("1"),
+    { pieces: [{ call: "say", args: { to: "@warden", text: "Fixture words 2.", wait: true }, id: "s-2" }] },
+    { pieces: [{ call: "window", args: {}, id: "w-1" }] },
+    { pieces: [{ call: "window", args: { bring_back: [NAME] }, id: "w-2" }] },
+    { pieces: [{ call: "window", args: {}, id: "w-3" }] },
+    { pieces: [{ text: "Fixture warden 2." }] },
+    { pieces: [{ text: "<reply>Fixture reply 2.</reply>" }] },
+  ]);
+  await play("t1", null);
+  await s.restart(true);
+  // The store loses the texts its windows keep.
+  const db = new Database(join(s.dir, "files", "chats", "wren-hale", "lighthouse", "sessions", "st-warden", "rph.sqlite"));
+  db.run(`UPDATE document_revisions SET content = '{}' WHERE document_id IN (SELECT id FROM documents WHERE kind = '"rph.window-text"')`);
+  db.close();
+  await play("t2", "t1");
+  const row = `${NAME}: an item given by name, `;
+  const listed = resultText(s.model.requests[5]!, "w-1") ?? "";
+  expect(listed).toContain(row);
+  expect(listed).toContain("at hand, not laid whole.");
+  expect(resultText(s.model.requests[6]!, "w-2")).toBe(`${NAME} cannot be brought back: its text could not be read from where it is kept. It stays listed as it was. If your work needs what it held, read it again from where it came.`);
+  const after = resultText(s.model.requests[7]!, "w-3") ?? "";
+  // Listed as it was, its age apart.
+  const rowOf = (list: string) => list.split("\n").find((line) => line.startsWith(row))?.replace(/, age \d+,/, ",");
+  expect(rowOf(after)).toBe(rowOf(listed));
+  expect(times(s.model.requests[7]!, LEDGER)).toBe(0);
 });

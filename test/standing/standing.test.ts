@@ -30,8 +30,11 @@ class FakeRecord implements SessionRecord {
   constructor(
     readonly key: string,
     readonly session: string,
+    /** What the store does before it keeps words given (one that throws: the words cannot be given). */
+    readonly giving?: (key: string) => void,
   ) {}
   async give(item: Omit<InboxItem, "id" | "at">): Promise<InboxItem> {
+    this.giving?.(this.key);
     const full = { ...item, id: `${this.key}#${++this.#n}`, at: this.#n };
     this.items.push(full);
     return full;
@@ -78,10 +81,11 @@ type Script = (made: { input: string; key: string; handle: string; steered: stri
 type Rig = ReturnType<typeof rig>;
 
 /**
- * `played`: what the host does before it answers a name (a lookup that takes its time); the host finds nobody for any name but Mara, and gives Mara as nearest to Nobody.
+ * `played`: what the host does before it answers a name (a lookup that takes its time, or fails); the host finds nobody for any name but Mara, and gives Mara as nearest to Nobody.
  * `gone`: whether a definition is gone when it is asked for (each ask counted), as one taken away between a member's lookup and its words.
+ * `giving`: what a record does before it keeps words given to it.
  */
-function rig(options: { line?: boolean; played?: (plays: string) => Promise<void>; gone?: (name: string) => boolean } = {}) {
+function rig(options: { line?: boolean; played?: (plays: string) => Promise<void>; gone?: (name: string) => boolean; giving?: (key: string) => void } = {}) {
   const records = new Map<string, FakeRecord>();
   const events: TraceRecord[] = [];
   const host: TraceEvent[][] = [];
@@ -159,7 +163,7 @@ function rig(options: { line?: boolean; played?: (plays: string) => Promise<void
     open: async (scope, key) => {
       opened.push(key);
       let record = records.get(key);
-      if (record === undefined) records.set(key, (record = new FakeRecord(key, scope.session)));
+      if (record === undefined) records.set(key, (record = new FakeRecord(key, scope.session, options.giving)));
       return record;
     },
   };
@@ -386,6 +390,33 @@ describe("a standing session's life", () => {
     const got = await words(r, { window: "campfire", hear: ["gm", "character:c-12", "head"] } as never, "round one", { cause, wait: true });
     expect(got.kind === "window" ? got.answers.map((one) => one.by) : got).toEqual(["gm", "character:c-12"]);
     expect(r.inputs.map((input) => input.key)).toEqual(["gm", "character:c-12"]);
+  });
+
+  test("words to be waited on that cannot be given are taken back: the speaker gets the error, nothing is left waiting, and each session is at rest and answers later words", async () => {
+    let failing = true;
+    const r = rig({
+      played: async (plays) => {
+        if (failing && plays === "Ghost") throw new Error("Fixture: the host cannot look names up.");
+      },
+      giving: (key) => {
+        if (failing && key === "head") throw new Error("Fixture: the store cannot keep words.");
+      },
+    });
+    const cause = r.standing.cause(r.causeRun("run1", "t1"));
+    // A lookup that throws, into a window; words to one session that cannot be kept; into a window, one member's words that cannot be kept.
+    await expect(words(r, { window: "campfire", hear: ["gm", "character:Ghost"] } as never, "round one", { cause, wait: true })).rejects.toThrow("Fixture: the host cannot look names up.");
+    await expect(words(r, "head", "a word", { cause, wait: true })).rejects.toThrow("Fixture: the store cannot keep words.");
+    await expect(words(r, { window: "campfire", hear: ["gm", "head"] } as never, "round two", { cause, wait: true })).rejects.toThrow("Fixture: the store cannot keep words.");
+    await settle();
+    // Nobody is waited on: the sessions are at rest, and were let go.
+    expect((await r.standing.views(USER, CHAT)).map((view) => [view.key, view.live ?? false, view.state]).sort()).toEqual([
+      ["gm", false, "idle"],
+      ["head", false, "idle"],
+    ]);
+    failing = false;
+    expect(await words(r, "head", "a word again", { cause, wait: true })).toMatchObject({ kind: "answered", by: "head", words: "head answers" });
+    const got = await words(r, { window: "campfire", hear: ["gm", "head"] } as never, "round three", { cause, wait: true });
+    expect(got.kind === "window" ? got.answers.map((one) => one.by) : got).toEqual(["gm", "head"]);
   });
 
   test("listen: with from, with neither while a stretch it woke works, and with until", async () => {

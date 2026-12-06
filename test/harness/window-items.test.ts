@@ -536,3 +536,40 @@ test("a kept text the store cannot give for one stretch is not lost: read again 
   expect(resultText(s.model.requests[11]!, "w-3")).toContain("call:r-1 comes back whole");
   expect(times(s.model.requests[11]!, LEDGER)).toBe(1);
 });
+
+for (const restart of [false, true]) {
+  test(`after a handoff in an earlier stretch, an item the next stretch is handed is a thing of its window, carried, listed once and laid once; what the handoff left comes back whole${restart ? ", after a restart between the stretches" : ""}`, async () => {
+    const EAST = `Fixture east ledger: ${"the east door is kept by night and by day. ".repeat(30)}`.trim();
+    const NAME = "given:file:persistent-workspace/notes.md";
+    const WARDEN = '---\nname: warden\ndescription: Fixture warden.\nmodel: default\nstanding: true\ntools: [window, file_read]\ngiven: ["file:persistent-workspace/notes.md"]\n---\nFixture warden: keep the door.\n';
+    const { s, play } = await wardenStage(WARDEN, { [`${PLACE}east.md`]: `${EAST}\n`, [`${PLACE}notes.md`]: `${NOTES}\n` }, [
+      { pieces: [{ call: "say", args: { to: "@warden", text: "Fixture words 1.", wait: true }, id: "s-1" }] },
+      { pieces: [{ call: "file_read", args: { path: "persistent-workspace/east.md" }, id: "r-1" }] },
+      { pieces: [{ call: "window", args: { let_go: [{ name: "call:r-1" }] }, id: "w-1" }] },
+      { pieces: [{ call: "window", args: { handoff: { note: "Fixture note: the east door.", keep: [] } }, id: "h-1" }] },
+      { pieces: [{ text: "Fixture warden 1." }] },
+      { pieces: [{ text: "<reply>Fixture reply 1.</reply>" }] },
+      { pieces: [{ call: "say", args: { to: "@warden", text: "Fixture words 2.", wait: true }, id: "s-2" }] },
+      { pieces: [{ call: "window", args: {}, id: "w-2" }] },
+      { pieces: [{ call: "window", args: { bring_back: ["call:r-1", NAME] }, id: "w-3" }] },
+      { pieces: [{ text: "Fixture warden 2." }] },
+      { pieces: [{ text: "<reply>Fixture reply 2.</reply>" }] },
+      ...turnOf("3"),
+    ]);
+    await play("t1", null);
+    if (restart) await s.restart(true);
+    await play("t2", "t1");
+    // Handed again, the handoff having put the input that held it out of the work: once in the request, once in the list, carried.
+    const first = s.model.requests[7]!;
+    expect(times(first, NOTES)).toBe(1);
+    const listed = (resultText(s.model.requests[8]!, "w-2") ?? "").split("\n").filter((line) => line.startsWith(`${NAME}:`));
+    expect(listed).toEqual([`${NAME}: an item given by name, 15 tokens, age 1, carried.`]);
+    const answered = resultText(s.model.requests[9]!, "w-3") ?? "";
+    expect(answered).toContain("call:r-1 comes back whole");
+    expect(answered).toContain(`${NAME} is not let go: it is carried whole.`);
+    expect([times(s.model.requests[9]!, NOTES), times(s.model.requests[9]!, EAST)]).toEqual([1, 1]);
+    // The stretch after holds it as it is: not handed again.
+    await play("t3", "t2");
+    expect(times(s.model.requests[12]!, NOTES)).toBe(1);
+  });
+}

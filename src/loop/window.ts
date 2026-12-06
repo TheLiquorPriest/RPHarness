@@ -1433,8 +1433,12 @@ export class Window {
     const at = change.quiet === true ? groupOf(scene.work, change.after) : undefined;
     const stays = change.quiet === true ? scene.work.slice(at === undefined ? 0 : at[1] + 1) : [];
     const after = new Set(stays.flatMap((message_) => (message_.role === "toolResult" ? [message_.toolCallId] : [])));
+    // What came after it stays as it was: the results there, and each thing placed in a message there (what a later stretch of a standing session was handed), with its message.
+    const staying = new Set(stays);
+    const stayingHomes = this.#homes.filter((one) => staying.has(one.current));
     for (const thing of this.#things.values()) {
       if (thing.places === undefined && thing.call !== undefined && after.has(thing.call.id)) continue;
+      if (thing.places !== undefined && thing.places.length > 0 && thing.places.every((place) => staying.has(place.home.current))) continue;
       delete thing.places;
       delete thing.outer;
       // A stretch that leaves the window is its text by its name, and no stretch of the work any more.
@@ -1454,9 +1458,9 @@ export class Window {
       thing.places = [{ home, ranges: [range] }];
       home.things.push(thing);
     }
-    for (const home_ of this.#homes) home_.things.length = 0;
+    for (const home_ of this.#homes) if (!staying.has(home_.current)) home_.things.length = 0;
     this.#homes.length = 0;
-    this.#homes.push(home);
+    this.#homes.push(home, ...stayingHomes);
     // What the handoff was asked in, so a run that goes on after a restart drops what came before it.
     this.#handedAfter = { note: change.note, keep: [...change.keep], after: change.after };
     scene.fixed.splice(0, scene.fixed.length, message);

@@ -35,6 +35,7 @@ no_item: There is nothing to read at {{ref}}.
 no_store: There is no store named {{name}}.{{#stores}} The stores are {{.}}.{{/stores}}
 web_hit: {{title}} - {{ref}}: {{snippet}}
 web_off: Web search is off: no web search provider is set. Nothing was searched.
+web_failed: The web search found nothing, because the provider did not answer it: {{#status}}it answered {{status}}{{/status}}{{#page}}it answered with a web page where results were asked for{{/page}}{{#late}}it gave no answer within {{seconds}} seconds{{/late}}{{#unreachable}}it could not be reached{{/unreachable}}{{#moved}}it sent the search to another address, which is not followed{{/moved}}{{#other}}{{other}}{{/other}}. This is not for you to mend, and asking again will not change it: go on with what you have, and say in your answer that the web could not be searched and why, so that the user can set the provider right.
 sessions_store: sessions
 sessions_line: This chat's earlier sessions: what was written, intended and ruled in earlier scenes.
 session_hit: Session {{session}}{{#turn}}, turn {{turn}}{{/turn}}, {{entry}}

@@ -1058,7 +1058,8 @@ export class Team implements TeamWork {
     // What the work holds is each item its window kept, as it kept it, over what its record says each stretch was handed, by the thing of the window each is.
     const holding: HandedItems | undefined = stand === undefined ? undefined : { ...(stand.held ?? {}), ...heldBy(stand.window.kept) };
     const hashed = given.blocks.map((block) => ({ block, thing: thingOf(block), hash: textHash(block.text) }));
-    const fresh = holding === undefined ? undefined : hashed.filter(({ thing, hash }) => holding[thing] !== hash);
+    // A record a build before this one wrote keeps each item under its name as written (`file:<path>`): one held so with the same text is not handed again. That copy has no place kept in the window, so where the item later changes it cannot be replaced: it is then handed as new, as that build handed it.
+    const fresh = holding === undefined ? undefined : hashed.filter(({ block, thing, hash }) => holding[thing] !== hash && stand?.held?.[block.name] !== hash);
     const blocks = (fresh ?? hashed).map(({ block, thing, hash }): HandedText => handedText(block, holding === undefined ? undefined : { hash, changed: holding[thing] !== undefined }));
     // After them, the texts a tool hands a reader as they are.
     const sources = (call.sources ?? []).map(({ name, text }) => ({ name, text }));

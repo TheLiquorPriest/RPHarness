@@ -1,7 +1,28 @@
 import { describe, expect, test } from "bun:test";
-import { USER, bodyOf, failed, json, rig } from "./support";
+import { type Sent, USER, bodyOf, failed, json, rig } from "./support";
 
 const KEY = "sk-harbour-embed-0123456789";
+
+// Invented: 76 characters.
+const LONG = "The harbor master's ledger lists every boat that came in on the spring tide.";
+const LOCAL = { name: "Local", provider: "openai-compatible", auth: "key", baseUrl: "http://127.0.0.1:8080/v1", model: "served-model" } as const;
+const SPLIT = "A batch of texts was split in two for the embedding model, which refused it for its length.";
+const CUT = "A text was cut to half for the embedding model, which refused it for its length.";
+
+/** The settings that make embeddings on `Local`, one text of `inputTokens` tokens at most (none: each text whole). */
+const GLOBAL = (inputTokens: number | undefined): string => `embedding:\n  connection: Local\n  model: served-embed\n  inputTokens: ${inputTokens ?? "~"}\n`;
+
+/** What OpenAI's embeddings answer with to a text over the model's limit. */
+const tooLong = (): Response => failed(400, { error: { message: "This model's maximum context length is 8 tokens, however you requested 24 tokens. Please reduce your input." } });
+
+/** A scripted server that takes no text of more than `most` characters, and answers a request that holds one with `refuse`. */
+function server(most: number, refuse: () => Response = tooLong): (sent: Sent) => Response {
+  return (sent) => {
+    const input = bodyOf(sent).input as string[];
+    if (input.some((t) => t.length > most)) return refuse();
+    return json({ model: "served-embed", data: input.map((t, index) => ({ index, embedding: [t.length, index] })) });
+  };
+}
 
 describe("embed", () => {
   test("with no embedding connection, embed answers that none is set; naming a connection whose provider offers none is reported", async () => {
@@ -56,34 +77,115 @@ describe("embed", () => {
     await r.done();
   });
 
-  test("a text longer than one text may be is embedded from its start, with the others of its batch, and said in the log once; the text given stays whole; a model that refuses a text as too long is answered with the setting to change", async () => {
+  test("a text longer than one text may be is embedded from its start, with the others of its batch, and said in the log once; the text given stays whole; a text of exactly the most goes as it is", async () => {
     // Invented: one text far longer than the 16 characters (5 tokens at 3.2 characters each) the setting lets one text be.
-    const long = "The harbor master's ledger lists every boat that came in on the spring tide.";
-    const texts = Object.freeze(["a quay", long, "a gull"]);
-    const r = rig({
-      script: (sent) => {
-        const input = bodyOf(sent).input as string[];
-        if (input.some((t) => t.length > 20)) return failed(400, { error: { message: "This model's maximum context length is 8 tokens, however you requested 24 tokens. Please reduce your input." } });
-        return json({ model: "served-embed", data: input.map((t, index) => ({ index, embedding: [t.length, index] })) });
-      },
-      global: "embedding:\n  connection: Local\n  model: served-embed\n  inputTokens: 5\n",
-    });
-    await r.layer.api.save(USER, { name: "Local", provider: "openai-compatible", auth: "key", baseUrl: "http://127.0.0.1:8080/v1", model: "served-model" }, KEY);
-    expect(await r.clock.settle(r.layer.api.embed(USER, texts))).toEqual({ status: "embedded", connection: "Local", model: "served-embed", vectors: [[6, 0], [16, 1], [6, 2]] });
-    expect(r.sent.map((s) => bodyOf(s).input)).toEqual([["a quay", long.slice(0, 16), "a gull"]]);
-    expect(texts[1]).toBe(long);
+    const texts = Object.freeze(["a quay", LONG, "sixteen chars!!!"]);
+    const r = rig({ script: server(20), global: GLOBAL(5) });
+    await r.layer.api.save(USER, LOCAL, KEY);
+    expect(await r.clock.settle(r.layer.api.embed(USER, texts))).toEqual({ status: "embedded", connection: "Local", model: "served-embed", vectors: [[6, 0], [16, 1], [16, 2]] });
+    expect(r.sent.map((s) => bodyOf(s).input)).toEqual([["a quay", LONG.slice(0, 16), "sixteen chars!!!"]]);
+    expect(texts[1]).toBe(LONG);
     const said = r.logs.filter((line) => line.includes("cut where it is sent"));
     expect(said).toHaveLength(1);
     expect(said[0]).toContain("text 2 of 3");
-    expect(said[0]).toContain(`${long.length} characters`);
+    expect(said[0]).toContain(`${LONG.length} characters`);
     expect(said[0]).toContain("its first 16 characters were embedded");
     expect(said[0]).toContain('The setting "Tokens of one text embedded"');
+    await r.done();
+  });
 
-    r.configs.global = "embedding:\n  connection: Local\n  model: served-embed\n  inputTokens: ~\n";
-    const refused = await r.clock.settle(r.layer.api.embed(USER, texts));
+  test("short texts go as they did: one request a batch, the texts whole, nothing said in the log", async () => {
+    const r = rig({ script: server(20), global: `${GLOBAL(5)}  batch: 2\n` });
+    await r.layer.api.save(USER, LOCAL, KEY);
+    expect(await r.clock.settle(r.layer.api.embed(USER, ["a quay", "a gull", "sixteen chars!!!"]))).toEqual({ status: "embedded", connection: "Local", model: "served-embed", vectors: [[6, 0], [6, 1], [16, 0]] });
+    expect(r.sent.map((s) => bodyOf(s))).toEqual([{ model: "served-embed", input: ["a quay", "a gull"] }, { model: "served-embed", input: ["sixteen chars!!!"] }]);
+    expect(r.logs).toEqual([]);
+    await r.done();
+  });
+
+  test("a batch the model refuses for its length is split in two, each half sent in turn, and a text refused alone is cut to half until it is taken; the vectors come in order, the texts given stay whole, and the log says each step by place and size, never the text", async () => {
+    const texts = Object.freeze(["a quay", LONG, "a gull", "a tide"]);
+    const r = rig({ script: server(20), global: GLOBAL(undefined) });
+    await r.layer.api.save(USER, LOCAL, KEY);
+    expect(await r.clock.settle(r.layer.api.embed(USER, texts))).toEqual({ status: "embedded", connection: "Local", model: "served-embed", vectors: [[6, 0], [19, 0], [6, 0], [6, 1]] });
+    expect(r.sent.map((s) => bodyOf(s).input)).toEqual([["a quay", LONG, "a gull", "a tide"], ["a quay", LONG], ["a quay"], [LONG], [LONG.slice(0, 38)], [LONG.slice(0, 19)], ["a gull", "a tide"]]);
+    expect(texts[1]).toBe(LONG);
+    expect(r.logs).toEqual([SPLIT, SPLIT, CUT, CUT]);
+    const place = { connection: "Local", model: "served-embed" };
+    expect(r.logFields).toEqual([
+      { ...place, from: 1, to: 4, of: 4, before: { texts: 4, characters: 18 + LONG.length }, after: [{ texts: 2, characters: 6 + LONG.length }, { texts: 2, characters: 12 }] },
+      { ...place, from: 1, to: 2, of: 4, before: { texts: 2, characters: 6 + LONG.length }, after: [{ texts: 1, characters: 6 }, { texts: 1, characters: LONG.length }] },
+      { ...place, place: 2, of: 4, before: { characters: LONG.length }, after: { characters: 38 } },
+      { ...place, place: 2, of: 4, before: { characters: 38 }, after: { characters: 19 } },
+    ]);
+    expect(JSON.stringify([r.logs, r.logFields])).not.toContain("harbor");
+    await r.done();
+  });
+
+  test("a refusal whose status is any, a 500 and a 413 among them, and whose words say the text is too long or too large is a refusal for length; a 413 is one whatever it says", async () => {
+    const refusals: [number, () => Response][] = [
+      [400, tooLong],
+      [500, () => failed(500, { error: "the input length exceeds the context length" })],
+      [422, () => failed(422, { detail: "Input validation error: `inputs` must have less than 8 tokens" })],
+      [400, () => failed(400, { error: { message: "request body too large" } })],
+      [413, () => new Response("", { status: 413 })],
+    ];
+    for (const [status, refusal] of refusals) {
+      const r = rig({ script: server(20, refusal), global: GLOBAL(undefined) });
+      await r.layer.api.save(USER, LOCAL, KEY);
+      expect(await r.clock.settle(r.layer.api.embed(USER, [LONG])), `status ${status}`).toEqual({ status: "embedded", connection: "Local", model: "served-embed", vectors: [[19, 0]] });
+      expect(r.sent.map((s) => bodyOf(s).input)).toEqual([[LONG], [LONG.slice(0, 38)], [LONG.slice(0, 19)]]);
+      await r.done();
+    }
+  });
+
+  test("a refusal that is not for length fails as it did, at once and in the provider's words; a 429 that says tokens is a rate and is made again as it is", async () => {
+    for (const refusal of [() => failed(401, { error: { message: "Incorrect API key provided." } }), () => failed(400, { error: { message: "The model `served-embed` does not exist." } })]) {
+      const r = rig({ script: server(20, refusal), global: GLOBAL(undefined) });
+      await r.layer.api.save(USER, LOCAL, KEY);
+      const refused = await r.clock.settle(r.layer.api.embed(USER, [LONG]));
+      expect(refused.status).toBe("failed");
+      expect(refused.status === "failed" && refused.words).toContain('The connection "Local" made no embeddings:');
+      expect(r.sent).toHaveLength(1);
+      expect(r.logs).toEqual([]);
+      await r.done();
+    }
+    let busy = true;
+    const r = rig({
+      script: (sent) => {
+        if (!busy) return server(20)(sent);
+        busy = false;
+        return failed(429, { error: { message: "Too many tokens per minute." } });
+      },
+      global: `calls:\n  retryWaitSeconds: 0\n${GLOBAL(undefined)}`,
+    });
+    await r.layer.api.save(USER, LOCAL, KEY);
+    expect(await r.clock.settle(r.layer.api.embed(USER, ["a quay"]))).toEqual({ status: "embedded", connection: "Local", model: "served-embed", vectors: [[6, 0]] });
+    expect(r.sent.map((s) => bodyOf(s).input)).toEqual([["a quay"], ["a quay"]]);
+    expect(r.logs).toEqual([]);
+    await r.done();
+  });
+
+  test("a text cut down to a single character and refused still fails in the provider's words; the cuts before it are said", async () => {
+    const r = rig({ script: server(0), global: GLOBAL(undefined) });
+    await r.layer.api.save(USER, LOCAL, KEY);
+    const refused = await r.clock.settle(r.layer.api.embed(USER, ["abcdefgh"]));
     expect(refused.status).toBe("failed");
-    expect(refused.status === "failed" && refused.words).toContain('The setting "Tokens of one text embedded" on the Settings page says how many tokens of one text are sent');
-    expect(refused.status === "failed" && refused.words).toContain('set it to what the model "served-embed" takes, or lower');
+    expect(refused.status === "failed" && refused.words).toContain('The connection "Local" made no embeddings: 400');
+    expect(refused.status === "failed" && refused.words).toContain("maximum context length");
+    expect(r.sent.map((s) => bodyOf(s).input)).toEqual([["abcdefgh"], ["abcd"], ["ab"], ["a"]]);
+    expect(r.logs).toEqual([CUT, CUT, CUT]);
+    await r.done();
+  });
+
+  test("a text is cut where a character ends: never between the two halves of one that takes two", async () => {
+    // "ab" and eight such characters are 18 units; half of them, 9, would end in the middle of the fourth.
+    const text = `ab${"\u{1F600}".repeat(8)}`;
+    const r = rig({ script: server(9), global: GLOBAL(undefined) });
+    await r.layer.api.save(USER, LOCAL, KEY);
+    expect(await r.clock.settle(r.layer.api.embed(USER, [text]))).toMatchObject({ status: "embedded", vectors: [[8, 0]] });
+    expect(r.sent.map((s) => bodyOf(s).input)).toEqual([[text], [text.slice(0, 8)]]);
+    expect(text.slice(0, 8).isWellFormed()).toBe(true);
     await r.done();
   });
 });

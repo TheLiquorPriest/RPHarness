@@ -5,7 +5,7 @@
 
 import type { AssistantMessage, Message, Provider, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { normalizeContext } from "@earendil-works/pi-ai";
-import type { ConnectionsDoc, FilesPort, Layer, Log, ModelsPort, SecretsDoc, Switchable, SwitchesPort, SwitchState, UserScope } from "../../src/contract";
+import type { ConnectionsDoc, FilesPort, JsonValue, Layer, Log, ModelsPort, SecretsDoc, Switchable, SwitchesPort, SwitchState, UserScope } from "../../src/contract";
 import { readModelSettings } from "../../src/harness/settings";
 import type { AgentModel, ModelLayer, ModelTexts } from "../../src/model";
 import { createModelLayer } from "../../src/model";
@@ -262,6 +262,8 @@ export interface Rig {
   sent: Sent[];
   clock: FakeClock;
   logs: string[];
+  /** The fields each line of `logs` was given with, at the same place; none where it had none. */
+  logFields: (Record<string, JsonValue> | undefined)[];
   /** The config files the settings are read from: a change holds from the layer's next read. */
   configs: Configs;
   /** What reading the settings logged. */
@@ -284,6 +286,7 @@ export function rig(options: RigOptions = {}): Rig {
   const { fetch, sent } = scriptedFetch(options.script ?? (() => failed(500, { error: { message: "nothing scripted" } })));
   const clock = new FakeClock(1_000_000);
   const logs: string[] = [];
+  const logFields: (Record<string, JsonValue> | undefined)[] = [];
   const settingsLog: string[] = [];
   const configs: Configs = { global: options.global ?? "", chats: { ...options.chats } };
   const files = configFiles(configs);
@@ -299,7 +302,10 @@ export function rig(options: RigOptions = {}): Rig {
     now: clock.now,
     id: () => `id${++ids}`,
     uuid: () => DEVICE,
-    log: (text) => logs.push(text),
+    log: (text, fields) => {
+      logs.push(text);
+      logFields.push(fields);
+    },
     fetch: options.fetch ?? fetch,
     setTimeout: clock.setTimeout,
     clearTimeout: clock.clearTimeout,
@@ -310,7 +316,7 @@ export function rig(options: RigOptions = {}): Rig {
     ...(options.providers ? { providers: options.providers } : {}),
     ...(options.switches ? { switches: options.switches } : {}),
   });
-  return { layer, store, sent, clock, logs, configs, settingsLog, texts, done: () => layer.close() };
+  return { layer, store, sent, clock, logs, logFields, configs, settingsLog, texts, done: () => layer.close() };
 }
 
 /** A signal that never ends. */

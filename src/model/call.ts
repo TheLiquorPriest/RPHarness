@@ -58,7 +58,7 @@ import type { AnthropicMessagesCompat, Api, AssistantMessage, AssistantMessageEv
 import { createAssistantMessageEventStream, getCurrentTools } from "@earendil-works/pi-ai";
 import { DEFAULT_THINKING_BUDGETS, MIN_ANSWER_TOKENS, clampReasoning } from "@earendil-works/pi-ai/api/simple-options";
 import { clampThinkingLevel } from "@earendil-works/pi-ai/models";
-import type { JsonObject, ModelLimits, Scope, ToolsAs, UserScope } from "../contract";
+import type { JsonObject, JsonValue, ModelLimits, Scope, ToolsAs, UserScope } from "../contract";
 import type { ModelSettings } from "../harness/settings";
 import { MODELS } from "../harness/settings/models";
 import type { Book, Connection } from "./book";
@@ -92,8 +92,8 @@ export interface CallDeps {
   id(): string;
   setTimeout(run: () => void, ms: number): unknown;
   clearTimeout(handle: unknown): void;
-  /** The layer's log, at info: what a call did that is no failure and should not run silent (a text cut where it is sent for its vectors). */
-  log(text: string): void;
+  /** The layer's log, at info: what a call did that is no failure and should not run silent (a text cut where it is sent for its vectors, a batch or a text refused for its length made smaller). `fields` carry the facts of the line, never a text. */
+  log(text: string, fields?: Record<string, JsonValue>): void;
   /** The model layer's settings at a scope's levels, read as each call is made. */
   settings(scope: Scope | UserScope): Promise<ModelSettings>;
   /** The model layer's texts at a scope's levels, read as each call is made. */

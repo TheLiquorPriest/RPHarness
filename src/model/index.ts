@@ -31,7 +31,7 @@ import type { Api, Model, Provider } from "@earendil-works/pi-ai";
 import { cleanupSessionResources, createAssistantMessageEventStream, getPromptCacheTtlMs, normalizeContext } from "@earendil-works/pi-ai";
 import { registerLazyOAuthFlows } from "@earendil-works/pi-ai/lazy-oauth";
 import { createModels } from "@earendil-works/pi-ai/models";
-import type { ConnectionView, Effort, ModelChoice, ModelLimitsEntry, ModelsApi, ModelsPort, Scope, SignInApi, Switchable, SwitchesPort, UserScope } from "../contract";
+import type { ConnectionView, Effort, JsonValue, ModelChoice, ModelLimitsEntry, ModelsApi, ModelsPort, Scope, SignInApi, Switchable, SwitchesPort, UserScope } from "../contract";
 import type { ModelSettings } from "../harness/settings";
 import { MODELS } from "../harness/settings/models";
 import { promptMessages } from "../harness/prompt";
@@ -70,7 +70,7 @@ export interface ModelLayerDeps {
   id(): string;
   /** A new random UUID: this installation's id for OpenAI's sign-in, made once and kept. */
   uuid(): string;
-  log(text: string): void;
+  log(text: string, fields?: Record<string, JsonValue>): void;
   /** How HTTP goes out: a provider's calls, where pi-ai's client for its API takes it, and a server's list of models. */
   fetch: typeof globalThis.fetch;
   setTimeout(run: () => void, ms: number): unknown;

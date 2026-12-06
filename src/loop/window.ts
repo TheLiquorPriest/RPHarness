@@ -77,6 +77,8 @@ export interface PlacedThing {
   atHand?: { changed?: true };
   /** An item handed to a standing session's stretch, by the hash of its text: what its window keeps of it while its work holds it is where it stands there, not its text. */
   hash?: string;
+  /** A newer copy of an item the window holds already (a sub-agent continued after it changed): the copy before it leaves for the `replaced` line. */
+  replaces?: true;
 }
 
 /** The words the window lays out its lines and messages in. */
@@ -468,6 +470,8 @@ export class Window {
   readonly #restored = new Map<string, KeptThing>();
   /** The items handed to earlier stretches of a standing session that its window kept where they stand in the work, to find there at its first request. */
   #pending: KeptThing[] = [];
+  /** The copies of items handed again whose newer copy was placed since the last request: each leaves for the `replaced` line at the next. */
+  #replacing: Thing[] = [];
   /** Whether it was made from what was kept and has not kept itself since: its first request keeps it, so a later stretch goes on from it whatever this one changes. */
   #unkept = false;
   /** The words its lines are made of, once read: what says where a thing's line stands in a message, for what is kept. */
@@ -536,9 +540,12 @@ export class Window {
     this.#homes.push(...added);
     for (const declared of things) {
       // An item handed to a stretch again takes the name of an older copy gone from the window; a name the window holds otherwise is that thing.
+      // One that takes the place of the copy before it (`replaces`) leaves that copy for the `replaced` line at the next request.
       const held = this.#things.get(declared.name);
-      if (held !== undefined && !(declared.hash !== undefined && held.state === "gone")) continue;
+      const replaces = held !== undefined && declared.replaces === true && held.state !== "gone";
+      if (held !== undefined && !replaces && !(declared.hash !== undefined && held.state === "gone")) continue;
       if (held !== undefined) this.#things.delete(declared.name);
+      if (replaces) this.#replacing.push(held);
       const places = declared.places.flatMap((place) => {
         const home = added.find((candidate) => candidate.placed === place.message);
         return home === undefined || place.ranges.length === 0 ? [] : [{ home, ranges: place.ranges }];
@@ -645,7 +652,7 @@ export class Window {
     const { from, to } = request.context;
     const scene: Scene = { fixed: request.messages.slice(from, to), work: request.messages.slice(to) };
     // What earlier stretches were handed, found where it stands first: an older copy of an item handed again leaves in the same step.
-    const replaced = this.#pending.length === 0 ? [] : await this.#refind(scene);
+    const replaced = [...(this.#pending.length === 0 ? [] : await this.#refind(scene)), ...(this.#replacing.length === 0 ? [] : await this.#replaceOld(scene))];
     if (this.#restored.size > 0) await this.#stretchesLetGo(scene);
     const done = [...replaced, ...(queued.length === 0 ? [] : await this.#putAll(queued, scene, request.call - 1))];
     this.#told(queued, request.parent);
@@ -1517,7 +1524,12 @@ export class Window {
       // The message as it was laid: each thing let go in it whole again behind its line.
       const ordered = [...saved].sort((a, b) => (a.at?.start ?? 0) - (b.at?.start ?? 0));
       const behind: Cut[] = ordered.flatMap((one) => (one.state === "let_go" && one.text !== undefined && one.at !== undefined ? [{ start: one.at.start, end: one.at.end, text: one.text }] : []));
-      let placed = behind.length === 0 ? message : cutMessage(message, behind);
+      const placed = behind.length === 0 ? message : cutMessage(message, behind);
+      if (placed !== message) {
+        const mark = madeOf(message);
+        if (mark !== undefined) madeAs(placed, mark);
+        this.#d.copied?.(message, placed);
+      }
       const home: Home = { placed, current: message, part: "brief", things: [], later: true };
       const old: { thing: Thing; range: readonly [number, number] }[] = [];
       for (const one of ordered) {
@@ -1534,25 +1546,59 @@ export class Window {
       }
       this.#homes.push(home);
       if (old.length === 0) continue;
-      // Each copy before a newer one: the `replaced` line where it stood, for good.
-      const before = promptTokens([...scene.fixed, ...scene.work] as Message[], this.#d.ratio);
-      const lines: Cut[] = old.map(({ thing, range }) => ({ start: range[0], end: range[1], text: words.line("replaced", { name: thing.name, tokens: thing.tokens }) ?? "" }));
-      for (const thing of home.things) {
-        const range = this.#rangesIn(thing, home)[0];
-        const moved = range === undefined ? undefined : movedBy(lines, range[0], range[1]);
-        if (moved !== undefined) thing.places = [{ home, ranges: [moved] }];
-      }
-      placed = cutMessage(placed, lines);
-      const mark = madeOf(message);
-      if (mark !== undefined) madeAs(placed, mark);
-      this.#d.copied?.(message, placed);
-      home.placed = placed;
-      home.current = this.#rendered(home, words);
-      scene.work[index] = home.current;
-      const after = promptTokens([...scene.fixed, ...scene.work] as Message[], this.#d.ratio);
-      done.push({ action: "replaced", items: old.map(({ thing }) => ({ id: thing.name, tokens: thing.tokens })), spared: before - after, quiet: false });
+      const replaced = this.#replaceIn(home, old, scene, words);
+      if (replaced !== undefined) done.push(replaced);
     }
     return done;
+  }
+
+  /**
+   * The copies of items handed again since the last request (`place`), each the `replaced` line
+   * where it stood, for good: what each step did, for the trace.
+   */
+  async #replaceOld(scene: Scene): Promise<Done[]> {
+    const replacing = this.#replacing;
+    this.#replacing = [];
+    const words = await this.#d.words();
+    this.#words = words;
+    const byHome = new Map<Home, { thing: Thing; range: readonly [number, number] }[]>();
+    for (const thing of replacing) {
+      const home = thing.places?.[0]?.home;
+      const range = home === undefined ? undefined : this.#rangesIn(thing, home)[0];
+      if (home === undefined || range === undefined) continue;
+      byHome.set(home, [...(byHome.get(home) ?? []), { thing, range }]);
+    }
+    return [...byHome].flatMap(([home, old]) => this.#replaceIn(home, old, scene, words) ?? []);
+  }
+
+  /**
+   * Each copy of an item handed again, the `replaced` line where it stood, for good: in its home's
+   * message as placed, each other thing there moved by it, the message made again as its things
+   * stand and put where it stands in `scene`. What it did, for the trace; nothing where the request
+   * does not hold that message.
+   */
+  #replaceIn(home: Home, old: readonly { thing: Thing; range: readonly [number, number] }[], scene: Scene, words: WindowWords): Done | undefined {
+    const list = scene.fixed.includes(home.current) ? scene.fixed : scene.work.includes(home.current) ? scene.work : undefined;
+    if (list === undefined || old.length === 0) return undefined;
+    const index = list.indexOf(home.current);
+    const before = promptTokens([...scene.fixed, ...scene.work] as Message[], this.#d.ratio);
+    const lines: Cut[] = old.map(({ thing, range }) => ({ start: range[0], end: range[1], text: words.line("replaced", { name: thing.name, tokens: thing.tokens }) ?? "" })).sort((a, b) => a.start - b.start);
+    const gone = new Set(old.map(({ thing }) => thing));
+    home.things.splice(0, home.things.length, ...home.things.filter((thing) => !gone.has(thing)));
+    for (const thing of home.things) {
+      const range = this.#rangesIn(thing, home)[0];
+      const moved = range === undefined ? undefined : movedBy(lines, range[0], range[1]);
+      if (moved !== undefined) thing.places = [{ home, ranges: [moved] }];
+    }
+    const placed = cutMessage(home.placed, lines);
+    const mark = madeOf(home.placed);
+    if (mark !== undefined) madeAs(placed, mark);
+    this.#d.copied?.(home.placed, placed);
+    home.placed = placed;
+    home.current = this.#rendered(home, words);
+    list[index] = home.current;
+    const after = promptTokens([...scene.fixed, ...scene.work] as Message[], this.#d.ratio);
+    return { action: "replaced", items: old.map(({ thing }) => ({ id: thing.name, tokens: thing.tokens })), spared: before - after, quiet: false };
   }
 
   /**

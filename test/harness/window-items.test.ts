@@ -340,3 +340,37 @@ test("an item given at hand is sized by its line in a stretch's start record and
   const sent = (started?.kind === "agent_started" ? started.sent : undefined)?.find((item) => item.name === ARCHIVE);
   expect(sent?.tokens).toBeLessThan(200);
 });
+
+test("a sub-agent continued after an item it was given at hand changed is given it as its at-hand line saying so, the copy before it leaving; brought back, it is whole as it stands now", async () => {
+  const LEDGER = `Fixture ledger: ${"the north gate is barred at dusk. ".repeat(40)}`.trim();
+  const CHANGED = `Fixture ledger, kept again: ${"the south gate is open at dawn. ".repeat(40)}`.trim();
+  const NAME = `given:file:${LEDGER_PATH}`;
+  const CHIEF = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [delegate, agent_message]\n---\nFixture chief: you run the turn.\n";
+  const CLERK = `---\nname: clerk\ndescription: Fixture clerk.\nmodel: default\ntools: [window]\ngiven: ["at-hand:file:${LEDGER_PATH}"]\n---\nFixture clerk: keep the books.\n`;
+  let dir = "";
+  const s = (open = await stage({
+    files: { ".agents/chief.md": CHIEF, ".agents/clerk.md": CLERK, [`${PLACE}ledger.md`]: `${LEDGER}\n` },
+    answers: [
+      { pieces: [{ call: "delegate", args: { agent: "clerk", brief: "Fixture brief: count the keys." }, id: "d-1" }] },
+      { pieces: [{ text: "Fixture clerk: twelve keys." }] },
+      async () => {
+        await Bun.write(join(dir, "files", PLACE, "ledger.md"), `${CHANGED}\n`);
+        return { pieces: [{ call: "agent_message", args: { agent: "clerk-1", message: "Fixture: count again." }, id: "m-1" }] };
+      },
+      { pieces: [{ call: "window", args: { bring_back: [NAME] }, id: "w-1" }] },
+      { pieces: [{ text: "Fixture clerk: eleven keys." }] },
+      { pieces: [{ text: "<reply>Fixture reply.</reply>" }] },
+    ],
+  }));
+  dir = s.dir;
+  const req = request("t1", { lead: "chief" });
+  await s.host.givePrompt(req.scope, { messages: req.prompt }, null);
+  expect((await s.harness.answer(req, new WatchedSink(s.clock), new AbortController().signal)).status).toBe("released");
+  const continued = s.model.requests[3]!;
+  expect([times(continued, LEDGER), times(continued, CHANGED)]).toEqual([0, 0]);
+  expect(times(continued, `At hand, changed since you last held it: ${NAME}`)).toBe(1);
+  expect(times(continued, `${NAME} as it stood here`)).toBe(1);
+  expect(times(continued, "Fixture: count again.")).toBe(1);
+  const back = s.model.requests[4]!;
+  expect([times(back, LEDGER), times(back, CHANGED)]).toEqual([0, 1]);
+});

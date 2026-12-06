@@ -5,6 +5,7 @@
 // read as the lead's window has the lore (series 1.2's plan, its section 6.2): `kind(lore)` gives an
 // entry the lead let go as its line, and the map says of each entry which.
 import type { AgentRef, Environment, JsonValue, SliceBehaviour, SliceKind, ToolCtx } from "../contract";
+import type { KindSlice } from "../agents/attachments";
 import type { Guidance } from "../files/api";
 import { answer, argumentsOf, fieldsOf, type OwnTool, text, type ToolText, type Words } from "../tools/kit";
 import { BEHAVIOURS, learn, type WrittenSlice } from "./learn";
@@ -144,5 +145,25 @@ export function promptSlice(prompt: () => Promise<TurnPrompt | undefined>, guida
     const [turn, words] = await Promise.all([prompt(), promptWords(guidance)]);
     const items = turn === undefined ? undefined : await findName(turn, name, reader, reading);
     return items === undefined ? undefined : laid(items, words);
+  };
+}
+
+/**
+ * Each slice of a kind (`style`) by itself, in prompt order, as `at-hand:prompt:kind(<kind>)` gives
+ * them: its name (`prompt:<marker>`), its text as `prompt` gives it by its marker, and the line the
+ * prompt's map keeps for it. None where there is no prompt or no slice of the kind.
+ */
+export function promptSlices(prompt: () => Promise<TurnPrompt | undefined>, guidance: Pick<Guidance, "part">, reading?: Reading): (kind: string, reader: AgentRef) => Promise<KindSlice[]> {
+  return async (kind, reader) => {
+    const [turn, words] = await Promise.all([prompt(), promptWords(guidance)]);
+    if (turn === undefined) return [];
+    const out: KindSlice[] = [];
+    for (const slice of turn.slices) {
+      if (slice.kind !== kind || slice.marker === "") continue;
+      const items = await findName(turn, slice.marker, reader, reading);
+      if (items === undefined) continue;
+      out.push({ name: `prompt:${slice.marker}`, text: laid(items, words), ...(slice.line !== undefined ? { title: slice.line } : {}) });
+    }
+    return out;
   };
 }

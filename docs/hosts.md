@@ -8,7 +8,7 @@ beside this page.
 
 A host imports only `rp-harness` (`createHarness` and the contract's types), `rp-harness/contract`,
 `rp-harness/helpers` (the settings list and its check, the owner-only list, `placeOf`, `runPattern`,
-`renderTemplate`, `templateOf`, `SHIPPED_GUIDANCE`, `keptLoreFile`, `firstOff` and `FIRST_MARK`, and
+`renderTemplate`, `templateOf`, `SHIPPED_GUIDANCE`, `keptLoreFile`, `firstOff`, `FIRST_MARK`, `marksOff` and `AT_HAND_MARK`, and
 the rule of a definition's own wording: `ownName`, `wordingOf`, `mergedLineSet`),
 `rp-harness/hosts/folder`, `rp-harness/testing/rig` and `rp-harness/testing/kit`.
 
@@ -24,7 +24,8 @@ with its own file's header.
 
 A host that lists what a definition is given (`given:`) names an item written `first:<item>`, given
 on a standing session's first stretch alone, by `firstOff(item)`, the item without `FIRST_MARK`, as
-RPH finds it; never by a rule of its own.
+RPH finds it; and an item written `at-hand:<item>` (alone or after `first:`), given at hand, by
+`marksOff(item)`, the item without `FIRST_MARK` or `AT_HAND_MARK`; never by a rule of its own.
 
 ## The contract and how it changes
 

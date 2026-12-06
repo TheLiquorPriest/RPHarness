@@ -16,6 +16,10 @@
 //                               (its member's read), never as the caller's own window holds it
 //   first:<item>                any of these, given where the moment is no standing session's stretch
 //                               or its first, and left out of a later stretch (neither given nor missing)
+//   at-hand:<item>              any of these, alone or after first:, given at hand: found as any other,
+//                               and a thing its agent's window holds let go, never laid whole, where
+//                               the agent can bring it back (`AttachDeps.atHand`); else given whole.
+//                               at-hand:prompt:kind(<kind>) gives each slice of the kind, prompt:<marker>
 // Every other name is a view the host offers: the host gives its text. A `lore:` name the lore does
 // not give the agent stays RPH's own, with no text: the lore leaves out what a character may not
 // know as if there were no such entry (§9.4), so no other place is asked for it. The whole list goes
@@ -39,9 +43,33 @@ export interface Wanted {
  * could not read them itself (`AttachDeps.hands`).
  */
 export interface Given {
-  blocks: ContextBlock[];
+  blocks: GivenBlock[];
   missing: string[];
   withheld: string[];
+}
+
+/**
+ * A text found for a name, under the name as written; for a slice `at-hand:prompt:kind(<kind>)`
+ * gives, the thing of the window it is (`thing`, `prompt:<marker>`) and the line the prompt's map
+ * keeps for it (`title`); and whether it is given at hand. Every other is the thing
+ * `given:<its name without its marks>` (`thingOf`).
+ */
+export interface GivenBlock extends ContextBlock {
+  thing?: string;
+  title?: string;
+  atHand?: true;
+}
+
+/** The thing of an agent's window a text found for a name is: a slice of a kind by its marker, every other `given:<its name without its marks>`. */
+export function thingOf(block: GivenBlock): string {
+  return block.thing ?? `given:${marksOff(block.name)}`;
+}
+
+/** A slice of the prompt as `at-hand:prompt:kind(<kind>)` gives it: its name (`prompt:<marker>`), its text, and the line the prompt's map keeps for it. */
+export interface KindSlice {
+  name: string;
+  text: string;
+  title?: string;
 }
 
 /**
@@ -63,6 +91,10 @@ export interface AttachDeps {
   lines: LinesPart | undefined;
   /** A slice of the prompt by its name as written (`prompt:persona`), from the prompt map; none: such a name is not found. */
   slice?(ref: string, reader: AgentRef): Promise<string | undefined>;
+  /** Each slice of a kind (`style`), in order, from the prompt map, for `at-hand:prompt:kind(<kind>)`; none: such a name gives the kind's slices as one text, as `slice` does. */
+  slices?(kind: string, reader: AgentRef): Promise<KindSlice[]>;
+  /** Set where the agent can bring back what is given at hand (it holds `window`): an item written `at-hand:` is given so. Else it is given whole. */
+  atHand?: true;
   /** A thing of the window of the agent whose call starts this one, by its name there (`call:<id>`, `briefing:<section>`…), its text whole; none: such a name is not found. */
   window?(name: string): string | undefined;
   /** A part of the turn's reply draft by its name (`reply:<part>`), or the whole draft (`reply:*`), as it stands now; none: such a name is not found. */
@@ -101,12 +133,27 @@ const NAMED = /^[\w-]+$/;
 const WINDOW = /^(?:call:.+|work:.+\.\..+|briefing:.+|given:.+|carry)$/;
 /** A shared window by its name, or one part of it (`window`). */
 const SHARED = /^window:([^/]+)(?:\/(.+))?$/;
+/** `at-hand:prompt:kind(<kind>)`: each slice of the kind, at hand. */
+const KIND_SLICES = /^prompt:kind\(\s*([a-z]+)\s*\)$/i;
 /** The mark of an item given on a standing session's first stretch alone (`given: [first:<item>]`). */
 export const FIRST_MARK = "first:";
+/** The mark of an item given at hand (`given: [at-hand:<item>]`, or `first:at-hand:<item>`): found as any other, never laid whole. */
+export const AT_HAND_MARK = "at-hand:";
 
 /** An item's name as it is found: without its `first:` mark, where it has one. */
 export function firstOff(ref: string): string {
   return ref.startsWith(FIRST_MARK) ? ref.slice(FIRST_MARK.length) : ref;
+}
+
+/** An item's name as it is found: without its `first:` mark and its `at-hand:` mark, where it has them. */
+export function marksOff(ref: string): string {
+  const first = firstOff(ref);
+  return first.startsWith(AT_HAND_MARK) ? first.slice(AT_HAND_MARK.length) : first;
+}
+
+/** Whether an item is written to be given at hand (`at-hand:<item>`, `first:at-hand:<item>`). */
+export function atHandOf(ref: string): boolean {
+  return firstOff(ref).startsWith(AT_HAND_MARK);
 }
 
 function kindOf(ref: string): Kind {
@@ -245,7 +292,7 @@ export async function attach(deps: AttachDeps, reader: AgentRef, wanted: readonl
   /** The tool that reads each kind of thing RPH finds itself and a character's own knowledge does not bound. */
   const reads = { file: "file_read", chat: "chat_read", prompt: "prompt" } as const;
   const own = async ({ ref: written, from }: Wanted): Promise<Own> => {
-    const ref = firstOff(written);
+    const ref = marksOff(written);
     const kind = kindOf(ref);
     // A name of the call of an agent that plays a character, of a kind it holds no tool to read: not its to hand on.
     if (deps.hands !== undefined && from === "delegate" && (kind.kind === "file" || kind.kind === "chat" || kind.kind === "prompt") && !deps.hands.holds(reads[kind.kind])) return { own: true, text: undefined, withheld: true };
@@ -278,8 +325,15 @@ export async function attach(deps: AttachDeps, reader: AgentRef, wanted: readonl
     }
   };
 
-  const found = await Promise.all(list.map((item) => own(item)));
-  const refs: AttachmentRef[] = list.map((item, at) => ({ ref: firstOff(item.ref), from: item.from, own: found[at]?.own ?? false }));
+  // Each slice of a kind given at hand, where the prompt's map gives them one by one; a name so read is no other's.
+  const kinds = await Promise.all(
+    list.map(async (item) => {
+      const kind = deps.atHand === true && atHandOf(item.ref) ? KIND_SLICES.exec(marksOff(item.ref))?.[1] : undefined;
+      return kind === undefined || deps.slices === undefined ? undefined : await deps.slices(kind.toLowerCase(), reader);
+    }),
+  );
+  const found = await Promise.all(list.map((item, at) => (kinds[at] !== undefined ? Promise.resolve<Own>({ own: true, text: undefined }) : own(item))));
+  const refs: AttachmentRef[] = list.map((item, at) => ({ ref: marksOff(item.ref), from: item.from, own: found[at]?.own ?? false }));
   // The host is told where the call's names come from an agent that plays a character, so that it gives only what that character may hold.
   const moment: AttachMoment = deps.hands !== undefined && list.some((item) => item.from === "delegate") ? { ...deps.moment, handedBy: deps.hands.plays } : deps.moment;
   let hosted: ContextBlock[] = [];
@@ -293,11 +347,19 @@ export async function attach(deps: AttachDeps, reader: AgentRef, wanted: readonl
   const given: Given = { blocks: [], missing: [], withheld: [] };
   for (const [at, item] of list.entries()) {
     const mine = found[at];
-    // Each under its name as written, a `first:` mark and all, so that what named it finds it.
-    const text = mine?.own === true ? mine.text : hosted.find((block) => block.name === firstOff(item.ref))?.text;
+    const name = marksOff(item.ref);
+    const atHand = deps.atHand === true && atHandOf(item.ref) ? { atHand: true as const } : {};
+    const slices = kinds[at];
+    if (slices !== undefined) {
+      if (slices.length === 0) given.missing.push(item.ref);
+      for (const slice of slices) given.blocks.push({ name: slice.name, text: slice.text, thing: slice.name, ...(slice.title !== undefined ? { title: slice.title } : {}), ...atHand });
+      continue;
+    }
+    // Each under its name as written, its marks and all, so that what named it finds it; the thing of the window it is, by its name without them.
+    const text = mine?.own === true ? mine.text : hosted.find((block) => block.name === name)?.text;
     if (mine?.own === true && mine.withheld === true) given.withheld.push(item.ref);
     else if (text === undefined) given.missing.push(item.ref);
-    else given.blocks.push({ name: item.ref, text });
+    else given.blocks.push({ name: item.ref, text, ...atHand });
   }
   return given;
 }

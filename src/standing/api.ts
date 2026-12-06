@@ -186,6 +186,8 @@ export interface StretchInput {
   fixed?: { messages: readonly PromptMessage[]; mark?: RoleMark; prompt?: TurnPrompt; sampling?: Sampling; maxTokens?: number; prefill?: string };
   /** Where its text goes as it streams, where it writes the turn's reply (a writer's stretch). */
   channel?: TextChannel;
+  /** Whether a warm read of its agent's request is still made once the stretch has ended (the turn's writer between its `write_reply` calls), asked when the read falls due. Absent: only while the stretch is under way. */
+  warmBetween?(agent: AgentRef): boolean;
 }
 
 /** A stretch's agent, made: its ref and runner, and what it was handed by name. */
@@ -201,6 +203,8 @@ export interface MadeStretch {
   items: HandedItems;
   /** Its input, `handed` and its inbox's words, as the message its work starts from: each item it is handed in it a thing of its window, one given at hand its line. */
   input?(text: string): Promise<AgentMessage>;
+  /** Kept warm after the stretch by whoever made it (`StretchInput.warmBetween`): the stretch's end does not end its session with the model layer, the maker does. */
+  warmAfter?: boolean;
 }
 
 /** The team a stretch's agent stands in, made from its cause: a refusal comes back as a tool's answer. */

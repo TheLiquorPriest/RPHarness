@@ -904,15 +904,16 @@ function samplingOf(options: SimpleStreamOptions): Sampling {
 /**
  * What pi-ai is asked to keep a call's prompts for, how its marks are fitted and whether a warm
  * read of it is set (series 1.2's plan, its section 5.1), from the user's settings and what the
- * agent's run knows (`LayerOptions.cache`). The setting is the definition's own, else the
- * connection's, else every call's (`retentionOf`). Under `auto` pi-ai is asked the long lifetime
+ * agent's run knows (`LayerOptions.cache`). The setting is the definition's own, else, for an agent
+ * that makes one call (`CacheShape.oneCall`), none; else the connection's, else every call's
+ * (`retentionOf`). Under `auto` pi-ai is asked the long lifetime
  * while the chat is in play and the mark that moves with every call is given the short one, and
  * the short one of everything otherwise. With a lifetime asked and `calls.cacheFront` on, the
  * request takes a mark at its shared front; with `calls.cacheWarm` on and a run that says whether
  * its agent still works, a warm read is set as it goes out.
  */
 export function cacheOf(cache: LayerOptions["cache"], own: CacheSetting | undefined, connection: Connection, settings: ModelSettings): Pick<CallAsk, "cacheRetention" | "marks" | "warm"> {
-  const set = retentionOf(settings, connection, own);
+  const set = own === undefined && cache?.oneCall === true ? "none" : retentionOf(settings, connection, own);
   const long = set === "auto" && cache?.inPlay === true;
   const cacheRetention: CacheRetention = set === "auto" ? (long ? "long" : "short") : set;
   if (cacheRetention === "none") return { cacheRetention };

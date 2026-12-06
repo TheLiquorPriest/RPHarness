@@ -88,6 +88,8 @@ export interface CacheShape {
   inPlay?: boolean;
   /** The texts of the last whole messages of what this request shares with the request the session's previous turn sent, the last first: a mark goes at the end of the first of them the request holds. Absent: no such mark. */
   front?: readonly string[];
+  /** The agent holds no tool and its conversation is never read again: it makes one call, and its request asks no cache unless its definition's own setting names a lifetime. Absent: it asks what the settings say. */
+  oneCall?: boolean;
   /** Whether the agent's work is still under way, asked when a warm read falls due: an agent whose work has ended is read no more. Absent: no warm read is made. */
   working?(): boolean;
   /** The agent whose request it is, by its handle. Agents that send under one session (a fork sends under its caller's) each have the warm read of their own last request: one's request does not let go of another's. Absent: the session's one. */

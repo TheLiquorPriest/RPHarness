@@ -5,6 +5,7 @@
 // life of a session (`Standing`), the team that makes a stretch's agent and the harness that puts them
 // together meet here.
 
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AgentRef, PromptMessage, RunScope, Sampling, Scope, SentItem, SessionAtWork, StandingView, StretchStatus, StretchView, Usage } from "../contract/index";
 import type { RoleMark } from "../harness/prompt";
 import type { Placed } from "../harness/window";
@@ -188,8 +189,10 @@ export interface MadeStretch {
   sent: SentItem[];
   /** What it is handed, laid at the head of its input before its inbox's words: its items as it is given them now, those its work holds with the same text left out. Empty where it is handed none. */
   handed: string;
-  /** Each item laid in `handed`, by name with its text's hash, for its record (`SessionRecord.handed`). */
+  /** Each item laid in `handed`, by the thing of its window it is with its text's hash, for its record (`SessionRecord.handed`). */
   items: HandedItems;
+  /** Its input, `handed` and its inbox's words, as the message its work starts from: each item it is handed in it a thing of its window, one given at hand its line. */
+  input?(text: string): Promise<AgentMessage>;
 }
 
 /** The team a stretch's agent stands in, made from its cause: a refusal comes back as a tool's answer. */

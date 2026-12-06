@@ -787,8 +787,10 @@ export class Standing implements StandingApi {
       const usage = emptyUsage();
       // What it is handed is part of its work: laid in its input, before its inbox's words, and recorded as handed, so the stretches after it on its line hold it there and are not handed it again. The record counts it held only while the work holds that input: a stop or a kill before the input is laid leaves it held by nothing, and the words it took go back to the inbox as it ends.
       const input = stretch.stopped ? undefined : joined([made.handed, inboxText(await this.#inboxPart(asked), items.map((item) => entryOf(item, this.#waited(chat, item.id))))]);
-      if (input !== undefined && !stretch.stopped) await record.handed(stretch.id, made.items);
-      if (input === undefined || stretch.stopped) status = "stopped";
+      // Its input is its first message, what it is handed in it things of its window.
+      const first = input === undefined ? undefined : made.input !== undefined ? { messages: [await made.input(input)] } : { message: input };
+      if (first !== undefined && !stretch.stopped) await record.handed(stretch.id, made.items);
+      if (first === undefined || stretch.stopped) status = "stopped";
       else {
         // Begun and heard where its input is laid, in the same step: a stretch stopped before it is never shown to have heard the words it gives back.
         const woke = items.filter((item) => item.wake).length;
@@ -797,7 +799,7 @@ export class Standing implements StandingApi {
           stretch: { id: stretch.id, key: session.key, turn, cause: begun.record.cause, ...(begun.record.base !== undefined ? { base: begun.record.base } : {}), ...(begun.record.replayed.length > 0 ? { replayed: begun.record.replayed } : {}), took: { words: woke, payloads: items.length - woke } },
         });
         for (const item of items) trace.event(made.ref, undefined, heardEvent(heardOf(item), item.wake, "start"));
-        stretch.work = made.runner.start({ message: input }, { given: made.given, sent: made.sent, ...(purposed?.purpose !== undefined ? { for: purposed.purpose } : {}) });
+        stretch.work = made.runner.start(first, { given: made.given, sent: made.sent, ...(purposed?.purpose !== undefined ? { for: purposed.purpose } : {}) });
         const done = await stretch.work.done;
         status = stretch.stopped ? "stopped" : done.status;
         words = done.text !== "" ? done.text : (done.worked?.wrote ?? "");

@@ -57,6 +57,8 @@ export interface Given {
 export interface GivenBlock extends ContextBlock {
   thing?: string;
   title?: string;
+  /** For a slice `at-hand:prompt:kind(<kind>)` gives: its kind. */
+  slice?: string;
   atHand?: true;
 }
 
@@ -328,8 +330,8 @@ export async function attach(deps: AttachDeps, reader: AgentRef, wanted: readonl
   // Each slice of a kind given at hand, where the prompt's map gives them one by one; a name so read is no other's.
   const kinds = await Promise.all(
     list.map(async (item) => {
-      const kind = deps.atHand === true && atHandOf(item.ref) ? KIND_SLICES.exec(marksOff(item.ref))?.[1] : undefined;
-      return kind === undefined || deps.slices === undefined ? undefined : await deps.slices(kind.toLowerCase(), reader);
+      const kind = deps.atHand === true && atHandOf(item.ref) ? KIND_SLICES.exec(marksOff(item.ref))?.[1]?.toLowerCase() : undefined;
+      return kind === undefined || deps.slices === undefined ? undefined : { kind, slices: await deps.slices(kind, reader) };
     }),
   );
   const found = await Promise.all(list.map((item, at) => (kinds[at] !== undefined ? Promise.resolve<Own>({ own: true, text: undefined }) : own(item))));
@@ -349,10 +351,10 @@ export async function attach(deps: AttachDeps, reader: AgentRef, wanted: readonl
     const mine = found[at];
     const name = marksOff(item.ref);
     const atHand = deps.atHand === true && atHandOf(item.ref) ? { atHand: true as const } : {};
-    const slices = kinds[at];
-    if (slices !== undefined) {
-      if (slices.length === 0) given.missing.push(item.ref);
-      for (const slice of slices) given.blocks.push({ name: slice.name, text: slice.text, thing: slice.name, ...(slice.title !== undefined ? { title: slice.title } : {}), ...atHand });
+    const kind = kinds[at];
+    if (kind !== undefined) {
+      if (kind.slices.length === 0) given.missing.push(item.ref);
+      for (const slice of kind.slices) given.blocks.push({ name: slice.name, text: slice.text, thing: slice.name, ...(slice.title !== undefined ? { title: slice.title } : {}), slice: kind.kind, ...atHand });
       continue;
     }
     // Each under its name as written, its marks and all, so that what named it finds it; the thing of the window it is, by its name without them.

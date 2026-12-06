@@ -2,6 +2,7 @@
 // one stretch is listed in a later one with its true size, and `bring_back` there brings it whole.
 // Every text is invented.
 import { afterEach, expect, test } from "bun:test";
+import { join } from "node:path";
 import { type RecordedRequest, request, type Stage, stage, textOf, WatchedSink } from "./support";
 
 let open: Stage | undefined;
@@ -66,4 +67,146 @@ test("a call's result let go in one stretch is listed in the next with its true 
   const back = s.model.requests[8]!;
   expect(resultText(back, "r-1")).toContain(LEDGER.trim());
   expect(times(back, LEDGER.trim())).toBe(1);
+});
+
+const LEDGER_PATH = "persistent-workspace/ledger.md";
+const NOTES = "Fixture notes: the old key fits the east door.";
+const SCENE_ONE = "Fixture scene, first: rain on the roof.";
+const SCENE_TWO = "Fixture scene, second: the rain has stopped.";
+/** A turn: the chief's word, one request of the warden's, and the chief's reply. */
+const turnOf = (n: string) => [
+  { pieces: [{ call: "say", args: { to: "@warden", text: `Fixture words ${n}.`, wait: true }, id: `s-${n}` }] },
+  { pieces: [{ text: `Fixture warden ${n}.` }] },
+  { pieces: [{ text: `<reply>Fixture reply ${n}.</reply>` }] },
+];
+
+test("a stretch handed one changed item of two lays it alone; the copy before it leaves for one line, told to the trace; an unchanged stretch's request begins with every message of the one before, unchanged", async () => {
+  const WARDEN = '---\nname: warden\ndescription: Fixture warden.\nmodel: default\nstanding: true\ntools: [window]\ngiven: ["file:persistent-workspace/notes.md", "file:persistent-workspace/scene.md"]\n---\nFixture warden: keep the door.\n';
+  const REPLACED = "given:file:persistent-workspace/scene.md as it stood here";
+  const { s, play } = await wardenStage(WARDEN, { [`${PLACE}notes.md`]: `${NOTES}\n`, [`${PLACE}scene.md`]: `${SCENE_ONE}\n` }, ["1", "2", "3", "4"].flatMap(turnOf));
+  const warden = (nth: number) => s.model.requests[nth * 3 + 1]!;
+  const begins = (later: RecordedRequest, earlier: RecordedRequest) => expect(later.messages.slice(0, earlier.messages.length)).toEqual(earlier.messages);
+  await play("t1", null);
+  await play("t2", "t1");
+  // Nothing changed: the second stretch's request is the first's, and more after it.
+  begins(warden(1), warden(0));
+  expect(times(warden(1), SCENE_ONE)).toBe(1);
+
+  await Bun.write(join(s.dir, "files", PLACE, "scene.md"), `${SCENE_TWO}\n`);
+  await play("t3", "t2");
+  // The changed item is laid alone, after the work; the copy before it is one line where it stood.
+  const third = warden(2);
+  expect([times(third, NOTES), times(third, SCENE_ONE), times(third, SCENE_TWO), times(third, REPLACED)]).toEqual([1, 0, 1, 1]);
+  const last = textOf(third.messages.at(-1)!);
+  expect(last).toContain(SCENE_TWO);
+  expect(last).not.toContain(NOTES);
+  const replaced = s.trace.of("window").map((record) => record.event).filter((event) => event.kind === "window" && event.action === "replaced");
+  expect(replaced).toHaveLength(1);
+  expect(replaced[0]).toMatchObject({ items: [{ id: "given:file:persistent-workspace/scene.md" }] });
+
+  // The next stretch holds one copy, and goes on from the request before it as it was sent.
+  await play("t4", "t3");
+  begins(warden(3), third);
+  expect([times(warden(3), SCENE_ONE), times(warden(3), SCENE_TWO), times(warden(3), REPLACED)]).toEqual([0, 1, 1]);
+});
+
+test("an item handed to one stretch and let go there stays let go in the next: listed at its true size, not handed again, and brought back whole", async () => {
+  const LEDGER = `Fixture ledger: ${"the north gate is barred at dusk. ".repeat(40)}`.trim();
+  const WARDEN = `---\nname: warden\ndescription: Fixture warden.\nmodel: default\nstanding: true\ntools: [window]\ngiven: ["file:${LEDGER_PATH}"]\n---\nFixture warden: keep the door.\n`;
+  const NAME = `given:file:${LEDGER_PATH}`;
+  const { s, play } = await wardenStage(WARDEN, { [`${PLACE}ledger.md`]: `${LEDGER}\n` }, [
+    { pieces: [{ call: "say", args: { to: "@warden", text: "Fixture words 1.", wait: true }, id: "s-1" }] },
+    { pieces: [{ call: "window", args: { let_go: [{ name: NAME }] }, id: "w-1" }] },
+    { pieces: [{ text: "Fixture warden 1." }] },
+    { pieces: [{ text: "<reply>Fixture reply 1.</reply>" }] },
+    ...turnOf("2"),
+    { pieces: [{ call: "say", args: { to: "@warden", text: "Fixture words 3.", wait: true }, id: "s-3" }] },
+    { pieces: [{ call: "window", args: {}, id: "w-2" }] },
+    { pieces: [{ call: "window", args: { bring_back: [NAME] }, id: "w-3" }] },
+    { pieces: [{ text: "Fixture warden 3." }] },
+    { pieces: [{ text: "<reply>Fixture reply 3.</reply>" }] },
+  ]);
+  await play("t1", null);
+  const size = Number(new RegExp(`Let go: ${NAME}, (\\d+) tokens`).exec(textOf(s.model.requests[2]!.messages.find((message) => textOf(message).includes(`Let go: ${NAME}`))!))?.[1]);
+  expect(size).toBeGreaterThan(300);
+  expect(times(s.model.requests[2]!, LEDGER)).toBe(0);
+  // A stretch between that does nothing to its window.
+  await play("t2", "t1");
+  expect(times(s.model.requests[5]!, LEDGER)).toBe(0);
+  await play("t3", "t2");
+  // Not handed again; listed let go at its size; brought back whole, once.
+  expect(times(s.model.requests[8]!, LEDGER)).toBe(0);
+  expect(resultText(s.model.requests[9]!, "w-2")).toContain(`${NAME}: an item given by name, ${size} tokens`);
+  expect(resultText(s.model.requests[9]!, "w-2")).toContain("let go.");
+  expect(times(s.model.requests[10]!, LEDGER)).toBe(1);
+});
+
+test("an item given at hand is a line until it is brought back, and let go again it is any thing let go; changed, it comes at hand again saying so; an agent without window is handed it whole", async () => {
+  const LEDGER = `Fixture ledger: ${"the north gate is barred at dusk. ".repeat(40)}`.trim();
+  const CHANGED = `Fixture ledger, kept again: ${"the south gate is open at dawn. ".repeat(40)}`.trim();
+  const NAME = `given:file:${LEDGER_PATH}`;
+  const WARDEN = `---\nname: warden\ndescription: Fixture warden.\nmodel: default\nstanding: true\ntools: [window]\ngiven: ["first:at-hand:file:${LEDGER_PATH}", "at-hand:file:persistent-workspace/notes.md"]\n---\nFixture warden: keep the door.\n`;
+  const { s, play } = await wardenStage(WARDEN, { [`${PLACE}ledger.md`]: `${LEDGER}\n`, [`${PLACE}notes.md`]: `${NOTES}\n` }, [
+    { pieces: [{ call: "say", args: { to: "@warden", text: "Fixture words 1.", wait: true }, id: "s-1" }] },
+    { pieces: [{ call: "window", args: {}, id: "w-1" }] },
+    { pieces: [{ call: "window", args: { bring_back: [NAME] }, id: "w-2" }] },
+    { pieces: [{ call: "window", args: { let_go: [{ name: NAME }] }, id: "w-3" }] },
+    { pieces: [{ text: "Fixture warden 1." }] },
+    { pieces: [{ text: "<reply>Fixture reply 1.</reply>" }] },
+    ...turnOf("2"),
+  ]);
+  await play("t1", null);
+  // At hand: its line, never its text, and the list says so.
+  const first = s.model.requests[1]!;
+  expect(times(first, LEDGER)).toBe(0);
+  expect(times(first, NOTES)).toBe(0);
+  expect(times(first, `At hand: ${NAME}`)).toBe(1);
+  expect(resultText(s.model.requests[2]!, "w-1")).toContain(`${NAME}: an item given by name`);
+  expect(resultText(s.model.requests[2]!, "w-1")).toContain("at hand, not laid whole.");
+  // Brought back: whole where its line stood.
+  expect(times(s.model.requests[3]!, LEDGER)).toBe(1);
+  expect(times(s.model.requests[3]!, `At hand: ${NAME}`)).toBe(0);
+  // Let go again: the line of any thing let go.
+  expect(times(s.model.requests[4]!, LEDGER)).toBe(0);
+  expect(times(s.model.requests[4]!, `Let go: ${NAME}`)).toBe(1);
+
+  // A notes item given at hand on every stretch, changed: at hand again, saying it changed; the copy before it leaves.
+  await Bun.write(join(s.dir, "files", PLACE, "notes.md"), `${CHANGED}\n`);
+  await play("t2", "t1");
+  const second = s.model.requests[7]!;
+  expect(times(second, CHANGED)).toBe(0);
+  expect(times(second, "At hand, changed since you last held it: given:file:persistent-workspace/notes.md")).toBe(1);
+  expect(times(second, "given:file:persistent-workspace/notes.md as it stood here")).toBe(1);
+  expect(times(second, `Let go: ${NAME}`)).toBe(1);
+});
+
+test("an agent whose definition does not hold window is handed an item given at hand whole", async () => {
+  const WARDEN = `---\nname: warden\ndescription: Fixture warden.\nmodel: default\nstanding: true\ntools: []\ngiven: ["at-hand:file:persistent-workspace/notes.md"]\n---\nFixture warden: keep the door.\n`;
+  const { s, play } = await wardenStage(WARDEN, { [`${PLACE}notes.md`]: `${NOTES}\n` }, turnOf("1"));
+  await play("t1", null);
+  expect(times(s.model.requests[1]!, NOTES)).toBe(1);
+  expect(times(s.model.requests[1]!, "At hand")).toBe(0);
+});
+
+test("a sub-agent is given an item at hand in its brief as its line, and brings it back whole", async () => {
+  const LEDGER = `Fixture ledger: ${"the north gate is barred at dusk. ".repeat(40)}`.trim();
+  const NAME = `given:file:${LEDGER_PATH}`;
+  const CHIEF = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [delegate]\n---\nFixture chief: you run the turn.\n";
+  const CLERK = `---\nname: clerk\ndescription: Fixture clerk.\nmodel: default\ntools: [window]\ngiven: ["at-hand:file:${LEDGER_PATH}"]\n---\nFixture clerk: keep the books.\n`;
+  const s = (open = await stage({
+    files: { ".agents/chief.md": CHIEF, ".agents/clerk.md": CLERK, [`${PLACE}ledger.md`]: `${LEDGER}\n` },
+    answers: [
+      { pieces: [{ call: "delegate", args: { agent: "clerk", brief: "Fixture brief: count the keys." }, id: "d-1" }] },
+      { pieces: [{ call: "window", args: { bring_back: [NAME] }, id: "w-1" }] },
+      { pieces: [{ text: "Fixture clerk: twelve keys." }] },
+      { pieces: [{ text: "<reply>Fixture reply.</reply>" }] },
+    ],
+  }));
+  const req = request("t1", { lead: "chief" });
+  await s.host.givePrompt(req.scope, { messages: req.prompt }, null);
+  expect((await s.harness.answer(req, new WatchedSink(s.clock), new AbortController().signal)).status).toBe("released");
+  expect(times(s.model.requests[1]!, LEDGER)).toBe(0);
+  expect(times(s.model.requests[1]!, `At hand: ${NAME}`)).toBe(1);
+  expect(times(s.model.requests[1]!, "Fixture brief: count the keys.")).toBe(1);
+  expect(times(s.model.requests[2]!, LEDGER)).toBe(1);
 });

@@ -400,18 +400,24 @@ export class Standing implements StandingApi {
       this.#finish(other, { kind: "asked", by: fromId, words: words.text, window });
     }
     let became: "at-work" | "inbox" | "woken" = "inbox";
+    const waiter = words.waiter !== undefined && words.wake ? words.waiter : undefined;
     const reached = new Set<SessionKey>();
     for (const named of hear) {
       // A member written by a name goes to the session of whom the host finds for it, once; one it finds nobody for, to none.
       const key = await this.#keyOf(chat, words.scope, named);
       if (key === undefined || key === fromId || reached.has(key)) continue;
       reached.add(key);
+      // Waited on before it is given the words, so that a member done before the last is reached does not end the wait without the rest.
+      const waits = waiter !== undefined && !endedFor.has(key) && !waiter.members.has(key);
+      if (waits) waiter.members.set(key, undefined);
       const got = await this.#deliver(chat, key, { ...words, window, ...(endedFor.has(key) ? { heard: true } : {}) });
+      if (waits && (got === undefined || !chat.sessions.has(key)) && waiter.members.get(key) === undefined) waiter.members.delete(key);
       if (got === undefined) continue;
       line.delivered.add(key);
       if (got.became === "woken" || (became === "inbox" && got.became === "at-work")) became = got.became;
-      if (words.waiter !== undefined && words.wake && chat.sessions.has(key) && !endedFor.has(key)) words.waiter.members.set(key, undefined);
     }
+    // A member let off the wait above may leave every other one answered.
+    if (waiter !== undefined && !waiter.done && waiter.members.size > 0 && [...waiter.members.values()].every((one) => one !== undefined)) this.#finish(waiter, { kind: "window", window, answers: [...waiter.members.values()].map((one) => one!) });
     this.#pulse();
     return { id: line.id, became };
   }

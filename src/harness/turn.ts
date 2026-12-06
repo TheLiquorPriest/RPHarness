@@ -1995,7 +1995,8 @@ export class Turn {
         this.#standingWriter ??= { key: routed.key, definition, layout, shown: false };
         return this.#writeStanding(call, ctx, this.#standingWriter);
       }
-      ref = { id: this.#c.ids(), definition: writer, parent: ctx.agent.id };
+      // The writer carries its definition's lane and tier, as every agent does.
+      ref = { id: this.#c.ids(), definition: writer, parent: ctx.agent.id, ...laneOf(definition) };
       fresh = definition;
     }
     // From the first call that names a part, a message to the writer writes no part but the one its own question left owed.
@@ -2134,7 +2135,7 @@ export class Turn {
     if (call.live) return writing.shown?.released === true ? { content: [{ type: "text", text: writing.shown.shown }] } : answer(words("not_written", failed), true);
     if (back.status !== "done" || back.words.trim() === "") return answer(words("not_written", failed), true);
     // Its stretch's agent wrote it; words taken into a stretch already at work were written by the session's.
-    const by: AgentRef = writing.ref ?? { id: writer.key, definition: name, key: writer.key };
+    const by: AgentRef = writing.ref ?? { id: writer.key, definition: name, key: writer.key, ...laneOf(writer.definition) };
     const stood = this.#keepPart(part, back.words, by, { agent: ctx.agent.id, run: this.run, call: ctx.callId });
     const head = words("part_written", { writer: name, agent: by.id, part, order: stood.order, count: stood.count, ...(stood.file !== undefined ? { file: stood.file } : {}), ...(stood.again ? { again: true } : {}) });
     return { content: [{ type: "text", text: joined([head ?? "", back.words, ...said.reports]) }] };

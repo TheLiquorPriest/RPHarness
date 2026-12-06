@@ -193,6 +193,12 @@ export interface RunnerOptions {
    */
   readAgain?: boolean;
   /**
+   * Whether a warm read of its request is still made once the stretch of its work that sent it has
+   * ended (the turn's writer between its stretches), asked when the read falls due. Absent: only
+   * while that stretch is under way.
+   */
+  warmBetween?(): boolean;
+  /**
    * Tells apart the messages the harness placed in its requests (`harness/parts.ts`), for each call's
    * parts (`call_started.parts`). None: each message is told apart by its role and by what the runner
    * made it for.
@@ -1095,9 +1101,9 @@ export class AgentRunner {
         },
         // The run makes a failed call again itself, each try a call of its own (`#retry`).
         ...(this.#o.terms.retry !== undefined ? { retries: 0 } : {}),
-        // A warm read of this request is made only while this stretch of the agent's work is still under way; it is this agent's own, whoever else sends under its session.
+        // A warm read of this request is made while this stretch of the agent's work is still under way, or after it where the run says (the writer between its stretches); it is this agent's own, whoever else sends under its session.
         // An agent that holds no tool, and whose conversation is not read again, makes one call.
-        cache: { ...this.#o.cache?.(), ...(this.#tools.size === 0 && this.#o.readAgain !== true ? { oneCall: true } : {}), working: () => this.#stint === stint && stint.halt === undefined, by: this.agent.id },
+        cache: { ...this.#o.cache?.(), ...(this.#tools.size === 0 && this.#o.readAgain !== true ? { oneCall: true } : {}), working: () => (this.#stint === stint && stint.halt === undefined) || this.#o.warmBetween?.() === true, by: this.agent.id },
       };
       source = Promise.resolve(this.#on.streamFn(model, context, layered));
     } catch (error) {

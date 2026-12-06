@@ -206,6 +206,10 @@ interface StandingWriter {
   shown: boolean;
   /** The call it writes for, while it does: whether it goes live, where its stretch's text goes, and that stretch's agent and live reply once made. */
   writing?: { live: boolean; channel: SwitchedReply; ref?: AgentRef; shown?: MessageReply };
+  /** The agent of its last stretch this turn: the warm read between its `write_reply` calls is of that one's request alone. */
+  stretch?: string;
+  /** Its session with the model layer, which its stretches kept warm leave this turn to end (`MadeStretch.warmAfter`). */
+  session?: string;
 }
 
 /** What was changed in the draft as `.prompts/reply-part.md` lays it out: each change, a passage and what replaced it or a part's whole new text, in the parts' order. */
@@ -453,6 +457,8 @@ export class Turn {
   #inPlay = false;
   #front: string[] = [];
   #stopped = false;
+  /** The turn's work is over: nothing of it is kept warm after. */
+  #played = false;
   /** Fires as the turn is stopped: what stops work the turn starts outside a tool call (a sub-agent made again as the run goes on). */
   readonly #halt = new AbortController();
   #timer: unknown;
@@ -513,6 +519,7 @@ export class Turn {
       this.#begin();
       outcome = this.#outcome({ status: "failed", error: { code: "failed", detail: errorWords(error) } });
     }
+    this.#played = true;
     this.#keep?.stop();
     // A run with no reply whose session's lines could not be written says so to the chat: they are tried once more first.
     if (!this.#desk.released) {
@@ -524,6 +531,8 @@ export class Turn {
     await this.#team?.over();
     // The stretches its words woke, through every session those woke, end before the turn does.
     await this.#cause?.settled();
+    // The writer that stands, kept warm between its stretches, now has none at work: its session ends with the turn.
+    this.#coldStanding();
     signal.removeEventListener("abort", onAbort);
     if (this.#timer !== undefined) env.clock.clearTimeout(this.#timer);
     // What the turn's runs have spent, this run's added: a later run of the turn counts on from it (N-22).
@@ -568,6 +577,17 @@ export class Turn {
   /** Whether the turn was stopped, or its own time ran out: nothing more of it starts. */
   #ended(): boolean {
     return this.#stopped || this.#timeUp !== undefined;
+  }
+
+  /** Whether the turn's writer is kept warm between its stretches: while the reply is not released and the turn is neither stopped nor over. */
+  #warmBetween(): boolean {
+    return !this.#desk.released && !this.#ended() && !this.#played;
+  }
+
+  /** The writer that stands is kept warm no more: its session with the model layer ends, as its stretch's end would have ended it. Never while a stretch of it is at work. */
+  #coldStanding(): void {
+    const session = this.#standingWriter?.session;
+    if (session !== undefined) this.#c.models.ended?.(this.scope.user, session);
   }
 
   /** The run's first record, once: `resumes` where it goes on with the turn's run that ended unfinished. */
@@ -1932,6 +1952,7 @@ export class Turn {
     }
     // Each sub-agent not kept ends with the reply (§13.4).
     this.#team?.released();
+    if (this.#standingWriter?.writing === undefined) this.#coldStanding();
     // His after-release hooks, with the reply as released (§5.4 "Hooks"): what they add goes to the lead's run, which may go on (§10.9).
     const hooks = this.#hooks;
     if (hooks !== undefined) {
@@ -2147,7 +2168,7 @@ export class Turn {
    * for the very end; the preset's sampling and the reply's longest answer; where its text goes; and
    * the brief its definition names left out of what it is handed, the brief being its inbox's words.
    */
-  #writerLaid(writer: StandingWriter, input: StretchInput, writing: NonNullable<StandingWriter["writing"]>): Pick<StretchInput, "fixed" | "channel" | "leave"> {
+  #writerLaid(writer: StandingWriter, input: StretchInput, writing: NonNullable<StandingWriter["writing"]>): Pick<StretchInput, "fixed" | "channel" | "leave" | "warmBetween"> {
     const req = this.#req;
     const givesPrompt = writer.definition.given.some((item) => item.startsWith("prompt:*"));
     const prefill = givesPrompt && req.prefill !== undefined && req.prefill !== "" ? req.prefill : undefined;
@@ -2155,12 +2176,15 @@ export class Turn {
     const messages = !givesPrompt ? [] : req.prefill !== undefined && last?.role === "assistant" && promptText(last) === req.prefill ? req.prompt.slice(0, -1) : req.prompt;
     const fixed = { messages, ...(this.#roleMark !== undefined ? { mark: this.#roleMark } : {}), ...(this.#prompt !== undefined ? { prompt: this.#prompt } : {}), ...(req.presetSampling !== undefined ? { sampling: req.presetSampling } : {}), ...(req.replyMaxTokens !== undefined ? { maxTokens: req.replyMaxTokens } : {}), ...(prefill !== undefined ? { prefill } : {}) };
     const leave = writer.definition.given.includes(WRITER_BRIEF) ? [...(input.leave ?? []), WRITER_BRIEF] : input.leave;
-    return { fixed, channel: writing.channel, ...(leave !== undefined ? { leave } : {}) };
+    writer.session = input.session;
+    // Between its `write_reply` calls its last stretch is kept warm, as the turn's writer is.
+    return { fixed, channel: writing.channel, ...(leave !== undefined ? { leave } : {}), warmBetween: (agent) => writer.stretch === agent.id && writer.writing === undefined && this.#warmBetween() };
   }
 
   /** The writer's stretch, made: its agent writes the part; live, its text goes to the player as it is written, as the turn's writer's does. */
   async #writerMade(writer: StandingWriter, writing: NonNullable<StandingWriter["writing"]>, ref: AgentRef): Promise<void> {
     writing.ref = ref;
+    writer.stretch = ref.id;
     if (!writing.live || writing.shown !== undefined) return;
     const check = await this.#releaseCheck(ref, "narrator-live");
     const shown = new MessageReply({
@@ -2278,8 +2302,9 @@ export class Turn {
       ...this.#keeper(ref),
       ...(this.#hooks !== undefined ? { atRunEnd: () => this.#hooks?.atRunEnd(this.scope, { agent: ref, parent: this.#parents.get(ref.id) ?? parent }) ?? Promise.resolve(undefined) } : {}),
       operation: "writer",
-      // Its conversation is read again at its next part, whether or not it holds a tool.
+      // Its conversation is read again at its next part, whether or not it holds a tool; kept warm between its stretches while the reply is not released.
       readAgain: true,
+      warmBetween: () => this.#warmBetween() && this.#team?.gone(ref.id) !== true,
       reader: async (ctx, question, sources) => (await this.#team?.reader(question, sources, ctx)) ?? { content: [] },
       describe: window !== undefined ? windowed(window, parts) : parts,
       ...(window !== undefined ? { point: window.point() } : {}),

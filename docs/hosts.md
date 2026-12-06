@@ -236,6 +236,11 @@ What a host gives for them:
 - **`AttachMoment.stretch`**, told to `events.attachments` for a stretch's items: its key, whether it
   is the session's first, and the turn and time of the stretch its work goes on from, so a view can
   give what is new since.
+- **`ContextBlock.adds`**: a view that gives what is new since (what reached a character since its
+  last stretch) marks its block `adds: true`. A standing session then keeps every copy it was handed
+  under that name where it was laid, the newest as `given:<name>` and each earlier one as a thing of
+  its own, `earlier:<n>:given:<name>`. A block without it is a state: a newer copy takes the place of
+  the one before.
 - The `store` port keeps the chat's standing keys and the words said to a turn's lead while no run of
   it works, under `standing/<chat>/`.
 

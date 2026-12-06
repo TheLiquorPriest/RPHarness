@@ -364,10 +364,11 @@ export async function attach(deps: AttachDeps, reader: AgentRef, wanted: readonl
       continue;
     }
     // Each under its name as written, its marks and all, so that what named it finds it; the thing of the window it is, by its name without them.
-    const text = mine?.own === true ? mine.text : hosted.find((block) => block.name === name)?.text;
+    const host = mine?.own === true ? undefined : hosted.find((block) => block.name === name);
+    const text = mine?.own === true ? mine.text : host?.text;
     if (mine?.own === true && mine.withheld === true) given.withheld.push(item.ref);
     else if (text === undefined) given.missing.push(item.ref);
-    else given.blocks.push({ name: item.ref, text, ...atHand });
+    else given.blocks.push({ name: item.ref, text, ...atHand, ...(host?.adds === true ? { adds: true as const } : {}) });
   }
   return given;
 }

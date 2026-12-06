@@ -573,3 +573,107 @@ for (const restart of [false, true]) {
     expect(times(s.model.requests[12]!, NOTES)).toBe(1);
   });
 }
+
+/** The warden's requests of each turn played since `from`, by the opening block they begin with. */
+function wardenRequests(s: Stage, from: number): RecordedRequest[] {
+  return s.model.requests.slice(from).filter((request) => textOf(request.messages[0]!).startsWith("Fixture warden"));
+}
+
+for (const restart of [false, true]) {
+  test(`a thing brought back after the work in one stretch is in the session's work once in every stretch after, listed once as carried, and let go and brought back in its place${restart ? ", with a restart after each stretch" : ""}`, async () => {
+    const EAST = `Fixture east ledger: ${"the east door is kept by night and by day. ".repeat(30)}`.trim();
+    const WARDEN = "---\nname: warden\ndescription: Fixture warden.\nmodel: default\nstanding: true\ntools: [window, file_read]\n---\nFixture warden: keep the door.\n";
+    const list = (n: string) => [
+      { pieces: [{ call: "say", args: { to: "@warden", text: `Fixture words ${n}.`, wait: true }, id: `s-${n}` }] },
+      { pieces: [{ call: "window", args: {}, id: `l-${n}` }] },
+      { pieces: [{ text: `Fixture warden ${n}.` }] },
+      { pieces: [{ text: `<reply>Fixture reply ${n}.</reply>` }] },
+    ];
+    const { s, play } = await wardenStage(WARDEN, { [`${PLACE}east.md`]: `${EAST}\n` }, [
+      { pieces: [{ call: "say", args: { to: "@warden", text: "Fixture words 1.", wait: true }, id: "s-1" }] },
+      { pieces: [{ call: "file_read", args: { path: "persistent-workspace/east.md" }, id: "r-1" }] },
+      { pieces: [{ call: "window", args: { let_go: [{ name: "call:r-1" }] }, id: "w-1" }] },
+      { pieces: [{ call: "window", args: { handoff: { note: "Fixture note: the east door.", keep: [] } }, id: "h-1" }] },
+      { pieces: [{ text: "Fixture warden 1." }] },
+      { pieces: [{ text: "<reply>Fixture reply 1.</reply>" }] },
+      { pieces: [{ call: "say", args: { to: "@warden", text: "Fixture words 2.", wait: true }, id: "s-2" }] },
+      { pieces: [{ call: "window", args: { bring_back: ["call:r-1"] }, id: "b-2" }] },
+      { pieces: [{ text: "Fixture warden 2." }] },
+      { pieces: [{ text: "<reply>Fixture reply 2.</reply>" }] },
+      ...list("3"),
+      ...list("4"),
+      { pieces: [{ call: "say", args: { to: "@warden", text: "Fixture words 5.", wait: true }, id: "s-5" }] },
+      { pieces: [{ call: "window", args: { let_go: [{ name: "call:r-1" }] }, id: "g-5" }] },
+      { pieces: [{ call: "window", args: { bring_back: ["call:r-1"] }, id: "b-5" }] },
+      { pieces: [{ text: "Fixture warden 5." }] },
+      { pieces: [{ text: "<reply>Fixture reply 5.</reply>" }] },
+    ]);
+    let parent: string | null = null;
+    const counts: number[][] = [];
+    for (const n of ["1", "2", "3", "4", "5"]) {
+      const from = s.model.requests.length;
+      await play(`t${n}`, parent);
+      parent = `t${n}`;
+      counts.push(wardenRequests(s, from).map((request) => times(request, EAST)));
+      if (restart) await s.restart(true);
+    }
+    // Brought back after the work in the second stretch: once in each request from then on.
+    expect(counts.slice(1)).toEqual([[0, 1], [1, 1], [1, 1], [1, 0, 1]]);
+    for (const [n, id] of [["3", "l-3"], ["4", "l-4"]] as const) {
+      const listed = (resultText(wardenRequests(s, 0).find((request) => resultText(request, id) !== undefined)!, id) ?? "").split("\n").filter((line) => line.startsWith("call:r-1:"));
+      expect([n, listed]).toEqual([n, ["call:r-1: the result of file_read, 410 tokens, age 0, carried."]]);
+    }
+  });
+}
+
+for (const [hand, restart] of [["", false], ["", true], ["at-hand:", false], ["at-hand:", true]] as const) {
+  test(`an item a compaction summarized, brought back after the work, is in the session's work once in each stretch after (${hand === "" ? "whole" : "at hand"}${restart ? ", a restart between" : ""})`, async () => {
+    const N1 = `Fixture notes one: ${"the old key fits the east door. ".repeat(12)}`.trim();
+    const N2 = `Fixture notes two: ${"the new key fits the west door. ".repeat(12)}`.trim();
+    const EAST = `Fixture east ledger: ${"the east door is kept by night and by day. ".repeat(1100)}`.trim();
+    const WEST = `Fixture west ledger: ${"the west door is kept by lamp and by bell. ".repeat(1100)}`.trim();
+    const NAME = "given:file:persistent-workspace/notes.md";
+    const WARDEN = `---\nname: warden\ndescription: Fixture warden.\nmodel: default\nstanding: true\ntools: [window, file_read]\ngiven: ["${hand}file:persistent-workspace/notes.md"]\n---\nFixture warden: keep the door.\n`;
+    const say = (n: string) => ({ pieces: [{ call: "say", args: { to: "@warden", text: `Fixture words ${n}.`, wait: true }, id: `s-${n}` }] });
+    const call = (name: string, args: object, id: string) => ({ pieces: [{ call: name, args: args as never, id }] });
+    const end = (n: string) => [{ pieces: [{ text: `Fixture warden ${n}.` }] }, { pieces: [{ text: `<reply>Fixture reply ${n}.</reply>` }] }];
+    const queue = [
+      say("1"), ...end("1"),
+      say("2"), call("file_read", { path: "persistent-workspace/east.md" }, "r-1"), call("window", { let_go: [{ name: "call:r-1" }] }, "g-1"), call("file_read", { path: "persistent-workspace/west.md" }, "r-2"), ...end("2"),
+      say("3"), call("window", { bring_back: [NAME] }, "b-3"), ...end("3"),
+      say("4"), call("window", {}, "l-4"), ...end("4"),
+      say("5"), ...end("5"),
+    ];
+    // A summary is asked of the model by its own opening; every other request takes the next answer.
+    const pick = (asked: RecordedRequest) => (textOf(asked.messages[0]!).startsWith("Write what the lead must still have") ? { pieces: [{ text: "Fixture summary." }] } : (queue.shift() ?? { pieces: [{ text: "<reply>Fixture spare.</reply>" }] }));
+    const { s, play } = await wardenStage(WARDEN, { [`${PLACE}east.md`]: `${EAST}\n`, [`${PLACE}west.md`]: `${WEST}\n`, [`${PLACE}notes.md`]: `${N1}\n` }, Array.from({ length: 60 }, () => pick));
+    const counts: number[][] = [];
+    let parent: string | null = null;
+    for (const n of ["1", "2", "3", "4", "5"]) {
+      if (n === "2") await Bun.write(join(s.dir, "files", PLACE, "notes.md"), `${N2}\n`);
+      const from = s.model.requests.length;
+      await play(`t${n}`, parent);
+      parent = `t${n}`;
+      counts.push(wardenRequests(s, from).map((request) => times(request, N2)));
+      if (n === "2") {
+        // From the third stretch on, the session's earlier work does not fit and is summarized.
+        await Bun.write(join(s.dir, "files", "config.yml"), "compaction:\n  reserveTokens: 50000\n  keepRecentTokens: 1000\n");
+        if (restart) await s.restart(true);
+      }
+    }
+    expect(s.trace.of("compacted").length).toBeGreaterThan(0);
+    // Brought back at the end of the third stretch; once in every request after.
+    expect(counts[2]!.at(-1)).toBe(1);
+    expect([...counts[3]!, ...counts[4]!].every((count) => count === 1)).toBe(true);
+    // The list is long here: its answer is a receipt that names the file holding it whole.
+    let answer = resultText(wardenRequests(s, 0).find((request) => resultText(request, "l-4") !== undefined)!, "l-4") ?? "";
+    const file = /The whole answer is in (\S+?)\.\]/.exec(answer)?.[1];
+    if (file !== undefined) {
+      const [path] = Array.from(new Bun.Glob(`**/${file}`).scanSync({ cwd: join(s.dir, "files") }));
+      answer = path === undefined ? "" : await Bun.file(join(s.dir, "files", path)).text();
+    }
+    const listed = answer.split("\n").filter((line) => line.startsWith(`${NAME}:`));
+    expect(listed).toHaveLength(1);
+    expect(listed[0]).toEndWith("carried.");
+  }, 30_000);
+}

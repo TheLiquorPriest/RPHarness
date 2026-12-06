@@ -570,7 +570,7 @@ test("after a restart a thing brought back after the work stands where it stood,
   const handed = rig([call("look", "c1"), call("window", "w1", { handoff: { note, keep: [] } }), call("window", "w2", { bringBack: ["call:c1"] }), call("weather", "c2"), done]);
   await handed.run;
   const [, second, , fourth, fifth] = handed.requests;
-  expect(handed.kept.at(-1)!.things.find((thing) => thing.name === "call:c1")).toEqual({ name: "call:c1", kind: "call", what: { tool: "look" }, text: TIDES, tokens: expect.any(Number), since: 1, state: "carried", back: { after: "w2" } });
+  expect(handed.kept.at(-1)!.things.find((thing) => thing.name === "call:c1")).toEqual({ name: "call:c1", kind: "call", what: { tool: "look" }, text: TIDES, tokens: expect.any(Number), since: 1, state: "carried", back: { after: "w2" }, at: expect.any(Object) });
   const [go, looked, tides] = second!.messages.slice(2) as AgentMessage[];
   const handing = { ...looked!, content: [{ type: "toolCall", id: "w1", name: "window", arguments: { handoff: { note, keep: [] } } }] } as AgentMessage;
   const answered = { ...tides!, toolCallId: "w1", toolName: "window", content: [{ type: "text", text: "Fixture answer: handed off." }] } as AgentMessage;

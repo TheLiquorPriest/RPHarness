@@ -35,6 +35,10 @@ function sessions(): Fake<StandingApi, Say> {
       const key = name === "gm" ? "gm" : name === "character" && (plays === "Mara" || plays === "c-12") ? "character:c-12" : undefined;
       return key === undefined || key === caller.key ? undefined : { key };
     },
+    async resolve(_scope: unknown, name: string, plays: string | undefined) {
+      const key = name === "gm" ? "gm" : name === "character" && (plays === "Mara" || plays === "c-12") ? "character:c-12" : undefined;
+      return key === undefined ? undefined : { key };
+    },
     async say(say: Say): Promise<SayAnswer> {
       said.push(say);
       return typeof say.to === "string" ? { kind: "asked", by: say.to, words: "The north gate." } : { kind: "window", window: say.to.window, answers: [{ by: "gm", stretch: "st-9", status: "done", words: "The north gate." }] };

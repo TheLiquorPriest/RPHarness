@@ -11,7 +11,7 @@ import { BASE_TOOLS, baseTools } from "../tools/base";
 import type { BaseToolsDeps } from "../tools/base/deps";
 import { SEARCH_TOOLS, searchTools, type ToolReach } from "../tools/search";
 import type { GuidesGiven } from "../tools/search/tools";
-import { WINDOW, windowTool } from "../tools/window";
+import { WINDOW, windowTool, type WindowToolDeps } from "../tools/window";
 import { WINDOW_WRITE, windowWriteTool } from "../tools/window-write";
 import type { SharedWindows } from "../windows/api";
 import type { Settings } from "./settings";
@@ -80,6 +80,8 @@ export interface OwnToolsDeps {
   windows?: Windows;
   /** The run's shared windows, which `window` opens and makes and `window_write` writes; none: there are none here. */
   shared?: SharedWindows;
+  /** A shared window's member as the window keeps it (the chat's standing sessions' `member`); none: kept as written. */
+  member?: WindowToolDeps["member"];
   /** Whether the turn's lead keeps an activated lore entry whole in its window (series 1.2's plan, its section 6.2): `prompt` gives one it let go as its line. None: every entry is given whole. */
   loreKept?: (id: string) => boolean | undefined;
   /** The chat's earlier sessions a database keeps (build 2), which `archive_search` searches with the files; none: every session is its file. */
@@ -134,6 +136,7 @@ export function ownTools(d: OwnToolsDeps): OwnTool[] {
       text: texts.get(WINDOW),
       weights: () => ({ cached: settings.cachedWeight, write: settings.cacheWriteWeight }),
       ...(d.shared !== undefined ? { shared: d.shared } : {}),
+      ...(d.member !== undefined ? { member: d.member } : {}),
     }),
     windowWriteTool({ ...(d.shared !== undefined ? { shared: d.shared } : {}), words: async () => (d.windows === undefined ? () => undefined : (await d.windows.words()).lines), text: texts.get(WINDOW_WRITE) }),
   ];

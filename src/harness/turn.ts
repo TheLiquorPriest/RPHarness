@@ -1504,6 +1504,7 @@ export class Turn {
       guidesGiven: this.#guidesGiven(),
       ...(this.#windows !== undefined ? { windows: this.#windows } : {}),
       ...(this.#shared !== undefined ? { shared: this.#shared } : {}),
+      member: (who) => this.#c.standing.member(this.scope, who),
       loreKept: (id) => this.#loreKept(id),
       skillsGiven: (agent) => this.#rules?.skillsGiven(agent) ?? [],
       workflows: {

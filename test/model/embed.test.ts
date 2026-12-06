@@ -103,7 +103,7 @@ describe("embed", () => {
     await r.done();
   });
 
-  test("a batch the model refuses for its length is split in two, each half sent in turn, and a text refused alone is cut to half until it is taken; the vectors come in order, the texts given stay whole, and the log says each step by place and size, never the text", async () => {
+  test("a batch the model refuses for its length is split in two, each half sent in turn, and a text refused alone is cut to half until it is taken; the vectors come in order, the texts given stay whole, and the log says each step by place and size, a cut also by the opening of its text, a split by no text", async () => {
     const texts = Object.freeze(["a quay", LONG, "a gull", "a tide"]);
     const r = rig({ script: server(20), global: GLOBAL(undefined) });
     await r.layer.api.save(USER, LOCAL, KEY);
@@ -115,20 +115,23 @@ describe("embed", () => {
     expect(r.logFields).toEqual([
       { ...place, from: 1, to: 4, of: 4, before: { texts: 4, characters: 18 + LONG.length }, after: [{ texts: 2, characters: 6 + LONG.length }, { texts: 2, characters: 12 }] },
       { ...place, from: 1, to: 2, of: 4, before: { texts: 2, characters: 6 + LONG.length }, after: [{ texts: 1, characters: 6 }, { texts: 1, characters: LONG.length }] },
-      { ...place, place: 2, of: 4, before: { characters: LONG.length }, after: { characters: 38 } },
-      { ...place, place: 2, of: 4, before: { characters: 38 }, after: { characters: 19 } },
+      { ...place, place: 2, of: 4, beginning: LONG.slice(0, 60).trim(), before: { characters: LONG.length }, after: { characters: 38 } },
+      { ...place, place: 2, of: 4, beginning: LONG.slice(0, 38).trim(), before: { characters: 38 }, after: { characters: 19 } },
     ]);
-    expect(JSON.stringify([r.logs, r.logFields])).not.toContain("harbor");
+    // A cut says the opening of its text, as the carried line does, and no more; a split and every line's words say no text.
+    expect(JSON.stringify([r.logs, r.logFields.slice(0, 2)])).not.toContain("harbor");
     await r.done();
   });
 
-  test("a refusal whose status is any, a 500 and a 413 among them, and whose words say the text is too long or too large is a refusal for length; a 413 is one whatever it says", async () => {
+  test("a 400 or 422 whose words say the text is too long or too large, a 500 whose words speak of tokens, context or input length, and a 413 whatever it says are refusals for length", async () => {
     const refusals: [number, () => Response][] = [
       [400, tooLong],
-      [500, () => failed(500, { error: "the input length exceeds the context length" })],
-      [422, () => failed(422, { detail: "Input validation error: `inputs` must have less than 8 tokens" })],
       [400, () => failed(400, { error: { message: "request body too large" } })],
+      [422, () => failed(422, { detail: "Input validation error: `inputs` must have less than 8 tokens" })],
       [413, () => new Response("", { status: 413 })],
+      [500, () => failed(500, { error: "the input length exceeds the context length" })],
+      [500, () => failed(500, { error: "This model's maximum context length is 8 tokens." })],
+      [500, () => failed(500, { error: "input is too long for this model" })],
     ];
     for (const [status, refusal] of refusals) {
       const r = rig({ script: server(20, refusal), global: GLOBAL(undefined) });
@@ -137,6 +140,42 @@ describe("embed", () => {
       expect(r.sent.map((s) => bodyOf(s).input)).toEqual([[LONG], [LONG.slice(0, 38)], [LONG.slice(0, 19)]]);
       await r.done();
     }
+  });
+
+  test("a 504 that took too long, a 500 that says only too long or too large, and a 502 or 503 that speak of tokens are no refusal for length: made again as a failed call is, and nothing is cut", async () => {
+    const answers: [number, string][] = [
+      [504, "The gateway took too long to answer."],
+      [500, "The request took too long."],
+      [500, "The input was too large."],
+      [502, "This model's maximum context length is 8 tokens."],
+      [503, "Too many tokens in the queue."],
+    ];
+    for (const [status, words] of answers) {
+      const r = rig({ script: server(20, () => new Response(words, { status })), global: `calls:\n  retryWaitSeconds: 0\n${GLOBAL(undefined)}` });
+      await r.layer.api.save(USER, LOCAL, KEY);
+      const refused = await r.clock.settle(r.layer.api.embed(USER, [LONG]));
+      expect(refused.status, `${status}: ${words}`).toBe("failed");
+      expect(refused.status === "failed" && refused.words, `${status}: ${words}`).toContain(`made no embeddings: ${status}`);
+      expect(r.sent.length, `${status}: ${words}`).toBeGreaterThan(1);
+      expect(r.sent.map((s) => bodyOf(s).input)).toEqual(r.sent.map(() => [LONG]));
+      expect(r.logs).toEqual([]);
+      await r.done();
+    }
+    // A 504 that is answered the next time: the same text again, whole.
+    let late = true;
+    const r = rig({
+      script: (sent) => {
+        if (!late) return server(100)(sent);
+        late = false;
+        return new Response("The gateway took too long to answer.", { status: 504 });
+      },
+      global: `calls:\n  retryWaitSeconds: 0\n${GLOBAL(undefined)}`,
+    });
+    await r.layer.api.save(USER, LOCAL, KEY);
+    expect(await r.clock.settle(r.layer.api.embed(USER, [LONG]))).toMatchObject({ status: "embedded", vectors: [[LONG.length, 0]] });
+    expect(r.sent.map((s) => bodyOf(s).input)).toEqual([[LONG], [LONG]]);
+    expect(r.logs).toEqual([]);
+    await r.done();
   });
 
   test("a refusal that is not for length fails as it did, at once and in the provider's words; a 429 that says tokens is a rate and is made again as it is", async () => {

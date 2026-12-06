@@ -34,6 +34,8 @@ const OFFERING = KINDS.filter((k) => k.embeddings !== undefined)
 const STOPPED = "Making the vectors was stopped.";
 /** A provider's words for what it was sent being too long, as OpenAI's, Mistral's, Ollama's and the compatible servers' refusals put it. */
 const TOO_LONG = /too long|too large|too many tokens|must have less than|context length|maximum context|maximum.{0,40}tokens|token limit|exceeds?.{0,40}tokens|input length/i;
+/** The same, narrowed to what a 500 may say: tokens, context or input length, never a bare "too long" or "too large". */
+const TOO_LONG_500 = /context length|maximum context|too many tokens|input is too long|must have less than|input length|maximum.{0,40}tokens|token limit|exceeds?.{0,40}tokens/i;
 
 /** A text as it is sent, and its place among the texts asked for. */
 interface Piece {
@@ -173,8 +175,9 @@ export async function embed(deps: CallDeps, texts: readonly string[], signal?: A
       const text = await response.text();
       if (!response.ok) {
         const failed = failureWords(`${response.status}: ${text}`);
-        // Refused for the length of what was sent: a 413 always, any other status whose words say so but a 429, which is a rate. It is not made again as it is, but made smaller (`take`).
-        if (response.status === 413 || (response.status !== 429 && TOO_LONG.test(text))) return { failed, long: true };
+        // Refused for the length of what was sent: a 413 always; a 400 or 422 whose words say so; a 500 only where its words speak of tokens, context or input length (a bare "too long" is what a timeout says). No other status counts: a 429 is a rate, and a 502, 503 or 504 is a gateway. It is not made again as it is, but made smaller (`take`).
+        const status = response.status;
+        if (status === 413 || ((status === 400 || status === 422) && TOO_LONG.test(text)) || (status === 500 && TOO_LONG_500.test(text))) return { failed, long: true };
         if (response.status !== 429 && (response.status < 500 || response.status > 599)) return { failed };
         const asked = askedWait(response.headers, deps.now());
         return { failed, again: { status: response.status, ...(asked !== undefined ? { asked } : {}) } };
@@ -249,7 +252,7 @@ export async function embed(deps: CallDeps, texts: readonly string[], signal?: A
     const only = batch[0]!;
     const kept = halved(only.text);
     if (kept === undefined) return { ended: await failed(`The connection "${connection.name}" made no embeddings: ${answer.long}`) };
-    deps.log("A text was cut to half for the embedding model, which refused it for its length.", { connection: connection.name, model, place: only.at + 1, of: texts.length, before: { characters: only.text.length }, after: { characters: kept.length } });
+    deps.log("A text was cut to half for the embedding model, which refused it for its length.", { connection: connection.name, model, place: only.at + 1, of: texts.length, beginning: only.text.slice(0, 60).replace(/\s+/g, " ").trim(), before: { characters: only.text.length }, after: { characters: kept.length } });
     return take([{ at: only.at, text: kept }]);
   };
 

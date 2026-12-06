@@ -374,3 +374,24 @@ test("a sub-agent continued after an item it was given at hand changed is given 
   const back = s.model.requests[4]!;
   expect([times(back, LEDGER), times(back, CHANGED)]).toEqual([0, 1]);
 });
+
+test("on a clock that does not move, stretches whose inputs share one time keep each item: after a replacement the next stretch lists both, and the one after hands neither again", async () => {
+  const WARDEN = '---\nname: warden\ndescription: Fixture warden.\nmodel: default\nstanding: true\ntools: [window]\ngiven: ["file:persistent-workspace/scene.md", "file:persistent-workspace/notes.md"]\n---\nFixture warden: keep the door.\n';
+  const withList = (n: string) => [
+    { pieces: [{ call: "say", args: { to: "@warden", text: `Fixture words ${n}.`, wait: true }, id: `s-${n}` }] },
+    { pieces: [{ call: "window", args: {}, id: `w-${n}` }] },
+    { pieces: [{ text: `Fixture warden ${n}.` }] },
+    { pieces: [{ text: `<reply>Fixture reply ${n}.</reply>` }] },
+  ];
+  const { s, play } = await wardenStage(WARDEN, { [`${PLACE}scene.md`]: `${SCENE_ONE}\n`, [`${PLACE}notes.md`]: `${NOTES}\n` }, ["1", "2", "3", "4"].flatMap(withList));
+  await play("t1", null);
+  await Bun.write(join(s.dir, "files", PLACE, "scene.md"), `${SCENE_TWO}\n`);
+  await play("t2", "t1");
+  await play("t3", "t2");
+  const listed = resultText(s.model.requests[10]!, "w-3") ?? "";
+  expect(listed).toContain("given:file:persistent-workspace/scene.md: an item given by name");
+  expect(listed).toContain("given:file:persistent-workspace/notes.md: an item given by name");
+  await play("t4", "t3");
+  const fourth = s.model.requests[13]!;
+  expect([times(fourth, NOTES), times(fourth, SCENE_ONE), times(fourth, SCENE_TWO)]).toEqual([1, 0, 1]);
+});

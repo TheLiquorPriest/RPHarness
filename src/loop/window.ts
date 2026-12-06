@@ -119,8 +119,8 @@ export interface KeptThing {
   back?: { after?: string };
   /** An item handed to a standing session's stretch: the hash of its text, as the team handed it. */
   hash?: string;
-  /** Where such an item stands in its stretch's work, its text or its line: the message, by its time, and the stretch of its text, with the hash of what stands there. A later stretch's window finds it there. */
-  at?: { time: number; start: number; end: number; hash: string };
+  /** Where such an item stands in its stretch's work, its text or its line: the message, by the hash of its whole text, and the stretch of its text, with the hash of what stands there. A later stretch's window finds it there. */
+  at?: { message: string; start: number; end: number; hash: string };
   /** Given at hand and never brought back (`PlacedThing.atHand`). */
   atHand?: { changed?: true };
   /** The part of a request it is by name (`PlacedThing.piece`). */
@@ -1489,7 +1489,7 @@ export class Window {
     const moved = movedBy(home.current === home.placed || words === undefined ? [] : this.#cutsOf(home, words), range[0], range[1]);
     if (moved === undefined) return undefined;
     const sent = textOf(home.current);
-    return { time: (home.current as Message).timestamp, start: moved[0], end: moved[1], hash: hashOf(sent.slice(moved[0], moved[1])) };
+    return { message: hashOf(sent), start: moved[0], end: moved[1], hash: hashOf(sent.slice(moved[0], moved[1])) };
   }
 
   /**
@@ -1505,15 +1505,27 @@ export class Window {
     this.#pending = [];
     const words = await this.#d.words();
     this.#words = words;
-    const byTime = new Map<number, KeptThing[]>();
+    // Each message by the hash of its whole text as it was kept, which no other message's time or text can stand in for.
+    const byMessage = new Map<string, KeptThing[]>();
     for (const saved of pending) {
       const at = saved.at;
       if (at === undefined) continue;
-      byTime.set(at.time, [...(byTime.get(at.time) ?? []), saved]);
+      byMessage.set(at.message, [...(byMessage.get(at.message) ?? []), saved]);
     }
+    const hashes = new Map<AgentMessage, string>();
+    const hashOfMessage = (message: AgentMessage): string => {
+      let hash = hashes.get(message);
+      if (hash === undefined) {
+        hash = hashOf(textOf(message));
+        hashes.set(message, hash);
+      }
+      return hash;
+    };
+    const taken = new Set<number>();
     const done: Done[] = [];
-    for (const [time, saved] of byTime) {
-      const index = scene.work.findIndex((message) => message.role === "user" && message.timestamp === time && saved.every((one) => one.at !== undefined && hashOf(textOf(message).slice(one.at.start, one.at.end)) === one.at.hash));
+    for (const [whole, saved] of byMessage) {
+      const index = scene.work.findIndex((message, at) => !taken.has(at) && message.role === "user" && hashOfMessage(message) === whole && saved.every((one) => one.at !== undefined && hashOf(textOf(message).slice(one.at.start, one.at.end)) === one.at.hash));
+      if (index >= 0) taken.add(index);
       const message = scene.work[index];
       if (message === undefined) {
         for (const one of saved) {

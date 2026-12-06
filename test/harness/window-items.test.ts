@@ -279,3 +279,16 @@ test("a stretch of work let go in one stretch is listed in the next with its tru
   expect(times(back, WEST)).toBe(1);
   expect(times(back, "Let go: work:r-1..r-2")).toBe(0);
 });
+
+test("a shared window named at hand that nobody can give is said to be no shared window, as one named plainly is", async () => {
+  const CHIEF = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [delegate]\n---\nFixture chief: you run the turn.\n";
+  const CLERK = '---\nname: clerk\ndescription: Fixture clerk.\nmodel: default\ntools: [window]\ngiven: ["at-hand:window:harbour"]\n---\nFixture clerk: keep the books.\n';
+  const s = (open = await stage({
+    files: { ".agents/chief.md": CHIEF, ".agents/clerk.md": CLERK },
+    answers: [{ pieces: [{ call: "delegate", args: { agent: "clerk", brief: "Fixture brief: count the keys." }, id: "d-1" }] }, { pieces: [{ text: "Fixture clerk: twelve keys." }] }, { pieces: [{ text: "<reply>Fixture reply.</reply>" }] }],
+  }));
+  const req = request("t1", { lead: "chief" });
+  await s.host.givePrompt(req.scope, { messages: req.prompt }, null);
+  expect((await s.harness.answer(req, new WatchedSink(s.clock), new AbortController().signal)).status).toBe("released");
+  expect(resultText(s.model.requests[2]!, "d-1")).toContain("clerk-1 was not given at-hand:window:harbour: there is no shared window of that name");
+});

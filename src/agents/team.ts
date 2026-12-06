@@ -52,7 +52,7 @@ import { keptReaches } from "../tools/files";
 import { reachableName, TOOL_USE } from "../tools/search";
 import { changedText, guidanceChange, guidanceChangedLine, type OpeningBlock, type OpeningMark, openingOf, ownFolderOf, pinsOf } from "../harness/opening";
 import { lines } from "../harness/means";
-import { attach, firstOff, type Given, type GivenBlock, type Hands, joined, type KindSlice, thingOf, type Wanted } from "./attachments";
+import { attach, type Given, type GivenBlock, type Hands, joined, type KindSlice, marksOff, thingOf, type Wanted } from "./attachments";
 import { onConnection } from "../harness/means";
 import { briefPlaced, givenThings, type HandedText, windowed, type Windows } from "../harness/window";
 import type { KeptWindow, PlacedHome } from "../loop/window";
@@ -1203,7 +1203,7 @@ export class Team implements TeamWork {
   /** The lines a call's answer ends with for what was named and not handed over: each name nobody could give (a shared window it may not read, or none, apart), then each its caller could not hand on. */
   #lost(given: Given, fields: Fields, loaded: Loaded): string[] {
     const { words } = loaded;
-    return [...given.missing.map((ref) => words(firstOff(ref).startsWith("window:") ? "missing_window" : "missing", { ...fields, ref })), ...given.withheld.map((ref) => words("withheld", { ...fields, ref }))].filter((line): line is string => line !== undefined);
+    return [...given.missing.map((ref) => words(marksOff(ref).startsWith("window:") ? "missing_window" : "missing", { ...fields, ref })), ...given.withheld.map((ref) => words("withheld", { ...fields, ref }))].filter((line): line is string => line !== undefined);
   }
 
   /** An agent's compaction at any call that would not fit, as the lead's is (§11, §13.3): its own older calls, after the moment before compaction where a rule names its definition. None where the run compacts nothing. */

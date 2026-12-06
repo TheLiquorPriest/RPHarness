@@ -141,3 +141,51 @@ test("a speaks: line that names a character by name lets words to that character
   expect(resultOf(s, "s-2")).toContain("It burns till dawn.");
   expect(s.trace.of("stretch_began").map((record) => record.event.stretch.key)).toEqual(["character:c-7", "gm"]);
 });
+
+test("words into a window go to each member the host finds and are answered by each; a member whose name now finds nobody is given nothing, and the speaker reads the line a say to that name alone is answered with", async () => {
+  let known = true;
+  const s = (open = await stage({
+    files: { ".agents/chief.md": CHIEF, ".agents/character.md": CHARACTER, ".agents/gm.md": GM },
+    around: (env) => ({
+      ...env,
+      names: {
+        agent: env.names!.agent,
+        async played(_scope, plays) {
+          return known && (plays === "c-7" || plays.toLowerCase() === "tamsin reed") ? { id: "c-7", name: "Tamsin Reed" } : undefined;
+        },
+        near: async () => ["Tamsin Reed", "Tamar Reid"],
+      },
+    }),
+    answers: [
+      {
+        pieces: [
+          { call: "window", args: { make: { name: "campfire", life: "scene", members: [{ who: "@character:Tamsin Reed", as: "writer" }, { who: "@gm", as: "writer" }] } }, id: "w-1" },
+          { call: "window", args: { make: { name: "hearth", life: "scene", members: [{ who: "@character:Tamsin Reed", as: "writer" }] } }, id: "w-2" },
+        ],
+      },
+      { pieces: [{ text: "<reply>The fire is lit.</reply>" }] },
+      { pieces: [{ call: "say", args: { to: "campfire", text: "Fixture words into the fire: who keeps watch?", wake: true, wait: true }, id: "s-1" }] },
+      { pieces: [{ text: "Fixture ruling: the GM keeps watch." }] },
+      {
+        pieces: [
+          { call: "say", args: { to: "@character:c-7", text: "Fixture words: are you there?", wait: true }, id: "s-2" },
+          { call: "say", args: { to: "hearth", text: "Fixture words by the hearth: anyone?", wake: true, wait: true }, id: "s-3" },
+        ],
+      },
+      { pieces: [{ text: "<reply>The GM keeps watch.</reply>" }] },
+    ],
+  }));
+
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome).toMatchObject({ status: "released" });
+  // The host no longer finds the character the windows were made with, and nothing of this process remembers it.
+  known = false;
+  await s.restart(true);
+  expect((await s.turn(request("t2", { lead: "chief" }))).outcome).toMatchObject({ status: "released", reply: "The GM keeps watch." });
+
+  const alone = "Your words reached nobody: there is no session @character:c-7 to take them; the nearest there are: Tamsin Reed, Tamar Reid.";
+  expect(resultOf(s, "s-2")).toBe(alone);
+  expect(resultOf(s, "s-1")).toBe(`Your words are in campfire, and each member they woke answered.\n\n@gm answered:\n\nFixture ruling: the GM keeps watch.\n\n${alone}`);
+  expect(resultOf(s, "s-3")).toBe(alone);
+  expect(s.trace.of("stretch_began").map((record) => record.event.stretch.key)).toEqual(["gm"]);
+  expect((await s.harness.sessions.standing(USER, CHAT)).map((one) => one.key)).toEqual(["gm"]);
+});

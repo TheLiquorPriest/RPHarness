@@ -1867,21 +1867,24 @@ export class Team implements TeamWork {
     return this.#hold(work.finally(back));
   }
 
-  /** What came of words said, as the caller is given it: a session's answer, each woken member's of a window, a question back (marked), where they wait, or that they reached nobody; then what was not handed over with them. */
+  /** What came of words said, as the caller is given it: a session's answer, each woken member's of a window, a question back (marked), where they wait, or that they reached nobody; after it, for each member's name of a window that found nobody, the line a `say` to that name alone is answered with; then what was not handed over with them. */
   #sayAnswer(back: SayAnswer, to: string, reports: readonly string[], loaded: Loaded): LoopToolResult {
     const { words } = loaded;
     const extra = { details: { said: to, answer: back.kind }, ...(reports.length > 0 ? { reports: [...reports] } : {}) };
+    const unfound = (back.nobody ?? []).map((one) => words("said_off", { to: addressOf(one.who), no_session: true, ...(one.near !== undefined ? { near: listOnce(one.near) } : {}) }) ?? "");
+    const withUnfound = (text: string): string => joined([text, ...unfound]);
     switch (back.kind) {
       case "answered":
-        return said(this.#stretchText(back, loaded), { ...(back.status !== "done" ? { error: true } : {}), ...extra });
+        return said(withUnfound(this.#stretchText(back, loaded)), { ...(back.status !== "done" ? { error: true } : {}), ...extra });
       case "window":
-        return said(joined([words("said_window", { window: back.window, count: back.answers.length, ...(back.answers.length === 0 ? { none: true } : {}) }) ?? "", ...back.answers.map((one) => this.#stretchText(one, loaded))]), extra);
+        return said(withUnfound(joined([words("said_window", { window: back.window, count: back.answers.length, ...(back.answers.length === 0 ? { none: true } : {}) }) ?? "", ...back.answers.map((one) => this.#stretchText(one, loaded))])), extra);
       case "asked":
-        return said(joined([words("said_asked", { agent: addressOf(back.by), ...(back.window !== undefined ? { window: back.window } : {}) }) ?? "", back.words]), { marks: [QUESTION_MARK], ...extra });
+        return said(withUnfound(joined([words("said_asked", { agent: addressOf(back.by), ...(back.window !== undefined ? { window: back.window } : {}) }) ?? "", back.words])), { marks: [QUESTION_MARK], ...extra });
       case "given":
-        return said(words("said_given", { to, [back.became === "at-work" ? "at_work" : back.became]: true }) ?? "", extra);
+        return said(withUnfound(words("said_given", { to, [back.became === "at-work" ? "at_work" : back.became]: true }) ?? ""), extra);
       case "off":
-        return said(words("said_off", { to, [back.why === "no-session" ? "no_session" : back.why]: true }) ?? "", { error: true, ...extra });
+        // Words into a window whose every name found nobody: those lines alone.
+        return said(withUnfound(back.why === "no-session" && back.nobody !== undefined ? "" : (words("said_off", { to, [back.why === "no-session" ? "no_session" : back.why]: true }) ?? "")), { error: true, ...extra });
     }
   }
 

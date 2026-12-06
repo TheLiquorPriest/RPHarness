@@ -1181,7 +1181,7 @@ export class Team implements TeamWork {
       agentWindow.place(homes, givenThings(message, blocks, homes, "brief"));
       return await agentWindow.lay(message);
     };
-    return { ref, runner, given: [...promptSent.map((item) => item.name), ...attachments.map((block) => block.name)], missing: given.missing, reports, sent: [...openedSent, ...promptSent, ...sentOf(attachments, chosen, options.terms.charsPerToken)], found, limits: model.limits, again, session, model: model.model, ...(limits?.messages !== undefined ? { most: limits.messages } : {}), ...(anchor !== undefined ? { anchor } : {}), ...handed, ...(stand !== undefined ? { input } : {}) };
+    return { ref, runner, given: [...promptSent.map((item) => item.name), ...attachments.map((block) => block.name)], missing: given.missing, reports, sent: [...openedSent, ...promptSent, ...sentOf(asLaid, chosen, options.terms.charsPerToken)], found, limits: model.limits, again, session, model: model.model, ...(limits?.messages !== undefined ? { most: limits.messages } : {}), ...(anchor !== undefined ? { anchor } : {}), ...handed, ...(stand !== undefined ? { input } : {}) };
   }
 
   /**
@@ -1513,15 +1513,20 @@ export class Team implements TeamWork {
     const hands = await this.#hands(ctx.agent);
     // A name of the caller's own window is measured as a start hands it over: as the caller's window holds it.
     const callers = d.windows?.of({ id: ctx.agent.id });
-    const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: { ...momentOf(call), preview: true }, ...(slice !== undefined ? { slice } : {}), ...this.#draft(), ...this.#sharedText(), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(hands !== undefined ? { hands } : {}) }, ref, wanted.list);
+    // What it would be given at hand is measured as it would be laid, where it would hold `window`.
+    const holds = definition.tools.includes("window") && d.windows !== undefined;
+    const slices = d.slices?.bind(d);
+    const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: { ...momentOf(call), preview: true }, ...(slice !== undefined ? { slice } : {}), ...(holds && slices !== undefined ? { slices } : {}), ...(holds ? { atHand: true as const } : {}), ...this.#draft(), ...this.#sharedText(), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(hands !== undefined ? { hands } : {}) }, ref, wanted.list);
     const ratio = d.terms(definition.name).charsPerToken;
-    // Each name once, as a start hands it: one named twice, under whoever named it first.
+    const laidText = await this.#laidTexts(given.blocks.map((block) => handedText(block, undefined)), ratio);
+    // Each name once, as a start hands it: one named twice, under whoever named it first; one that gives each slice of a kind, all of them.
     const seen = new Set<string>();
     const items = wanted.list.flatMap((item) => {
       if (seen.has(item.ref)) return [];
       seen.add(item.ref);
-      const text = given.blocks.find((block) => block.name === item.ref)?.text;
-      return [{ ref: item.ref, from: item.from === "delegate" ? "caller" : item.from, ...(text !== undefined ? { tokens: tokensOf(text, ratio) } : {}) }];
+      const found = given.blocks.filter((block) => (block.of ?? block.name) === item.ref);
+      const tokens = found.length === 0 ? undefined : found.reduce((sum, block) => sum + tokensOf(laidText.get(block.name) ?? block.text, ratio), 0);
+      return [{ ref: item.ref, from: item.from === "delegate" ? "caller" : item.from, ...(tokens !== undefined ? { tokens } : {}) }];
     });
     const tokens = items.reduce((sum, item) => sum + (item.tokens ?? 0), 0);
     const head = words("preview", { agent: definition.name, tokens, ...(call.for !== undefined ? { for: call.for } : {}), ...(wanted.unknown && call.for !== undefined ? { unknown: true, ...purposeFields(definition, call.for) } : {}) });

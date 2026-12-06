@@ -306,3 +306,37 @@ test("a standing session given a large item at hand is started, measured by the 
   expect(times(warden, "the tide came in and went out again.")).toBe(0);
   expect(resultText(s.model.requests[2]!, "s-1")).toContain("Fixture warden 1.");
 });
+
+test("an item given at hand is sized by its line in a stretch's start record and in a preview of a start", async () => {
+  const BIG = `Fixture archive: ${"the tide came in and went out again. ".repeat(9000)}`;
+  const ARCHIVE = "at-hand:file:persistent-workspace/archive.md";
+  const WARDEN = `---\nname: warden\ndescription: Fixture warden.\nmodel: default\nstanding: true\ntools: [window]\ngiven: ["${ARCHIVE}"]\n---\nFixture warden: keep the door.\n`;
+  const CHIEF = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [say, delegate]\n---\nFixture chief: you run the turn.\n";
+  const CLERK = `---\nname: clerk\ndescription: Fixture clerk.\nmodel: default\ntools: [window]\ngiven: ["${ARCHIVE}"]\n---\nFixture clerk: keep the books.\n`;
+  const s = (open = await stage({
+    files: { ".agents/chief.md": CHIEF, ".agents/warden.md": WARDEN, ".agents/clerk.md": CLERK, [`${PLACE}archive.md`]: BIG },
+    answers: [
+      { pieces: [{ call: "delegate", args: { agent: "clerk", brief: "Fixture brief: count the tides.", preview: true }, id: "p-1" }] },
+      { pieces: [{ call: "say", args: { to: "@warden", text: "Fixture words 1.", wait: true }, id: "s-1" }] },
+      { pieces: [{ text: "Fixture warden 1." }] },
+      { pieces: [{ text: "<reply>Fixture reply 1.</reply>" }] },
+    ],
+  }));
+  const req = request("t1", { lead: "chief" });
+  await s.host.givePrompt(req.scope, { messages: req.prompt }, null);
+  expect((await s.harness.answer(req, new WatchedSink(s.clock), new AbortController().signal)).status).toBe("released");
+  // The preview sizes it by its line.
+  const preview = resultText(s.model.requests[1]!, "p-1") ?? "";
+  const previewed = Number(new RegExp(`${ARCHIVE.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}: (\\d+) tokens`).exec(preview)?.[1]);
+  expect(previewed).toBeGreaterThan(0);
+  expect(previewed).toBeLessThan(200);
+  // The stretch is started, its item at hand.
+  const warden = s.model.requests[2]!;
+  expect(times(warden, "At hand: given:file:persistent-workspace/archive.md")).toBe(1);
+  expect(times(warden, "the tide came in and went out again.")).toBe(0);
+  expect(resultText(s.model.requests[3]!, "s-1")).toContain("Fixture warden 1.");
+  // Its start record sizes the item by its line.
+  const started = s.trace.of("agent_started").find((record) => record.agent?.definition === "warden")?.event;
+  const sent = (started?.kind === "agent_started" ? started.sent : undefined)?.find((item) => item.name === ARCHIVE);
+  expect(sent?.tokens).toBeLessThan(200);
+});

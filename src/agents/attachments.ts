@@ -57,8 +57,9 @@ export interface Given {
 export interface GivenBlock extends ContextBlock {
   thing?: string;
   title?: string;
-  /** For a slice `at-hand:prompt:kind(<kind>)` gives: its kind. */
+  /** For a slice `at-hand:prompt:kind(<kind>)` gives: its kind, and the name as written that gave it. */
   slice?: string;
+  of?: string;
   atHand?: true;
 }
 
@@ -359,7 +360,7 @@ export async function attach(deps: AttachDeps, reader: AgentRef, wanted: readonl
     const kind = kinds[at];
     if (kind !== undefined) {
       if (kind.slices.length === 0) given.missing.push(item.ref);
-      for (const slice of kind.slices) given.blocks.push({ name: slice.name, text: slice.text, thing: slice.name, ...(slice.title !== undefined ? { title: slice.title } : {}), slice: kind.kind, ...atHand });
+      for (const slice of kind.slices) given.blocks.push({ name: slice.name, text: slice.text, thing: slice.name, ...(slice.title !== undefined ? { title: slice.title } : {}), slice: kind.kind, of: item.ref, ...atHand });
       continue;
     }
     // Each under its name as written, its marks and all, so that what named it finds it; the thing of the window it is, by its name without them.

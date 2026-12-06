@@ -85,8 +85,8 @@ describe("given by name", () => {
     expect(holds.blocks).toEqual([
       { name: "at-hand:world:background", text: "Fixture background.", atHand: true },
       { name: "first:at-hand:world:scene", text: "Fixture scene.", atHand: true },
-      { name: "prompt:tone", text: "Fixture tone: spare.", thing: "prompt:tone", title: "How the prose sounds", slice: "style", atHand: true },
-      { name: "prompt:pace", text: "Fixture pace: slow.", thing: "prompt:pace", slice: "style", atHand: true },
+      { name: "prompt:tone", text: "Fixture tone: spare.", thing: "prompt:tone", title: "How the prose sounds", slice: "style", of: "at-hand:prompt:kind(style)", atHand: true },
+      { name: "prompt:pace", text: "Fixture pace: slow.", thing: "prompt:pace", slice: "style", of: "at-hand:prompt:kind(style)", atHand: true },
     ]);
     expect(holds.blocks.map(thingOf)).toEqual(["given:world:background", "given:world:scene", "prompt:tone", "prompt:pace"]);
     // The host is told each by its name without its marks, and asked for its own views alone.

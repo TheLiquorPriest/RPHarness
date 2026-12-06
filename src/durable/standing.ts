@@ -166,7 +166,11 @@ async function storedWindow(tx: Parameters<Parameters<Seat["harness"]["commit"]>
   const stored: JsonValue[] = [];
   for (const thing of things) {
     if (!isObject(thing) || typeof thing["text"] !== "string") {
-      stored.push(thing as JsonValue);
+      // One whose text could not be read is stored naming its text, as one whose text was read is: the next read tries it again.
+      if (isObject(thing) && typeof thing["textHash"] === "string") {
+        const { unreadable: _unreadable, ...named } = thing;
+        stored.push(named as JsonObject);
+      } else stored.push(thing as JsonValue);
       continue;
     }
     const { text, ...rest } = thing;
@@ -654,10 +658,12 @@ class StandingRecord implements SessionRecord {
       for (const thing of read.things) {
         if (!isObject(thing) || typeof thing["textHash"] !== "string") continue;
         const hash = thing["textHash"];
-        delete thing["textHash"];
         const text = await seat.harness.snapshot(TEXT, hash, context).catch(() => undefined);
-        if (typeof text?.["text"] === "string") thing["text"] = text["text"];
-        else {
+        if (typeof text?.["text"] === "string") {
+          delete thing["textHash"];
+          thing["text"] = text["text"];
+        } else {
+          // It keeps naming its text: the window keeps the hash with it, and the next read of the store tries again.
           thing["unreadable"] = true;
           this.#log.warn("A text a standing session's window keeps could not be read; its thing stays listed and cannot be brought back.", { session: this.session, stretch, hash });
         }

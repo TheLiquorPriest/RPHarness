@@ -496,3 +496,43 @@ test("a thing whose kept text cannot be read back from a damaged store stays lis
   expect(rowOf(after)).toBe(rowOf(listed));
   expect(times(s.model.requests[7]!, LEDGER)).toBe(0);
 });
+
+test("a kept text the store cannot give for one stretch is not lost: read again at the next, it comes back whole", async () => {
+  const LEDGER = `Fixture ledger: ${"the north gate is barred at dusk. ".repeat(40)}`.trim();
+  const WARDEN = "---\nname: warden\ndescription: Fixture warden.\nmodel: default\nstanding: true\ntools: [window, file_read]\n---\nFixture warden: keep the door.\n";
+  const back = (n: string) => [
+    { pieces: [{ call: "say", args: { to: "@warden", text: `Fixture words ${n}.`, wait: true }, id: `s-${n}` }] },
+    { pieces: [{ call: "window", args: { bring_back: ["call:r-1"] }, id: `w-${n}` }] },
+    { pieces: [{ text: `Fixture warden ${n}.` }] },
+    { pieces: [{ text: `<reply>Fixture reply ${n}.</reply>` }] },
+  ];
+  const { s, play } = await wardenStage(WARDEN, { [`${PLACE}ledger.md`]: `${LEDGER}\n` }, [
+    { pieces: [{ call: "say", args: { to: "@warden", text: "Fixture words 1.", wait: true }, id: "s-1" }] },
+    { pieces: [{ call: "file_read", args: { path: "persistent-workspace/ledger.md" }, id: "r-1" }] },
+    { pieces: [{ call: "window", args: { let_go: [{ name: "call:r-1" }] }, id: "w-1" }] },
+    { pieces: [{ text: "Fixture warden 1." }] },
+    { pieces: [{ text: "<reply>Fixture reply 1.</reply>" }] },
+    ...back("2"),
+    ...back("3"),
+  ]);
+  const store = join(s.dir, "files", "chats", "wren-hale", "lighthouse", "sessions", "st-warden", "rph.sqlite");
+  const TEXTS = `SELECT id FROM documents WHERE kind = '"rph.window-text"'`;
+  await play("t1", null);
+  await s.restart(true);
+  // The store cannot give the texts for a while: their rows are set aside.
+  let db = new Database(store);
+  const kept = db.query(`SELECT document_id, seq, content FROM document_revisions WHERE document_id IN (${TEXTS})`).all() as { document_id: number; seq: number; content: string }[];
+  expect(kept.length).toBeGreaterThan(0);
+  db.run(`UPDATE document_revisions SET content = '{}' WHERE document_id IN (${TEXTS})`);
+  db.close();
+  await play("t2", "t1");
+  expect(resultText(s.model.requests[7]!, "w-2")).toContain("call:r-1 cannot be brought back: its text could not be read");
+  await s.restart(true);
+  // Then it can give them again.
+  db = new Database(store);
+  for (const row of kept) db.run("UPDATE document_revisions SET content = ? WHERE document_id = ? AND seq = ?", [row.content, row.document_id, row.seq]);
+  db.close();
+  await play("t3", "t2");
+  expect(resultText(s.model.requests[11]!, "w-3")).toContain("call:r-1 comes back whole");
+  expect(times(s.model.requests[11]!, LEDGER)).toBe(1);
+});

@@ -125,8 +125,10 @@ export interface KeptThing {
   atHand?: { changed?: true };
   /** The part of a request it is by name (`PlacedThing.piece`). */
   piece?: { part: RequestPartKind; name: string };
-  /** Its text was kept and could not be read back (a damaged store): it stays listed, and cannot be brought back. */
+  /** Its text was kept and could not be read back (a damaged store): it stays listed, and cannot be brought back while the read fails. */
   unreadable?: true;
+  /** For one unreadable: the hash its text is kept under, which every later kept window names again, so a later read of the store tries it again. */
+  textHash?: string;
 }
 
 export interface WindowDeps {
@@ -267,6 +269,8 @@ interface Thing {
   hash?: string;
   /** Its text was kept and could not be read back (`KeptThing.unreadable`): its `text` is what stands for it, and it is not brought back. */
   unreadable?: true;
+  /** For one unreadable: the hash its text is kept under (`KeptThing.textHash`), kept again with it. */
+  textHash?: string;
 }
 
 /** The request being changed, its fixed context and its own work apart. */
@@ -421,6 +425,11 @@ function placeIn(text: string, sought: string, from: number, taken: readonly (re
     }
   }
   return -1;
+}
+
+/** What a thing whose kept text could not be read carries from what was kept: that it is unreadable, and the hash its text is kept under, so the next read of the store tries it again. */
+function unreadableOf(saved: Pick<KeptThing, "unreadable" | "textHash">): Pick<Thing, "unreadable" | "textHash"> {
+  return saved.unreadable === true ? { unreadable: true, ...(saved.textHash !== undefined ? { textHash: saved.textHash } : {}) } : {};
 }
 
 /** The hash a window keeps a stretch of text by, to know it again where it stands. */
@@ -770,7 +779,7 @@ export class Window {
       // The work holds the line it stood as when it was let go: let go there, whole again from what was kept.
       if (saved !== undefined && (saved.unreadable === true || (kept !== undefined && kept !== text))) {
         const result = kept === undefined ? message : ({ ...message, content: [{ type: "text", text: kept }] } as AgentMessage);
-        this.#things.set(name, { name, kind: "call", what: saved.what, since: saved.since, text: kept ?? text, tokens: saved.tokens, state: "let_go", ...(saved.note !== undefined ? { note: saved.note } : {}), ...(saved.unreadable === true ? { unreadable: true as const } : {}), call: { id: message.toolCallId, tool: message.toolName, result, line: message } });
+        this.#things.set(name, { name, kind: "call", what: saved.what, since: saved.since, text: kept ?? text, tokens: saved.tokens, state: "let_go", ...(saved.note !== undefined ? { note: saved.note } : {}), ...unreadableOf(saved), call: { id: message.toolCallId, tool: message.toolName, result, line: message } });
         continue;
       }
       this.#things.set(name, { name, kind: "call", what: { tool: message.toolName }, since: request.call - 1, text, tokens: tokensOf(text, this.#d.ratio), state: "carried", call: { id: message.toolCallId, tool: message.toolName, result: message } });
@@ -1483,7 +1492,7 @@ export class Window {
     const words = await this.#d.words();
     this.#words = words;
     for (const [name, saved] of this.#restored) {
-      const unreadable = saved.unreadable === true ? { unreadable: true as const } : {};
+      const unreadable = unreadableOf(saved);
       const text = saved.text ?? (saved.unreadable === true ? "" : undefined);
       if (text === undefined) continue;
       if (saved.kind === "call") {
@@ -1566,7 +1575,7 @@ export class Window {
       const message = scene.work[index];
       if (message === undefined) {
         for (const one of saved) {
-          if ((one.text !== undefined || one.unreadable === true) && !this.#things.has(one.name)) this.#things.set(one.name, { name: one.name, kind: one.kind, what: one.what, since: one.since, text: one.text ?? "", tokens: one.tokens, state: "gone", ...(one.unreadable === true ? { unreadable: true as const } : {}) });
+          if ((one.text !== undefined || one.unreadable === true) && !this.#things.has(one.name)) this.#things.set(one.name, { name: one.name, kind: one.kind, what: one.what, since: one.since, text: one.text ?? "", tokens: one.tokens, state: "gone", ...unreadableOf(one) });
         }
         continue;
       }
@@ -1590,7 +1599,7 @@ export class Window {
         const range = one.at === undefined ? undefined : movedBy(behind, one.at.start, one.at.end);
         if (range === undefined) continue;
         const text = one.state === "let_go" && one.text !== undefined ? one.text : textOf(placed).slice(range[0], range[1]);
-        const thing: Thing = { name: one.name, kind: one.kind, what: one.what, since: one.since, text, tokens: one.tokens, state: one.state === "let_go" ? "let_go" : "carried", places: [{ home, ranges: [range] }], ...(one.note !== undefined ? { note: one.note } : {}), ...(one.unreadable === true ? { unreadable: true as const } : {}), ...(one.atHand !== undefined ? { atHand: one.atHand } : {}), ...(one.hash !== undefined ? { hash: one.hash } : {}), ...(one.piece !== undefined ? { piece: one.piece } : {}) };
+        const thing: Thing = { name: one.name, kind: one.kind, what: one.what, since: one.since, text, tokens: one.tokens, state: one.state === "let_go" ? "let_go" : "carried", places: [{ home, ranges: [range] }], ...(one.note !== undefined ? { note: one.note } : {}), ...unreadableOf(one), ...(one.atHand !== undefined ? { atHand: one.atHand } : {}), ...(one.hash !== undefined ? { hash: one.hash } : {}), ...(one.piece !== undefined ? { piece: one.piece } : {}) };
         // A newer copy of it was handed to this stretch: this one is the copy before it.
         if (this.#things.has(one.name)) old.push({ thing, range });
         else {
@@ -1674,7 +1683,7 @@ export class Window {
         name: thing.name,
         kind: thing.kind,
         what: thing.what,
-        ...(thing.state === "carried" && at !== undefined ? {} : thing.unreadable === true ? { unreadable: true as const } : { text: thing.text }),
+        ...(thing.state === "carried" && at !== undefined ? {} : thing.unreadable === true ? { unreadable: true as const, ...(thing.textHash !== undefined ? { textHash: thing.textHash } : {}) } : { text: thing.text }),
         tokens: thing.tokens,
         since: thing.since,
         state: thing.state,
@@ -1708,7 +1717,7 @@ export class Window {
         continue;
       }
       if ((saved.state === "gone" || saved.back !== undefined || handed.has(saved.name)) && !this.#things.has(saved.name) && (saved.text !== undefined || saved.unreadable === true)) {
-        this.#things.set(saved.name, { name: saved.name, kind: saved.kind, what: saved.what, since: saved.since, text: saved.text ?? "", tokens: saved.tokens, state: "gone", ...(saved.state === "gone" && saved.left !== undefined ? { left: saved.left } : {}), ...(saved.hash !== undefined ? { hash: saved.hash } : {}), ...(saved.unreadable === true ? { unreadable: true as const } : {}) });
+        this.#things.set(saved.name, { name: saved.name, kind: saved.kind, what: saved.what, since: saved.since, text: saved.text ?? "", tokens: saved.tokens, state: "gone", ...(saved.state === "gone" && saved.left !== undefined ? { left: saved.left } : {}), ...(saved.hash !== undefined ? { hash: saved.hash } : {}), ...unreadableOf(saved) });
       }
       if (saved.back !== undefined) this.#queued.push({ op: "bring_back", name: saved.name, quiet: true, ...(saved.back.after !== undefined ? { after: saved.back.after } : {}) });
       if (saved.state === "let_go" && (saved.kind === "call" || saved.kind === "work") && (saved.text !== undefined || saved.unreadable === true)) this.#restored.set(saved.name, saved);

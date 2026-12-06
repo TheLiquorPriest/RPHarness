@@ -99,4 +99,11 @@ describe("given by name", () => {
       { name: "at-hand:prompt:kind(style)", text: "Fixture tone: spare.\n\nFixture pace: slow." },
     ]);
   });
+
+  test("a view the host marks as adding is found with that mark, its name as written", async () => {
+    const base = deps({ task: "" }, []);
+    const env = { ...base.env, events: { async attachments(_scope: unknown, _agent: AgentRef, refs: AttachmentRef[]): Promise<ContextBlock[]> { return refs.map((ref) => ({ name: ref.ref, text: `Fixture ${ref.ref}.`, ...(ref.ref === "story:news" ? { adds: true as const } : {}) })); } } } as unknown as AttachDeps["env"];
+    const given = await attach({ ...base, env }, MARA, [{ ref: "story:news", from: "definition" }, { ref: "story:state", from: "definition" }]);
+    expect(given.blocks).toEqual([{ name: "story:news", text: "Fixture story:news.", adds: true }, { name: "story:state", text: "Fixture story:state." }]);
+  });
 });

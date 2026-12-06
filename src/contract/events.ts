@@ -72,6 +72,12 @@ export interface ContextBlock {
   /** For a briefing part, the name the briefing's template places it by (`world-state`, `lore-map`); for an attachment, the ref as written. */
   name: string;
   text: string;
+  /**
+   * For an attachment: what it gives is added to what was handed under its name before, and never
+   * takes its place (what reached a character since its last stretch). A standing session handed it
+   * again keeps every earlier copy where it was laid. Left out: a newer copy stands for the one before.
+   */
+  adds?: true;
 }
 
 /**

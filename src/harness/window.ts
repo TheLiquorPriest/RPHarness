@@ -171,6 +171,8 @@ export interface HandedText extends NamedText {
   slice?: string;
   atHand?: { changed?: true };
   hash?: string;
+  /** What it gives adds to what was handed under its name before (`ContextBlock.adds`): a newer copy never takes the place of an earlier one. */
+  adds?: true;
 }
 
 /** The items given by name in a message that holds them (a lead's given part, a sub-agent's brief, a stretch's input), each a thing of the window. */
@@ -189,6 +191,7 @@ export function givenThings(message: AgentMessage, found: readonly HandedText[],
       piece: { part: "given" as const, name: at.name },
       ...(item?.atHand !== undefined ? { atHand: item.atHand } : {}),
       ...(item?.hash !== undefined ? { hash: item.hash } : {}),
+      ...(item?.adds === true ? { adds: true as const } : {}),
     };
   });
 }

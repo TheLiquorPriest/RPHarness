@@ -488,6 +488,7 @@ function handedText(block: GivenBlock, stretch: { hash: string; changed: boolean
     ...(block.slice !== undefined ? { slice: block.slice } : {}),
     ...(block.atHand === true ? { atHand: changed ? { changed: true as const } : {} } : {}),
     ...(stretch !== undefined ? { hash: stretch.hash } : {}),
+    ...(block.adds === true ? { adds: true as const } : {}),
   };
 }
 

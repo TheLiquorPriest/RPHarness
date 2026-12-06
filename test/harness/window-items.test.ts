@@ -246,3 +246,36 @@ test("a rule given once per session is given to each character's standing sessio
   expect(times(s.model.requests[6]!, "Fixture words to Mara 2.")).toBe(1);
   expect(times(s.model.requests[6]!, STYLED)).toBe(1);
 });
+
+test("a stretch of work let go in one stretch is listed in the next with its true size, and brought back there whole", async () => {
+  const EAST = `Fixture east ledger: ${"the east door is kept by night and by day. ".repeat(30)}`.trim();
+  const WEST = `Fixture west ledger: ${"the west door is kept by lamp and by bell. ".repeat(30)}`.trim();
+  const WARDEN = "---\nname: warden\ndescription: Fixture warden.\nmodel: default\nstanding: true\ntools: [window, file_read]\n---\nFixture warden: keep the door.\n";
+  const { s, play } = await wardenStage(WARDEN, { [`${PLACE}east.md`]: `${EAST}\n`, [`${PLACE}west.md`]: `${WEST}\n` }, [
+    { pieces: [{ call: "say", args: { to: "@warden", text: "Fixture words 1.", wait: true }, id: "s-1" }] },
+    { pieces: [{ call: "file_read", args: { path: "persistent-workspace/east.md" }, id: "r-1" }] },
+    { pieces: [{ call: "file_read", args: { path: "persistent-workspace/west.md" }, id: "r-2" }] },
+    { pieces: [{ call: "window", args: { let_go: [{ name: "work:r-1..r-2" }] }, id: "w-1" }] },
+    { pieces: [{ text: "Fixture warden 1." }] },
+    { pieces: [{ text: "<reply>Fixture reply 1.</reply>" }] },
+    ...turnOf("2"),
+    { pieces: [{ call: "say", args: { to: "@warden", text: "Fixture words 3.", wait: true }, id: "s-3" }] },
+    { pieces: [{ call: "window", args: {}, id: "w-2" }] },
+    { pieces: [{ call: "window", args: { bring_back: ["work:r-1..r-2"] }, id: "w-3" }] },
+    { pieces: [{ text: "Fixture warden 3." }] },
+    { pieces: [{ text: "<reply>Fixture reply 3.</reply>" }] },
+  ]);
+  await play("t1", null);
+  const line = s.model.requests[4]!.messages.map((message) => textOf(message)).find((text) => text.includes("Let go: work:r-1..r-2")) ?? "";
+  const size = Number(/work:r-1\.\.r-2, (\d+) tokens/.exec(line)?.[1]);
+  expect(size).toBeGreaterThan(300);
+  await play("t2", "t1");
+  await play("t3", "t2");
+  // The first request of the third stretch carries the line as it stood.
+  expect(times(s.model.requests[10]!, line)).toBe(1);
+  expect(resultText(s.model.requests[11]!, "w-2")).toContain(`work:r-1..r-2: your work from call r-1 to call r-2, ${size} tokens`);
+  const back = s.model.requests[12]!;
+  expect(times(back, EAST)).toBe(1);
+  expect(times(back, WEST)).toBe(1);
+  expect(times(back, "Let go: work:r-1..r-2")).toBe(0);
+});

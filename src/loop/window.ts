@@ -646,6 +646,7 @@ export class Window {
     const scene: Scene = { fixed: request.messages.slice(from, to), work: request.messages.slice(to) };
     // What earlier stretches were handed, found where it stands first: an older copy of an item handed again leaves in the same step.
     const replaced = this.#pending.length === 0 ? [] : await this.#refind(scene);
+    if (this.#restored.size > 0) await this.#stretchesLetGo(scene);
     const done = [...replaced, ...(queued.length === 0 ? [] : await this.#putAll(queued, scene, request.call - 1))];
     this.#told(queued, request.parent);
     const news = await this.#news(scene);
@@ -1446,6 +1447,29 @@ export class Window {
   }
 
   /**
+   * Each stretch of work let go before the window was made again whose line the work it goes on
+   * from holds already (a later stretch of a standing session): let go there, its text and size as
+   * kept, and brought back whole from what was kept, laid as one message. One whose calls the work
+   * still holds is let go again as it was.
+   */
+  async #stretchesLetGo(scene: Scene): Promise<void> {
+    const words = await this.#d.words();
+    this.#words = words;
+    for (const [name, saved] of this.#restored) {
+      if (saved.kind !== "work" || saved.text === undefined) continue;
+      this.#restored.delete(name);
+      const range = stretchOf(name);
+      if (range === undefined) continue;
+      const line = this.#line(words, { name, kind: "work", what: saved.what, tokens: saved.tokens }, saved.note);
+      const at = scene.work.findIndex((message) => message.role === "user" && textOf(message) === line);
+      const message = scene.work[at];
+      if (message === undefined) continue;
+      const original = madeAs({ role: "user", content: [{ type: "text", text: saved.text }], timestamp: (message as Message).timestamp } as AgentMessage, "brief");
+      this.#things.set(name, { name, kind: "work", what: saved.what, since: saved.since, text: saved.text, tokens: saved.tokens, state: "let_go", ...(saved.note !== undefined ? { note: saved.note } : {}), work: { first: range.first, last: range.last, original: [original], line: message } });
+    }
+  }
+
+  /**
    * Where an item handed to a stretch stands in the message that holds it as its requests carry it,
    * its text or its line: the message's time, the stretch of its text, and the hash of what stands
    * there. Undefined where that cannot be said (a thing inside another let go).
@@ -1586,7 +1610,7 @@ export class Window {
         this.#things.set(saved.name, { name: saved.name, kind: saved.kind, what: saved.what, since: saved.since, text: saved.text, tokens: saved.tokens, state: "gone", ...(saved.state === "gone" && saved.left !== undefined ? { left: saved.left } : {}), ...(saved.hash !== undefined ? { hash: saved.hash } : {}) });
       }
       if (saved.back !== undefined) this.#queued.push({ op: "bring_back", name: saved.name, quiet: true, ...(saved.back.after !== undefined ? { after: saved.back.after } : {}) });
-      if (saved.state === "let_go" && saved.kind === "call") this.#restored.set(saved.name, saved);
+      if (saved.state === "let_go" && (saved.kind === "call" || saved.kind === "work")) this.#restored.set(saved.name, saved);
       if (saved.state === "let_go") this.#queued.push({ op: "let_go", name: saved.name, ...(saved.note !== undefined ? { note: saved.note } : {}), quiet: true });
     }
   }

@@ -2,6 +2,18 @@
 
 What each published build of RPH added, changed and mended, newest first, in the terms of a host that embeds it and of the people who play on that host. A build's number is `A.B.C.D.aa`: series, release, build and patch. Each entry says what a host must do to take the build.
 
+## 1.2.2.4.02 (patch of "Michel Delving", alpha), 6 Dec 2026
+
+**Mended**
+
+- **What is new since a session last worked stays in its work.** In 1.2.2.4.01 every item handed again took the place of the one before it. That is right for an item that says how things stand, and wrong for one that says what has happened since: a session lost what it had been handed a stretch earlier. A host's view now says which of the two it gives, and a standing session keeps every copy of an item that adds where it was laid: the newest as `given:<name>`, each earlier one as a thing of its own, `earlier:<n>:given:<name>`, which its agent lets go and brings back like any other.
+
+**For a host**
+
+- `ContextBlock` may carry `adds: true`: what the block gives is added to what was handed under its name before, and never takes its place. A host marks so each view that gives what is new since a stretch (`AttachMoment.stretch`). A block without it is a state, replaced as in 1.2.2.4.01.
+- A session played on 1.2.2.4.01 reads as it is: a copy that build replaced stays replaced, and the copy it kept becomes the first earlier one when the next piece comes.
+- An item that adds and is also given at hand writes the provider's cache again from the stretch before at each new piece, because the earlier copy's line is made again under its new name. Given whole, nothing before the newest copy moves.
+
 ## 1.2.2.4.01 (patch of "Michel Delving", alpha), 6 Dec 2026
 
 **Added**

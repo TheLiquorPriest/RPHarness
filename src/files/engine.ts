@@ -219,6 +219,8 @@ class Run implements RuleRun {
   readonly #inCall = new Set<string>();
   /** By agent id: the skills whose whole text a rule that fired has put before that agent in this run (`skillsGiven`). */
   readonly #skillsGiven = new Map<string, Set<string>>();
+  /** Each standing session's stretch by its agent's handle: the rules given to its session in its life, and where one given now is told. */
+  readonly #standing = new Map<string, { fired: Set<string>; fire(key: string): void }>();
   /** Each question put, by its id: the name of the rule that asked it, which the answer finds as it reads then. */
   readonly #asked = new Map<string, string>();
   #questions = 0;
@@ -302,8 +304,11 @@ class Run implements RuleRun {
         return true;
       case "turn":
         return !this.#thisRun.has(`${rule.name} ${agent.id}`);
-      case "session":
-        return !this.#memory.session.fired.includes(key);
+      case "session": {
+        // A standing session's stretch counts by its session's own list, over its life.
+        const own = this.#standing.get(agent.id);
+        return own !== undefined ? !own.fired.has(key) : !this.#memory.session.fired.includes(key);
+      }
       case "turns":
         return last === undefined || this.#memory.turns - last >= rule.repeat.turns;
     }
@@ -313,7 +318,19 @@ class Run implements RuleRun {
     const key = `${rule.name} ${agent.definition}`;
     this.#thisRun.add(`${rule.name} ${agent.id}`);
     this.#memory.fired[key] = this.#memory.turns;
+    const own = this.#standing.get(agent.id);
+    if (own !== undefined) {
+      if (rule.repeat.per === "session" && !own.fired.has(key)) {
+        own.fired.add(key);
+        own.fire(key);
+      }
+      return;
+    }
     if (!this.#memory.session.fired.includes(key)) this.#memory.session.fired.push(key);
+  }
+
+  standing(agent: AgentRef, session: { fired: readonly string[]; fire(key: string): void }): void {
+    this.#standing.set(agent.id, { fired: new Set(session.fired), fire: session.fire });
   }
 
   /** A fired rule's text is put before `agent` now: the skills it carries whole are before it from here on in this run. */

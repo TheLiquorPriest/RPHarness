@@ -766,6 +766,7 @@ export class Standing implements StandingApi {
         ...(purposed?.leave !== undefined ? { leave: purposed.leave } : {}),
         stretch: { first: begun.first, ...(begun.since !== undefined ? { since: begun.since } : {}), ...(begun.sinceAt !== undefined ? { sinceAt: begun.sinceAt } : {}) },
         held: begun.held,
+        rules: { fired: begun.fired, fire: (key) => void record.fired(stretch.id, [key]).catch((error: unknown) => this.#d.log.warn("A rule given to a standing session could not be kept with its record; a later stretch may be given it again.", { key: session.key, stretch: stretch.id, error: errorText(error) })) },
         window: { ...(begun.window !== undefined ? { kept: begun.window } : {}), keep: (kept) => record.keepWindow(stretch.id, kept) },
         ...(waker !== undefined && !("owner" in waker.from) ? { woke: { from: waker.from, ...(waker.window !== undefined ? { window: waker.window } : {}) } } : {}),
       });

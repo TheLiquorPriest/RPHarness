@@ -210,3 +210,39 @@ test("a sub-agent is given an item at hand in its brief as its line, and brings 
   expect(times(s.model.requests[1]!, "Fixture brief: count the keys.")).toBe(1);
   expect(times(s.model.requests[2]!, LEDGER)).toBe(1);
 });
+
+test("a rule given once per session is given to each character's standing session once in its life: two sessions of one definition each have it once, and a later turn after a restart does not give it again", async () => {
+  const STYLE = "---\ndescription: Fixture - the style, once in a session's life.\nagents: [character]\nat: run-start\nrepeat: once per session\n---\nFixture style: speak plainly and briefly.\n";
+  const CHIEF = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [say]\n---\nFixture chief: you run the turn.\n";
+  const CHARACTER = "---\nname: character\ndescription: Fixture character.\nmodel: default\nstanding: true\ntools: []\n---\nFixture character: you are {{plays}}.\n";
+  const people: Record<string, { id: string; name: string }> = { "Mara Venn": { id: "kc-1", name: "Mara Venn" }, "Tomas Reed": { id: "kc-2", name: "Tomas Reed" } };
+  const s = (open = await stage({
+    files: { ".agents/chief.md": CHIEF, ".agents/character.md": CHARACTER, ".rules/style.md": STYLE },
+    names: { agent: () => ({}), played: async (_scope, plays) => Object.values(people).find((one) => one.name === plays || one.id === plays) },
+    answers: [
+      { pieces: [{ call: "say", args: { to: "@character:Mara Venn", text: "Fixture words to Mara 1.", wait: true }, id: "s-1" }] },
+      { pieces: [{ text: "Fixture Mara 1." }] },
+      { pieces: [{ call: "say", args: { to: "@character:Tomas Reed", text: "Fixture words to Tomas 1.", wait: true }, id: "s-2" }] },
+      { pieces: [{ text: "Fixture Tomas 1." }] },
+      { pieces: [{ text: "<reply>Fixture reply 1.</reply>" }] },
+      { pieces: [{ call: "say", args: { to: "@character:Mara Venn", text: "Fixture words to Mara 2.", wait: true }, id: "s-3" }] },
+      { pieces: [{ text: "Fixture Mara 2." }] },
+      { pieces: [{ text: "<reply>Fixture reply 2.</reply>" }] },
+    ],
+  }));
+  const play = async (turn: string, parent: string | null) => {
+    const req = request(turn, { lead: "chief", ...(parent !== null ? { parent } : {}) });
+    await s.host.givePrompt(req.scope, { messages: req.prompt }, parent);
+    expect((await s.harness.answer(req, new WatchedSink(s.clock), new AbortController().signal)).status).toBe("released");
+  };
+  const STYLED = "Fixture style: speak plainly and briefly.";
+  await play("t1", null);
+  // Each session given it at its first stretch.
+  expect(times(s.model.requests[1]!, STYLED)).toBe(1);
+  expect(times(s.model.requests[3]!, STYLED)).toBe(1);
+  await s.restart(true);
+  await play("t2", "t1");
+  // Mara's work holds it from her first stretch; it is not given again.
+  expect(times(s.model.requests[6]!, "Fixture words to Mara 2.")).toBe(1);
+  expect(times(s.model.requests[6]!, STYLED)).toBe(1);
+});

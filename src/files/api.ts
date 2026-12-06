@@ -580,6 +580,12 @@ export interface RuleRun {
   skillsGiven(agent: AgentRef): string[];
   /** The memory as it stands now, for the caller to keep with the session. */
   memory(): RuleMemory;
+  /**
+   * `agent` is a standing session's stretch: a rule `repeat: once per session` counts for that
+   * session alone, over its whole life, by the list its record keeps (`fired`, by `<rule>
+   * <definition>`), and each rule that fires for it first is told to that record (`fire`).
+   */
+  standing(agent: AgentRef, session: { fired: readonly string[]; fire(key: string): void }): void;
 }
 
 // ---------------------------------------------------------------- config

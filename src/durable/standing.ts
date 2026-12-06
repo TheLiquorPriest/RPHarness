@@ -6,7 +6,8 @@
 // order given, and the items no stretch took), each stretch's record (`rph.stretch`: the turn it is
 // recorded under, what caused it, the stretch whose end it starts from, those laid after that start
 // by their own work, the items it took, the items it was handed in its input (each by name with its
-// text's hash), its status and end, and its first and last entry), each inbox
+// text's hash), the rules `repeat: once per session` given to its session in it, its status and end,
+// and its first and last entry), each inbox
 // item (`rph.inbox`, with the stretch that took it), and each stretch's window as it left it
 // (`rph.stretch-window`, the `KeptWindow` whole, as JSON, whatever fields it holds). Every write is
 // one commit, so a kill in the middle of one leaves the record as it stood before it or after it.
@@ -97,9 +98,10 @@ const WINDOW = defineDocFamily<JsonObject, null>({
  * `last` once it ended; `opening`, how many of the items it took it took at its start (those after
  * were taken at work: urgent words at a request, or by `listen`); `handed`, the items laid in its
  * input, by name with each text's hash (absent in a record written before it was kept: none; held by
- * a later stretch only while its work holds that input).
+ * a later stretch only while its work holds that input); `fired`, the rules `repeat: once per
+ * session` given to its session in it, by `<rule> <definition>` (absent: none).
  */
-type StoredStretch = StretchRecord & { from: number; last?: number; opening?: number; handed?: HandedItems };
+type StoredStretch = StretchRecord & { from: number; last?: number; opening?: number; handed?: HandedItems; fired?: string[] };
 
 /** An inbox item as its document keeps it, with the stretch that took it. */
 type StoredItem = InboxItem & { taken?: { stretch: string; at: number } };
@@ -361,6 +363,7 @@ class StandingRecord implements SessionRecord {
           const input = work.input(one);
           return input !== undefined && holding.has(input);
         }),
+        fired: firedOf(base, replayed, byId),
       };
     } catch (error) {
       // A stretch recorded that cannot begin ends failed, its taken items given back (its input was never laid), so nothing stays at work that is not.
@@ -400,6 +403,16 @@ class StandingRecord implements SessionRecord {
 
   async letGo(): Promise<void> {
     await this.#seats.letGo(this.#owner);
+  }
+
+  async fired(stretch: string, keys: readonly string[]): Promise<void> {
+    if (keys.length === 0) return;
+    await this.#onSeat(stretch, (seat) =>
+      seat.harness.commit(async (tx) => {
+        const doc = await tx.doc(STRETCH, stretch, {});
+        doc.fired = [...new Set([...(this.#stretch(stretch, doc).fired ?? []), ...keys])];
+      }, context),
+    );
   }
 
   async handed(stretch: string, items: HandedItems): Promise<void> {
@@ -646,6 +659,7 @@ function whyNotStretch(id: string, value: Readonly<{ [key: string]: JsonValue }>
   if (value["opening"] !== undefined && typeof value["opening"] !== "number") return "says how many items it took at its start in a form that is not a count";
   const handed = value["handed"];
   if (handed !== undefined && (!isObject(handed) || !Object.values(handed).every((hash) => typeof hash === "string"))) return "names what it was handed in a form that is not each item's name with its text's hash";
+  if (value["fired"] !== undefined && !isStrings(value["fired"])) return "names the rules given to its session in a form that is not a list of names";
   return undefined;
 }
 
@@ -663,7 +677,7 @@ function whyNotItem(id: string, value: Readonly<{ [key: string]: JsonValue }> | 
 }
 
 function stretchRecord(stored: StoredStretch): StretchRecord {
-  const { from: _from, last: _last, opening: _opening, handed: _handed, ...record } = stored;
+  const { from: _from, last: _last, opening: _opening, handed: _handed, fired: _fired, ...record } = stored;
   return record;
 }
 
@@ -733,6 +747,26 @@ function heldOf(base: StoredStretch | undefined, replayed: readonly StoredStretc
   }
   for (const stretch of replayed) add(stretch);
   return held;
+}
+
+/**
+ * The rules `repeat: once per session` given to the session in the work a new stretch is laid: those
+ * given in each stretch of its start's work, back to the first, and in each stretch laid after the
+ * start. A session opened afresh on its line (none of them) has been given none.
+ */
+function firedOf(base: StoredStretch | undefined, replayed: readonly StoredStretch[], byId: ReadonlyMap<string, StoredStretch>): string[] {
+  const fired = new Set<string>();
+  const seen = new Set<string>();
+  const add = (stretch: StoredStretch | undefined): void => {
+    for (const key of stretch?.fired ?? []) fired.add(key);
+  };
+  for (let at = base; at !== undefined && !seen.has(at.id); at = at.base !== undefined ? byId.get(at.base) : undefined) {
+    seen.add(at.id);
+    add(at);
+    for (const id of at.replayed) add(byId.get(id));
+  }
+  for (const stretch of replayed) add(stretch);
+  return [...fired];
 }
 
 /** A stretch's work as items of the conversation: as it stood at its last entry, or its own work alone. */

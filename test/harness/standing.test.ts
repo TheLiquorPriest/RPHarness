@@ -175,10 +175,11 @@ test("what a stretch that plays a character by the host's id starts, a piece of 
   expect(asked).toEqual([name, id]);
 });
 
-test("what a stretch is handed is part of its session's work: the next stretch holds it in place, once; an unchanged item is not laid again, a changed one is; a swipe takes it back, showing the turn again brings it back; a restart keeps it", async () => {
+test("what a stretch is handed is part of its session's work: the next stretch holds it in place, once; an unchanged item is not laid again, a changed one is, its copy before it leaving for a line; a swipe takes it back, showing the turn again brings it back; a restart keeps it", async () => {
   const NOTES = "Fixture notes: the old key fits the east door.";
   const SCENE_ONE = "Fixture scene, first: rain on the roof.";
   const SCENE_TWO = "Fixture scene, second: the rain has stopped.";
+  const REPLACED = "given:file:persistent-workspace/scene.md as it stood here";
   const PLACE = "chats/wren-hale/lighthouse/persistent-workspace/";
   const LEAD = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [say]\n---\nFixture chief: you run the turn.\n";
   const WARDEN = '---\nname: warden\ndescription: Fixture warden.\nmodel: default\nstanding: true\ntools: []\ngiven: ["first:file:persistent-workspace/notes.md", "file:persistent-workspace/scene.md"]\n---\nFixture warden: keep the door.\n';
@@ -214,11 +215,12 @@ test("what a stretch is handed is part of its session's work: the next stretch h
   expect(second[0]).not.toContain(NOTES);
   expect(second[0]).not.toContain(SCENE_ONE);
 
-  // A changed item is laid again, as it stands, in the stretch it changed for; what was laid before stays where it was.
+  // A changed item is laid again, as it stands, in the stretch it changed for; the copy laid before leaves, a line in its place.
   await Bun.write(join(s.dir, "files", PLACE, "scene.md"), `${SCENE_TWO}\n`);
   await play("t3", "t2");
   const third = warden(2);
-  holds(third, { [NOTES]: 1, [SCENE_ONE]: 1, [SCENE_TWO]: 1 });
+  holds(third, { [NOTES]: 1, [SCENE_ONE]: 0, [SCENE_TWO]: 1, [REPLACED]: 1 });
+  expect(at(third, REPLACED)).toBeLessThan(at(third, "Fixture words 1."));
   expect(at(third, SCENE_TWO)).toBeGreaterThan(at(third, "Fixture warden 2."));
 
   // A swipe of the first turn takes back what its stretches were handed: the session is new on that line, and is handed its items as they stand.
@@ -233,14 +235,14 @@ test("what a stretch is handed is part of its session's work: the next stretch h
   await s.harness.turnShown(first);
   await play("t4", "t3");
   const shown = warden(4);
-  holds(shown, { [NOTES]: 1, [SCENE_ONE]: 1, [SCENE_TWO]: 1, "Fixture words 1.": 1, "Fixture words 1b.": 0 });
+  holds(shown, { [NOTES]: 1, [SCENE_ONE]: 0, [REPLACED]: 1, [SCENE_TWO]: 1, "Fixture words 1.": 1, "Fixture words 1b.": 0 });
 
   // After a restart, the same.
   await s.restart(true);
   await play("t5", "t4");
   const after = warden(5);
-  holds(after, { [NOTES]: 1, [SCENE_ONE]: 1, [SCENE_TWO]: 1, "Fixture warden 4.": 1 });
-  expect(at(after, SCENE_ONE)).toBeLessThan(at(after, "Fixture warden 1."));
+  holds(after, { [NOTES]: 1, [SCENE_ONE]: 0, [REPLACED]: 1, [SCENE_TWO]: 1, "Fixture warden 4.": 1 });
+  expect(at(after, REPLACED)).toBeLessThan(at(after, "Fixture warden 1."));
 });
 
 /** How many times `words` stand in a request's messages. */

@@ -39,7 +39,7 @@ import type { OwnerRun, Standing } from "../standing/standing";
 import type { SharedWindows } from "../windows/api";
 import { JOB_START, jobStart, type JobsWork } from "./tool";
 import { JOB_SEARCHED, jobTools } from "./tools";
-import { keptPrompt, PROMPT_TOOLS, promptMapWrite, promptSlice, promptTool, type TurnPrompt } from "../prompt";
+import { keptPrompt, PROMPT_TOOLS, promptMapWrite, promptSlice, promptSlices, promptTool, type TurnPrompt } from "../prompt";
 import type { Seats } from "../durable/seats";
 import { type FoundJob, type SeatedJob, seatJob } from "../durable/jobs";
 import type { Joins } from "../loop/types";
@@ -379,6 +379,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     compaction: () => settings.compaction,
     ...(ask.talk === undefined && ask.owner === undefined ? { job: ask.id } : {}),
     slice: promptSlice(prompt, guidance),
+    slices: promptSlices(prompt, guidance),
     // Each agent the team makes is a session of its own; a standing session's stretch writes its own root's file.
     session: (agent, kind, by) => runs.session(agent, kind, by),
     compacted: (agent, summary, facts) => runs.compacted(agent, summary, facts),

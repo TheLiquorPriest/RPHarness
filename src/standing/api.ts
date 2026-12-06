@@ -5,6 +5,7 @@
 // life of a session (`Standing`), the team that makes a stretch's agent and the harness that puts them
 // together meet here.
 
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AgentRef, PromptMessage, RunScope, Sampling, Scope, SentItem, SessionAtWork, StandingView, StretchStatus, StretchView, Usage } from "../contract/index";
 import type { RoleMark } from "../harness/prompt";
 import type { Placed } from "../harness/window";
@@ -102,6 +103,10 @@ export interface BegunStretch {
    * something in place of it, or an input never laid, holds none). An item held with the same text is not laid again.
    */
   held: HandedItems;
+  /** The rules `repeat: once per session` given to the session in the work the stretch is laid, by `<rule> <definition>`: none where it is opened afresh on its line. */
+  fired: string[];
+  /** Some stretch of that work was recorded by a build before rules were kept with the record: what the run's rule memory notes as given counts too. */
+  older?: true;
 }
 
 /** One standing session's record on its own seat. */
@@ -123,6 +128,8 @@ export interface SessionRecord {
   end(stretch: string, status: StretchStatus, end: StretchEnd): Promise<void>;
   /** What the stretch was handed in its input, by name with each text's hash: its successors on its line hold them while their work holds that input. */
   handed(stretch: string, items: HandedItems): Promise<void>;
+  /** A rule `repeat: once per session` given to the session in the stretch, by `<rule> <definition>`: never again to it on that stretch's line. */
+  fired(stretch: string, keys: readonly string[]): Promise<void>;
   stretches(): Promise<StretchRecord[]>;
   /** At the seat's open: a stretch left `working` marked `cut`, its work and the items it took kept (given back where its input was never laid). Answers those it settled. */
   settle(): Promise<StretchRecord[]>;
@@ -159,6 +166,8 @@ export interface StretchInput {
   stretch: { first: boolean; since?: string; sinceAt?: number };
   /** The items its session's work on its line holds already (`BegunStretch.held`): one held with the same text is not handed again. */
   held?: HandedItems;
+  /** The rules `repeat: once per session` given to its session over its life (`BegunStretch.fired`), and where one given now is told: such a rule counts for this session alone. */
+  rules?: { fired: readonly string[]; fire(key: string): void; older?: boolean };
   window: { kept?: KeptWindow; keep(kept: KeptWindow): void };
   /**
    * Who said the words that woke the stretch, and the shared window they were said into where they
@@ -190,8 +199,10 @@ export interface MadeStretch {
   sent: SentItem[];
   /** What it is handed, laid at the head of its input before its inbox's words: its items as it is given them now, those its work holds with the same text left out. Empty where it is handed none. */
   handed: string;
-  /** Each item laid in `handed`, by name with its text's hash, for its record (`SessionRecord.handed`). */
+  /** Each item laid in `handed`, by the thing of its window it is with its text's hash, for its record (`SessionRecord.handed`). */
   items: HandedItems;
+  /** Its input, `handed` and its inbox's words, as the message its work starts from: each item it is handed in it a thing of its window, one given at hand its line. */
+  input?(text: string): Promise<AgentMessage>;
   /** Kept warm after the stretch by whoever made it (`StretchInput.warmBetween`): the stretch's end does not end its session with the model layer, the maker does. */
   warmAfter?: boolean;
 }

@@ -14,6 +14,7 @@ noted: {{name}} is let go from your next call, your note in its place: its {{tok
 back: {{name}} comes back {{^partly}}whole {{/partly}}at your next call{{#partly}}, with {{inside}} inside it still let go{{/partly}}: its line of {{line}} tokens becomes its {{tokens}}.
 back_after: {{name}} comes back whole at your next call, after your work so far: {{added}} tokens more.
 unknown: {{name}} is not in your window as of your last request; window with nothing asked lists what is.
+unreadable: {{name}} cannot be brought back: its text could not be read from where it is kept. It stays listed as it was. If your work needs what it held, read it again from where it came.
 shared_no_member: {{who}} names nobody who can be a member of {{window}}{{#near}}; the nearest there are: {{near}}{{/near}}. Nothing was changed.
 already: {{name}} is let go already.
 not_let_go: {{name}} is not let go: it is carried whole.

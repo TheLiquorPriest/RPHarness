@@ -6,7 +6,8 @@
 // order given, and the items no stretch took), each stretch's record (`rph.stretch`: the turn it is
 // recorded under, what caused it, the stretch whose end it starts from, those laid after that start
 // by their own work, the items it took, the items it was handed in its input (each by name with its
-// text's hash), its status and end, and its first and last entry), each inbox
+// text's hash), the rules `repeat: once per session` given to its session in it, its status and end,
+// and its first and last entry), each inbox
 // item (`rph.inbox`, with the stretch that took it), and each stretch's window as it left it
 // (`rph.stretch-window`, the `KeptWindow` whole, as JSON, whatever fields it holds). Every write is
 // one commit, so a kill in the middle of one leaves the record as it stood before it or after it.
@@ -35,6 +36,7 @@
 //
 // A record that cannot be read fails with what it holds and why (`StandingRecordUnreadable`): it is
 // never passed over or made again empty. An older seat holds none of these documents, and opens as it is.
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, rename, rm } from "node:fs/promises";
 import { dirname } from "node:path";
@@ -82,9 +84,27 @@ const ITEM = defineDocFamily<JsonObject, JsonObject>({
   checkpointWhen: () => true,
 });
 
-/** A stretch's window as it left it, by the stretch's id: `{ kept }`, the `KeptWindow` as JSON. */
+/**
+ * A stretch's window as it left it, by the stretch's id: `{ kept }`, the `KeptWindow` as JSON, each
+ * thing's text named by the hash it is kept under (`textHash`, a `TEXT` document). One a build before
+ * this one wrote holds its texts inline (`text`), and is read as it is.
+ */
 const WINDOW = defineDocFamily<JsonObject, null>({
   kind: "rph.stretch-window",
+  version: 1,
+  scope: "session",
+  family: true,
+  initial: () => ({}),
+  checkpointWhen: () => true,
+});
+
+/**
+ * A text a stretch's window keeps of a thing let go or at hand, by its sha-256 in hex: `{ text }`.
+ * Written once, in the commit that writes the first window naming it, before that window; never
+ * removed while the seat stands, so every window that names it finds it.
+ */
+const TEXT = defineDocFamily<JsonObject, null>({
+  kind: "rph.window-text",
   version: 1,
   scope: "session",
   family: true,
@@ -97,9 +117,10 @@ const WINDOW = defineDocFamily<JsonObject, null>({
  * `last` once it ended; `opening`, how many of the items it took it took at its start (those after
  * were taken at work: urgent words at a request, or by `listen`); `handed`, the items laid in its
  * input, by name with each text's hash (absent in a record written before it was kept: none; held by
- * a later stretch only while its work holds that input).
+ * a later stretch only while its work holds that input); `fired`, the rules `repeat: once per
+ * session` given to its session in it, by `<rule> <definition>` (absent: none).
  */
-type StoredStretch = StretchRecord & { from: number; last?: number; opening?: number; handed?: HandedItems };
+type StoredStretch = StretchRecord & { from: number; last?: number; opening?: number; handed?: HandedItems; fired?: string[] };
 
 /** An inbox item as its document keeps it, with the stretch that took it. */
 type StoredItem = InboxItem & { taken?: { stretch: string; at: number } };
@@ -134,6 +155,33 @@ function isStrings(value: unknown): value is string[] {
 }
 
 /** A value as JSON, copied whole: what a document stores. */
+/**
+ * A kept window as its document holds it, in the commit that writes it: each thing's text written
+ * once, as a document of its own under its sha-256 (one written already is not written again), and
+ * named in the window by that hash.
+ */
+async function storedWindow(tx: Parameters<Parameters<Seat["harness"]["commit"]>[0]>[0], kept: JsonObject): Promise<JsonObject> {
+  const things = kept["things"];
+  if (!Array.isArray(things)) return kept;
+  const stored: JsonValue[] = [];
+  for (const thing of things) {
+    if (!isObject(thing) || typeof thing["text"] !== "string") {
+      // One whose text could not be read is stored naming its text, as one whose text was read is: the next read tries it again.
+      if (isObject(thing) && typeof thing["textHash"] === "string") {
+        const { unreadable: _unreadable, ...named } = thing;
+        stored.push(named as JsonObject);
+      } else stored.push(thing as JsonValue);
+      continue;
+    }
+    const { text, ...rest } = thing;
+    const hash = createHash("sha256").update(text, "utf8").digest("hex");
+    const doc = await tx.doc(TEXT, hash, null);
+    if (typeof doc["text"] !== "string") doc["text"] = text;
+    stored.push({ ...(rest as JsonObject), textHash: hash });
+  }
+  return { ...kept, things: stored };
+}
+
 function plain<T>(value: T): JsonObject {
   return JSON.parse(JSON.stringify(value)) as JsonObject;
 }
@@ -338,6 +386,8 @@ class StandingRecord implements SessionRecord {
         status: "working",
         began: Date.now(),
         from: entries.at(-1)?.id ?? 0,
+        // Kept from its start, so a stretch with none was recorded by a build before rules were kept here.
+        fired: [],
       };
       record.took = await seat.harness.commit(async (tx) => {
         await tx.doc(STRETCH, id, plain(record));
@@ -361,6 +411,7 @@ class StandingRecord implements SessionRecord {
           const input = work.input(one);
           return input !== undefined && holding.has(input);
         }),
+        ...firedOf(base, replayed, byId),
       };
     } catch (error) {
       // A stretch recorded that cannot begin ends failed, its taken items given back (its input was never laid), so nothing stays at work that is not.
@@ -386,8 +437,9 @@ class StandingRecord implements SessionRecord {
       try {
         await this.#onSeat(stretch, (seat) =>
           seat.harness.commit(async (tx) => {
+            const stored = await storedWindow(tx, value);
             const doc = await tx.doc(WINDOW, stretch, null);
-            doc.kept = value;
+            doc.kept = stored;
           }, context),
         );
       } catch (error) {
@@ -400,6 +452,16 @@ class StandingRecord implements SessionRecord {
 
   async letGo(): Promise<void> {
     await this.#seats.letGo(this.#owner);
+  }
+
+  async fired(stretch: string, keys: readonly string[]): Promise<void> {
+    if (keys.length === 0) return;
+    await this.#onSeat(stretch, (seat) =>
+      seat.harness.commit(async (tx) => {
+        const doc = await tx.doc(STRETCH, stretch, {});
+        doc.fired = [...new Set([...(this.#stretch(stretch, doc).fired ?? []), ...keys])];
+      }, context),
+    );
   }
 
   async handed(stretch: string, items: HandedItems): Promise<void> {
@@ -515,8 +577,9 @@ class StandingRecord implements SessionRecord {
         if (end.error !== undefined) existing.error = end.error;
       }
       if (kept !== undefined) {
+        const stored = await storedWindow(tx, kept);
         const window = await tx.doc(WINDOW, stretch, null);
-        window.kept = kept;
+        window.kept = stored;
       }
       if (!laid) await this.#givingBack(tx, stretch, existing, stored);
     }, context);
@@ -589,7 +652,24 @@ class StandingRecord implements SessionRecord {
     if (doc === undefined || doc["kept"] === undefined) return undefined;
     const kept = doc["kept"];
     if (!isObject(kept)) throw new StandingRecordUnreadable(this.session, "window", stretch, "is not an object", doc);
-    return JSON.parse(JSON.stringify(kept)) as KeptWindow;
+    const read = JSON.parse(JSON.stringify(kept)) as { things?: unknown };
+    // Each text named by its hash, read from its own document; one that cannot be read leaves its thing listed, and unreadable.
+    if (Array.isArray(read.things)) {
+      for (const thing of read.things) {
+        if (!isObject(thing) || typeof thing["textHash"] !== "string") continue;
+        const hash = thing["textHash"];
+        const text = await seat.harness.snapshot(TEXT, hash, context).catch(() => undefined);
+        if (typeof text?.["text"] === "string") {
+          delete thing["textHash"];
+          thing["text"] = text["text"];
+        } else {
+          // It keeps naming its text: the window keeps the hash with it, and the next read of the store tries again.
+          thing["unreadable"] = true;
+          this.#log.warn("A text a standing session's window keeps could not be read; its thing stays listed and cannot be brought back.", { session: this.session, stretch, hash });
+        }
+      }
+    }
+    return read as unknown as KeptWindow;
   }
 
   async #lastEntry(seat: Seat): Promise<number> {
@@ -646,6 +726,7 @@ function whyNotStretch(id: string, value: Readonly<{ [key: string]: JsonValue }>
   if (value["opening"] !== undefined && typeof value["opening"] !== "number") return "says how many items it took at its start in a form that is not a count";
   const handed = value["handed"];
   if (handed !== undefined && (!isObject(handed) || !Object.values(handed).every((hash) => typeof hash === "string"))) return "names what it was handed in a form that is not each item's name with its text's hash";
+  if (value["fired"] !== undefined && !isStrings(value["fired"])) return "names the rules given to its session in a form that is not a list of names";
   return undefined;
 }
 
@@ -663,7 +744,7 @@ function whyNotItem(id: string, value: Readonly<{ [key: string]: JsonValue }> | 
 }
 
 function stretchRecord(stored: StoredStretch): StretchRecord {
-  const { from: _from, last: _last, opening: _opening, handed: _handed, ...record } = stored;
+  const { from: _from, last: _last, opening: _opening, handed: _handed, fired: _fired, ...record } = stored;
   return record;
 }
 
@@ -733,6 +814,30 @@ function heldOf(base: StoredStretch | undefined, replayed: readonly StoredStretc
   }
   for (const stretch of replayed) add(stretch);
   return held;
+}
+
+/**
+ * The rules `repeat: once per session` given to the session in the work a new stretch is laid: those
+ * given in each stretch of its start's work, back to the first, and in each stretch laid after the
+ * start. A session opened afresh on its line (none of them) has been given none. `older`: one of them
+ * was recorded by a build before these were kept, which kept them in the run's rule memory instead.
+ */
+function firedOf(base: StoredStretch | undefined, replayed: readonly StoredStretch[], byId: ReadonlyMap<string, StoredStretch>): { fired: string[]; older?: true } {
+  const fired = new Set<string>();
+  const seen = new Set<string>();
+  let older = false;
+  const add = (stretch: StoredStretch | undefined): void => {
+    if (stretch === undefined) return;
+    if (stretch.fired === undefined) older = true;
+    for (const key of stretch.fired ?? []) fired.add(key);
+  };
+  for (let at = base; at !== undefined && !seen.has(at.id); at = at.base !== undefined ? byId.get(at.base) : undefined) {
+    seen.add(at.id);
+    add(at);
+    for (const id of at.replayed) add(byId.get(id));
+  }
+  for (const stretch of replayed) add(stretch);
+  return { fired: [...fired], ...(older ? { older: true as const } : {}) };
 }
 
 /** A stretch's work as items of the conversation: as it stood at its last entry, or its own work alone. */

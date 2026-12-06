@@ -32,7 +32,7 @@
 // whoever woke it, and waits.
 import { createHash } from "node:crypto";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { ToolResultMessage } from "@earendil-works/pi-ai";
+import type { Message, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { AgentRef, AttachMoment, BodyFields, ConsentGrant, Effort, Environment, JsonValue, LimitHit, Log, ModelLimits, Scope, SentItem, ToolCtx } from "../contract";
 import { givenFor, loadGuidance, purposeFields } from "../files";
 import type { AgentDefinition, DefinitionLimits, Fields, Guidance, LinesPart, PromptPart, RuleRun, SkillChoices, TemplatePart } from "../files/api";
@@ -41,10 +41,10 @@ import { assistantMessage, promptMessages, systemMessage, userMessage } from "..
 import { type NamedText, partsOf, sentOf } from "../harness/parts";
 import { placed } from "../harness/requests";
 import type { AgentSettings, RunAt } from "../harness/settings";
-import { type AgentOutcome, AgentRunner, type Budget, type CallTerms, type DescribeMessage, type KeepRequest, type LoopMaker, type LoopToolResult, type ParentCall, type QuestionRules, type RunnerOptions, type RunnerTexts, type RunTrace, type ToolGate, type Work, type WorkInput, type WorkOptions } from "../loop";
+import { type AgentOutcome, AgentRunner, type Budget, madeAs, type CallTerms, type DescribeMessage, type KeepRequest, type LoopMaker, type LoopToolResult, type ParentCall, type QuestionRules, type RunnerOptions, type RunnerTexts, type RunTrace, type ToolGate, type Work, type WorkInput, type WorkOptions } from "../loop";
 import { PlaceLine } from "../loop/line";
 import { type CompactFacts, Compactor, saveBeforeCompaction } from "../sessions/compact";
-import { promptTokens, tokensOf } from "../model/tokens";
+import { messageText, promptTokens, tokensOf } from "../model/tokens";
 import type { AgentModel, ModelSource, UserChoice } from "../model/source";
 import { answer, type Held, type HeldTool, type Words } from "../tools";
 import { worded } from "../tools/registry";
@@ -52,9 +52,10 @@ import { keptReaches } from "../tools/files";
 import { reachableName, TOOL_USE } from "../tools/search";
 import { changedText, guidanceChange, guidanceChangedLine, type OpeningBlock, type OpeningMark, openingOf, ownFolderOf, pinsOf } from "../harness/opening";
 import { lines } from "../harness/means";
-import { attach, firstOff, type Given, type Hands, joined, type Wanted } from "./attachments";
+import { attach, type Given, type GivenBlock, type Hands, joined, headed, type KindSlice, marksOff, thingOf, type Wanted } from "./attachments";
 import { onConnection } from "../harness/means";
-import { briefPlaced, windowed, type Windows } from "../harness/window";
+import { briefPlaced, givenThings, type HandedText, windowed, type Windows } from "../harness/window";
+import type { KeptWindow, PlacedHome } from "../loop/window";
 import type { AskCall, ConsentArgument, DelegateCall, DropCall, ListenCall, MessageCall, SayCall, TaskCall, TaskPiece, TeamWork } from "./tools";
 import type { CauseHandle, HandedItems, Heard, MadeStretch, SayAnswer, SessionKey, Speaker, StandingApi, StretchInput, StretchWindows } from "../standing/api";
 import type { SharedWindows } from "../windows/api";
@@ -159,6 +160,8 @@ export interface TeamDeps {
   progress?(name: string, fields: Fields, about?: AgentRef): void;
   /** A slice of the prompt by its name as written (`prompt:persona`), from the prompt map. Without it, such a name is not found. */
   slice?(ref: string, reader: AgentRef): Promise<string | undefined>;
+  /** Each slice of a kind by itself, from the prompt map, for `at-hand:prompt:kind(<kind>)`. Without it, such a name gives the kind's slices as one text. */
+  slices?(kind: string, reader: AgentRef): Promise<KindSlice[]>;
   /** A part of the turn's reply draft (`reply:<part>`), or the whole draft (`reply:*`), as it stands now. Without it, such a name is not found. */
   draft?(name: string): string | undefined;
   /** What keeps a sub-agent's requests, as the user's setting asks (`trace.requests`); `save`, its save call's at the moment before compaction; none keeps nothing. */
@@ -254,6 +257,10 @@ interface Member {
   for?: string;
   /** Its definition's names it was handed (its list for its purpose), asked again when a message continues it, each with its text as last given. */
   again: Map<string, string | undefined>;
+  /** Each text it was handed by name, by the name it was found under (each slice `at-hand:prompt:kind(<kind>)` gave by its own), as last given: what a message that continues it compares with. None: `again` is. */
+  texts?: Map<string, string>;
+  /** It holds `window` and has a window: what it is given at hand on a continuation is its line, a thing of its window. */
+  holds?: boolean;
   /** Each item it was handed by name, as found, and each given again since: what its requests' parts tell apart in them. */
   found: NamedText[];
   /** Its own session with its model, let go when it ends; none for one the team did not make. */
@@ -289,6 +296,9 @@ interface Made {
   most?: number;
   limits: ModelLimits;
   again: Map<string, string | undefined>;
+  /** Each text it was handed, by the name it was found under, and whether it holds a window for what is given at hand (`Member.texts`, `Member.holds`). */
+  texts?: Map<string, string>;
+  holds?: boolean;
   session: string;
   /** The model it runs on, which its kept work is read back for (a job that goes on). */
   model: AgentModel["model"];
@@ -298,6 +308,8 @@ interface Made {
   anchor?: KeptLoop;
   /** A stretch's: what it is handed, which its input lays before its inbox's words (`MadeStretch.handed`), and each item in it by name with its text's hash. */
   handed?: { text: string; items: HandedItems };
+  /** A stretch's: its input as its first message, what it is handed in it things of its window (`MadeStretch.input`). */
+  input?: (text: string) => Promise<AgentMessage>;
 }
 
 /** Who an agent is made for: the agent whose call starts it, and the call its work hangs under; neither for a job the user started. */
@@ -325,7 +337,7 @@ interface Origin {
    * A standing session's stretch (`Team.stretch`): its key, the name of whom it plays (its body's `{{plays}}`), whether it is the session's first, what it goes on from, and its window as its start kept it. No brief, so no frame.
    * A writer's stretch is laid the prompt as sent before its work (`fixed`) and streams where `channel` says.
    */
-  standing?: { key: SessionKey; name?: string; first: boolean; since?: string; sinceAt?: number; window: StretchInput["window"]; held?: HandedItems; fixed?: StretchInput["fixed"]; channel?: StretchInput["channel"]; warmBetween?: StretchInput["warmBetween"] };
+  standing?: { key: SessionKey; name?: string; first: boolean; since?: string; sinceAt?: number; window: StretchInput["window"]; held?: HandedItems; rules?: StretchInput["rules"]; fixed?: StretchInput["fixed"]; channel?: StretchInput["channel"]; warmBetween?: StretchInput["warmBetween"] };
 }
 
 /** A start as the team makes it: a `delegate` call, or a piece of a `task` call with what every piece is told and the notes file they share, or a reader's, with the texts it is handed as they are. */
@@ -430,6 +442,8 @@ interface Again {
   text: string;
   sent: SentItem[];
   reports: string[];
+  /** What of it is given at hand: each a thing of the member's window in the message that continues it, its line there. */
+  atHand?: HandedText[];
 }
 
 /** A stretch of a member's work under way: the turn forgets it when it ends, and the call's stop is let go then. Its place is the member's (`Member.free`). */
@@ -452,6 +466,29 @@ export function fieldsOf(ref: AgentRef): Fields {
 /** An item's text as a record keeps it to know it again: its sha-256, in hex. */
 function textHash(text: string): string {
   return createHash("sha256").update(text).digest("hex");
+}
+
+/** The items a stretch's window kept that its work holds (carried, let go or at hand, not gone), each by the thing it is with its text's hash. */
+function heldBy(kept: KeptWindow | undefined): HandedItems {
+  const held: HandedItems = {};
+  for (const thing of kept?.things ?? []) if (thing.hash !== undefined && thing.state !== "gone") held[thing.name] = thing.hash;
+  return held;
+}
+
+/**
+ * A text found for a name as its window takes it: given at hand where it was so found, said to have
+ * changed where a stretch is handed it again because its text changed; a stretch's with its hash.
+ */
+function handedText(block: GivenBlock, stretch: { hash: string; changed: boolean } | undefined, changed = stretch?.changed === true): HandedText {
+  return {
+    name: block.name,
+    text: block.text,
+    ...(block.thing !== undefined ? { thing: block.thing } : {}),
+    ...(block.title !== undefined ? { title: block.title } : {}),
+    ...(block.slice !== undefined ? { slice: block.slice } : {}),
+    ...(block.atHand === true ? { atHand: changed ? { changed: true as const } : {} } : {}),
+    ...(stretch !== undefined ? { hash: stretch.hash } : {}),
+  };
 }
 
 /** What a sub-agent stopped short had done by then, for its line: its model calls, its tool calls that finished, and what it last wrote, where it wrote anything. */
@@ -870,7 +907,7 @@ export class Team implements TeamWork {
   /** A made agent as a member of the team, its own session opened and its gauge set: it stands at `level`, under `parent`'s call, on `task`. */
   #member(made: Made, level: number, parent: ParentCall, task: string, kept: boolean, purpose: string | undefined): Member {
     const d = this.#d;
-    const member: Member = { ref: made.ref, runner: made.runner, level, parent, messages: 0, waiting: false, kept, ending: false, over: false, away: 0, owed: false, task, ...(purpose !== undefined ? { for: purpose } : {}), again: made.again, found: made.found, session: made.session, ...(made.most !== undefined ? { most: made.most } : {}), ...(made.anchor !== undefined ? { anchor: made.anchor } : {}) };
+    const member: Member = { ref: made.ref, runner: made.runner, level, parent, messages: 0, waiting: false, kept, ending: false, over: false, away: 0, owed: false, task, ...(purpose !== undefined ? { for: purpose } : {}), again: made.again, ...(made.texts !== undefined ? { texts: made.texts } : {}), ...(made.holds !== undefined ? { holds: made.holds } : {}), found: made.found, session: made.session, ...(made.most !== undefined ? { most: made.most } : {}), ...(made.anchor !== undefined ? { anchor: made.anchor } : {}) };
     this.#members.set(member.ref.id, member);
     d.session?.(member.ref, "agent", parent);
     d.gauge?.(member.ref, made.limits);
@@ -1011,15 +1048,25 @@ export class Team implements TeamWork {
     const promptRefs = fixed === undefined ? [] : asked.named.filter((ref) => ref.startsWith("prompt:*"));
     const wanted: Handed = fixed === undefined ? asked : { ...asked, list: asked.list.filter((item) => item.from !== "definition" || !item.ref.startsWith("prompt:*")), named: asked.named.filter((ref) => !ref.startsWith("prompt:*")) };
     const slice = d.slice?.bind(d);
+    const slices = d.slices?.bind(d);
     // A name of the caller's own window (`call:<id>`, `briefing:<section>`, …) is handed over as the caller's window holds it.
     const callers = origin.agent === undefined ? undefined : d.windows?.of({ id: origin.agent });
-    const given = await attach({ env: d.env, scope: d.trace.scope, lines: own.lines, most: d.perCall(), moment, ...(slice !== undefined ? { slice } : {}), ...this.#draft(), ...this.#sharedText(), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(origin.hands !== undefined ? { hands: origin.hands } : {}) }, ref, wanted.list);
-    // A stretch is handed what its session's work on its line does not hold already with the same text: an item it holds as it stands now is not laid again; one whose text changed is laid as it stands.
-    const fresh = stand === undefined ? undefined : given.blocks.map((block) => ({ block, hash: textHash(block.text) })).filter(({ block, hash }) => stand.held?.[block.name] !== hash);
-    const blocks = fresh?.map(({ block }) => block) ?? given.blocks;
+    // What it is given at hand stays a line in its window until it brings it back, where it holds `window` and has a window to hold it in; else it is given whole.
+    const holds = tools.some((tool) => tool.name === "window") && (stand !== undefined ? d.stretchWindows !== undefined : d.windows !== undefined);
+    const given = await attach({ env: d.env, scope: d.trace.scope, lines: own.lines, most: d.perCall(), moment, ...(slice !== undefined ? { slice } : {}), ...(holds && slices !== undefined ? { slices } : {}), ...(holds ? { atHand: true as const } : {}), ...this.#draft(), ...this.#sharedText(), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(origin.hands !== undefined ? { hands: origin.hands } : {}) }, ref, wanted.list);
+    // A stretch is handed what its session's work on its line does not hold already with the same text: an item it holds as it stands now is not laid again; one whose text changed is laid as it stands, and its window puts it in the place of the copy before it.
+    // What the work holds is each item its window kept, as it kept it, over what its record says each stretch was handed, by the thing of the window each is.
+    const holding: HandedItems | undefined = stand === undefined ? undefined : { ...(stand.held ?? {}), ...heldBy(stand.window.kept) };
+    const hashed = given.blocks.map((block) => ({ block, thing: thingOf(block), hash: textHash(block.text) }));
+    // A record a build before this one wrote keeps each item under its name as written (`file:<path>`): one held so with the same text is not handed again. That copy has no place kept in the window, so where the item later changes it cannot be replaced: it is then handed as new, as that build handed it.
+    const fresh = holding === undefined ? undefined : hashed.filter(({ block, thing, hash }) => holding[thing] !== hash && stand?.held?.[block.name] !== hash);
+    const blocks = (fresh ?? hashed).map(({ block, thing, hash }): HandedText => handedText(block, holding === undefined ? undefined : { hash, changed: holding[thing] !== undefined }));
     // After them, the texts a tool hands a reader as they are.
     const sources = (call.sources ?? []).map(({ name, text }) => ({ name, text }));
-    const attachments = [...blocks.map((block) => ({ name: block.name, text: block.text })), ...sources];
+    const attachments: HandedText[] = [...blocks, ...sources];
+    // Each as it is laid, which is what it is measured by: one given at hand, its line.
+    const laidText = await this.#laidTexts(blocks, d.terms(definition.name).charsPerToken);
+    const asLaid = attachments.map((item) => ({ name: item.name, text: laidText.get(item.name) ?? item.text }));
     // What its requests' parts find in them by name: what it is handed now, and what it is given again as it is continued.
     const found: NamedText[] = [...attachments];
     // A job the user started has nobody above its agent: its brief has a frame of its own. Without the frame, what every piece is told, the brief and what it is given go as they are, one after another.
@@ -1027,8 +1074,10 @@ export class Team implements TeamWork {
     // The agent the user talks with has no brief: what its definition gives it goes as it is, and nothing when it is given nothing.
     // A stretch has no brief either: what its definition gives it goes as it is.
     const frame = origin.talk === true || stand !== undefined ? undefined : origin.agent === undefined ? own.jobBrief : own.brief;
-    const brief = frame?.render({ ...fields, ...(ref.job !== undefined ? { job: true } : {}), task: call.brief, attachments, ...briefFields(call) }).text ?? joined([call.shared ?? "", call.brief, ...attachments.map((block) => block.text)]);
+    const brief = frame?.render({ ...fields, ...(ref.job !== undefined ? { job: true } : {}), task: call.brief, attachments: headed(attachments), ...briefFields(call) }).text ?? joined([call.shared ?? "", call.brief, ...attachments.map((block) => block.text)]);
     const rules = d.rules();
+    // A stretch's rules `repeat: once per session` count for its session alone, over its life.
+    if (stand?.rules !== undefined) rules.standing(ref, stand.rules);
     const keep = d.keep?.(ref);
     const fallback = d.fallback?.(definition);
     const questions = d.questions?.();
@@ -1042,6 +1091,8 @@ export class Team implements TeamWork {
     const placedBrief = inBrief ? briefPlaced(briefMessage, found) : { homes: [], things: [] };
     const ratio = d.terms(definition.name).charsPerToken;
     const agentWindow = stand !== undefined && d.stretchWindows !== undefined ? await d.stretchWindows.open(ref, { session, placed: placedBrief, ratio, ...(stand.window.kept !== undefined ? { kept: stand.window.kept } : {}), keep: stand.window.keep }) : await d.windows?.open(ref, { session, placed: placedBrief, ratio, again: origin.session !== undefined });
+    // Its brief as it is laid: each item given at hand a line in it.
+    const briefLaid = inBrief && agentWindow !== undefined ? await agentWindow.lay(briefMessage) : briefMessage;
     // A writer's stretch: the prompt as sent first, converted for the model it runs on, then its opening block, as a writer is laid them (§10.2); the prefilled start after its work; none of it kept in its work.
     const at = d.trace.clock.now();
     const laid = fixed === undefined || fixed.messages.length === 0 ? undefined : promptMessages(fixed.messages, model.model, at, fixed.mark);
@@ -1067,7 +1118,7 @@ export class Team implements TeamWork {
       ...(model.asked !== undefined ? { effortSet: model.asked } : {}),
       terms: d.terms(definition.name),
       ...(instructions !== "" && !openingLaid ? { instructions } : {}),
-      context: [...promptContext, ...(openingLaid ? [placed(systemMessage(instructions, at), "opening")] : []), ...(inBrief ? [briefMessage] : [])],
+      context: [...promptContext, ...(openingLaid ? [placed(systemMessage(instructions, at), "opening")] : []), ...(inBrief ? [briefLaid] : [])],
       ...(prefill !== undefined ? { prefill } : {}),
       ...(settings !== undefined ? { settings: () => settings } : {}),
       ...(stand?.channel !== undefined ? { channel: stand.channel } : {}),
@@ -1108,11 +1159,11 @@ export class Team implements TeamWork {
     const window = model.limits.contextWindow?.tokens;
     if (window !== undefined && window > 0) {
       const ratio = options.terms.charsPerToken;
-      const size = tokensOf(instructions, ratio) + tokensOf(joined([brief]), ratio) + tokensOf(JSON.stringify(tools.map(({ name, description, parameters }) => ({ name, description, parameters }))), ratio);
+      const size = tokensOf(instructions, ratio) + tokensOf(inBrief ? messageText(briefLaid as Message) : joined([call.shared ?? "", call.brief, ...asLaid.map((item) => item.text)]), ratio) + tokensOf(JSON.stringify(tools.map(({ name, description, parameters }) => ({ name, description, parameters }))), ratio);
       const room = window - (compaction?.reserveTokens ?? 0);
       if (size > room) {
         d.env.log.info("A sub-agent was not started: what it starts with would not fit its model.", { agent: ref.id, size, room });
-        return { ...answer(loaded.words("too_large", { agent: definition.name, size, room, attachments: attachments.map((block) => ({ name: block.name, tokens: tokensOf(block.text, ratio) })) }), true), details: { tooLarge: { start: size, room } } };
+        return { ...answer(loaded.words("too_large", { agent: definition.name, size, room, attachments: asLaid.map((block) => ({ name: block.name, tokens: tokensOf(block.text, ratio) })) }), true), details: { tooLarge: { start: size, room } } };
       }
     }
     // What it asks of its window first at the point before each request, then compaction where it asks nothing.
@@ -1134,8 +1185,34 @@ export class Team implements TeamWork {
     const openedSent: SentItem[] = (opened?.blocks ?? []).map((block) => ({ name: block.name, tokens: tokensOf(block.text, options.terms.charsPerToken), from: "opening" }));
     // A writer's prompt, by the names its definition gives it, sized with its prefilled start.
     const promptSent = laid === undefined ? [] : promptRefs.map((name): SentItem => ({ name, tokens: promptTokens(laid.messages, options.terms.charsPerToken) + tokensOf(fixed?.prefill ?? "", options.terms.charsPerToken), from: "definition" }));
-    const handed = fresh !== undefined ? { handed: { text: brief, items: Object.fromEntries(fresh.map(({ block, hash }) => [block.name, hash])) } } : {};
-    return { ref, runner, given: [...promptSent.map((item) => item.name), ...attachments.map((block) => block.name)], missing: given.missing, reports, sent: [...openedSent, ...promptSent, ...sentOf(attachments, chosen, options.terms.charsPerToken)], found, limits: model.limits, again, session, model: model.model, ...(limits?.messages !== undefined ? { most: limits.messages } : {}), ...(anchor !== undefined ? { anchor } : {}), ...handed };
+    const handed = fresh !== undefined ? { handed: { text: brief, items: Object.fromEntries(fresh.map(({ thing, hash }) => [thing, hash])) } } : {};
+    // A stretch's input, its first message: each item it is handed in it a thing of its window, one given at hand its line.
+    const input = async (text: string): Promise<AgentMessage> => {
+      const message = madeAs({ role: "user", content: [{ type: "text", text: text.trimEnd() }], timestamp: d.trace.clock.now() } as AgentMessage, "brief");
+      if (agentWindow === undefined || blocks.length === 0) return message;
+      const homes: PlacedHome[] = [];
+      agentWindow.place(homes, givenThings(message, blocks, homes, "brief"));
+      return await agentWindow.lay(message);
+    };
+    return { ref, runner, given: [...promptSent.map((item) => item.name), ...attachments.map((block) => block.name)], missing: given.missing, reports, sent: [...openedSent, ...promptSent, ...sentOf(asLaid, chosen, options.terms.charsPerToken)], found, limits: model.limits, again, texts: new Map(given.blocks.map((block) => [block.name, block.text])), holds: holds && agentWindow !== undefined, session, model: model.model, ...(limits?.messages !== undefined ? { most: limits.messages } : {}), ...(anchor !== undefined ? { anchor } : {}), ...handed, ...(stand !== undefined ? { input } : {}) };
+  }
+
+  /**
+   * Each item as it would be laid, by its name as written, where that is not its text: one given at
+   * hand, its at-hand line (`.prompts/window.md`), as the window lays it. What a start is measured
+   * by, and what its record and its preview say of each item's size.
+   */
+  async #laidTexts(items: readonly HandedText[], ratio: number): Promise<Map<string, string>> {
+    const laid = new Map<string, string>();
+    const windows = this.#d.windows;
+    if (windows === undefined || !items.some((item) => item.atHand !== undefined)) return laid;
+    const words = (await windows.words()).window;
+    for (const item of items) {
+      if (item.atHand === undefined) continue;
+      const line = words.line("at_hand", { name: item.thing ?? `given:${marksOff(item.name)}`, tokens: tokensOf(item.text.trim(), ratio), ...(item.slice !== undefined ? { slice: item.slice } : {}), ...(item.title !== undefined ? { title: item.title } : {}), [item.thing !== undefined ? "prompt" : "given"]: true, ...(item.atHand.changed === true ? { changed: true } : {}) });
+      if (line !== undefined) laid.set(item.name, line);
+    }
+    return laid;
   }
 
   /** An agent's fields as it and its caller are told them: whom it plays by the name a stretch of the run that plays the same was told (`name`, a stretch's own), never by the host's id its ref keeps. */
@@ -1160,7 +1237,7 @@ export class Team implements TeamWork {
   /** The lines a call's answer ends with for what was named and not handed over: each name nobody could give (a shared window it may not read, or none, apart), then each its caller could not hand on. */
   #lost(given: Given, fields: Fields, loaded: Loaded): string[] {
     const { words } = loaded;
-    return [...given.missing.map((ref) => words(firstOff(ref).startsWith("window:") ? "missing_window" : "missing", { ...fields, ref })), ...given.withheld.map((ref) => words("withheld", { ...fields, ref }))].filter((line): line is string => line !== undefined);
+    return [...given.missing.map((ref) => words(marksOff(ref).startsWith("window:") ? "missing_window" : "missing", { ...fields, ref })), ...given.withheld.map((ref) => words("withheld", { ...fields, ref }))].filter((line): line is string => line !== undefined);
   }
 
   /** An agent's compaction at any call that would not fit, as the lead's is (§11, §13.3): its own older calls, after the moment before compaction where a rule names its definition. None where the run compacts nothing. */
@@ -1238,7 +1315,7 @@ export class Team implements TeamWork {
     const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: momentOf(start), ...(slice !== undefined ? { slice } : {}), ...this.#draft(), ...this.#sharedText(), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(hands !== undefined ? { hands } : {}) }, ref, wanted);
     const attachments = given.blocks.map((block) => ({ name: block.name, text: block.text }));
     const found: NamedText[] = [...attachments];
-    const brief = loaded.brief?.render({ ...fields, fork: true, task: start.brief, attachments, ...briefFields(start) }).text ?? joined([start.shared ?? "", start.brief, ...given.blocks.map((block) => block.text)]);
+    const brief = loaded.brief?.render({ ...fields, fork: true, task: start.brief, attachments: headed(attachments), ...briefFields(start) }).text ?? joined([start.shared ?? "", start.brief, ...given.blocks.map((block) => block.text)]);
     const now = d.trace.clock.now();
     const briefMessage = placed(userMessage(joined([brief]), now), "brief");
     const answered = source.calls.map(({ id, tool }) => answeredCall(id, tool, loaded.words(id === ctx.callId ? "fork_here" : "fork_elsewhere", fields) ?? "", now));
@@ -1449,15 +1526,20 @@ export class Team implements TeamWork {
     const hands = await this.#hands(ctx.agent);
     // A name of the caller's own window is measured as a start hands it over: as the caller's window holds it.
     const callers = d.windows?.of({ id: ctx.agent.id });
-    const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: { ...momentOf(call), preview: true }, ...(slice !== undefined ? { slice } : {}), ...this.#draft(), ...this.#sharedText(), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(hands !== undefined ? { hands } : {}) }, ref, wanted.list);
+    // What it would be given at hand is measured as it would be laid, where it would hold `window`.
+    const holds = definition.tools.includes("window") && d.windows !== undefined;
+    const slices = d.slices?.bind(d);
+    const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: { ...momentOf(call), preview: true }, ...(slice !== undefined ? { slice } : {}), ...(holds && slices !== undefined ? { slices } : {}), ...(holds ? { atHand: true as const } : {}), ...this.#draft(), ...this.#sharedText(), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(hands !== undefined ? { hands } : {}) }, ref, wanted.list);
     const ratio = d.terms(definition.name).charsPerToken;
-    // Each name once, as a start hands it: one named twice, under whoever named it first.
+    const laidText = await this.#laidTexts(given.blocks.map((block) => handedText(block, undefined)), ratio);
+    // Each name once, as a start hands it: one named twice, under whoever named it first; one that gives each slice of a kind, all of them.
     const seen = new Set<string>();
     const items = wanted.list.flatMap((item) => {
       if (seen.has(item.ref)) return [];
       seen.add(item.ref);
-      const text = given.blocks.find((block) => block.name === item.ref)?.text;
-      return [{ ref: item.ref, from: item.from === "delegate" ? "caller" : item.from, ...(text !== undefined ? { tokens: tokensOf(text, ratio) } : {}) }];
+      const found = given.blocks.filter((block) => (block.of ?? block.name) === item.ref);
+      const tokens = found.length === 0 ? undefined : found.reduce((sum, block) => sum + tokensOf(laidText.get(block.name) ?? block.text, ratio), 0);
+      return [{ ref: item.ref, from: item.from === "delegate" ? "caller" : item.from, ...(tokens !== undefined ? { tokens } : {}) }];
     });
     const tokens = items.reduce((sum, item) => sum + (item.tokens ?? 0), 0);
     const head = words("preview", { agent: definition.name, tokens, ...(call.for !== undefined ? { for: call.for } : {}), ...(wanted.unknown && call.for !== undefined ? { unknown: true, ...purposeFields(definition, call.for) } : {}) });
@@ -1499,7 +1581,7 @@ export class Team implements TeamWork {
   async stretch(input: StretchInput): Promise<MadeStretch | LoopToolResult> {
     const d = this.#d;
     const call: Start = { agent: input.definition, brief: "", attach: [], ...(input.purpose !== undefined ? { for: input.purpose } : {}), ...(input.leave !== undefined ? { leave: input.leave } : {}), ...(input.plays !== undefined ? { plays: input.plays.id } : {}) };
-    const standing = { key: input.key, ...(input.plays !== undefined ? { name: input.plays.name } : {}), first: input.stretch.first, ...(input.stretch.since !== undefined ? { since: input.stretch.since } : {}), ...(input.stretch.sinceAt !== undefined ? { sinceAt: input.stretch.sinceAt } : {}), window: input.window, ...(input.held !== undefined ? { held: input.held } : {}), ...(input.fixed !== undefined ? { fixed: input.fixed } : {}), ...(input.channel !== undefined ? { channel: input.channel } : {}), ...(input.warmBetween !== undefined ? { warmBetween: input.warmBetween } : {}) };
+    const standing = { key: input.key, ...(input.plays !== undefined ? { name: input.plays.name } : {}), first: input.stretch.first, ...(input.stretch.since !== undefined ? { since: input.stretch.since } : {}), ...(input.stretch.sinceAt !== undefined ? { sinceAt: input.stretch.sinceAt } : {}), window: input.window, ...(input.held !== undefined ? { held: input.held } : {}), ...(input.rules !== undefined ? { rules: input.rules } : {}), ...(input.fixed !== undefined ? { fixed: input.fixed } : {}), ...(input.channel !== undefined ? { channel: input.channel } : {}), ...(input.warmBetween !== undefined ? { warmBetween: input.warmBetween } : {}) };
     const made = await this.#make(call, { session: input.session, id: input.handle, operation: "stretch", loop: input.loop, ...(input.parent !== undefined ? { parent: input.parent } : {}), ...(input.purpose !== undefined ? { purpose: input.purpose } : {}), standing }, await this.#load());
     if (!("runner" in made)) return made;
     this.#stretches.set(made.ref.id, { key: input.key, ...(input.woke !== undefined ? { woke: input.woke } : {}) });
@@ -1511,7 +1593,7 @@ export class Team implements TeamWork {
     }
     d.gauge?.(made.ref, made.limits);
     d.session?.(made.ref, "standing", input.parent);
-    return { ref: made.ref, runner: made.runner, given: made.given, missing: made.missing, sent: made.sent, handed: made.handed?.text ?? "", items: made.handed?.items ?? {}, ...(input.warmBetween !== undefined ? { warmAfter: true } : {}) };
+    return { ref: made.ref, runner: made.runner, given: made.given, missing: made.missing, sent: made.sent, handed: made.handed?.text ?? "", items: made.handed?.items ?? {}, ...(made.input !== undefined ? { input: made.input } : {}), ...(input.warmBetween !== undefined ? { warmAfter: true } : {}) };
   }
 
   /**
@@ -1872,9 +1954,24 @@ export class Team implements TeamWork {
       member.messages -= 1;
       return said("");
     }
-    const work = this.#begin(member, { message: joined([member.before?.() ?? "", again.text, call.message]) }, { parent, sent: again.sent, ...(member.for !== undefined ? { for: member.for } : {}) }, signal, free);
+    const text = joined([member.before?.() ?? "", again.text, call.message]);
+    const work = this.#begin(member, await this.#continuing(member, text, again.atHand), { parent, sent: again.sent, ...(member.for !== undefined ? { for: member.for } : {}) }, signal, free);
     if (call.consent !== undefined) await this.#consent(member.ref, call.consent, ctx);
     return this.#end(member, work, signal, again.reports, loaded, { agent: ctx.agent, callId: ctx.callId });
+  }
+
+  /**
+   * The message that continues a member: where it is given items at hand, a message of its own whose
+   * items are things of its window, each its at-hand line, each taking the place of the copy before
+   * it; else the text, as a message for it.
+   */
+  async #continuing(member: Member, text: string, atHand: readonly HandedText[] | undefined): Promise<WorkInput> {
+    const window = this.#d.windows?.of(member.ref);
+    if (window === undefined || atHand === undefined || atHand.length === 0 || member.runner.asking) return { message: text };
+    const message = madeAs({ role: "user", content: [{ type: "text", text: text.trimEnd() }], timestamp: this.#d.trace.clock.now() } as AgentMessage, "brief");
+    const homes: PlacedHome[] = [];
+    window.place(homes, givenThings(message, atHand, homes, "brief").map((thing) => ({ ...thing, replaces: true as const })));
+    return { messages: [await window.lay(message)] };
   }
 
   /**
@@ -1903,19 +2000,30 @@ export class Team implements TeamWork {
     }
     if (names.length === 0) return { text: "", sent: [], reports };
     const slice = d.slice?.bind(d);
+    const slices = d.slices?.bind(d);
     const asked: Wanted[] = names.map((ref) => ({ ref, from: member.again.has(ref) ? ("again" as const) : ("definition" as const) }));
     const moment: AttachMoment = { task: member.task, message: call.message, ...(member.for !== undefined ? { purpose: member.for } : {}) };
-    const given = await attach({ env: d.env, scope: d.trace.scope, lines: own.lines, most: d.perCall(), moment, ...(slice !== undefined ? { slice } : {}), ...this.#draft(), ...this.#sharedText() }, member.ref, asked);
-    const before = member.again;
-    const handed = given.blocks.filter((block) => before.get(block.name) !== block.text).map((block) => ({ name: block.name, text: block.text, had: before.get(block.name) !== undefined }));
+    // What it is given at hand stays at hand: a member that holds a window is given it as its line, saying whether it changed.
+    const holds = member.holds === true;
+    const given = await attach({ env: d.env, scope: d.trace.scope, lines: own.lines, most: d.perCall(), moment, ...(slice !== undefined ? { slice } : {}), ...(holds && slices !== undefined ? { slices } : {}), ...(holds ? { atHand: true as const } : {}), ...this.#draft(), ...this.#sharedText() }, member.ref, asked);
+    // Each text by the name it was found under: each slice of a kind given at hand by its own, so one unchanged is not given again.
+    const before = member.texts ?? new Map([...member.again].flatMap(([name, text]) => (text !== undefined ? [[name, text] as const] : [])));
+    // One given at hand waits while it is asking: the answer to its question is the message, which holds no thing of its window.
+    const asking = member.runner.asking;
+    const handed = given.blocks.filter((block) => before.get(block.name) !== block.text && !(asking && block.atHand === true)).map((block) => ({ block, name: block.name, text: block.text, had: before.has(block.name) }));
     // What it holds from now on: each name of its list, with its text as last given.
-    member.again = new Map(names.map((name) => [name, given.blocks.find((block) => block.name === name)?.text ?? before.get(name)]));
+    member.again = new Map(names.map((name) => [name, given.blocks.find((block) => block.name === name)?.text ?? member.again.get(name)]));
+    member.texts = new Map([...before, ...handed.map(({ name, text }) => [name, text] as const)]);
     if (handed.length === 0) return { text: "", sent: [], reports };
     member.found.push(...handed.map(({ name, text }) => ({ name, text })));
-    const sent = sentOf(handed, asked, d.terms(member.ref.definition).charsPerToken);
+    const items = handed.map(({ block, had }) => handedText(block, undefined, had));
+    const ratio = d.terms(member.ref.definition).charsPerToken;
+    const laidText = await this.#laidTexts(items, ratio);
+    const sent = sentOf(items.map((item) => ({ name: item.name, text: laidText.get(item.name) ?? item.text })), asked, ratio);
     // Without the given part, what it is given goes as it is, one after another.
-    const text = own.given?.render({ again: true, attachments: handed.map(({ name, text: body, had }) => ({ name, text: body, ...(had ? { changed: true } : { new: true }) })) }).text ?? joined(handed.map((block) => block.text));
-    return { text, sent, reports };
+    const text = own.given?.render({ again: true, attachments: handed.map(({ name, text: body, had }) => ({ name: marksOff(name), text: body, ...(had ? { changed: true } : { new: true }) })) }).text ?? joined(handed.map((block) => block.text));
+    const atHand = items.filter((item) => item.atHand !== undefined);
+    return { text, sent, reports, ...(atHand.length > 0 ? { atHand } : {}) };
   }
 
   /**

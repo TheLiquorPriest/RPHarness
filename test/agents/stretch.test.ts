@@ -4,6 +4,7 @@
 // stretch alone, keeps its own pieces of its own definition as instances, and puts its question to
 // whoever woke it, into the window it was woken in where it was. The sessions and windows are fakes.
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { Agent } from "@earendil-works/pi-agent-core";
 import type { AgentRef } from "../../src/contract";
 import { userMessage } from "../../src/harness/prompt";
@@ -135,6 +136,18 @@ describe("a standing session's stretch", () => {
     expect(told[0]?.refs.map((ref) => ref.ref)).toEqual(["world:background", "world:scene"]);
     expect(told[1]?.refs.map((ref) => ref.ref)).toEqual(["world:scene"]);
     expect(told[1]?.moment.stretch).toEqual({ key: "character:c-12", first: false, since: "t0", sinceAt: 5 });
+  });
+
+  test("an item a record of a build before this one holds under its name as written, with the same text, is held: it is not handed again; with another text, it is", async () => {
+    const { stretch } = await staged({ "char-model": [] });
+    const hash = createHash("sha256").update(VIEWS["world:scene"]).digest("hex");
+    const later = { stretch: { first: false, since: "t0", sinceAt: 5 } };
+    const held = await stretch({ ...later, held: { "world:scene": hash } });
+    expect(held.handed).toBe("");
+    expect(held.items).toEqual({});
+    const changed = await stretch({ ...later, held: { "world:scene": "0".repeat(64) } });
+    expect(changed.handed).toContain(VIEWS["world:scene"]);
+    expect(changed.items).toEqual({ "given:world:scene": hash });
   });
 
   test("its ask_author is said to whoever woke it and waits, or into the window it was woken in; its own pieces stay instances", async () => {

@@ -19,7 +19,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ThinkingContent } from "@earendil-works/pi-ai";
 import { attach, fieldsOf, laneOf, Team, type TeamDeps, type TeamWork } from "../agents";
 import type { DelegateCall } from "../agents/tools";
-import type { Wanted } from "../agents/attachments";
+import { headed, type KindSlice, marksOff, type Wanted } from "../agents/attachments";
 import type { AgentRef, Effort, Environment, HaltCause, JsonObject, JsonValue, KeptMessage, LimitHit, LoreEntry, ModelsApi, Places, Release, ReleaseForm, ReplyError, ReplySink, ResumeOptions, ResumeRefusal, RuleFiring, RuleThen, RunOutcome, SentItem, ToolCtx, TurnMore, TurnOutcome, TurnRequest, Usage, Writer } from "../contract";
 import { CACHE, type CacheDeps, cacheFiles, GUIDES_KEY, hostCached, keepCached, loreKey, PROMPT_MAP_KEY, readCached, standing } from "../sessions/cache";
 import { createFacts, loadGuidance, type PartFields } from "../files";
@@ -52,7 +52,7 @@ import { type WorkflowEvent, WorkflowRuns } from "../tools/base/workflow";
 import { workflowsChangedText } from "./opening";
 import type { JobsWork } from "../jobs/tool";
 import type { External } from "../external";
-import { frontTexts, noticeLines, noticeWords, type PromptView, promptSlice, promptTurn, promptViews, type Reading, type SceneMap, type TurnPrompt, type ViewWrites, writeViews } from "../prompt";
+import { frontTexts, noticeLines, noticeWords, type PromptView, promptSlice, promptSlices, promptTurn, promptViews, type Reading, type SceneMap, type TurnPrompt, type ViewWrites, writeViews } from "../prompt";
 import { AgentRuns } from "./agent-run";
 import { Judges } from "./judge";
 import { agentJson, hookSettings, Hooks, scopeJson } from "../external/hooks";
@@ -64,7 +64,7 @@ import { type PointedFile, placed, sentMessages } from "./requests";
 import { keepMemory, keptOpening, memoryAt, type Opening, type Sessions, unsaid } from "./sessions";
 import { agentLimits, callTerms, DEFAULT_SETTINGS, interruptFor, readSettings, type Settings } from "./settings";
 import type { UsageBook } from "./usage";
-import { briefPlaced, leadPlaced, type LoreText, type Placed, windowed, Windows } from "./window";
+import { briefPlaced, type HandedText, leadPlaced, type LoreText, type Placed, windowed, Windows } from "./window";
 import type { HeldSeat, Seats } from "../durable/seats";
 import { SeatHeld } from "../durable/sqlite";
 import type { Seat } from "../durable/seat";
@@ -777,6 +777,8 @@ export class Turn {
     for (const [name, text] of texts) this.#doing.set(name, text.doing);
     // A `prompt:` name, given by `delegate` or a definition's `given:`, the lead's or a sub-agent's, read as the prompt tool reads it: `prompt:kind(lore)` as the lead keeps the lore.
     const slice = promptSlice(async () => this.#prompt, guidance, this.#reading());
+    // Each slice of a kind by itself, for `at-hand:prompt:kind(<kind>)`.
+    const slices = promptSlices(async () => this.#prompt, guidance, this.#reading());
     // The turn's `task` batches, kept on its session's seat as each ends, or with no seat in the turn's folder: a run that goes on with one that ended unfinished is given those it kept.
     if (this.#seat !== undefined) this.#batches = await turnBatches(this.#seat.seat, scope.turn, this.#resuming !== undefined, env.log);
     else if (places.turn !== undefined) this.#batches = await folderBatches(env.files, scope, places.turn, env.log, this.#resuming !== undefined);
@@ -821,6 +823,7 @@ export class Turn {
       atRunEnd: (agent, parent) => hooks.atRunEnd(scope, { agent, ...(parent !== undefined ? { parent } : {}) }),
       hooks,
       slice,
+      slices,
       draft: (name) => this.#draftText(name),
       numbers: session.handles,
       end: (agent) => this.#agentRuns().end(agent),
@@ -980,10 +983,12 @@ export class Turn {
     // Every other name the lead is given, found as a sub-agent's is, and each file pinned for it, read
     // whole now, at each run's start (R-174): after the briefing, outside the cached front.
     const wanted: Wanted[] = [...opening.given.filter((ref) => !ref.startsWith("prompt:*") && ref !== "session:carry" && ref !== "briefing").map((ref) => ({ ref, from: "definition" as const })), ...(await pinsOf(guidance, req.lead, env.log))];
-    let givenFound: readonly NamedText[] = [];
+    let givenFound: readonly HandedText[] = [];
     let givenMessage: AgentMessage | undefined;
     if (wanted.length > 0) {
-      const given = await this.#given(guidance, this.#lead, wanted, slice);
+      // Given at hand where the lead holds `window`; a slice of the prompt it holds already is that thing, and is not laid again.
+      const atHand = opening.tools.includes("window") ? { slices, holds: (thing: string) => promptAt.size > 0 && (this.#prompt?.slices.some((one) => `prompt:${one.marker}` === thing) ?? false) } : undefined;
+      const given = await this.#given(guidance, this.#lead, wanted, slice, atHand);
       if (given.text !== "") {
         givenMessage = placed(systemMessage(given.text, at), wanted.map((item) => item.ref).join(", "));
         messages.push(givenMessage);
@@ -1035,6 +1040,11 @@ export class Turn {
     });
     // The parts of a draft read back from the turn's folder go by `reply:<part>` again, each naming the thing of the lead's work that held it whole.
     for (const part of this.#draft?.parts() ?? []) if (part.held !== undefined) this.#nameIn(this.#lead.id, part.name, part.held.thing, part.held.edits);
+    // What it is given at hand is a line in its given part from the first.
+    if (givenMessage !== undefined) {
+      const laid = await leadWindow.lay(givenMessage);
+      if (laid !== givenMessage) messages.splice(messages.indexOf(givenMessage), 1, laid);
+    }
     if (req.letGo !== undefined && req.letGo.length > 0) messages.splice(0, messages.length, ...(await leadWindow.start(req.letGo, messages)));
     // Compaction at the point before each of the lead's requests (§11): the session's earlier turns
     // first, then the run's own older calls. It is asked here first, before the first call, for the
@@ -1317,14 +1327,22 @@ export class Turn {
    * the given part, with each name nobody could give. Without the part, what was found goes as it is,
    * one after another. With it, the names of what was handed, and each item found, as found.
    */
-  async #given(guidance: Guidance, reader: AgentRef, wanted: readonly Wanted[], slice: (ref: string, reader: AgentRef) => Promise<string | undefined>): Promise<{ text: string; handed: string[]; found: NamedText[] }> {
+  async #given(
+    guidance: Guidance,
+    reader: AgentRef,
+    wanted: readonly Wanted[],
+    slice: (ref: string, reader: AgentRef) => Promise<string | undefined>,
+    atHand?: { slices: (kind: string, reader: AgentRef) => Promise<KindSlice[]>; holds(thing: string): boolean },
+  ): Promise<{ text: string; handed: string[]; found: HandedText[] }> {
     const [layout, delegation] = await Promise.all([guidance.part(GIVEN_PART), guidance.part(DELEGATION_PART)]);
-    const given = await attach({ env: this.#env, scope: this.scope, lines: lines(delegation), most: this.#settings.perCall, moment: { task: "" }, slice, ...this.#sharedText() }, reader, wanted);
+    const given = await attach({ env: this.#env, scope: this.scope, lines: lines(delegation), most: this.#settings.perCall, moment: { task: "" }, slice, ...(atHand !== undefined ? { slices: atHand.slices, atHand: true as const } : {}), ...this.#sharedText() }, reader, wanted);
+    // A slice of a kind given at hand that the reader's window holds already is that thing: nothing is laid twice.
+    given.blocks = given.blocks.filter((block) => block.thing === undefined || atHand?.holds(block.thing) !== true);
     const handed = given.blocks.map((block) => block.name);
-    const found = given.blocks.map((block) => ({ name: block.name, text: block.text }));
+    const found = given.blocks.map((block): HandedText => ({ name: block.name, text: block.text, ...(block.thing !== undefined ? { thing: block.thing } : {}), ...(block.title !== undefined ? { title: block.title } : {}), ...(block.slice !== undefined ? { slice: block.slice } : {}), ...(block.atHand === true ? { atHand: {} } : {}) }));
     const part = template(layout);
     if (part === undefined) return { text: joined(given.blocks.map((block) => block.text)), handed, found };
-    return { text: joined([part.render({ ...(given.blocks.length > 0 ? { attachments: found } : {}), ...(given.missing.length > 0 ? { missing: given.missing } : {}) }).text]), handed, found };
+    return { text: joined([part.render({ ...(given.blocks.length > 0 ? { attachments: headed(found) } : {}), ...(given.missing.length > 0 ? { missing: given.missing } : {}) }).text]), handed, found };
   }
 
   /** The connection a definition names: `default` (or none) is the default connection; any other name is a connection's name or id. The effort is the one the settings and its header give an agent of it. */
@@ -2337,7 +2355,7 @@ export class Turn {
     const found = fresh.map(({ name, text }) => ({ name, text }));
     const part = template(layout);
     // Without the given part, what is handed goes as it is, one after another.
-    const text = fresh.length === 0 ? "" : (part?.render({ attachments: fresh.map(({ name, text: body, had }) => ({ name, text: body, ...(had ? { changed: true } : {}) })) }).text ?? joined(found.map((item) => item.text)));
+    const text = fresh.length === 0 ? "" : (part?.render({ attachments: fresh.map(({ name, text: body, had }) => ({ name: marksOff(name), text: body, ...(had ? { changed: true } : {}) })) }).text ?? joined(found.map((item) => item.text)));
     const reports = given.missing.flatMap((name) => said?.line("missing", { ...fieldsOf(ref), ref: name }) ?? []);
     return { text: joined([text]), found, sent: sentOf(found, wanted, this.#settings.tokens.charsPerToken), reports };
   }

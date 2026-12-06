@@ -2,9 +2,10 @@
 // through the model layer on Anthropic's API: while the lead works on after a part, the writer's last
 // request is read once more, for one token, before the cache's short lifetime lapses, so that its
 // next part still reads the cache; the read is traced as the writer's, operation `warm`. A writer that
-// stands is read the same way between its `write_reply` calls. Nothing is
-// read once the reply is released, nor once the turn is stopped, nor with `calls.cacheWarm` off.
-// Every text is invented.
+// stands is read the same way between its `write_reply` calls. Nothing is read once the reply is
+// released, nor once the turn is stopped, nor with `calls.cacheWarm` off; a live writer that stands,
+// its reply released in the middle of its stretch, has its session ended once the stretch has
+// settled. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import { anthropicStream, anthropicTurn, eventStream, scriptedFetch, type Sent } from "../model/support";
 import { request, type Stage, stage, USER } from "./support";
@@ -173,4 +174,41 @@ test("a turn stopped between the writer's parts reads it no more", async () => {
   s.clock.advance(2 * SHORT);
   await s.clock.idle();
   expect(served.sent.filter((one) => isWarm(one) && isScribe(one))).toEqual([]);
+});
+
+test("a live writer that stands, its reply released in the middle of its stretch, is read no more, and its session ends once the stretch has settled", async () => {
+  const standing = SCRIBE.replace("tools: []\n", "standing: true\ntools: []\n");
+  // The lead asks the live reply, then ends its turn; the writer answers whatever it is asked.
+  const { fetch, sent } = scriptedFetch((one) => {
+    if (isWarm(one)) return eventStream(anthropicStream(anthropicTurn({ text: "A", usage: { input: 3, output: 1, cacheRead: 900 } })));
+    if (isScribe(one)) return text("Wren reaches the quay.");
+    const answered = JSON.stringify((bodyOf(one)["messages"] as unknown[]).at(-1)).includes('"tool_result"');
+    return answered ? text("Done.") : tool("toolu_1", "write_reply", { brief: "Fixture brief: Wren reaches the quay.", live: true });
+  });
+  const s = (open = await stage({ files: { ".agents/chief.md": CHIEF, ".agents/scribe.md": standing }, fetch, answers: [] }));
+  const saved = await s.harness.models.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, KEY);
+  await s.harness.models.setDefault(USER, saved.id);
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome).toMatchObject({ status: "released", form: "narrator-live", reply: "Wren reaches the quay." });
+  s.clock.advance(2 * SHORT);
+  await s.clock.idle();
+  expect(sent.filter((one) => isWarm(one) && isScribe(one))).toEqual([]);
+  await s.close();
+
+  // The same turn on the scripted model, which hears each session the harness ends: the stretch's, once, after it ended.
+  const ended: { session: string; records: number }[] = [];
+  const said = (await (open = await stage({
+    files: { ".agents/chief.md": CHIEF, ".agents/scribe.md": standing },
+    answers: [{ pieces: [{ call: "write_reply", args: { brief: "Fixture brief: Wren reaches the quay.", live: true }, id: "w1" }] }, { pieces: [{ text: "Wren reaches the quay." }] }, { pieces: [{ text: "Done." }] }],
+    ended: (session) => ended.push({ session, records: open?.trace.records.length ?? 0 }),
+  })).turn(request("t1", { lead: "chief" }))).outcome;
+  expect(said).toMatchObject({ status: "released", form: "narrator-live" });
+  const trace = open!.trace.records;
+  const begun = trace.find((record) => record.event.kind === "agent_started" && record.agent?.definition === "scribe");
+  const session = begun?.event.kind === "agent_started" ? begun.event.session : undefined;
+  const settledAt = trace.findIndex((record) => record.event.kind === "agent_ended" && record.agent?.id === begun?.agent?.id);
+  expect(session).toBeDefined();
+  expect(settledAt).toBeGreaterThan(trace.findIndex((record) => record.event.kind === "released"));
+  const of = ended.filter((one) => one.session === session);
+  expect(of.length).toBeGreaterThan(0);
+  expect(of.every((one) => one.records > settledAt)).toBe(true);
 });

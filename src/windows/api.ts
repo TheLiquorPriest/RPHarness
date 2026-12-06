@@ -22,10 +22,10 @@ export interface WindowMember {
 
 export type SaidLine = SharedWindowView["conversation"][number];
 
-/** Why a window refused a change, with its data; the words are the guidance's. */
-export type WindowRefusal = "no_window" | "exists" | "not_member" | "not_writer" | "not_owner" | "owner_stays" | "locked" | "no_part" | "unmatched" | "ambiguous" | "no_reason";
+/** Why a window refused a change, with its data; the words are the guidance's. `no_member`: a member named by a name the host finds nobody for (`who`, with the nearest names it gives, `near`). */
+export type WindowRefusal = "no_window" | "exists" | "not_member" | "not_writer" | "not_owner" | "owner_stays" | "locked" | "no_part" | "unmatched" | "ambiguous" | "no_reason" | "no_member";
 
-export type WindowAnswer = { ok: SharedWindowView } | { refused: WindowRefusal; window: string; part?: string; owner?: string; times?: number };
+export type WindowAnswer = { ok: SharedWindowView } | { refused: WindowRefusal; window: string; part?: string; owner?: string; times?: number; who?: string; near?: string[] };
 
 /** What changed in a window between two of its versions, as one who last looked at `from` is shown it. */
 export interface WindowChange {

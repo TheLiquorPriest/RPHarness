@@ -31,7 +31,7 @@ import type { Api, Model, Provider } from "@earendil-works/pi-ai";
 import { cleanupSessionResources, createAssistantMessageEventStream, getPromptCacheTtlMs, normalizeContext } from "@earendil-works/pi-ai";
 import { registerLazyOAuthFlows } from "@earendil-works/pi-ai/lazy-oauth";
 import { createModels } from "@earendil-works/pi-ai/models";
-import type { ConnectionView, Effort, ModelChoice, ModelLimitsEntry, ModelsApi, ModelsPort, Scope, SignInApi, Switchable, SwitchesPort, UserScope } from "../contract";
+import type { ConnectionView, Effort, JsonValue, ModelChoice, ModelLimitsEntry, ModelsApi, ModelsPort, Scope, SignInApi, Switchable, SwitchesPort, UserScope } from "../contract";
 import type { ModelSettings } from "../harness/settings";
 import { MODELS } from "../harness/settings/models";
 import { promptMessages } from "../harness/prompt";
@@ -70,7 +70,7 @@ export interface ModelLayerDeps {
   id(): string;
   /** A new random UUID: this installation's id for OpenAI's sign-in, made once and kept. */
   uuid(): string;
-  log(text: string): void;
+  log(text: string, fields?: Record<string, JsonValue>): void;
   /** How HTTP goes out: a provider's calls, where pi-ai's client for its API takes it, and a server's list of models. */
   fetch: typeof globalThis.fetch;
   setTimeout(run: () => void, ms: number): unknown;
@@ -217,7 +217,7 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
     const book = new Book({ store: deps.store, scope: { user }, log: deps.log, switchedOn });
     const pi = createModels({ credentials: book.credentials, authContext: NOWHERE });
     for (const provider of [...builtInProviders(), ...(deps.providers ?? [])]) pi.setProvider(provider);
-    const calls: CallDeps = { pi, book, user, fetch: deps.fetch, now: deps.now, id: deps.id, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, settings: deps.settings, texts: deps.texts, refusals: new Refusals(), throttles: new Throttles({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }), warmer: new Warmer({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }) };
+    const calls: CallDeps = { pi, book, user, fetch: deps.fetch, now: deps.now, id: deps.id, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, log: deps.log, settings: deps.settings, texts: deps.texts, refusals: new Refusals(), throttles: new Throttles({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }), warmer: new Warmer({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }) };
     // A sign-in has no chat in view: its settings are the levels every chat shares.
     const signIn = createSignIn({ pi, book, id: deps.id, uuid: deps.uuid, now: deps.now, log: deps.log, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, settings: () => deps.settings({ user }), appName: deps.appName });
     // A model made for another user's agent is none of this desk's: its call goes on no connection of his.

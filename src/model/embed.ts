@@ -3,12 +3,16 @@
 // host calls a model to build its index. pi-ai has no embedding call, so the layer speaks each
 // provider's endpoint itself: OpenAI's shape (OpenAI, Mistral, OpenAI-compatible servers) and
 // Google's batch call; kinds.ts says which provider offers which. Texts go `embedding.batch` to a
-// request, and each request keeps the rules every call keeps: it follows no redirect, the
-// connection's key and headers go only where they were given for (book.ts), it waits no longer than
+// request, each as much of it as `embedding.inputTokens` lets one text be: a longer one is embedded
+// from its start and said in the log, the text itself the caller's, whole, so that one long text no
+// longer fails its batch on every search. Each request keeps the rules every call keeps: it follows
+// no redirect, the connection's key and headers go only where they were given for (book.ts), it waits no longer than
 // the provider wait, one that met no server or a 429 or 5xx is made again as a failed call is (its kind switched on, the wait as the settings say), it
-// holds its connection's throttle, and no secret is in its failure words.
+// holds its connection's throttle, and no secret is in its failure words. A request the provider
+// refuses for its length is not made again as it is: a batch is split in two, a text alone cut to
+// half, each said in the log, until it is taken, so that nothing fails for length.
 
-import type { Embedded } from "../contract";
+import type { Embedded, JsonValue } from "../contract";
 import { MODELS } from "../harness/settings/models";
 import type { Connection } from "./book";
 import { type CallDeps, throttleOf } from "./call";
@@ -20,7 +24,7 @@ import { REDIRECT_REFUSED, REDIRECT_WORDS, durationWords, errorWords, failureWor
 type Wire = NonNullable<ProviderKind["embeddings"]>;
 
 /** One request's end: its vectors (with the tokens its provider counted, where it did), or why none came and, where it may be made again, what was known of it. */
-type Sent = { vectors: number[][]; tokens?: number } | { failed: string; again?: FailureFacts };
+type Sent = { vectors: number[][]; tokens?: number } | { failed: string; again?: FailureFacts; long?: true };
 
 /** The providers that make embeddings, by name, for words that say which to name. */
 const OFFERING = KINDS.filter((k) => k.embeddings !== undefined)
@@ -28,6 +32,24 @@ const OFFERING = KINDS.filter((k) => k.embeddings !== undefined)
   .join(", ");
 
 const STOPPED = "Making the vectors was stopped.";
+/** A provider's words for what it was sent being too long, as OpenAI's, Mistral's, Ollama's and the compatible servers' refusals put it. */
+const TOO_LONG = /too long|too large|too many tokens|must have less than|context length|maximum context|maximum.{0,40}tokens|token limit|exceeds?.{0,40}tokens|input length/i;
+/** The same, narrowed to what a 500 may say: tokens, context or input length, never a bare "too long" or "too large". */
+const TOO_LONG_500 = /context length|maximum context|too many tokens|input is too long|must have less than|input length|maximum.{0,40}tokens|token limit|exceeds?.{0,40}tokens/i;
+
+/** A text as it is sent, and its place among the texts asked for. */
+interface Piece {
+  at: number;
+  text: string;
+}
+
+/** The first half of a text, cut where a character ends; none where it has no half (a character alone). */
+function halved(text: string): string | undefined {
+  let end = Math.floor(text.length / 2);
+  const high = text.charCodeAt(end - 1);
+  if (end > 0 && high >= 0xd800 && high <= 0xdbff) end -= 1;
+  return end > 0 ? text.slice(0, end) : undefined;
+}
 
 function isVector(value: unknown): value is number[] {
   return Array.isArray(value) && value.length > 0 && value.every((n) => typeof n === "number" && Number.isFinite(n));
@@ -107,6 +129,19 @@ export async function embed(deps: CallDeps, texts: readonly string[], signal?: A
   if (set.model === undefined) return failed(`${settingWords(MODELS.embeddingModel)} names no model to make embeddings on the connection "${connection.name}": name one of its provider's embedding models.`);
   const model = set.model;
   if (texts.length === 0) return { status: "embedded", connection: connection.name, model, vectors: [] };
+  // A text longer than one text may be is sent from its start, cut where a character ends; each such text is said once, by its place among those asked for, its opening, its length and what was sent of it.
+  const most = set.inputTokens === undefined ? undefined : Math.max(1, Math.floor(set.inputTokens * settings.charsPerToken));
+  const sent =
+    most === undefined
+      ? texts
+      : texts.map((text, at) => {
+          if (text.length <= most) return text;
+          const high = text.charCodeAt(most - 1);
+          const end = most > 1 && high >= 0xd800 && high <= 0xdbff ? most - 1 : most;
+          const opening = text.slice(0, 60).replace(/\s+/g, " ").trim();
+          deps.log(`A text was cut where it is sent for its vectors on "${connection.name}" (${model}): text ${at + 1} of ${texts.length}, beginning "${opening}", is ${text.length} characters, about ${Math.ceil(text.length / settings.charsPerToken)} tokens, more than the ${set.inputTokens} one text may be; its first ${end} characters were embedded, and the text itself is kept whole. ${settingWords(MODELS.embeddingInputTokens)} says how much of one text is sent.`);
+          return text.slice(0, end);
+        });
   if (signal?.aborted === true) return failed(STOPPED);
 
   const signing = await deps.book.signing(connection);
@@ -140,6 +175,9 @@ export async function embed(deps: CallDeps, texts: readonly string[], signal?: A
       const text = await response.text();
       if (!response.ok) {
         const failed = failureWords(`${response.status}: ${text}`);
+        // Refused for the length of what was sent: a 413 always; a 400 or 422 whose words say so; a 500 only where its words speak of tokens, context or input length (a bare "too long" is what a timeout says). No other status counts: a 429 is a rate, and a 502, 503 or 504 is a gateway. It is not made again as it is, but made smaller (`take`).
+        const status = response.status;
+        if (status === 413 || ((status === 400 || status === 422) && TOO_LONG.test(text)) || (status === 500 && TOO_LONG_500.test(text))) return { failed, long: true };
         if (response.status !== 429 && (response.status < 500 || response.status > 599)) return { failed };
         const asked = askedWait(response.headers, deps.now());
         return { failed, again: { status: response.status, ...(asked !== undefined ? { asked } : {}) } };
@@ -163,32 +201,66 @@ export async function embed(deps: CallDeps, texts: readonly string[], signal?: A
     }
   };
 
-  const vectors: number[][] = [];
   const terms = retryTermsOf(settings);
   const forever = new AbortController().signal;
-  for (let from = 0; from < texts.length; from += set.batch) {
-    const batch = texts.slice(from, from + set.batch);
-    // Its connection's throttle: a place among its calls at once and room in its minute, the texts' tokens estimated as every call's are.
-    const estimate = Math.ceil(batch.reduce((n, t) => n + t.length, 0) / settings.charsPerToken);
+  const sizeOf = (batch: readonly Piece[]): Record<string, JsonValue> => ({ texts: batch.length, characters: batch.reduce((n, p) => n + p.text.length, 0) });
+
+  /** One request for `batch`, in its connection's throttle, made again as a failed one is: its vectors, the words that end the call, or the words of a refusal for length. */
+  const ask = async (batch: readonly Piece[]): Promise<{ vectors: number[][] } | { ended: Embedded } | { long: string }> => {
+    // A place among its calls at once and room in its minute, the texts' tokens estimated as every call's are.
+    const estimate = Math.ceil(batch.reduce((n, p) => n + p.text.length, 0) / settings.charsPerToken);
     const taken = await deps.throttles.take(connection.id, throttleOf(settings, connection), estimate, signal ?? forever, () => () => {});
-    if (taken === undefined) return failed(STOPPED);
-    if ("tooBig" in taken) return failed(`These texts come to about ${taken.tooBig.value} tokens, more than the ${taken.tooBig.max} a minute the connection "${connection.name}" takes, so they were not sent. ${settingWords(MODELS.tokensPerMinute)} says how many it takes, ${settingWords(MODELS.embeddingBatch)} how many texts go at once.`);
+    if (taken === undefined) return { ended: await failed(STOPPED) };
+    if ("tooBig" in taken) return { ended: await failed(`These texts come to about ${taken.tooBig.value} tokens, more than the ${taken.tooBig.max} a minute the connection "${connection.name}" takes, so they were not sent. ${settingWords(MODELS.tokensPerMinute)} says how many it takes, ${settingWords(MODELS.embeddingBatch)} how many texts go at once.`) };
     let spent: number | undefined;
     try {
       for (let tried = 0; ; tried += 1) {
-        const sent = await once(batch);
+        const sent = await once(batch.map((p) => p.text));
         if ("vectors" in sent) {
           spent = sent.tokens;
-          vectors.push(...sent.vectors);
-          break;
+          return { vectors: sent.vectors };
         }
+        if (sent.long === true) return { long: sent.failed };
         const failure = sent.again !== undefined ? failureOf(sent.failed, sent.again) : undefined;
-        if (failure === undefined || !retried(terms, failure, tried, retriesOf(terms, failure, connection.retries))) return failed(`The connection "${connection.name}" made no embeddings: ${sent.failed}`);
-        if (!(await pause(deps, retryWait(terms, tried, failure.asked), signal))) return failed(STOPPED);
+        if (failure === undefined || !retried(terms, failure, tried, retriesOf(terms, failure, connection.retries))) return { ended: await failed(`The connection "${connection.name}" made no embeddings: ${sent.failed}`) };
+        if (!(await pause(deps, retryWait(terms, tried, failure.asked), signal))) return { ended: await failed(STOPPED) };
       }
     } finally {
       taken.hold.settle(spent);
     }
+  };
+
+  /**
+   * The vectors of `batch`, in its order. A batch the provider refuses for its length is split in two,
+   * each half sent in turn: the refusal does not say which text is at fault, and may be for the whole
+   * batch's size, so no text that was taken is cut. A text refused alone is cut to half from its start
+   * and sent again, until it is taken; one of a single character, refused still, is no refusal for length.
+   */
+  const take = async (batch: readonly Piece[]): Promise<{ vectors: number[][] } | { ended: Embedded }> => {
+    const answer = await ask(batch);
+    if (!("long" in answer)) return answer;
+    if (batch.length > 1) {
+      const middle = Math.ceil(batch.length / 2);
+      const halves = [batch.slice(0, middle), batch.slice(middle)];
+      deps.log("A batch of texts was split in two for the embedding model, which refused it for its length.", { connection: connection.name, model, from: batch[0]!.at + 1, to: batch[batch.length - 1]!.at + 1, of: texts.length, before: sizeOf(batch), after: halves.map(sizeOf) });
+      const first = await take(halves[0]!);
+      if ("ended" in first) return first;
+      const second = await take(halves[1]!);
+      if ("ended" in second) return second;
+      return { vectors: [...first.vectors, ...second.vectors] };
+    }
+    const only = batch[0]!;
+    const kept = halved(only.text);
+    if (kept === undefined) return { ended: await failed(`The connection "${connection.name}" made no embeddings: ${answer.long}`) };
+    deps.log("A text was cut to half for the embedding model, which refused it for its length.", { connection: connection.name, model, place: only.at + 1, of: texts.length, beginning: only.text.slice(0, 60).replace(/\s+/g, " ").trim(), before: { characters: only.text.length }, after: { characters: kept.length } });
+    return take([{ at: only.at, text: kept }]);
+  };
+
+  const vectors: number[][] = [];
+  for (let from = 0; from < texts.length; from += set.batch) {
+    const taken = await take(sent.slice(from, from + set.batch).map((text, i) => ({ at: from + i, text })));
+    if ("ended" in taken) return taken.ended;
+    vectors.push(...taken.vectors);
   }
   return { status: "embedded", connection: connection.name, model, vectors };
 }

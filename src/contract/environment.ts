@@ -102,4 +102,10 @@ export interface NamesPort {
    * it, no call that names `plays` reaches a standing session: it starts a one-off agent.
    */
   played?(scope: Scope, plays: string, definition?: string): Promise<{ id: string; name: string } | undefined>;
+  /**
+   * The names the host holds for `definition` that are nearest to `name`, a name `played` found
+   * nobody for, nearest first. Asked only then; its names go into the answer to whoever named
+   * nobody. Without it, that answer carries no names.
+   */
+  near?(scope: Scope, definition: string, name: string): Promise<string[]>;
 }

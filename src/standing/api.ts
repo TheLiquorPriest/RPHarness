@@ -264,10 +264,20 @@ export interface Heard {
   at: number;
 }
 
+/**
+ * What a session's name comes to (`StandingApi.resolve`): the session's key, and whom it plays where
+ * it plays one; nobody the host knows, with the names nearest it the host gives (`NamesPort.near`);
+ * none where the definition does not stand, the host gives no `durable` port, or a name is given and
+ * the host gives no `NamesPort.played`.
+ */
+export type Resolved = { key: SessionKey; plays?: { id: string; name: string } } | { nobody: true; near?: string[] } | undefined;
+
 /** The standing sessions of a process (`Standing`). */
 export interface StandingApi {
   /** The key a call reaches: where `definition` stands, the host gives `durable`, and `plays` (where named) is named by `NamesPort.played(scope, plays, definition)`; none where the key is the caller's own, or any of these is missing. */
   route(scope: Scope, definition: string, plays: string | undefined, caller: AgentRef): Promise<{ key: SessionKey; plays?: { id: string; name: string } } | undefined>;
+  /** What `definition` playing `plays` names, as `route` finds it, the caller's own included; nobody, with the nearest names, where the host finds none. */
+  resolve(scope: Scope, definition: string, plays: string | undefined): Promise<Resolved>;
   say(say: Say): Promise<SayAnswer>;
   /** Words said to `who`, or into the windows given it is the owner or a writer of, not yet heard. */
   listen(listen: { scope: Scope; who: Speaker; cause?: CauseHandle; from?: SessionKey[]; until?: SessionKey[]; windows?: string[]; signal: AbortSignal }): Promise<Heard[]>;

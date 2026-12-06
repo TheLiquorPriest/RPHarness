@@ -395,3 +395,43 @@ test("on a clock that does not move, stretches whose inputs share one time keep 
   const fourth = s.model.requests[13]!;
   expect([times(fourth, NOTES), times(fourth, SCENE_ONE), times(fourth, SCENE_TWO)]).toEqual([1, 0, 1]);
 });
+
+test("what was let go stays listed at its true size and comes back whole when the window's words change between stretches: a stretch of work, a call's result and a handed item", async () => {
+  const EAST = `Fixture east ledger: ${"the east door is kept by night and by day. ".repeat(30)}`.trim();
+  const WEST = `Fixture west ledger: ${"the west door is kept by lamp and by bell. ".repeat(30)}`.trim();
+  const NORTH = `Fixture north ledger: ${"the north door is kept by rope and by chain. ".repeat(30)}`.trim();
+  const LEDGER = `Fixture ledger: ${"the north gate is barred at dusk. ".repeat(40)}`.trim();
+  const NAME = `given:file:${LEDGER_PATH}`;
+  const WARDEN = `---\nname: warden\ndescription: Fixture warden.\nmodel: default\nstanding: true\ntools: [window, file_read]\ngiven: ["file:${LEDGER_PATH}"]\n---\nFixture warden: keep the door.\n`;
+  const THINGS = ["work:r-1..r-2", "call:r-3", NAME];
+  const { s, play } = await wardenStage(WARDEN, { [`${PLACE}east.md`]: `${EAST}\n`, [`${PLACE}west.md`]: `${WEST}\n`, [`${PLACE}north.md`]: `${NORTH}\n`, [`${PLACE}ledger.md`]: `${LEDGER}\n` }, [
+    { pieces: [{ call: "say", args: { to: "@warden", text: "Fixture words 1.", wait: true }, id: "s-1" }] },
+    { pieces: [{ call: "file_read", args: { path: "persistent-workspace/east.md" }, id: "r-1" }] },
+    { pieces: [{ call: "file_read", args: { path: "persistent-workspace/west.md" }, id: "r-2" }] },
+    { pieces: [{ call: "file_read", args: { path: "persistent-workspace/north.md" }, id: "r-3" }] },
+    { pieces: [{ call: "window", args: { let_go: THINGS.map((name) => ({ name })) }, id: "w-1" }] },
+    { pieces: [{ call: "window", args: {}, id: "w-2" }] },
+    { pieces: [{ text: "Fixture warden 1." }] },
+    { pieces: [{ text: "<reply>Fixture reply 1.</reply>" }] },
+    { pieces: [{ call: "say", args: { to: "@warden", text: "Fixture words 2.", wait: true }, id: "s-2" }] },
+    { pieces: [{ call: "window", args: {}, id: "w-3" }] },
+    { pieces: [{ call: "window", args: { bring_back: THINGS }, id: "w-4" }] },
+    { pieces: [{ text: "Fixture warden 2." }] },
+    { pieces: [{ text: "<reply>Fixture reply 2.</reply>" }] },
+  ]);
+  await play("t1", null);
+  const sizes = (list: string) => THINGS.map((name) => new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}: .*?, (\\d+) tokens, age \\d+, let go\\.$`, "m").exec(list)?.[1]);
+  const before = sizes(resultText(s.model.requests[6]!, "w-2") ?? "");
+  expect(before.every((size) => size !== undefined)).toBe(true);
+  // An update changes the words of the line in a thing's place.
+  const words = join(s.dir, "files", "defaults", ".prompts", "window.md");
+  await Bun.write(words, (await Bun.file(words).text()).replace("line: [Let go: {{name}}", "line: [Set aside: {{name}}"));
+  expect(await Bun.file(words).text()).toContain("line: [Set aside: {{name}}");
+  await s.restart(true);
+  await play("t2", "t1");
+  // The first request goes on from the lines as they stood; the list names each at its size; each comes back whole.
+  expect(times(s.model.requests[9]!, "[Let go: ")).toBe(3);
+  expect(sizes(resultText(s.model.requests[10]!, "w-3") ?? "")).toEqual(before);
+  const back = s.model.requests[11]!;
+  expect([EAST, WEST, NORTH, LEDGER].map((text) => times(back, text))).toEqual([1, 1, 1, 1]);
+});

@@ -1164,6 +1164,8 @@ export class Turn {
       // His run-end hooks, once a stretch, at the moment its work would end.
       atRunEnd: () => hooks.atRunEnd(scope, { agent: this.#lead }),
       operation: "lead",
+      // Its session is read again at the next turn, whether or not it holds a tool.
+      readAgain: true,
       reader: (ctx, question, sources) => team.reader(question, sources, ctx),
       cache: () => ({ inPlay: this.#inPlay, ...(this.#front.length > 0 ? { front: this.#front } : {}) }),
       // Its requests by part: the prompt by the kinds of its slices, the briefing by the host's blocks, each item given by name; a message its window changed by what it still holds.

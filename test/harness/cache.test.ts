@@ -4,7 +4,7 @@
 // front by; and whether the chat is in play, which is when this turn began within the cache's long
 // lifetime of the turn before it. A session's first turn shares nothing and is not in play; a
 // sub-agent is told whether the chat is in play and no front. An agent that holds no tool is told it
-// makes one call, unless it is the turn's writer. Everything here is invented.
+// makes one call, unless it is the turn's lead or its writer. Everything here is invented.
 import { afterEach, expect, test } from "bun:test";
 import type { PromptMessage } from "../../src/contract";
 import { PROMPT, request, type Stage, stage } from "./support";
@@ -97,4 +97,15 @@ test("a sub-agent that holds no tool is told it makes one call; one that holds a
   expect(of("Fixture aide: look into what you are asked.")).toEqual([undefined]);
   expect(of("Fixture scribe: you write the reply.")).toEqual([undefined]);
   expect(of("Fixture chief: you run the turn.")).toEqual([undefined, undefined, undefined, undefined]);
+});
+
+test("a lead that holds no tool is not told it makes one call: its session is read again at the next turn", async () => {
+  const bare = "---\nname: lead\ndescription: Fixture lead.\nmodel: default\ntools: []\ngiven: [prompt:*, briefing]\n---\nFixture lead: you run the turn.\n";
+  const s = (open = await stage({ files: { ".agents/lead.md": bare }, answers: [REPLY, REPLY], cacheLong: HOUR }));
+  expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
+  expect((await s.turn(request("t2", { lead: "lead", parent: "t1" }))).outcome.status).toBe("released");
+  expect(s.model.requests.map((made) => made.tools.length)).toEqual([0, 0]);
+  expect(s.model.requests[0]?.options.cache).toEqual({ inPlay: false });
+  expect(s.model.requests[1]?.options.cache?.inPlay).toBe(true);
+  expect(s.model.requests[1]?.options.cache?.oneCall).toBeUndefined();
 });

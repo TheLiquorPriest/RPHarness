@@ -187,8 +187,8 @@ export interface RunnerOptions {
    */
   cache?(): Pick<CacheShape, "inPlay" | "front"> | undefined;
   /**
-   * Its conversation is read again after its work ends (the turn's writer, a standing session's
-   * stretch), whether or not it holds a tool: its requests ask of the cache what the settings say.
+   * Its conversation is read again after its work ends (the turn's lead, the turn's writer, a standing
+   * session's stretch), whether or not it holds a tool: its requests ask of the cache what the settings say.
    * Absent: an agent that holds no tool makes one call (`CacheShape.oneCall`).
    */
   readAgain?: boolean;

@@ -124,7 +124,14 @@ Names `given:`, `purposes:` and `opening:` take: `prompt:<name>` (`prompt:*` the
 `reply:*` (a part of the turn's reply draft, and the whole draft, as they stand), and `window:<name>` and
 `window:<name>/<part>` (a shared window, or one part of it, as the agent handed it may read it:
 [Shared windows](#shared-windows)). Any name written `first:<name>` is that name, handed only where
-the agent is no standing session's or it is the session's first stretch. Any other name is a view the
+the agent is no standing session's or it is the session's first stretch. Any name written
+`at-hand:<name>` is that name given at hand: found as any other, never laid whole. It stands in the
+agent's window as one line (`.prompts/window.md`, `at_hand`: its name, its size, its title where it has
+one, and the `window` call that brings it whole), and the agent brings it whole with `bring_back` when
+its work needs it and lets it go again. `at-hand:prompt:kind(style)` gives each slice of that kind as
+a thing of its own, `prompt:<marker>`, with the line the prompt's map keeps for it as its title. The
+two marks may stand together, `first:at-hand:<name>`. An agent whose definition does not hold
+`window` is handed an at-hand item whole, since it could not bring it. Any other name is a view the
 host offers. `prompt:kind(lore)`, handed to an agent of a turn, holds the entries
 the lead keeps whole in its window and, for each it let go, its line (`.prompts/prompt-map.md`,
 `entry_line`: its size, the `lore_read` call that reads it whole, and the lead's note where it wrote
@@ -325,7 +332,11 @@ speaker that waited on it; and words that wait for it begin the next. Each stret
 as for every run of an agent. What a stretch is handed is part of its work: laid in its input, before
 what was said to it, so the stretches after it on its line hold it where it was handed. An item the
 session's work on the line holds already with the same text is not handed again; one whose text
-changed is handed as it stands now. Nothing comes before the session's work but its opening.
+changed is handed as it stands now, and the one before it leaves the session's requests, one line in
+its place (`.prompts/window.md`, `replaced`), so the session holds each item once. Each item is a
+thing of the session's window, `given:<name>`, which its agent lets go and brings back as any other
+([The window](#the-window)). The dedup is by item: a definition that wants one view handed again
+only when that view changed lists it as an item of its own. Nothing comes before the session's work but its opening.
 A view a host gives for a stretch is told the moment
 (`AttachMoment.stretch`: the key, whether it is the first, and the turn and time of the stretch its
 work goes on from), so it can give what is new since. The agents a stretch starts count their depth

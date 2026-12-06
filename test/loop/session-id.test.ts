@@ -48,7 +48,8 @@ describe("the session's id on every request", () => {
     r = rig({ script: () => openAIAnswer("At the quay.") });
     const saved = await r.layer.api.save(scope.user, { name: "OpenAI", provider: "openai", auth: "key", model: "gpt-4.1" }, "sk-proj-0123456789abcdef");
     const agent = await r.layer.agentModel({ user: scope.user, connectionId: saved.id, model: null, effort: "off" });
-    const runner = new AgentRunner({ agent: author, trace: new RunTrace(new TraceRecorder(), scope, "run-1", r.clock), model: agent.model, streamFn: agent.streamFn, connection: "OpenAI", session: "scene-7", texts, terms });
+    // It holds a tool: an agent that holds none makes one call and asks no cache, so its request names no session to the cache.
+    const runner = new AgentRunner({ agent: author, trace: new RunTrace(new TraceRecorder(), scope, "run-1", r.clock), model: agent.model, streamFn: agent.streamFn, connection: "OpenAI", session: "scene-7", texts, terms, tools: [LOOKUP] });
 
     // The layer's HTTP is a scripted fetch, which answers at once: nothing waits on the clock.
     const outcome = await runner.start({ messages: [user("Where is Ilse?")] }).done;

@@ -2278,6 +2278,8 @@ export class Turn {
       ...this.#keeper(ref),
       ...(this.#hooks !== undefined ? { atRunEnd: () => this.#hooks?.atRunEnd(this.scope, { agent: ref, parent: this.#parents.get(ref.id) ?? parent }) ?? Promise.resolve(undefined) } : {}),
       operation: "writer",
+      // Its conversation is read again at its next part, whether or not it holds a tool.
+      readAgain: true,
       reader: async (ctx, question, sources) => (await this.#team?.reader(question, sources, ctx)) ?? { content: [] },
       describe: window !== undefined ? windowed(window, parts) : parts,
       ...(window !== undefined ? { point: window.point() } : {}),

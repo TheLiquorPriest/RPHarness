@@ -1070,6 +1070,8 @@ export class Team implements TeamWork {
       ...(prefill !== undefined ? { prefill } : {}),
       ...(settings !== undefined ? { settings: () => settings } : {}),
       ...(stand?.channel !== undefined ? { channel: stand.channel } : {}),
+      // A stretch's conversation is its session's, read again at its next stretch, whether or not it holds a tool.
+      ...(stand !== undefined ? { readAgain: true } : {}),
       tools,
       // A tool it does not hold, but reaches through `tool_use`, is answered so when it calls it by name.
       reachable: reachableName(tools, definition.outOfReach, (name) => d.hold([name]).tools[0]),

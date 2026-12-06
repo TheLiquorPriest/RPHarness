@@ -36,6 +36,7 @@ import type { ToolResultMessage } from "@earendil-works/pi-ai";
 import type { AgentRef, AttachMoment, BodyFields, ConsentGrant, Effort, Environment, JsonValue, LimitHit, Log, ModelLimits, Scope, SentItem, ToolCtx } from "../contract";
 import { givenFor, loadGuidance, purposeFields } from "../files";
 import type { AgentDefinition, DefinitionLimits, Fields, Guidance, LinesPart, PromptPart, RuleRun, SkillChoices, TemplatePart } from "../files/api";
+import { listOnce } from "../files/template";
 import { assistantMessage, promptMessages, systemMessage, userMessage } from "../harness/prompt";
 import { type NamedText, partsOf, sentOf } from "../harness/parts";
 import { placed } from "../harness/requests";
@@ -1537,11 +1538,13 @@ export class Team implements TeamWork {
     }
     // A one-off helper speaks only into the windows it is a member of.
     if (this.#members.has(ctx.agent.id)) return answer(words("said_helper", { to: call.to }), true);
-    const reached = await this.#reach(target.session.definition, target.session.words, ctx.agent);
-    const key = reached?.key ?? target.session.written;
+    const resolved = await standing.resolve(scope, target.session.definition, target.session.words);
+    // A name the host finds nobody for reaches no session, and none is made for it.
+    if (resolved !== undefined && "nobody" in resolved) return answer(words("said_off", { to: call.to, no_session: true, ...(resolved.near !== undefined ? { near: listOnce(resolved.near) } : {}) }), true);
+    const key = resolved?.key ?? target.session.written;
     if (key === ctx.agent.key) return answer(words("said_self", { to: addressOf(key) }), true);
-    if (!speaksTo(speaks, [addressOf(key), call.to])) return refused(call.to);
-    const to: Reached = { key, ...(reached?.plays !== undefined ? { plays: reached.plays } : {}) };
+    if (!(await this.#speaks(speaks, call.to, key, scope, standing))) return refused(call.to);
+    const to: Reached = { key, ...(resolved?.plays !== undefined ? { plays: resolved.plays } : {}) };
     const { answer: back, reports } = await this.#tell(to, await this.#sessionRef(to), { text: call.text, attach: call.attach, wait, wake: call.wake !== false, urgent, ...purpose }, ctx, scope, standing, loaded);
     return this.#sayAnswer(back, addressOf(key), reports, loaded);
   }
@@ -1560,26 +1563,36 @@ export class Team implements TeamWork {
     const scope = this.#chat();
     const standing = d.standing;
     if (scope === undefined || standing === undefined) return answer(words("listen_none"));
+    // Each name of a session is resolved as `say`'s is; one the host finds nobody for is answered with a line of its own, and listened for by none.
+    const nobody: { who: string; near?: string[] }[] = [];
     const sessions = async (names: readonly string[]): Promise<SessionKey[]> =>
       (
         await Promise.all(
           names.map(async (name) => {
             const target = targetOf(name);
             if (!("session" in target)) return [];
-            return [(await this.#reach(target.session.definition, target.session.words, ctx.agent))?.key ?? target.session.written];
+            const resolved = await standing.resolve(scope, target.session.definition, target.session.words);
+            if (resolved !== undefined && "nobody" in resolved) {
+              nobody.push({ who: name, ...(resolved.near !== undefined ? { near: resolved.near } : {}) });
+              return [];
+            }
+            return [resolved?.key ?? target.session.written];
           }),
         )
       ).flat();
     const [from, until] = await Promise.all([sessions(call.from), sessions(call.until)]);
+    const unfound = nobody.map((one) => words("listen_nobody", { who: one.who, ...(one.near !== undefined ? { near: listOnce(one.near) } : {}) }) ?? "").filter((line) => line !== "");
     const named = call.from.filter((name) => !name.startsWith("@"));
+    // Every name `from` gave found nobody: there is nobody to listen for, and listening would take words from anyone.
+    if (call.from.length > 0 && from.length === 0 && named.length === 0) return answer(joined(unfound), true);
     // Words said into a window reach its owner and its writers alone: a reader is delivered nothing.
     const shared = d.sharedWindows;
     const windows = shared === undefined ? [] : call.from.length === 0 ? await shared.writes(ctx.agent) : named.filter((name) => ["owner", "writer"].includes(shared.role(ctx.agent, name) ?? ""));
     const first = !this.#members.has(ctx.agent.id) && !this.#stretches.has(ctx.agent.id);
     const cause = first ? d.cause?.() : undefined;
     const heard: Heard[] = await this.#waited(ctx, "listen", standing.listen({ scope, who: this.#speaker(ctx.agent), ...(cause !== undefined ? { cause } : {}), ...(from.length > 0 ? { from } : {}), ...(until.length > 0 ? { until } : {}), ...(windows.length > 0 ? { windows } : {}), signal: ctx.signal }));
-    if (heard.length === 0) return answer(words("listen_none"));
-    const text = joined(heard.map((one) => words("heard", { ...speakerFields(one.from), text: one.text, ...(one.window !== undefined ? { window: one.window } : {}), ...(one.urgent ? { urgent: true } : {}) }) ?? one.text));
+    if (heard.length === 0) return answer(joined([...unfound, words("listen_none") ?? ""].filter((line) => line !== "")));
+    const text = joined([...unfound, ...heard.map((one) => words("heard", { ...speakerFields(one.from), text: one.text, ...(one.window !== undefined ? { window: one.window } : {}), ...(one.urgent ? { urgent: true } : {}) }) ?? one.text)]);
     return said(text, { details: { heard: heard.map((one) => one.item) } });
   }
 
@@ -1628,6 +1641,19 @@ export class Team implements TeamWork {
     if (d.standing === undefined || scope === undefined) return undefined;
     const as = caller.key === undefined && d.key !== undefined && this.#members.has(caller.id) ? { ...caller, key: d.key } : caller;
     return d.standing.route(scope, definition, plays, as);
+  }
+
+  /** Whether `speaks:` lets the caller speak to the session `key`, written `to`: a pattern that matches either, or one written with a name (`@character:Wren`) the host resolves to that same session. */
+  async #speaks(patterns: readonly string[] | undefined, to: string, key: SessionKey, scope: Scope, standing: StandingApi): Promise<boolean> {
+    if (speaksTo(patterns, [addressOf(key), to])) return true;
+    for (const pattern of patterns ?? []) {
+      if (pattern.includes("*")) continue;
+      const target = targetOf(pattern);
+      if (!("session" in target) || target.session.words === undefined) continue;
+      const resolved = await standing.resolve(scope, target.session.definition, target.session.words);
+      if (resolved !== undefined && "key" in resolved && resolved.key === key) return true;
+    }
+    return false;
   }
 
   /** A session a handle names to `agent_message` or `agent_drop`: `@<key>` or `@<definition>:<words>` as `say` writes it, a session the caller said words to, or the handle of a stretch of one this run. */

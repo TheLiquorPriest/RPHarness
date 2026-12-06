@@ -155,6 +155,7 @@ export async function kitPlay(make: KitFactory, scripts: KitScripts): Promise<Ki
                   },
                 }
               : {}),
+            ...(env.names.near !== undefined ? { near: (scope, definition, name) => env.names!.near!(scope, definition, name) } : {}),
           };
     return {
       ...env,

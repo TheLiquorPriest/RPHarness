@@ -71,7 +71,7 @@ export interface StandingDeps {
   hostWord(scope: Scope, events: readonly TraceEvent[]): void;
   /** The owner's hand on runs and on sessions apart (the live hub's). */
   holds: Holds;
-  /** The model layer told a stretch's session ended, as a sub-agent's is, so no warm read runs between its stretches. */
+  /** The model layer told a stretch's session ended, as a sub-agent's is, so no warm read runs between its stretches; one its maker keeps warm after it (`MadeStretch.warmAfter`) is that maker's to end. */
   ended?(user: string, session: string): void;
 }
 
@@ -852,7 +852,7 @@ export class Standing implements StandingApi {
       const tokens = made.runner.windowSize().tokens;
       await record.end(stretch.id, status, { usage, words, ...(failure !== undefined ? { error: failure } : {}), window: { tokens, of: made.runner.modelWindow() ?? null } });
       ended = status;
-      this.#d.ended?.(chat.user, record.session);
+      if (made.warmAfter !== true) this.#d.ended?.(chat.user, record.session);
     } catch (error) {
       words = errorText(error);
       this.#d.log.error("A standing session's stretch failed.", { user: chat.user, chat: chat.chat, key: session.key, stretch: stretch.id, error: words });

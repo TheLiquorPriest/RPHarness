@@ -2,8 +2,9 @@
 // definition a lead's `writer:` names stands, `write_reply` is words said to that session with
 // `wait`, and its stretch is laid the turn's prompt as sent, with the preset's sampling and prefilled
 // start, before its work at each request, kept in neither its conversation nor its record. So the
-// second turn's stretch goes on from what the first wrote and holds none of the first turn's prompt.
-// A writer that does not stand is made anew each turn, as before. Every text is invented.
+// second turn's stretch goes on from what the first wrote and holds none of the first turn's prompt;
+// holding no tool, it is not one call. A writer that does not stand is made anew each turn, as
+// before. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import type { Message } from "@earendil-works/pi-ai";
 import type { PromptMessage } from "../../src/contract";
@@ -70,6 +71,8 @@ test("two turns written by the standing narrator: the second stretch goes on fro
   expect(texts(two!.messages).join("\n")).not.toContain("Fixture turn one: I climb to the lamp room.");
   expect(work.indexOf("Fixture brief one")).toBeLessThan(work.indexOf("Fixture brief two: the boat is gone."));
   expect(two!.messages.at(-1)?.role).toBe("user");
+  // Its session's stretches are read again: holding no tool does not make either one call.
+  expect([one, two].map((made) => made!.options.cache?.oneCall)).toEqual([undefined, undefined]);
 
   // One session, `narrator`, whose two stretches ran under the turns that caused them; each part kept in its turn's draft by that stretch's agent.
   const began = s.trace.of("stretch_began");

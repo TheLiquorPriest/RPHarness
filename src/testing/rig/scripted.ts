@@ -81,8 +81,8 @@ export interface RecordedOptions {
   sessionId?: string;
   cacheRetention?: CacheRetention;
   toolChoice?: ToolChoice;
-  /** What the agent's run said of the request for the provider's cache (`LayerOptions.cache`): whether the chat is in play, and the texts a mark at the shared front goes by. */
-  cache?: Pick<CacheShape, "inPlay" | "front">;
+  /** What the agent's run said of the request for the provider's cache (`LayerOptions.cache`): whether the chat is in play, the texts a mark at the shared front goes by, and whether the agent makes one call. */
+  cache?: Pick<CacheShape, "inPlay" | "front" | "oneCall">;
 }
 
 /** A piece the rig pushed: what kind, its text (a call's arguments as JSON), and when, by the rig's clock and by `performance.now()`. */
@@ -168,7 +168,7 @@ function recordedOptions(options: (SimpleStreamOptions & LayerOptions) | undefin
     ...(sessionId !== undefined ? { sessionId } : {}),
     ...(cacheRetention !== undefined ? { cacheRetention } : {}),
     ...(toolChoice !== undefined ? { toolChoice } : {}),
-    ...(cache !== undefined && (cache.inPlay !== undefined || cache.front !== undefined) ? { cache: { ...(cache.inPlay !== undefined ? { inPlay: cache.inPlay } : {}), ...(cache.front !== undefined ? { front: [...cache.front] } : {}) } } : {}),
+    ...(cache !== undefined && (cache.inPlay !== undefined || cache.front !== undefined || cache.oneCall !== undefined) ? { cache: { ...(cache.inPlay !== undefined ? { inPlay: cache.inPlay } : {}), ...(cache.front !== undefined ? { front: [...cache.front] } : {}), ...(cache.oneCall !== undefined ? { oneCall: cache.oneCall } : {}) } } : {}),
   };
 }
 

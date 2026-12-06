@@ -3,8 +3,9 @@
 // previous turn sent, made as pi-ai made its own; under `auto` the long lifetime of every mark but
 // the request's last while the chat is in play, and the short one of all of them otherwise; never
 // more than the four marks the API takes; a setting for a connection and for a definition over
-// `calls.cacheRetention`; and with one lifetime asked and the front's mark switched off, the
-// request as it always was. Every text is invented.
+// `calls.cacheRetention`; an agent that makes one call asks none unless its definition's own setting
+// names a lifetime; and with one lifetime asked and the front's mark switched off, the request as it
+// always was. Every text is invented.
 
 import { afterEach, describe, expect, test } from "bun:test";
 import type { AssistantMessage, Message, SimpleStreamOptions, Tool } from "@earendil-works/pi-ai";
@@ -134,6 +135,20 @@ describe("whose setting holds", () => {
     await r?.done();
     const own = await bodyFor({ front: [EARLIER] }, "calls:\n  cacheRetention: short\nconnections:\n  Claude:\n    cacheRetention: long\n", "none");
     expect(JSON.stringify(own)).not.toContain("cache_control");
+  });
+
+  test("an agent that makes one call asks no cache, whatever its connection and `calls.cacheRetention` say, unless its definition's own setting names a lifetime", async () => {
+    const settings = "calls:\n  cacheRetention: long\nconnections:\n  Claude:\n    cacheRetention: long\n";
+    const oneCall = await bodyFor({ front: [EARLIER], inPlay: true, oneCall: true }, settings);
+    expect(JSON.stringify(oneCall)).not.toContain("cache_control");
+    await r?.done();
+    const own = await bodyFor({ front: [EARLIER], inPlay: true, oneCall: true }, settings, "short");
+    const marks = marksOf(own);
+    expect(marks.length).toBeGreaterThan(0);
+    expect(marks.every((mark) => mark.ttl === null)).toBe(true);
+    await r?.done();
+    // Not one call: the settings hold, as before.
+    expect(marksOf(await bodyFor({ front: [EARLIER], inPlay: true }, settings)).map((mark) => mark.ttl)).toEqual(["1h", "1h", "1h", "1h"]);
   });
 });
 

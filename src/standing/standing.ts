@@ -296,16 +296,17 @@ export class Standing implements StandingApi {
   /**
    * The key words go to: one at work, met as it is written, or already resolved; a name of whom a
    * session plays, the key of whom the host finds for it; one the host finds nobody for, itself where
-   * its record is already kept, else none, so that no session is made for it.
+   * its record is already kept, else nobody, with the names nearest it the host gives, so that no
+   * session is made for it.
    */
-  async #keyOf(chat: ChatState, scope: Scope, key: SessionKey): Promise<SessionKey | undefined> {
-    if (chat.leads.has(key) || chat.helpers.has(key) || chat.sessions.has(key) || chat.named.has(key)) return key;
+  async #keyOf(chat: ChatState, scope: Scope, key: SessionKey): Promise<{ key: SessionKey } | { nobody: true; near?: string[] }> {
+    if (chat.leads.has(key) || chat.helpers.has(key) || chat.sessions.has(key) || chat.named.has(key)) return { key };
     const { definition, plays } = splitKey(key);
-    if (plays === undefined) return key;
+    if (plays === undefined) return { key };
     const resolved = await this.#resolved(scope, definition, plays);
-    if (resolved === undefined) return key;
-    if ("key" in resolved) return resolved.key;
-    return (await this.#d.records?.exists(scope, key)) === true ? key : undefined;
+    if (resolved === undefined) return { key };
+    if ("key" in resolved) return { key: resolved.key };
+    return (await this.#d.records?.exists(scope, key)) === true ? { key } : resolved;
   }
 
   /** A shared window's member as written, as the window keeps it: `@<definition>:<name>` of a definition that stands, as the key of whom the host finds for it, or nobody, with the nearest names it gives; anything else as written. */
@@ -338,11 +339,16 @@ export class Standing implements StandingApi {
     if ("helper" in say.from && !chat.helpers.has(fromId)) chat.helpers.set(fromId, []);
     const cause = this.#causeOf(chat, say);
     const turn = say.scope.turn ?? (await this.#d.head(chat.user, chat.chat)).turn ?? BEFORE_ANY;
-    const to = typeof say.to === "string" ? await this.#keyOf(chat, say.scope, say.to) : say.to;
-    if (to === undefined) return { kind: "off", why: "no-session" };
+    let to = say.to;
+    if (typeof to === "string") {
+      const found = await this.#keyOf(chat, say.scope, to);
+      if ("nobody" in found) return { kind: "off", why: "no-session" };
+      to = found.key;
+    }
     const waiter = say.wait ? this.#waiter(chat, fromId, typeof to === "string" ? to : to.window, typeof to === "string" ? undefined : to.window) : undefined;
     const words: Words = { scope: say.scope, from: say.from, text: say.text, attached: say.attached, wake: say.wake, urgent: say.urgent, turn, ...(say.purpose !== undefined ? { purpose: say.purpose } : {}), ...(say.leave !== undefined ? { leave: say.leave } : {}), ...(cause !== undefined ? { cause } : {}), ...(waiter !== undefined ? { waiter } : {}) };
     let given: { id: string; became: "at-work" | "inbox" | "woken" } | undefined;
+    let nobody: { who: SessionKey; near?: string[] }[] = [];
     if (typeof to === "string") {
       given = await this.#deliver(chat, to, words);
       if (given === undefined) {
@@ -350,14 +356,28 @@ export class Standing implements StandingApi {
         return { kind: "off", why: "no-session" };
       }
     } else {
-      given = await this.#intoWindow(chat, to.window, to.hear, words, say.wait);
+      const into = await this.#intoWindow(chat, to.window, to.hear, words, say.wait);
+      nobody = into.nobody;
+      // Every name found nobody: the answer is that alone, and nobody is waited on.
+      if (into.reached === 0 && nobody.length > 0) {
+        if (waiter !== undefined) chat.waiters.delete(waiter);
+        return { kind: "off", why: "no-session", nobody };
+      }
+      given = into;
     }
-    if (waiter === undefined) return { kind: "given", item: given.id, became: given.became };
-    return await this.#waitOn(chat, say.from, waiter, say.signal);
+    const unfound = nobody.length > 0 ? { nobody } : {};
+    if (waiter === undefined) return { kind: "given", item: given.id, became: given.became, ...unfound };
+    return { ...(await this.#waitOn(chat, say.from, waiter, say.signal)), ...unfound };
   }
 
-  /** Words into a window: a line of it for those who listen to it, and to each session of `hear` but the speaker; a wait on another member's words there ends on these where they ask back, or where that wait woke nobody. */
-  async #intoWindow(chat: ChatState, window: string, hear: readonly SessionKey[], words: Words, wait: boolean): Promise<{ id: string; became: "at-work" | "inbox" | "woken" }> {
+  /**
+   * Words into a window: a line of it for those who listen to it, and to each session of `hear` but the
+   * speaker; a wait on another member's words there ends on these where they ask back, or where that
+   * wait woke nobody. Each name is looked up first, and every member found is put on the wait at once,
+   * before any is given the words, so that no member's stretch ends the wait before the others are on
+   * it. A name that finds nobody is given nothing, and comes back with the names nearest it.
+   */
+  async #intoWindow(chat: ChatState, window: string, hear: readonly SessionKey[], words: Words, wait: boolean): Promise<{ id: string; became: "at-work" | "inbox" | "woken"; reached: number; nobody: { who: SessionKey; near?: string[] }[] }> {
     const fromId = speakerId(words.from);
     const line: WindowLine = { id: this.#d.ids(), from: words.from, text: words.text, turn: words.turn, urgent: words.urgent, at: this.#d.now(), delivered: new Set(), heardBy: new Set([fromId]) };
     let lines = chat.windows.get(window);
@@ -370,21 +390,36 @@ export class Standing implements StandingApi {
       endedFor.add(other.from);
       this.#finish(other, { kind: "asked", by: fromId, words: words.text, window });
     }
+    // A member written by a name goes to the session of whom the host finds for it, once; one it finds nobody for, to none.
+    const members = new Map<SessionKey, "lead" | "helper" | "session" | "stored">();
+    const nobody: { who: SessionKey; near?: string[] }[] = [];
+    for (const named of new Set(hear)) {
+      const found = await this.#keyOf(chat, words.scope, named);
+      if ("nobody" in found) {
+        nobody.push({ who: named, ...(found.near !== undefined ? { near: found.near } : {}) });
+        continue;
+      }
+      if (found.key === fromId || members.has(found.key)) continue;
+      const kind = await this.#target(chat, found.key, words.scope);
+      if (kind === undefined) nobody.push({ who: named });
+      else members.set(found.key, kind);
+    }
+    const waiter = words.waiter !== undefined && words.wake ? words.waiter : undefined;
+    if (waiter !== undefined) for (const [key, kind] of members) if (kind === "session" && !endedFor.has(key)) waiter.members.set(key, undefined);
     let became: "at-work" | "inbox" | "woken" = "inbox";
-    const reached = new Set<SessionKey>();
-    for (const named of hear) {
-      // A member written by a name goes to the session of whom the host finds for it, once; one it finds nobody for, to none.
-      const key = await this.#keyOf(chat, words.scope, named);
-      if (key === undefined || key === fromId || reached.has(key)) continue;
-      reached.add(key);
+    for (const key of members.keys()) {
       const got = await this.#deliver(chat, key, { ...words, window, ...(endedFor.has(key) ? { heard: true } : {}) });
-      if (got === undefined) continue;
+      if (got === undefined) {
+        // Gone between its lookup and its words: it is waited on no more.
+        if (waiter?.members.get(key) === undefined) waiter?.members.delete(key);
+        continue;
+      }
       line.delivered.add(key);
       if (got.became === "woken" || (became === "inbox" && got.became === "at-work")) became = got.became;
-      if (words.waiter !== undefined && words.wake && chat.sessions.has(key) && !endedFor.has(key)) words.waiter.members.set(key, undefined);
     }
+    if (waiter !== undefined && !waiter.done && waiter.members.size > 0 && [...waiter.members.values()].every((one) => one !== undefined)) this.#finish(waiter, { kind: "window", window, answers: [...waiter.members.values()].map((one) => one!) });
     this.#pulse();
-    return { id: line.id, became };
+    return { id: line.id, became, reached: members.size, nobody };
   }
 
   /** A say that waits, registered before its words go anywhere, so no stretch can end before it is known. */
@@ -1202,8 +1237,9 @@ export class Standing implements StandingApi {
     const state = this.#chat(user, chat);
     const head = await this.#d.head(user, chat);
     const scope: Scope = { user, chat, session: head.session, ...(head.turn !== undefined ? { turn: head.turn } : {}) };
-    const key = await this.#keyOf(state, scope, named);
-    if (key === undefined) return false;
+    const found = await this.#keyOf(state, scope, named);
+    if ("nobody" in found) return false;
+    const key = found.key;
     const wake = options.wake ?? true;
     const urgent = options.urgent ?? false;
     const spoke: TraceEvent = { kind: "spoke", to: key, text: words, wait: false, wake, urgent, from: "owner" };

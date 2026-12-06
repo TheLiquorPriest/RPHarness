@@ -77,7 +77,8 @@ type Script = (made: { input: string; key: string; handle: string; steered: stri
 
 type Rig = ReturnType<typeof rig>;
 
-function rig(options: { line?: boolean } = {}) {
+/** `played`: what the host does before it answers a name (a lookup that takes its time); the host finds nobody for any name but Mara, and gives Mara as nearest to Nobody. */
+function rig(options: { line?: boolean; played?: (plays: string) => Promise<void> } = {}) {
   const records = new Map<string, FakeRecord>();
   const events: TraceRecord[] = [];
   const host: TraceEvent[][] = [];
@@ -161,7 +162,13 @@ function rig(options: { line?: boolean } = {}) {
   };
   const standing = new Standing({
     chat: options.line === true ? { line: async (scope, turns) => turns.map((turn) => (turn === "t2" && scope.turn === "t2b" ? null : turn === "t1" ? 0 : turn === scope.turn ? 1 : null)) } : {},
-    names: { played: async (_s, plays) => (plays === "Mara" || plays === "c-12" ? { id: "c-12", name: "Mara" } : undefined) },
+    names: {
+      played: async (_s, plays) => {
+        await options.played?.(plays);
+        return plays === "Mara" || plays === "c-12" ? { id: "c-12", name: "Mara" } : undefined;
+      },
+      near: async (_s, _definition, plays) => (plays === "Nobody" ? ["Mara"] : []),
+    },
     store,
     now: () => 5,
     ids: () => `i${++ids}`,
@@ -294,6 +301,58 @@ describe("a standing session's life", () => {
     const lead = r.standing.lead({ ...r.scope, turn: "t1" }, r.lead, { tell: () => false } as unknown as AgentRunner, cause);
     expect(await words(r, window as never, "round two", { cause, wait: true })).toEqual({ kind: "asked", by: "gm", words: "who goes first?", window: "campfire" });
     lead.end();
+  });
+
+  for (const clock of ["still", "moving"] as const) {
+    test(`a wait into a window holds every member it finds, however long a name takes to find and however soon another answers (a ${clock} clock)`, async () => {
+      const gate = deferred<void>();
+      // The moving clock is real time on purpose: a lookup and a stretch that each wait on timers, the stretch's the shorter.
+      const sleep = (ms: number) => Bun.sleep(ms);
+      const r = rig({ played: async (plays) => (plays !== "Mara" ? undefined : clock === "still" ? gate.promise : sleep(60)) });
+      if (clock === "moving") r.scripts.set("gm", async () => (await sleep(30), "gm answers"));
+      const cause = r.standing.cause(r.causeRun("run1", "t1"));
+      const said = words(r, { window: "campfire", hear: ["gm", "character:Mara", "head"] } as never, "round one", { cause, wait: true });
+      if (clock === "still") {
+        // All that can run while the second member's name is being found runs: a member given the words then would be done by now.
+        await settle();
+        gate.resolve();
+      }
+      const got = await said;
+      expect(got).toMatchObject({ kind: "window", window: "campfire" });
+      expect(got.kind === "window" ? got.answers.map((one) => [one.by, one.words]) : []).toEqual([
+        ["gm", "gm answers"],
+        ["character:c-12", "character:c-12 answers"],
+        ["head", "head answers"],
+      ]);
+    });
+  }
+
+  test("a window's member whose name finds nobody is given nothing and makes no session; the others are given the words and answer, and the speaker is told of it with the nearest names", async () => {
+    const r = rig();
+    const cause = r.standing.cause(r.causeRun("run1", "t1"));
+    const got = await words(r, { window: "campfire", hear: ["gm", "character:Nobody", "head"] } as never, "round one", { cause, wait: true });
+    expect(got).toEqual({
+      kind: "window",
+      window: "campfire",
+      answers: [
+        { by: "gm", stretch: "gm/s1", status: "done", words: "gm answers" },
+        { by: "head", stretch: "head/s1", status: "done", words: "head answers" },
+      ],
+      nobody: [{ who: "character:Nobody", near: ["Mara"] }],
+    });
+    expect(r.inputs.map((input) => input.key)).toEqual(["gm", "head"]);
+    expect([...r.records.keys()]).toEqual(["gm", "head"]);
+    // Words not waited for are told of it too.
+    expect(await words(r, { window: "campfire", hear: ["gm", "character:Nobody"] } as never, "round two", { cause })).toMatchObject({ kind: "given", nobody: [{ who: "character:Nobody", near: ["Mara"] }] });
+  });
+
+  test("words into a window whose every name finds nobody are answered with those names alone, and nobody is waited on", async () => {
+    const r = rig();
+    const cause = r.standing.cause(r.causeRun("run1", "t1"));
+    const got = await words(r, { window: "campfire", hear: ["character:Nobody", "character:Ghost"] } as never, "round one", { cause, wait: true });
+    expect(got).toEqual({ kind: "off", why: "no-session", nobody: [{ who: "character:Nobody", near: ["Mara"] }, { who: "character:Ghost" }] });
+    expect(r.inputs).toEqual([]);
+    expect(r.records.size).toBe(0);
   });
 
   test("listen: with from, with neither while a stretch it woke works, and with until", async () => {

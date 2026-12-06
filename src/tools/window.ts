@@ -11,6 +11,7 @@
 import type { AgentRef, JsonObject, JsonValue } from "../contract";
 import type { Asked, LedgerRow, Window, WindowAsk } from "../loop/window";
 import type { SharedWindows, WindowAnswer, WindowLife, WindowMember } from "../windows/api";
+import { listOnce } from "../files/template";
 import { answer, argumentsOf, fieldsOf, type OwnTool, text, type ToolText, type Words } from "./kit";
 
 /** The tool's name, and its family's. */
@@ -45,7 +46,7 @@ function membersOf(value: JsonValue | undefined): WindowMember[] {
 
 /** A shared window's refusal as its line (`shared_<why>`), with what it names. */
 export function refusedLine(refused: Exclude<WindowAnswer, { ok: unknown }>, words: Words): string | undefined {
-  return words(`shared_${refused.refused}`, { window: refused.window, ...(refused.part !== undefined ? { part: refused.part } : {}), ...(refused.owner !== undefined ? { owner: refused.owner } : {}), ...(refused.times !== undefined ? { times: refused.times } : {}), ...(refused.who !== undefined ? { who: refused.who } : {}), ...(refused.near !== undefined ? { near: refused.near } : {}) });
+  return words(`shared_${refused.refused}`, { window: refused.window, ...(refused.part !== undefined ? { part: refused.part } : {}), ...(refused.owner !== undefined ? { owner: refused.owner } : {}), ...(refused.times !== undefined ? { times: refused.times } : {}), ...(refused.who !== undefined ? { who: refused.who } : {}), ...(refused.near !== undefined ? { near: listOnce(refused.near) } : {}) });
 }
 
 /** The members a change names, each as the window keeps it (`WindowToolDeps.member`); the first that names nobody refuses the whole change. */

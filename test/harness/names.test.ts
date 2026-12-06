@@ -19,8 +19,8 @@ const SPEAKER = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\nt
 const CHARACTER = "---\nname: character\ndescription: Fixture character.\nmodel: default\nstanding: true\ntools: []\n---\nFixture character: you play {{plays}}.\n";
 const GM = "---\nname: gm\ndescription: Fixture GM.\nmodel: default\nstanding: true\ntools: []\n---\nFixture GM: rule on what you are asked.\n";
 
-/** The host's cast: one character, found by its id or its name; anyone else is nobody, and `near` (where given) names the cast. */
-function cast(near: boolean): (env: Environment) => Environment {
+/** The host's cast: one character, found by its id or its name; anyone else is nobody, and `near` (where given) gives the names nearest one, nearest first. */
+function cast(near?: string[]): (env: Environment) => Environment {
   return (env) => ({
     ...env,
     names: {
@@ -28,7 +28,7 @@ function cast(near: boolean): (env: Environment) => Environment {
       async played(_scope, plays) {
         return plays === "c-7" || plays.toLowerCase() === "tamsin reed" ? { id: "c-7", name: "Tamsin Reed" } : undefined;
       },
-      ...(near ? { near: async () => ["Tamsin Reed"] } : {}),
+      ...(near !== undefined ? { near: async () => near } : {}),
     },
   });
 }
@@ -41,7 +41,7 @@ function resultOf(s: Stage, callId: string): string {
 test("say by name, a window's member by name, delegate by name and the owner's words by name all reach the one session keyed by the host's id", async () => {
   const s = (open = await stage({
     files: { ".agents/chief.md": CHIEF, ".agents/character.md": CHARACTER },
-    around: cast(true),
+    around: cast(["Tamsin Reed"]),
     answers: [
       { pieces: [{ call: "say", args: { to: "@character:Tamsin Reed", text: "Fixture words: what do you hear?", wait: true }, id: "s-1" }] },
       { pieces: [{ text: "Gulls." }] },
@@ -67,10 +67,10 @@ test("say by name, a window's member by name, delegate by name and the owner's w
   expect((await s.harness.sessions.standing(USER, CHAT)).map((one) => [one.key, one.waiting.payloads])).toEqual([["character:c-7", 1]]);
 });
 
-test("a name the host finds nobody for makes no session: say, a window's member, listen and the owner's words are each answered with the nearest names", async () => {
+test("a name the host finds nobody for makes no session: say, a window's member, listen and the owner's words are each answered with the nearest names, the list said once", async () => {
   const s = (open = await stage({
     files: { ".agents/chief.md": CHIEF, ".agents/character.md": CHARACTER },
-    around: cast(true),
+    around: cast(["Tamsin Reed", "Tamar Reid", "Tim Redd"]),
     answers: [
       {
         pieces: [
@@ -88,10 +88,10 @@ test("a name the host finds nobody for makes no session: say, a window's member,
   const { outcome } = await s.turn(request("t1", { lead: "chief" }));
 
   expect(outcome).toMatchObject({ status: "released", reply: "Nobody answers." });
-  expect(resultOf(s, "s-1")).toBe("Your words reached nobody: there is no session @character:Tamsin Red to take them; the nearest there are: Tamsin Reed.");
-  expect(resultOf(s, "w-1")).toContain("@character:Tamsin Red names nobody who can be a member of campfire; the nearest there are: Tamsin Reed. Nothing was changed.");
-  expect(resultOf(s, "l-1")).toBe("There is no session @character:Tamsin Red, so nothing is heard from it; the nearest there are: Tamsin Reed.");
-  expect(resultOf(s, "w-3")).toContain("@character:Tamsin Red names nobody who can be a member of hearth; the nearest there are: Tamsin Reed. Nothing was changed.");
+  expect(resultOf(s, "s-1")).toBe("Your words reached nobody: there is no session @character:Tamsin Red to take them; the nearest there are: Tamsin Reed, Tamar Reid, Tim Redd.");
+  expect(resultOf(s, "w-1")).toBe("@character:Tamsin Red names nobody who can be a member of campfire; the nearest there are: Tamsin Reed, Tamar Reid, Tim Redd. Nothing was changed.");
+  expect(resultOf(s, "l-1")).toBe("There is no session @character:Tamsin Red, so nothing is heard from it; the nearest there are: Tamsin Reed, Tamar Reid, Tim Redd.");
+  expect(resultOf(s, "w-3")).toBe("@character:Tamsin Red names nobody who can be a member of hearth; the nearest there are: Tamsin Reed, Tamar Reid, Tim Redd. Nothing was changed.");
   const scope = { user: USER, chat: CHAT, session: "s1", turn: "t1" };
   expect(await s.harness.windows.read(scope, "campfire")).toBeUndefined();
   expect((await s.harness.windows.read(scope, "hearth"))?.members).toEqual({ owner: "@chief", writers: [], readers: [] });
@@ -103,7 +103,7 @@ test("a name the host finds nobody for makes no session: say, a window's member,
 test("a host that gives no nearest names: the answers carry none, and still no session is made", async () => {
   const s = (open = await stage({
     files: { ".agents/chief.md": CHIEF, ".agents/character.md": CHARACTER },
-    around: cast(false),
+    around: cast(),
     answers: [
       {
         pieces: [
@@ -125,7 +125,7 @@ test("a host that gives no nearest names: the answers carry none, and still no s
 test("a speaks: line that names a character by name lets words to that character's session by its id through, and a session of a definition that plays nobody keeps its name as its key", async () => {
   const s = (open = await stage({
     files: { ".agents/chief.md": SPEAKER, ".agents/character.md": CHARACTER, ".agents/gm.md": GM },
-    around: cast(true),
+    around: cast(["Tamsin Reed"]),
     answers: [
       { pieces: [{ call: "say", args: { to: "@character:c-7", text: "Fixture words: the lamp?", wait: true }, id: "s-1" }] },
       { pieces: [{ text: "Lit." }] },

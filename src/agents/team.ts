@@ -36,6 +36,7 @@ import type { ToolResultMessage } from "@earendil-works/pi-ai";
 import type { AgentRef, AttachMoment, BodyFields, ConsentGrant, Effort, Environment, JsonValue, LimitHit, Log, ModelLimits, Scope, SentItem, ToolCtx } from "../contract";
 import { givenFor, loadGuidance, purposeFields } from "../files";
 import type { AgentDefinition, DefinitionLimits, Fields, Guidance, LinesPart, PromptPart, RuleRun, SkillChoices, TemplatePart } from "../files/api";
+import { listOnce } from "../files/template";
 import { assistantMessage, promptMessages, systemMessage, userMessage } from "../harness/prompt";
 import { type NamedText, partsOf, sentOf } from "../harness/parts";
 import { placed } from "../harness/requests";
@@ -1539,7 +1540,7 @@ export class Team implements TeamWork {
     if (this.#members.has(ctx.agent.id)) return answer(words("said_helper", { to: call.to }), true);
     const resolved = await standing.resolve(scope, target.session.definition, target.session.words);
     // A name the host finds nobody for reaches no session, and none is made for it.
-    if (resolved !== undefined && "nobody" in resolved) return answer(words("said_off", { to: call.to, no_session: true, ...(resolved.near !== undefined ? { near: resolved.near } : {}) }), true);
+    if (resolved !== undefined && "nobody" in resolved) return answer(words("said_off", { to: call.to, no_session: true, ...(resolved.near !== undefined ? { near: listOnce(resolved.near) } : {}) }), true);
     const key = resolved?.key ?? target.session.written;
     if (key === ctx.agent.key) return answer(words("said_self", { to: addressOf(key) }), true);
     if (!(await this.#speaks(speaks, call.to, key, scope, standing))) return refused(call.to);
@@ -1580,7 +1581,7 @@ export class Team implements TeamWork {
         )
       ).flat();
     const [from, until] = await Promise.all([sessions(call.from), sessions(call.until)]);
-    const unfound = nobody.map((one) => words("listen_nobody", { who: one.who, ...(one.near !== undefined ? { near: one.near } : {}) }) ?? "").filter((line) => line !== "");
+    const unfound = nobody.map((one) => words("listen_nobody", { who: one.who, ...(one.near !== undefined ? { near: listOnce(one.near) } : {}) }) ?? "").filter((line) => line !== "");
     const named = call.from.filter((name) => !name.startsWith("@"));
     // Every name `from` gave found nobody: there is nobody to listen for, and listening would take words from anyone.
     if (call.from.length > 0 && from.length === 0 && named.length === 0) return answer(joined(unfound), true);

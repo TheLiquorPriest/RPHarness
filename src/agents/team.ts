@@ -1054,6 +1054,9 @@ export class Team implements TeamWork {
     // After them, the texts a tool hands a reader as they are.
     const sources = (call.sources ?? []).map(({ name, text }) => ({ name, text }));
     const attachments: HandedText[] = [...blocks, ...sources];
+    // Each as it is laid, which is what it is measured by: one given at hand, its line.
+    const laidText = await this.#laidTexts(blocks, d.terms(definition.name).charsPerToken);
+    const asLaid = attachments.map((item) => ({ name: item.name, text: laidText.get(item.name) ?? item.text }));
     // What its requests' parts find in them by name: what it is handed now, and what it is given again as it is continued.
     const found: NamedText[] = [...attachments];
     // A job the user started has nobody above its agent: its brief has a frame of its own. Without the frame, what every piece is told, the brief and what it is given go as they are, one after another.
@@ -1143,11 +1146,11 @@ export class Team implements TeamWork {
     const window = model.limits.contextWindow?.tokens;
     if (window !== undefined && window > 0) {
       const ratio = options.terms.charsPerToken;
-      const size = tokensOf(instructions, ratio) + tokensOf(inBrief ? messageText(briefLaid as Message) : joined([brief]), ratio) + tokensOf(JSON.stringify(tools.map(({ name, description, parameters }) => ({ name, description, parameters }))), ratio);
+      const size = tokensOf(instructions, ratio) + tokensOf(inBrief ? messageText(briefLaid as Message) : joined([call.shared ?? "", call.brief, ...asLaid.map((item) => item.text)]), ratio) + tokensOf(JSON.stringify(tools.map(({ name, description, parameters }) => ({ name, description, parameters }))), ratio);
       const room = window - (compaction?.reserveTokens ?? 0);
       if (size > room) {
         d.env.log.info("A sub-agent was not started: what it starts with would not fit its model.", { agent: ref.id, size, room });
-        return { ...answer(loaded.words("too_large", { agent: definition.name, size, room, attachments: attachments.map((block) => ({ name: block.name, tokens: tokensOf(block.text, ratio) })) }), true), details: { tooLarge: { start: size, room } } };
+        return { ...answer(loaded.words("too_large", { agent: definition.name, size, room, attachments: asLaid.map((block) => ({ name: block.name, tokens: tokensOf(block.text, ratio) })) }), true), details: { tooLarge: { start: size, room } } };
       }
     }
     // What it asks of its window first at the point before each request, then compaction where it asks nothing.
@@ -1179,6 +1182,24 @@ export class Team implements TeamWork {
       return await agentWindow.lay(message);
     };
     return { ref, runner, given: [...promptSent.map((item) => item.name), ...attachments.map((block) => block.name)], missing: given.missing, reports, sent: [...openedSent, ...promptSent, ...sentOf(attachments, chosen, options.terms.charsPerToken)], found, limits: model.limits, again, session, model: model.model, ...(limits?.messages !== undefined ? { most: limits.messages } : {}), ...(anchor !== undefined ? { anchor } : {}), ...handed, ...(stand !== undefined ? { input } : {}) };
+  }
+
+  /**
+   * Each item as it would be laid, by its name as written, where that is not its text: one given at
+   * hand, its at-hand line (`.prompts/window.md`), as the window lays it. What a start is measured
+   * by, and what its record and its preview say of each item's size.
+   */
+  async #laidTexts(items: readonly HandedText[], ratio: number): Promise<Map<string, string>> {
+    const laid = new Map<string, string>();
+    const windows = this.#d.windows;
+    if (windows === undefined || !items.some((item) => item.atHand !== undefined)) return laid;
+    const words = (await windows.words()).window;
+    for (const item of items) {
+      if (item.atHand === undefined) continue;
+      const line = words.line("at_hand", { name: item.thing ?? `given:${marksOff(item.name)}`, tokens: tokensOf(item.text.trim(), ratio), ...(item.slice !== undefined ? { slice: item.slice } : {}), ...(item.title !== undefined ? { title: item.title } : {}), [item.thing !== undefined ? "prompt" : "given"]: true, ...(item.atHand.changed === true ? { changed: true } : {}) });
+      if (line !== undefined) laid.set(item.name, line);
+    }
+    return laid;
   }
 
   /** An agent's fields as it and its caller are told them: whom it plays by the name a stretch of the run that plays the same was told (`name`, a stretch's own), never by the host's id its ref keeps. */

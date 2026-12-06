@@ -295,3 +295,14 @@ test("a shared window named at hand that nobody can give is said to be no shared
   expect((await s.harness.answer(req, new WatchedSink(s.clock), new AbortController().signal)).status).toBe("released");
   expect(resultText(s.model.requests[2]!, "d-1")).toContain("clerk-1 was not given at-hand:window:harbour: there is no shared window of that name");
 });
+
+test("a standing session given a large item at hand is started, measured by the line that is laid", async () => {
+  const BIG = `Fixture archive: ${"the tide came in and went out again. ".repeat(9000)}`;
+  const WARDEN = '---\nname: warden\ndescription: Fixture warden.\nmodel: default\nstanding: true\ntools: [window]\ngiven: ["at-hand:file:persistent-workspace/archive.md"]\n---\nFixture warden: keep the door.\n';
+  const { s, play } = await wardenStage(WARDEN, { [`${PLACE}archive.md`]: BIG }, turnOf("1"));
+  await play("t1", null);
+  const warden = s.model.requests[1]!;
+  expect(times(warden, "At hand: given:file:persistent-workspace/archive.md")).toBe(1);
+  expect(times(warden, "the tide came in and went out again.")).toBe(0);
+  expect(resultText(s.model.requests[2]!, "s-1")).toContain("Fixture warden 1.");
+});

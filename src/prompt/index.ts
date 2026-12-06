@@ -8,6 +8,6 @@ export { type HeldPrompt, type PromptTurnInput, PromptMemory, promptTurn, type S
 export { findName, type Item, type Reading, SLICE_KINDS } from "./names";
 export { type PromptFacts, type PromptSources, type Slice, type SliceFrom, TurnPrompt } from "./prompt";
 export { frontTexts, locatedOf, noticesOf, type PromptRecord, recordOf } from "./shape";
-export { PROMPT_TOOLS, promptMapWrite, promptSlice, promptTool, type PromptToolsDeps } from "./tools";
+export { PROMPT_TOOLS, promptMapWrite, promptSlice, promptSlices, promptTool, type PromptToolsDeps } from "./tools";
 export { type PromptView, promptViews, type ViewWrites, writeViews } from "./views";
 export { laid, noticeLines, NOTICES_PART, noticeWords, PROMPT_PART, promptWords } from "./words";

@@ -33,7 +33,7 @@ import type { Holds } from "../jobs/hold";
 import { emptyUsage } from "../loop/budget";
 import { PlaceLine } from "../loop/line";
 import type { AgentRunner, Work } from "../loop/runner";
-import type { CauseHandle, CauseIds, CauseRun, Heard, InboxItem, LineOf, Say, SayAnswer, SessionKey, SessionRecord, SessionRecords, Speaker, StandingApi, StretchRecord, StretchStatus } from "./api";
+import type { CauseHandle, CauseIds, CauseRun, Heard, InboxItem, LineOf, Resolved, Say, SayAnswer, SessionKey, SessionRecord, SessionRecords, Speaker, StandingApi, StretchRecord, StretchStatus } from "./api";
 import { joined } from "../agents/attachments";
 import { entryOf, heardEntry, INBOX_PART, inboxText, speakerId } from "./inbox";
 import { lines } from "../harness/means";
@@ -48,8 +48,8 @@ export interface OwnerRun extends CauseRun {
 export interface StandingDeps {
   /** The chat port: the line a stretch follows (`line`), the chat a branch was made from (`source`). */
   chat: Pick<ChatPort, "line" | "source">;
-  /** What a call's `plays` names (`played`); without it, no call that names one reaches a standing session. */
-  names?: Pick<NamesPort, "played">;
+  /** What a call's `plays` names (`played`), and the names nearest one it finds nobody for (`near`); without `played`, no call that names one reaches a standing session. */
+  names?: Pick<NamesPort, "played" | "near">;
   /** The host store: the chat's standing keys (`standing/<chat>/keys`), and the words said to a lead while no run of it works (`standing/<chat>/<key>/inbox`). */
   store: StorePort;
   now(): number;
@@ -72,7 +72,7 @@ export interface StandingDeps {
   hostWord(scope: Scope, events: readonly TraceEvent[]): void;
   /** The owner's hand on runs and on sessions apart (the live hub's). */
   holds: Holds;
-  /** The model layer told a stretch's session ended, as a sub-agent's is, so no warm read runs between its stretches. */
+  /** The model layer told a stretch's session ended, as a sub-agent's is, so no warm read runs between its stretches; one its maker keeps warm after it (`MadeStretch.warmAfter`) is that maker's to end. */
   ended?(user: string, session: string): void;
 }
 
@@ -297,20 +297,54 @@ export class Standing implements StandingApi {
   // ---------------------------------------------------------------- routing
 
   async route(scope: Scope, definition: string, plays: string | undefined, caller: AgentRef): Promise<{ key: SessionKey; plays?: { id: string; name: string } } | undefined> {
-    const routed = await this.#routed(scope, definition, plays);
-    return routed === undefined || routed.key === caller.key ? undefined : routed;
+    const routed = await this.#resolved(scope, definition, plays);
+    return routed === undefined || !("key" in routed) || routed.key === caller.key ? undefined : routed;
   }
 
-  async #routed(scope: Scope, definition: string, plays: string | undefined): Promise<{ key: SessionKey; plays?: { id: string; name: string } } | undefined> {
+  resolve(scope: Scope, definition: string, plays: string | undefined): Promise<Resolved> {
+    return this.#resolved(scope, definition, plays);
+  }
+
+  async #resolved(scope: Scope, definition: string, plays: string | undefined): Promise<Resolved> {
     if (this.#d.records === undefined) return undefined;
     const found = await this.#d.guidance(scope).definition(definition);
     if (found?.standing !== true) return undefined;
     if (plays === undefined) return { key: definition };
-    const named = await this.#d.names?.played?.(scope, plays, definition);
-    if (named === undefined) return undefined;
+    const names = this.#d.names;
+    if (names?.played === undefined) return undefined;
+    const named = await names.played(scope, plays, definition);
+    if (named === undefined) {
+      const near = await names.near?.(scope, definition, plays);
+      return { nobody: true, ...(near !== undefined && near.length > 0 ? { near } : {}) };
+    }
     const key = `${definition}:${named.id}`;
     this.#chat(scope.user, scope.chat).named.set(key, named);
     return { key, plays: named };
+  }
+
+  /**
+   * The key words go to: one at work, met as it is written, or already resolved; a name of whom a
+   * session plays, the key of whom the host finds for it; one the host finds nobody for, itself where
+   * its record is already kept, else none, so that no session is made for it.
+   */
+  async #keyOf(chat: ChatState, scope: Scope, key: SessionKey): Promise<SessionKey | undefined> {
+    if (chat.leads.has(key) || chat.helpers.has(key) || chat.sessions.has(key) || chat.named.has(key)) return key;
+    const { definition, plays } = splitKey(key);
+    if (plays === undefined) return key;
+    const resolved = await this.#resolved(scope, definition, plays);
+    if (resolved === undefined) return key;
+    if ("key" in resolved) return resolved.key;
+    return (await this.#d.records?.exists(scope, key)) === true ? key : undefined;
+  }
+
+  /** A shared window's member as written, as the window keeps it: `@<definition>:<name>` of a definition that stands, as the key of whom the host finds for it, or nobody, with the nearest names it gives; anything else as written. */
+  async member(scope: Scope, who: string): Promise<{ who: string } | { nobody: true; near?: string[] }> {
+    if (!who.startsWith("@")) return { who };
+    const { definition, plays } = splitKey(who.slice(1).trim());
+    if (plays === undefined) return { who };
+    const resolved = await this.#resolved(scope, definition.trim(), plays.trim());
+    if (resolved === undefined) return { who };
+    return "key" in resolved ? { who: `@${resolved.key}` } : resolved;
   }
 
   /** The key the owner's `to` names (`@<key>`, `@<definition>:<words>`, routed as a call's `plays` is): a standing session, or a lead's definition; none where it names neither. */
@@ -320,8 +354,8 @@ export class Standing implements StandingApi {
     const head = await this.#d.head(user, chat);
     const scope: Scope = { user, chat, session: head.session, ...(head.turn !== undefined ? { turn: head.turn } : {}) };
     const { definition, plays } = splitKey(at);
-    const routed = await this.#routed(scope, definition, plays);
-    if (routed !== undefined) return routed.key;
+    const routed = await this.#resolved(scope, definition, plays);
+    if (routed !== undefined) return "key" in routed ? routed.key : undefined;
     return (await this.#target(this.#chat(user, chat), at, scope)) !== undefined ? at : undefined;
   }
 
@@ -333,17 +367,19 @@ export class Standing implements StandingApi {
     if ("helper" in say.from && !chat.helpers.has(fromId)) chat.helpers.set(fromId, []);
     const cause = this.#causeOf(chat, say);
     const turn = say.scope.turn ?? (await this.#d.head(chat.user, chat.chat)).turn ?? BEFORE_ANY;
-    const waiter = say.wait ? this.#waiter(chat, fromId, typeof say.to === "string" ? say.to : say.to.window, typeof say.to === "string" ? undefined : say.to.window) : undefined;
+    const to = typeof say.to === "string" ? await this.#keyOf(chat, say.scope, say.to) : say.to;
+    if (to === undefined) return { kind: "off", why: "no-session" };
+    const waiter = say.wait ? this.#waiter(chat, fromId, typeof to === "string" ? to : to.window, typeof to === "string" ? undefined : to.window) : undefined;
     const words: Words = { scope: say.scope, from: say.from, text: say.text, attached: say.attached, wake: say.wake, urgent: say.urgent, turn, ...(say.purpose !== undefined ? { purpose: say.purpose } : {}), ...(say.leave !== undefined ? { leave: say.leave } : {}), ...(cause !== undefined ? { cause } : {}), ...(waiter !== undefined ? { waiter } : {}) };
     let given: { id: string; became: "at-work" | "inbox" | "woken" } | undefined;
-    if (typeof say.to === "string") {
-      given = await this.#deliver(chat, say.to, words);
+    if (typeof to === "string") {
+      given = await this.#deliver(chat, to, words);
       if (given === undefined) {
         if (waiter !== undefined) chat.waiters.delete(waiter);
         return { kind: "off", why: "no-session" };
       }
     } else {
-      given = await this.#intoWindow(chat, say.to.window, say.to.hear, words, say.wait);
+      given = await this.#intoWindow(chat, to.window, to.hear, words, say.wait);
     }
     if (waiter === undefined) return { kind: "given", item: given.id, became: given.became };
     return await this.#waitOn(chat, say.from, waiter, say.signal);
@@ -364,8 +400,12 @@ export class Standing implements StandingApi {
       this.#finish(other, { kind: "asked", by: fromId, words: words.text, window });
     }
     let became: "at-work" | "inbox" | "woken" = "inbox";
-    for (const key of hear) {
-      if (key === fromId) continue;
+    const reached = new Set<SessionKey>();
+    for (const named of hear) {
+      // A member written by a name goes to the session of whom the host finds for it, once; one it finds nobody for, to none.
+      const key = await this.#keyOf(chat, words.scope, named);
+      if (key === undefined || key === fromId || reached.has(key)) continue;
+      reached.add(key);
       const got = await this.#deliver(chat, key, { ...words, window, ...(endedFor.has(key) ? { heard: true } : {}) });
       if (got === undefined) continue;
       line.delivered.add(key);
@@ -832,6 +872,7 @@ export class Standing implements StandingApi {
         ...(purposed?.leave !== undefined ? { leave: purposed.leave } : {}),
         stretch: { first: begun.first, ...(begun.since !== undefined ? { since: begun.since } : {}), ...(begun.sinceAt !== undefined ? { sinceAt: begun.sinceAt } : {}) },
         held: begun.held,
+        rules: { fired: begun.fired, ...(begun.older === true ? { older: true } : {}), fire: (key) => void record.fired(stretch.id, [key]).catch((error: unknown) => this.#d.log.warn("A rule given to a standing session could not be kept with its record; a later stretch may be given it again.", { key: session.key, stretch: stretch.id, error: errorText(error) })) },
         window: { ...(begun.window !== undefined ? { kept: begun.window } : {}), keep: (kept) => record.keepWindow(stretch.id, kept) },
         ...(waker !== undefined && !("owner" in waker.from) ? { woke: { from: waker.from, ...(waker.window !== undefined ? { window: waker.window } : {}) } } : {}),
       });
@@ -855,8 +896,10 @@ export class Standing implements StandingApi {
       // Begun again at the owner's press: the notice that says so, after what it is handed and the words it took.
       const again = retry === undefined ? undefined : lines(await this.#d.guidance(asked).part(NOTICES_PART))?.line("tried_again", { kind: retry.failure, ...(retry.failure === "harness" ? { harness: true } : {}) });
       const input = stretch.stopped ? undefined : joined([made.handed, items.length > 0 ? inboxText(await this.#inboxPart(asked), items.map((item) => entryOf(item, this.#waited(chat, item.id)))) : "", again ?? ""]);
-      if (input !== undefined && !stretch.stopped) await record.handed(stretch.id, made.items);
-      if (input === undefined || stretch.stopped) status = "stopped";
+      // Its input is its first message, what it is handed in it things of its window.
+      const first = input === undefined ? undefined : made.input !== undefined ? { messages: [await made.input(input)] } : { message: input };
+      if (first !== undefined && !stretch.stopped) await record.handed(stretch.id, made.items);
+      if (first === undefined || stretch.stopped) status = "stopped";
       else {
         // Begun and heard where its input is laid, in the same step: a stretch stopped before it is never shown to have heard the words it gives back.
         const woke = items.filter((item) => item.wake).length;
@@ -866,7 +909,7 @@ export class Standing implements StandingApi {
         });
         for (const item of items) trace.event(made.ref, undefined, heardEvent(heardOf(item), item.wake, "start"));
         if (retry !== undefined) trace.event(made.ref, undefined, { kind: "tried_again", call: 1, how: "again" });
-        stretch.work = made.runner.start({ message: input }, { given: made.given, sent: made.sent, ...(purposed?.purpose !== undefined ? { for: purposed.purpose } : {}) });
+        stretch.work = made.runner.start(first, { given: made.given, sent: made.sent, ...(purposed?.purpose !== undefined ? { for: purposed.purpose } : {}) });
         const done = await stretch.work.done;
         status = stretch.stopped ? "stopped" : done.status;
         words = done.text !== "" ? done.text : (done.worked?.wrote ?? "");
@@ -882,7 +925,7 @@ export class Standing implements StandingApi {
       const tokens = made.runner.windowSize().tokens;
       await record.end(stretch.id, status, { usage, words, ...(failure !== undefined ? { error: failure } : {}), window: { tokens, of: made.runner.modelWindow() ?? null } });
       ended = status;
-      this.#d.ended?.(chat.user, record.session);
+      if (made.warmAfter !== true) this.#d.ended?.(chat.user, record.session);
     } catch (error) {
       words = errorText(error);
       this.#d.log.error("A standing session's stretch failed.", { user: chat.user, chat: chat.chat, key: session.key, stretch: stretch.id, error: words });
@@ -1266,11 +1309,13 @@ export class Standing implements StandingApi {
     this.#hold(session.record.then((record) => record.letGo()));
   }
 
-  async tell(user: string, chat: string, key: SessionKey, words: string, options: { wake?: boolean; urgent?: boolean } = {}): Promise<"at-work" | "inbox" | "woken" | false> {
+  async tell(user: string, chat: string, named: SessionKey, words: string, options: { wake?: boolean; urgent?: boolean } = {}): Promise<"at-work" | "inbox" | "woken" | false> {
     if (words.trim() === "") return false;
     const state = this.#chat(user, chat);
     const head = await this.#d.head(user, chat);
     const scope: Scope = { user, chat, session: head.session, ...(head.turn !== undefined ? { turn: head.turn } : {}) };
+    const key = await this.#keyOf(state, scope, named);
+    if (key === undefined) return false;
     const wake = options.wake ?? true;
     const urgent = options.urgent ?? false;
     const spoke: TraceEvent = { kind: "spoke", to: key, text: words, wait: false, wake, urgent, from: "owner" };

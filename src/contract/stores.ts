@@ -78,6 +78,25 @@ export interface WebQuery {
 }
 
 /**
+ * Why a web search failed, as a host names it: the `cause` of the `Error` its `search` rejects with.
+ * The harness answers the agent that searched with it and logs it at warn. An error with no such
+ * cause is passed on as `other` with its message.
+ */
+export type WebSearchCause =
+  /** The provider answered with this HTTP status. */
+  | { kind: "status"; status: number }
+  /** It answered with a web page where JSON was asked for. */
+  | { kind: "page" }
+  /** It gave no answer within this many seconds. */
+  | { kind: "late"; seconds: number }
+  /** No server was reached. */
+  | { kind: "unreachable" }
+  /** It answered with a redirect, which is not followed. */
+  | { kind: "moved" }
+  /** Anything else, in the host's own words (never a key, nor an address that holds one). */
+  | { kind: "other"; words: string };
+
+/**
  * A web searcher, as a host offers one (§6.8 `web_search`: off until the user sets a provider).
  * `web_search` is held wherever a definition lists it, and asks `enabled` at each call: while it
  * answers false, the call is told the search is off and nothing leaves the machine.
@@ -85,6 +104,6 @@ export interface WebQuery {
 export interface WebSearchPort {
   /** Whether the user has a web search provider set and on, for this scope, now. */
   enabled(scope: RunScope): Promise<boolean>;
-  /** Searches the web by the words given. Each hit's `ref` is the page's address. */
+  /** Searches the web by the words given. Each hit's `ref` is the page's address. It may reject with an `Error` whose `cause` is a `WebSearchCause`. */
   search(scope: RunScope, query: WebQuery): Promise<SearchHit[]>;
 }

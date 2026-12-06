@@ -45,6 +45,11 @@ export function textOf(v: Value): string {
   return "";
 }
 
+/** A list as a field a block shows once: `{{#name}}…{{/name}}` tests it and shows its block once, not once per item, and `{{name}}` puts in its items joined by ", " (its own value, under "."). */
+export function listOnce(items: readonly string[]): { ".": string[] } {
+  return { ".": [...items] };
+}
+
 /** Finds a path among the contexts, innermost last: its first name in the innermost context that has it, the rest strictly from there. */
 function lookup(path: string, contexts: readonly Value[]): Value {
   if (path === ".") return contexts[contexts.length - 1];

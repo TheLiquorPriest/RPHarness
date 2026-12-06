@@ -58,7 +58,7 @@ import type { AnthropicMessagesCompat, Api, AssistantMessage, AssistantMessageEv
 import { createAssistantMessageEventStream, getCurrentTools } from "@earendil-works/pi-ai";
 import { DEFAULT_THINKING_BUDGETS, MIN_ANSWER_TOKENS, clampReasoning } from "@earendil-works/pi-ai/api/simple-options";
 import { clampThinkingLevel } from "@earendil-works/pi-ai/models";
-import type { JsonObject, ModelLimits, Scope, ToolsAs, UserScope } from "../contract";
+import type { JsonObject, JsonValue, ModelLimits, Scope, ToolsAs, UserScope } from "../contract";
 import type { ModelSettings } from "../harness/settings";
 import { MODELS } from "../harness/settings/models";
 import type { Book, Connection } from "./book";
@@ -92,6 +92,8 @@ export interface CallDeps {
   id(): string;
   setTimeout(run: () => void, ms: number): unknown;
   clearTimeout(handle: unknown): void;
+  /** The layer's log, at info: what a call did that is no failure and should not run silent (a text cut where it is sent for its vectors, a batch or a text refused for its length made smaller). `fields` carry the facts of the line, never a text. */
+  log(text: string, fields?: Record<string, JsonValue>): void;
   /** The model layer's settings at a scope's levels, read as each call is made. */
   settings(scope: Scope | UserScope): Promise<ModelSettings>;
   /** The model layer's texts at a scope's levels, read as each call is made. */
@@ -902,15 +904,16 @@ function samplingOf(options: SimpleStreamOptions): Sampling {
 /**
  * What pi-ai is asked to keep a call's prompts for, how its marks are fitted and whether a warm
  * read of it is set (series 1.2's plan, its section 5.1), from the user's settings and what the
- * agent's run knows (`LayerOptions.cache`). The setting is the definition's own, else the
- * connection's, else every call's (`retentionOf`). Under `auto` pi-ai is asked the long lifetime
+ * agent's run knows (`LayerOptions.cache`). The setting is the definition's own, else, for an agent
+ * that makes one call (`CacheShape.oneCall`), none; else the connection's, else every call's
+ * (`retentionOf`). Under `auto` pi-ai is asked the long lifetime
  * while the chat is in play and the mark that moves with every call is given the short one, and
  * the short one of everything otherwise. With a lifetime asked and `calls.cacheFront` on, the
  * request takes a mark at its shared front; with `calls.cacheWarm` on and a run that says whether
  * its agent still works, a warm read is set as it goes out.
  */
 export function cacheOf(cache: LayerOptions["cache"], own: CacheSetting | undefined, connection: Connection, settings: ModelSettings): Pick<CallAsk, "cacheRetention" | "marks" | "warm"> {
-  const set = retentionOf(settings, connection, own);
+  const set = own === undefined && cache?.oneCall === true ? "none" : retentionOf(settings, connection, own);
   const long = set === "auto" && cache?.inPlay === true;
   const cacheRetention: CacheRetention = set === "auto" ? (long ? "long" : "short") : set;
   if (cacheRetention === "none") return { cacheRetention };

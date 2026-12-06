@@ -7,7 +7,8 @@
 // them, is the reply's one part, as before parts; once a part is named, a message to the writer is a
 // talk, but the answer to its own question writes the part it left owed. A failed stretch leaves the
 // parts written; `live` writes a whole reply on the same writer and leaves the draft unsent; a stop
-// leaves the draft in the turn's folder, and the turn gone on with reads it back. Every text is invented.
+// leaves the draft in the turn's folder, and the turn gone on with reads it back. The writer's records
+// name its definition's tier and lane. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -267,4 +268,17 @@ test("reply_edit on a part not in the draft names the draft's parts once, howeve
   expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
   expect(answerTo(s, "e0")).toBe("There is no part harbour in this turn's reply draft; it has none yet.");
   expect(answerTo(s, "e1")).toBe("There is no part harbour in this turn's reply draft; its parts are arrival, turn, close.");
+});
+
+test("every record of the writer names its definition's tier and lane, as every agent's do", async () => {
+  const placed = SCRIBE.replace("tools: [ask_author]\n", "tools: [ask_author]\ntier: prose\nlane: reply-writing\n");
+  const s = (open = await stage({ files: { ...FILES, ".agents/scribe.md": placed }, answers: [call("write_reply", "w1", { brief: "Fixture brief: Wren reaches the quay." }), says("Wren reaches the quay."), call("reply_release", "r1"), says("Done.")] }));
+
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome).toMatchObject({ status: "released", reply: "Wren reaches the quay." });
+  const records = s.trace.records.filter((record) => record.agent?.definition === "scribe");
+  expect(records.map((record) => record.event.kind)).toContain("agent_started");
+  expect(records.map((record) => record.event.kind)).toContain("call_started");
+  expect(records.every((record) => record.agent?.tier === "prose" && record.agent.agentLane === "reply-writing")).toBe(true);
+  // The part it wrote is kept by an agent that names them too.
+  expect(s.trace.of("reply_part").map((record) => [record.event.by.tier, record.event.by.agentLane])).toEqual([["prose", "reply-writing"]]);
 });

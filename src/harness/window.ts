@@ -15,6 +15,7 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AgentRef, ContextBlock, FilesPort, JsonObject, Log, Places, RunScope } from "../contract";
 import type { Guidance } from "../files/api";
+import { marksOff } from "../agents/attachments";
 import type { DescribeMessage, RunTrace } from "../loop";
 import { type KeptWindow, type PlacedHome, type PlacedThing, textOf, Window, type WindowWords } from "../loop/window";
 import type { TurnPrompt } from "../prompt/prompt";
@@ -55,7 +56,7 @@ export interface LeadPlaced {
   prompt?: { turn: TurnPrompt; at: ReadonlyMap<AgentMessage, number>; lore: readonly LoreText[] };
   carry?: AgentMessage;
   briefing?: { message: AgentMessage; blocks: readonly ContextBlock[] };
-  given?: { message: AgentMessage; found: readonly NamedText[] };
+  given?: { message: AgentMessage; found: readonly HandedText[] };
 }
 
 /** What a builder placed, as the window takes it. */
@@ -158,14 +159,45 @@ export function leadPlaced(of: LeadPlaced): Placed {
   return { homes, things };
 }
 
-/** The items given by name in a message that holds them (a lead's given part, a sub-agent's brief), each a thing of the window. */
-export function givenThings(message: AgentMessage, found: readonly NamedText[], homes: PlacedHome[], part: "given" | "brief"): PlacedThing[] {
+/**
+ * An item handed by name, as the window takes it: its name as written and its text; the thing it is
+ * (`thing`, a slice `at-hand:prompt:kind(<kind>)` gives; else `given:<its name without its marks>`),
+ * with what its line says of it (`title`, and a slice's kind, `slice`); whether it is given at hand;
+ * and, for an item handed to a standing session's stretch, the hash of its text.
+ */
+export interface HandedText extends NamedText {
+  thing?: string;
+  title?: string;
+  slice?: string;
+  atHand?: { changed?: true };
+  hash?: string;
+  /** What it gives adds to what was handed under its name before (`ContextBlock.adds`): a newer copy never takes the place of an earlier one. */
+  adds?: true;
+}
+
+/** The items given by name in a message that holds them (a lead's given part, a sub-agent's brief, a stretch's input), each a thing of the window. */
+export function givenThings(message: AgentMessage, found: readonly HandedText[], homes: PlacedHome[], part: "given" | "brief"): PlacedThing[] {
   homes.push({ message, part });
-  return foundIn(textOf(message), found).map((item) => ({ name: `given:${item.name}`, kind: "given" as const, places: [{ message, ranges: [[item.start, item.end]] }], piece: { part: "given" as const, name: item.name } }));
+  const byName = new Map(found.map((item) => [item.name, item] as const));
+  return foundIn(textOf(message), found).map((at) => {
+    const item = byName.get(at.name);
+    const name = item?.thing ?? `given:${marksOff(at.name)}`;
+    const what = { ...(item?.slice !== undefined ? { slice: item.slice } : {}), ...(item?.title !== undefined ? { title: item.title } : {}) };
+    return {
+      name,
+      kind: item?.thing !== undefined ? ("prompt" as const) : ("given" as const),
+      ...(Object.keys(what).length > 0 ? { what } : {}),
+      places: [{ message, ranges: [[at.start, at.end]] }],
+      piece: { part: "given" as const, name: at.name },
+      ...(item?.atHand !== undefined ? { atHand: item.atHand } : {}),
+      ...(item?.hash !== undefined ? { hash: item.hash } : {}),
+      ...(item?.adds === true ? { adds: true as const } : {}),
+    };
+  });
 }
 
 /** What a sub-agent's or a job's agent's builder placed: its brief, and the items given by name in it. */
-export function briefPlaced(brief: AgentMessage, found: readonly NamedText[]): Placed {
+export function briefPlaced(brief: AgentMessage, found: readonly HandedText[]): Placed {
   const homes: PlacedHome[] = [];
   const things = givenThings(brief, found, homes, "brief");
   return { homes, things };

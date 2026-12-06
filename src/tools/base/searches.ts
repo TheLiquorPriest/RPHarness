@@ -3,9 +3,13 @@
 // (databanks, the chat application's memory, summaries), each hit under its store's name; a hit's
 // ref reads it, in full or as much of it as the call asks for (its first line for a gist, a part of
 // it by lines; plan 3.2 §7.1). `web_search` asks the host at each call whether a web search provider is on:
-// while none is, or the host has no web searcher, it answers so and nothing leaves the machine.
+// while none is, or the host has no web searcher, it answers so and nothing leaves the machine. A search
+// that fails is answered with its cause (`WebSearchCause`, the `cause` of the error the host's searcher
+// rejects with; an error with none is `other`, with its message) in the words of `web_failed`, and the
+// host's log is told the same cause.
 // One call takes at most the user's `tools.perCall` hits.
-import type { SearchHit, StoreInfo, StoreItem, StoresPort, WebSearchPort } from "../../contract";
+import type { JsonValue, SearchHit, StoreInfo, StoreItem, StoresPort, WebSearchCause, WebSearchPort } from "../../contract";
+import { isRecord } from "../../contract/json";
 import type { LoopToolResult } from "../../loop/types";
 import { answer, argumentsOf, fieldsOf, type OwnTool, text, whole, type Words } from "../kit";
 import { firstLine, gistLine, partLine, partOf, type Pull, PULL_PROPERTIES, pullOf, type PullSizes } from "../pull";
@@ -87,6 +91,50 @@ export function archiveSearch(deps: BaseToolsDeps, stores: StoresPort | undefine
   };
 }
 
+/** The cause a failed search names, if its error's `cause` is one of the contract's. */
+function namedCause(error: Error): WebSearchCause | undefined {
+  const cause: unknown = error.cause;
+  if (!isRecord(cause)) return undefined;
+  switch (cause.kind) {
+    case "status":
+      return typeof cause.status === "number" ? { kind: "status", status: cause.status } : undefined;
+    case "late":
+      return typeof cause.seconds === "number" ? { kind: "late", seconds: cause.seconds } : undefined;
+    case "other":
+      return typeof cause.words === "string" && cause.words.trim() !== "" ? { kind: "other", words: cause.words } : undefined;
+    case "page":
+    case "unreachable":
+    case "moved":
+      return { kind: cause.kind };
+    default:
+      return undefined;
+  }
+}
+
+/** Why a search failed: the cause its error names, else the error's message as `other`, or its name where it has none. */
+function webCause(thrown: unknown): WebSearchCause {
+  const error = thrown instanceof Error ? thrown : new Error(String(thrown));
+  return namedCause(error) ?? { kind: "other", words: error.message.trim() || error.name };
+}
+
+/** The fields of `web_failed` a cause fills: its own section's, and the number or words that section reads. */
+function causeFields(cause: WebSearchCause): Record<string, JsonValue> {
+  switch (cause.kind) {
+    case "status":
+      return { status: cause.status };
+    case "late":
+      return { late: true, seconds: cause.seconds };
+    case "other":
+      return { other: cause.words };
+    case "page":
+      return { page: true };
+    case "unreachable":
+      return { unreachable: true };
+    case "moved":
+      return { moved: true };
+  }
+}
+
 export function webSearch(deps: BaseToolsDeps, web: WebSearchPort | undefined): OwnTool {
   const own = deps.texts.get("web_search");
   return {
@@ -101,7 +149,16 @@ export function webSearch(deps: BaseToolsDeps, web: WebSearchPort | undefined): 
       // Asked at each call, so a provider set between two turns of one session holds from the next call, the tool list unchanged.
       if (web === undefined || !(await web.enabled(ctx.scope))) return answer(words("web_off"), true);
       const limit = heldLimit(whole(given, "limit"), deps.perCall);
-      const found = await web.search(ctx.scope, { text: text(given, "query") ?? "", ...(limit !== undefined ? { limit } : {}) });
+      let found: SearchHit[];
+      try {
+        found = await web.search(ctx.scope, { text: text(given, "query") ?? "", ...(limit !== undefined ? { limit } : {}) });
+      } catch (error) {
+        // The host's cause, or the error's own words as `other`: told to the agent in the line's words, and to the host for its log.
+        const cause = webCause(error);
+        const { kind, ...detail } = cause;
+        deps.env.log.warn("A web search was not answered.", { tool: "web_search", agent: ctx.agent.id, cause: kind, ...detail });
+        return answer(words("web_failed", causeFields(cause)), true);
+      }
       return hitsAnswer(words, "web_hit", found.slice(0, limit ?? deps.perCall));
     },
   };

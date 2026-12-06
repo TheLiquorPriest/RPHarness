@@ -1,9 +1,11 @@
 // What an agent is given by name (`attach`), for release 1.2.2: a shared window (`window:<name>`) or
 // one part of it (`window:<name>/<part>`) is RPH's own kind, read as the agent given it may read the
 // window, and not found where it may not; an item written `first:` is given where the moment is no
-// stretch or a session's first, and left out of a later stretch, neither given nor missing.
+// stretch or a session's first, and left out of a later stretch, neither given nor missing; an item
+// written at-hand: is found as any other, marked at hand where the agent can bring it back, and
+// at-hand:prompt:kind(<kind>) gives each slice of the kind by itself.
 import { describe, expect, test } from "bun:test";
-import { attach, type AttachDeps } from "../../src/agents/attachments";
+import { attach, type AttachDeps, thingOf } from "../../src/agents/attachments";
 import type { AgentRef, AttachMoment, AttachmentRef, ContextBlock } from "../../src/contract";
 
 const SCOPE = { user: "reader", chat: "lighthouse", session: "s1", turn: "t1" };
@@ -68,5 +70,40 @@ describe("given by name", () => {
     expect(later.missing).toEqual([]);
     // The host is asked for the item without its mark, and not at all on a later stretch.
     expect(asked.map((refs) => refs.map((ref) => ref.ref))).toEqual([["world:background", "world:scene"], ["world:background", "world:scene"], ["world:scene"]]);
+  });
+
+  test("an item written at-hand:, alone or after first:, is found by its name without its marks, at hand only where the agent can bring it back; at-hand:prompt:kind(<kind>) gives each slice of the kind", async () => {
+    const wanted = [
+      { ref: "at-hand:world:background", from: "definition" as const },
+      { ref: "first:at-hand:world:scene", from: "definition" as const },
+      { ref: "at-hand:prompt:kind(style)", from: "definition" as const },
+    ];
+    const slices = async (kind: string) => (kind === "style" ? [{ name: "prompt:tone", text: "Fixture tone: spare.", title: "How the prose sounds" }, { name: "prompt:pace", text: "Fixture pace: slow." }] : []);
+    const asked: AttachmentRef[][] = [];
+    const moment = { task: "", stretch: { key: "character:c-12", first: true } };
+    const holds = await attach({ ...deps(moment, asked), slice: async () => "Fixture tone: spare.\n\nFixture pace: slow.", slices, atHand: true }, MARA, wanted);
+    expect(holds.blocks).toEqual([
+      { name: "at-hand:world:background", text: "Fixture background.", atHand: true },
+      { name: "first:at-hand:world:scene", text: "Fixture scene.", atHand: true },
+      { name: "prompt:tone", text: "Fixture tone: spare.", thing: "prompt:tone", title: "How the prose sounds", slice: "style", of: "at-hand:prompt:kind(style)", atHand: true },
+      { name: "prompt:pace", text: "Fixture pace: slow.", thing: "prompt:pace", slice: "style", of: "at-hand:prompt:kind(style)", atHand: true },
+    ]);
+    expect(holds.blocks.map(thingOf)).toEqual(["given:world:background", "given:world:scene", "prompt:tone", "prompt:pace"]);
+    // The host is told each by its name without its marks, and asked for its own views alone.
+    expect(asked[0]?.map((ref) => [ref.ref, ref.own])).toEqual([["world:background", false], ["world:scene", false], ["prompt:kind(style)", true]]);
+    // An agent that cannot bring a thing back is handed each whole, the kind's slices as one text.
+    const whole = await attach({ ...deps(moment, asked), slice: async () => "Fixture tone: spare.\n\nFixture pace: slow.", slices }, MARA, wanted);
+    expect(whole.blocks).toEqual([
+      { name: "at-hand:world:background", text: "Fixture background." },
+      { name: "first:at-hand:world:scene", text: "Fixture scene." },
+      { name: "at-hand:prompt:kind(style)", text: "Fixture tone: spare.\n\nFixture pace: slow." },
+    ]);
+  });
+
+  test("a view the host marks as adding is found with that mark, its name as written", async () => {
+    const base = deps({ task: "" }, []);
+    const env = { ...base.env, events: { async attachments(_scope: unknown, _agent: AgentRef, refs: AttachmentRef[]): Promise<ContextBlock[]> { return refs.map((ref) => ({ name: ref.ref, text: `Fixture ${ref.ref}.`, ...(ref.ref === "story:news" ? { adds: true as const } : {}) })); } } } as unknown as AttachDeps["env"];
+    const given = await attach({ ...base, env }, MARA, [{ ref: "story:news", from: "definition" }, { ref: "story:state", from: "definition" }]);
+    expect(given.blocks).toEqual([{ name: "story:news", text: "Fixture story:news.", adds: true }, { name: "story:state", text: "Fixture story:state." }]);
   });
 });

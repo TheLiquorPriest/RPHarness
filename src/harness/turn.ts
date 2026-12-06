@@ -19,7 +19,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ThinkingContent } from "@earendil-works/pi-ai";
 import { attach, fieldsOf, laneOf, Team, type TeamDeps, type TeamWork } from "../agents";
 import type { DelegateCall } from "../agents/tools";
-import type { Wanted } from "../agents/attachments";
+import { headed, type KindSlice, marksOff, type Wanted } from "../agents/attachments";
 import type { AgentRef, Effort, Environment, HaltCause, JsonObject, JsonValue, KeptMessage, LimitHit, LoreEntry, ModelsApi, Places, Release, ReleaseForm, ReplyError, ReplySink, ResumeOptions, ResumeRefusal, RuleFiring, RuleThen, RunOutcome, SentItem, ToolCtx, TurnMore, TurnOutcome, TurnRequest, Usage, Writer } from "../contract";
 import { CACHE, type CacheDeps, cacheFiles, GUIDES_KEY, hostCached, keepCached, loreKey, PROMPT_MAP_KEY, readCached, standing } from "../sessions/cache";
 import { createFacts, loadGuidance, type PartFields } from "../files";
@@ -52,7 +52,7 @@ import { type WorkflowEvent, WorkflowRuns } from "../tools/base/workflow";
 import { workflowsChangedText } from "./opening";
 import type { JobsWork } from "../jobs/tool";
 import type { External } from "../external";
-import { frontTexts, noticeLines, noticeWords, type PromptView, promptSlice, promptTurn, promptViews, type Reading, type SceneMap, type TurnPrompt, type ViewWrites, writeViews } from "../prompt";
+import { frontTexts, noticeLines, noticeWords, type PromptView, promptSlice, promptSlices, promptTurn, promptViews, type Reading, type SceneMap, type TurnPrompt, type ViewWrites, writeViews } from "../prompt";
 import { AgentRuns } from "./agent-run";
 import { Judges } from "./judge";
 import { agentJson, hookSettings, Hooks, scopeJson } from "../external/hooks";
@@ -64,7 +64,7 @@ import { type PointedFile, placed, sentMessages } from "./requests";
 import { keepMemory, keptOpening, memoryAt, type Opening, type Sessions, unsaid } from "./sessions";
 import { agentLimits, callTerms, DEFAULT_SETTINGS, interruptFor, readSettings, type Settings } from "./settings";
 import type { UsageBook } from "./usage";
-import { briefPlaced, leadPlaced, type LoreText, type Placed, windowed, Windows } from "./window";
+import { briefPlaced, type HandedText, leadPlaced, type LoreText, type Placed, windowed, Windows } from "./window";
 import type { HeldSeat, Seats } from "../durable/seats";
 import { SeatHeld } from "../durable/sqlite";
 import type { Seat } from "../durable/seat";
@@ -206,6 +206,10 @@ interface StandingWriter {
   shown: boolean;
   /** The call it writes for, while it does: whether it goes live, where its stretch's text goes, and that stretch's agent and live reply once made. */
   writing?: { live: boolean; channel: SwitchedReply; ref?: AgentRef; shown?: MessageReply };
+  /** The agent of its last stretch this turn: the warm read between its `write_reply` calls is of that one's request alone. */
+  stretch?: string;
+  /** Its session with the model layer, which its stretches kept warm leave this turn to end (`MadeStretch.warmAfter`). */
+  session?: string;
 }
 
 /** What was changed in the draft as `.prompts/reply-part.md` lays it out: each change, a passage and what replaced it or a part's whole new text, in the parts' order. */
@@ -453,6 +457,8 @@ export class Turn {
   #inPlay = false;
   #front: string[] = [];
   #stopped = false;
+  /** The turn's work is over: nothing of it is kept warm after. */
+  #played = false;
   /** Fires as the turn is stopped: what stops work the turn starts outside a tool call (a sub-agent made again as the run goes on). */
   readonly #halt = new AbortController();
   #timer: unknown;
@@ -513,6 +519,7 @@ export class Turn {
       this.#begin();
       outcome = this.#outcome({ status: "failed", error: { code: "failed", detail: errorWords(error) } });
     }
+    this.#played = true;
     this.#keep?.stop();
     // A run with no reply whose session's lines could not be written says so to the chat: they are tried once more first.
     if (!this.#desk.released) {
@@ -524,6 +531,8 @@ export class Turn {
     await this.#team?.over();
     // The stretches its words woke, through every session those woke, end before the turn does.
     await this.#cause?.settled();
+    // The writer that stands, kept warm between its stretches, now has none at work: its session ends with the turn.
+    this.#coldStanding();
     signal.removeEventListener("abort", onAbort);
     if (this.#timer !== undefined) env.clock.clearTimeout(this.#timer);
     // What the turn's runs have spent, this run's added: a later run of the turn counts on from it (N-22).
@@ -568,6 +577,17 @@ export class Turn {
   /** Whether the turn was stopped, or its own time ran out: nothing more of it starts. */
   #ended(): boolean {
     return this.#stopped || this.#timeUp !== undefined;
+  }
+
+  /** Whether the turn's writer is kept warm between its stretches: while the reply is not released and the turn is neither stopped nor over. */
+  #warmBetween(): boolean {
+    return !this.#desk.released && !this.#ended() && !this.#played;
+  }
+
+  /** The writer that stands is kept warm no more: its session with the model layer ends, as its stretch's end would have ended it. Never while a stretch of it is at work. */
+  #coldStanding(): void {
+    const session = this.#standingWriter?.session;
+    if (session !== undefined) this.#c.models.ended?.(this.scope.user, session);
   }
 
   /** The run's first record, once: `resumes` where it goes on with the turn's run that ended unfinished. */
@@ -759,6 +779,8 @@ export class Turn {
     for (const [name, text] of texts) this.#doing.set(name, text.doing);
     // A `prompt:` name, given by `delegate` or a definition's `given:`, the lead's or a sub-agent's, read as the prompt tool reads it: `prompt:kind(lore)` as the lead keeps the lore.
     const slice = promptSlice(async () => this.#prompt, guidance, this.#reading());
+    // Each slice of a kind by itself, for `at-hand:prompt:kind(<kind>)`.
+    const slices = promptSlices(async () => this.#prompt, guidance, this.#reading());
     // The turn's `task` batches, kept on its session's seat as each ends, or with no seat in the turn's folder: a run that goes on with one that ended unfinished is given those it kept.
     if (this.#seat !== undefined) this.#batches = await turnBatches(this.#seat.seat, scope.turn, this.#resuming !== undefined, env.log);
     else if (places.turn !== undefined) this.#batches = await folderBatches(env.files, scope, places.turn, env.log, this.#resuming !== undefined);
@@ -803,6 +825,7 @@ export class Turn {
       atRunEnd: (agent, parent) => hooks.atRunEnd(scope, { agent, ...(parent !== undefined ? { parent } : {}) }),
       hooks,
       slice,
+      slices,
       draft: (name) => this.#draftText(name),
       numbers: session.handles,
       end: (agent) => this.#agentRuns().end(agent),
@@ -964,10 +987,12 @@ export class Turn {
     // Every other name the lead is given, found as a sub-agent's is, and each file pinned for it, read
     // whole now, at each run's start (R-174): after the briefing, outside the cached front.
     const wanted: Wanted[] = [...opening.given.filter((ref) => !ref.startsWith("prompt:*") && ref !== "session:carry" && ref !== "briefing").map((ref) => ({ ref, from: "definition" as const })), ...(await pinsOf(guidance, req.lead, env.log))];
-    let givenFound: readonly NamedText[] = [];
+    let givenFound: readonly HandedText[] = [];
     let givenMessage: AgentMessage | undefined;
     if (wanted.length > 0) {
-      const given = await this.#given(guidance, this.#lead, wanted, slice);
+      // Given at hand where the lead holds `window`; a slice of the prompt it holds already is that thing, and is not laid again.
+      const atHand = opening.tools.includes("window") ? { slices, holds: (thing: string) => promptAt.size > 0 && (this.#prompt?.slices.some((one) => `prompt:${one.marker}` === thing) ?? false) } : undefined;
+      const given = await this.#given(guidance, this.#lead, wanted, slice, atHand);
       if (given.text !== "") {
         givenMessage = placed(systemMessage(given.text, at), wanted.map((item) => item.ref).join(", "));
         messages.push(givenMessage);
@@ -1019,6 +1044,11 @@ export class Turn {
     });
     // The parts of a draft read back from the turn's folder go by `reply:<part>` again, each naming the thing of the lead's work that held it whole.
     for (const part of this.#draft?.parts() ?? []) if (part.held !== undefined) this.#nameIn(this.#lead.id, part.name, part.held.thing, part.held.edits);
+    // What it is given at hand is a line in its given part from the first.
+    if (givenMessage !== undefined) {
+      const laid = await leadWindow.lay(givenMessage);
+      if (laid !== givenMessage) messages.splice(messages.indexOf(givenMessage), 1, laid);
+    }
     if (req.letGo !== undefined && req.letGo.length > 0) messages.splice(0, messages.length, ...(await leadWindow.start(req.letGo, messages)));
     // Compaction at the point before each of the lead's requests (§11): the session's earlier turns
     // first, then the run's own older calls. It is asked here first, before the first call, for the
@@ -1148,6 +1178,8 @@ export class Turn {
       // His run-end hooks, once a stretch, at the moment its work would end.
       atRunEnd: () => hooks.atRunEnd(scope, { agent: this.#lead }),
       operation: "lead",
+      // Its session is read again at the next turn, whether or not it holds a tool.
+      readAgain: true,
       reader: (ctx, question, sources) => team.reader(question, sources, ctx),
       cache: () => ({ inPlay: this.#inPlay, ...(this.#front.length > 0 ? { front: this.#front } : {}) }),
       // Its requests by part: the prompt by the kinds of its slices, the briefing by the host's blocks, each item given by name; a message its window changed by what it still holds.
@@ -1299,14 +1331,22 @@ export class Turn {
    * the given part, with each name nobody could give. Without the part, what was found goes as it is,
    * one after another. With it, the names of what was handed, and each item found, as found.
    */
-  async #given(guidance: Guidance, reader: AgentRef, wanted: readonly Wanted[], slice: (ref: string, reader: AgentRef) => Promise<string | undefined>): Promise<{ text: string; handed: string[]; found: NamedText[] }> {
+  async #given(
+    guidance: Guidance,
+    reader: AgentRef,
+    wanted: readonly Wanted[],
+    slice: (ref: string, reader: AgentRef) => Promise<string | undefined>,
+    atHand?: { slices: (kind: string, reader: AgentRef) => Promise<KindSlice[]>; holds(thing: string): boolean },
+  ): Promise<{ text: string; handed: string[]; found: HandedText[] }> {
     const [layout, delegation] = await Promise.all([guidance.part(GIVEN_PART), guidance.part(DELEGATION_PART)]);
-    const given = await attach({ env: this.#env, scope: this.scope, lines: lines(delegation), most: this.#settings.perCall, moment: { task: "" }, slice, ...this.#sharedText() }, reader, wanted);
+    const given = await attach({ env: this.#env, scope: this.scope, lines: lines(delegation), most: this.#settings.perCall, moment: { task: "" }, slice, ...(atHand !== undefined ? { slices: atHand.slices, atHand: true as const } : {}), ...this.#sharedText() }, reader, wanted);
+    // A slice of a kind given at hand that the reader's window holds already is that thing: nothing is laid twice.
+    given.blocks = given.blocks.filter((block) => block.thing === undefined || atHand?.holds(block.thing) !== true);
     const handed = given.blocks.map((block) => block.name);
-    const found = given.blocks.map((block) => ({ name: block.name, text: block.text }));
+    const found = given.blocks.map((block): HandedText => ({ name: block.name, text: block.text, ...(block.thing !== undefined ? { thing: block.thing } : {}), ...(block.title !== undefined ? { title: block.title } : {}), ...(block.slice !== undefined ? { slice: block.slice } : {}), ...(block.atHand === true ? { atHand: {} } : {}) }));
     const part = template(layout);
     if (part === undefined) return { text: joined(given.blocks.map((block) => block.text)), handed, found };
-    return { text: joined([part.render({ ...(given.blocks.length > 0 ? { attachments: found } : {}), ...(given.missing.length > 0 ? { missing: given.missing } : {}) }).text]), handed, found };
+    return { text: joined([part.render({ ...(given.blocks.length > 0 ? { attachments: headed(found) } : {}), ...(given.missing.length > 0 ? { missing: given.missing } : {}) }).text]), handed, found };
   }
 
   /** The connection a definition names: `default` (or none) is the default connection; any other name is a connection's name or id. The effort is the one the settings and its header give an agent of it. */
@@ -1486,6 +1526,7 @@ export class Turn {
       guidesGiven: this.#guidesGiven(),
       ...(this.#windows !== undefined ? { windows: this.#windows } : {}),
       ...(this.#shared !== undefined ? { shared: this.#shared } : {}),
+      member: (who) => this.#c.standing.member(this.scope, who),
       loreKept: (id) => this.#loreKept(id),
       skillsGiven: (agent) => this.#rules?.skillsGiven(agent) ?? [],
       workflows: {
@@ -1936,6 +1977,7 @@ export class Turn {
     }
     // Each sub-agent not kept ends with the reply (§13.4).
     this.#team?.released();
+    if (this.#standingWriter?.writing === undefined) this.#coldStanding();
     // His after-release hooks, with the reply as released (§5.4 "Hooks"): what they add goes to the lead's run, which may go on (§10.9).
     const hooks = this.#hooks;
     if (hooks !== undefined) {
@@ -1999,7 +2041,8 @@ export class Turn {
         this.#standingWriter ??= { key: routed.key, definition, layout, shown: false };
         return this.#writeStanding(call, ctx, this.#standingWriter);
       }
-      ref = { id: this.#c.ids(), definition: writer, parent: ctx.agent.id };
+      // The writer carries its definition's lane and tier, as every agent does.
+      ref = { id: this.#c.ids(), definition: writer, parent: ctx.agent.id, ...laneOf(definition) };
       fresh = definition;
     }
     // From the first call that names a part, a message to the writer writes no part but the one its own question left owed.
@@ -2138,7 +2181,7 @@ export class Turn {
     if (call.live) return writing.shown?.released === true ? { content: [{ type: "text", text: writing.shown.shown }] } : answer(words("not_written", failed), true);
     if (back.status !== "done" || back.words.trim() === "") return answer(words("not_written", failed), true);
     // Its stretch's agent wrote it; words taken into a stretch already at work were written by the session's.
-    const by: AgentRef = writing.ref ?? { id: writer.key, definition: name, key: writer.key };
+    const by: AgentRef = writing.ref ?? { id: writer.key, definition: name, key: writer.key, ...laneOf(writer.definition) };
     const stood = this.#keepPart(part, back.words, by, { agent: ctx.agent.id, run: this.run, call: ctx.callId });
     const head = words("part_written", { writer: name, agent: by.id, part, order: stood.order, count: stood.count, ...(stood.file !== undefined ? { file: stood.file } : {}), ...(stood.again ? { again: true } : {}) });
     return { content: [{ type: "text", text: joined([head ?? "", back.words, ...said.reports]) }] };
@@ -2150,7 +2193,7 @@ export class Turn {
    * for the very end; the preset's sampling and the reply's longest answer; where its text goes; and
    * the brief its definition names left out of what it is handed, the brief being its inbox's words.
    */
-  #writerLaid(writer: StandingWriter, input: StretchInput, writing: NonNullable<StandingWriter["writing"]>): Pick<StretchInput, "fixed" | "channel" | "leave"> {
+  #writerLaid(writer: StandingWriter, input: StretchInput, writing: NonNullable<StandingWriter["writing"]>): Pick<StretchInput, "fixed" | "channel" | "leave" | "warmBetween"> {
     const req = this.#req;
     const givesPrompt = writer.definition.given.some((item) => item.startsWith("prompt:*"));
     const prefill = givesPrompt && req.prefill !== undefined && req.prefill !== "" ? req.prefill : undefined;
@@ -2158,12 +2201,15 @@ export class Turn {
     const messages = !givesPrompt ? [] : req.prefill !== undefined && last?.role === "assistant" && promptText(last) === req.prefill ? req.prompt.slice(0, -1) : req.prompt;
     const fixed = { messages, ...(this.#roleMark !== undefined ? { mark: this.#roleMark } : {}), ...(this.#prompt !== undefined ? { prompt: this.#prompt } : {}), ...(req.presetSampling !== undefined ? { sampling: req.presetSampling } : {}), ...(req.replyMaxTokens !== undefined ? { maxTokens: req.replyMaxTokens } : {}), ...(prefill !== undefined ? { prefill } : {}) };
     const leave = writer.definition.given.includes(WRITER_BRIEF) ? [...(input.leave ?? []), WRITER_BRIEF] : input.leave;
-    return { fixed, channel: writing.channel, ...(leave !== undefined ? { leave } : {}) };
+    writer.session = input.session;
+    // Between its `write_reply` calls its last stretch is kept warm, as the turn's writer is.
+    return { fixed, channel: writing.channel, ...(leave !== undefined ? { leave } : {}), warmBetween: (agent) => writer.stretch === agent.id && writer.writing === undefined && this.#warmBetween() };
   }
 
   /** The writer's stretch, made: its agent writes the part; live, its text goes to the player as it is written, as the turn's writer's does. */
   async #writerMade(writer: StandingWriter, writing: NonNullable<StandingWriter["writing"]>, ref: AgentRef): Promise<void> {
     writing.ref = ref;
+    writer.stretch = ref.id;
     if (!writing.live || writing.shown !== undefined) return;
     const check = await this.#releaseCheck(ref, "narrator-live");
     const shown = new MessageReply({
@@ -2281,6 +2327,9 @@ export class Turn {
       ...this.#keeper(ref),
       ...(this.#hooks !== undefined ? { atRunEnd: () => this.#hooks?.atRunEnd(this.scope, { agent: ref, parent: this.#parents.get(ref.id) ?? parent }) ?? Promise.resolve(undefined) } : {}),
       operation: "writer",
+      // Its conversation is read again at its next part, whether or not it holds a tool; kept warm between its stretches while the reply is not released.
+      readAgain: true,
+      warmBetween: () => this.#warmBetween() && this.#team?.gone(ref.id) !== true,
       reader: async (ctx, question, sources) => (await this.#team?.reader(question, sources, ctx)) ?? { content: [] },
       describe: window !== undefined ? windowed(window, parts) : parts,
       ...(window !== undefined ? { point: window.point() } : {}),
@@ -2310,7 +2359,7 @@ export class Turn {
     const found = fresh.map(({ name, text }) => ({ name, text }));
     const part = template(layout);
     // Without the given part, what is handed goes as it is, one after another.
-    const text = fresh.length === 0 ? "" : (part?.render({ attachments: fresh.map(({ name, text: body, had }) => ({ name, text: body, ...(had ? { changed: true } : {}) })) }).text ?? joined(found.map((item) => item.text)));
+    const text = fresh.length === 0 ? "" : (part?.render({ attachments: fresh.map(({ name, text: body, had }) => ({ name: marksOff(name), text: body, ...(had ? { changed: true } : {}) })) }).text ?? joined(found.map((item) => item.text)));
     const reports = given.missing.flatMap((name) => said?.line("missing", { ...fieldsOf(ref), ref: name }) ?? []);
     return { text: joined([text]), found, sent: sentOf(found, wanted, this.#settings.tokens.charsPerToken), reports };
   }

@@ -36,6 +36,11 @@ function sessions(answer?: (say: Say) => SayAnswer): { api: StandingApi; said: S
       if (key === undefined || key === caller.key) return undefined;
       return { key, ...(id !== undefined ? { plays: { id, name: "Mara" } } : {}) };
     },
+    async resolve(_scope: unknown, definition: string, plays: string | undefined) {
+      const id = plays === undefined ? undefined : ids[plays];
+      const key = definition === "gm" ? "gm" : definition === "character" && id !== undefined ? `character:${id}` : undefined;
+      return key === undefined ? undefined : { key, ...(id !== undefined ? { plays: { id, name: "Mara" } } : {}) };
+    },
     async say(say: Say): Promise<SayAnswer> {
       said.push(say);
       if (answer !== undefined) return answer(say);

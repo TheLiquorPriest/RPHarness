@@ -416,6 +416,13 @@ export class Window {
   readonly #opened = new Map<string, { seen: number; life: WindowLife }>();
   /** Whether what it was shown of a window moved since its window was last kept. */
   #seenMoved = false;
+  /**
+   * Each call's result it let go before it was made again (a restart, a later stretch of a standing
+   * session), by its thing's name, with what was kept of it: where the work it goes on from holds
+   * the result's line already, the thing is let go there, its text and size as kept, and comes back
+   * whole from what was kept.
+   */
+  readonly #restored = new Map<string, KeptThing>();
 
   constructor(deps: WindowDeps, homes: readonly PlacedHome[], things: readonly PlacedThing[], kept?: KeptWindow) {
     this.#d = deps;
@@ -667,6 +674,14 @@ export class Window {
       const name = `call:${message.toolCallId}`;
       if (this.#things.has(name)) continue;
       const text = messageText(message);
+      const saved = this.#restored.get(name);
+      this.#restored.delete(name);
+      // The work holds the line it stood as when it was let go: let go there, whole again from what was kept.
+      if (saved !== undefined && saved.text !== text) {
+        const result = { ...message, content: [{ type: "text", text: saved.text }] } as AgentMessage;
+        this.#things.set(name, { name, kind: "call", what: saved.what, since: saved.since, text: saved.text, tokens: saved.tokens, state: "let_go", ...(saved.note !== undefined ? { note: saved.note } : {}), call: { id: message.toolCallId, tool: message.toolName, result, line: message } });
+        continue;
+      }
       this.#things.set(name, { name, kind: "call", what: { tool: message.toolName }, since: request.call - 1, text, tokens: tokensOf(text, this.#d.ratio), state: "carried", call: { id: message.toolCallId, tool: message.toolName, result: message } });
     }
   }
@@ -1384,6 +1399,7 @@ export class Window {
         this.#things.set(saved.name, { name: saved.name, kind: saved.kind, what: saved.what, since: saved.since, text: saved.text, tokens: saved.tokens, state: "gone", ...(saved.state === "gone" && saved.left !== undefined ? { left: saved.left } : {}) });
       }
       if (saved.back !== undefined) this.#queued.push({ op: "bring_back", name: saved.name, quiet: true, ...(saved.back.after !== undefined ? { after: saved.back.after } : {}) });
+      if (saved.state === "let_go" && saved.kind === "call") this.#restored.set(saved.name, saved);
       if (saved.state === "let_go") this.#queued.push({ op: "let_go", name: saved.name, ...(saved.note !== undefined ? { note: saved.note } : {}), quiet: true });
     }
   }

@@ -640,7 +640,7 @@ for (const [hand, restart] of [["", false], ["", true], ["at-hand:", false], ["a
     const queue = [
       say("1"), ...end("1"),
       say("2"), call("file_read", { path: "persistent-workspace/east.md" }, "r-1"), call("window", { let_go: [{ name: "call:r-1" }] }, "g-1"), call("file_read", { path: "persistent-workspace/west.md" }, "r-2"), ...end("2"),
-      say("3"), call("window", { bring_back: [NAME] }, "b-3"), ...end("3"),
+      say("3"), call("window", {}, "l-3"), call("window", { bring_back: [NAME] }, "b-3"), ...end("3"),
       say("4"), call("window", {}, "l-4"), ...end("4"),
       say("5"), ...end("5"),
     ];
@@ -662,6 +662,14 @@ for (const [hand, restart] of [["", false], ["", true], ["at-hand:", false], ["a
       }
     }
     expect(s.trace.of("compacted").length).toBeGreaterThan(0);
+    // The list says what is true of it while it is summarized: not in the window, at hand or whole alike.
+    let before = resultText(wardenRequests(s, 0).find((request) => resultText(request, "l-3") !== undefined)!, "l-3") ?? "";
+    const kept = /The whole answer is in (\S+?)\.\]/.exec(before)?.[1];
+    if (kept !== undefined) {
+      const [path] = Array.from(new Bun.Glob(`**/${kept}`).scanSync({ cwd: join(s.dir, "files") }));
+      before = path === undefined ? "" : await Bun.file(join(s.dir, "files", path)).text();
+    }
+    expect(before.split("\n").filter((line) => line.startsWith(`${NAME}:`)).map((line) => line.replace(/^.*, age \d+, /, ""))).toEqual(["not in your window since a compaction summarized it."]);
     // Brought back at the end of the third stretch; once in every request after.
     expect(counts[2]!.at(-1)).toBe(1);
     expect([...counts[3]!, ...counts[4]!].every((count) => count === 1)).toBe(true);

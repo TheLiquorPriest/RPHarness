@@ -864,7 +864,8 @@ export class Window {
         what: this.#whatOf(thing),
         tokens: thing.tokens,
         age: Math.max(0, calls - thing.since),
-        state: inside !== undefined ? "inside" : thing.atHand !== undefined ? "at_hand" : thing.state,
+        // At hand only while its line stands: one a compaction summarized or a handoff left is gone, and listed so.
+        state: inside !== undefined ? "inside" : thing.atHand !== undefined && thing.state !== "gone" ? "at_hand" : thing.state,
         ...(thing.note !== undefined ? { note: thing.note } : {}),
         ...(thing.left !== undefined && thing.state === "gone" ? { left: thing.left } : {}),
         ...(inside !== undefined ? { within: inside } : {}),

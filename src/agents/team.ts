@@ -52,7 +52,7 @@ import { keptReaches } from "../tools/files";
 import { reachableName, TOOL_USE } from "../tools/search";
 import { changedText, guidanceChange, guidanceChangedLine, type OpeningBlock, type OpeningMark, openingOf, ownFolderOf, pinsOf } from "../harness/opening";
 import { lines } from "../harness/means";
-import { attach, type Given, type GivenBlock, type Hands, joined, type KindSlice, marksOff, thingOf, type Wanted } from "./attachments";
+import { attach, type Given, type GivenBlock, type Hands, joined, headed, type KindSlice, marksOff, thingOf, type Wanted } from "./attachments";
 import { onConnection } from "../harness/means";
 import { briefPlaced, givenThings, type HandedText, windowed, type Windows } from "../harness/window";
 import type { KeptWindow, PlacedHome } from "../loop/window";
@@ -1061,7 +1061,7 @@ export class Team implements TeamWork {
     // The agent the user talks with has no brief: what its definition gives it goes as it is, and nothing when it is given nothing.
     // A stretch has no brief either: what its definition gives it goes as it is.
     const frame = origin.talk === true || stand !== undefined ? undefined : origin.agent === undefined ? own.jobBrief : own.brief;
-    const brief = frame?.render({ ...fields, ...(ref.job !== undefined ? { job: true } : {}), task: call.brief, attachments: attachments.map(({ name, text }) => ({ name, text })), ...briefFields(call) }).text ?? joined([call.shared ?? "", call.brief, ...attachments.map((block) => block.text)]);
+    const brief = frame?.render({ ...fields, ...(ref.job !== undefined ? { job: true } : {}), task: call.brief, attachments: headed(attachments), ...briefFields(call) }).text ?? joined([call.shared ?? "", call.brief, ...attachments.map((block) => block.text)]);
     const rules = d.rules();
     // A stretch's rules `repeat: once per session` count for its session alone, over its life.
     if (stand?.rules !== undefined) rules.standing(ref, stand.rules);
@@ -1281,7 +1281,7 @@ export class Team implements TeamWork {
     const given = await attach({ env: d.env, scope: d.trace.scope, lines: loaded.lines, most: d.perCall(), moment: momentOf(start), ...(slice !== undefined ? { slice } : {}), ...this.#draft(), ...this.#sharedText(), ...(callers !== undefined ? { window: (name: string) => callers.text(name) } : {}), ...(hands !== undefined ? { hands } : {}) }, ref, wanted);
     const attachments = given.blocks.map((block) => ({ name: block.name, text: block.text }));
     const found: NamedText[] = [...attachments];
-    const brief = loaded.brief?.render({ ...fields, fork: true, task: start.brief, attachments, ...briefFields(start) }).text ?? joined([start.shared ?? "", start.brief, ...given.blocks.map((block) => block.text)]);
+    const brief = loaded.brief?.render({ ...fields, fork: true, task: start.brief, attachments: headed(attachments), ...briefFields(start) }).text ?? joined([start.shared ?? "", start.brief, ...given.blocks.map((block) => block.text)]);
     const now = d.trace.clock.now();
     const briefMessage = placed(userMessage(joined([brief]), now), "brief");
     const answered = source.calls.map(({ id, tool }) => answeredCall(id, tool, loaded.words(id === ctx.callId ? "fork_here" : "fork_elsewhere", fields) ?? "", now));
@@ -1957,7 +1957,7 @@ export class Team implements TeamWork {
     member.found.push(...handed.map(({ name, text }) => ({ name, text })));
     const sent = sentOf(handed, asked, d.terms(member.ref.definition).charsPerToken);
     // Without the given part, what it is given goes as it is, one after another.
-    const text = own.given?.render({ again: true, attachments: handed.map(({ name, text: body, had }) => ({ name, text: body, ...(had ? { changed: true } : { new: true }) })) }).text ?? joined(handed.map((block) => block.text));
+    const text = own.given?.render({ again: true, attachments: handed.map(({ name, text: body, had }) => ({ name: marksOff(name), text: body, ...(had ? { changed: true } : { new: true }) })) }).text ?? joined(handed.map((block) => block.text));
     return { text, sent, reports };
   }
 

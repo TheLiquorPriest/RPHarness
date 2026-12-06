@@ -153,6 +153,11 @@ export function marksOff(ref: string): string {
   return first.startsWith(AT_HAND_MARK) ? first.slice(AT_HAND_MARK.length) : first;
 }
 
+/** What a brief's or a given part's layout heads each item with: its name with neither mark, as the window names its thing, and its text. */
+export function headed(items: readonly { name: string; text: string }[]): { name: string; text: string }[] {
+  return items.map(({ name, text }) => ({ name: marksOff(name), text }));
+}
+
 /** Whether an item is written to be given at hand (`at-hand:<item>`, `first:at-hand:<item>`). */
 export function atHandOf(ref: string): boolean {
   return firstOff(ref).startsWith(AT_HAND_MARK);

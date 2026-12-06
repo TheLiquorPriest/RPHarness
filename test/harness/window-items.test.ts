@@ -188,7 +188,7 @@ test("an agent whose definition does not hold window is handed an item given at 
   expect(times(s.model.requests[1]!, "At hand")).toBe(0);
 });
 
-test("a sub-agent is given an item at hand in its brief as its line, and brings it back whole", async () => {
+test("a sub-agent is given an item at hand in its brief as its line, under a heading that names it without its mark, and brings it back whole", async () => {
   const LEDGER = `Fixture ledger: ${"the north gate is barred at dusk. ".repeat(40)}`.trim();
   const NAME = `given:file:${LEDGER_PATH}`;
   const CHIEF = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [delegate]\n---\nFixture chief: you run the turn.\n";
@@ -208,6 +208,9 @@ test("a sub-agent is given an item at hand in its brief as its line, and brings 
   expect(times(s.model.requests[1]!, LEDGER)).toBe(0);
   expect(times(s.model.requests[1]!, `At hand: ${NAME}`)).toBe(1);
   expect(times(s.model.requests[1]!, "Fixture brief: count the keys.")).toBe(1);
+  // Its heading names it without its mark.
+  expect(times(s.model.requests[1]!, `### file:${LEDGER_PATH}`)).toBe(1);
+  expect(times(s.model.requests[1]!, "at-hand:")).toBe(0);
   expect(times(s.model.requests[2]!, LEDGER)).toBe(1);
 });
 

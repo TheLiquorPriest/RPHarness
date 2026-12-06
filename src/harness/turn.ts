@@ -19,7 +19,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ThinkingContent } from "@earendil-works/pi-ai";
 import { attach, fieldsOf, laneOf, Team, type TeamDeps, type TeamWork } from "../agents";
 import type { DelegateCall } from "../agents/tools";
-import type { KindSlice, Wanted } from "../agents/attachments";
+import { headed, type KindSlice, marksOff, type Wanted } from "../agents/attachments";
 import type { AgentRef, Effort, Environment, HaltCause, JsonObject, JsonValue, KeptMessage, LimitHit, LoreEntry, ModelsApi, Places, Release, ReleaseForm, ReplyError, ReplySink, ResumeOptions, ResumeRefusal, RuleFiring, RuleThen, RunOutcome, SentItem, ToolCtx, TurnMore, TurnOutcome, TurnRequest, Usage, Writer } from "../contract";
 import { CACHE, type CacheDeps, cacheFiles, GUIDES_KEY, hostCached, keepCached, loreKey, PROMPT_MAP_KEY, readCached, standing } from "../sessions/cache";
 import { createFacts, loadGuidance, type PartFields } from "../files";
@@ -1320,7 +1320,7 @@ export class Turn {
     const found = given.blocks.map((block): HandedText => ({ name: block.name, text: block.text, ...(block.thing !== undefined ? { thing: block.thing } : {}), ...(block.title !== undefined ? { title: block.title } : {}), ...(block.slice !== undefined ? { slice: block.slice } : {}), ...(block.atHand === true ? { atHand: {} } : {}) }));
     const part = template(layout);
     if (part === undefined) return { text: joined(given.blocks.map((block) => block.text)), handed, found };
-    return { text: joined([part.render({ ...(given.blocks.length > 0 ? { attachments: found.map(({ name, text }) => ({ name, text })) } : {}), ...(given.missing.length > 0 ? { missing: given.missing } : {}) }).text]), handed, found };
+    return { text: joined([part.render({ ...(given.blocks.length > 0 ? { attachments: headed(found) } : {}), ...(given.missing.length > 0 ? { missing: given.missing } : {}) }).text]), handed, found };
   }
 
   /** The connection a definition names: `default` (or none) is the default connection; any other name is a connection's name or id. The effort is the one the settings and its header give an agent of it. */
@@ -2325,7 +2325,7 @@ export class Turn {
     const found = fresh.map(({ name, text }) => ({ name, text }));
     const part = template(layout);
     // Without the given part, what is handed goes as it is, one after another.
-    const text = fresh.length === 0 ? "" : (part?.render({ attachments: fresh.map(({ name, text: body, had }) => ({ name, text: body, ...(had ? { changed: true } : {}) })) }).text ?? joined(found.map((item) => item.text)));
+    const text = fresh.length === 0 ? "" : (part?.render({ attachments: fresh.map(({ name, text: body, had }) => ({ name: marksOff(name), text: body, ...(had ? { changed: true } : {}) })) }).text ?? joined(found.map((item) => item.text)));
     const reports = given.missing.flatMap((name) => said?.line("missing", { ...fieldsOf(ref), ref: name }) ?? []);
     return { text: joined([text]), found, sent: sentOf(found, wanted, this.#settings.tokens.charsPerToken), reports };
   }

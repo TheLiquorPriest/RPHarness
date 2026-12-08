@@ -118,6 +118,8 @@ test("the rescue never writes over a whole: an answer cut to fit, then turned in
   const line = answered(s.model.requests[1]!.messages, "x-1");
   expect(line).toStartWith(`[survey answered ${Math.ceil(HUGE.length / 3.2)} tokens (${HUGE.length} characters)`);
   expect(keptAt(line)).toBe(path);
+  // The rescue's line never asks for the call again: that would bring back what did not fit.
+  expect(line).not.toContain("again with whole true");
   const whole = await s.host.files.read(scope, path);
   expect(whole.status === "read" ? whole.text.startsWith(HUGE) : false).toBe(true);
 });

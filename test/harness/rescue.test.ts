@@ -94,7 +94,10 @@ test("a durable thread holds an answer laid whole under a large window; its wind
   await s.harness.talk!(THREAD, "keeper", "Fixture: what is on the shelves?", next);
   expect(next.text).toBe("Rope and tar on every shelf.");
   const again = s.model.requests[2]!;
-  expect(answered(again.messages, "r-1")).toStartWith("[file_read answered ");
+  const line = answered(again.messages, "r-1");
+  expect(line).toStartWith(`[file_read answered ${Math.ceil(LEDGER.length / 3.2)} tokens (${LEDGER.length} characters)`);
+  // Turned at a later message, by a run of its own: the line names the read as it was saved whole when it was made, and keeps nothing new.
+  expect(keptAt(line)).toContain("/queries/");
   expect(all(again)).not.toContain("Fixture ledger shelf 3, line 7");
   expect(s.trace.of("compacted")).toEqual([]);
 });

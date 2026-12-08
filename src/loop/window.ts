@@ -138,8 +138,6 @@ export interface KeptThing {
   textHash?: string;
   /** Its copies add (`PlacedThing.adds`). */
   adds?: true;
-  /** The door's line that stands for it while it is let go (`Thing.door`): after a restart its place holds that line again, byte for byte. */
-  door?: string;
   /** A call's answer as its gate laid it: where its whole stands and its size (`Thing.whole`), which a rescue's line names. */
   whole?: WholeAnswer;
 }
@@ -899,7 +897,7 @@ export class Window {
       // The work holds the line it stood as when it was let go: let go there, whole again from what was kept.
       if (saved !== undefined && (saved.unreadable === true || (kept !== undefined && kept !== text))) {
         const result = kept === undefined ? message : ({ ...message, content: [{ type: "text", text: kept }] } as AgentMessage);
-        this.#things.set(name, { name, kind: "call", what: saved.what, since: saved.since, text: kept ?? text, tokens: saved.tokens, state: "let_go", ...(saved.note !== undefined ? { note: saved.note } : {}), ...(saved.door !== undefined ? { door: saved.door } : {}), ...(saved.whole !== undefined ? { whole: saved.whole } : {}), ...unreadableOf(saved), call: { id: message.toolCallId, tool: message.toolName, result, line: message } });
+        this.#things.set(name, { name, kind: "call", what: saved.what, since: saved.since, text: kept ?? text, tokens: saved.tokens, state: "let_go", ...(saved.note !== undefined ? { note: saved.note } : {}), ...(saved.whole !== undefined ? { whole: saved.whole } : {}), ...unreadableOf(saved), call: { id: message.toolCallId, tool: message.toolName, result, line: message } });
         continue;
       }
       // As its gate laid it: where its whole stands, which a rescue's line names; kept from before a restart where its gate is gone.
@@ -1925,8 +1923,7 @@ export class Window {
         ...(handed !== undefined && thing.atHand !== undefined ? { atHand: thing.atHand } : {}),
         ...(handed !== undefined && thing.piece !== undefined ? { piece: thing.piece } : {}),
         ...(thing.adds === true ? { adds: true as const } : {}),
-        // The door's line it stands as while let go, and where its whole stands: a restart lays the same line, and a rescue after it names the same whole.
-        ...(thing.door !== undefined && thing.state === "let_go" ? { door: thing.door } : {}),
+        // Where its whole stands: a rescue after a restart names the same whole. Its door's line is the work's own, which holds it as it was laid.
         ...(thing.whole !== undefined ? { whole: thing.whole } : {}),
       });
     }

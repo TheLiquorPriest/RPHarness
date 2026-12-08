@@ -34,7 +34,7 @@ import { createHash } from "node:crypto";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Message, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { AgentRef, AttachMoment, BodyFields, ConsentGrant, Effort, Environment, JsonValue, LimitHit, Log, ModelLimits, Scope, SentItem, ToolCtx } from "../contract";
-import { givenFor, loadGuidance, mayStart, maySpeak, purposeFields } from "../files";
+import { givenFor, loadGuidance, mayStart, maySpeak, permittedNames, purposeFields } from "../files";
 import type { AgentDefinition, DefinitionLimits, Fields, Guidance, LinesPart, PromptPart, RuleRun, SkillChoices, TemplatePart } from "../files/api";
 import { listOnce } from "../files/template";
 import { assistantMessage, promptMessages, systemMessage, userMessage } from "../harness/prompt";
@@ -632,7 +632,10 @@ export class Team implements TeamWork {
     const { words } = loaded;
     // A definition's `start` (a whole file's `starts:`) names the profiles its agent may start; a whole file without the line, any.
     const own = await d.guidance.definition(ctx.agent.definition);
-    if (own !== undefined && !mayStart(own, call.agent)) return answer(words("not_allowed", { agent: call.agent, starts: own.starts ?? [], ...((own.starts?.length ?? 0) > 0 ? { listed: true } : {}) }), true);
+    if (own !== undefined && !mayStart(own, call.agent)) {
+      const starts = permittedNames(own, "start");
+      return answer(words("not_allowed", { agent: call.agent, starts, ...(starts.length > 0 ? { listed: true } : {}) }), true);
+    }
     // A definition that stands is reached as its session: the call says the brief to it, and waits for its answer.
     const session = await this.#reach(call.agent, call.plays, ctx.agent);
     if (session !== undefined) return this.#toSession(session, call, ctx, loaded);
@@ -888,8 +891,10 @@ export class Team implements TeamWork {
    * started.
    */
   #refusal(ctx: ToolCtx, definition: AgentDefinition | undefined, agent: string, piece: TaskPiece, agents: number | undefined, per: "job" | "turn", words: Words): string | undefined {
-    const starts = definition?.starts ?? [];
-    if (definition !== undefined && !mayStart(definition, agent)) return words("not_allowed", { agent, starts: [...starts], ...(starts.length > 0 ? { listed: true } : {}) }) ?? "";
+    if (definition !== undefined && !mayStart(definition, agent)) {
+      const starts = permittedNames(definition, "start");
+      return words("not_allowed", { agent, starts, ...(starts.length > 0 ? { listed: true } : {}) }) ?? "";
+    }
     if (piece.fork === true && agent !== ctx.agent.definition) return words("fork_other", { agent, definition: ctx.agent.definition }) ?? "";
     if (piece.fork === true && piece.plays !== undefined && ctx.agent.plays === undefined) return words("fork_plays", { agent, asked: piece.plays }) ?? "";
     // Whom the caller plays, by the name it is told (`#fields`), never by the host's id its ref keeps: a piece that names it by that name plays the same.
@@ -1613,8 +1618,10 @@ export class Team implements TeamWork {
     if (call.to === "" || scope === undefined || standing === undefined) return answer(words("said_off", { to: call.to, no_session: true }), true);
     const target = targetOf(call.to);
     const speaker = await d.guidance.definition(ctx.agent.definition);
-    const speaks = speaker?.speaks;
-    const refused = (to: string): LoopToolResult => answer(words("speaks", { to, speaks: speaks ?? [], ...(speaks !== undefined && speaks.length > 0 ? { listed: true } : {}) }), true);
+    const refused = (to: string): LoopToolResult => {
+      const speaks = speaker === undefined ? [] : permittedNames(speaker, "speak");
+      return answer(words("speaks", { to, speaks, ...(speaks.length > 0 ? { listed: true } : {}) }), true);
+    };
     const wait = call.wait === true;
     const urgent = call.urgent === true;
     const purpose = { ...(call.for !== undefined ? { purpose: call.for } : {}), ...(call.leave !== undefined ? { leave: call.leave } : {}) };

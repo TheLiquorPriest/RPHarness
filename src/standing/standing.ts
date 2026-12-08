@@ -824,11 +824,13 @@ export class Standing implements StandingApi {
     const scope: Scope & { turn: string } = { user: chat.user, chat: chat.chat, session: record.session, turn };
     // The host is asked with no turn where the stretch's is before any turn: the chat has played none.
     const asked: Scope = turn === BEFORE_ANY ? { user: chat.user, chat: chat.chat, session: record.session } : scope;
+    // A session kept under a definition's old name keeps its key and its record; its agent is of the definition's new name.
+    const definition = (await this.#d.guidance(asked).moved?.())?.definition(session.definition) ?? session.definition;
     let cause: CauseState;
     let owner: OwnerRun | undefined;
     if ("cause" in pick) cause = pick.cause;
     else {
-      owner = await this.#d.ownerRun(scope, session.key, session.definition);
+      owner = await this.#d.ownerRun(scope, session.key, definition);
       this.cause(owner);
       cause = this.#causes.get(owner.ids.run)!;
     }
@@ -862,7 +864,7 @@ export class Standing implements StandingApi {
       // The earliest of the items it begins with that wakes: who it answers a question to.
       const waker = items.find((item) => item.wake);
       const made = await team.make({
-        definition: session.definition,
+        definition,
         key: session.key,
         session: record.session,
         ...(plays !== undefined ? { plays } : {}),
@@ -886,7 +888,7 @@ export class Standing implements StandingApi {
       stretch.ref = made.ref;
       stretch.runner = made.runner;
       const { trace } = run;
-      if (owner !== undefined) trace.event(made.ref, undefined, { kind: "run_started", run: "stretch", lead: session.definition });
+      if (owner !== undefined) trace.event(made.ref, undefined, { kind: "run_started", run: "stretch", lead: definition });
       for (const item of items) {
         for (const event of chat.untold.get(item.id) ?? []) trace.host(event);
         chat.untold.delete(item.id);

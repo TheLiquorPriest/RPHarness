@@ -71,7 +71,7 @@
 // (`folder.ts`), each key found by the one order (`order.ts`); a whole file of the agent's name read in
 // the place of every folder of ours (section 8.2). Names that moved are read as the new ones (`moved.ts`).
 
-import type { AgentRef, BodyFields, DefinitionKeySource, DefinitionView, Effort, FactDef, FactsPort, FactValue, FileProblem, FilesPort, JsonObject, JsonValue, Layer, LayerLevel, RuleView, RunScope, Scope, SkillMode, StackLeft, StackPart, SwitchesPort, ToolResult, ToolsAs, UserScope, WorkflowPhase } from "../contract/index";
+import type { AgentRef, BodyFields, DefinitionKeySource, DefinitionPartView, DefinitionView, Effort, FactDef, FactsPort, FactValue, FileProblem, FilesPort, JsonObject, JsonValue, Layer, LayerLevel, RuleView, RunScope, Scope, SkillMode, StackLeft, StackPart, SwitchesPort, ToolResult, ToolsAs, UserScope, WorkflowPhase } from "../contract/index";
 import type { FolderFileKind, Way } from "./folder";
 import type { Moves } from "./moved";
 import type { Fired, RunEndRules, StreamRules } from "../loop/rules";
@@ -223,10 +223,10 @@ export interface DefinitionPart {
 
 /**
  * Where each tool stands for an agent beyond its fixed list, where `tools` and `outOfReach` cannot
- * say it (a tool of its own set to `reach` or `off`, a family within reach, `"*"`, what a host added):
- * for each section of its run, the more particular first, each tool named and each family named with
- * its state, and what `"*"` gives the rest. A tool's own entry decides it, else its family's, else
- * `"*"`, section by section; nothing set, it is within reach.
+ * say it (a tool of its own set to `reach` or `off`, a family within reach, `tools."*"`, what a host
+ * added): for each section of its run, the more particular first, each tool named and each family
+ * named with its state, and what `tools."*"` gives the rest. A tool's own entry decides it, else its
+ * family's, else `tools."*"`, section by section; nothing set, it is within reach.
  */
 export interface ToolStates {
   sections: { tools: Record<string, "held" | "reach" | "off">; families: Record<string, "reach" | "out">; every?: "reach" | "off" }[];
@@ -293,7 +293,8 @@ export interface AgentDefinition {
   /**
    * The profiles its agent may start (`starts:`, series 1.2's plan, its section 7.3), by their
    * definitions' names: a start of any other, by `delegate` or a piece of `task`, is answered with
-   * why. Absent where its header has no such line: it may start any.
+   * why. Absent where its header has no such line: it may start any. A whole file's alone: a
+   * folder's rights are its keys (`permissions.yml`'s `start`), which `mayStart` reads.
    */
   starts?: string[];
   limits: DefinitionLimits;
@@ -313,7 +314,8 @@ export interface AgentDefinition {
   /**
    * Its header's `speaks:`: whom its agents may speak to with `say`, each a pattern as written
    * (`@character:*`, `@gm`, a shared window's name). Absent where its header has no such line: every
-   * session of the chat, and every window it is a member of.
+   * session of the chat, and every window it is a member of. A whole file's alone: a folder's rights
+   * are its keys (`permissions.yml`'s `speak`), which `maySpeak` reads.
    */
   speaks?: string[];
   /** Its body: the agent's instructions, a template a sub-agent's run fills with `BODY_FIELDS` (`You are {{plays}}.`). For a folder, its parts in order, each rendered alone. */
@@ -325,6 +327,8 @@ export interface AgentDefinition {
   form: "folder" | "file";
   /** Its prompt's parts in the order its agents get them, each its own entry of the stack. */
   parts: DefinitionPart[];
+  /** Beside a whole file, each markdown part of the user's at a level farther than it: held by it, not in force (section 8.2). Absent where there is none. */
+  heldParts?: DefinitionPartView[];
   /** Where each key in force for its run is set, and each key of the user's a whole file keeps from standing. */
   sources: DefinitionKeySource[];
   /** Its keys for its run, with where each is set: what no reader above reads yet is read here. */

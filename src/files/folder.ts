@@ -46,6 +46,16 @@ export const IDENTITY = "identity";
 export const SYSTEM_PROMPT = "system-prompt";
 export const OWN_PART = "own";
 
+/** Whether a file of a folder of the agents' folder makes its folder an agent's (`agent.yml`, `identity.md`, `system-prompt.md`): any other markdown alone makes none. */
+export function makesAgent(file: string): boolean {
+  return file === "agent.yml" || file === `${IDENTITY}.md` || file === `${SYSTEM_PROMPT}.md`;
+}
+
+/** Whether a file is YAML by its name (`.yml`, `.yaml`). */
+export function isYaml(file: string): boolean {
+  return file.endsWith(".yml") || file.endsWith(".yaml");
+}
+
 /** What the names a key gives are, so a name that moved is read as the new one: a definition's, a skill's, a family's, a pattern of whom one speaks to, a window's. */
 type Names = "definition" | "skill" | "family" | "pattern" | "window" | undefined;
 
@@ -60,7 +70,7 @@ type Takes =
   /** What its setting takes, by the setting's own declaration. */
   | { readonly type: "setting"; readonly def: SettingDef }
   | { readonly type: "count"; readonly least: number; readonly none: boolean }
-  /** A mapping of names to states; `"*"` takes `every`. `names` says what its names are, so a name that moved is read as the new one. */
+  /** A mapping of names to states; `"*"` takes `every`, and a mapping whose `every` is empty takes no `"*"`. `names` says what its names are, so a name that moved is read as the new one. */
   | { readonly type: "entries"; readonly states: readonly string[]; readonly every: readonly string[]; readonly names?: Names }
   /** A mapping of keys of its own (`limits`, `reply`). */
   | { readonly type: "keys"; readonly keys: Readonly<Record<string, Takes>> }
@@ -109,7 +119,8 @@ const KEYS: Readonly<Record<FolderFileKind, Readonly<Record<string, Takes>>>> = 
   config: CONFIG,
   tools: {
     tools: { type: "entries", states: ["held", "reach", "off"], every: ["reach", "off"] },
-    families: { type: "entries", states: ["reach", "out"], every: ["reach", "out"], names: "family" },
+    // `families` takes no `"*"`: a tool stands by its own entry, then its family's, then `tools."*"`.
+    families: { type: "entries", states: ["reach", "out"], every: [], names: "family" },
     settings: { type: "own" },
   },
   skills: { skills: { type: "entries", states: SKILL_MODES, every: SKILL_MODES, names: "skill" } },
@@ -177,7 +188,7 @@ export interface WrittenEntry {
 export interface SectionKeys {
   /** Each key it sets, by its path within the section (`effort`, `limits.calls`, `sizes.tellTokens`). */
   readonly keys: Map<string, Written>;
-  /** Each mapping it sets to `~` whole (`limits`, `skills`, `tools`), by its path: what the user's farther levels set of it is taken back. */
+  /** Each mapping it sets to `~` whole (`limits`, `skills`, `tools`; one tool's settings as `settings.<tool>`), by its path: what the user's farther levels set of it is taken back. */
   readonly back: Map<string, Written>;
   /** Each mapping of names to states, by its path, its entries in the order written. */
   readonly entries: Map<string, Map<string, WrittenEntry>>;
@@ -236,7 +247,7 @@ const WORDS = {
   state: (path: string, all: readonly string[], value: JsonValue | undefined) => `\`${path}\` is one of ${states(all)}, as a quoted word; ${shown(value)} is not, so it is left out.`,
   truth: (path: string, value: JsonValue | undefined) => `\`${path}\` is true or false; ${shown(value)} is neither, so it is left out.`,
   whole: (path: string, least: number, none: boolean, value: JsonValue | undefined) => `\`${path}\` is a whole number of ${least} or more${none ? ", or `~` for none" : ""}; ${shown(value)} is not, so it is left out.`,
-  number: (path: string, value: JsonValue | undefined) => `\`${path}\` is a number, or \`~\` for none; ${shown(value)} is not, so it is left out.`,
+  number: (path: string, bound: string, value: JsonValue | undefined) => `\`${path}\` is a number${bound}, or \`~\` for none; ${shown(value)} is not, so it is left out.`,
   name: (path: string, value: JsonValue | undefined) => `\`${path}\` is one name, as a quoted word, or \`~\`; ${shown(value)} is not, so it is left out.`,
   maps: (path: string) => `\`${path}\` maps each name to its state, one \`name: "state"\` line each. As written it is left out.`,
   form: (path: string) => `\`${path}\` is a state as a quoted word, or \`{ state: "on", before: <name> }\`. As written it is left out.`,
@@ -244,6 +255,7 @@ const WORDS = {
   agentSection: (section: string) => `\`agent.yml\` takes no sections: what kind of agent this is does not change with how it is run. \`${section}\` is left out.`,
   sharedKey: (key: string) => `\`${key}\` is read from an agent's own folder alone, since it says which shared folders are that agent's. Here it is left out.`,
   nothing: (mapping: string, name: string, what: string) => `\`${mapping}\` names ${name}, and there is no ${what} of that name. It is left out.`,
+  holdsKeys: (path: string) => `\`${path}\` holds keys of its own, each on a line under it. As written it is left out.`,
 };
 
 /** The sentence of a `before:` that names no entry of its mapping. */
@@ -268,7 +280,24 @@ export function promptNothing(name: string): string {
 
 /** The sentence of a folder of keys that belongs to no agent. */
 export function keysForNobody(folder: string): string {
-  return `\`${folder}\` holds keys and belongs to no agent: no level has an \`agent.yml\`, a prompt part or a whole file of that name. None of it is read.`;
+  return `\`${folder}\` holds keys and belongs to no agent: no level has an \`agent.yml\`, an \`identity.md\`, a \`system-prompt.md\` or a whole file of that name. None of it is read.`;
+}
+
+/** The sentence of a YAML file in an agent's folder, or in a folder for many agents, that is none of the six. */
+export function notAFolderFile(file: string): string {
+  return `\`${file}\` is no file of an agent's folder: its YAML files are \`agent.yml\`, \`config.yml\`, \`tools.yml\`, \`skills.yml\`, \`permissions.yml\` and \`context.yml\`. It is not read.`;
+}
+
+/** The sentence of a file kept under a name that moved, where one of the new name stands at the same level. */
+export function keptUnderOld(file: string, old: string, now: string, other: string): string {
+  return `\`${file}\` is kept under ${old}, which is ${now} now, and \`${other}\` stands at the same level. This one is not read.`;
+}
+
+/** What a number's setting declares it takes, as the number sentence says it: from its least to its most, either alone, or nothing. */
+function boundOf(least: number | undefined, most: number | undefined): string {
+  if (least !== undefined && most !== undefined) return ` from ${least} to ${most}`;
+  if (least !== undefined) return ` of ${least} or more`;
+  return most !== undefined ? ` of ${most} or less` : "";
 }
 
 /** The sentence of a key that names a tool, a family of tools, a skill or an agent there is none of. */
@@ -485,7 +514,7 @@ export function readFolderFile(file: FileText, kind: FolderFileKind, ctx: Folder
         if (checked.ok) return set(checked.value);
         const t = takes.def.takes;
         if (t.type === "whole") return say(full, WORDS.whole(path, t.least, takes.def.orNone === true, given as JsonValue));
-        if (t.type === "number") return say(full, WORDS.number(path, given as JsonValue));
+        if (t.type === "number") return say(full, WORDS.number(path, boundOf(t.least, t.most), given as JsonValue));
         if (t.type === "oneOf") return say(full, WORDS.state(path, t.values, given as JsonValue));
         return say(full, WORDS.name(path, given as JsonValue));
       }
@@ -509,6 +538,11 @@ export function readFolderFile(file: FileText, kind: FolderFileKind, ctx: Folder
           const entry = entryOf(raw);
           if (entry === undefined) {
             say(entryPath, WORDS.form(pathText(entryPath)));
+            continue;
+          }
+          // A mapping that takes no `"*"` (`families`) says one written there names nothing, as it names no family of tools.
+          if (trimmed === EVERY && takes.every.length === 0) {
+            say(entryPath, WORDS.nothing(path, JSON.stringify(EVERY), "family of tools"));
             continue;
           }
           const allowed = trimmed === EVERY ? takes.every : takes.states;
@@ -535,11 +569,7 @@ export function readFolderFile(file: FileText, kind: FolderFileKind, ctx: Folder
           into.back.set(key, { value: null, line });
           return;
         }
-        if (!isMapping(given)) {
-          // A mapping of keys that each take a state is a mapping of names to states as the sentence has it; another has no sentence.
-          if (Object.values(takes.keys).every((one) => one.type === "state")) say(full, WORDS.maps(path));
-          return;
-        }
+        if (!isMapping(given)) return say(full, WORDS.holdsKeys(path));
         for (const [sub, inner] of Object.entries(given)) {
           const of = takes.keys[sub];
           if (of === undefined) say([...full, sub], WORDS.noKey(pathText([...full, sub]), name, path, Object.keys(takes.keys)));
@@ -552,12 +582,23 @@ export function readFolderFile(file: FileText, kind: FolderFileKind, ctx: Folder
           into.back.set(key, { value: null, line });
           return;
         }
-        if (!isMapping(given)) return;
+        if (!isMapping(given)) return say(full, WORDS.holdsKeys(path));
         for (const [tool, settings] of Object.entries(given)) {
-          if (!isMapping(settings)) continue;
+          const toolPath = [...full, tool];
+          // A tool named here is checked against the tools a run is given, as one named under `tools` is.
+          tools.push({ name: tool, what: "tool", mapping: path, line: index.line(toolPath) });
+          // One tool's own settings set to `~` take back what the user's farther levels set of them.
+          if (settings === null) {
+            into.back.set(`${key}.${tool}`, { value: null, line: index.line(toolPath) });
+            continue;
+          }
+          if (!isMapping(settings)) {
+            say(toolPath, WORDS.holdsKeys(pathText(toolPath)));
+            continue;
+          }
           const kept = into.own.get(tool) ?? new Map<string, Written>();
           into.own.set(tool, kept);
-          for (const [sub, inner] of Object.entries(settings)) kept.set(sub, { value: inner as JsonValue, line: index.line([...full, tool, sub]) });
+          for (const [sub, inner] of Object.entries(settings)) kept.set(sub, { value: inner as JsonValue, line: index.line([...toolPath, sub]) });
         }
         return;
       }
@@ -592,19 +633,28 @@ export function readFolderFile(file: FileText, kind: FolderFileKind, ctx: Folder
       for (const inner of isMapping(given) ? Object.keys(given) : [""]) say(inner === "" ? [top] : [top, inner], WORDS.agentSection(pathText(inner === "" ? [top] : [top, inner])));
       continue;
     }
+    // `session.<key>` is a section of `config.yml` alone: in another file `session` is said as no section, whatever it holds.
+    if (top === "session" && kind !== "config") {
+      for (const inner of isMapping(given) ? Object.keys(given) : [""]) say(inner === "" ? [top] : [top, inner], WORDS.section(pathText(inner === "" ? [top] : [top, inner]), name));
+      continue;
+    }
     if (!isMapping(given)) {
-      say([top], WORDS.section(top, name));
+      say([top], WORDS.holdsKeys(top));
       continue;
     }
     for (const [sub, inner] of Object.entries(given)) {
-      const taken = top === "for" ? sub.trim() !== "" : top === "as" ? (WAYS as readonly string[]).includes(sub) : top === "playing" ? sub === "user" : kind === "config" && sub.trim() !== "";
+      const taken = top === "for" ? sub.trim() !== "" : top === "as" ? (WAYS as readonly string[]).includes(sub) : top === "playing" ? sub === "user" : sub.trim() !== "";
       if (!taken) {
         say([top, sub], WORDS.section(pathText([top, sub]), name));
         continue;
       }
+      if (!isMapping(inner)) {
+        say([top, sub], WORDS.holdsKeys(pathText([top, sub])));
+        continue;
+      }
       const into = sections.get(`${top}.${sub}`) ?? emptySection();
       sections.set(`${top}.${sub}`, into);
-      if (isMapping(inner)) section([top, sub], inner, sectionKeys(kind, top), into);
+      section([top, sub], inner, sectionKeys(kind, top), into);
     }
   }
   return { read, problems };

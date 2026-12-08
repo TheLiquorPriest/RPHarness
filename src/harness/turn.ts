@@ -316,7 +316,8 @@ export class Turn {
   readonly run: string;
   readonly scope: TurnRequest["scope"];
   readonly #c: TurnCore;
-  readonly #req: TurnRequest;
+  /** The request; its lead, where it names one by a name that moved, the new one once the turn plays. */
+  #req: TurnRequest;
   readonly #sink: ReplySink;
   readonly #trace: RunTrace;
   readonly #lead: AgentRef;
@@ -479,11 +480,14 @@ export class Turn {
     // The lead is spoken to by its definition's name (`@<definition>`): its session's key while its run works.
     this.#lead = { id: core.ids(), definition: req.lead, key: req.lead };
     const files = core.env.files;
+    // The names that moved, as the host gives them, reach every read of the turn's files.
+    const moved = files.moved?.bind(files);
     this.#env = {
       ...core.env,
       files: {
         layers: (scope) => files.layers(scope),
         places: (scope, agent) => files.places(scope, agent),
+        ...(moved !== undefined ? { moved } : {}),
         find: (scope, query) => files.find(scope, query),
         write: (scope, path, op, by) => {
           if (by !== "owner") this.#writing(path, by);
@@ -599,10 +603,17 @@ export class Turn {
 
   async #play(): Promise<RunOutcome> {
     const { env } = this.#c;
-    const req = this.#req;
     const scope = this.scope;
     const guidance = loadGuidance(env.files, scope, { rendered: this.#c.fields.keeper(env.store, scope, env.log) });
     this.#guidance = guidance;
+    // A lead its request names by a name that moved is the new one, from its ref on: its rules, its trace and its opening go by it.
+    const moves = await guidance.moved();
+    const named = moves.definition(this.#req.lead);
+    if (named !== this.#req.lead) {
+      this.#req = { ...this.#req, lead: named };
+      Object.assign(this.#lead, { definition: named, key: named });
+    }
+    const req = this.#req;
     const [settings, places, definition, progress, notices, toolNotices, frame, contract, briefing, carried, roleNote, file] = await Promise.all([
       readSettings(guidance, env, scope),
       env.files.places(scope),
@@ -639,7 +650,7 @@ export class Turn {
     this.#places = places;
     // The shared windows the turn reaches, as the chat's line stands; its reply draft is the window `reply`, with what an earlier run of this turn left in its folder (a turn gone on with).
     const sharedWindows = openWindows(
-      { files: env.files, scope, ...(places.turn !== undefined ? { turn: places.turn } : {}), places: async () => places, line: this.#c.standing.line(scope), trace: this.#trace, track: (write) => void this.#tell(write), log: env.log, draft: places.turn === undefined ? [] : await readDraft(env.files, scope, places.turn) },
+      { files: env.files, scope, ...(places.turn !== undefined ? { turn: places.turn } : {}), places: async () => places, line: this.#c.standing.line(scope), trace: this.#trace, track: (write) => void this.#tell(write), log: env.log, draft: places.turn === undefined ? [] : await readDraft(env.files, scope, places.turn), moves },
       async () => {
         const layout = template(await guidance.part("window-kept"));
         return layout === undefined ? undefined : (fields) => layout.render(fields).text;

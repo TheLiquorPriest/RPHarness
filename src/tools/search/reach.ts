@@ -30,20 +30,20 @@ export interface AgentReach {
   fixed: readonly string[];
   /** Families its definition keeps out of its reach. A tool of one that its fixed list names is still held. */
   outOfReach: readonly string[];
-  /** Where each tool stands where its definition says more than `outOfReach` can (`tools.yml`: a tool of its own off or within reach, a family within reach, `"*"`); in its place where given. */
+  /** Where each tool stands where its definition says more than `outOfReach` can (`tools.yml`: a tool of its own off or within reach, a family within reach, `tools."*"`); in its place where given. */
   states?: ToolStates;
 }
 
 /**
  * Where a tool stands by a definition's states (`4.01-definitions.md`, section 2.1): section by
- * section, the more particular first, its own entry, else its family's, else `"*"`; nothing set,
- * within reach.
+ * section, the more particular first, its own entry, else its family's, else `tools."*"`; nothing
+ * set, within reach.
  */
 export function toolState(states: ToolStates, tool: { name: string; family: string }): "held" | "reach" | "off" {
   for (const section of states.sections) {
     const own = Object.hasOwn(section.tools, tool.name) ? section.tools[tool.name] : undefined;
     if (own !== undefined) return own;
-    const family = Object.hasOwn(section.families, tool.family) ? section.families[tool.family] : Object.hasOwn(section.families, "*") ? section.families["*"] : undefined;
+    const family = Object.hasOwn(section.families, tool.family) ? section.families[tool.family] : undefined;
     if (family !== undefined) return family === "out" ? "off" : "reach";
     if (section.every !== undefined) return section.every;
   }

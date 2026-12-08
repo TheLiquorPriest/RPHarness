@@ -21,7 +21,7 @@
 // until he answers.
 import type { DelegateCall } from "../agents/tools";
 import type { JobAnswer, JobDayCount, JobLimits, JobPage, JobQuery, JobRefusal, JobResumeOptions, JobsApi, JobStart, JobState, JobStopper, JobSwitches, JobView, JsonValue, LimitHit, ResumePoint, RunScope, Scope, TagCheck, ToolCtx, Usage, UserScope } from "../contract";
-import { givenFor, loadGuidance, mayStart, purposeFields } from "../files";
+import { givenFor, loadGuidance, mayStart, permittedNames, purposeFields } from "../files";
 import type { Fields, LinesPart } from "../files/api";
 import { lines } from "../harness/means";
 import { type ConnectionCounts, jobCountsFor, readSettings, type Settings } from "../harness/settings";
@@ -176,7 +176,7 @@ export class Jobs implements JobsApi, JobsWork {
       const own = await guidance.definition(ctx.agent.definition);
       if (own !== undefined && !mayStart(own, moved.agent)) {
         run.started -= 1;
-        const starts = own.starts ?? [];
+        const starts = permittedNames(own, "start");
         return answer(part?.line("not_allowed", { agent: moved.agent, starts: [...starts], ...(starts.length > 0 ? { listed: true } : {}) }), true);
       }
       const { limits } = found;

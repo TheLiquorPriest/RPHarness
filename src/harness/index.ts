@@ -12,6 +12,7 @@ import type { Environment, HandedPart, Harness, HarnessOptions, JsonObject, Json
 import { hookSettings, Hooks, type HookTrace, scopeJson } from "../external/hooks";
 import { listFacts, loadGuidance, PartFields, partsApi } from "../files";
 import { limitsWritten } from "../files/definitions";
+import { readMoves } from "../files/moved";
 import { workflowView } from "../files/workflows";
 import { createModelLayer, modelTexts } from "../model";
 import type { ModelSource } from "../model/source";
@@ -132,7 +133,8 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       const kept = template(await loadGuidance(env.files, where).part("window-kept"));
       return kept === undefined ? undefined : (fields: JsonObject) => kept.render(fields).text;
     };
-    return openWindows({ files: env.files, scope: where, places: () => env.files.places(where), line: standing.line(where), trace, track, log: env.log }, layout);
+    // The names that moved, read before the windows open, so a call that names a window by an old name finds the new from the first.
+    return openWindows({ files: env.files, scope: where, places: () => env.files.places(where), line: standing.line(where), trace, track, log: env.log, moves: await readMoves(env.files, where) }, layout);
   };
   // What a window is read whole by, outside any run (`Harness.windows.read`): its files as the line of the scope's turn stands.
   const readWindow = windowReader({ files: env.files, places: (scope) => env.files.places(scope), line: (scope) => standing.line(scope) });

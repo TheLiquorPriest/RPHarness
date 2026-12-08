@@ -15,7 +15,7 @@
 
 import type { DefinitionKeySource, JsonValue, LayerLevel } from "../contract/index";
 import type { DefinitionKeys, RunAs, Settled, SettledEntry, ToolStates } from "./api";
-import { EVERY, type FolderFile, type FolderFileKind, FOLDER_FILES, isPattern, pathText, type WrittenEntry } from "./folder";
+import { emptySection, EVERY, type FolderFile, type FolderFileKind, FOLDER_FILES, IDENTITY, isPattern, OWN_PART, pathText, SYSTEM_PROMPT, type WrittenEntry } from "./folder";
 import { LEVEL_ORDER } from "./tree";
 
 /** One folder of an agent's at one level, as the order walks them. */
@@ -35,6 +35,20 @@ export interface Chain {
   readonly places: readonly Place[];
   /** The whole file in ours' place, where there is one: its level and its path. */
   readonly whole?: { readonly level: LayerLevel; readonly path: string };
+}
+
+/**
+ * An agent's places with the three entries `prompt` has before any file sets one (section 3.3):
+ * `identity`, `system-prompt` and `own`, each on, in that order, as though the farthest place set
+ * them in its general keys, ours. Every place's entries stand over them as over any mapping's, and
+ * an entry a level adds is laid after them unless it says `before`. No file writes them, so where
+ * one of them decides, its source names no file.
+ */
+export function withPromptBase(chain: Chain): Chain {
+  const general = emptySection();
+  general.entries.set("prompt", new Map<string, WrittenEntry>([IDENTITY, SYSTEM_PROMPT, OWN_PART].map((name) => [name, { state: "on", line: undefined }])));
+  const base: Place = { level: "shipped", folder: "", own: false, files: { context: { kind: "context", path: "", level: "shipped", sections: new Map([["", general]]), tools: [] } } };
+  return { ...chain, places: [...chain.places, base] };
 }
 
 /** The keys whose `~` takes back what the user's farther levels set, so the next source decides (section 3.1's table); every other key's `~` is a value of none. */
@@ -205,7 +219,7 @@ export class Keys implements DefinitionKeys {
     for (const section of sectionsOf(this.#run, kind)) {
       const found =
         this.#first(kind, mapping, section, names) ??
-        (family !== undefined ? (this.#first(kind, "families", section, [family]) ?? this.#first(kind, "families", section, [EVERY])) : undefined) ??
+        (family !== undefined ? this.#first(kind, "families", section, [family]) : undefined) ??
         (patterned(kind, mapping) ? this.#patterned(kind, mapping, section, names) : undefined) ??
         this.#first(kind, mapping, section, [EVERY]);
       if (found !== undefined) return found;
@@ -320,7 +334,7 @@ export class Keys implements DefinitionKeys {
         if (passed && isUsers(place)) continue;
         const keys = place.files.tools?.sections.get(section);
         if (keys === undefined) continue;
-        if (keys.back.has("settings")) {
+        if (keys.back.has("settings") || keys.back.has(`settings.${tool}`)) {
           if (isUsers(place)) passed = true;
           continue;
         }
@@ -332,7 +346,7 @@ export class Keys implements DefinitionKeys {
 
   /**
    * Where each tool stands for this run beyond the held ones, section by section, the more
-   * particular first: each tool its mapping names, each family, and what `"*"` gives.
+   * particular first: each tool its mapping names, each family, and what `tools."*"` gives.
    */
   toolStates(): ToolStates {
     const sections = sectionsOf(this.#run, "tools").map((section) => {
@@ -349,8 +363,6 @@ export class Keys implements DefinitionKeys {
           }
         }
       }
-      const every = this.#first("tools", "families", section, [EVERY]);
-      if (every !== undefined) families[EVERY] = every.state as "reach" | "out";
       const all = this.#first("tools", "tools", section, [EVERY]);
       return { tools, families, ...(all !== undefined ? { every: all.state as "reach" | "off" } : {}) };
     });

@@ -10,15 +10,15 @@
 // `given: [chat:history[scene], world:scene(full, map)]` holds two names, where YAML alone refuses
 // the first and cuts the second in two.
 
-import type { DefinitionKeySource, DefinitionLimitsView, Effort, FileText, JsonValue, LayerLevel, SkillMode, ToolsAs } from "../contract/index";
+import type { DefinitionKeySource, DefinitionLimitsView, DefinitionPartView, Effort, FileText, JsonValue, LayerLevel, SkillMode, ToolsAs } from "../contract/index";
 import { AT_HAND_MARK, FIRST_MARK } from "../agents/attachments";
 import type { AgentDefinition, DefinitionLimits, DefinitionPart, Fields, Problem, Replaced, RunAs, SkillChoices, Template } from "./api";
 import { BODY_FIELDS, DEFINITION_FIELDS, NAME, SKILL_MODES } from "./api";
-import { beforeNothing, emptySection, EVERY, type FolderFile, type FolderFileKind, FOLDER_FILES, IDENTITY, isPattern, NEEDS_DESCRIPTION, OWN_PART, partHeader, pathText, promptNothing, type SectionKeys, SYSTEM_PROMPT, type WrittenEntry } from "./folder";
+import { beforeNothing, emptySection, EVERY, type FolderFile, type FolderFileKind, FOLDER_FILES, isPattern, NEEDS_DESCRIPTION, OWN_PART, partHeader, pathText, promptNothing, type SectionKeys, SYSTEM_PROMPT, type WrittenEntry } from "./folder";
 import type { At, Split } from "./header";
 import { fieldLine, isMapping, nameList, normalized, problemAt, splitHeader, unknownFields } from "./header";
 import { type Moves, NO_MOVES } from "./moved";
-import { type Chain, Keys, type Ordered, type Place } from "./order";
+import { type Chain, Keys, type Ordered, type Place, withPromptBase } from "./order";
 import { parseTemplate } from "./template";
 import { itemKey, LEVEL_ORDER } from "./tree";
 
@@ -254,9 +254,10 @@ export function purposeFields(definition: Pick<AgentDefinition, "purposes">, pur
  * or its body cannot be read at all, and every problem with the file, at its line. `name` is the
  * file's name without `.md`, which the agent goes by; `replaces`, the farther files of that name it
  * replaces; `definitions`, the name of every definition in the same scope, one of which a `writer:`
- * must name.
+ * must name. `moves`, the names that moved, where some did: a header that names the agent by a name
+ * that moved to the same one as the file's is no other name.
  */
-export function parseDefinition(file: FileText, name: string, replaces: Replaced[], definitions: Pick<ReadonlySet<string>, "has">): { definition?: AgentDefinition; problems: Problem[] } {
+export function parseDefinition(file: FileText, name: string, replaces: Replaced[], definitions: Pick<ReadonlySet<string>, "has">, moves?: Pick<Moves, "definition">): { definition?: AgentDefinition; problems: Problem[] } {
   const at = { path: file.path, level: file.level };
   const split = splitDefinition(file.text, at);
   const problems: Problem[] = [...split.problems];
@@ -269,7 +270,8 @@ export function parseDefinition(file: FileText, name: string, replaces: Replaced
   problems.push(...unknownFields(split, DEFINITION_FIELDS, at, "an agent definition"));
   const line = (key: string) => fieldLine(split.lines, key);
 
-  if (h.name !== undefined && h.name !== name) {
+  const sameName = h.name === name || (moves !== undefined && typeof h.name === "string" && moves.definition(h.name) === moves.definition(name));
+  if (h.name !== undefined && !sameName) {
     problems.push(problemAt(at, line("name"), `The header names the agent ${JSON.stringify(h.name)} and the file is ${name}.md: an agent goes by its file's name, so this one is ${name}.`));
   }
   let description = "";
@@ -597,13 +599,13 @@ export interface FolderReading {
 /**
  * An agent's definition from its folder (`4.01-definitions.md`, sections 2 to 3.3), as one run reads
  * it, or from a whole file of its name with the user's keys over it (section 8.2): each key by the
- * one order, filling the field a header's would; its parts in the order `prompt` gives, `identity`,
- * `system-prompt` and the user's own `<name>.md` where nothing sets it; and what is wrong in it,
- * at the line it concerns.
+ * one order, filling the field a header's would; its parts in the order `prompt` gives, over the
+ * three entries it has before any file sets one; and what is wrong in it, at the line it concerns.
+ * Beside a whole file, each part of the user's at a level farther than it is held, not in force.
  */
 export function definitionOf(reading: FolderReading): { definition: AgentDefinition; problems: Problem[] } {
   const { name, chain, whole, run, moves } = reading;
-  const keys = new Keys(chain, run);
+  const keys = new Keys(withPromptBase(chain), run);
   const problems: Problem[] = [];
   const said = (source: DefinitionKeySource, message: string): void => {
     problems.push(problemAt({ path: source.path, level: source.level }, source.line, message));
@@ -617,10 +619,8 @@ export function definitionOf(reading: FolderReading): { definition: AgentDefinit
   /** Whether a place of the user's that stands over the whole file sets anything of a key or a mapping, in a section of this run: where none does, the header's field stands as it is. */
   const usersSet = (kind: FolderFileKind, path: string): boolean => whole === undefined || keys.sets(kind, path, true);
 
-  // Its parts (section 3.3), in the order of `prompt`.
+  // Its parts (section 3.3), in the order of `prompt`: `identity`, `system-prompt` and `own` before any file sets one, every place's entries over them.
   const parts: DefinitionPart[] = [];
-  const unset = !keys.sets("context", "prompt");
-  const laid = unset ? [IDENTITY, SYSTEM_PROMPT, OWN_PART].map((part) => ({ name: part, source: undefined })) : on("context", "prompt").map((entry) => ({ name: entry.name, source: entry.source }));
   const usable = (level: LayerLevel): boolean => whole === undefined || LEVEL_ORDER.indexOf(level) >= LEVEL_ORDER.indexOf(whole.source.level);
   const partOf = (one: { level: LayerLevel; path: string; file: FileText | undefined }, stack: string, layered?: true): void => {
     if (one.file === undefined) return;
@@ -628,7 +628,7 @@ export function definitionOf(reading: FolderReading): { definition: AgentDefinit
     problems.push(...read.problems);
     if (read.template !== undefined) parts.push({ part: stack, template: read.template, source: { path: one.file.path, level: one.file.level, hash: one.file.hash }, ...(layered !== undefined ? { layered } : {}) });
   };
-  for (const { name: entry, source } of laid) {
+  for (const { name: entry, source } of on("context", "prompt")) {
     if (entry === OWN_PART) {
       for (const one of reading.parts.get(name) ?? []) if (usable(one.level)) partOf(one, `${itemKey("agents", name)}/${name}`, true);
       continue;
@@ -643,7 +643,18 @@ export function definitionOf(reading: FolderReading): { definition: AgentDefinit
       parts.push({ part: itemKey("agents", name), template: whole.instructions, source: whole.source });
       continue;
     }
-    if (source !== undefined) said(source, promptNothing(entry));
+    // An entry no file wrote (one of the three before any file sets one) names no part a user asked for.
+    if (source.path !== "") said(source, promptNothing(entry));
+  }
+  // Beside a whole file, each markdown part of the user's at a level farther than it is held by it, not in force (section 8.2).
+  const heldParts: DefinitionPartView[] = [];
+  if (whole !== undefined) {
+    for (const [part, files] of reading.parts) {
+      for (const one of files) {
+        if (one.level === "shipped" || usable(one.level) || one.file === undefined) continue;
+        heldParts.push({ part: `${itemKey("agents", name)}/${part}`, path: one.file.path, level: one.file.level, hash: one.file.hash, heldBy: whole.source.path });
+      }
+    }
   }
 
   // Its general keys, each where a header's field stood (section 2's table).
@@ -664,12 +675,9 @@ export function definitionOf(reading: FolderReading): { definition: AgentDefinit
   const given = whole !== undefined ? whole.given : on("context", "given", ["on", "first", "at-hand", "first-at-hand"]).map(givenName);
   const purposes = whole !== undefined ? whole.purposes : purposesOf(chain, run);
   const opening = whole !== undefined ? whole.opening : on("context", "opening").map((entry) => entry.name);
-  const permitted = (mapping: "start" | "speak"): string[] | undefined => {
-    if (keys.entry("permissions", mapping, [EVERY])?.state === "yes") return undefined;
-    return keys.entries("permissions", mapping).filter((entry) => entry.state === "yes").map((entry) => entry.name);
-  };
-  const starts = whole !== undefined ? whole.starts : permitted("start");
-  const speaks = whole !== undefined ? whole.speaks : permitted("speak");
+  // A folder's rights are its keys (`start`, `speak`), which `mayStart` and `maySpeak` read: the fields that list them stand for a whole file alone.
+  const starts = whole?.starts;
+  const speaks = whole?.speaks;
   const limits: DefinitionLimits = whole !== undefined && !usersSet("config", "limits") ? whole.limits : {};
   if (whole === undefined || usersSet("config", "limits")) {
     for (const key of LIMITS) {
@@ -720,6 +728,7 @@ export function definitionOf(reading: FolderReading): { definition: AgentDefinit
       replaces: whole?.replaces ?? [],
       form: whole !== undefined ? "file" : "folder",
       parts,
+      ...(heldParts.length > 0 ? { heldParts } : {}),
       sources,
       keys,
       ...(toolStates !== undefined && toolStates.sections.length > 0 ? { toolStates } : {}),
@@ -747,17 +756,29 @@ function purposesOf(chain: Chain, run: RunAs): Record<string, string[]> | undefi
   );
 }
 
-/** Whether a definition's agents may start `agent` (`start`, by the one order; a whole file's `starts:`, absent: any). */
+/** Whether a definition's agents may start `agent`: a folder's `start` by the one order, closed where nothing is set; a whole file's `starts:`, absent: any. */
 export function mayStart(definition: Pick<AgentDefinition, "form" | "starts" | "keys">, agent: string): boolean {
   if (definition.form === "file") return definition.starts === undefined || definition.starts.includes(agent);
   return definition.keys.entry("permissions", "start", [agent])?.state === "yes";
 }
 
 /**
+ * Whom a definition's agents may start or speak to, as a refusal's words list them: a whole file's
+ * `starts:` or `speaks:`; for a folder, the entries of `start` or `speak` that say yes, and none
+ * where its `"*"` says yes, since then the words would have to name all but some.
+ */
+export function permittedNames(definition: Pick<AgentDefinition, "form" | "starts" | "speaks" | "keys">, mapping: "start" | "speak"): string[] {
+  if (definition.form === "file") return [...((mapping === "start" ? definition.starts : definition.speaks) ?? [])];
+  if (definition.keys.entry("permissions", mapping, [EVERY])?.state === "yes") return [];
+  return definition.keys.entries("permissions", mapping).flatMap((entry) => (entry.state === "yes" ? [entry.name] : []));
+}
+
+/**
  * Whether a definition's agents may speak to whom `names` name (a session's address and the name it
- * was written by, or a window's name): `speak`'s closest entry says yes, or for a whole file a pattern
- * of `speaks:` names one (absent: any). `resolves` says whether an entry written with a name the host
- * resolves (`@character:Wren`) names the same session, which counts as the entry's own name.
+ * was written by, or a window's name): `speak`'s closest entry says yes, closed where nothing is set;
+ * or for a whole file a pattern of `speaks:` names one (absent: any). `resolves` says whether an
+ * entry written with a name the host resolves (`@character:Wren`) names the same session, which
+ * counts as the entry's own name.
  */
 export async function maySpeak(definition: Pick<AgentDefinition, "form" | "speaks" | "keys">, names: readonly string[], resolves?: (entry: string) => Promise<boolean>): Promise<boolean> {
   if (definition.form === "file") {

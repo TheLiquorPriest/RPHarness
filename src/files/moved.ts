@@ -5,7 +5,7 @@
 // matched), and one that moves to a pattern is read in patterns alone. What the host added stays out
 // of a whole-file definition's reach unless its own `tools:` names it (section 8.2).
 
-import type { Moved } from "../contract/index";
+import type { FilesPort, Moved, Scope, UserScope } from "../contract/index";
 
 /** The names that moved, read: each old name as its new one, and what was added. */
 export interface Moves {
@@ -85,3 +85,8 @@ export function movesOf(moved: Moved | undefined): Moves {
 
 /** No name moved, and nothing was added. */
 export const NO_MOVES: Moves = movesOf(undefined);
+
+/** The names that moved for a scope, as its host's file port gives them (`FilesPort.moved`); none where it gives none. */
+export async function readMoves(files: Pick<FilesPort, "moved">, scope: Scope | UserScope): Promise<Moves> {
+  return files.moved === undefined ? NO_MOVES : movesOf(await files.moved(scope));
+}

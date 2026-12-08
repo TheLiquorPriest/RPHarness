@@ -5,10 +5,10 @@
 import type { FileText, FilesPort, FindStopped, GuidanceKind, Layer, LayerLevel, Scope, UserScope } from "../contract/index";
 import type { Problem } from "./api";
 import { CONFIG_KEYS, CONFIG_SECTION } from "./api";
-import { isShared } from "./folder";
+import { isShared, keptUnderOld } from "./folder";
 import type { At } from "./header";
 import { blockOf, fieldLine, isMapping, nameList, normalized, parseYaml, problemAt, valuesOf, WrittenItems } from "./header";
-import { type Moves, movesOf, NO_MOVES } from "./moved";
+import { type Moves, readMoves } from "./moved";
 
 /** What a listing looks for: instruction files at each level's root, or the files of one kind of guidance (`examples`: the rules under `<rules>/examples/`; `manifests`: the owner's tools' manifests, `<tools>/<name>.json`, and `mcp.json`, read at the shipped and global levels only). */
 export type Listing = "instructions" | "agents" | "rules" | "examples" | "skills" | "prompts" | "tools" | "manifests" | "workflows";
@@ -158,6 +158,14 @@ export function stoppedWhy(stopped: FindStopped): string {
   return why.length === 0 ? "before its end" : why.join(" and ");
 }
 
+/** A file a listing found at one level: by the name it goes by, whether it is the owner's, the agent's folder it is in (the agents' listing), and the name it is kept under. */
+interface LevelRef {
+  ref: FileRef;
+  yours: boolean;
+  folder?: string;
+  written: string;
+}
+
 export class Tree {
   readonly files: FilesPort;
   readonly scope: Scope | UserScope;
@@ -181,7 +189,7 @@ export class Tree {
 
   /** The names that moved and what was added, as the host gives them (`FilesPort.moved`); without it, none. */
   moves(): Promise<Moves> {
-    this.#moves ??= this.files.moved === undefined ? Promise.resolve(NO_MOVES) : this.files.moved(this.scope).then(movesOf);
+    this.#moves ??= readMoves(this.files, this.scope);
     return this.#moves;
   }
 
@@ -211,10 +219,10 @@ export class Tree {
 
   async #list(listing: Listing): Promise<Listed> {
     const [layers, moves] = await Promise.all([this.layers(), this.moves()]);
-    // A definition's or a skill's file kept under a name that moved is the new one's; at one level, one kept under the new name is the nearer.
+    // A definition's or a skill's file kept under a name that moved is the new one's.
     const renamed = (name: string): string => (listing === "agents" ? moves.definition(name) : listing === "skills" ? moves.skill(name) : name);
     const perLevel = await Promise.all(
-      layers.map(async (layer): Promise<{ ref: FileRef; yours: boolean; folder?: string; moved: boolean }[]> => {
+      layers.map(async (layer): Promise<LevelRef[]> => {
         const path = base(layer, listing);
         if (path === undefined) return [];
         let found;
@@ -233,7 +241,7 @@ export class Tree {
         // Every file is loaded (R-183): a listing the host cut is said, never taken as the whole.
         if (found.stopped !== undefined) this.problems.push({ path, level: layer.level, message: `The host stopped listing this folder ${stoppedWhy(found.stopped)}, so the files past where it stopped are not loaded.` });
         const prefix = path === "" || path.endsWith("/") ? path : `${path}/`;
-        const refs = found.hits.flatMap((hit) => {
+        const refs = found.hits.flatMap((hit): LevelRef[] => {
           if (hit.type !== "file" || !hit.path.startsWith(prefix)) return [];
           const rest = hit.path.slice(prefix.length);
           // An agents' folder's own files, two deep: an agent's own folder (`<name>/<file>`), or one for many agents.
@@ -241,17 +249,23 @@ export class Tree {
           if (nested !== null) {
             const folder = nested[1] ?? "";
             const name = isShared(folder) ? folder : renamed(folder);
-            return hit.kind === "yours" ? [{ ref: { name: nested[2] ?? "", path: hit.path, level: layer.level }, yours: true, folder: name, moved: name !== folder }] : [];
+            return hit.kind === "yours" ? [{ ref: { name: nested[2] ?? "", path: hit.path, level: layer.level }, yours: true, folder: name, written: folder }] : [];
           }
           const written = nameOf(listing, rest);
           if (written === undefined) return [];
-          const name = renamed(written);
-          return [{ ref: { name, path: hit.path, level: layer.level }, yours: hit.kind === "yours", moved: name !== written }];
+          return [{ ref: { name: renamed(written), path: hit.path, level: layer.level }, yours: hit.kind === "yours", written }];
         });
-        // At one level, what is kept under a name that moved comes first, so the file of the new name is the nearer.
-        refs.sort((a, b) => Number(b.moved) - Number(a.moved));
-        if (listing !== "manifests" || MANIFEST_LEVELS.includes(layer.level)) return refs;
-        for (const { ref } of refs) this.problems.push({ path: ref.path, level: ref.level, message: "A tool that runs a command or calls out (a `.json` manifest, or `mcp.json`) is read at the shipped and global levels only, so this file is not read. A tool's description (`.md`) is read here." });
+        // At one level, where a file is kept under a name that moved and one of the new name stands too, the new one's is read and the old one's is said.
+        const kept = refs.filter((one) => {
+          const now = one.folder ?? one.ref.name;
+          if (one.written === now) return true;
+          const other = refs.find((two) => two.written === now && (two.folder ?? two.ref.name) === now && (one.folder === undefined ? two.folder === undefined : two.folder !== undefined && two.ref.name === one.ref.name));
+          if (other === undefined) return true;
+          this.problems.push({ path: one.ref.path, level: layer.level, message: keptUnderOld(one.ref.path, one.written, now, other.ref.path) });
+          return false;
+        });
+        if (listing !== "manifests" || MANIFEST_LEVELS.includes(layer.level)) return kept;
+        for (const { ref } of kept) this.problems.push({ path: ref.path, level: ref.level, message: "A tool that runs a command or calls out (a `.json` manifest, or `mcp.json`) is read at the shipped and global levels only, so this file is not read. A tool's description (`.md`) is read here." });
         return [];
       }),
     );

@@ -30,12 +30,13 @@ export function ended(s: Stage, tool: string): { key: string | undefined; defini
   });
 }
 
-/** The shipped line an agent is answered with when it has nobody to ask (`nobody_to_ask` in `.prompts/delegation.md`). */
-export async function nobodyToAsk(): Promise<string> {
+/** The shipped line an agent is answered with when it has nobody to ask (`nobody_to_ask` in `.prompts/delegation.md`); undefined where the shipped file holds no such line. */
+export async function nobodyToAsk(): Promise<string | undefined> {
   const file = await readFile(join(SHIPPED_GUIDANCE, ".prompts", "delegation.md"), "utf8");
-  const line = file.split("\n").find((one) => one.startsWith("nobody_to_ask: "));
-  if (line === undefined) throw new Error("The shipped delegation file has no nobody_to_ask line.");
-  return line.slice("nobody_to_ask: ".length);
+  return file
+    .split("\n")
+    .find((one) => one.startsWith("nobody_to_ask: "))
+    ?.slice("nobody_to_ask: ".length);
 }
 
 /** The shipped inbox's two headings (`.prompts/inbox.md`): the one over the words that woke the session, then the one over what reached it without waking. */

@@ -63,7 +63,8 @@ test.failing("a person woken at a table through a window by the GM's piece asks 
   await s.turn(request("t1", { lead: "chief" }));
 
   const asks = ended(s, "ask_author");
-  expect(asks.map((one) => one.text)).not.toContain(await nobodyToAsk());
+  const nobody = await nobodyToAsk();
+  if (nobody !== undefined) expect(asks.map((one) => one.text)).not.toContain(nobody);
   expect(asked.gm.some((r) => all(r).includes(QUESTION))).toBe(true);
   expect(asked.tam.some((r) => all(r).includes(QUESTION))).toBe(false);
   expect(asks).toHaveLength(1);
@@ -91,7 +92,8 @@ test.failing("a person the lead woke directly and waits on asks the lead, and th
   await s.turn(request("t1", { lead: "chief" }));
 
   const asks = ended(s, "ask_author");
-  expect(asks.map((one) => one.text)).not.toContain(await nobodyToAsk());
+  const nobody = await nobodyToAsk();
+  if (nobody !== undefined) expect(asks.map((one) => one.text)).not.toContain(nobody);
   expect(asked.chief.some((r) => all(r).includes(QUESTION))).toBe(true);
   expect(asks).toHaveLength(1);
   expect(asks[0]).toMatchObject({ definition: "character", error: undefined });

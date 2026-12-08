@@ -5,7 +5,8 @@
 // piece of a standing session (a lead whose definition stands) and not from an agent of the turn's own
 // run, and that session's next turn goes on from its work; and words said to one session while it is
 // at work and after its piece ended are laid before it in the order they were said, its pieces one at
-// a time. Every name and text is invented.
+// a time; and the user's own words reach a session in a process that has played no turn, as they do
+// after a restart. Every name and text is invented.
 import { expect, test } from "bun:test";
 import { type Gate, gate, type RecordedRequest } from "../../src/testing/rig";
 import { CHAT, request, type Stage, stage, USER } from "../harness/support";
@@ -191,4 +192,14 @@ test("two waking words said one after the other while a session works are laid b
   expect(keeper).toHaveLength(2);
   inOrder(all(keeper[1]!), [FIRST, FIRST_DONE, second, third], [FIRST, FIRST_DONE, second, third]);
   oneAtATime(s, "keeper");
+});
+
+test.failing("the user's own words reach a standing session, and its piece runs to its end, in a process that has played no turn (fails today: the chat's session is not known until a turn is played, and the host refuses the empty id)", async () => {
+  const s = await stage({ durable: true, files: { ".agents/keeper.md": standing("keeper") }, answers: [{ pieces: [{ text: FIRST_DONE }] }] });
+
+  expect(await s.harness.live.tell(USER, CHAT, "@keeper", FIRST)).toBe("woken");
+  await s.trace.seen((record) => record.event.kind === "agent_ended" && record.agent?.key === "keeper");
+
+  expect(all(s.model.requests[0]!)).toContain(FIRST);
+  expect((await s.harness.sessions.standing(USER, CHAT)).find((view) => view.key === "keeper")).toMatchObject({ state: "idle", stretches: 1, last: { status: "done", words: FIRST_DONE } });
 });

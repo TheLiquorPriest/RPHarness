@@ -80,20 +80,18 @@ if (process.env.PIECES_CHILD !== undefined) {
     return dir;
   }
 
-  test.failing("a restart with three pieces open at once, one with a helper at work: each piece is found on its own session's seat from its own work and goes on to its end at the next words to it, and the helper goes on from its own work on its session's seat and its answer reaches its session (fails today: the helper was the turn's, and the restart ended it)", async () => {
+  test.failing("a restart with three pieces open at once, one with a helper at work: each piece is found on its own session's seat from its own work and goes on to its end at the next words to it, said before any turn of the new process, and the helper goes on from its own work on its session's seat and its answer reaches its session (fails today: the chat's session is not known until a turn is played, so the host refuses the words on the empty id; and the helper was the turn's, and the restart ended it)", async () => {
     const dir = await crashed();
     const asked: Record<Whom, RecordedRequest[]> = { chief: [], gm: [], watch: [], keeper: [], scribe: [] };
     const answer: Answer = (r) => {
       const whom = who(r);
       asked[whom].push(r);
       if (whom === "scribe") return { pieces: [{ text: SCRIBE_DONE }] };
-      if (whom === "chief") return { pieces: [{ text: "<reply>Fixture reply.</reply>" }] };
       return { pieces: [{ text: `Fixture ${whom}: done.` }] };
     };
     const s = await stageAt(dir, { durable: true, files: FILES, tools: { lamp_check: { tier: "read", description: "Fixture: checks the lamp.", run: async () => ({ content: [{ type: "text", text: LIT }] }) } }, answers: Array(16).fill(answer) });
     try {
-      // The chat's next turn is played, as the user's words to a session need one played in this process; nothing in it speaks to a session.
-      expect((await s.turn(request("t2", { lead: "chief", parent: "t1" }))).outcome.status).toBe("released");
+      // The next words to each session are said straight after the restart, before any turn of this process, as the product says them.
       for (const key of ["gm", "watch", "keeper"] as const) {
         expect(await s.harness.live.tell(USER, CHAT, `@${key}`, "Fixture words: go on.")).toBe("woken");
         await s.trace.seen((record) => record.event.kind === "agent_ended" && record.agent?.key === key);

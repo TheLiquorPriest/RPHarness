@@ -2,10 +2,11 @@
 // its parts and their versions, a lock and the owner's amendment of it, members added and removed, and
 // its conversation, whose words go to its owner and writers and never to a reader; a scene's window
 // read as two lines stand; a window laid out for a member and for nobody else; a window read whole by
-// a host, every version whole; and the turn's reply draft as the window `reply`. Every text is
-// invented.
+// a host, every version whole; the turn's reply draft as the window `reply`; and a window a call names
+// by a name that moved. Every text is invented.
 import { expect, test } from "bun:test";
 import type { SharedWindowView } from "../../src/contract";
+import { movesOf } from "../../src/files/moved";
 import { ReplyDraft } from "../../src/reply/draft";
 import { windowReader } from "../../src/windows";
 import type { WindowAnswer } from "../../src/windows/api";
@@ -203,4 +204,18 @@ test("a reply drafted by the build before, with no record of its window, is read
   const view = await read({ user: "u1", chat: "c1", session: "s1", turn: "t1" }, "reply");
   expect(view?.members.readers).toEqual(["*"]);
   expect(view?.parts.map((part) => [part.name, part.versions.map((version) => version.text)])).toEqual([["arrival", ["Wren reaches the quay."]]]);
+});
+
+test("a call that names a window by a name that moved finds the new window from its first call, its role among them; an entry of the table that moves a pattern is not read in a call", async () => {
+  const f = folder();
+  const { shared } = windows(f, "t1", () => ["t1"], { moves: movesOf({ windows: { campfire: "hearth", "camp*": "fire*" } }) });
+  // The table was read before the windows opened: the role is right at once.
+  ok(await shared.make(GM, "campfire", { life: "turn", members: [{ who: "@character:c-1", as: "writer" }], parts: [{ name: "fire", text: "The fire is low." }] }));
+  expect([shared.role(GM, "campfire"), shared.role(GM, "hearth"), shared.role(MARA, "campfire")]).toEqual(["owner", "owner", "writer"]);
+  expect(ok(await shared.read(MARA, "campfire")).name).toBe("hearth");
+  ok(await shared.write(MARA, "campfire", "fire", { text: "The fire is roaring." }));
+  expect(ok(await shared.read(GM, "hearth")).parts.find((part) => part.name === "fire")?.versions.map((version) => version.text)).toEqual(["The fire is low.", "The fire is roaring."]);
+  // `camp*` moves a pattern: a window a call names by a name it matches keeps that name.
+  ok(await shared.make(GM, "campside", { life: "turn" }));
+  expect([shared.role(GM, "campside"), shared.role(GM, "fireside")]).toEqual(["owner", undefined]);
 });

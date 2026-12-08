@@ -389,18 +389,19 @@ test("a stretch that plays a character by the host's id, refused a piece that pl
 
 test("a stretch whose request hook throws on its seat ends failed with the cause whole, and its session is free: the next words said to it are worked", async () => {
   const GM_TIDES = "---\nname: gm\ndescription: Fixture GM.\nmodel: default\nstanding: true\ntools: [tide_table]\n---\nFixture GM: rule on what you are asked.\n";
-  // Once the tide table has run, the next read of the agents' files that the runner's request hook makes before the stretch's next request fails, once, as a full disk would.
-  const disk = { full: false };
+  // After the tide table has run, the file port's `layers` is asked three times before the stretch's
+  // next request: twice by the rule engine (for the tool's answer, then after the step's tools), which
+  // keeps a failure of its own reading as a problem of its files and goes on, and then by the runner's
+  // request hook, which reads the agents' files afresh to tell the stretch what of them changed. That
+  // third call fails, once, as a full disk would: it is the first call whose failure nothing catches.
+  const disk = { layers: -1 };
   const failing = (files: FilesPort): FilesPort =>
     new Proxy(files, {
       get(target, key, receiver) {
         const value = Reflect.get(target, key, receiver) as unknown;
-        if (typeof value !== "function") return value;
+        if (key !== "layers" || typeof value !== "function") return value;
         return (...args: unknown[]) => {
-          if (disk.full && (new Error().stack ?? "").includes("#prepare")) {
-            disk.full = false;
-            throw new Error("Fixture: the disk is full.");
-          }
+          if (disk.layers >= 0 && (disk.layers += 1) === 3) throw new Error("Fixture: the disk is full.");
           return (value as (...given: unknown[]) => unknown).apply(target, args);
         };
       },
@@ -412,7 +413,7 @@ test("a stretch whose request hook throws on its seat ends failed with the cause
         tier: "read",
         description: "Fixture: gives the tide table.",
         run: async () => {
-          disk.full = true;
+          disk.layers = 0;
           return said("Fixture tides: high water at six.");
         },
       },

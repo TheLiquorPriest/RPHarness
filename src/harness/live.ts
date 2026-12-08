@@ -15,6 +15,7 @@
 import type { AgentRef, JsonValue, LiveApi, LiveFilter, LiveItem, Log, RunScope, RunView, TracePort } from "../contract";
 import { Holds } from "../jobs/hold";
 import type { RunHold } from "../loop";
+import type { OwnerWords } from "../standing/api";
 import type { Standing } from "../standing/standing";
 import type { SharedWindows, WindowLife } from "../windows/api";
 import { TRACE } from "./settings/trace";
@@ -22,10 +23,10 @@ import { TRACE } from "./settings/trace";
 /** What the hub reaches the chat's standing sessions and shared windows by (RPH 3.6 gives it, once they are made: `LiveHub.connect`). */
 export interface LiveDeps {
   standing: Standing;
-  /** The shared windows the chat holds now: those of its turn at work, else its scenes' and its own at its head. */
-  windows(user: string, chat: string): Promise<SharedWindows>;
-  /** The life of a window of the chat, for the record of the owner's words said into it; undefined where it is not known at the chat's head (the window of a turn at work). */
-  life(user: string, chat: string, window: string): Promise<WindowLife | undefined>;
+  /** The shared windows the chat holds now: those of its turn at work (in the session `at` names, where it names one), else its scenes' and its own in the session and on the line of the turn `at` names, else at its head; undefined where `at` names no session and none is known. */
+  windows(user: string, chat: string, at?: Pick<OwnerWords, "session" | "turn">): Promise<SharedWindows | undefined>;
+  /** The life of a window of the chat, for the record of the owner's words said into it; undefined where it is not known where `at` names, else at the chat's head (the window of a turn at work). */
+  life(user: string, chat: string, window: string, at?: Pick<OwnerWords, "session" | "turn">): Promise<WindowLife | undefined>;
 }
 
 export interface LiveHubOptions {
@@ -130,16 +131,18 @@ export class LiveHub implements LiveApi {
     return this.#owns(user, run) && this.holds.say(run, words);
   }
 
-  async tell(user: string, chat: string, to: string, words: string, options: { wake?: boolean; urgent?: boolean } = {}): Promise<"at-work" | "inbox" | "woken" | "window" | false> {
+  async tell(user: string, chat: string, to: string, words: string, options: OwnerWords = {}): Promise<"at-work" | "inbox" | "woken" | "window" | false> {
     const live = this.#live;
     if (live === undefined || words.trim() === "") return false;
+    const at = { ...(options.session !== undefined ? { session: options.session } : {}), ...(options.turn !== undefined ? { turn: options.turn } : {}) };
     if (to.startsWith("@")) {
-      const key = await live.standing.ownerKey(user, chat, to);
+      const key = await live.standing.ownerKey(user, chat, to, at);
       return key === undefined ? false : await live.standing.tell(user, chat, key, words, options);
     }
-    const said = await (await live.windows(user, chat)).say({ owner: true }, to, words);
-    if (!("hear" in said)) return false;
-    const life = (await live.life(user, chat, to)) ?? "turn";
+    // No window is found where no session is named or known.
+    const said = await (await live.windows(user, chat, at))?.say({ owner: true }, to, words);
+    if (said === undefined || !("hear" in said)) return false;
+    const life = (await live.life(user, chat, to, at)) ?? "turn";
     return await live.standing.tellWindow(user, chat, to, life, said.hear, words, options);
   }
 

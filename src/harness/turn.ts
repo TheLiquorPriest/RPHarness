@@ -75,7 +75,7 @@ import { connectionNamed } from "../model/runs-on";
 import { keptWork, workPoints } from "../sessions/work";
 import { answerUnanswered, cutAt, type HaltedRun, haltedRun, holdsCutOff, tooOld, writesIn } from "./resume";
 import { PlaceLine } from "../loop/line";
-import type { CauseHandle, SessionKey, StretchInput, StretchTeam } from "../standing/api";
+import type { CauseHandle, SessionKey, StretchInput } from "../standing/api";
 import { heardEntry, INBOX_PART, inboxText } from "../standing/inbox";
 import type { Standing } from "../standing/standing";
 import type { ReplyWindow, SharedWindows } from "../windows/api";
@@ -330,12 +330,8 @@ export class Turn {
   #workflowsHanded: string[] = [];
   /** Every agent's work in flight, with its runner, so a stop or the turn's time reaches each. */
   readonly #working = new Set<{ runner: AgentRunner; work: Work }>();
-  /** The runner of each stretch of a standing session the turn's words woke, while it works, by its agent's handle: the turn's time reaches it, and a fork of it starts from its work. */
-  readonly #stretchRunners = new Map<string, AgentRunner>();
   /** The turn's run as the cause of the stretches its words wake (`Standing.cause`). */
   #cause: CauseHandle | undefined;
-  /** What every team of the turn is made with: its own, and each stretch's. */
-  #teamDeps: TeamDeps | undefined;
   /** The shared windows the turn reaches: its own, its scene's and its chat's, and its reply as the window `reply`. */
   #shared: SharedWindows | undefined;
   /** What the host is being told, and what is being written for the turn, until it settles. */
@@ -346,6 +342,13 @@ export class Turn {
   readonly #calls = new Map<string, number>();
   /** Rules that fired, waiting to be told with what the agent did next. */
   #firings: { firing: RuleFiring; call: number }[] = [];
+  /**
+   * The turn's limits (`limits.turn.*`, the day's): what its own agents spend counts here, and so does
+   * what each piece of a session's work tagged with the turn spends while the turn's run is open
+   * (`limits`), so the turn's limits hold for those pieces too.
+   */
+  #limits = new Budget("turn", {});
+  /** What the turn's own agents spend, counted into `#limits`: the turn's usage and its report. */
   #budget = new Budget("turn", {});
   /** What the turn's earlier runs spent (N-22): this run counts on from it, its time too. */
   #earlier: { usage: Usage; ms: number } | undefined;
@@ -497,6 +500,11 @@ export class Turn {
     };
   }
 
+  /** The turn's limits, which every piece of a session's work tagged with the turn counts against while the turn's run is open (`JobAsk.owner.under`). */
+  get limits(): Budget {
+    return this.#limits;
+  }
+
   /**
    * Runs the turn: the lead's run, then the host told the run ended; resolves once every agent of the
    * turn has ended. The reply goes to the sink at release, or the sink is told why there is none.
@@ -529,9 +537,7 @@ export class Turn {
     }
     // Every sub-agent ends with the turn's work, once what of it is still going has ended: its session closes.
     await this.#team?.over();
-    // The stretches its words woke, through every session those woke, end before the turn does.
-    await this.#cause?.settled();
-    // The writer that stands, kept warm between its stretches, now has none at work: its session ends with the turn.
+    // The pieces of work its words woke are runs of their own and go on: the turn ends without them. The writer that stands, kept warm between its stretches, has its session ended with the turn.
     this.#coldStanding();
     signal.removeEventListener("abort", onAbort);
     if (this.#timer !== undefined) env.clock.clearTimeout(this.#timer);
@@ -584,7 +590,7 @@ export class Turn {
     return !this.#desk.released && !this.#ended() && !this.#played;
   }
 
-  /** The writer that stands is kept warm no more: its session with the model layer ends, as its stretch's end would have ended it. Never while a stretch of it is at work. */
+  /** The writer that stands is kept warm no more: its session with the model layer ends, as its stretch's end would have ended it. */
   #coldStanding(): void {
     const session = this.#standingWriter?.session;
     if (session !== undefined) this.#c.models.ended?.(this.scope.user, session);
@@ -724,7 +730,9 @@ export class Turn {
     this.#earlier = earlier;
     const day = await this.#c.usage.spend(scope.user);
     const weighed = { cachedWeight: settings.cachedWeight };
-    this.#budget = new Budget("turn", counted, new Budget("day", settings.day.tokens !== undefined ? { tokens: settings.day.tokens } : {}, undefined, { spent: day.all, ...weighed }), { ...weighed, ...(earlier !== undefined ? { used: { ...earlier.usage }, rounds: earlier.rounds ?? 0 } : {}) });
+    // Its limits count what its own agents spend and what the pieces tagged with it spend while its run is open; its own count, what it reports, its own agents' alone.
+    this.#limits = new Budget("turn", counted, new Budget("day", settings.day.tokens !== undefined ? { tokens: settings.day.tokens } : {}, undefined, { spent: day.all, ...weighed }), { ...weighed, ...(earlier !== undefined ? { used: { ...earlier.usage }, rounds: earlier.rounds ?? 0 } : {}) });
+    this.#budget = new Budget("turn", {}, this.#limits, { ...weighed, ...(earlier !== undefined ? { used: { ...earlier.usage }, rounds: earlier.rounds ?? 0 } : {}) });
     if (time !== undefined) {
       const left = time - (earlier?.ms ?? 0);
       if (left <= 0) this.#outOfTime(time);
@@ -756,8 +764,8 @@ export class Turn {
       // Whether a rule that interrupts stops the agent's call, by its connection's setting (`remind` reminds instead).
       stops: async (agent) => {
         const own = agent.id === this.#lead.id ? definition : await guidance.definition(agent.definition);
-        // A stretch's agent by its session's key, as it was made; the lead, whose key is its definition's name, runs on no session's profile.
-        return interruptFor(settings, own === undefined ? { id: null, name: null } : await connectionOf(this.#c.connections, this.scope, own, this.#c.env.log, this.#settings, agent.key !== undefined && this.#stretchRunners.has(agent.id) ? { key: agent.key } : undefined)) === "stop";
+        // The lead, whose key is its definition's name, runs on no session's profile, nor does an agent it started.
+        return interruptFor(settings, own === undefined ? { id: null, name: null } : await connectionOf(this.#c.connections, this.scope, own, this.#c.env.log, this.#settings)) === "stop";
       },
       // An agent started by one of its own definition (a fork, an instance handed a piece) is its caller's work: the rules of a moment speak to the caller.
       instance: (agent) => agent.parent !== undefined && (agent.parent === this.#lead.id ? this.#lead.definition : this.#team?.definitionOf(agent.parent)) === agent.definition,
@@ -829,7 +837,7 @@ export class Turn {
       end: (agent) => this.#agentRuns().end(agent),
       windows,
       // A fork of the lead starts from the lead's own work; a sub-agent's, the team keeps.
-      runnerOf: (agent) => (agent.id === this.#lead.id ? this.#leadRunner : this.#stretchRunners.get(agent.id)),
+      runnerOf: (agent) => (agent.id === this.#lead.id ? this.#leadRunner : undefined),
       receiptTokens: () => this.#settings.taskReceiptTokens,
       answerReceiptTokens: () => this.#settings.answerReceiptTokens,
       reader: () => this.#settings.reader ?? undefined,
@@ -842,11 +850,10 @@ export class Turn {
       shared,
       cause: () => this.#cause,
     };
-    this.#teamDeps = teamDeps;
     const team = new Team(teamDeps);
     this.#team = team;
-    // The turn's run is the cause of every stretch its words wake: its trace, its budget, its stop, and a team for each stretch made with the turn's own means.
-    this.#cause = standing.cause({ ids: { run: this.run, turn: scope.turn }, scope, trace: this.#trace, signal: this.#halt.signal, budget: () => this.#budget, team: (key) => this.#stretchTeam(key) });
+    // The turn's run is the cause of every stretch its words wake, and tags every stretch that begins on words said under it: its trace, its budget, its stop, and what it lays in the writer that stands. Each stretch is a run of its own.
+    this.#cause = standing.cause({ ids: { run: this.run, turn: scope.turn }, scope, trace: this.#trace, signal: this.#halt.signal, budget: () => this.#budget, tags: true, lay: (key, input) => this.#lay(key, input) });
     const registry = new Registry(this.#ownTools(texts, team, guidance), await env.tools.all(scope), await this.#c.external.tools(guidance, settings, this.#words));
     this.#registry = registry;
     if (registry.shadowed.length > 0) this.#unheld("shadowed", req.lead, registry.shadowed, "Host tools that take the name of one of RPH's own are left out.");
@@ -1613,47 +1620,17 @@ export class Turn {
   /** A tool found by `tool_use`, run as itself by the runner of the agent whose call carries it. */
   #runAs(tool: LoopTool, args: JsonValue, ctx: ToolCtx): Promise<LoopToolResult> {
     for (const { runner } of this.#working) if (runner.agent.id === ctx.agent.id) return runner.runAs(tool, args, ctx);
-    const stretch = this.#stretchRunners.get(ctx.agent.id);
-    if (stretch !== undefined) return stretch.runAs(tool, args, ctx);
     // Every agent's work is tracked from its start, before it can call anything: a call from any other runs nothing.
     this.#c.env.log.error("A tool found by tool_use was called by an agent the turn has no work of.", { agent: ctx.agent.id, tool: tool.name });
     return Promise.resolve({ content: [], error: true });
   }
 
-  /**
-   * The team one stretch of a standing session stands in (`CauseRun.team`): made with the turn's own
-   * means, counting its agents and taking their places with the turn's, its session's key the one its
-   * helpers' calls are made as, its window kept in its session's record. Its helpers run in memory:
-   * the turn's seat is no session of theirs.
-   */
-  #stretchTeam(key: SessionKey): StretchTeam {
-    const deps = this.#teamDeps;
-    if (deps === undefined || this.#windows === undefined) throw new Error("A stretch's team was asked for before the turn's team was made.");
-    const { loops: _loops, batches: _batches, delegated: _delegated, ...own } = deps;
-    const windows = this.#windows;
-    const team = new Team({ ...own, key, connection: (definition, at) => connectionOf(this.#c.connections, this.scope, definition, this.#c.env.log, this.#settings, at), stretchWindows: { open: (agent, made) => windows.open(agent, made) } });
-    const made: string[] = [];
-    return {
-      make: async (input) => {
-        // The writer that stands, while a `write_reply` waits on it: its stretch is laid the turn's prompt and streams where the call says.
-        const writer = this.#standingWriter;
-        const writing = writer?.key === key ? writer.writing : undefined;
-        const stretch = await team.stretch(writer !== undefined && writing !== undefined ? { ...input, ...this.#writerLaid(writer, input, writing) } : input);
-        if (writer !== undefined && writing !== undefined && "runner" in stretch) await this.#writerMade(writer, writing, stretch.ref);
-        if ("runner" in stretch) {
-          this.#stretchRunners.set(stretch.ref.id, stretch.runner);
-          made.push(stretch.ref.id);
-        }
-        return stretch;
-      },
-      over: async () => {
-        try {
-          await team.over();
-        } finally {
-          for (const id of made) this.#stretchRunners.delete(id);
-        }
-      },
-    };
+  /** What the turn lays in a stretch its words woke (`CauseRun.lay`): the writer that stands, while a `write_reply` waits on it, is laid the turn's prompt and streams where the call says. */
+  #lay(key: SessionKey, input: StretchInput): { input: StretchInput; made(ref: AgentRef): Promise<void> } | undefined {
+    const writer = this.#standingWriter;
+    const writing = writer?.key === key ? writer.writing : undefined;
+    if (writer === undefined || writing === undefined) return undefined;
+    return { input: { ...input, ...this.#writerLaid(writer, input, writing) }, made: (ref) => this.#writerMade(writer, writing, ref) };
   }
 
   /** How an item named `window:<name>` or `window:<name>/<part>` is found for the lead and the writer: as the agent given it may read that shared window. */
@@ -1707,7 +1684,7 @@ export class Turn {
     const open = this.#todos.get(agent.id).filter((item) => !item.done);
     // What is left to the agent at work under its own limits and the turn's.
     const runner = [...this.#working].find((entry) => entry.runner.agent.id === agent.id)?.runner;
-    const left = leftFact(runner?.left() ?? {}, this.#budget.left());
+    const left = leftFact(runner?.left() ?? {}, this.#limits.left());
     // How large the agent's window is, and how much of it the results of its own calls, as its next request would carry it.
     const size = runner?.windowSize();
     return {
@@ -2545,7 +2522,7 @@ export class Turn {
     const hit = { limit: "time" as const, per: "turn" as const, max, value: (this.#earlier?.ms ?? 0) + this.#c.env.clock.now() - this.#startedAt };
     this.#timeUp = hit;
     for (const { runner } of this.#working) runner.limit(hit);
-    for (const runner of this.#stretchRunners.values()) runner.limit(hit);
+    this.#c.standing.limit(this.scope, hit);
   }
 
   /** Every record of the run: the usage, the lead's entries in the session file, progress lines, and what each fired rule's agent did next. */

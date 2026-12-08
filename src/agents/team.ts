@@ -226,6 +226,8 @@ export interface TeamDeps {
   key?: SessionKey;
   /** The run's cause (`StandingApi.cause`): the words its agents say carry it, and a lead's or a job's first agent's `listen` waits on what it woke. None: they carry none. */
   cause?(): CauseHandle | undefined;
+  /** For an agent the team did not start (a job's first agent, a stretch's agent): gives back the place its run holds for it in the chat's line, and gives what takes it again, in line. None, or undefined: it holds none, and waits as it is. */
+  away?(agent: AgentRef): (() => Promise<void>) | undefined;
 }
 
 interface Member {
@@ -926,11 +928,13 @@ export class Team implements TeamWork {
    * While an agent waits for agents it started, its place among the agents at once is another's
    * (series 1.2's plan, its section 7.3): given back as its first wait begins, and taken again, in
    * line, as its last wait ends, unless its work has ended or holds a place again by then. The lead
-   * holds no place, and the writer none of the team's: each waits as it is. Gives what ends the wait.
+   * holds no place, and the writer none of the team's: each waits as it is. An agent the team did not
+   * start gives back the place its run holds for it (`TeamDeps.away`). Gives what ends the wait.
    */
   #away(ctx: ToolCtx, tool: string): () => Promise<void> {
     const member = this.#members.get(ctx.agent.id);
-    if (member === undefined || (member.free === undefined && !member.owed)) return async () => {};
+    if (member === undefined) return this.#d.away?.(ctx.agent) ?? (async () => {});
+    if (member.free === undefined && !member.owed) return async () => {};
     member.away += 1;
     if (member.free !== undefined) {
       const free = member.free;

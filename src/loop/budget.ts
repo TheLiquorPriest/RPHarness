@@ -1,6 +1,7 @@
 // Counts model calls, tool rounds and tokens against the limits the user set (§10.11): one agent's,
 // or a whole turn's or job's shared by all its agents; for a job another job's agents started, the
-// starter's too; and for every job, what all of the user's jobs spent in the user's day. A turn's
+// starter's too; for the run of a piece of a session's work, the turn it is tagged with while that
+// turn's own run is open; and for every job, what all of the user's jobs spent in the user's day. A turn's
 // counts run across its runs (its first, a continue, a run that settles: READINGS N-22) where its
 // maker hands the new run's budget what the earlier ones spent (`BudgetCount.used`, `rounds`).
 // Limits are the only thing code holds an agent to: a budget says which limits are reached and how
@@ -31,15 +32,19 @@ export function addUsage(into: Usage, usage: Usage): void {
  * How a budget counts, where not as its own: `used` and `rounds`, counts that budgets of the same
  * spend share (a turn's later run, what its earlier runs spent and their answers that called
  * tools); `spent`, a count kept elsewhere that the budget reads as it stands and never counts into
- * (the user's spend over the last 24 hours, which the usage book counts as each call ends); and
+ * (the user's spend over the last 24 hours, which the usage book counts as each call ends);
  * `cachedWeight`, the share of a token that a token read again from a provider's cache counts as
- * against every limit on tokens sent (`limits.cachedWeight`; 1 when absent).
+ * against every limit on tokens sent (`limits.cachedWeight`; 1 when absent); and `under`, a budget
+ * whose limits hold here too and which what is counted here counts into, for as long as it answers
+ * one, asked at each count and each check (a turn's, over the run of a piece of work tagged with
+ * that turn while the turn's own run is open).
  */
 export interface BudgetCount {
   used?: Usage;
   rounds?: number;
   spent?: () => Usage;
   cachedWeight?: number;
+  under?: () => Budget | undefined;
 }
 
 /** What the next call is asked about its answer's room. */
@@ -73,6 +78,7 @@ export class Budget {
   readonly #over: Budget | undefined;
   readonly #cachedWeight: number;
   readonly #spent: (() => Usage) | undefined;
+  readonly #under: (() => Budget | undefined) | undefined;
   #rounds: number;
 
   /** Each limit absent is no limit. */
@@ -83,6 +89,7 @@ export class Budget {
     this.used = count.used ?? emptyUsage();
     this.#rounds = count.rounds ?? 0;
     this.#spent = count.spent;
+    this.#under = count.under;
     this.#cachedWeight = count.cachedWeight ?? 1;
   }
 
@@ -99,7 +106,7 @@ export class Budget {
    */
   reached(agent: AgentRef): LimitHit[] {
     const hits: LimitHit[] = [];
-    for (let budget: Budget | undefined = this; budget !== undefined; budget = budget.#over) hits.push(...budget.#reachedHere(agent));
+    for (const budget of this.#line()) hits.push(...budget.#reachedHere(agent));
     return [...hits.filter((hit) => !countLimit(hit)), ...hits.filter(countLimit)];
   }
 
@@ -128,7 +135,7 @@ export class Budget {
    */
   room(agent: AgentRef, ask: RoomAsk): Room {
     let tightest: { left: number; hit: LimitHit } | undefined;
-    for (let budget: Budget | undefined = this; budget !== undefined; budget = budget.#over) {
+    for (const budget of this.#line()) {
       const used = budget.#counted();
       const prompt = ask.prompt === undefined ? 0 : budget.#sent({ ...emptyUsage(), input: ask.prompt.tokens, cacheRead: Math.min(ask.prompt.cached, ask.prompt.tokens) });
       const written: [Counted, number, number][] = [
@@ -148,16 +155,27 @@ export class Budget {
     return { room: bounds.length > 0 ? Math.min(...bounds) : undefined };
   }
 
-  /** Counts a call's usage here, where this budget keeps its own count, and in every budget above. */
+  /** Counts a call's usage here, where this budget keeps its own count, and in every budget it counts into. */
   count(usage: Usage): void {
-    if (this.#spent === undefined) addUsage(this.used, usage);
-    this.#over?.count(usage);
+    for (const budget of this.#line()) if (budget.#spent === undefined) addUsage(budget.used, usage);
   }
 
-  /** Counts an answer that called tools, here and in every budget above. */
+  /** Counts an answer that called tools, here and in every budget it counts into. */
   round(): void {
-    this.#rounds += 1;
-    this.#over?.round();
+    for (const budget of this.#line()) budget.#rounds += 1;
+  }
+
+  /** This budget and every budget it counts into, each once, nearest first: where `under` answers one, that one and those above it come before this one's own above. */
+  #line(): Budget[] {
+    const line: Budget[] = [];
+    const walk = (from: Budget | undefined): void => {
+      for (let at = from; at !== undefined && !line.includes(at); at = at.#over) {
+        line.push(at);
+        walk(at.#under?.());
+      }
+    };
+    walk(this);
+    return line;
   }
 
   /** What this budget holds to its limits: its own count, or the one kept elsewhere as it stands. */

@@ -8,7 +8,7 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { AGENT_TOOLS, agentDrop, agentMessage, askAuthor, delegate, listenTool, sayTool, task, Team, type TeamDeps } from "../agents";
 import type { DelegateCall } from "../agents/tools";
-import type { AgentRef, Environment, JobLimits, JobResumeOptions, JobWrite, JsonValue, LimitHit, ModelsApi, RunScope, Scope, ToolCtx, Usage } from "../contract";
+import type { AgentRef, Environment, JobLimits, JobResumeOptions, JobWrite, JsonValue, LimitHit, ModelsApi, RuleFiring, RuleThen, RunScope, Scope, ToolCtx, Usage } from "../contract";
 import { createFacts, loadGuidance, type PartFields } from "../files";
 import type { RuleMemory } from "../files/api";
 import { AgentRuns } from "../harness/agent-run";
@@ -26,14 +26,14 @@ import { type HeldFile, MIB, type SessionBook, sessionScope } from "../sessions/
 import { keptWork } from "../sessions/work";
 import { answerUnanswered, cutAt, holdsCutOff, writesIn } from "../harness/resume";
 import { userMessage } from "../harness/prompt";
-import { type AgentOutcome, type AgentRunner, Budget, emptyUsage, leftFact, type LoopMaker, type LoopTool, type LoopToolResult, type ParentCall, type RunnerTexts, RunTrace, type Work } from "../loop";
+import { type AgentOutcome, type AgentRecord, type AgentRunner, Budget, emptyUsage, leftFact, type LoopMaker, type LoopTool, type LoopToolResult, type ParentCall, type RunnerTexts, RunTrace, type Work } from "../loop";
 import type { ModelSource } from "../model/source";
 import { fileFind, fileRead, fileWrite, type OwnTool, Registry, todo, TodoLists, type ToolText, toolTextOf, type Words } from "../tools";
 import { BASE_TOOLS, baseTools, WorkflowRuns } from "../tools/base";
 import { SEARCH_TOOLS, searchTools } from "../tools/search";
 import { WINDOW, windowTool } from "../tools/window";
 import { WINDOW_WRITE, windowWriteTool } from "../tools/window-write";
-import { PlaceLine } from "../loop/line";
+import { HeldPlace, PlaceLine } from "../loop/line";
 import type { CauseHandle, CauseRun, SayAnswer, SessionKey, StretchTeam } from "../standing/api";
 import type { OwnerRun, Standing } from "../standing/standing";
 import type { SharedWindows } from "../windows/api";
@@ -68,8 +68,8 @@ export interface JobCore {
   seats?: Seats;
   /** The chat's standing sessions: a run's words reach them, and a job whose agent's definition stands is that session's stretch. None: no call reaches a session. */
   standing?: Standing;
-  /** The chat's shared windows as they stand at its head (its scenes' and its own), for a run of no turn's folder, its window changes traced on `trace`. None: there are none here. */
-  sharedWindows?(scope: Scope, trace: RunTrace, track: (write: Promise<unknown>) => void): Promise<SharedWindows>;
+  /** The chat's shared windows as they stand at its head (its scenes' and its own), for a run of no turn's folder, its window changes traced on `trace`; with `ofTurn`, those the turn of `scope` keeps too (a stretch's own run, tagged with that turn). None: there are none here. */
+  sharedWindows?(scope: Scope, trace: RunTrace, track: (write: Promise<unknown>) => void, ofTurn?: boolean): Promise<SharedWindows>;
 }
 
 /** A job the owner went on with after it failed, was cancelled or was cut off by a restart (`JobsApi.resume`): what cut it off, and his options. */
@@ -122,11 +122,15 @@ export interface JobAsk {
    */
   resume?: FoundJob;
   /**
-   * A run of the owner's words to a standing session (`StandingDeps.ownerRun`), its scope the
-   * session's own and `call.agent` its definition: no first agent, and nothing of a job's; the
-   * session's stretch, which the standing sessions begin and end, is its work. `signal` stops it.
+   * A run of its own for a standing session's stretch, whoever woke it (`StandingDeps.ownerRun`),
+   * its scope where the run that woke it works and `call.agent` its definition: no first agent, and
+   * nothing of a job's; the session's stretch, which the standing sessions begin and end, is its
+   * work. It is held to its agents' definitions' limits and the user's day alone, and, while `under`
+   * answers one (the turn it is tagged with, while that turn's run is open), to that budget too; held
+   * while a run `also` names is (that turn's run). `cause` is the cause its agents' words carry, the
+   * stretch's. `signal` stops it.
    */
-  owner?: { signal: AbortSignal };
+  owner?: { signal: AbortSignal; cause?: () => CauseHandle | undefined; under?: () => Budget | undefined; also?: () => readonly string[] };
 }
 
 /** How a job's run ended: its agent's outcome, what every agent of it spent, and a limit of the run's own it reached. */
@@ -182,8 +186,8 @@ export interface JobHearing {
   wrote(write: JobWrite): void;
 }
 
-/** Makes a job's run and its first agent, or gives the answer (in `.prompts/delegation.md`'s words) that says why none can be made; for the owner's words to a standing session, a run of their own with no first agent (`ask.owner`). */
-export function prepareJob(core: JobCore, ask: JobAsk & { owner: { signal: AbortSignal } }): Promise<OwnerRun>;
+/** Makes a job's run and its first agent, or gives the answer (in `.prompts/delegation.md`'s words) that says why none can be made; for a standing session's stretch, a run of its own with no first agent (`ask.owner`). */
+export function prepareJob(core: JobCore, ask: JobAsk & { owner: NonNullable<JobAsk["owner"]> }): Promise<OwnerRun>;
 export function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJob | LoopToolResult | JobHooked>;
 export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJob | LoopToolResult | JobHooked | OwnerRun> {
   const { env } = core;
@@ -196,10 +200,14 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
   const texts = runnerTexts(words, template(goOn), template(broke), settings.schemaShown);
   // Each definition's, as it words them, read once a run.
   const textsBy = new Map<string, Promise<RunnerTexts>>();
-  const trace = new RunTrace(core.hub.tee(env.trace, scope, () => settings.liveBacklog), scope, ask.id, env.clock, core.hub.hold(ask.id));
+  // A stretch's own run is held besides while the run of the turn it is tagged with is.
+  const also = ask.owner?.also;
+  const trace = new RunTrace(core.hub.tee(env.trace, scope, () => settings.liveBacklog), scope, ask.id, env.clock, also !== undefined ? core.hub.holds.of(ask.id, also) : core.hub.hold(ask.id));
   const todos = new TodoLists();
-  /** Where the job's first agent runs, once it is made: its handle, and the key of the session whose stretch it is where its agent stands. A run of the owner's words has neither. */
+  /** Where the job's first agent runs, once it is made: its handle, and the key of the session whose stretch it is where its agent stands. A stretch's own run has neither. */
   const firstAt: { id?: string; key?: SessionKey } = {};
+  /** The place the job's first agent holds in the chat's line while it works (`limits.chat.agentsAtOnce`), once it has one. */
+  let firstPlace: HeldPlace | undefined;
   const rules = await guidance.ruleRun({
     facts: createFacts(env.facts, (_scope, agent) => {
       const open = todos.get(agent.id).filter((item) => !item.done);
@@ -263,12 +271,17 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
   const everyAgent = new Budget("day", settings.day.tokens !== undefined ? { tokens: settings.day.tokens } : {}, undefined, { spent: ask.spend.all, cachedWeight: settings.cachedWeight });
   const day = new Budget("day", settings.jobs.tokensPerDay !== undefined ? { tokens: settings.jobs.tokensPerDay } : {}, everyAgent, { spent: ask.spend.jobs, cachedWeight: settings.cachedWeight });
   // Its own `tokens` count a cached re-read at the weight the day's job tokens do, so the two limits on a job's tokens mean the same; tokens in and out count in full, as the run limits they tighten.
-  const budget = new Budget(
-    "job",
-    { ...(calls !== undefined ? { calls } : {}), ...(tokensIn !== undefined ? { tokensIn } : {}), ...(tokensOut !== undefined ? { tokensOut } : {}), ...(tokens !== undefined ? { tokens } : {}) },
-    ask.over ?? day,
-    { cachedWeight: settings.cachedWeight, ...(ask.goOn !== undefined ? { used: { ...ask.goOn.used } } : {}) },
-  );
+  // A stretch's own run is no job: it is held to its agents' definitions' limits and every agent's day, and to the turn it is tagged with while that turn's run is open.
+  const piece = ask.owner;
+  const budget =
+    piece !== undefined
+      ? new Budget("job", {}, everyAgent, { cachedWeight: settings.cachedWeight, ...(piece.under !== undefined ? { under: piece.under } : {}) })
+      : new Budget(
+          "job",
+          { ...(calls !== undefined ? { calls } : {}), ...(tokensIn !== undefined ? { tokensIn } : {}), ...(tokensOut !== undefined ? { tokensOut } : {}), ...(tokens !== undefined ? { tokens } : {}) },
+          ask.over ?? day,
+          { cachedWeight: settings.cachedWeight, ...(ask.goOn !== undefined ? { used: { ...ask.goOn.used } } : {}) },
+        );
   const working = new Set<{ runner: AgentRunner; work: Work }>();
   let registry: Registry | undefined;
   /** Who a run's writes are told to, from the moment it runs. */
@@ -280,8 +293,8 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     pending.add(settled);
     void settled.finally(() => pending.delete(settled));
   };
-  // Each of its agents' windows (series 1.2's plan, its section 7.2): what one lets go is kept whole in the job's `cache/window/`, so the job's agent that goes on after a restart finds it let go still. The chat's shared windows open into them.
-  const shared = scope.chat !== undefined ? await core.sharedWindows?.(scope, trace, tell) : undefined;
+  // Each of its agents' windows (series 1.2's plan, its section 7.2): what one lets go is kept whole in the job's `cache/window/`, so the job's agent that goes on after a restart finds it let go still. The chat's shared windows open into them; a stretch's own run finds the windows of the turn it is tagged with too.
+  const shared = scope.chat !== undefined ? await core.sharedWindows?.(scope, trace, tell, ask.owner !== undefined) : undefined;
   const windows = new Windows({ files: env.files, scope, places: async () => places, guidance, trace, weights: () => ({ cached: settings.cachedWeight, write: settings.cacheWriteWeight }), track: tell, log: env.log, ...(shared !== undefined ? { shared } : {}) });
   // His hooks for the job's run (§5.4 "Hooks"): around each tool of its agents, and at each one's run's end.
   const hooks = new Hooks({ hooks: () => guidance.hooks(), switches: env.switches, user: scope.user, settings: hookSettings(settings), trace, log: env.log });
@@ -361,9 +374,10 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     rules: () => rules,
     questions: () => judges,
     budget: () => budget,
+    // A job's own count of the agents its run starts (`jobs.run.agents`); a stretch's own run, no job, has none.
     settings: () => {
       const { agents: _turnAgents, ...subAgents } = settings.subAgents;
-      return settings.jobs.run.agents !== undefined ? { ...subAgents, agents: settings.jobs.run.agents } : subAgents;
+      return piece === undefined && settings.jobs.run.agents !== undefined ? { ...subAgents, agents: settings.jobs.run.agents } : subAgents;
     },
     perCall: () => settings.perCall,
     terms: (definition) => callTerms(settings, definition),
@@ -386,8 +400,8 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     atRunEnd: (agent, parent) => hooks.atRunEnd(scope, { agent, ...(parent !== undefined ? { parent } : {}) }),
     hooks,
     windows,
-    // A fork of the job's own agent starts from its work; a sub-agent's, the team keeps.
-    runnerOf: (agent) => [...working].find((entry) => entry.runner.agent.id === agent.id)?.runner,
+    // A fork of the job's own agent, or of a stretch it runs, starts from its work; a sub-agent's, the team keeps.
+    runnerOf: (agent) => [...working].find((entry) => entry.runner.agent.id === agent.id)?.runner ?? stretchRunners.get(agent.id),
     receiptTokens: () => settings.taskReceiptTokens,
     answerReceiptTokens: () => settings.answerReceiptTokens,
     reader: () => settings.reader ?? undefined,
@@ -403,7 +417,10 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
           standing,
           chatPlaces: () => standing.chatPlaces(scope.user, chat, settings.chat.agentsAtOnce),
           shared: { started: { n: 0 }, places: new PlaceLine(settings.subAgents.agentsAtOnce), handles: new Map<SessionKey, string[]>(), names: new Map<string, string>() },
-          cause: () => cause,
+          // The words of a stretch's own run carry the stretch's cause; a job's or a talk's, its run's.
+          cause: () => cause ?? piece?.cause?.(),
+          // The job's first agent, and a stretch it runs, give back their place in the chat's line while they wait on the agents they started.
+          away: (agent: AgentRef) => (agent.id === firstAt.id ? firstPlace?.away() : standing.away(scope.user, chat, agent)),
         }
       : {}),
     ...(shared !== undefined ? { sharedWindows: shared } : {}),
@@ -486,19 +503,32 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
   // His own tools from the manifests are the registry's third source, after RPH's own and the host's.
   registry = new Registry(tools, await env.tools.all(scope), await core.external.tools(guidance, settings, words));
   if (registry.shadowed.length > 0) env.log.warn("Host tools, and his own, that take the name of a tool before them are left out.", { tools: registry.shadowed });
-  // Its stop stops what it caused; the owner's words' run stops with the signal it was given.
+  // Its stop stops what it caused; a stretch's own run stops with the signal it was given.
   const halt = new AbortController();
-  const ownerWords = ask.owner;
-  if (ownerWords !== undefined) {
-    if (ownerWords.signal.aborted) halt.abort();
-    else ownerWords.signal.addEventListener("abort", () => halt.abort(), { once: true });
+  if (piece !== undefined) {
+    if (piece.signal.aborted) halt.abort();
+    else piece.signal.addEventListener("abort", () => halt.abort(), { once: true });
   }
-  const causeRun: CauseRun = { ids: { run: ask.id, ...(scope.turn !== undefined ? { turn: scope.turn } : {}), ...(ask.talk === undefined && ownerWords === undefined ? { job: ask.id } : {}) }, scope, trace, signal: halt.signal, budget: () => budget, team: stretchTeam };
-  if (ownerWords !== undefined) {
-    // A run of the owner's words: the session's stretch, which the standing sessions begin, trace and end, is its work; it is over once that is settled.
+  // The run as a cause, and as the run of a stretch: its team for it, and the chat's line it takes its place in.
+  const causeRun: CauseRun & { team(key: SessionKey): StretchTeam } = {
+    ids: { run: ask.id, ...(scope.turn !== undefined ? { turn: scope.turn } : {}), ...(ask.talk === undefined && piece === undefined ? { job: ask.id } : {}) },
+    scope,
+    trace,
+    signal: halt.signal,
+    budget: () => budget,
+    team: stretchTeam,
+    ...(standing !== undefined && chat !== undefined ? { places: () => standing.chatPlaces(scope.user, chat, settings.chat.agentsAtOnce) } : {}),
+  };
+  if (piece !== undefined) {
+    // A stretch's own run: the stretch, which the standing sessions begin, trace and end, is its work; it is over once the stretch is.
     core.hub.started({ run: ask.id, scope, what: "stretch", agents: [], started: env.clock.now() });
     core.usage.begin(ask.id);
     trace.watch((record) => core.usage.record(record));
+    // Each rule that fires for one of its agents is told to the host under the turn the stretch is tagged with, once what that agent did next is known, as a turn tells its own.
+    if (chat !== undefined) {
+      const at: Scope = { user: scope.user, chat, session: scope.session, ...(scope.turn !== undefined ? { turn: scope.turn } : {}) };
+      trace.watch(ruleTeller((firing) => tell(env.events.ruleFired(at, firing).catch((error: unknown) => env.log.error("The host could not be told of a rule that fired in a standing session's work.", { run: ask.id, rule: firing.rule, error: error instanceof Error ? error.message : String(error) })))));
+    }
     return {
       ...causeRun,
       end: async () => {
@@ -522,7 +552,11 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
   const call = starting.added.length > 0 ? { ...ask.call, brief: joined([ask.call.brief, ...starting.added]) } : ask.call;
   // A job whose agent's definition stands is that session's stretch, caused by the job: the job says its brief to the session and waits, and its report is the stretch's last words.
   const session = ask.talk === undefined && standing !== undefined && scope.chat !== undefined ? await standing.route(scope, ask.call.agent, ask.call.plays, ask.by ?? asJob) : undefined;
-  if (session !== undefined) firstAt.key = session.key;
+  // The job runs the stretch of the session it is for itself: it is that stretch's own run.
+  if (session !== undefined) {
+    firstAt.key = session.key;
+    causeRun.own = session.key;
+  }
   // Where the host gives each root session a database, the job's run is a task of its own session's (build 2), its first agent's work stored as it goes; a database that cannot be opened leaves it in memory. A talk's run works on its thread's conversation, which it is given.
   if (ask.talk === undefined && session === undefined && core.seats !== undefined && env.durable !== undefined) {
     const owner = { user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session };
@@ -693,12 +727,18 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
             trace.event(ref, ask.parent, { kind: "resumed", run: "job", agents: [ref.id], after: going.cause, ...(changed !== undefined ? { changed } : {}), ...(back !== undefined ? { back } : {}), ...(whole ? {} : { whole: false as const }) });
           } else if (ask.goOn.line !== undefined) messages.push(userMessage(ask.goOn.line.trimEnd(), env.clock.now()));
         }
-        seated?.begin();
-        if (resumed) trace.event(ref, ask.parent, { kind: "resumed", run: "job", agents: [ref.id], after: "restart" });
-        const work = runner.start(resumed ? { resume: true } : { messages }, { ...(ask.parent !== undefined ? { parent: ask.parent } : {}), given: first.given, sent: first.sent, ...(ask.goOn?.resume !== undefined ? { resumed: true } : {}) });
-        entry = { runner, work };
-        working.add(entry);
-        done = work.done;
+        // A job of a chat holds a place in the chat's line for its first agent while it works (`limits.chat.agentsAtOnce`), in line where none is free, as a stretch does; a job whose agent stands holds it through its session's stretch. Stopped while in line, it starts nothing.
+        const line = ask.talk === undefined ? causeRun.places?.() : undefined;
+        if (line !== undefined) firstPlace = new HeldPlace(line, AbortSignal.any([signal, halt.signal]));
+        if (firstPlace !== undefined && !(await firstPlace.take())) done = Promise.resolve({ agent: ref, status: "stopped", text: "", usage: { ...budget.used } });
+        else {
+          seated?.begin();
+          if (resumed) trace.event(ref, ask.parent, { kind: "resumed", run: "job", agents: [ref.id], after: "restart" });
+          const work = runner.start(resumed ? { resume: true } : { messages }, { ...(ask.parent !== undefined ? { parent: ask.parent } : {}), given: first.given, sent: first.sent, ...(ask.goOn?.resume !== undefined ? { resumed: true } : {}) });
+          entry = { runner, work };
+          working.add(entry);
+          done = work.done;
+        }
       }
       signal.addEventListener("abort", stop, { once: true });
       if (signal.aborted) stop();
@@ -731,6 +771,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
         await seated?.end();
         own?.release();
         if (entry !== undefined) working.delete(entry);
+        firstPlace?.end();
         signal.removeEventListener("abort", stop);
         unwatch();
         if (timer !== undefined) env.clock.clearTimeout(timer);
@@ -756,4 +797,30 @@ function sessionOutcome(agent: AgentRef, back: SayAnswer, usage: Usage): AgentOu
     default:
       return { agent, status: "done", text: "", usage: spent };
   }
+}
+
+/**
+ * Tells of each rule that fired for an agent of a run once what that agent did next is known
+ * (`TurnEvents.ruleFired`): its next call that wrote or called tools, its release, or its end.
+ */
+function ruleTeller(tell: (firing: RuleFiring) => void): (record: AgentRecord) => void {
+  const calls = new Map<string, number>();
+  let firings: { firing: RuleFiring; call: number }[] = [];
+  const then = (agent: string, which: (call: number) => boolean, did: RuleThen): void => {
+    const waiting: typeof firings = [];
+    for (const fired of firings) {
+      if (fired.firing.agent.id === agent && which(fired.call)) tell({ ...fired.firing, then: did });
+      else waiting.push(fired);
+    }
+    firings = waiting;
+  };
+  return ({ agent: { id: agent }, event }) => {
+    if (event.kind === "call_started") calls.set(agent, event.call);
+    else if (event.kind === "rule_fired") firings.push({ firing: event.firing, call: calls.get(agent) ?? 0 });
+    else if (event.kind === "call_ended" && event.stop !== "cut" && event.stop !== "error") {
+      const did: RuleThen | undefined = event.toolCalls.length > 0 ? { did: "called", tools: event.toolCalls.map((call) => call.name) } : event.text !== "" ? { did: "wrote" } : undefined;
+      if (did !== undefined) then(agent, (call) => event.call > call, did);
+    } else if (event.kind === "released") then(agent, (call) => (calls.get(agent) ?? 0) > call, { did: "released" });
+    else if (event.kind === "agent_ended") then(agent, () => true, { did: "ended" });
+  };
 }

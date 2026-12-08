@@ -1,20 +1,25 @@
-// A standing session's life (release 1.2.2's design, section 6; build 3's section 2.0): the agents of
-// a chat that live across turns, each keyed by what it is (`character:c-12`, `gm`), with its work on
-// a seat of its own (`SessionRecord`), an inbox, and stretches. What is said to a session is stored
-// in its inbox before anything else happens to it. An idle session that is said words that wake
-// begins a stretch at once: a fresh run of its agent on its own work, recorded under the turn that
-// caused it, made by a team of its cause's (`CauseRun.team`), given what waits for it on its line,
-// laid out by `.prompts/inbox.md`. It works one stretch at a time, and the next begins when one ends
-// and waking words wait on its line. Words to it at work wait for its next stretch, or, urgent, go
-// before it at its next request. Nothing here starts by a timer or by itself: a stretch begins
-// because something was said to the session, and after a restart the next words go on from the
-// work as it was cut.
+// A standing session's life (release 1.2.2's design, section 6; build 3's section 2.0; the patch's
+// design, 4.01 section 2.2): the agents of a chat that live across turns, each keyed by what it is
+// (`character:c-12`, `gm`), with its work on a seat of its own (`SessionRecord`), an inbox, and
+// stretches. What is said to a session is stored in its inbox before anything else happens to it. An
+// idle session that is said words that wake begins a stretch at once: a fresh run of its agent on its
+// own work, in a run of its own whoever woke it (`StandingDeps.ownerRun`; a job whose agent stands
+// runs its session's stretch itself, `CauseRun.own`), tagged with the turn its waking words were said
+// under, given what waits for it on its line, laid out by `.prompts/inbox.md`. It works one stretch at
+// a time, and the next begins when one ends and waking words wait on its line. Words to it at work
+// wait for its next stretch, or, urgent, go before it at its next request. Nothing here starts by a
+// timer or by itself: a stretch begins because something was said to the session, and after a
+// restart the next words go on from the work as it was cut. A stretch ends when its agent's work
+// does, and nothing else ends it: the stop of the run that woke it, a turn's stop reaching every
+// stretch tagged with its turn but one a job began, and its own stop, stop it.
 //
 // A say that waits is answered once by the stretch that took its words, with the words that stretch
 // ends with, or early where the one waited on speaks back meanwhile; the answer an early end passed
 // over comes later as words said to the waiter, as the answer to a say that did not wait does. A
-// cause (a turn's run, a job's, the owner's words) is settled once every stretch it caused, through
-// every session those woke, has ended and no waking words of it wait.
+// cause (a turn's run, a job's, or the run of a stretch the owner's words woke) is settled once every
+// stretch it caused, through every session those woke, has ended and no waking words of it wait. A
+// stretch's words carry its cause. Each stretch holds a place in the chat's line
+// (`limits.chat.agentsAtOnce`) while it works, given back while it waits on others.
 //
 // This process holds a session only while it is at work: a stretch of it at work or being begun,
 // words being given to it or waking it, its last words on their way back, or a say waiting on it.
@@ -23,22 +28,23 @@
 //
 // When the harness closes, no stretch begins after, each at work is stopped where it stands and its
 // end recorded, and the close waits for everything begun here that no caller waits for (a session's
-// stretches, a run of the owner's words to its end, an answer given back, words kept): nothing of it
+// stretches, each stretch's run to its end, an answer given back, words kept): nothing of it
 // writes after the close.
-import type { AgentRef, ChatPort, JsonValue, Log, NamesPort, RunOutcome, Scope, SessionAtWork, StandingView, StorePort, StretchView, TraceEvent } from "../contract";
+import type { AgentRef, ChatPort, JsonValue, LimitHit, Log, NamesPort, RunOutcome, Scope, SessionAtWork, StandingView, StorePort, StretchView, TraceEvent } from "../contract";
 import type { WindowLife } from "../windows/api";
 import { chatSegment, keySegment } from "../keys";
 import type { Guidance } from "../files/api";
 import type { Holds } from "../jobs/hold";
 import { emptyUsage } from "../loop/budget";
-import { PlaceLine } from "../loop/line";
+import { HeldPlace, PlaceLine } from "../loop/line";
 import type { AgentRunner, Work } from "../loop/runner";
-import type { CauseHandle, CauseIds, CauseRun, Heard, InboxItem, LineOf, Resolved, Say, SayAnswer, SessionKey, SessionRecord, SessionRecords, Speaker, StandingApi, StretchRecord, StretchStatus } from "./api";
+import type { BegunStretch, CauseHandle, CauseIds, CauseRun, Heard, InboxItem, LineOf, OwnerWords, Resolved, Say, SayAnswer, SessionKey, SessionRecord, SessionRecords, Speaker, StandingApi, StretchInput, StretchRecord, StretchStatus, StretchTeam } from "./api";
 import { joined } from "../agents/attachments";
 import { entryOf, heardEntry, INBOX_PART, inboxText, speakerId } from "./inbox";
 
-/** A run of its own for a stretch the owner's words alone woke (`run_started {run: "stretch"}`): a cause, which the harness ends once it is settled and its `run_ended` traced. */
+/** A run of its own for a stretch, whoever woke it (`run_started {run: "stretch"}`): a cause, which the harness ends with its `run_ended` once the stretch has ended. */
 export interface OwnerRun extends CauseRun {
+  team(key: SessionKey): StretchTeam;
   /** The run is over: its trace is flushed, the live view told, its writes waited for. */
   end(): Promise<void>;
 }
@@ -60,13 +66,18 @@ export interface StandingDeps {
   guidance(scope: Scope): Pick<Guidance, "definition" | "part">;
   /**
    * The chat at its head: the session of its newest scene, and its newest turn on its line (none
-   * where it has played none). The owner's words between turns are recorded under that turn
-   * (`InboxItem.turn`), so a swipe of that reply takes them back; a stretch no turn caused (the
-   * owner's words, a job of no turn) is recorded under it (`StretchBegan.turn`).
+   * where it has played none; no session, `""`, where no scene of it is known). The owner's words
+   * between turns are recorded under that turn (`InboxItem.turn`), so a swipe of that reply takes
+   * them back, and the stretch they wake is tagged with it.
    */
   head(user: string, chat: string): Promise<{ session: string; turn?: string }>;
-  /** A run of its own for a stretch the owner's words alone woke, with the user's limits on a job's run, recorded under `scope.turn`. */
-  ownerRun(scope: Scope & { turn: string }, key: SessionKey, definition: string): Promise<OwnerRun>;
+  /**
+   * A run of its own for a stretch, whoever woke it, working in `scope` (the session the run that
+   * woke it works in, else the stretch's own root) and recorded under `scope.turn`: held to its
+   * definition's limits and the user's day, and, while a run of its turn is open, to that turn's
+   * limits and hold. `cause` is the cause its agents' words carry, the stretch's own.
+   */
+  ownerRun(scope: Scope & { turn: string }, key: SessionKey, definition: string, cause: () => CauseHandle | undefined): Promise<OwnerRun>;
   /** Records of the host's word that belong to no run at work: a run of their own, numbered from 1, with no agent, told to the host's trace and the chat's live view. */
   hostWord(scope: Scope, events: readonly TraceEvent[]): void;
   /** The owner's hand on runs and on sessions apart (the live hub's). */
@@ -110,25 +121,30 @@ interface CauseState {
 interface Stretch {
   readonly id: string;
   readonly key: SessionKey;
+  /** The turn it is tagged with: the turn its waking words were said under. */
   readonly turn: string;
   readonly began: number;
-  /** The cause that began it, whose team made it. */
+  /** The cause that began it, whose words woke it; the words it says carry it. */
   readonly cause: CauseState;
   /** Every cause it counts to: the one that began it, and those of the words it took. */
   readonly causes: Set<CauseState>;
+  /** The run it is run by: its own, or the job's whose agent's session it is. */
+  readonly run: CauseRun;
   readonly session: string;
   ref?: AgentRef;
   runner?: AgentRunner;
   work?: Work;
   stopped: boolean;
+  /** Its stop: what it waits for (a place) stops waiting. */
+  readonly halt: AbortController;
   /** The items it took, in the order taken. */
   readonly took: InboxItem[];
   /** Who it answers when it ends: the speakers of the words it took that woke it or that someone waits on, by id. */
   readonly callers: Map<string, Speaker>;
   /** The speakers whose words woke it, by id. */
   readonly wokenBy: Set<string>;
-  /** Its place in the chat's line, while it holds one. */
-  place?: (() => void) | undefined;
+  /** Its place in the chat's line, where the run that runs it gives the line. */
+  place?: HeldPlace;
 }
 
 /** A waking item no stretch took yet, as this process knows it. */
@@ -319,16 +335,29 @@ export class Standing implements StandingApi {
     return "key" in resolved ? { who: `@${resolved.key}` } : resolved;
   }
 
-  /** The key the owner's `to` names (`@<key>`, `@<definition>:<words>`, routed as a call's `plays` is): a standing session, or a lead's definition; none where it names neither. */
-  async ownerKey(user: string, chat: string, to: string): Promise<SessionKey | undefined> {
+  /** The key the owner's `to` names (`@<key>`, `@<definition>:<words>`, routed as a call's `plays` is): a standing session, or a lead's definition; none where it names neither. Looked up where `at` says the words are said. */
+  async ownerKey(user: string, chat: string, to: string, at: Pick<OwnerWords, "session" | "turn"> = {}): Promise<SessionKey | undefined> {
     if (!to.startsWith("@")) return undefined;
-    const at = to.slice(1).trim();
-    const head = await this.#d.head(user, chat);
-    const scope: Scope = { user, chat, session: head.session, ...(head.turn !== undefined ? { turn: head.turn } : {}) };
-    const { definition, plays } = splitKey(at);
+    const written = to.slice(1).trim();
+    const scope = await this.#ownerScope(user, chat, written, at);
+    const { definition, plays } = splitKey(written);
     const routed = await this.#resolved(scope, definition, plays);
     if (routed !== undefined) return "key" in routed ? routed.key : undefined;
-    return (await this.#target(this.#chat(user, chat), at, scope)) !== undefined ? at : undefined;
+    return (await this.#target(this.#chat(user, chat), written, scope)) !== undefined ? written : undefined;
+  }
+
+  /**
+   * Where the owner's words to `key` are said: in the session and under the turn `at` names, else at
+   * the chat's head; where neither names a session (no scene of the chat is known: a process that has
+   * played no turn), in the root session of `key`, the session they go to, so that no host is asked
+   * with an empty id.
+   */
+  async #ownerScope(user: string, chat: string, key: SessionKey, at: Pick<OwnerWords, "session" | "turn">): Promise<Scope> {
+    const head = at.session !== undefined && at.turn !== undefined ? undefined : await this.#d.head(user, chat);
+    const known = head === undefined || head.session === "" ? undefined : head.session;
+    const session = at.session ?? known ?? this.#d.records?.sessionOf(key) ?? "";
+    const turn = at.turn ?? head?.turn;
+    return { user, chat, session, ...(turn !== undefined ? { turn } : {}) };
   }
 
   // ---------------------------------------------------------------- saying and listening
@@ -461,10 +490,11 @@ export class Standing implements StandingApi {
     const session = "key" in from ? chat.sessions.get(from.key) : undefined;
     const targets = waiter.window === undefined ? [waiter.target] : [...waiter.members.keys()];
     const working = session?.stretch;
+    let back: (() => Promise<void>) | undefined;
     if (session !== undefined && working !== undefined) {
       session.waits += 1;
       for (const target of targets) session.waitingOn.set(target, (session.waitingOn.get(target) ?? 0) + 1);
-      this.#away(working);
+      back = working.place?.away();
       this.#pulse();
     }
     const stop = Promise.withResolvers<SayAnswer>();
@@ -484,7 +514,7 @@ export class Standing implements StandingApi {
           if (left > 0) session.waitingOn.set(target, left);
           else session.waitingOn.delete(target);
         }
-        await this.#back(chat, working);
+        await back?.();
       }
       // A session no longer waited on, and at rest, is let go.
       for (const target of targets) {
@@ -502,9 +532,10 @@ export class Standing implements StandingApi {
     const session = "key" in listen.who ? chat.sessions.get(listen.who.key) : undefined;
     const working = session?.stretch;
     const cause = listen.cause !== undefined ? this.#causes.get(listen.cause.ids.run) : (working?.cause ?? chat.leads.get(whoId)?.cause);
+    let back: (() => Promise<void>) | undefined;
     if (session !== undefined && working !== undefined) {
       session.listening += 1;
-      this.#away(working);
+      back = working.place?.away();
       this.#pulse();
     }
     try {
@@ -524,7 +555,7 @@ export class Standing implements StandingApi {
     } finally {
       if (session !== undefined && working !== undefined) {
         session.listening -= 1;
-        await this.#back(chat, working);
+        await back?.();
         this.#pulse();
       }
     }
@@ -571,7 +602,7 @@ export class Standing implements StandingApi {
       one.line?.heardBy.add(whoId);
     }
     const lead = chat.leads.get(whoId);
-    const on = working !== undefined && working.ref !== undefined ? { trace: working.cause.run.trace, ref: working.ref } : lead !== undefined ? (lead.cause !== undefined ? { trace: lead.cause.run.trace, ref: lead.ref } : undefined) : "helper" in who && cause !== undefined ? { trace: cause.run.trace, ref: who.helper } : undefined;
+    const on = working !== undefined && working.ref !== undefined ? { trace: working.run.trace, ref: working.ref } : lead !== undefined ? (lead.cause !== undefined ? { trace: lead.cause.run.trace, ref: lead.ref } : undefined) : "helper" in who && cause !== undefined ? { trace: cause.run.trace, ref: who.helper } : undefined;
     for (const { heard, item } of found) on?.trace.event(on.ref, undefined, heardEvent(heard, item?.wake ?? true, "listen"));
     this.#pulse();
     return found.map((one) => one.heard);
@@ -711,7 +742,7 @@ export class Standing implements StandingApi {
       await record.take([item.id], working.id);
       this.#took(chat, session, working, item);
       if (!heard) working.runner!.tell(inboxText(await this.#inboxPart(words.scope), [entryOf(item, this.#waited(chat, item.id))]), "steer");
-      const trace = working.cause.run.trace;
+      const trace = working.run.trace;
       for (const event of untold ?? []) trace.host(event);
       trace.event(working.ref, undefined, heardEvent(heardOf(item), item.wake, heard ? "listen" : "request"));
       this.#pulse();
@@ -780,15 +811,19 @@ export class Standing implements StandingApi {
     );
   }
 
-  /** What the next stretch is caused by: the oldest waking words of a cause still at work, else the owner's; words of a cause that ended wait for the next words. */
-  #pick(session: Session): { cause: CauseState } | { owner: true } | undefined {
-    let owner = false;
+  /**
+   * What the next stretch begins with: the oldest waking words of a cause still at work, else the
+   * owner's oldest; words of a cause that ended wait for the next words. The stretch is tagged with
+   * the turn they were said under, and caused by their cause.
+   */
+  #pick(session: Session): { turn: string; cause?: CauseState } | undefined {
+    let owner: Waking | undefined;
     for (const [id, waking] of session.waking) {
-      if (waking.cause !== undefined && !waking.cause.stopped && !waking.cause.run.signal.aborted) return { cause: waking.cause };
-      if (waking.owner) owner = true;
+      if (waking.cause !== undefined && !waking.cause.stopped && !waking.cause.run.signal.aborted) return { turn: waking.turn, cause: waking.cause };
+      if (waking.owner) owner ??= waking;
       else this.#unwake(session, id);
     }
-    return owner ? { owner: true } : undefined;
+    return owner === undefined ? undefined : { turn: owner.turn };
   }
 
   /** An item no longer counts as waking in this process: a stretch took it, or it waits off the line or for its cause's next words. */
@@ -800,33 +835,50 @@ export class Standing implements StandingApi {
     this.#itemCause.delete(item);
   }
 
-  /** One stretch, from its start on its line to its end and its answers. */
-  async #stretch(chat: ChatState, session: Session, pick: { cause: CauseState } | { owner: true }): Promise<void> {
+  /** One stretch, from its start on its line to its end and its answers, in a run of its own, or in the job's run where the job is its session's work. */
+  async #stretch(chat: ChatState, session: Session, pick: { turn: string; cause?: CauseState }): Promise<void> {
     const record = await session.record;
-    const turn = "cause" in pick ? (pick.cause.run.ids.turn ?? (await this.#d.head(chat.user, chat.chat)).turn ?? BEFORE_ANY) : ((await this.#d.head(chat.user, chat.chat)).turn ?? BEFORE_ANY);
+    // Tagged with the turn its waking words were said under, whoever woke it and whenever it begins.
+    const { turn } = pick;
     const line = this.#lineOf(chat, record.session, turn);
     const items = await record.waiting(line);
     const onLine = new Set(items.map((item) => item.id));
     for (const id of [...session.waking.keys()]) if (!onLine.has(id)) this.#unwake(session, id);
     if (!items.some((item) => item.wake)) return;
-    const scope: Scope & { turn: string } = { user: chat.user, chat: chat.chat, session: record.session, turn };
     // The host is asked with no turn where the stretch's is before any turn: the chat has played none.
-    const asked: Scope = turn === BEFORE_ANY ? { user: chat.user, chat: chat.chat, session: record.session } : scope;
+    const asked: Scope = turn === BEFORE_ANY ? { user: chat.user, chat: chat.chat, session: record.session } : { user: chat.user, chat: chat.chat, session: record.session, turn };
+    const wakerCause = pick.cause;
     let cause: CauseState;
-    let owner: OwnerRun | undefined;
-    if ("cause" in pick) cause = pick.cause;
-    else {
-      owner = await this.#d.ownerRun(scope, session.key, session.definition);
-      this.cause(owner);
-      cause = this.#causes.get(owner.ids.run)!;
+    let own: OwnerRun | undefined;
+    let team: StretchTeam;
+    if (wakerCause !== undefined && wakerCause.run.own === session.key && wakerCause.run.team !== undefined) {
+      // A job whose agent stands runs its session's stretch itself: the job's limits, hold, stop and report are the stretch's.
+      cause = wakerCause;
+      team = wakerCause.run.team(session.key);
+    } else {
+      // A run of its own, which works where the run that woke it works (in its own root where the owner's words woke it); the words its agents say carry its cause.
+      own = await this.#d.ownerRun({ user: chat.user, chat: chat.chat, session: wakerCause?.run.scope.session ?? record.session, turn }, session.key, session.definition, () => cause?.handle);
+      if (wakerCause !== undefined) cause = wakerCause;
+      else {
+        this.cause(own);
+        cause = this.#causes.get(own.ids.run)!;
+      }
+      team = own.team(session.key);
     }
-    const run = cause.run;
-    const begun = await record.begin({ turn, cause: owner !== undefined ? { owner: true } : run.ids, line, took: items.map((item) => item.id) });
-    await record.take(
-      items.map((item) => item.id),
-      begun.record.id,
-    );
-    const stretch: Stretch = { id: begun.record.id, key: session.key, turn, began: begun.record.began, cause, causes: new Set([cause]), session: record.session, stopped: false, took: [], callers: new Map(), wokenBy: new Set() };
+    const run: CauseRun = own ?? cause.run;
+    let begun: BegunStretch;
+    try {
+      begun = await record.begin({ turn, cause: wakerCause === undefined ? { owner: true } : cause.run.ids, line, took: items.map((item) => item.id) });
+      await record.take(
+        items.map((item) => item.id),
+        begun.record.id,
+      );
+    } catch (error) {
+      // A run made for a stretch that never began ends with nothing of it.
+      if (own !== undefined) await own.end().catch((failure: unknown) => this.#d.log.error("A standing session's stretch's run could not be ended.", { run: own.ids.run, error: errorText(failure) }));
+      throw error;
+    }
+    const stretch: Stretch = { id: begun.record.id, key: session.key, turn, began: begun.record.began, cause, causes: new Set([cause]), run, session: record.session, stopped: false, halt: new AbortController(), took: [], callers: new Map(), wokenBy: new Set() };
     cause.stretches.add(stretch);
     session.stretch = stretch;
     // Begun as the harness closed: it ends stopped before its agent works. A stretch that ends before its input is laid, so, or by a stop, a failure or a kill, gives back the items it took here to the inbox (`SessionRecord.end`), where the next stretch takes them.
@@ -840,16 +892,20 @@ export class Standing implements StandingApi {
     let failure: string | undefined;
     let ended: StretchRecord["status"] | undefined;
     let outcome: RunOutcome | undefined;
-    const team = run.team(session.key);
     try {
-      if (chat.places !== undefined) stretch.place = await chat.places.take(run.signal, () => undefined);
+      // Its place in the chat's line, in line where none is free: a stop takes it out of the line.
+      const places = run.places?.();
+      if (places !== undefined) {
+        stretch.place = new HeldPlace(places, stretch.halt.signal);
+        await stretch.place.take();
+      }
       const nth = (cause.nth.get(session.key) ?? 0) + 1;
       cause.nth.set(session.key, nth);
       const plays = session.plays ?? (await this.#plays(chat, asked, session));
       const purposed = items.findLast((item) => item.wake && item.purpose !== undefined);
       // The earliest of the items it begins with that wakes: who it answers a question to.
       const waker = items.find((item) => item.wake);
-      const made = await team.make({
+      const start: StretchInput = {
         definition: session.definition,
         key: session.key,
         session: record.session,
@@ -863,18 +919,22 @@ export class Standing implements StandingApi {
         rules: { fired: begun.fired, ...(begun.older === true ? { older: true } : {}), fire: (key) => void record.fired(stretch.id, [key]).catch((error: unknown) => this.#d.log.warn("A rule given to a standing session could not be kept with its record; a later stretch may be given it again.", { key: session.key, stretch: stretch.id, error: errorText(error) })) },
         window: { ...(begun.window !== undefined ? { kept: begun.window } : {}), keep: (kept) => record.keepWindow(stretch.id, kept) },
         ...(waker !== undefined && !("owner" in waker.from) ? { woke: { from: waker.from, ...(waker.window !== undefined ? { window: waker.window } : {}) } } : {}),
-      });
+      };
+      // What the run that woke it lays besides (the turn's writer that stands is laid the turn's prompt), and is told once its agent is made.
+      const laid = wakerCause?.run.lay?.(session.key, start);
+      const made = await team.make(laid?.input ?? start);
       if (!("runner" in made)) {
         words = made.content.map((part) => (part.type === "text" ? part.text : "")).join("");
         await record.end(stretch.id, "failed", { usage: emptyUsage(), words, ...(words !== "" ? { error: words } : {}) });
         ended = "failed";
-        if (owner !== undefined) outcome = { status: "failed", released: false, usage: emptyUsage() };
+        if (own !== undefined) outcome = { status: "failed", released: false, usage: emptyUsage() };
         return;
       }
+      await laid?.made?.(made.ref);
       stretch.ref = made.ref;
       stretch.runner = made.runner;
       const { trace } = run;
-      if (owner !== undefined) trace.event(made.ref, undefined, { kind: "run_started", run: "stretch", lead: session.definition });
+      if (own !== undefined) trace.event(made.ref, undefined, { kind: "run_started", run: "stretch", lead: session.definition });
       for (const item of items) {
         for (const event of chat.untold.get(item.id) ?? []) trace.host(event);
         chat.untold.delete(item.id);
@@ -904,7 +964,7 @@ export class Standing implements StandingApi {
           failure = done.error;
           this.#d.log.error("A standing session's stretch failed.", { user: chat.user, chat: chat.chat, key: session.key, stretch: stretch.id, error: failure });
         }
-        if (owner !== undefined) outcome = { status: status === "done" || status === "asked" ? "no-reply" : status, released: false, ...(done.limit !== undefined ? { limit: done.limit } : {}), ...(status === "failed" ? { error: { code: done.failure === "model" ? "provider" : "failed", ...(failure !== undefined ? { detail: failure } : {}), ...(done.broke !== undefined ? { broke: done.broke } : {}) } } : {}), usage: done.usage };
+        if (own !== undefined) outcome = { status: status === "done" || status === "asked" ? "no-reply" : status, released: false, ...(done.limit !== undefined ? { limit: done.limit } : {}), ...(status === "failed" ? { error: { code: done.failure === "model" ? "provider" : "failed", ...(failure !== undefined ? { detail: failure } : {}), ...(done.broke !== undefined ? { broke: done.broke } : {}) } } : {}), usage: done.usage };
       }
       const tokens = made.runner.windowSize().tokens;
       await record.end(stretch.id, status, { usage, words, ...(failure !== undefined ? { error: failure } : {}), window: { tokens, of: made.runner.modelWindow() ?? null } });
@@ -915,18 +975,19 @@ export class Standing implements StandingApi {
       this.#d.log.error("A standing session's stretch failed.", { user: chat.user, chat: chat.chat, key: session.key, stretch: stretch.id, error: words });
       if (ended === undefined) await record.end(stretch.id, "failed", { usage: emptyUsage(), words, error: words }).catch(() => undefined);
       status = "failed";
-      if (owner !== undefined) outcome ??= { status: "failed", released: false, usage: emptyUsage() };
+      if (own !== undefined) outcome ??= { status: "failed", released: false, usage: emptyUsage() };
     } finally {
       await team.over().catch((error: unknown) => this.#d.log.warn("A standing session's stretch's helpers did not end cleanly.", { key: session.key, stretch: stretch.id, error: errorText(error) }));
-      stretch.place?.();
-      stretch.place = undefined;
+      stretch.place?.end();
+      // Its stop's signal ends any wait for a place it was in line for again.
+      stretch.halt.abort();
       session.stretch = undefined;
       for (const one of stretch.causes) one.stretches.delete(stretch);
       // A stretch that failed before its input was laid gave its words back: those that woke it wake the session again, once, and are answered by the stretch that takes them; never against a stop of it or a close.
       if ((ended ?? status) === "failed" && stretch.work === undefined && !stretch.stopped && !this.#closed) this.#again(session, stretch, wakings);
       this.#answer(chat, session, stretch, ended ?? status, words);
       this.#pulse();
-      if (owner !== undefined) this.#hold(this.#ownerEnded(owner, cause, stretch.ref, outcome ?? { status: "failed", released: false, usage: emptyUsage() }));
+      if (own !== undefined) this.#hold(this.#ownerEnded(own, stretch.ref, outcome ?? { status: "failed", released: false, usage: emptyUsage() }));
     }
   }
 
@@ -953,13 +1014,12 @@ export class Standing implements StandingApi {
     for (const id of [...stretch.callers.keys()]) if (!kept.some((item) => speakerId(item.from) === id)) stretch.callers.delete(id);
   }
 
-  /** A run of the owner's words is over once it is settled: its `run_ended`, then its end. */
-  async #ownerEnded(owner: OwnerRun, cause: CauseState, ref: AgentRef | undefined, outcome: RunOutcome): Promise<void> {
+  /** The run of its own a stretch ran in is over with it: its `run_ended`, then its end. What the stretch's words woke is no work of this run's, and goes on. */
+  async #ownerEnded(owner: OwnerRun, ref: AgentRef | undefined, outcome: RunOutcome): Promise<void> {
     try {
-      await cause.handle.settled();
       if (ref !== undefined) owner.trace.event(ref, undefined, { kind: "run_ended", outcome });
     } finally {
-      await owner.end().catch((error: unknown) => this.#d.log.error("A standing session's run of the owner's words could not be ended.", { run: owner.ids.run, error: errorText(error) }));
+      await owner.end().catch((error: unknown) => this.#d.log.error("A standing session's stretch's run could not be ended.", { run: owner.ids.run, error: errorText(error) }));
     }
   }
 
@@ -1030,16 +1090,22 @@ export class Standing implements StandingApi {
     }
   }
 
-  /** A stretch that waits on another gives back its place in the chat's line. */
-  #away(stretch: Stretch): void {
-    stretch.place?.();
-    stretch.place = undefined;
+  away(user: string, chat: string, agent: AgentRef): (() => Promise<void>) | undefined {
+    const stretch = agent.key === undefined ? undefined : this.#chats.get(chatKey(user, chat))?.sessions.get(agent.key)?.stretch;
+    return stretch?.ref?.id === agent.id ? stretch.place?.away() : undefined;
   }
 
-  /** A stretch that waited takes a place again before it goes on. */
-  async #back(chat: ChatState, stretch: Stretch): Promise<void> {
-    if (chat.places === undefined || stretch.place !== undefined || chat.sessions.get(stretch.key)?.stretch !== stretch) return;
-    stretch.place = await chat.places.take(stretch.cause.run.signal, () => undefined);
+  limit(scope: Scope, hit: LimitHit): void {
+    for (const stretch of this.#tagged(scope)) stretch.runner?.limit(hit);
+  }
+
+  /** The stretches of a chat at work now tagged with `scope.turn`, but those a job began (its own work, with its own limits, stop and hold). */
+  #tagged(scope: Pick<Scope, "user" | "chat" | "turn">): Stretch[] {
+    const chat = scope.turn === undefined ? undefined : this.#chats.get(chatKey(scope.user, scope.chat));
+    return [...(chat?.sessions.values() ?? [])].flatMap((session) => {
+      const stretch = session.stretch;
+      return stretch !== undefined && stretch.turn === scope.turn && stretch.cause.run.ids.job === undefined ? [stretch] : [];
+    });
   }
 
   // ---------------------------------------------------------------- causes
@@ -1070,6 +1136,9 @@ export class Standing implements StandingApi {
   #stopCause(state: CauseState): void {
     state.stopped = true;
     for (const stretch of state.stretches) if (stretch.cause === state) this.#stopStretch(stretch);
+    // A turn's stop reaches every stretch tagged with its turn, whoever woke it.
+    const { scope } = state.run;
+    if (state.run.tags === true && scope.chat !== undefined) for (const stretch of this.#tagged({ user: scope.user, chat: scope.chat, ...(state.run.ids.turn !== undefined ? { turn: state.run.ids.turn } : {}) })) this.#stopStretch(stretch);
     for (const item of [...state.pending]) {
       for (const chat of this.#chats.values()) {
         for (const session of [...chat.sessions.values()]) {
@@ -1084,6 +1153,7 @@ export class Standing implements StandingApi {
 
   #stopStretch(stretch: Stretch): void {
     stretch.stopped = true;
+    stretch.halt.abort();
     stretch.work?.stop();
   }
 
@@ -1142,14 +1212,15 @@ export class Standing implements StandingApi {
     if (this.#d.records === undefined) return [];
     const state = this.#chat(user, chat);
     const known = await this.#keys(user, chat);
-    // The chat's line at its head, asked in its newest scene's session: a host keeps its chat's turns by the sessions it was asked them in.
-    const line = this.#lineOf(state, (await this.#d.head(user, chat)).session, undefined);
+    // The chat's line at its head, asked in its newest scene's session: a host keeps its chat's turns by the sessions it was asked them in. Where no scene of the chat is known (a process that has played no turn), in each session's own root, so that no host is asked with an empty id.
+    const at = (await this.#d.head(user, chat)).session;
     const out: StandingView[] = [];
     for (const [key, about] of Object.entries(known)) {
       state.known.add(key);
-      const { session, stretches, waiting } = await this.#read(state, key, async (record) => {
+      const { session, stretches, waiting, line } = await this.#read(state, key, async (record) => {
+        const line = this.#lineOf(state, at !== "" ? at : record.session, undefined);
         const [stretches, waiting] = await Promise.all([record.stretches(), record.waiting(line)]);
-        return { session: record.session, stretches, waiting };
+        return { session: record.session, stretches, waiting, line };
       });
       const places = await line(stretches.map((stretch) => stretch.turn));
       let last: { stretch: StretchRecord; place: number } | undefined;
@@ -1208,12 +1279,13 @@ export class Standing implements StandingApi {
     }
   }
 
+  /** The sessions at work in `run`: each stretch under the run it is run by, and under the run that caused it. */
   atWork(run: string): SessionAtWork[] {
     const out: SessionAtWork[] = [];
     for (const chat of this.#chats.values()) {
       for (const session of chat.sessions.values()) {
         const stretch = session.stretch;
-        if (stretch?.ref === undefined || stretch.cause.run.ids.run !== run) continue;
+        if (stretch?.ref === undefined || (stretch.run.ids.run !== run && stretch.cause.run.ids.run !== run)) continue;
         const state = this.#stateOf(chat.user, chat.chat, session.key, session);
         out.push({
           key: session.key,
@@ -1251,33 +1323,44 @@ export class Standing implements StandingApi {
     this.#hold(session.record.then((record) => record.letGo()));
   }
 
-  async tell(user: string, chat: string, named: SessionKey, words: string, options: { wake?: boolean; urgent?: boolean } = {}): Promise<"at-work" | "inbox" | "woken" | false> {
+  async tell(user: string, chat: string, named: SessionKey, words: string, options: OwnerWords = {}): Promise<"at-work" | "inbox" | "woken" | false> {
     if (words.trim() === "") return false;
     const state = this.#chat(user, chat);
-    const head = await this.#d.head(user, chat);
-    const scope: Scope = { user, chat, session: head.session, ...(head.turn !== undefined ? { turn: head.turn } : {}) };
+    const scope = await this.#ownerScope(user, chat, named, options);
     const found = await this.#keyOf(state, scope, named);
     if ("nobody" in found) return false;
     const key = found.key;
     const wake = options.wake ?? true;
     const urgent = options.urgent ?? false;
+    // Where no turn of the chat is known (a process that has played none), under the turn of the newest piece of the session's own work, so that they come after it on the line.
+    const turn = scope.turn ?? (await this.#newestTurn(state, key)) ?? BEFORE_ANY;
     const spoke: TraceEvent = { kind: "spoke", to: key, text: words, wait: false, wake, urgent, from: "owner" };
-    const got = await this.#deliver(state, key, { scope, from: { owner: true }, text: words, attached: [], wake, urgent, turn: head.turn ?? BEFORE_ANY }, [spoke]);
+    const got = await this.#deliver(state, key, { scope, from: { owner: true }, text: words, attached: [], wake, urgent, turn }, [spoke]);
     return got?.became ?? false;
   }
 
-  /** The owner's words said into a window (`LiveApi.tell`), after the window took them (`SharedWindows.say` by the owner): to the sessions of `hear` as payloads unless `wake`, and traced as a run of the host's word. */
-  async tellWindow(user: string, chat: string, window: string, life: WindowLife, hear: readonly SessionKey[], words: string, options: { wake?: boolean; urgent?: boolean } = {}): Promise<"window"> {
+  /** The turn of the newest piece of a session's own work, as its record keeps it; none where it has done none under a turn, or no records are kept. */
+  async #newestTurn(state: ChatState, key: SessionKey): Promise<string | undefined> {
+    if (this.#d.records === undefined) return undefined;
+    const stretches = await this.#read(state, key, (record) => record.stretches());
+    let newest: StretchRecord | undefined;
+    for (const stretch of stretches) if (stretch.turn !== BEFORE_ANY && (newest === undefined || stretch.began >= newest.began)) newest = stretch;
+    return newest?.turn;
+  }
+
+  /** The owner's words said into a window (`LiveApi.tell`), after the window took them (`SharedWindows.say` by the owner): to the sessions of `hear` as payloads unless `wake`, and traced as a run of the host's word; in the session and under the turn the host names, else at the chat's head. */
+  async tellWindow(user: string, chat: string, window: string, life: WindowLife, hear: readonly SessionKey[], words: string, options: OwnerWords = {}): Promise<"window"> {
     const state = this.#chat(user, chat);
-    const head = await this.#d.head(user, chat);
-    const scope: Scope = { user, chat, session: head.session, ...(head.turn !== undefined ? { turn: head.turn } : {}) };
+    const head = options.session !== undefined && options.turn !== undefined ? undefined : await this.#d.head(user, chat);
+    const turn = options.turn ?? head?.turn;
+    const scope: Scope = { user, chat, session: options.session ?? head?.session ?? "", ...(turn !== undefined ? { turn } : {}) };
     const wake = options.wake ?? false;
     const urgent = options.urgent ?? false;
     this.#d.hostWord(scope, [
       { kind: "spoke", to: window, window: true, text: words, wait: false, wake, urgent, from: "owner" },
       { kind: "window_changed", window, life, op: "said", length: words.length, by: "owner" },
     ]);
-    await this.#intoWindow(state, window, hear, { scope, from: { owner: true }, text: words, attached: [], wake, urgent, turn: head.turn ?? BEFORE_ANY }, false);
+    await this.#intoWindow(state, window, hear, { scope, from: { owner: true }, text: words, attached: [], wake, urgent, turn: turn ?? BEFORE_ANY }, false);
     return "window";
   }
 

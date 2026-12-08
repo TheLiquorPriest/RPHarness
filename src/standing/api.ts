@@ -1,12 +1,13 @@
-// The types a standing session is built on (release 1.2.2's design, section 6): an agent that lives
-// across turns as a session of the chat, keyed by what it is (`character:c-12`, `gm`), with its own
-// work on a seat of its own, an inbox, and stretches (each a fresh run of its agent on that work)
-// recorded under the turn that caused them. Types only: the record on its seat (`src/durable/`), the
-// life of a session (`Standing`), the team that makes a stretch's agent and the harness that puts them
-// together meet here.
+// The types a standing session is built on (release 1.2.2's design, section 6; the patch's design,
+// 4.01 section 2.2): an agent that lives across turns as a session of the chat, keyed by what it is
+// (`character:c-12`, `gm`), with its own work on a seat of its own, an inbox, and stretches (each a
+// fresh run of its agent on that work, in a run of its own) recorded under the turn its waking words
+// were said under. Types only: the record on its seat (`src/durable/`), the life of a session
+// (`Standing`), the team that makes a stretch's agent and the harness that puts them together meet
+// here.
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { AgentRef, PromptMessage, RunScope, Sampling, Scope, SentItem, SessionAtWork, StandingView, StretchStatus, StretchView, Usage } from "../contract/index";
+import type { AgentRef, LimitHit, PromptMessage, RunScope, Sampling, Scope, SentItem, SessionAtWork, StandingView, StretchStatus, StretchView, Usage } from "../contract/index";
 import type { RoleMark } from "../harness/prompt";
 import type { Placed } from "../harness/window";
 import type { Budget } from "../loop/budget";
@@ -207,20 +208,34 @@ export interface MadeStretch {
   warmAfter?: boolean;
 }
 
-/** The team a stretch's agent stands in, made from its cause: a refusal comes back as a tool's answer. */
+/** The team a stretch's agent stands in, made by the run that runs the stretch: a refusal comes back as a tool's answer. */
 export interface StretchTeam {
   make(input: StretchInput): Promise<MadeStretch | LoopToolResult>;
   over(): Promise<void>;
 }
 
-/** What a run that causes stretches gives them: its ids, scope, trace, signal, budget, and a team for each stretch. */
+/**
+ * A run whose words wake stretches (a turn's, a job's, a talk's, or a stretch's own): its ids,
+ * scope, trace, signal and budget. A stretch is run by a run of its own, made for it
+ * (`StandingDeps.ownerRun`), which gives `team` and `places`; a job whose agent stands runs that
+ * session's stretch itself (`own`).
+ */
 export interface CauseRun {
   ids: CauseIds;
   scope: RunScope;
   trace: RunTrace;
   signal: AbortSignal;
   budget(): Budget;
-  team(key: SessionKey): StretchTeam;
+  /** The team a stretch this run runs stands in, made with the run's own means. */
+  team?(key: SessionKey): StretchTeam;
+  /** The session whose stretch this run runs as its own work, in `team`: a job whose agent stands. None: each stretch its words wake is run by a run of its own. */
+  own?: SessionKey;
+  /** The chat's line of places, sized as this run reads `limits.chat.agentsAtOnce`: a stretch it runs takes its place there. */
+  places?(): PlaceLine;
+  /** What a stretch its words woke is made with besides, and what is told once its agent is made (the turn's writer that stands: the turn's prompt, and where its text goes); undefined: nothing. */
+  lay?(key: SessionKey, input: StretchInput): { input: StretchInput; made?(ref: AgentRef): Promise<void> } | undefined;
+  /** A turn's own run: its stop reaches every stretch tagged with its turn, whoever woke it, but one a job began. */
+  tags?: true;
 }
 
 /** A cause as its run holds it: settled once every stretch it caused, through every session those woke, has ended with no waking words of it left waiting. */
@@ -281,6 +296,18 @@ export interface Heard {
  */
 export type Resolved = { key: SessionKey; plays?: { id: string; name: string } } | { nobody: true; near?: string[] } | undefined;
 
+/**
+ * How the owner's words are said (`LiveApi.tell`): waking or not, urgent or not, and the session and
+ * the turn they are said under where the host names them (a cut turn going on, in a process that has
+ * played no turn); else the chat's head as the harness knows it.
+ */
+export interface OwnerWords {
+  wake?: boolean;
+  urgent?: boolean;
+  session?: string;
+  turn?: string;
+}
+
 /** The standing sessions of a process (`Standing`). */
 export interface StandingApi {
   /** The key a call reaches: where `definition` stands, the host gives `durable`, and `plays` (where named) is named by `NamesPort.played(scope, plays, definition)`; none where the key is the caller's own, or any of these is missing. */
@@ -295,10 +322,14 @@ export interface StandingApi {
   lead(scope: Scope & { turn: string }, ref: AgentRef, runner: AgentRunner, cause: CauseHandle): { waiting(): Promise<Heard[]>; end(): void };
   /** The chat's line of places (`limits.chat.agentsAtOnce`). */
   chatPlaces(user: string, chat: string, size: number): PlaceLine;
+  /** A stretch's agent waits on agents it started: its place in the chat's line is another's until what this answers is called. Undefined where `agent` is no stretch's agent of the chat. */
+  away(user: string, chat: string, agent: AgentRef): (() => Promise<void>) | undefined;
+  /** A turn's own time ran out: every stretch tagged with its turn still at work, but one a job began, ends at that limit. */
+  limit(scope: Scope, hit: LimitHit): void;
   views(user: string, chat: string): Promise<StandingView[]>;
   stretches(user: string, chat: string, turn: string): Promise<StretchView[]>;
   atWork(run: string): SessionAtWork[];
-  tell(user: string, chat: string, key: SessionKey, words: string, options?: { wake?: boolean; urgent?: boolean }): Promise<"at-work" | "inbox" | "woken" | false>;
+  tell(user: string, chat: string, key: SessionKey, words: string, options?: OwnerWords): Promise<"at-work" | "inbox" | "woken" | false>;
   pause(user: string, chat: string, key: SessionKey): boolean;
   letGo(user: string, chat: string, key: SessionKey): boolean;
   stop(user: string, chat: string, key: SessionKey): boolean;

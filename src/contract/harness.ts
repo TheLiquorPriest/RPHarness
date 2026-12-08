@@ -698,12 +698,15 @@ export interface LiveApi {
    * session: into its inbox, waking it unless `wake` is false, before it at its next request where
    * `urgent` and it is at work; between turns they are recorded under the chat's newest turn, so a
    * swipe of that reply takes them back. Into a window: a line of its conversation, and to its owner
-   * and writer sessions as payloads unless `wake`. Answers what became of them (`at-work`: heard at
-   * its next request; `inbox`: taken at its next stretch; `woken`: a stretch begun; `window`: said
-   * into the window), false where `to` names no standing session and no window; settles once they
-   * are stored. Owner's presses only.
+   * and writer sessions as payloads unless `wake`. `session` and `turn` say where they are said, in
+   * place of the chat's head: in that session (whose windows are found), recorded under that turn,
+   * and the stretch they wake tagged with it; also in a process that has played no turn of the chat.
+   * Answers what became of them (`at-work`: heard at its next request; `inbox`: taken at its next
+   * stretch; `woken`: a stretch begun; `window`: said into the window), false where `to` names no
+   * standing session and no window (no window is found where neither `session` nor the chat's head
+   * names a session); settles once they are stored. Owner's presses only.
    */
-  tell(user: string, chat: string, to: string, words: string, options?: { wake?: boolean; urgent?: boolean }): Promise<"at-work" | "inbox" | "woken" | "window" | false>;
+  tell(user: string, chat: string, to: string, words: string, options?: { wake?: boolean; urgent?: boolean; session?: string; turn?: string }): Promise<"at-work" | "inbox" | "woken" | "window" | false>;
   /** Holds one standing session: its agent waits before its next request, a stretch begun meanwhile before its first, each emitting `paused`, and the call-level `resumed` when let go. False where it was held already or there is no such session. Owner's presses only. */
   pauseSession(user: string, chat: string, key: string): boolean;
   /** Lets his hold of one standing session go; false where there was none. Owner's presses only. */

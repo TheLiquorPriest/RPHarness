@@ -54,16 +54,17 @@ test("a lead says to a standing session and waits; the session's stretch writes 
   // The lead's say came back with the session's last words.
   const answered = s.trace.of("tool_ended").find((record) => record.event.callId === "s-1");
   expect(answered?.event.result.content.map((part) => (part.type === "text" ? part.text : "")).join("")).toContain("Ruled: the jump fails.");
-  // The stretch is the session's, under its key, counted to the turn's run.
+  // The stretch is the session's, under its key, tagged with the turn, in a run of its own.
   const began = s.trace.of("stretch_began");
   expect(began.map((record) => [record.agent?.key, record.event.stretch.key, record.event.stretch.turn])).toEqual([["gm", "gm", "t1"]]);
-  expect(new Set(began.map((record) => record.run))).toEqual(new Set(s.trace.of("run_started").filter((record) => record.event.run === "turn").map((record) => record.run)));
+  expect(new Set(began.map((record) => record.run))).toEqual(new Set(s.trace.of("run_started").filter((record) => record.event.run === "stretch").map((record) => record.run)));
   // The scribe, a reader, was handed the window by name with what the session wrote.
   expect(scribe!.messages.map((message) => textOf(message)).join("\n")).toContain("Fixture ruling: the jump fails.");
   expect(last!.messages.map((message) => textOf(message)).join("\n")).toContain("The table says the jump fails.");
-  // The run ends after the stretch it caused.
-  const ended = s.trace.of("run_ended").at(-1);
-  expect(ended?.seq).toBeGreaterThan(s.trace.records.filter((record) => record.agent?.key === "gm").at(-1)?.seq ?? 0);
+  // The turn's run ends after the stretch it waited on.
+  const turnRun = s.trace.of("run_started").find((record) => record.event.run === "turn")?.run;
+  const ended = s.trace.records.findLastIndex((record) => record.event.kind === "run_ended" && record.run === turnRun);
+  expect(ended).toBeGreaterThan(s.trace.records.findLastIndex((record) => record.agent?.key === "gm"));
 
   // The owner leaves words for the session that wake nothing: they wait in its inbox.
   expect(await s.harness.live.tell(USER, CHAT, "@gm", "Fixture payload: the far ledge crumbles at dawn.", { wake: false })).toBe("inbox");

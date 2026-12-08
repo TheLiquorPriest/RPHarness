@@ -35,7 +35,8 @@ import { contentText, createAssistantMessageEventStream, createInitialSystemMess
 import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, ReaderSource, RequestPart, RuleAction, SentItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
 import { failureOf, retried, retriesOf, retryWait, type CallFailure, type FailureFacts } from "../model/failure";
 import type { CacheShape, LayerEvent, LayerOptions } from "../model/source";
-import { estimateOf, promptTokens, type ProviderCount, requestTokens, tokensOf } from "../model/tokens";
+import { estimateOf, promptChars, promptTokens, type ProviderCount, requestTokens, tokensOf } from "../model/tokens";
+import { ratioOn } from "../model/ratio";
 import { addUsage, Budget, countLimit, emptyUsage, type Left, type Room } from "./budget";
 import { PlaceLine } from "./line";
 import type { ChannelMarks, TextChannel } from "./channel";
@@ -179,6 +180,12 @@ export interface RunnerOptions {
    * reader's own calls are given none, since a reader hands no question on.
    */
   reader?(ctx: ToolCtx, question: string, sources: readonly ReaderSource[]): Promise<ToolResult>;
+  /**
+   * The model layer's count of a request before it is sent, asked where the runner's own estimate
+   * puts it past three quarters of its model's window (release 3.2.2's means, section 2.2): the
+   * tokens, or undefined where the layer has none. None: the estimate stands.
+   */
+  count?(messages: readonly Message[], on: RunsOn): Promise<number | undefined>;
   /**
    * What the run knows of this agent's requests that the model layer places its cache marks by
    * (plan 3.2 §5.1), asked at each call: whether the chat is in play, and the texts a mark at the
@@ -484,7 +491,7 @@ export class AgentRunner {
    * opening block declares included; and the results of its own tool calls in it.
    */
   windowSize(): { tokens: number; results: number } {
-    const ratio = this.#o.terms.charsPerToken;
+    const ratio = this.#ratio();
     const results = this.#pi.state.messages.filter((message) => message.role === "toolResult");
     return { tokens: requestTokens(this.#request(), ratio, this.#counted), results: promptTokens(results, ratio) };
   }
@@ -735,7 +742,7 @@ export class AgentRunner {
   #spent(stint: Stint, message: AssistantMessage): Usage {
     const used = usageOf(message);
     if ((message.stopReason !== "aborted" && message.stopReason !== "error") || message.content.length === 0) return used;
-    const ratio = this.#o.terms.charsPerToken;
+    const ratio = this.#ratio();
     if (used.input === 0) used.input = requestTokens(stint.callSent, ratio, this.#counted);
     if (used.output === 0) {
       const written = estimateOf([], message, ratio);
@@ -809,6 +816,11 @@ export class AgentRunner {
     return [...(this.#opening !== undefined ? [this.#opening] : []), ...this.#context, ...this.#pi.state.messages];
   }
 
+  /** The characters to a token every count of this agent's is made at: its connection's own reports' ratio, else the user's `tokens.charsPerToken`. */
+  #ratio(): number {
+    return ratioOn(this.#o.terms, this.#on.connection);
+  }
+
   /** The request with the prefilled start after it, while the stretch under way holds no answer of the model's: what the model's first answer of the stretch goes on from. */
   #prefilled(stint: Stint | undefined, messages: AgentMessage[]): AgentMessage[] {
     const prefill = this.#o.prefill;
@@ -825,6 +837,9 @@ export class AgentRunner {
     const messages = this.#request();
     const from = this.#opening !== undefined ? 1 : 0;
     const to = from + this.#context.length;
+    // The model layer's own estimate of a whole request, the tools its opening block declares included; past three quarters of its model's window, the model layer's count of it before it is sent (`RunnerOptions.count`).
+    const estimate = requestTokens(messages, this.#ratio(), this.#counted);
+    const counted = this.#o.count !== undefined && point.window !== undefined && point.window > 0 && estimate > (point.window * 3) / 4 ? await untilAborted(this.#o.count(messages as Message[], this.#on), stint.stopped.signal) : undefined;
     const request: PendingRequest = {
       agent: this.agent,
       call: this.#calls + 1,
@@ -832,8 +847,7 @@ export class AgentRunner {
       context: { from, to },
       window: point.window,
       reserve: point.reserve,
-      // The model layer's own estimate of a whole request, the tools its opening block declares included.
-      tokens: requestTokens(messages, this.#o.terms.charsPerToken, this.#counted),
+      tokens: counted ?? estimate,
       ...(refused !== undefined ? { refused } : {}),
       signal: stint.stopped.signal,
       ...(stint.parent !== undefined ? { parent: stint.parent } : {}),
@@ -1021,7 +1035,7 @@ export class AgentRunner {
     const reached = this.#budget.reached(this.agent)[0];
     if (reached !== undefined) return { hit: reached };
     const limits = this.#o.limits ?? {};
-    const prompt = requestTokens(messages, this.#o.terms.charsPerToken, this.#counted);
+    const prompt = requestTokens(messages, this.#ratio(), this.#counted);
     if (limits.callTokensIn !== undefined && prompt > limits.callTokensIn) return { hit: { limit: "callTokensIn", per: "agent", max: limits.callTokensIn, value: prompt, agent: this.agent } };
     // A limit on tokens sent and written together counts the call's own prompt before its answer's room, the part its provider will likely read again from its cache at that limit's weight.
     return this.#budget.room(this.agent, { floor: this.#o.terms.answerFloor, bounds: [model.maxTokens > 0 ? model.maxTokens : undefined, this.#settings.maxTokens, limits.callTokensOut], prompt: { tokens: prompt, cached: this.#cachedLast } });
@@ -1080,8 +1094,8 @@ export class AgentRunner {
       tools: this.#tools.size,
       ...(request !== undefined ? { request } : {}),
       // The model layer's own estimate, so these weigh as its counts of a whole request do.
-      toolTokens: tokensOf(declared, this.#o.terms.charsPerToken),
-      openingTokens: tokensOf(this.#o.instructions ?? "", this.#o.terms.charsPerToken),
+      toolTokens: tokensOf(declared, this.#ratio()),
+      openingTokens: tokensOf(this.#o.instructions ?? "", this.#ratio()),
       parts: this.#parts(context.messages, tools.length > 0 ? declared.length : 0),
       ...(this.#lastEnded !== undefined ? { sinceLast: now() - this.#lastEnded } : {}),
     });
@@ -1133,7 +1147,7 @@ export class AgentRunner {
     if (opening !== undefined && messages[0] === opening) add({ part: "opening", chars: contentText(opening.content).length });
     add({ part: "tools", chars: declared });
     for (const message of messages) if (message !== opening) for (const size of this.#sizes(message)) add(size);
-    const ratio = this.#o.terms.charsPerToken;
+    const ratio = this.#ratio();
     return [...sums.values()].map((sum) => ({ ...sum, tokens: Math.ceil(sum.chars / ratio) }));
   }
 
@@ -1213,10 +1227,14 @@ export class AgentRunner {
         this.#budget.count(used);
         // An answer that calls tools is a tool round, the agent's and every budget's above it.
         if (stint.halt === undefined && stint.cut === undefined && message.stopReason !== "error" && message.stopReason !== "aborted" && message.content.some((part) => part.type === "toolCall")) this.#budget.round();
-        // A provider's count of the request: the next estimate starts from it. An answer with none leaves the last count standing.
+        // A provider's count of the request: the next estimate starts from it, and its connection's ratio hears it. An answer with none leaves the last count standing.
         if (message.usage.input + message.usage.output + message.usage.cacheRead + message.usage.cacheWrite > 0) {
           this.#counted = { messages: stint.callSent, tokens: used.input };
           this.#cachedLast = message.usage.cacheRead + message.usage.cacheWrite;
+          if (message.usage.input + message.usage.cacheRead + message.usage.cacheWrite > 0) {
+            const sent = promptChars(stint.callSent);
+            if (!sent.pictures) this.#o.terms.ratios?.heard(this.#on.connection, sent.chars, used.input);
+          }
         }
         // What it asked of the provider's cache and what came of it, against the request this agent sent before it; then it is the last one sent.
         const cache = this.#cacheOf(stint, message);
@@ -1490,7 +1508,7 @@ export class AgentRunner {
     stint.results.set(call.callId, { ...kept, error: true });
     stint.read.set(call.callId, read);
     const text = read.map((part) => (part.type === "text" ? part.text : "")).join("");
-    stint.reading.set(call.callId, tokensOf(text, this.#o.terms.charsPerToken));
+    stint.reading.set(call.callId, tokensOf(text, this.#ratio()));
     return { block: true, reason: text };
   }
 
@@ -1521,7 +1539,7 @@ export class AgentRunner {
     const limit = this.#o.limits?.callTokensIn;
     const most = fits === undefined ? limit : limit === undefined ? fits : Math.min(fits, limit);
     if (most === undefined) return undefined;
-    const ratio = this.#o.terms.charsPerToken;
+    const ratio = this.#ratio();
     let taken = requestTokens(this.#request(), ratio, this.#counted);
     for (const tokens of stint.reading.values()) taken += tokens;
     return Math.max(0, Math.floor((most - taken) * ratio));
@@ -1554,7 +1572,7 @@ export class AgentRunner {
     }
     if (taken === undefined || stint.halt !== undefined) return undefined;
     stint.results.set(id, taken.kept);
-    stint.reading.set(id, tokensOf(taken.read.map((part) => (part.type === "text" ? part.text : "")).join(""), this.#o.terms.charsPerToken));
+    stint.reading.set(id, tokensOf(taken.read.map((part) => (part.type === "text" ? part.text : "")).join(""), this.#ratio()));
     const answer: AfterToolCallResult = { content: taken.read, ...(taken.kept.details !== undefined ? { details: taken.kept.details } : {}), isError: taken.kept.error === true };
     // A found tool's answer goes back through its carrier's call, which decides whether the work ends.
     if (found) return answer;
@@ -1832,18 +1850,21 @@ export class AgentRunner {
 
   /**
    * Runs the tool, without the arguments it was handed without (`LoopTool.leftOut`): one the call
-   * sent anyway is dropped first, and the answer ends with the runner's text for it. One that throws
-   * is answered with the runner's text for it; the error's own words are kept in the call's details,
-   * for the trace alone.
+   * sent anyway is dropped first, and the answer ends with the runner's text for it. The arguments the
+   * harness added to its schema (`LoopTool.added`: `whole`, `into`) are taken out before it runs, and
+   * said nothing of: they are the gate's. One that throws is answered with the runner's text for it;
+   * the error's own words are kept in the call's details, for the trace alone.
    */
   async #run(tool: LoopTool, args: JsonValue, ctx: ToolCtx): Promise<LoopToolResult> {
-    const sent = tool.leftOut === undefined || typeof args !== "object" || args === null || Array.isArray(args) ? [] : tool.leftOut.filter((name) => Object.hasOwn(args, name));
+    const named = typeof args !== "object" || args === null || Array.isArray(args) ? undefined : args;
+    const sent = tool.leftOut === undefined || named === undefined ? [] : tool.leftOut.filter((name) => Object.hasOwn(named, name));
+    const added = tool.added === undefined || named === undefined ? [] : tool.added.filter((name) => Object.hasOwn(named, name));
     try {
-      if (sent.length === 0) return await tool.run(args, ctx);
+      if (sent.length === 0 && added.length === 0) return await tool.run(args, ctx);
       const kept: JsonObject = {};
-      for (const [name, value] of Object.entries(args as JsonObject)) if (!sent.includes(name)) kept[name] = value;
+      for (const [name, value] of Object.entries(named as JsonObject)) if (!sent.includes(name) && !added.includes(name)) kept[name] = value;
       const ran = await tool.run(kept, ctx);
-      const line = this.#o.texts.leftOut?.({ tool: tool.name, arguments: sent.join(", ") });
+      const line = sent.length === 0 ? undefined : this.#o.texts.leftOut?.({ tool: tool.name, arguments: sent.join(", ") });
       return line === undefined || line === "" ? ran : { ...ran, content: [...ran.content, { type: "text", text: line }] };
     } catch (error) {
       return this.#failed(tool.name, error);

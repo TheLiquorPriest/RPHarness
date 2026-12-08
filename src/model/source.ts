@@ -4,7 +4,7 @@
 // (testing/rig), in the same shape, so a runner takes either.
 
 import type { StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { Api, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
+import type { Api, Message, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { CacheLifetime, CacheMark, ModelLimits, RunScope, ToolsAs, TraceEvent } from "../contract";
 import type { FailureFacts } from "./failure";
 
@@ -109,4 +109,10 @@ export interface ModelSource {
   agentModel(choice: UserChoice): Promise<AgentModel>;
   /** One of the user's agent sessions ended: what is kept for its prompt cache is let go, his alone (the model layer's `ended`). Absent: nothing is kept. */
   ended?(user: string, sessionId: string): void;
+  /**
+   * The tokens of an agent's request on a connection of the user's (by the name its runs know it
+   * by), before it is sent: the seam where a provider's own count would be asked; today the request
+   * at the ratio the connection's own reports show. Absent: the runner's own estimate stands.
+   */
+  count?(scope: RunScope, connection: string, messages: readonly Message[]): Promise<number>;
 }

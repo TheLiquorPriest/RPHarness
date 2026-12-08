@@ -9,6 +9,7 @@ import type { Guidance, RuleRun } from "../files/api";
 import type { ParentCall, RunTrace } from "../loop/trace";
 import type { GateCall, KeepRequest, LoopToolResult, ToolGate } from "../loop/types";
 import type { HeldTool } from "../tools/registry";
+import type { SharedWindows } from "../windows/api";
 import type { Words } from "../tools/kit";
 import { FailingWrites } from "./failing";
 import { TurnGate } from "./gate";
@@ -27,8 +28,8 @@ export interface AgentRunDeps {
   places: Places;
   /** The guidance of the run: where each of RPH's own tools' descriptions comes from. */
   guidance: Pick<Guidance, "tool">;
-  /** The run's settings: which requests are kept (`trace.requests`), whether a refused one is kept whole (`trace.keepRefused`), and the bound on one call (`results.clipChars`). */
-  settings(): Pick<Settings, "requests" | "keepRefused" | "clipChars">;
+  /** The run's settings: which requests are kept (`trace.requests`), whether a refused one is kept whole (`trace.keepRefused`), the bound on one call (`results.clipChars`), and the door (`results.doorTokens`, `results.door.<tool>`, `results.doorOutlineLines`). */
+  settings(): Pick<Settings, "requests" | "keepRefused" | "clipChars" | "doorTokens" | "doors" | "doorOutlineLines">;
   rules(): RuleRun;
   words: Words;
   /** Every tool an agent of the run may reach, so a tool found by `tool_use` is gated by its own tier and lane. */
@@ -43,6 +44,8 @@ export interface AgentRunDeps {
   book?: SessionBook;
   /** His hooks, which run before and after each tool of the run's agents; none runs none. */
   hooks?: Hooks;
+  /** The run's shared windows, which a reading tool's answer may go into (`into`); none: there are none here. */
+  shared?(): SharedWindows | undefined;
 }
 
 /** What every agent of one run is made with: its gate, its kept requests, its transcript, its session. */
@@ -86,12 +89,18 @@ export class AgentRuns {
     await this.#sessions?.close();
   }
 
-  /** The gate around each tool call of an agent (§13.3), which counts the run's writes. */
-  gate(agent: AgentRef, parent: ParentCall | undefined): ToolGate {
+  /**
+   * The gate around each tool call of an agent (§13.3), which counts the run's writes. `own`: the
+   * characters to a token the agent's connection is counted at, and whether it holds or reaches a
+   * tool, which the door's line goes by; none, the setting as shipped and the run's tools.
+   */
+  gate(agent: AgentRef, parent: ParentCall | undefined, own?: { ratio(): number; reaches(tool: string): boolean }): ToolGate {
     const d = this.#d;
     const { env } = d;
     const tools = new Map(d.tools().map((tool) => [tool.name, tool]));
-    const clip = d.settings().clipChars;
+    const settings = d.settings();
+    const clip = settings.clipChars;
+    const shared = d.shared?.();
     const gate = new TurnGate({
       scope: d.scope,
       agent,
@@ -109,6 +118,18 @@ export class AgentRuns {
       tools,
       ...(clip !== undefined ? { clipChars: clip } : {}),
       ...(d.hooks !== undefined ? { hooks: d.hooks } : {}),
+      // A tool's own door where one is set or shipped (none: laid whole), else the door for every tool.
+      door: {
+        tokens: (tool) => {
+          const set = Object.hasOwn(settings.doors, tool) ? settings.doors[tool] : undefined;
+          if (set === undefined || !Object.hasOwn(set, "tokens")) return settings.doorTokens;
+          return set.tokens ?? undefined;
+        },
+        every: settings.doorTokens,
+        outlineLines: settings.doorOutlineLines ?? null,
+      },
+      ...(own !== undefined ? { ratio: () => own.ratio(), reaches: (tool: string) => own.reaches(tool) } : {}),
+      ...(shared !== undefined ? { shared } : {}),
     });
     const ran = d.ran;
     return {
@@ -120,6 +141,9 @@ export class AgentRuns {
         return gate.after(call, result, signal, added, room);
       },
       bound: (call, answer, added, room) => gate.bound(call, answer, added, room),
+      door: (call, text, scale) => gate.door(call, text, scale),
+      rescued: (names) => gate.rescued(names),
+      attached: (name, text, atHand) => gate.attached(name, text, atHand),
       permissionOf: (call) => gate.permissionOf(call),
       writes: () => this.#writes,
     };

@@ -85,6 +85,7 @@ export function fileRead(deps: FileToolsDeps): OwnTool {
     name: "file_read",
     family: "files",
     tier: "read",
+    reading: true,
     description: own?.description ?? "",
     parameters: argumentsOf({ path: { type: "string" }, start: { type: "integer", minimum: 1 }, end: { type: "integer", minimum: 1 }, how: PULL_PROPERTIES.how, ...QUESTION_PROPERTY }, ["path"], own),
     async run(args, ctx) {
@@ -133,6 +134,7 @@ export function fileFind(deps: FileToolsDeps): OwnTool {
     name: "file_find",
     family: "files",
     tier: "read",
+    reading: true,
     description: own?.description ?? "",
     parameters: argumentsOf(
       {

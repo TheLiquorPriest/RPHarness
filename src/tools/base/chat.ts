@@ -64,6 +64,7 @@ export function chatRead(deps: BaseToolsDeps): OwnTool {
     name: "chat_read",
     family: "chat",
     tier: "read",
+    reading: true,
     description: own?.description ?? "",
     parameters: argumentsOf(
       {
@@ -115,6 +116,7 @@ export function chatSearch(deps: BaseToolsDeps): OwnTool {
     name: "chat_search",
     family: "chat",
     tier: "read",
+    reading: true,
     description: own?.description ?? "",
     parameters: argumentsOf({ query: { type: "string" }, limit: { type: "integer", minimum: 1 }, story: { type: "boolean" } }, ["query"], own),
     async run(args, ctx) {

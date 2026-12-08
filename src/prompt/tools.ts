@@ -52,6 +52,7 @@ export function promptTool(deps: PromptToolsDeps): OwnTool {
     name: "prompt",
     family: "prompt",
     tier: "read",
+    reading: true,
     description: own?.description ?? "",
     parameters: argumentsOf({ names: { type: "array", items: { type: "string" } } }, [], own),
     async run(args, ctx) {

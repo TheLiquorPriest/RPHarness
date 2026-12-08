@@ -420,10 +420,12 @@ export type TraceEvent =
    * (`note`), brought them back whole (`restore`), or went on in a fresh window with what it kept
    * (`handoff`); or what its window did of itself: an item handed again because its text changed put
    * its newer copy in the place of the one before, which left the window (`replaced`, the copy that
-   * left). Each thing by its id in the window's ledger, with its size; what the change spares on each
-   * later call, and what it costs once, in tokens.
+   * left), or a request that would not fit its model, or was refused as too long, had its largest
+   * answers turned into their lines, the largest first (`rescued`). Each thing by its id in the
+   * window's ledger, with its size; what the change spares on each later call, and what it costs
+   * once, in tokens.
    */
-  | { kind: "window"; action: "let_go" | "note" | "restore" | "handoff" | "replaced"; items: WindowItem[]; sparedTokens: number; costTokens: number }
+  | { kind: "window"; action: "let_go" | "note" | "restore" | "handoff" | "replaced" | "rescued"; items: WindowItem[]; sparedTokens: number; costTokens: number }
   /**
    * A session opened, closed, forked from another (`from`, the session it was forked from), or opened
    * again: by the owner's undo of his own close (`by`), or because the turn that closed it left the

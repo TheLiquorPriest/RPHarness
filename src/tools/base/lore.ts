@@ -43,6 +43,7 @@ export function loreRead(deps: BaseToolsDeps): OwnTool {
     name: "lore_read",
     family: "lore",
     tier: "read",
+    reading: true,
     description: own?.description ?? "",
     parameters: argumentsOf({ ids: { type: "array", items: { type: "string" } }, ...PULL_PROPERTIES, ...QUESTION_PROPERTY }, ["ids"], own),
     async run(args, ctx) {
@@ -90,6 +91,7 @@ export function loreSearch(deps: BaseToolsDeps): OwnTool {
     name: "lore_search",
     family: "lore",
     tier: "read",
+    reading: true,
     description: own?.description ?? "",
     parameters: argumentsOf({ query: { type: "string" }, sources: { type: "array", items: { type: "string" } }, limit: { type: "integer", minimum: 1 } }, ["query"], own),
     async run(args, ctx) {

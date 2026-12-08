@@ -54,6 +54,7 @@ export function archiveSearch(deps: BaseToolsDeps, stores: StoresPort | undefine
     name: "archive_search",
     family: "stores",
     tier: "read",
+    reading: true,
     description: own?.description ?? "",
     parameters: argumentsOf({ query: { type: "string" }, stores: { type: "array", items: { type: "string" } }, limit: { type: "integer", minimum: 1 }, ref: { type: "string" }, ...PULL_PROPERTIES }, [], own),
     async run(args, ctx) {
@@ -141,6 +142,7 @@ export function webSearch(deps: BaseToolsDeps, web: WebSearchPort | undefined): 
     name: "web_search",
     family: "web",
     tier: "external",
+    reading: true,
     description: own?.description ?? "",
     parameters: argumentsOf({ query: { type: "string" }, limit: { type: "integer", minimum: 1 } }, ["query"], own),
     async run(args, ctx) {

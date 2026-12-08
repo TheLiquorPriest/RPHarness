@@ -15,7 +15,7 @@ import type { TextChannel } from "../loop/channel";
 import type { AgentRunner } from "../loop/runner";
 import type { ParentCall, RunTrace } from "../loop/trace";
 import type { LoopMaker, LoopToolResult } from "../loop/types";
-import type { KeptWindow, Window } from "../loop/window";
+import type { KeptWindow, Window, WindowDeps } from "../loop/window";
 import type { TurnPrompt } from "../prompt/prompt";
 
 export type { StretchStatus };
@@ -148,7 +148,7 @@ export interface SessionRecords {
 
 /** Opens a stretch's own window, restored from what its start kept. */
 export interface StretchWindows {
-  open(agent: AgentRef, made: { session: string; placed: Placed; ratio: number; kept?: KeptWindow; keep(kept: KeptWindow): void }): Promise<Window>;
+  open(agent: AgentRef, made: { session: string; placed: Placed; ratio(): number; kept?: KeptWindow; keep(kept: KeptWindow): void; rescue?: WindowDeps["rescue"] }): Promise<Window>;
 }
 
 /** What a stretch's agent is made from (`StretchTeam.make`). */

@@ -21,8 +21,10 @@ export const CALLS = worded(
   {
     // Today's answer floor (LumiAH settings.ts:124-125,386): a call with less room left than this is not made.
     answerFloor: { key: "limits.minAnswerTokens", takes: { type: "whole", least: 1 }, default: 256, perConnection: false, at: "answerFloor" },
-    // Today's `loop.charsPerToken`. Zero or below has no meaning (a prompt of endless tokens); a hundredth stands for that bound.
-    charsPerToken: { key: "tokens.charsPerToken", takes: { type: "number", least: 0.01 }, advise: { below: 1 }, default: 3.2, perConnection: false, at: "tokens.charsPerToken" },
+    // Today's `loop.charsPerToken`: the ratio a connection that has reported no call is counted at. Zero or below has no meaning (a prompt of endless tokens); a hundredth stands for that bound.
+    charsPerToken: { key: "tokens.charsPerToken", takes: { type: "number", least: 0.01 }, advise: { below: 2 }, default: 3.2, perConnection: false, at: "tokens.charsPerToken" },
+    // A connection's ratio follows its last calls: enough that one odd call does not move it far.
+    ratioCalls: { key: "tokens.ratioCalls", takes: { type: "whole", least: 1 }, default: 20, perConnection: false, at: "tokens.ratioCalls" },
     // Each unset by default: the provider's own. `~` lifts in a chat what the global file sets. A bound a provider keeps is advice: another provider may take more.
     temperature: { key: `${SAMPLED}.temperature`, takes: { type: "number", least: 0 }, advise: { above: 2 }, default: null, orNone: true, none: PROVIDERS_OWN, perConnection: false, at: `${LANDED}.temperature` },
     topP: { key: `${SAMPLED}.topP`, takes: { type: "number", least: 0, most: 1 }, default: null, orNone: true, none: PROVIDERS_OWN, perConnection: false, at: `${LANDED}.top_p` },

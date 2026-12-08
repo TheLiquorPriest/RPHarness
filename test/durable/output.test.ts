@@ -16,6 +16,8 @@ test("a tool's output past pi durable's own limits (3,000 lines, about 120 KB) r
   const output = Array.from({ length: 3000 }, (_, i) => `Fixture tide ${String(i).padStart(4, "0")}: low water at the causeway.`).join("\n");
   const s = await stage({
     durable: true,
+    // With no door, so that the answer reaches the model whole, as pi durable's limits are what is held to it.
+    config: "results:\n  doorTokens: ~\n",
     files: { ".agents/keeper.md": KEEPER },
     tools: { tide_table: { tier: "read", description: "Fixture: the tide table.", run: async () => said(output) } },
     answers: [{ pieces: [{ call: "tide_table", args: {}, id: "t-1" }] }, { pieces: [{ text: "<reply>Low water at noon.</reply>" }] }],

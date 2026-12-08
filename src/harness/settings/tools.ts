@@ -7,6 +7,23 @@ import { TOOLS_WORDS } from "./tools-words";
 export const TOOLS = worded(
   {
     // A tool's answer is cut only where the whole would not fit the call that reads it (§10.2); this is the owner's own ceiling, none by default.
+    // About a long lore entry with room to spare (plan 3.2 of release 3.2.2, its context's section 5.1): past it an answer is laid as one line and its outline, the whole kept in a file; `~` lays every answer whole.
+    door: { key: "results.doorTokens", takes: { type: "whole", least: 0 }, advise: { below: 1_000 }, default: 6_000, orNone: true, none: "whole", perConnection: false, at: "doorTokens" },
+    // Unset, a tool takes the door for every tool; `~` lays its answers whole. Shipped so for the tools whose answer is guidance asked for by name, a window's own list and what it brings back, another agent's answer, and a part of the reply as it was written.
+    doorFor: {
+      key: "results.door.<tool>",
+      takes: { type: "whole", least: 0 },
+      default: null,
+      defaults: { skill_load: null, workflow: null, tool_search: null, window: null, task: null, delegate: null, agent_message: null, say: null, listen: null, ask_author: null, write_reply: null },
+      orNone: true,
+      none: "whole",
+      unset: "the door for every tool",
+      noneKept: true,
+      perConnection: false,
+      at: "doors.<tool>.tokens",
+    },
+    // Enough to see the shape of a long answer at a glance; `~` lays the whole outline.
+    doorOutline: { key: "results.doorOutlineLines", takes: { type: "whole", least: 0 }, default: 30, orNone: true, none: "the whole outline", perConnection: false, at: "doorOutlineLines" },
     clip: { key: "results.clipChars", takes: { type: "whole", least: 1 }, default: null, orNone: true, none: "no ceiling", perConnection: false, at: "clipChars" },
     // A handful of tools an agent reads at a glance.
     search: { key: "tools.search", takes: { type: "whole", least: 1 }, default: 8, perConnection: false, at: "searchHits" },

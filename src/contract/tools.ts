@@ -94,6 +94,13 @@ export interface HostTool {
    */
   lane?: string;
   /**
+   * Its answer is something it read (a record, an entry, a search's hits), not the report of what it
+   * did. RPH adds two arguments to its schema and takes them out before it runs: `whole`, for the
+   * whole answer past the door (`results.doorTokens`), and `into`, a window of the caller's own to put
+   * the answer in, in place of the caller's context. A tool that takes either already keeps its own.
+   */
+  reading?: true;
+  /**
    * What it does and what it takes (§6.8): the body of the host's editable file for it (§5.4
    * "Tools") and nothing else. When an agent uses a tool is said by its definition and the guides,
    * never by a description.

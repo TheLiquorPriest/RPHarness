@@ -55,6 +55,19 @@ const OVERLOADED = /overloaded|rate[_ ]limit|too many requests|slow down|at capa
 const CONNECTION = /closed or reset|connection was refused|was refused|could not be resolved|\bE(?:CONNRESET|CONNABORTED|CONNREFUSED|PIPE|NOTFOUND|AI_AGAIN)\b|socket|stream ended|ended before|premature|fetch failed|network|terminated/i;
 const TIMEOUT = /timed out|timeout|went silent|gave no answer/i;
 const SERVER = /internal server error|server error|bad gateway|service unavailable|\bapi_error\b/i;
+
+/**
+ * The tokens a provider's refusal of a request as too long says the request came to, where its words
+ * give them: Anthropic's ("prompt is too long: 205000 tokens > 200000 maximum"), OpenAI's ("your
+ * messages resulted in 130000 tokens", "you requested 140000 tokens"), Google's ("The input token
+ * count (1196265) exceeds the maximum"). Undefined where they give none.
+ */
+export function refusedCount(words: string): number | undefined {
+  const found = /(\d[\d,]*)\s*tokens?\s*>\s*\d/i.exec(words) ?? /resulted in (\d[\d,]*) tokens/i.exec(words) ?? /requested (\d[\d,]*) tokens/i.exec(words) ?? /input token count \((\d[\d,]*)\)/i.exec(words);
+  const tokens = found?.[1] === undefined ? Number.NaN : Number(found[1].replaceAll(",", ""));
+  return Number.isFinite(tokens) && tokens > 0 ? tokens : undefined;
+}
+
 /**
  * A provider's stop reasons for a request it refused under its own policy, as pi-ai keeps them
  * (`rawStopReason`): Anthropic's refusal and its stop for content its filters flagged, OpenAI's

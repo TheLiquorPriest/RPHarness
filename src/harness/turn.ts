@@ -30,6 +30,8 @@ import type { StreamRules } from "../loop/rules";
 import type { Window } from "../loop/window";
 import { promptTokens, tokensOf } from "../model/tokens";
 import { durationWords } from "../model/words";
+import { ratioOn, type Ratios } from "../model/ratio";
+import { countOf, rescueOf } from "./door";
 import type { AgentModel, ModelSource } from "../model/source";
 import { heldSentences, KeepAlive, MessageReply, outsideTags, ReplyDesk, TagReply, ThinkingFeed } from "../reply";
 import { SILENCE_MOST_MS } from "../reply/progress";
@@ -265,6 +267,8 @@ export interface TurnCore {
   seats?: Seats;
   /** The chat's standing sessions: the turn's run is the cause of the stretches its words wake, and its lead is the session `<its definition>` while it works. */
   standing: Standing;
+  /** The ratio each connection's own reports show, every count of the turn's agents' is made at; none: every count is at `tokens.charsPerToken`. */
+  ratios?: Ratios;
 }
 
 function errorWords(error: unknown): string {
@@ -658,6 +662,7 @@ export class Turn {
       places,
       guidance,
       sources: () => this.#sources(),
+      shared: () => this.#shared,
       settings: () => this.#settings,
       rules: () => this.#rulesRun(),
       words: (name, fields) => this.#words(name, fields),
@@ -795,14 +800,14 @@ export class Turn {
       fallback: (definition) => this.#fallbackOf(definition).fallback,
       hold: (names) => this.#registry?.hold(names) ?? { tools: [], missing: [...names] },
       unregistered: (name, tools) => void this.#unregistered(name, tools, "Tools a sub-agent's definition lists are registered by nobody; it holds the rest."),
-      gate: (agent, parent) => this.#agentRuns().gate(agent, parent),
+      gate: (agent, parent, _tools, own) => this.#agentRuns().gate(agent, parent, own),
       texts: (definition) => (definition === undefined ? this.#texts : this.#textsOf(definition)),
       rules: () => this.#rulesRun(),
       questions: () => this.#judges,
       budget: () => this.#budget,
       settings: () => this.#settings.subAgents,
       perCall: () => this.#settings.perCall,
-      terms: (definition) => callTerms(this.#settings, definition),
+      terms: (definition) => callTerms(this.#settings, definition, { ratios: this.#c.ratios, user: this.scope.user }),
       limits: (definition) => agentLimits(this.#settings, definition),
       skills: (definition) => this.#settings.agents[definition]?.skills,
       track: (entry) => {
@@ -931,7 +936,12 @@ export class Turn {
     }
 
     const at = env.clock.now();
-    const ratio = settings.tokens.charsPerToken;
+    // Every count of the lead's is made at the ratio its connection's own reports show, else the user's `tokens.charsPerToken`; its gate lays a large answer as its door's line, naming only the tools it holds or reaches.
+    const leadTerms = callTerms(settings, this.#lead.definition, { ratios: this.#c.ratios, user: this.scope.user });
+    const leadRatio = (): number => ratioOn(leadTerms, leadOn.label);
+    const ratio = leadRatio();
+    const leadReachable = reachableName(declared, opening.outOfReach, (name) => this.#registry?.hold([name]).tools[0]);
+    const leadGate = this.#agentRuns().gate(this.#lead, undefined, { ratio: leadRatio, reaches: (tool) => declared.some((one) => one.name === tool) || leadReachable(tool) });
     const messages: AgentMessage[] = [];
     // What the run is handed, by name, as its start record names it: only what its requests hold; and each with its size and who chose it, its opening block's items first.
     const handed: string[] = [];
@@ -1028,7 +1038,8 @@ export class Turn {
     // kept at the point of the lead's work it was made at, for a later run that goes back there.
     const leadWindow = await windows.open(this.#lead, {
       session: scope.session,
-      ratio,
+      ratio: leadRatio,
+      rescue: rescueOf(leadGate, this.#lead),
       ...(resuming !== undefined ? { again: true, ...(req.resume?.from !== undefined ? { upTo: req.resume.from } : {}) } : {}),
       point: () => workPoints(file.log, scope.turn, this.#workFrom).points.length,
       placed: leadPlaced({
@@ -1091,7 +1102,7 @@ export class Turn {
       model,
       connection: connection.label,
       session: scope.session,
-      terms: callTerms(settings, this.#lead.definition),
+      terms: leadTerms,
       texts: this.#texts,
       budget: this.#budget,
       settings: settings.compaction,
@@ -1151,12 +1162,12 @@ export class Turn {
       session: scope.session,
       thinkingLevel: model.thinkingLevel,
       ...(model.asked !== undefined ? { effortSet: model.asked } : {}),
-      terms: callTerms(settings, this.#lead.definition),
+      terms: leadTerms,
       instructions: opening.text,
       context: messages,
       tools: declared,
       // A tool it does not hold, but reaches through `tool_use`, is answered so when it calls it by name.
-      reachable: reachableName(declared, opening.outOfReach, (name) => this.#registry?.hold([name]).tools[0]),
+      reachable: leadReachable,
       texts: this.#texts,
       settings: () => (settings.leadSampling === "preset" && req.presetSampling !== undefined ? { sampling: req.presetSampling } : undefined),
       limits: agentLimits(settings, definition),
@@ -1166,7 +1177,8 @@ export class Turn {
       afterMessage: rules.afterMessage,
       runStart: rules.runStart,
       questions: judges,
-      gate: this.#agentRuns().gate(this.#lead, undefined),
+      gate: leadGate,
+      ...countOf(this.#c.models, scope),
       channel,
       ...this.#keeper(this.#lead),
       ...this.#fallbackOf(definition),
@@ -2249,7 +2261,12 @@ export class Turn {
     // What it is handed, by name, as its start record names it: only what its request holds; and each with its size and who chose it.
     const given: string[] = [];
     const sent: SentItem[] = [];
-    const ratio = this.#settings.tokens.charsPerToken;
+    // The preset's sampling comes by its settings; a writer has none of its own. Its counts are made at its connection's own reports' ratio.
+    const terms = callTerms(this.#settings, undefined, { ratios: this.#c.ratios, user: this.scope.user });
+    const counted = (): number => ratioOn(terms, connection.label);
+    const ratio = counted();
+    const reachable = reachableName(tools, definition.outOfReach, (tool) => this.#registry?.hold([tool]).tools[0]);
+    const gate = this.#agentRuns().gate(ref, parent, { ratio: counted, reaches: (tool) => tools.some((one) => one.name === tool) || reachable(tool) });
     // The prompt's messages by their places in it, for each request's parts.
     const promptAt = new Map<AgentMessage, number>();
     const givesPrompt = definition.given.some((item) => item.startsWith("prompt:*"));
@@ -2294,7 +2311,7 @@ export class Turn {
     const channel = new SwitchedReply(new SilentReply());
     await this.#unregistered(name, held.missing, "Tools the writer's definition lists are registered by nobody; it holds the rest.");
     // Its window holds the prompt and the brief as its own work: what it can let go of is what it was handed by name and the results of its own calls.
-    const window = await this.#windows?.open(ref, { session, placed: start.things, ratio });
+    const window = await this.#windows?.open(ref, { session, placed: start.things, ratio: counted, rescue: rescueOf(gate, ref) });
     const parts = partsOf({ prompt: { at: promptAt, turn: this.#prompt }, given: [...givenFound, ...start.attached] });
     const runner = new AgentRunner({
       agent: ref,
@@ -2305,8 +2322,7 @@ export class Turn {
       session,
       thinkingLevel: model.thinkingLevel,
       ...(model.asked !== undefined ? { effortSet: model.asked } : {}),
-      // The preset's sampling comes by its settings; a writer has none of its own.
-      terms: callTerms(this.#settings),
+      terms,
       tools,
       texts: await this.#textsOf(name),
       settings: () => ({ ...(req.presetSampling !== undefined ? { sampling: req.presetSampling } : {}), ...(req.replyMaxTokens !== undefined ? { maxTokens: req.replyMaxTokens } : {}) }),
@@ -2317,7 +2333,8 @@ export class Turn {
       afterMessage: rules.afterMessage,
       runStart: rules.runStart,
       ...(this.#judges !== undefined ? { questions: this.#judges } : {}),
-      gate: this.#agentRuns().gate(ref, parent),
+      gate,
+      ...countOf(this.#c.models, this.scope),
       ...this.#fallbackOf(definition),
       channel,
       ...this.#keeper(ref),

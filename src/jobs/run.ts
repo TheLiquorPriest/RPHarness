@@ -28,6 +28,7 @@ import { answerUnanswered, cutAt, holdsCutOff, writesIn } from "../harness/resum
 import { userMessage } from "../harness/prompt";
 import { type AgentOutcome, type AgentRunner, Budget, emptyUsage, leftFact, type LoopMaker, type LoopTool, type LoopToolResult, type ParentCall, type RunnerTexts, RunTrace, type Work } from "../loop";
 import type { ModelSource } from "../model/source";
+import type { Ratios } from "../model/ratio";
 import { fileFind, fileRead, fileWrite, type OwnTool, Registry, todo, TodoLists, type ToolText, toolTextOf, type Words } from "../tools";
 import { BASE_TOOLS, baseTools, WorkflowRuns } from "../tools/base";
 import { SEARCH_TOOLS, searchTools } from "../tools/search";
@@ -70,6 +71,8 @@ export interface JobCore {
   standing?: Standing;
   /** The chat's shared windows as they stand at its head (its scenes' and its own), for a run of no turn's folder, its window changes traced on `trace`. None: there are none here. */
   sharedWindows?(scope: Scope, trace: RunTrace, track: (write: Promise<unknown>) => void): Promise<SharedWindows>;
+  /** The ratio each connection's own reports show, every count of its agents' is made at; none: every count is at `tokens.charsPerToken`. */
+  ratios?: Ratios;
 }
 
 /** A job the owner went on with after it failed, was cancelled or was cut off by a restart (`JobsApi.resume`): what cut it off, and his options. */
@@ -291,6 +294,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     trace,
     book: core.book,
     hooks,
+    ...(shared !== undefined ? { shared: () => shared } : {}),
     places,
     guidance,
     settings: () => settings,
@@ -348,7 +352,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
         if (unknown.length > 0) env.log.warn("Tools an agent's definition lists are registered by nobody; it holds the rest.", { agent: name, tools: unknown });
         if (absent.length > 0) env.log.debug(ABSENT_TOOLS, { agent: name, tools: absent });
       }),
-    gate: (agent, parent) => runs.gate(agent, parent),
+    gate: (agent, parent, _tools, own) => runs.gate(agent, parent, own),
     texts: (definition) => {
       if (definition === undefined) return texts;
       let own = textsBy.get(definition);
@@ -366,7 +370,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
       return settings.jobs.run.agents !== undefined ? { ...subAgents, agents: settings.jobs.run.agents } : subAgents;
     },
     perCall: () => settings.perCall,
-    terms: (definition) => callTerms(settings, definition),
+    terms: (definition) => callTerms(settings, definition, { ratios: core.ratios, user: scope.user }),
     limits: (definition) => agentLimits(settings, definition),
     skills: (definition) => settings.agents[definition]?.skills,
     track: (entry) => {

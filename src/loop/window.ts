@@ -45,13 +45,13 @@ import { createHash } from "node:crypto";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ImageContent, Message, TextContent, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { AgentRef, JsonObject, JsonValue, RequestPartKind, SharedWindowView, TraceEvent, WindowItem } from "../contract";
-import { refusedCount } from "../model/failure";
+import { refusedCount, refusedMaximum } from "../model/failure";
 import { messageText, promptTokens, tokensOf } from "../model/tokens";
 import type { SharedWindows, WindowAnswer, WindowChange, WindowLife } from "../windows/api";
 import { laidOut, roleIn, whoOf } from "../windows/kept";
 import { madeAs, madeOf } from "./runner";
 import type { RunTrace } from "./trace";
-import type { Described, PartSize, PendingRequest, RequestPoint, RequestSpan } from "./types";
+import type { Described, PartSize, PendingRequest, RequestPoint, RequestSpan, WholeAnswer } from "./types";
 
 /** What a thing of a window is. */
 export type ThingKind = "prompt" | "lore" | "briefing" | "given" | "carry" | "call" | "work" | "window";
@@ -138,6 +138,10 @@ export interface KeptThing {
   textHash?: string;
   /** Its copies add (`PlacedThing.adds`). */
   adds?: true;
+  /** The door's line that stands for it while it is let go (`Thing.door`): after a restart its place holds that line again, byte for byte. */
+  door?: string;
+  /** A call's answer as its gate laid it: where its whole stands and its size (`Thing.whole`), which a rescue's line names. */
+  whole?: WholeAnswer;
 }
 
 export interface WindowDeps {
@@ -156,11 +160,15 @@ export interface WindowDeps {
   shared?: Pick<SharedWindows, "read" | "since">;
   /**
    * The rescue (release 3.2.2's means, section 2.3): the line a call's answer is turned into when a
-   * request would not fit its model, or was refused as too long (the door's, its whole kept), and what
-   * the agent is told of the answers so turned. None: a request that would not fit is left to the
-   * run's own point.
+   * request would not fit its model, or was refused as too long (the door's, naming where its whole
+   * stands, `whole`, as `whole` told it when the answer came), and what the agent is told of the
+   * answers so turned. None: a request that would not fit is left to the run's own point.
    */
-  rescue?: { line(call: { callId: string; tool: string; args: JsonValue }, text: string, scale: number): Promise<string | undefined>; told(names: readonly string[]): string | undefined };
+  rescue?: {
+    line(call: { callId: string; tool: string; args: JsonValue }, text: string, scale: number, whole: WholeAnswer | undefined): Promise<string | undefined>;
+    told(names: readonly string[]): string | undefined;
+    whole(callId: string): WholeAnswer | undefined;
+  };
 }
 
 /** One row of the ledger: a thing, what it is, its size, its age in calls, and where it stands. */
@@ -283,6 +291,8 @@ interface Thing {
   atHand?: { changed?: true };
   /** The door's line that stands for it while it is let go, in place of the window's own: one given at hand past the door (`PlacedThing.line`), or a call's answer the rescue turned into its line. */
   door?: string;
+  /** A call's answer as its gate laid it: where its whole stands and its size, which its rescue's line names (`ToolGate.whole`). */
+  whole?: WholeAnswer;
   /** An item handed to a standing session's stretch, by the hash of its text (`PlacedThing.hash`). */
   hash?: string;
   /** Its text was kept and could not be read back (`KeptThing.unreadable`): its `text` is what stands for it, and it is not brought back. */
@@ -771,17 +781,20 @@ export class Window {
    * answers of the agent's own calls it holds, the largest first and of two of a size the newer, are
    * let go, each as its door's line (`WindowDeps.rescue`), until it fits: counted by the provider's
    * own count where its refusal gives one, else at the connection's ratio; refused, at least one goes.
-   * The agent is told which, in one message after its work, and each comes back by its name. Gives
-   * what was done, the request's tokens as it then stands (scaled to the provider's own count, where
-   * its refusal gave one), and whether it then fits; undefined where nothing was turned.
+   * The agent is told which, in one message after its work, and each comes back by its name. Where
+   * the model's window is not known, the most its refusal names stands as the window for that request
+   * (`refusedMaximum`); where it names none either, one answer goes at each refusal, the largest
+   * first, and the request is sent again. Gives what was done, the request's tokens as it then stands
+   * (scaled to the provider's own count, where its refusal gave one), and whether it then fits (where
+   * no window is known, it is sent to see); undefined where nothing was turned.
    */
   async #rescue(request: PendingRequest, scene: Scene): Promise<{ done: Done; tokens: number; fits: boolean } | undefined> {
     const rescue = this.#d.rescue;
-    const window = request.window;
-    if (rescue === undefined || window === undefined || window <= 0) return undefined;
-    const room = window - request.reserve;
+    if (rescue === undefined) return undefined;
     const refused = request.refused !== undefined;
-    if (!refused && request.tokens <= room) return undefined;
+    const window = request.window !== undefined && request.window > 0 ? request.window : refused ? refusedMaximum(request.refused ?? "") : undefined;
+    const room = window === undefined ? undefined : window - request.reserve;
+    if (!refused && (room === undefined || request.tokens <= room)) return undefined;
     // The provider's count of what it refused, where it said: what this count falls short of it by holds for what is left.
     const counted = refused ? refusedCount(request.refused ?? "") : undefined;
     const scale = counted !== undefined && request.tokens > 0 && counted > request.tokens ? counted / request.tokens : 1;
@@ -793,9 +806,10 @@ export class Window {
     const items: WindowItem[] = [];
     let spared = 0;
     for (const thing of answers) {
-      if (Math.ceil(tokens * scale) <= room && !(refused && items.length === 0)) break;
+      // Refused, at least one goes; with no window known, one at each refusal.
+      if (room === undefined ? items.length > 0 : Math.ceil(tokens * scale) <= room && !(refused && items.length === 0)) break;
       const call = thing.call!;
-      const line = await rescue.line({ callId: call.id, tool: call.tool, args: argumentsOf(scene.work, call.id) }, thing.text, scale);
+      const line = await rescue.line({ callId: call.id, tool: call.tool, args: argumentsOf(scene.work, call.id) }, thing.text, scale, thing.whole);
       // An answer within its door has no line of its own, and one whose line spares nothing stays as it is.
       if (line === undefined || tokensOf(line, ratio) >= thing.tokens) continue;
       thing.door = line;
@@ -815,7 +829,7 @@ export class Window {
       tokens += tokensOf(told, ratio);
     }
     const scaled = Math.ceil(tokens * scale);
-    return { done: { action: "rescued", items, spared, quiet: false }, tokens: scaled, fits: scaled <= room };
+    return { done: { action: "rescued", items, spared, quiet: false }, tokens: scaled, fits: room === undefined || scaled <= room };
   }
 
   /** Each shared window held open before a restart, read again as the agent may read it now, to open as it stands; one it may no longer read is held open no more. */
@@ -885,10 +899,12 @@ export class Window {
       // The work holds the line it stood as when it was let go: let go there, whole again from what was kept.
       if (saved !== undefined && (saved.unreadable === true || (kept !== undefined && kept !== text))) {
         const result = kept === undefined ? message : ({ ...message, content: [{ type: "text", text: kept }] } as AgentMessage);
-        this.#things.set(name, { name, kind: "call", what: saved.what, since: saved.since, text: kept ?? text, tokens: saved.tokens, state: "let_go", ...(saved.note !== undefined ? { note: saved.note } : {}), ...unreadableOf(saved), call: { id: message.toolCallId, tool: message.toolName, result, line: message } });
+        this.#things.set(name, { name, kind: "call", what: saved.what, since: saved.since, text: kept ?? text, tokens: saved.tokens, state: "let_go", ...(saved.note !== undefined ? { note: saved.note } : {}), ...(saved.door !== undefined ? { door: saved.door } : {}), ...(saved.whole !== undefined ? { whole: saved.whole } : {}), ...unreadableOf(saved), call: { id: message.toolCallId, tool: message.toolName, result, line: message } });
         continue;
       }
-      this.#things.set(name, { name, kind: "call", what: { tool: message.toolName }, since: request.call - 1, text, tokens: tokensOf(text, this.#d.ratio()), state: "carried", call: { id: message.toolCallId, tool: message.toolName, result: message } });
+      // As its gate laid it: where its whole stands, which a rescue's line names; kept from before a restart where its gate is gone.
+      const whole = saved?.whole ?? this.#d.rescue?.whole(message.toolCallId);
+      this.#things.set(name, { name, kind: "call", what: { tool: message.toolName }, since: request.call - 1, text, tokens: tokensOf(text, this.#d.ratio()), state: "carried", ...(whole !== undefined ? { whole } : {}), call: { id: message.toolCallId, tool: message.toolName, result: message } });
     }
   }
 
@@ -1887,7 +1903,11 @@ export class Window {
       // A thing brought back after the work, by where its message stands, so a later window finds that message rather than laying another.
       const back = home?.made === "back" && thing.state !== "gone" ? home : undefined;
       const at = handed !== undefined ? this.#sentAt(thing, handed) : line !== undefined ? { message: hashOf(textOf(line)), start: 0, end: textOf(line).length, hash: hashOf(textOf(line)) } : back !== undefined ? this.#sentAt(thing, back) : undefined;
-      if (thing.state === "carried" && at === undefined && (home?.made === undefined || home.made === "open")) continue;
+      if (thing.state === "carried" && at === undefined && (home?.made === undefined || home.made === "open")) {
+        // A call's answer that stands in the work as it came keeps only where its whole stands, so a rescue after a restart names that whole; its text is the work's.
+        if (thing.call !== undefined && thing.whole !== undefined) things.push({ name: thing.name, kind: thing.kind, what: thing.what, tokens: thing.tokens, since: thing.since, state: thing.state, whole: thing.whole });
+        continue;
+      }
       things.push({
         name: thing.name,
         kind: thing.kind,
@@ -1905,6 +1925,9 @@ export class Window {
         ...(handed !== undefined && thing.atHand !== undefined ? { atHand: thing.atHand } : {}),
         ...(handed !== undefined && thing.piece !== undefined ? { piece: thing.piece } : {}),
         ...(thing.adds === true ? { adds: true as const } : {}),
+        // The door's line it stands as while let go, and where its whole stands: a restart lays the same line, and a rescue after it names the same whole.
+        ...(thing.door !== undefined && thing.state === "let_go" ? { door: thing.door } : {}),
+        ...(thing.whole !== undefined ? { whole: thing.whole } : {}),
       });
     }
     return { things, ...(this.#handedAfter !== undefined ? { handoff: this.#handedAfter } : {}), ...(this.#opened.size > 0 ? { opened: [...this.#opened].map(([name, open]) => ({ name, seen: open.seen })) } : {}), ...(this.#earlierNext.size > 0 ? { earlier: Object.fromEntries(this.#earlierNext) } : {}) };
@@ -1938,6 +1961,8 @@ export class Window {
       }
       if (saved.back !== undefined) this.#queued.push({ op: "bring_back", name: saved.name, quiet: true, ...(saved.back.after !== undefined ? { after: saved.back.after } : {}) });
       if (saved.state === "let_go" && (saved.kind === "call" || saved.kind === "work") && (saved.text !== undefined || saved.unreadable === true)) this.#restored.set(saved.name, saved);
+      // A call's answer the work holds as it came: where its whole stands, found with it at the first request.
+      if (saved.state === "carried" && saved.kind === "call" && saved.whole !== undefined) this.#restored.set(saved.name, saved);
       if (saved.state === "let_go") this.#queued.push({ op: "let_go", name: saved.name, ...(saved.note !== undefined ? { note: saved.note } : {}), quiet: true });
     }
   }

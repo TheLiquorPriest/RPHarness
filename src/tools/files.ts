@@ -7,7 +7,7 @@
 import { posix } from "node:path";
 import type { FileHit, FileOp, FileQuery, FileRead, FilesPort, FindStopped, Found, Places, Refused, RunScope, Scope, ToolCtx, Written } from "../contract";
 import { answer, argumentsOf, fieldsOf, type OwnTool, text, type ToolText, whole, type Words } from "./kit";
-import { firstLine, gistLine, partLine, partOf, PULL_PROPERTIES, pullOf, type PullSizes, QUESTION_PROPERTY, questionOf, readerAnswer, tokensOf } from "./pull";
+import { firstLine, gistLine, partLine, partOf, PULL_PROPERTIES, pullOf, type SizesOf, QUESTION_PROPERTY, questionOf, readerAnswer, tokensOf } from "./pull";
 
 /** What the file tools are made with. */
 export interface FileToolsDeps {
@@ -17,8 +17,8 @@ export interface FileToolsDeps {
   texts: ReadonlyMap<string, ToolText>;
   /** The most hits one `file_find` asks for (the user's `tools.perCall`): a limit the agent names is held to it before the host is asked; with none, the host's own cap holds. Absent, as in a spike, nothing holds the agent's. */
   most?: number;
-  /** How much a part of a file holds when a read names no end, and the ratio a size is told at (the user's `tools.partTokens` and `tokens.charsPerToken`). */
-  sizes: PullSizes;
+  /** How much a part of a file holds when a read names no end (the user's `tools.partTokens`), and the ratio a size is told at: the calling agent's, its connection's ratio. */
+  sizes: SizesOf;
   /** A write went through: for the intent record of the two-step form, which the lead writes itself (§10.7). */
   written?(scope: RunScope, by: { id: string; definition: string }, done: Written): Promise<void>;
 }
@@ -114,13 +114,13 @@ export function fileRead(deps: FileToolsDeps): OwnTool {
         const first = firstLine(read.text);
         if (first.lines > 1) {
           shown = first.text;
-          note = gistLine(deps.words, "file_read", false, read.lines, chars, deps.sizes);
+          note = gistLine(deps.words, "file_read", false, read.lines, chars, deps.sizes(ctx.agent));
         }
       } else if (how === "part") {
         // With an end named the port gave the lines; with none, as many of the lines read as a part holds.
-        const cut = end !== undefined ? undefined : partOf(read.text, {}, deps.sizes);
+        const cut = end !== undefined ? undefined : partOf(read.text, {}, deps.sizes(ctx.agent));
         const part = cut === undefined ? { text: read.text, from: read.start, to: read.end, lines: read.lines } : { text: cut.text, from: read.start, to: read.start + cut.to - 1, lines: read.lines };
-        note = partLine(deps.words, "file_read", part, chars, deps.sizes);
+        note = partLine(deps.words, "file_read", part, chars, deps.sizes(ctx.agent));
         if (note !== undefined && cut !== undefined) shown = cut.text;
       }
       return { content: [{ type: "text", text: note === undefined ? shown : `${shown.endsWith("\n") ? shown : `${shown}\n`}${note}` }] };
@@ -188,7 +188,7 @@ export function fileFind(deps: FileToolsDeps): OwnTool {
         found = { ...found, hits };
       }
       const hitLines = found.hits.flatMap((hit) => {
-        const size = hit.bytes === undefined ? {} : { bytes: hit.bytes, tokens: tokensOf(hit.bytes, deps.sizes) };
+        const size = hit.bytes === undefined ? {} : { bytes: hit.bytes, tokens: tokensOf(hit.bytes, deps.sizes(ctx.agent)) };
         const line = hit.line !== undefined ? deps.words("hit_line", { path: hit.path, line: hit.line, text: hit.text ?? "" }) : deps.words(hit.type === "folder" ? "hit_folder" : "hit_file", { path: hit.path, ...size });
         return line === undefined ? [] : [line];
       });

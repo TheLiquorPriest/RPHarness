@@ -181,12 +181,6 @@ export interface RunnerOptions {
    */
   reader?(ctx: ToolCtx, question: string, sources: readonly ReaderSource[]): Promise<ToolResult>;
   /**
-   * The model layer's count of a request before it is sent, asked where the runner's own estimate
-   * puts it past three quarters of its model's window (release 3.2.2's means, section 2.2): the
-   * tokens, or undefined where the layer has none. None: the estimate stands.
-   */
-  count?(messages: readonly Message[], on: RunsOn): Promise<number | undefined>;
-  /**
    * What the run knows of this agent's requests that the model layer places its cache marks by
    * (plan 3.2 §5.1), asked at each call: whether the chat is in play, and the texts a mark at the
    * shared front goes by. None: its requests take pi-ai's marks as placed. Whether the agent still
@@ -306,6 +300,8 @@ interface Stint {
   callStartedAt: number;
   /** What the call under way was sent: the request a provider's count of it is a count of. */
   callSent: readonly Message[];
+  /** What the model layer says it sent of that request, in characters as the estimate counts them: the transcript as the layer changed it. None where no layer stood between (the rig's models). */
+  callChars?: { chars: number; pictures: boolean };
   /** The limit on one call's time, while the call is under way. */
   callTimer?: unknown;
   /** Tokens of what the model reads of this batch's calls, not yet in the transcript, by call id. */
@@ -446,6 +442,8 @@ export class AgentRunner {
     this.#o = options;
     this.#on = { model: options.model, streamFn: options.streamFn, connection: options.connection, ...(options.thinkingLevel !== undefined ? { thinkingLevel: options.thinkingLevel } : {}), ...(options.effortSet !== undefined ? { effortSet: options.effortSet } : {}) };
     this.#clock = options.trace.clock;
+    // The run counts what its tools tell this agent at the ratio this agent is counted at (`RunTrace.ratioOf`).
+    options.trace.counts(options.agent.id, () => this.#ratio());
     this.#budget = this.#ownBudget();
     const atOnce = options.limits?.toolsAtOnce ?? options.terms.toolsAtOnce;
     this.#line = atOnce !== undefined ? new PlaceLine(atOnce) : undefined;
@@ -837,9 +835,8 @@ export class AgentRunner {
     const messages = this.#request();
     const from = this.#opening !== undefined ? 1 : 0;
     const to = from + this.#context.length;
-    // The model layer's own estimate of a whole request, the tools its opening block declares included; past three quarters of its model's window, the model layer's count of it before it is sent (`RunnerOptions.count`).
+    // The model layer's own estimate of a whole request, the tools its opening block declares included.
     const estimate = requestTokens(messages, this.#ratio(), this.#counted);
-    const counted = this.#o.count !== undefined && point.window !== undefined && point.window > 0 && estimate > (point.window * 3) / 4 ? await untilAborted(this.#o.count(messages as Message[], this.#on), stint.stopped.signal) : undefined;
     const request: PendingRequest = {
       agent: this.agent,
       call: this.#calls + 1,
@@ -847,7 +844,7 @@ export class AgentRunner {
       context: { from, to },
       window: point.window,
       reserve: point.reserve,
-      tokens: counted ?? estimate,
+      tokens: estimate,
       ...(refused !== undefined ? { refused } : {}),
       signal: stint.stopped.signal,
       ...(stint.parent !== undefined ? { parent: stint.parent } : {}),
@@ -1067,6 +1064,7 @@ export class AgentRunner {
     stint.callThinking = "";
     stint.callStartedAt = now();
     stint.callSent = context.messages;
+    stint.callChars = undefined;
     stint.facts = undefined;
     stint.shownAt = this.#o.channel?.shown.length ?? 0;
     stint.unmade = false;
@@ -1107,6 +1105,8 @@ export class AgentRunner {
         heard: (event) => {
           if (event.kind === "call_facts") stint.facts = event.facts;
           else if (event.kind === "call_unmade") stint.unmade = true;
+          // What the model layer sent of this request, as it changed it: what the connection's ratio hears.
+          else if (event.kind === "sent") stint.callChars = { chars: event.chars, pictures: event.pictures };
           else if (event.kind === "limit") this.#halt(stint, { status: "limit", hit: event.hit });
           // What its request asked of the provider's cache, as it went out: its call's end says it.
           else if (event.kind === "cache") stint.callCache = { asked: event.asked, marks: event.marks, ...(event.lifetime !== undefined ? { lifetime: event.lifetime } : {}), at: now() };
@@ -1118,6 +1118,8 @@ export class AgentRunner {
         // A warm read of this request is made while this stretch of the agent's work is still under way, or after it where the run says (the writer between its stretches); it is this agent's own, whoever else sends under its session.
         // An agent that holds no tool, and whose conversation is not read again, makes one call.
         cache: { ...this.#o.cache?.(), ...(this.#tools.size === 0 && this.#o.readAgain !== true ? { oneCall: true } : {}), working: () => (this.#stint === stint && stint.halt === undefined) || this.#o.warmBetween?.() === true, by: this.agent.id },
+        // The throttle's estimate of it is made at this agent's ratio, as every count of its own is.
+        ratio: this.#ratio(),
       };
       source = Promise.resolve(this.#on.streamFn(model, context, layered));
     } catch (error) {
@@ -1232,7 +1234,8 @@ export class AgentRunner {
           this.#counted = { messages: stint.callSent, tokens: used.input };
           this.#cachedLast = message.usage.cacheRead + message.usage.cacheWrite;
           if (message.usage.input + message.usage.cacheRead + message.usage.cacheWrite > 0) {
-            const sent = promptChars(stint.callSent);
+            // What the layer says it sent; a model of no layer (the rig's) is sent the request as it stands.
+            const sent = stint.callChars ?? promptChars(stint.callSent);
             if (!sent.pictures) this.#o.terms.ratios?.heard(this.#on.connection, sent.chars, used.input);
           }
         }

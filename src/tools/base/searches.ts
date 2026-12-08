@@ -68,7 +68,7 @@ export function archiveSearch(deps: BaseToolsDeps, stores: StoresPort | undefine
       if (ref !== undefined) {
         const item = (await sessions.read(scope, ref)) ?? (await stores?.read(scope, ref));
         if (item === undefined) return answer(words("no_item", { ref }), true);
-        return answer(laid(words, await noticesOf(deps.guidance), item, pullOf(given), deps.sizes));
+        return answer(laid(words, await noticesOf(deps.guidance), item, pullOf(given), deps.sizes(ctx.agent)));
       }
       const query = text(given, "query")?.trim() || undefined;
       if (query === undefined) return answer(words("archive_needs"), true);

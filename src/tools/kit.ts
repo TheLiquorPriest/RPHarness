@@ -73,12 +73,12 @@ export const DOOR_ARGUMENTS: Readonly<Record<"whole" | "into", JsonObject>> = {
   into: { type: "object", properties: { name: { type: "string" }, part: { type: "string" }, life: { type: "string", enum: ["turn", "scene", "chat"] } }, required: ["name"] },
 };
 
-/** A reading tool with the arguments the harness adds (`DOOR_ARGUMENTS`) in its schema, each it does not take already, named in its `added`; any other tool as it is. */
-export function withDoorArguments<T extends LoopTool>(tool: T): T {
+/** A reading tool with the arguments the harness adds (`DOOR_ARGUMENTS`) in its schema, each it does not take already, named in its `added`; `into` only where its run has shared windows (`windows`); any other tool as it is. */
+export function withDoorArguments<T extends LoopTool>(tool: T, windows = true): T {
   if (tool.reading !== true) return tool;
   const given = tool.parameters["properties"];
   const properties: JsonObject = typeof given === "object" && given !== null && !Array.isArray(given) ? given : {};
-  const added = Object.keys(DOOR_ARGUMENTS).filter((name) => !Object.hasOwn(properties, name)) as (keyof typeof DOOR_ARGUMENTS)[];
+  const added = Object.keys(DOOR_ARGUMENTS).filter((name) => !Object.hasOwn(properties, name) && (windows || name !== "into")) as (keyof typeof DOOR_ARGUMENTS)[];
   if (added.length === 0) return tool;
   const more: JsonObject = {};
   for (const name of added) more[name] = DOOR_ARGUMENTS[name];

@@ -108,6 +108,8 @@ export interface ToolManifest {
   runs: { command: string } | { address: string; method: string; headers: Record<string, string> };
   /** Seconds it may take; absent: the user's `tools.commandTimeoutSeconds` or `tools.httpTimeoutSeconds`. */
   timeout?: number;
+  /** `reading: true`: its answer is something it read, which may be asked for again and does nothing twice (`HostTool.reading`): the harness gives it `whole` and `into`. */
+  reading?: true;
   path: string;
   level: LayerLevel;
 }

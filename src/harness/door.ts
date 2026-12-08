@@ -6,15 +6,14 @@
 // of its mapping with how many items it holds, or the first line of each item of its list; else the
 // first line of each part between blank lines, with how many lines the part holds. At most
 // `results.doorOutlineLines` of them are laid, and `door_outline_more` says how many were left out.
-// Each line of it, and what a call asked, is held to an even share of the door's own characters,
-// so that what stands for a large thing is never large itself. The line and the outline are the
-// gate's (a tool's answer), the team's (a thing attached, a reader's source) and the window's (an
-// answer the rescue turns into its line).
-import type { AgentRef, JsonObject, JsonValue, RunScope } from "../contract";
-import type { RunnerOptions } from "../loop/runner";
-import type { ToolGate } from "../loop/types";
+// Each line of it is held to `results.doorOutlineLineChars` characters, and what a call asked to an
+// even share of the door's own characters; and a line with its outline that is not smaller than
+// the thing is not laid: the thing goes whole. The line and the outline are the gate's (a tool's
+// answer), the team's (a thing attached, a reader's source) and the window's (an answer the rescue
+// turns into its line).
+import type { AgentRef, JsonObject, JsonValue } from "../contract";
+import type { LoopTool, ToolGate } from "../loop/types";
 import type { WindowDeps } from "../loop/window";
-import type { ModelSource } from "../model/source";
 import type { Words } from "../tools/kit";
 
 /** One line of a thing's outline: the line of the text it stands at, where it has one; what it says; and what it counts, where it counts something. */
@@ -82,14 +81,15 @@ export function heldTo(text: string, most: number): string {
   return (space > 0 ? cut.slice(0, space) : cut).trimEnd();
 }
 
-/** How the door is laid: the door in tokens, the most lines of outline (none: all), and the characters to a token the size is told at. */
+/** How the door is laid: the door in tokens, the most lines of outline (none: all), the most characters of one line of it (none: each whole), and the characters to a token the size is told at. */
 export interface DoorTerms {
   tokens: number;
   outlineLines: number | null;
+  outlineLineChars: number | null;
   ratio: number;
 }
 
-/** The characters each line of an outline, and what a call asked, is held to: an even share of the door's own characters. */
+/** The characters what a call asked is held to: an even share of the door's own characters. */
 export function lineChars(terms: DoorTerms): number {
   return Math.max(1, Math.floor((terms.tokens * terms.ratio) / Math.max(1, terms.outlineLines ?? 1)));
 }
@@ -100,8 +100,8 @@ export function outlineLines(words: Words, text: string, terms: DoorTerms): stri
   if (items.length === 0) return [];
   const most = terms.outlineLines ?? items.length;
   const shown = items.slice(0, most);
-  const each = lineChars(terms);
-  const lines = shown.map((item) => words("door_outline_item", { ...(item.line !== undefined ? { line: item.line } : {}), text: heldTo(item.text, each), ...(item.count !== undefined ? { count: item.count } : {}) }));
+  const each = terms.outlineLineChars;
+  const lines = shown.map((item) => words("door_outline_item", { ...(item.line !== undefined ? { line: item.line } : {}), text: each === null ? item.text : heldTo(item.text, each), ...(item.count !== undefined ? { count: item.count } : {}) }));
   const left = items.length - shown.length;
   return [words("door_outline"), ...lines, ...(left > 0 ? [words("door_outline_more", { left })] : [])].filter((line): line is string => line !== undefined && line !== "");
 }
@@ -111,13 +111,32 @@ export function pastDoor(chars: number, tokens: number, ratio: number): boolean 
   return Math.ceil(chars / ratio) > tokens;
 }
 
-/** The rescue a window of an agent's is opened with (`WindowDeps.rescue`): the door's line its gate makes for an answer of the agent's, and what its gate says of the answers so turned. */
+/** The rescue a window of an agent's is opened with (`WindowDeps.rescue`): the door's line its gate makes for an answer of the agent's, naming where its whole stands, what its gate says of the answers so turned, and where its gate laid each answer's whole. */
 export function rescueOf(gate: ToolGate, agent: AgentRef): NonNullable<WindowDeps["rescue"]> {
-  return { line: async (call, text, scale) => gate.door?.({ agent, ...call }, text, scale), told: (names) => gate.rescued?.(names) };
+  return { line: async (call, text, scale, whole) => gate.door?.({ agent, ...call }, text, scale, whole), told: (names) => gate.rescued?.(names), whole: (callId) => gate.whole?.(callId) };
 }
 
-/** The count an agent's runner asks past three quarters of its model's window (`RunnerOptions.count`): the model layer's, where it gives one. */
-export function countOf(models: Pick<ModelSource, "count">, scope: RunScope): Pick<RunnerOptions, "count"> {
-  const count = models.count?.bind(models);
-  return count === undefined ? {} : { count: (messages, on) => count(scope, on.connection, messages) };
+/** What an agent's gate goes by of that agent (`GateDeps`): the ratio it is counted at, the tools it holds or reaches, and the arguments its own schema of each takes. */
+export interface GateOwn {
+  ratio(): number;
+  reaches(tool: string): boolean;
+  takes(tool: string, argument: string): boolean;
 }
+
+/**
+ * An agent's own, as its gate goes by it: `ratio`; its tools as its definition words them (`tools`,
+ * each arguments its tool file leaves out gone from its schema); and each it reaches through
+ * `tool_use` (`reachable`), as the run holds it (`find`).
+ */
+export function ownOf(ratio: () => number, tools: readonly LoopTool[], reachable: (tool: string) => boolean, find: (tool: string) => LoopTool | undefined): GateOwn {
+  const of = (tool: string): LoopTool | undefined => tools.find((one) => one.name === tool) ?? (reachable(tool) ? find(tool) : undefined);
+  return {
+    ratio,
+    reaches: (tool) => of(tool) !== undefined,
+    takes: (tool, argument) => {
+      const held = of(tool);
+      return held !== undefined && (held.added ?? []).includes(argument) && !(held.leftOut ?? []).includes(argument);
+    },
+  };
+}
+

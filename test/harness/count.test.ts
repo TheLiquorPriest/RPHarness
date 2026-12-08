@@ -1,0 +1,134 @@
+// The count (release 3.2.2's means, section 2.2): each call a provider reports is heard with the
+// characters of what it was sent, as the estimate counts them, and the tokens it came to, what was
+// read from the provider's cache and written to it included; a call that sent a picture is not heard.
+// For every kind of agent the characters heard are those of the request its model received: a lead,
+// a sub-agent, a fork on a seat and with none, a standing session's piece, a thread after a restart,
+// and the request after a summary. Every text is invented.
+import { afterEach, expect, test } from "bun:test";
+import type { RunScope } from "../../src/contract";
+import { Ratios } from "../../src/model/ratio";
+import { promptChars } from "../../src/model/tokens";
+import type { Reply } from "../../src/testing/rig";
+import { call, lead, LEDGER, LEDGER_PATH, PLACE, REPLY } from "./door-support";
+import { CHAT, type RecordedRequest, request, type Stage, stage, USER, WatchedSink } from "./support";
+
+let open: Stage | undefined;
+afterEach(async () => {
+  await open?.close();
+  open = undefined;
+});
+
+/** Every call the ratios heard, as heard. */
+class Heard extends Ratios {
+  readonly calls: { connection: string; chars: number; tokens: number }[] = [];
+  override heard(user: string, connection: string, chars: number, tokens: number, keep: number): void {
+    this.calls.push({ connection, chars, tokens });
+    super.heard(user, connection, chars, tokens, keep);
+  }
+}
+
+/** An answer that reports `input` tokens sent. */
+const reported = (reply: Reply, input = 1_000): Reply => ({ ...reply, usage: { input, output: 10 } });
+
+/** Each call heard is of a request the model received, by its characters as the estimate counts them; and as many were heard as the agents' own requests. */
+function heardAsSent(heard: Heard, requests: readonly RecordedRequest[], agents: number): void {
+  const sent = new Set(requests.map((req) => promptChars(req.messages).chars));
+  expect(heard.calls.length).toBeGreaterThanOrEqual(agents);
+  for (const one of heard.calls) expect(sent.has(one.chars)).toBe(true);
+}
+
+test("a report is heard with what was read from the cache and written to it; a call that sent a picture is not heard", async () => {
+  const heard = new Heard();
+  const PICTURE = { type: "image" as const, data: "iVBORw0KGgo=", mimeType: "image/png" };
+  const s = (open = await stage({
+    ratios: heard,
+    files: { ".agents/chief.md": lead(["glance"]) },
+    tools: { glance: { tier: "read", description: "Fixture glance at the harbor.", run: async () => ({ content: [PICTURE, { type: "text", text: "Fixture: the harbor at dusk." }] }) } },
+    answers: [{ ...call("glance", {}, "g-1"), usage: { input: 100, cacheRead: 2_000, cacheWrite: 300, output: 5 } }, { ...REPLY, usage: { input: 100, cacheRead: 2_000, output: 5 } }],
+  }));
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  // The first is heard whole; the second carried the picture, and is not.
+  expect(heard.calls).toEqual([{ connection: heard.calls[0]!.connection, chars: promptChars(s.model.requests[0]!.messages).chars, tokens: 2_400 }]);
+});
+
+test("a lead, a sub-agent and a fork, on a seat and with none: each call heard is of the request its model received", async () => {
+  const HELPER = "---\nname: helper\ndescription: Fixture helper.\nmodel: default\ntools: [file_read]\n---\nFixture helper: you read what you are asked.\n";
+  for (const durable of [true, false]) {
+    const heard = new Heard();
+    const s = (open = await stage({
+      durable,
+      ratios: heard,
+      files: { ".agents/chief.md": lead(["file_read", "delegate", "task"]), ".agents/helper.md": HELPER, [`${PLACE}ledger.md`]: LEDGER },
+      answers: [
+        reported(call("delegate", { agent: "helper", brief: "Fixture: read the ledger." }, "d-1")),
+        reported(call("file_read", { path: LEDGER_PATH, start: 1, end: 3 }, "h-1")),
+        reported({ pieces: [{ text: "Fixture: rope and tar." }] }),
+        reported(call("task", { pieces: [{ brief: "Fixture: count the shelves.", fork: true, name: "count" }] }, "t-1")),
+        reported({ pieces: [{ text: "Fixture: twelve." }] }),
+        reported(REPLY),
+      ],
+    }));
+    expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+    heardAsSent(heard, s.model.requests, 6);
+    await s.close();
+    open = undefined;
+  }
+});
+
+test("a standing session's piece: each call heard is of the request its model received", async () => {
+  const heard = new Heard();
+  let chief = 0;
+  let watch = 0;
+  const s = (open = await stage({
+    ratios: heard,
+    files: { ".agents/chief.md": lead(["say"]), ".agents/watch.md": "---\nname: watch\ndescription: Fixture watch.\nmodel: default\nstanding: true\ntools: []\n---\nFixture watch: you keep your post.\n" },
+    answers: Array(6).fill((req: RecordedRequest) => {
+      if (req.messages.some((message) => message.role === "system" && JSON.stringify(message).includes("Fixture watch:"))) {
+        watch += 1;
+        return reported({ pieces: [{ text: "Fixture: all is quiet." }] });
+      }
+      chief += 1;
+      return reported(chief === 1 ? call("say", { to: "@watch", text: "Fixture words: watch the shore." }, "s-1") : REPLY);
+    }),
+  }));
+  await s.turn(request("t1", { lead: "chief" }));
+  await s.trace.seen(() => s.trace.of("agent_ended").some((record) => record.agent?.key === "watch"));
+  expect(watch).toBe(1);
+  heardAsSent(heard, s.model.requests, 3);
+});
+
+test("a thread after a restart, and the request after a summary: each call heard is of the request its model received", async () => {
+  const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [file_read]\n---\nFixture keeper: you answer the user about the harbor.\n";
+  const THREAD: RunScope = { user: USER, chat: CHAT, session: "talk-count" };
+  const heard = new Heard();
+  const s = (open = await stage({
+    durable: true,
+    ratios: heard,
+    files: { ".agents/keeper.md": KEEPER, [`${PLACE}ledger.md`]: LEDGER },
+    answers: [reported({ pieces: [{ text: "Fixture: twelve shelves." }] }), reported({ pieces: [{ text: "Fixture: rope and tar." }] })],
+  }));
+  await s.harness.talk!(THREAD, "keeper", "Fixture: how many shelves?", new WatchedSink());
+  const again = await s.restart(true);
+  await again.talk!(THREAD, "keeper", "Fixture: and on them?", new WatchedSink());
+  heardAsSent(heard, s.model.requests, 2);
+  await s.close();
+
+  // Answers within the door, read whole, the room so small that the older ones are summarized before the last request; the summary is the call that holds no tools.
+  const HALF = LEDGER.slice(0, Math.floor(LEDGER.length / 2));
+  const summed = new Heard();
+  let reads = 0;
+  const t = (open = await stage({
+    ratios: summed,
+    config: "compaction:\n  reserveTokens: 50000\n  keepRecentTokens: 2000\n",
+    files: { ".agents/chief.md": lead(["file_read"]), [`${PLACE}half.md`]: HALF },
+    answers: Array(10).fill((req: RecordedRequest) => {
+      if (req.tools.length === 0) return { pieces: [{ text: "Fixture summary: the ledger was read." }] };
+      reads += 1;
+      // Reported at the setting's own ratio, so the count stays where the room is reached.
+      return reported(reads <= 4 ? call("file_read", { path: "persistent-workspace/half.md", whole: true }, `r-${reads}`) : REPLY, Math.ceil(promptChars(req.messages).chars / 3.2));
+    }),
+  }));
+  expect((await t.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  expect(t.trace.of("compacted").length).toBeGreaterThan(0);
+  heardAsSent(summed, t.model.requests, 5);
+});

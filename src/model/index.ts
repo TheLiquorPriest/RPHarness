@@ -388,11 +388,6 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
       return shape === undefined || shape.providerDefault ? null : (shape.reasoning ?? "off");
     },
     api,
-    async count(scope, connection, messages) {
-      // No provider's own count of a request before it is sent is asked yet: the request is counted at the ratio its connection's own reports show, as every count is.
-      const { charsPerToken } = await deps.settings(scope);
-      return promptTokens(messages, deps.ratios?.of(scope.user, connection) ?? charsPerToken);
-    },
     ended(user, sessionId) {
       const key = sessionKey(user, sessionId);
       // What was due to keep its cache warm is let go with it; the desk is not made for it.

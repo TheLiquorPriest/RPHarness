@@ -24,6 +24,8 @@ export const TOOLS = worded(
     },
     // Enough to see the shape of a long answer at a glance; `~` lays the whole outline.
     doorOutline: { key: "results.doorOutlineLines", takes: { type: "whole", least: 0 }, default: 30, orNone: true, none: "the whole outline", perConnection: false, at: "doorOutlineLines" },
+    // A heading or the first line of a paragraph reads as what it is within 120 characters, and thirty such lines come to about a fifth of the shipped door; `~` lays each line whole.
+    doorOutlineLine: { key: "results.doorOutlineLineChars", takes: { type: "whole", least: 0 }, default: 120, orNone: true, none: "each line whole", perConnection: false, at: "doorOutlineLineChars" },
     clip: { key: "results.clipChars", takes: { type: "whole", least: 1 }, default: null, orNone: true, none: "no ceiling", perConnection: false, at: "clipChars" },
     // A handful of tools an agent reads at a glance.
     search: { key: "tools.search", takes: { type: "whole", least: 1 }, default: 8, perConnection: false, at: "searchHits" },

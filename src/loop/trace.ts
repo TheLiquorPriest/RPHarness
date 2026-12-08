@@ -21,6 +21,8 @@ export class RunTrace {
   readonly #thinkers: ((agent: AgentRef, call: number, thinking: string) => void)[] = [];
   readonly #writers: ((agent: AgentRef, call: number, text: string) => void)[] = [];
   #seq = 0;
+  /** Each agent of the run's ratio, by its handle, as its runner counts it (`AgentRunner`). */
+  readonly #ratios = new Map<string, () => number>();
 
   constructor(port: TracePort, scope: RunScope, run: string, clock: LoopClock, hold?: RunHold) {
     this.port = port;
@@ -28,6 +30,16 @@ export class RunTrace {
     this.run = run;
     this.clock = clock;
     this.hold = hold;
+  }
+
+  /** An agent of the run is counted at `ratio`: the characters to a token of its connection's reports, else the user's setting (its runner's own count). */
+  counts(agent: string, ratio: () => number): void {
+    this.#ratios.set(agent, ratio);
+  }
+
+  /** The characters to a token an agent of the run is counted at, so that what its tools tell it is told at its own; undefined for a handle no runner of the run counts. */
+  ratioOf(agent: string): number | undefined {
+    return this.#ratios.get(agent)?.();
   }
 
   /** Also gives every record to `watcher`, after the port: the progress clock follows what agents do. */

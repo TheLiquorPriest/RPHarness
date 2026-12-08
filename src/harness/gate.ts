@@ -25,20 +25,21 @@ import { agentJson, type Hooks, scopeJson } from "../external/hooks";
 import type { RuleRun } from "../files/api";
 import type { Fired } from "../loop/rules";
 import type { ParentCall, RunTrace } from "../loop/trace";
-import type { Bounded, GateAfter, GateBefore, GateCall, LoopToolResult, ToolGate } from "../loop/types";
+import type { Bounded, GateAfter, GateBefore, GateCall, LoopToolResult, ToolGate, WholeAnswer } from "../loop/types";
 import type { HeldTool } from "../tools/registry";
-import { answer, DOOR_ARGUMENTS, type Words } from "../tools/kit";
+import { answer, type Words } from "../tools/kit";
 import { keptReaches } from "../tools/files";
 import type { SharedWindows, WindowLife } from "../windows/api";
 import { heldTo, lineChars, outlineLines, pastDoor } from "./door";
 import { FailingWrites } from "./failing";
 import { agentFileName } from "./requests";
-import { DEFAULT_SETTINGS } from "./settings";
 
 /** Where a clipped result's whole is kept, or one past the door, inside the turn's own `cache/` folder, or the session's. */
 const KEPT_RESULTS = "cache/results/";
-/** Where a thing handed by name past the door is kept whole: in its agent's own folder, or the turn's (the session's) `cache/`. */
+/** Where a thing handed by name past the door is kept whole: in the turn's (the session's) `cache/`, or the agent's own folder where its file tools reach no other. */
 const KEPT_GIVEN = "cache/given/";
+/** What a kept rescue's whole is named after its call by, where nothing held that answer whole: never a name another whole is kept under. */
+const RESCUED = ".rescued";
 /** Where every read and search is saved, beside the gap checks (§5.3). */
 const QUERIES = "queries/";
 
@@ -71,14 +72,16 @@ export interface GateDeps {
   hooks?: Hooks;
   /**
    * The door: the tokens past which a tool's answer is laid as its line (`results.door.<tool>`, else
-   * `results.doorTokens`; undefined: laid whole), the door for every tool, and the most lines of its
-   * outline. None: every answer is laid whole.
+   * `results.doorTokens`; undefined: laid whole), the door for every tool, the most lines of its
+   * outline and the most characters of one. None: every answer is laid whole.
    */
-  door?: { tokens(tool: string): number | undefined; every: number | undefined; outlineLines: number | null };
-  /** The characters to a token the caller's connection is counted at (`model/ratio.ts`); none: the setting as shipped. */
-  ratio?(): number;
-  /** Whether the caller holds a tool, or reaches it through `tool_use`: what the door's line and the rescue's may name. None: whether the run has it. */
-  reaches?(tool: string): boolean;
+  door?: { tokens(tool: string): number | undefined; every: number | undefined; outlineLines: number | null; outlineLineChars: number | null };
+  /** The characters to a token the caller's connection is counted at (`model/ratio.ts`). */
+  ratio(): number;
+  /** Whether the caller holds a tool, or reaches it through `tool_use`: what the door's lines may name. */
+  reaches(tool: string): boolean;
+  /** Whether the caller's own schema of a tool takes an argument the harness added to it (`whole`, `into`): what the gate acts on, and what the door's lines may name. */
+  takes(tool: string, argument: string): boolean;
   /** The run's shared windows, which a reading tool's answer may go into (`into`); none: there are none here. */
   shared?: SharedWindows;
 }
@@ -106,11 +109,11 @@ function wholeAsked(args: JsonValue): boolean {
   return typeof args === "object" && args !== null && !Array.isArray(args) && args["whole"] === true;
 }
 
-/** What a call asked, as the door's line says it: its arguments, without the two the harness adds. */
-function askedOf(args: JsonValue): string {
+/** What a call asked, as the door's line says it: its arguments, without those the harness added to its tool (`added`). */
+function askedOf(args: JsonValue, added: readonly string[]): string {
   if (typeof args !== "object" || args === null || Array.isArray(args)) return JSON.stringify(args ?? null);
   const own: JsonObject = {};
-  for (const [key, value] of Object.entries(args)) if (!Object.hasOwn(DOOR_ARGUMENTS, key)) own[key] = value;
+  for (const [key, value] of Object.entries(args)) if (!added.includes(key)) own[key] = value;
   return JSON.stringify(own);
 }
 
@@ -119,6 +122,8 @@ export class TurnGate implements ToolGate {
   /** What a hook before a call added, by its id: it comes back with the call's result. */
   readonly #added = new Map<string, string[]>();
   readonly #failing: FailingWrites;
+  /** Each answer as this gate laid it, by its call: where its whole stands and its size, which the rescue's line names. */
+  readonly #wholes = new Map<string, WholeAnswer>();
 
   constructor(deps: GateDeps) {
     this.#d = deps;
@@ -205,29 +210,41 @@ export class TurnGate implements ToolGate {
     const texts = [...added, ...hookAdded, ...remind.map((fired) => fired.text.trimEnd())];
     // What a hook put in place of the answer is no answer of the tool's: it goes as it is, neither through the door nor into a window.
     const own = read === result;
-    const reading = d.tools.get(call.tool)?.reading === true;
-    // Into a window of the caller's own (`into`): the answer stands there, and the context is given its line; where it cannot be, the line says why, and the answer follows as any other.
-    const into = own && reading ? intoOf(call.args) : undefined;
+    // The tool's answer whole, as the door, the rescue and a window count it.
+    const answered = [...result.content.flatMap((part) => (part.type === "text" ? [part.text] : [])), ...(result.reports ?? [])].join("\n");
+    // Into a window of the caller's own (`into`), only where the harness gave its tool that argument and the caller's schema has it: the answer stands there, and the context is given its line; where it cannot be, the line says why, and the answer follows as any other. An error is laid as any error is.
+    const into = own && result.error !== true && d.takes(call.tool, "into") ? intoOf(call.args) : undefined;
+    // Where it could not be written, the line that says why goes before the answer, which follows it.
+    let ahead: ToolContent[] = [];
     if (into !== undefined) {
       const put = await this.#into(call, read, into);
       if ("line" in put) {
         const kept = read.kept ?? saved;
+        this.#wholes.set(call.callId, { ...(kept !== undefined ? { path: kept } : {}), chars: answered.length });
         const lines = (shown: readonly string[]): ToolContent[] => shown.map((text) => ({ type: "text", text }));
-        return { result: { content: lines([put.line, ...beside]), ...(read.error === true ? { error: true as const } : {}), ...(read.details !== undefined ? { details: read.details } : {}), ...(kept !== undefined ? { kept } : {}) }, read: lines([put.line, ...texts, ...beside]), remind };
+        return { result: { content: lines([put.line, ...beside]), ...(read.details !== undefined ? { details: read.details } : {}), ...(kept !== undefined ? { kept } : {}) }, read: lines([put.line, ...texts, ...beside]), remind };
       }
-      if (put.not !== undefined) beside.unshift(put.not);
+      if (put.not !== undefined) ahead = [{ type: "text", text: put.not }];
     }
-    // Past the door, unless the call asked for the whole: its line and its outline, the whole kept.
-    const door = own && !(reading && wholeAsked(call.args)) ? { saved } : undefined;
+    // Past the door, unless the call asked for the whole where its schema takes `whole`: its line and its outline, the whole kept.
+    const door = own && !(d.takes(call.tool, "whole") && wholeAsked(call.args)) ? { saved } : undefined;
     const bounded = await this.#bound(call, read, texts, room, beside, door);
     // Where the answer stands whole, kept with it: the file its own tool named or the one a cut kept (both on the answer already), else the read as saved.
-    if (bounded.result.kept !== undefined || saved === undefined) return { ...bounded, remind };
-    return { ...bounded, result: { ...bounded.result, kept: saved }, remind };
+    const final = bounded.result.kept !== undefined || saved === undefined ? bounded : { ...bounded, result: { ...bounded.result, kept: saved } };
+    const path = final.result.kept;
+    this.#wholes.set(call.callId, { ...(path !== undefined ? { path } : {}), chars: answered.length });
+    if (ahead.length === 0) return { ...final, remind };
+    return { result: { ...final.result, content: [...ahead, ...final.result.content] }, read: [...ahead, ...(final.read ?? final.result.content)], remind };
   }
 
-  /** The characters to a token the caller's connection is counted at: its reports' ratio, else the setting as shipped where the run gives none. */
+  /** Where the whole of a call's answer stands, as this gate laid it, and its size (`ToolGate.whole`). */
+  whole(callId: string): WholeAnswer | undefined {
+    return this.#wholes.get(callId);
+  }
+
+  /** The characters to a token the caller's connection is counted at. */
   #ratio(): number {
-    return this.#d.ratio?.() ?? DEFAULT_SETTINGS.tokens.charsPerToken;
+    return this.#d.ratio();
   }
 
   /**
@@ -265,20 +282,22 @@ export class TurnGate implements ToolGate {
 
   /**
    * The line that stands for an answer past the door (`.prompts/tool-notices.md`'s `door`), its
-   * outline under it: the tool and what was asked, its size (at `ratio` characters to a token), where
-   * the whole is kept, and the ways on the caller can take. The whole is kept where nothing holds it
-   * yet. Undefined where no line could be laid: the words have none, or the whole could not be kept.
+   * outline under it: the tool and what was asked, the whole's size (at `ratio` characters to a token),
+   * where the whole is kept, and the ways on the caller can take: each names only a tool the caller
+   * holds or reaches and an argument its schema takes. `whole`: where it already stands whole and its
+   * size; else it is to be kept at `keep`. `rescued`: the rescue's line, which never asks for the call
+   * again. Undefined where the words have none.
    */
-  async #doorLine(call: GateCall, text: string, kept: string | undefined, door: number, ratio: number): Promise<{ text: string; path: string } | undefined> {
+  async #doorLine(call: GateCall, text: string, whole: { path: string; chars: number } | { keep: string }, door: number, ratio: number, rescued: boolean): Promise<{ text: string; path: string } | undefined> {
     const d = this.#d;
-    const path = kept ?? (await this.#keep(call, text));
-    if (path === undefined) return undefined;
-    const terms = { tokens: door, outlineLines: d.door?.outlineLines ?? null, ratio };
+    const path = "path" in whole ? whole.path : whole.keep;
+    const chars = "chars" in whole ? whole.chars : text.length;
+    const terms = { tokens: door, outlineLines: d.door?.outlineLines ?? null, outlineLineChars: d.door?.outlineLineChars ?? null, ratio };
     const reading = d.tools.get(call.tool)?.reading === true;
-    const reaches = (tool: string): boolean => d.reaches?.(tool) ?? d.tools.has(tool);
-    const fileRead = reaches("file_read") && keptReaches(await d.files.places(d.scope, d.agent), path);
-    const asked = heldTo(askedOf(call.args), lineChars(terms));
-    const line = d.words("door", { tool: call.tool, tokens: Math.ceil(text.length / ratio), chars: text.length, door, ...(asked !== "{}" ? { asked } : {}), ...(!reading ? { done: true } : {}), ...(fileRead ? { file_read: true } : {}), ...(reading && !fileRead ? { again: true } : {}), path });
+    const fileRead = d.reaches("file_read") && d.takes("file_read", "whole") && keptReaches(await d.files.places(d.scope, d.agent), path);
+    const again = reading && !rescued && !fileRead && d.takes(call.tool, "whole");
+    const asked = heldTo(askedOf(call.args, d.tools.get(call.tool)?.added ?? []), lineChars(terms));
+    const line = d.words("door", { tool: call.tool, tokens: Math.ceil(chars / ratio), chars, door, ...(asked !== "{}" ? { asked } : {}), ...(!reading ? { done: true } : {}), ...(fileRead ? { file_read: true } : {}), ...(again ? { again: true } : {}), path });
     if (line === undefined || line === "") return undefined;
     return { text: [line, ...outlineLines(d.words, text, terms)].join("\n"), path };
   }
@@ -286,33 +305,39 @@ export class TurnGate implements ToolGate {
   /**
    * The line the rescue turns an answer of this agent's into (the window's `rescue`): the door's line
    * for it, at its tool's door (the door for every tool where its own lays it whole; none at all, any
-   * answer), its whole kept. `scale`: how far the provider's own count of the refused request is past
-   * the harness's, which its size is counted with. Undefined for an answer within that door: its line
-   * would not be true of it.
+   * answer), naming where its whole already stands and the whole's size (`whole`); one nothing holds
+   * whole yet is kept now, under its call's name and `.rescued`, so that no whole is ever written over.
+   * `scale`: how far the provider's own count of the refused request is past the harness's, which its
+   * size is counted with. Undefined for an answer within that door: its line would not be true of it.
    */
-  async door(call: GateCall, text: string, scale = 1): Promise<string | undefined> {
+  async door(call: GateCall, text: string, scale = 1, whole?: WholeAnswer): Promise<string | undefined> {
     const door = this.#d.door;
     const at = door?.tokens(call.tool) ?? door?.every ?? 0;
     const ratio = this.#ratio() / Math.max(1, scale);
-    if (!pastDoor(text.length, at, ratio)) return undefined;
-    return (await this.#doorLine(call, text, undefined, at, ratio))?.text;
+    const chars = whole?.chars ?? text.length;
+    if (!pastDoor(chars, at, ratio)) return undefined;
+    if (whole?.path !== undefined) return (await this.#doorLine(call, text, { path: whole.path, chars }, at, ratio, true))?.text;
+    const file = `${call.callId}${RESCUED}`;
+    const line = await this.#doorLine(call, text, { keep: this.#keptAt(file) }, at, ratio, true);
+    if (line === undefined) return undefined;
+    return (await this.#keep(call, text, file)) === undefined ? undefined : line.text;
   }
 
   /** What the agent is told when the rescue turned answers into their lines (`rescued`), each named, in the ways on it can take. */
   rescued(names: readonly string[]): string | undefined {
     const d = this.#d;
-    const reaches = (tool: string): boolean => d.reaches?.(tool) ?? d.tools.has(tool);
-    return d.words("rescued", { names: names.join(", "), ...(reaches("window") ? { window: true } : {}), ...(reaches("file_read") ? { file_read: true } : {}) });
+    return d.words("rescued", { names: names.join(", "), ...(d.reaches("window") ? { window: true } : {}), ...(d.reaches("file_read") && d.takes("file_read", "whole") ? { file_read: true } : {}) });
   }
 
   /**
    * A thing handed to this agent by name, or a source handed its reader, past the door for every tool
    * (`results.doorTokens`; release 3.2.2's means, section 2.1): the line that stands for it
-   * (`door_attached`) with its outline, naming it as `name`, the whole kept where this agent may read
-   * it and nobody it reads as could not: in its own folder where it has one, else the turn's
-   * `cache/given/` (the session's, for a run with no turn). `atHand`: it stands at hand in this agent's
-   * window, so that `window` brings it whole by that name. Undefined where it is not past the door, or
-   * no line could be laid (no words, or the whole could not be kept): it is given whole.
+   * (`door_attached`) with its outline, naming it as `name`, the whole kept by the harness as every
+   * kept answer is, in the turn's `cache/given/` (the session's, for a run with no turn); only where
+   * this agent's file tools reach no such folder and it has a folder of its own, there. `atHand`: it
+   * stands at hand in this agent's window, so that `window` brings it whole by that name. Undefined
+   * where it is not past the door, its line is not smaller than it, or no line could be laid (no
+   * words, or the whole could not be kept): it is given whole.
    */
   async attached(name: string, text: string, atHand: boolean): Promise<string | undefined> {
     const d = this.#d;
@@ -320,15 +345,16 @@ export class TurnGate implements ToolGate {
     const ratio = this.#ratio();
     if (door === undefined || !pastDoor(text.length, door, ratio)) return undefined;
     const places = await d.files.places(d.scope, d.agent);
-    const own = places.own;
-    const folder = own !== undefined ? `${own}${KEPT_GIVEN}` : `${d.places.turn ?? d.places.session}${KEPT_GIVEN}`;
-    const path = await this.#keepAt(folder, `${agentFileName(d.agent)}.${name}`, text, { tool: "attached", callId: name }, own !== undefined ? d.agent : "harness");
-    if (path === undefined) return undefined;
-    const reaches = (tool: string): boolean => d.reaches?.(tool) ?? d.tools.has(tool);
-    const terms = { tokens: door, outlineLines: d.door?.outlineLines ?? null, ratio };
-    const line = d.words("door_attached", { name, tokens: Math.ceil(text.length / ratio), door, ...(atHand && reaches("window") ? { window: true } : {}), ...(reaches("file_read") && keptReaches(places, path) ? { file_read: true } : {}), path });
+    const shared = `${d.places.turn ?? d.places.session}${KEPT_GIVEN}`;
+    const file = `${agentFileName(d.agent)}.${name}`;
+    const folder = !keptReaches(places, keptName(shared, file)) && places.own !== undefined ? `${places.own}${KEPT_GIVEN}` : shared;
+    const path = keptName(folder, file);
+    const terms = { tokens: door, outlineLines: d.door?.outlineLines ?? null, outlineLineChars: d.door?.outlineLineChars ?? null, ratio };
+    const line = d.words("door_attached", { name, tokens: Math.ceil(text.length / ratio), door, ...(atHand && d.reaches("window") ? { window: true } : {}), ...(d.reaches("file_read") && keptReaches(places, path) ? { file_read: true } : {}), path });
     if (line === undefined || line === "") return undefined;
-    return [line, ...outlineLines(d.words, text, terms)].join("\n");
+    const laid = [line, ...outlineLines(d.words, text, terms)].join("\n");
+    if (laid.length >= text.length) return undefined;
+    return (await this.#keepAt(folder, file, text, { tool: "attached", callId: name })) === undefined ? undefined : laid;
   }
 
   /** A read or a search, saved whole in the turn's `queries/` (the session's, for a run with no turn), named by agent, call and tool: where it was saved, or undefined, logged, when it could not be. */
@@ -385,8 +411,11 @@ export class TurnGate implements ToolGate {
     const at = door === undefined ? undefined : d.door?.tokens(call.tool);
     const answered = [...texts, ...reports].join("\n");
     if (door !== undefined && at !== undefined && pastDoor(answered.length, at, this.#ratio())) {
-      const line = await this.#doorLine(call, answered, result.kept ?? door.saved, at, this.#ratio());
-      if (line !== undefined) {
+      // Its whole stands where its own tool or the saved read keeps it; else it is kept now, once its line is found smaller than it.
+      const stands = result.kept ?? door.saved;
+      const line = await this.#doorLine(call, answered, stands !== undefined ? { path: stands, chars: answered.length } : { keep: this.#keptAt(call.callId) }, at, this.#ratio(), false);
+      // A line with its outline that is not smaller than the answer is not laid: the answer goes as it would with no door. Nor is one past the owner's ceiling or the call's room (`most`): the answer is cut there, its whole kept, as with no door.
+      if (line !== undefined && line.text.length < answered.length && line.text.length <= most && (stands !== undefined || (await this.#keep(call, answered)) !== undefined)) {
         // A picture is no text to count: it stays, before the line.
         const content = [...result.content.filter((part) => part.type !== "text"), ...lines([line.text])];
         const { reports: _reports, content: _content, ...rest } = result;
@@ -434,19 +463,28 @@ export class TurnGate implements ToolGate {
     return { result: { ...result, ...kept, content: [...content, ...lines(said)] }, read };
   }
 
-  /** Keeps a clipped answer's whole, or one past the door, in the turn's `cache/results/`, or the session's for a run with no turn (§11); where it went, or undefined, logged, when it could not be kept. */
-  #keep(call: GateCall, text: string): Promise<string | undefined> {
-    const d = this.#d;
-    return this.#keepAt(`${d.places.turn ?? d.places.session}${KEPT_RESULTS}`, call.callId, text, call, "harness");
+  /** Keeps a clipped answer's whole, or one past the door, in the turn's `cache/results/`, or the session's for a run with no turn (§11), named after its call (`file`); where it went, or undefined, logged, when it could not be kept. */
+  #keep(call: GateCall, text: string, file = call.callId): Promise<string | undefined> {
+    return this.#keepAt(this.#results(), file, text, call);
   }
 
-  /** Keeps a whole in `folder`, as `file` made a file's name, written by `by` (the harness, or the agent in its own folder); where it went, or undefined, logged, when it could not be kept. */
-  async #keepAt(folder: string, file: string, text: string, call: { tool: string; callId: string }, by: AgentRef | "harness"): Promise<string | undefined> {
+  /** The turn's `cache/results/`, or the session's for a run with no turn. */
+  #results(): string {
+    return `${this.#d.places.turn ?? this.#d.places.session}${KEPT_RESULTS}`;
+  }
+
+  /** The path `#keep` keeps a whole at, under `file`. */
+  #keptAt(file: string): string {
+    return keptName(this.#results(), file);
+  }
+
+  /** Keeps a whole in `folder`, as `file` made a file's name, written by the harness; where it went, or undefined, logged, when it could not be kept. */
+  async #keepAt(folder: string, file: string, text: string, call: { tool: string; callId: string }): Promise<string | undefined> {
     const d = this.#d;
-    const at = `${folder}${file.replace(/[^A-Za-z0-9._-]/g, "_")}.md`;
+    const at = keptName(folder, file);
     const failed = "A clipped tool answer's whole could not be kept.";
     try {
-      const written = await d.files.write(d.scope, at, { op: "write", text }, by);
+      const written = await d.files.write(d.scope, at, { op: "write", text }, "harness");
       if (written.status === "written") {
         this.#failing.landed(folder, "Clipped tool answers' wholes are kept again; those that failed before are not.", { agent: d.agent.id, folder });
         return written.path;
@@ -457,6 +495,11 @@ export class TurnGate implements ToolGate {
     }
     return undefined;
   }
+}
+
+/** The path a whole is kept at in `folder`, as `file` made a file's name. */
+function keptName(folder: string, file: string): string {
+  return `${folder}${file.replace(/[^A-Za-z0-9._-]/g, "_")}.md`;
 }
 
 /** The lane a tool's permission is asked under: the external tier's own setting whatever lane it names; a write, its lane's. */

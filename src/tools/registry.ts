@@ -35,9 +35,13 @@ export class Registry {
   /** Host tools, and his own, left out because a tool before them has the name: RPH's own, then the host's. */
   readonly shadowed: string[] = [];
 
-  /** RPH's own tools, the host's, and his own from manifests (C3), in that order; a later one of a name already taken is left out. A reading tool holds the arguments the harness adds (`withDoorArguments`). */
-  constructor(own: readonly OwnTool[], host: readonly HostTool[], owner: readonly HostTool[] = []) {
-    for (const tool of own) this.#tools.set(tool.name, withDoorArguments({ ...tool, from: "rph" as const }));
+  /**
+   * RPH's own tools, the host's, and his own from manifests (C3), in that order; a later one of a name
+   * already taken is left out. A reading tool holds the arguments the harness adds
+   * (`withDoorArguments`): `into` only where the run has shared windows to put an answer in (`windows`).
+   */
+  constructor(own: readonly OwnTool[], host: readonly HostTool[], owner: readonly HostTool[] = [], windows = true) {
+    for (const tool of own) this.#tools.set(tool.name, withDoorArguments({ ...tool, from: "rph" as const }, windows));
     for (const [tools, from] of [
       [host, "host"],
       [owner, "owner"],
@@ -48,7 +52,7 @@ export class Registry {
           this.shadowed.push(tool.name);
           continue;
         }
-        this.#tools.set(tool.name, withDoorArguments({ name: tool.name, description: tool.description, parameters: tool.parameters, run: (args, ctx) => tool.run(args, ctx), family: tool.family, tier: tool.tier, ...(tool.lane !== undefined ? { lane: tool.lane } : {}), ...(tool.switchable !== undefined ? { switchable: tool.switchable } : {}), ...(tool.reading === true ? { reading: true as const } : {}), from }));
+        this.#tools.set(tool.name, withDoorArguments({ name: tool.name, description: tool.description, parameters: tool.parameters, run: (args, ctx) => tool.run(args, ctx), family: tool.family, tier: tool.tier, ...(tool.lane !== undefined ? { lane: tool.lane } : {}), ...(tool.switchable !== undefined ? { switchable: tool.switchable } : {}), ...(tool.reading === true ? { reading: true as const } : {}), from }, windows));
       }
     }
   }

@@ -45,7 +45,7 @@
 // prefix path, as Lumiverse's own DeepSeek provider sends it; anywhere else it goes as sent.
 //
 // Each call is held to its connection's throttle (throttle.ts) before it is sent: a place among its
-// calls at once, then room in its minute for its estimate (its prompt at `tokens.charsPerToken` and
+// calls at once, then room in its minute for its estimate (its prompt at the ratio its run counts its connection at, else `tokens.charsPerToken`, and
 // its room), each waited for, the agent's run told of the wait; its spend corrects the estimate once
 // it ends. A call bigger than its connection's whole minute is not made, and the agent's run is told
 // that limit. An agent whose connection is gone runs on the default connection, and its run is told
@@ -72,7 +72,7 @@ import type { Refusals } from "./refusals";
 import type { AgentChoice, CacheSetting, LayerEvent, LayerOptions, ModelEffort, UserChoice } from "./source";
 import type { Hold, Throttle, Throttles } from "./throttle";
 import { askedWait, type FailureFacts, failureOf, retried, retriesOf, retryTermsOf, retryWait } from "./failure";
-import { promptTokens } from "./tokens";
+import { promptChars, promptTokens } from "./tokens";
 import type { ModelTexts } from "./texts";
 import { asText, refusesTools, withWrittenCalls } from "./tools-text";
 import { levelBelow, refusesEffort } from "./effort";
@@ -167,6 +167,8 @@ export interface CallAsk {
   carried: Pick<SimpleStreamOptions, "identity" | "transport" | "maxRetryDelayMs" | "timeoutMs" | "metadata" | "onResponse" | "onProviderStreamEvent" | "onPayload">;
   /** Where the agent's run is told of a wait for the connection's throttle, or of the limit it cannot be made within; absent: nobody is told. */
   heard?(event: LayerEvent): void;
+  /** The characters to a token the agent's run counts its connection at, which the throttle's estimate is made at; absent: `tokens.charsPerToken`. */
+  ratio?: number;
 }
 
 /** A connection's throttle as the user's settings give it, each figure by the connection's id, else its name; its calls at once its own, else every connection's. */
@@ -708,7 +710,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
         working: warm.working,
         heard,
         read: async (reading) => {
-          const taken = await deps.throttles.take(connection.id, throttleOf(settings, connection), promptTokens(messages, settings.charsPerToken) + 1, reading.signal ?? new AbortController().signal, () => () => undefined);
+          const taken = await deps.throttles.take(connection.id, throttleOf(settings, connection), promptTokens(messages, ask.ratio ?? settings.charsPerToken) + 1, reading.signal ?? new AbortController().signal, () => () => undefined);
           if (taken === undefined || "tooBig" in taken) return emptyAnswer(model, "aborted", `The warm read was not made: the connection "${connection.name}" had no room for it.`, deps.now());
           let used: number | undefined;
           try {
@@ -743,7 +745,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       ask.heard?.({ kind: "connection_wait", connection: connection.name, for: wait });
       return () => ask.heard?.({ kind: "connection_wait", connection: connection.name, for: wait, ms: deps.now() - since });
     };
-    const throttled = await deps.throttles.take(connection.id, throttleOf(settings, connection), promptTokens(messages, settings.charsPerToken) + (budget.maxTokens ?? 0), ended, waited);
+    const throttled = await deps.throttles.take(connection.id, throttleOf(settings, connection), promptTokens(messages, ask.ratio ?? settings.charsPerToken) + (budget.maxTokens ?? 0), ended, waited);
     if (throttled === undefined) return endWith(out, await failure(emptyAnswer(model, "aborted", stopWords(signal), deps.now())));
     if ("tooBig" in throttled) {
       const { max, value } = throttled.tooBig;
@@ -770,6 +772,9 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     /** One go at the call: `out` ended, or the failure of a go that received nothing, which may be made again. */
     const attempt = async (): Promise<AssistantMessage | undefined> => {
       watching.sent();
+      // What the provider is sent, in characters, as the estimate counts them: the transcript as the layer changed it, which the run's ratio is taken from.
+      const going = promptChars(messages);
+      ask.heard?.({ kind: "sent", chars: going.chars, pictures: going.pictures });
       const events = deps.pi.streamSimple(sentTo, { messages }, options);
       const iterator = events[Symbol.asyncIterator]();
       /** The answer as far as it came. */
@@ -940,6 +945,7 @@ function askOf(options: SimpleStreamOptions & LayerOptions, choice: UserChoice, 
     ...(choice.toolsAs !== undefined ? { toolsAs: choice.toolsAs } : {}),
     ...(options.heard !== undefined ? { heard: options.heard } : {}),
     ...(options.retries !== undefined ? { retries: options.retries } : {}),
+    ...(options.ratio !== undefined ? { ratio: options.ratio } : {}),
     carried,
   };
 }

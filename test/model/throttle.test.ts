@@ -46,7 +46,7 @@ function answer(used?: number): Response {
 function told(agent: AgentModel, text: string, heard: LayerEvent[], signal?: AbortSignal): Promise<AssistantMessage> {
   const options: SimpleStreamOptions & LayerOptions = {
     heard: (event) => {
-      if (event.kind !== "cache") heard.push(event);
+      if (event.kind !== "cache" && event.kind !== "sent") heard.push(event);
     },
     ...(signal !== undefined ? { signal } : {}),
   };

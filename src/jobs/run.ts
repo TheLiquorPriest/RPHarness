@@ -31,6 +31,7 @@ import type { ModelSource } from "../model/source";
 import type { Ratios } from "../model/ratio";
 import { fileFind, fileRead, fileWrite, type OwnTool, Registry, todo, TodoLists, type ToolText, toolTextOf, type Words } from "../tools";
 import { BASE_TOOLS, baseTools, WorkflowRuns } from "../tools/base";
+import type { PullSizes } from "../tools/pull";
 import { SEARCH_TOOLS, searchTools } from "../tools/search";
 import { WINDOW, windowTool } from "../tools/window";
 import { WINDOW_WRITE, windowWriteTool } from "../tools/window-write";
@@ -448,8 +449,8 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     if (stretch !== undefined) return stretch.runAs(tool, args, ctx);
     return Promise.resolve({ content: [], error: true });
   };
-  // How much a part of a text holds, and the ratio the reading tools tell a size at.
-  const sizes = { partTokens: settings.partTokens, charsPerToken: settings.tokens.charsPerToken };
+  // How much a part of a text holds, and the ratio the reading tools tell a size at: the calling agent's own.
+  const sizes = (agent: AgentRef): PullSizes => ({ partTokens: settings.partTokens, charsPerToken: trace.ratioOf(agent.id) ?? settings.tokens.charsPerToken });
   const tools: OwnTool[] = [
     fileRead({ files: env.files, words, texts: own, most: settings.perCall, sizes }),
     fileFind({ files: env.files, words, texts: own, most: settings.perCall, sizes }),
@@ -487,8 +488,8 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     windowTool({ of: (agent) => windows.of(agent), words: async () => (await windows.words()).lines, text: own.get(WINDOW), weights: () => ({ cached: settings.cachedWeight, write: settings.cacheWriteWeight }), ...(shared !== undefined ? { shared } : {}), ...(standing !== undefined && chat !== undefined ? { member: (who: string) => standing.member({ ...scope, chat }, who) } : {}) }),
     windowWriteTool({ ...(shared !== undefined ? { shared } : {}), words: async () => (await windows.words()).lines, text: own.get(WINDOW_WRITE) }),
   ];
-  // His own tools from the manifests are the registry's third source, after RPH's own and the host's.
-  registry = new Registry(tools, await env.tools.all(scope), await core.external.tools(guidance, settings, words));
+  // His own tools from the manifests are the registry's third source, after RPH's own and the host's. A run with no shared windows (a job of no chat) offers its reading tools no `into`.
+  registry = new Registry(tools, await env.tools.all(scope), await core.external.tools(guidance, settings, words), shared !== undefined);
   if (registry.shadowed.length > 0) env.log.warn("Host tools, and his own, that take the name of a tool before them are left out.", { tools: registry.shadowed });
   // Its stop stops what it caused; the owner's words' run stops with the signal it was given.
   const halt = new AbortController();

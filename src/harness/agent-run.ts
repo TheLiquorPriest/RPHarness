@@ -12,6 +12,7 @@ import type { HeldTool } from "../tools/registry";
 import type { SharedWindows } from "../windows/api";
 import type { Words } from "../tools/kit";
 import { FailingWrites } from "./failing";
+import type { GateOwn } from "./door";
 import { TurnGate } from "./gate";
 import { type PointedFile, pointerForm, refusedForm, refusedPath, requestPath, sentMessages } from "./requests";
 import type { Settings } from "./settings";
@@ -28,8 +29,8 @@ export interface AgentRunDeps {
   places: Places;
   /** The guidance of the run: where each of RPH's own tools' descriptions comes from. */
   guidance: Pick<Guidance, "tool">;
-  /** The run's settings: which requests are kept (`trace.requests`), whether a refused one is kept whole (`trace.keepRefused`), the bound on one call (`results.clipChars`), and the door (`results.doorTokens`, `results.door.<tool>`, `results.doorOutlineLines`). */
-  settings(): Pick<Settings, "requests" | "keepRefused" | "clipChars" | "doorTokens" | "doors" | "doorOutlineLines">;
+  /** The run's settings: which requests are kept (`trace.requests`), whether a refused one is kept whole (`trace.keepRefused`), the bound on one call (`results.clipChars`), and the door (`results.doorTokens`, `results.door.<tool>`, `results.doorOutlineLines`, `results.doorOutlineLineChars`). */
+  settings(): Pick<Settings, "requests" | "keepRefused" | "clipChars" | "doorTokens" | "doors" | "doorOutlineLines" | "doorOutlineLineChars">;
   rules(): RuleRun;
   words: Words;
   /** Every tool an agent of the run may reach, so a tool found by `tool_use` is gated by its own tier and lane. */
@@ -91,10 +92,10 @@ export class AgentRuns {
 
   /**
    * The gate around each tool call of an agent (§13.3), which counts the run's writes. `own`: the
-   * characters to a token the agent's connection is counted at, and whether it holds or reaches a
-   * tool, which the door's line goes by; none, the setting as shipped and the run's tools.
+   * characters to a token the agent's connection is counted at, the tools it holds or reaches, and
+   * the arguments its own schema of each takes, which the door and its lines go by (`ownOf`).
    */
-  gate(agent: AgentRef, parent: ParentCall | undefined, own?: { ratio(): number; reaches(tool: string): boolean }): ToolGate {
+  gate(agent: AgentRef, parent: ParentCall | undefined, own: GateOwn): ToolGate {
     const d = this.#d;
     const { env } = d;
     const tools = new Map(d.tools().map((tool) => [tool.name, tool]));
@@ -127,8 +128,11 @@ export class AgentRuns {
         },
         every: settings.doorTokens,
         outlineLines: settings.doorOutlineLines ?? null,
+        outlineLineChars: settings.doorOutlineLineChars ?? null,
       },
-      ...(own !== undefined ? { ratio: () => own.ratio(), reaches: (tool: string) => own.reaches(tool) } : {}),
+      ratio: () => own.ratio(),
+      reaches: (tool: string) => own.reaches(tool),
+      takes: (tool: string, argument: string) => own.takes(tool, argument),
       ...(shared !== undefined ? { shared } : {}),
     });
     const ran = d.ran;
@@ -141,7 +145,8 @@ export class AgentRuns {
         return gate.after(call, result, signal, added, room);
       },
       bound: (call, answer, added, room) => gate.bound(call, answer, added, room),
-      door: (call, text, scale) => gate.door(call, text, scale),
+      door: (call, text, scale, whole) => gate.door(call, text, scale, whole),
+      whole: (callId) => gate.whole(callId),
       rescued: (names) => gate.rescued(names),
       attached: (name, text, atHand) => gate.attached(name, text, atHand),
       permissionOf: (call) => gate.permissionOf(call),

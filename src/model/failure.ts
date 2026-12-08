@@ -69,6 +69,18 @@ export function refusedCount(words: string): number | undefined {
 }
 
 /**
+ * The most tokens a provider's refusal of a request as too long says its model takes, where its
+ * words give it: Anthropic's ("205000 tokens > 200000 maximum"), OpenAI's ("This model's maximum
+ * context length is 128000 tokens"), Google's ("exceeds the maximum number of tokens allowed
+ * (1048576)"). Undefined where they give none.
+ */
+export function refusedMaximum(words: string): number | undefined {
+  const found = /tokens?\s*>\s*(\d[\d,]*)/i.exec(words) ?? /maximum context length is (\d[\d,]*)/i.exec(words) ?? /maximum number of tokens allowed \((\d[\d,]*)\)/i.exec(words);
+  const tokens = found?.[1] === undefined ? Number.NaN : Number(found[1].replaceAll(",", ""));
+  return Number.isFinite(tokens) && tokens > 0 ? tokens : undefined;
+}
+
+/**
  * A provider's stop reasons for a request it refused under its own policy, as pi-ai keeps them
  * (`rawStopReason`): Anthropic's refusal and its stop for content its filters flagged, OpenAI's
  * content filter, and Google's stops for safety, prohibited content, its blocklist and personal data.

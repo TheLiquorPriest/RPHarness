@@ -6,46 +6,16 @@
 // with `into` writes its window's part and lays a line; the count follows what the connection's own
 // reports show; and a reader handed a source past the door reads a part of it. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
-import type { Message } from "@earendil-works/pi-ai";
-import type { RunScope } from "../../src/contract";
+import type { JsonValue, RunScope } from "../../src/contract";
 import { promptChars } from "../../src/model/tokens";
-import { CHAT, type RecordedRequest, request, type Stage, stage, textOf, USER, WatchedSink } from "./support";
+import { all, answered, call, CHIEF, keptAt, lead, LEDGER, LEDGER_PATH, PLACE, REPLY, TOO_LONG } from "./door-support";
+import { CHAT, type RecordedRequest, request, type Stage, stage, USER, WatchedSink } from "./support";
 
 let open: Stage | undefined;
 afterEach(async () => {
   await open?.close();
   open = undefined;
 });
-
-const PLACE = "chats/wren-hale/lighthouse/persistent-workspace/";
-const LEDGER_PATH = "persistent-workspace/ledger.md";
-/** A shelf of the ledger: its heading, then forty lines of crates. */
-const shelf = (n: number): string => [`## Shelf ${n}`, ...Array.from({ length: 40 }, (_, i) => `Fixture ledger shelf ${n}, line ${i + 1}: a crate of rope and tar.`)].join("\n");
-/** About 25,000 characters: some 7,800 tokens at three characters and a fifth to one, past a door of 6,000. */
-const LEDGER = ["# Fixture harbor ledger", ...Array.from({ length: 12 }, (_, n) => shelf(n + 1))].join("\n\n");
-const CHIEF = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [file_read, skill_load]\n---\nFixture chief: you run the turn.\n";
-const REPLY = { pieces: [{ text: "<reply>The crates are counted.</reply>" }] };
-const TOO_LONG = (tokens: number) => ({ pieces: [], end: { error: `prompt is too long: ${tokens} tokens > 64000 maximum` } });
-
-const call = (name: string, args: Record<string, unknown>, id: string) => ({ pieces: [{ call: name, args: args as never, id }] });
-
-/** The answer a call got, as the model read it on a request. */
-function answered(messages: readonly Message[], id: string): string {
-  const result = messages.find((message) => message.role === "toolResult" && message.toolCallId === id);
-  return result === undefined ? "" : textOf(result);
-}
-
-/** The path a door's line says the whole is kept at. */
-function keptAt(line: string): string {
-  const found = /The whole is kept in (\S+?)\.(?: |\])/.exec(line)?.[1];
-  if (found === undefined) throw new Error(`No path in: ${line.slice(0, 200)}`);
-  return found;
-}
-
-/** Every text of a request, one after another. */
-function all(req: RecordedRequest): string {
-  return req.messages.map((message) => textOf(message)).join("\n");
-}
 
 async function chief(answers: Parameters<typeof stage>[0]["answers"], config?: string, more: Record<string, string> = {}): Promise<Stage> {
   return (open = await stage({ ...(config !== undefined ? { config } : {}), files: { ".agents/chief.md": CHIEF, [`${PLACE}ledger.md`]: LEDGER, ...more }, answers }));
@@ -116,7 +86,7 @@ test("a request refused as too long goes out again with its largest answer turne
   expect(s.trace.of("compacted")).toEqual([]);
 });
 
-test("a thread whose answer its provider would not take answers at its next message: the answer is turned into its line, and the message goes through", async () => {
+test("a refusal the harness's own count did not foresee: a thread whose answer its provider would not take answers at its next message, the answer turned into its line", async () => {
   const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [file_read]\n---\nFixture keeper: you answer the user about the harbor.\n";
   const THREAD: RunScope = { user: USER, chat: CHAT, session: "talk-door" };
   // At a hundred characters to a token the harness counts the whole ledger as far less than its door, and lays it whole; the provider counts otherwise.
@@ -198,4 +168,189 @@ test("a reader handed a source past the door is laid its line, its outline and i
   // It read the part that holds the answer, at the path the line gave.
   expect(answered(reading!.messages, "p-1")).toContain(fact);
   expect(answered(chiefAgain!.messages, "q-1")).toContain("A crate of rope and tar.");
+});
+
+const HELPER = (tools: readonly string[]) => `---\nname: helper\ndescription: Fixture helper.\nmodel: default\ntools: [${tools.join(", ")}]\n---\nFixture helper: you read what you are asked.\n`;
+/** A host tool that reads: it answers `text`, and keeps each call's arguments. */
+const survey = (text: string, seen: unknown[] = [], extra: Record<string, JsonValue> = {}) => ({ tier: "read" as const, reading: true as const, description: "Fixture survey of the harbor.", parameters: extra, run: async (args: unknown) => (seen.push(args), { content: [{ type: "text" as const, text }] }) });
+
+test("the line's ways on: file_read where it is held and reaches the whole; again for a reading tool whose caller holds no file_read; done for a tool that does not read; none names a tool or an argument its reader lacks", async () => {
+  const heldRead = await chief([call("file_read", { path: LEDGER_PATH }, "r-1"), REPLY]);
+  expect((await heldRead.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  const read = answered(heldRead.model.requests[1]!.messages, "r-1");
+  expect(read).toContain("file_read with that path reads a part of it");
+  expect(read).not.toContain(" again with whole true");
+  expect(read).not.toContain("do not make it again");
+  await heldRead.close();
+
+  const again = (open = await stage({ files: { ".agents/chief.md": lead(["survey"]) }, tools: { survey: survey(LEDGER) }, answers: [call("survey", {}, "x-1"), REPLY] }));
+  expect((await again.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  const line = answered(again.model.requests[1]!.messages, "x-1");
+  expect(line).toContain("Call survey again with whole true for the whole");
+  expect(line).not.toContain("file_read");
+  await again.close();
+
+  const done = (open = await stage({ files: { ".agents/chief.md": lead(["tally"]) }, tools: { tally: { tier: "read", description: "Fixture tally of the harbor.", run: async () => ({ content: [{ type: "text", text: LEDGER }] }) } }, answers: [call("tally", {}, "x-1"), REPLY] }));
+  expect((await done.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  const carried = answered(done.model.requests[1]!.messages, "x-1");
+  expect(carried).toContain("The call was carried out: do not make it again to see its answer.");
+  expect(carried).not.toContain(" again with whole true");
+  await done.close();
+
+  // Its tool file leaves `whole` out of what its reader is handed: no line names it.
+  const left = (open = await stage({ files: { ".agents/chief.md": lead(["survey"]), ".tools/survey.md": "---\nleaves_out: [whole]\n---\nFixture survey of the harbor.\n" }, tools: { survey: survey(LEDGER) }, answers: [call("survey", {}, "x-1"), REPLY] }));
+  expect((await left.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  const unnamed = answered(left.model.requests[1]!.messages, "x-1");
+  expect(unnamed).toStartWith("[survey answered ");
+  expect(unnamed).not.toContain("whole true");
+  expect(unnamed).not.toContain("file_read");
+});
+
+test("a host tool declared reading never receives whole or into in its run; a tool not declared takes neither in its schema", async () => {
+  const seen: unknown[] = [];
+  const s = (open = await stage({
+    files: { ".agents/chief.md": lead(["survey", "tally"]) },
+    tools: { survey: survey("Fixture: twelve shelves.", seen, { properties: { shelf: { type: "number" } } }), tally: { tier: "read", description: "Fixture tally.", run: async () => ({ content: [{ type: "text", text: "Fixture: one." }] }) } },
+    answers: [call("survey", { shelf: 3, whole: true, into: { name: "notes" } }, "x-1"), REPLY],
+  }));
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  expect(seen).toEqual([{ shelf: 3 }]);
+  const tally = s.model.requests[0]!.tools.find((tool) => tool.name === "tally")!;
+  expect(Object.keys((tally.parameters as { properties?: object }).properties ?? {})).toEqual([]);
+});
+
+test("how: whole is not whole: true: it does not pass the door", async () => {
+  const s = await chief([call("file_read", { path: LEDGER_PATH, how: "whole" }, "r-1"), REPLY]);
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  expect(answered(s.model.requests[1]!.messages, "r-1")).toStartWith("[file_read answered ");
+});
+
+test("a thing attached past the door at a sub-agent's start is laid as its line, its whole kept by the harness in the turn's cache/given/; one that holds a window is given it at hand, to bring back whole by its name", async () => {
+  const attachIt = call("delegate", { agent: "helper", brief: "Fixture: count the crates.", attach: [`file:${LEDGER_PATH}`] }, "d-1");
+  const s = await chief([attachIt, { pieces: [{ text: "Fixture: many." }] }, REPLY], undefined, { ".agents/chief.md": lead(["delegate"]), ".agents/helper.md": HELPER(["file_read"]) });
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  const brief = all(s.model.requests[1]!);
+  expect(brief).not.toContain("Fixture ledger shelf 3, line 7");
+  expect(brief).toContain("more than is laid before you whole (6000 tokens).");
+  const path = /file_read reads a part of it at (\S+?)\.\]/.exec(brief)?.[1];
+  expect(path).toStartWith(`${(await s.host.files.places(request("t1").scope)).turn}cache/given/`);
+  const whole = await s.host.files.read(request("t1").scope, path!);
+  expect(whole.status === "read" ? whole.text : "").toBe(LEDGER);
+  await s.close();
+
+  const atHand = await chief([attachIt, { pieces: [{ text: "Fixture: many." }] }, REPLY], undefined, { ".agents/chief.md": lead(["delegate"]), ".agents/helper.md": HELPER(["file_read", "window"]) });
+  expect((await atHand.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  const laid = all(atHand.model.requests[1]!);
+  expect(laid).not.toContain("Fixture ledger shelf 3, line 7");
+  expect(laid).toMatch(/window \{"bring_back": \["[^"]+"\]\} brings it whole\./);
+});
+
+test("into: another's window is not written, the line says so and the answer follows through the door; one of its own that is locked is not written either; a life named is the window's", async () => {
+  const notes = { name: "notes" };
+  const s = await chief(
+    [
+      call("delegate", { agent: "helper", brief: "Fixture: make the notes window." }, "d-1"),
+      call("window", { make: { name: "notes", life: "turn" } }, "w-1"),
+      { pieces: [{ text: "Fixture: made." }] },
+      call("file_read", { path: LEDGER_PATH, into: notes }, "r-1"),
+      call("window", { make: { name: "tally", life: "turn" }, lock: { name: "tally" } }, "w-2"),
+      call("file_read", { path: LEDGER_PATH, into: { name: "tally" } }, "r-2"),
+      call("file_read", { path: LEDGER_PATH, into: { name: "tides", life: "scene" } }, "r-3"),
+      REPLY,
+    ],
+    undefined,
+    { ".agents/chief.md": lead(["delegate", "file_read", "window"]), ".agents/helper.md": HELPER(["window"]) },
+  );
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  const [others, locked, scene] = [answered(s.model.requests.at(-3)!.messages, "r-1"), answered(s.model.requests.at(-2)!.messages, "r-2"), answered(s.model.requests.at(-1)!.messages, "r-3")];
+  expect(others).toStartWith("[file_read's answer was not written into notes: it is not a window of your own. It follows here.]");
+  expect(others).toContain("[file_read answered ");
+  expect(locked).toStartWith("[file_read's answer was not written into tally: it is locked. It follows here.]");
+  expect(scene).toMatch(/is in tides, its part file_read, a window made for it that lasts the scene\./);
+  expect((await s.harness.windows.read(request("t1").scope, "tides"))?.life).toBe("scene");
+});
+
+test("an error answer with into is not written into a window: it is laid as any error is", async () => {
+  const s = (open = await stage({
+    files: { ".agents/chief.md": lead(["survey"]) },
+    tools: { survey: { tier: "read", reading: true, description: "Fixture survey.", run: async () => ({ content: [{ type: "text", text: "Fixture: the survey failed." }], error: true }) } },
+    answers: [call("survey", { into: { name: "notes" } }, "x-1"), REPLY],
+  }));
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  expect(answered(s.model.requests[1]!.messages, "x-1")).toBe("Fixture: the survey failed.");
+  expect(await s.harness.windows.read(request("t1").scope, "notes")).toBeUndefined();
+});
+
+test("whole and into from a tool that takes its own: the harness acts on neither, and the tool is handed its own", async () => {
+  const seen: unknown[] = [];
+  const s = (open = await stage({
+    files: { ".agents/chief.md": lead(["survey"]) },
+    tools: { survey: survey(LEDGER, seen, { properties: { whole: { type: "boolean" }, into: { type: "string" } } }) },
+    answers: [call("survey", { whole: true, into: "fixture-bin" }, "x-1"), REPLY],
+  }));
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  expect(seen).toEqual([{ whole: true, into: "fixture-bin" }]);
+  const line = answered(s.model.requests[1]!.messages, "x-1");
+  expect(line).toStartWith("[survey answered ");
+  expect(line).toContain(`You asked: {"whole":true,"into":"fixture-bin"}.`);
+});
+
+test("an outline's lines are held to results.doorOutlineLineChars; a line with its outline not smaller than the answer is not laid, and the answer goes whole", async () => {
+  // Thirty items of 700 characters: some 6,600 tokens, past the door.
+  const LIST = JSON.stringify(Array.from({ length: 30 }, (_, n) => `Fixture crate ${n}: ${"rope and tar ".repeat(53)}`.slice(0, 700)));
+  const more = { [`${PLACE}list.json`]: LIST };
+  const held = await chief([call("file_read", { path: "persistent-workspace/list.json" }, "r-1"), REPLY], undefined, more);
+  expect((await held.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  const line = answered(held.model.requests[1]!.messages, "r-1");
+  expect(line).toStartWith("[file_read answered ");
+  for (const item of line.split("\n").slice(2)) expect(item.length).toBeLessThanOrEqual(120 + "[]".length);
+  await held.close();
+
+  const whole = await chief([call("file_read", { path: "persistent-workspace/list.json" }, "r-1"), REPLY], "results:\n  doorOutlineLineChars: ~\n", more);
+  expect((await whole.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  expect(answered(whole.model.requests[1]!.messages, "r-1")).toContain(LIST);
+});
+
+test("the owner's ceiling and the door together at the shipped door: where the line would pass the ceiling the answer is cut there, its whole kept; under it, the door's line is laid", async () => {
+  const cut = await chief([call("file_read", { path: LEDGER_PATH }, "r-1"), REPLY], "results:\n  clipChars: 800\n");
+  expect((await cut.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  const clipped = answered(cut.model.requests[1]!.messages, "r-1");
+  expect(clipped).toStartWith(LEDGER.slice(0, 200));
+  expect(clipped).toMatch(/\[800 of \d+ characters shown; \d+ left out\. The whole answer is in \S+\.\]$/);
+  await cut.close();
+
+  const line = await chief([call("file_read", { path: LEDGER_PATH }, "r-1"), REPLY], "results:\n  clipChars: 8000\n");
+  expect((await line.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  expect(answered(line.model.requests[1]!.messages, "r-1")).toStartWith("[file_read answered ");
+});
+
+test("what a continued sub-agent is given again goes through its door, as at its start: an item past the door that it did not have comes as its line", async () => {
+  const GIVEN = "---\nname: helper\ndescription: Fixture helper.\nmodel: default\ntools: [file_read]\ngiven: [file:persistent-workspace/note.md]\npurposes:\n  count: [file:persistent-workspace/note.md, file:persistent-workspace/ledger.md]\n---\nFixture helper: you read what you are asked.\n";
+  const s = await chief(
+    [
+      call("delegate", { agent: "helper", brief: "Fixture: read the note." }, "d-1"),
+      { pieces: [{ text: "Fixture: read." }] },
+      call("agent_message", { agent: "helper-1", message: "Fixture: now count the crates.", for: "count" }, "m-1"),
+      { pieces: [{ text: "Fixture: many." }] },
+      REPLY,
+    ],
+    undefined,
+    { ".agents/chief.md": lead(["delegate", "agent_message"]), ".agents/helper.md": GIVEN, [`${PLACE}note.md`]: "Fixture note: count the crates." },
+  );
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  const again = all(s.model.requests[3]!);
+  expect(again).toContain("Fixture: now count the crates.");
+  expect(again).not.toContain("Fixture ledger shelf 3, line 7");
+  expect(again).toContain("more than is laid before you whole (6000 tokens).");
+});
+
+test("a run with no shared windows offers its reading tools no into: a job of no chat", async () => {
+  const s = (open = await stage({ files: { ".agents/keeper.md": "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [file_read]\n---\nFixture keeper.\n" }, answers: [{ pieces: [{ text: "Fixture: done." }] }] }));
+  const job = await s.harness.jobs.start({ user: USER }, { agent: "keeper", brief: "Fixture: count the bells." });
+  if ("refused" in job) throw new Error(`The job was refused: ${job.refused}`);
+  await s.trace.seen(() => s.trace.of("job").some((record) => record.event.job.state === "done"));
+  const fileRead = s.model.requests[0]!.tools.find((tool) => tool.name === "file_read")!;
+  const properties = Object.keys((fileRead.parameters as { properties: object }).properties);
+  expect(properties).toContain("whole");
+  expect(properties).not.toContain("into");
 });

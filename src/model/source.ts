@@ -67,7 +67,9 @@ export interface AgentModel {
  * it was no call: the run gives back the call it counted as it began. As each request goes out, what
  * it asked of its provider's cache (`cache`): the lifetime asked, the marks it placed, and how long
  * the provider keeps what it was asked to keep, in milliseconds, where the layer knows it
- * (`lifetime`), which the run judges a lapse of the cache by. And, between an agent's calls, a warm
+ * (`lifetime`), which the run judges a lapse of the cache by; and what it sent, in characters as the
+ * estimate counts them (`sent`: the transcript as the layer changed it), which the connection's
+ * ratio is taken from. And, between an agent's calls, a warm
  * read of its last request (`warm`: what it used and how long it took, or the words it failed with),
  * or, once a session, that none can be made because its request cannot be replayed (`warm_unmade`).
  */
@@ -75,6 +77,7 @@ export type LayerEvent =
   | Extract<TraceEvent, { kind: "connection_wait" | "connection_stand_in" | "effort_lowered" | "limit" }>
   | { kind: "call_facts"; facts: FailureFacts }
   | { kind: "call_unmade" }
+  | { kind: "sent"; chars: number; pictures: boolean }
   | { kind: "cache"; asked: CacheLifetime; marks: CacheMark[]; lifetime?: number }
   | { kind: "warm"; model: string; usage: { input: number; cacheRead: number; cacheWrite: number; output: number }; ms: number; after: number; error?: string }
   | { kind: "warm_unmade"; why: "unreplayable" };
@@ -102,6 +105,8 @@ export interface LayerOptions {
   /** Absent: its connection's own count, else `calls.retries`. A run that makes its failed calls again itself, each a call of its own, says 0. */
   retries?: number;
   cache?: CacheShape;
+  /** The characters to a token the run counts this agent's connection at (its reports' ratio, `model/ratio.ts`): what the throttle's estimate of the call is made at. Absent: `tokens.charsPerToken`. */
+  ratio?: number;
 }
 
 export interface ModelSource {
@@ -109,10 +114,4 @@ export interface ModelSource {
   agentModel(choice: UserChoice): Promise<AgentModel>;
   /** One of the user's agent sessions ended: what is kept for its prompt cache is let go, his alone (the model layer's `ended`). Absent: nothing is kept. */
   ended?(user: string, sessionId: string): void;
-  /**
-   * The tokens of an agent's request on a connection of the user's (by the name its runs know it
-   * by), before it is sent: the seam where a provider's own count would be asked; today the request
-   * at the ratio the connection's own reports show. Absent: the runner's own estimate stands.
-   */
-  count?(scope: RunScope, connection: string, messages: readonly Message[]): Promise<number>;
 }

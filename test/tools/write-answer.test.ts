@@ -26,7 +26,7 @@ beforeAll(async () => {
   notes = (await b.host.files.places(SCOPE)).notes;
   const lines = await b.guidance.part("tool-notices");
   words = (name, fields) => (lines?.format === "lines" ? lines.line(name, fields) : undefined);
-  write = fileWrite({ files: b.host.files, words, texts: new Map(), sizes: SIZES });
+  write = fileWrite({ files: b.host.files, words, texts: new Map(), sizes: () => SIZES });
 });
 afterAll(() => b.close());
 

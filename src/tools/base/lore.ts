@@ -64,7 +64,7 @@ export function loreRead(deps: BaseToolsDeps): OwnTool {
       if (question !== undefined) {
         const sources = ids.flatMap((id) => {
           const entry = byId.get(id);
-          return entry === undefined ? [] : [{ name: entry.id, text: laid(words, notices, entry, {}, deps.sizes) }];
+          return entry === undefined ? [] : [{ name: entry.id, text: laid(words, notices, entry, {}, deps.sizes(ctx.agent)) }];
         });
         return readerAnswer(ctx, notices, "lore_read", question, sources, [...ids.filter((id) => !byId.has(id)).map((id) => words("no_entry", { id })), left]);
       }
@@ -75,7 +75,7 @@ export function loreRead(deps: BaseToolsDeps): OwnTool {
         [
           ...ids.map((id) => {
             const entry = byId.get(id);
-            return entry === undefined ? words("no_entry", { id }) : laid(words, notices, entry, pull, deps.sizes);
+            return entry === undefined ? words("no_entry", { id }) : laid(words, notices, entry, pull, deps.sizes(ctx.agent));
           }),
           left,
         ],

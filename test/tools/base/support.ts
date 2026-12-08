@@ -54,7 +54,7 @@ export async function bench(files: Readonly<Record<string, string>> = {}): Promi
   const host = await makeFolderHost(KIT_SEED, place);
   const guidance = loadGuidance(host.files, SCOPE);
   let made = 0;
-  const tools = (extra: Extra = {}) => baseTools({ env: host, guidance, texts: new Map(), skills: () => undefined, ids: () => `check-${++made}`, gapHits: DEFAULT_SETTINGS.gapHits, perCall: DEFAULT_SETTINGS.perCall, sizes: SIZES, ...extra });
+  const tools = (extra: Extra = {}) => baseTools({ env: host, guidance, texts: new Map(), skills: () => undefined, ids: () => `check-${++made}`, gapHits: DEFAULT_SETTINGS.gapHits, perCall: DEFAULT_SETTINGS.perCall, sizes: () => SIZES, ...extra });
   return {
     host,
     guidance,
@@ -98,5 +98,8 @@ export async function turnGate(b: Bench, options: { clipChars?: number; approval
     words: (name, fields) => lines?.line(name, fields),
     tools: new Map((options.tools ?? []).map((tool) => [tool.name, { ...tool, from: "rph" as const }])),
     clipChars: options.clipChars ?? DEFAULT_SETTINGS.clipChars,
+    ratio: () => DEFAULT_SETTINGS.tokens.charsPerToken,
+    reaches: (name) => (options.tools ?? []).some((tool) => tool.name === name),
+    takes: () => false,
   });
 }

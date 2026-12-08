@@ -6,7 +6,7 @@
 // nothing: where the record holds no gist, the text's first line stands in and the line says so.
 // And a question asked of what a tool reads (plan 3.2 §7.4): the tool reads it whole and hands it,
 // with the question, to a reader, whose answer the caller is given in place of the text.
-import type { JsonObject, JsonValue, ReaderSource, ToolCtx } from "../contract";
+import type { AgentRef, JsonObject, JsonValue, ReaderSource, ToolCtx } from "../contract";
 import type { LoopToolResult } from "../loop/types";
 import { answer, text, whole, type Words } from "./kit";
 
@@ -49,11 +49,14 @@ export interface Pull {
   end?: number;
 }
 
-/** How much a part holds when its call names no end, and the ratio sizes are told at (the user's `tools.partTokens` and `tokens.charsPerToken`). */
+/** How much a part holds when its call names no end, and the ratio sizes are told at (the user's `tools.partTokens`; the ratio the agent told is counted at). */
 export interface PullSizes {
   partTokens: number;
   charsPerToken: number;
 }
+
+/** The sizes a tool tells an agent at: its part as the user's setting has it, and that agent's own ratio (its connection's reports within a run, `RunTrace.ratioOf`; else `tokens.charsPerToken`). */
+export type SizesOf = (agent: AgentRef) => PullSizes;
 
 /** What a call's arguments ask for. */
 export function pullOf(given: Readonly<Record<string, JsonValue>>): Pull {

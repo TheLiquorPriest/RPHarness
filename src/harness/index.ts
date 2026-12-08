@@ -59,6 +59,8 @@ export interface CreateHarnessOptions extends HarnessOptions {
   fetch?: typeof globalThis.fetch;
   /** The name the app goes by where a provider's sign-in page shows one; the host's id when absent. */
   appName?: string;
+  /** The ratios every count is made at (`model/ratio.ts`), in place of the process's own: a test hears each call through it. */
+  ratios?: Ratios;
 }
 
 function turnKey(scope: Scope): string {
@@ -77,7 +79,7 @@ function sameSession(a: Scope, b: Scope): boolean {
 export function createHarness(env: Environment, options: CreateHarnessOptions = {}): Harness {
   const ids = options.ids ?? (() => crypto.randomUUID());
   // The ratio of characters to tokens each connection's own reports show (`model/ratio.ts`): every count of the harness's is made at it.
-  const ratios = new Ratios();
+  const ratios = options.ratios ?? new Ratios();
   const layer = createModelLayer({
     ratios,
     store: env.models,

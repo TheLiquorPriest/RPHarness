@@ -31,7 +31,7 @@ import type { Window } from "../loop/window";
 import { promptTokens, tokensOf } from "../model/tokens";
 import { durationWords } from "../model/words";
 import { ratioOn, type Ratios } from "../model/ratio";
-import { countOf, rescueOf } from "./door";
+import { ownOf, rescueOf } from "./door";
 import type { AgentModel, ModelSource } from "../model/source";
 import { heldSentences, KeepAlive, MessageReply, outsideTags, ReplyDesk, TagReply, ThinkingFeed } from "../reply";
 import { SILENCE_MOST_MS } from "../reply/progress";
@@ -443,6 +443,8 @@ export class Turn {
   #workFrom: string | undefined;
   /** The connection, model and effort the lead runs on this run, for a mark that it ended unfinished. */
   #leadOn: { connection: string; model: string; effort?: Effort } | undefined;
+  /** The characters to a token the lead is counted at, once its connection is known: what the sizes of its briefing are told at. */
+  #leadRatio: (() => number) | undefined;
   /** The channels the reply may be shown through this run: what of it the player was shown, for a mark that it ended unfinished. */
   readonly #channels: TextChannel[] = [];
   /** The turn's `task` batches on its seat, written as they end. */
@@ -911,7 +913,11 @@ export class Turn {
     const held = registry.opened(opening.tools, opening.declared, async (tool) => answer(this.#words("withdrawn", { tool }), true));
     this.#unheld("withdrawn", req.lead, held.withdrawn, "Tools the lead's session declared as it opened are no longer offered by the host; each answers that it is gone.");
     const declared = held.tools;
-    const listSize = { tokens: tokensOf(JSON.stringify(declared.map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters }))), settings.tokens.charsPerToken), most: settings.fixedTokens };
+    // Every count of the lead's is made at the ratio its connection's own reports show, else the user's `tokens.charsPerToken`: its tool list's size the first.
+    const leadTerms = callTerms(settings, this.#lead.definition, { ratios: this.#c.ratios, user: this.scope.user });
+    const leadRatio = (): number => ratioOn(leadTerms, leadOn.label);
+    this.#leadRatio = leadRatio;
+    const listSize = { tokens: tokensOf(JSON.stringify(declared.map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters }))), leadRatio()), most: settings.fixedTokens };
 
     const due = await rules.turnStart(this.#lead);
     for (const fired of due) if (fired.carried !== true) this.#trace.event(this.#lead, undefined, { kind: "rule_fired", firing: { ...fired.firing, agent: this.#lead, action: "briefing" } });
@@ -936,12 +942,10 @@ export class Turn {
     }
 
     const at = env.clock.now();
-    // Every count of the lead's is made at the ratio its connection's own reports show, else the user's `tokens.charsPerToken`; its gate lays a large answer as its door's line, naming only the tools it holds or reaches.
-    const leadTerms = callTerms(settings, this.#lead.definition, { ratios: this.#c.ratios, user: this.scope.user });
-    const leadRatio = (): number => ratioOn(leadTerms, leadOn.label);
+    // Its gate lays a large answer as its door's line, naming only the tools it holds or reaches.
     const ratio = leadRatio();
     const leadReachable = reachableName(declared, opening.outOfReach, (name) => this.#registry?.hold([name]).tools[0]);
-    const leadGate = this.#agentRuns().gate(this.#lead, undefined, { ratio: leadRatio, reaches: (tool) => declared.some((one) => one.name === tool) || leadReachable(tool) });
+    const leadGate = this.#agentRuns().gate(this.#lead, undefined, ownOf(leadRatio, declared, leadReachable, (name) => this.#registry?.hold([name]).tools[0]));
     const messages: AgentMessage[] = [];
     // What the run is handed, by name, as its start record names it: only what its requests hold; and each with its size and who chose it, its opening block's items first.
     const handed: string[] = [];
@@ -964,8 +968,8 @@ export class Turn {
     // What the session carries, from where this run's work starts: fixed for the turn, after the prompt, so it never moves the cached front (§10.2).
     const layout = template(carried);
     const record = layout?.header["record"];
-    // How much of each call's answer is carried into later turns: the user's `sessions.carriedResultTokens`, none for the whole.
-    const results = { charsPerToken: settings.tokens.charsPerToken, ...(settings.sessions.carriedResult !== null ? { resultTokens: settings.sessions.carriedResult } : {}) };
+    // How much of each call's answer is carried into later turns: the user's `sessions.carriedResultTokens`, none for the whole, counted at the lead's ratio. The message it is carried in follows the turn's prompt, which is new each turn, so a cut that moves with the ratio moves nothing the provider's cache holds.
+    const results = { charsPerToken: ratio, ...(settings.sessions.carriedResult !== null ? { resultTokens: settings.sessions.carriedResult } : {}) };
     const carry: CarriedInput = { carry: req.carry, tree: file.log, from, scope, files: env.files, log: env.log, results, ...(typeof record === "string" ? { record } : {}) };
     let carryMessage: AgentMessage | undefined;
     let carriedNow: Fields | undefined;
@@ -1070,7 +1074,7 @@ export class Turn {
       carryMessage === undefined || carriedNow === undefined || layout === undefined
         ? undefined
         : {
-            starting: () => (file.log.asked !== undefined ? "asked" : recordsTokens(carriedNow, settings.tokens.charsPerToken) > settings.compaction.recordsTokens ? "fold" : undefined),
+            starting: () => (file.log.asked !== undefined ? "asked" : recordsTokens(carriedNow, leadRatio()) > settings.compaction.recordsTokens ? "fold" : undefined),
             // Earlier turns are left to summarize while the lead carries what the session carries as itself: one it let go stays let go.
             left: () => leadWindow.carried("carry") !== undefined && earlierPlan() !== undefined,
             compact: async (summarize, facts) => {
@@ -1178,7 +1182,6 @@ export class Turn {
       runStart: rules.runStart,
       questions: judges,
       gate: leadGate,
-      ...countOf(this.#c.models, scope),
       channel,
       ...this.#keeper(this.#lead),
       ...this.#fallbackOf(definition),
@@ -1518,6 +1521,8 @@ export class Turn {
       guidance,
       texts,
       settings: this.#settings,
+      // What a tool tells an agent of the turn is counted at that agent's own ratio.
+      ratioOf: (agent) => this.#trace.ratioOf(agent.id),
       keptSessions: (scope) => this.#c.book.seatedSessions(scope),
       words: (name, fields) => this.#words(name, fields),
       todos: this.#todos,
@@ -1596,14 +1601,14 @@ export class Turn {
     return own.state === "let_go" ? own.note : own.within !== undefined ? rows.get(own.within)?.note : undefined;
   }
 
-  /** How a `prompt:` name is read for an agent of this turn: the lore as the lead keeps it, with its note on what it let go, each size at the turn's ratio. */
+  /** How a `prompt:` name is read for an agent of this turn: the lore as the lead keeps it, with its note on what it let go, each size at the reader's own ratio. */
   #reading(): Reading {
-    return { kept: (id) => this.#loreKept(id), note: (id) => this.#loreNote(id), sizes: this.#sizes() };
+    return { kept: (id) => this.#loreKept(id), note: (id) => this.#loreNote(id), sizes: (agent) => ({ partTokens: this.#settings.partTokens, charsPerToken: this.#trace.ratioOf(agent.id) ?? this.#settings.tokens.charsPerToken }) };
   }
 
-  /** How much a part of a text holds, and the ratio a size is told at (`tools.partTokens`, `tokens.charsPerToken`). */
+  /** How much a part of a text holds, and the ratio a size is told at (`tools.partTokens`; the lead's ratio, which the briefing's sizes are told at). */
   #sizes(): PullSizes {
-    return { partTokens: this.#settings.partTokens, charsPerToken: this.#settings.tokens.charsPerToken };
+    return { partTokens: this.#settings.partTokens, charsPerToken: this.#leadRatio?.() ?? this.#settings.tokens.charsPerToken };
   }
 
   /**
@@ -2089,10 +2094,12 @@ export class Turn {
       }
     } else throw new Error("write_reply found neither the turn's writer nor a definition to make one from.");
     given.push(...attached.found.map((item) => item.name));
-    sent.push(...attached.sent);
+    // Each counted at the writer's own ratio, its runner made by now.
+    const writerRatio = this.#trace.ratioOf(ref.id) ?? this.#settings.tokens.charsPerToken;
+    sent.push(...sentOf(attached.found, attached.wanted, writerRatio));
     if (writer.briefGiven) {
       given.push(WRITER_BRIEF);
-      sent.push({ name: WRITER_BRIEF, tokens: tokensOf(call.brief, this.#settings.tokens.charsPerToken), from: "definition" });
+      sent.push({ name: WRITER_BRIEF, tokens: tokensOf(call.brief, writerRatio), from: "definition" });
     }
     const check = call.live ? await this.#releaseCheck(ref, "narrator-live") : undefined;
     const shown = call.live
@@ -2266,7 +2273,7 @@ export class Turn {
     const counted = (): number => ratioOn(terms, connection.label);
     const ratio = counted();
     const reachable = reachableName(tools, definition.outOfReach, (tool) => this.#registry?.hold([tool]).tools[0]);
-    const gate = this.#agentRuns().gate(ref, parent, { ratio: counted, reaches: (tool) => tools.some((one) => one.name === tool) || reachable(tool) });
+    const gate = this.#agentRuns().gate(ref, parent, ownOf(counted, tools, reachable, (tool) => this.#registry?.hold([tool]).tools[0]));
     // The prompt's messages by their places in it, for each request's parts.
     const promptAt = new Map<AgentMessage, number>();
     const givesPrompt = definition.given.some((item) => item.startsWith("prompt:*"));
@@ -2334,7 +2341,6 @@ export class Turn {
       runStart: rules.runStart,
       ...(this.#judges !== undefined ? { questions: this.#judges } : {}),
       gate,
-      ...countOf(this.#c.models, this.scope),
       ...this.#fallbackOf(definition),
       channel,
       ...this.#keeper(ref),
@@ -2358,9 +2364,9 @@ export class Turn {
    * is handed again, marked so. Laid out by the given part; each name nobody could give is a line of
    * the call's answer, as `delegate` says it.
    */
-  async #attached(ref: AgentRef, handed: Map<string, string>, call: WriteCall, ctx: ToolCtx): Promise<{ text: string; found: NamedText[]; sent: SentItem[]; reports: string[] }> {
+  async #attached(ref: AgentRef, handed: Map<string, string>, call: WriteCall, ctx: ToolCtx): Promise<{ text: string; found: NamedText[]; wanted: Wanted[]; reports: string[] }> {
     const guidance = this.#guidance;
-    if (call.attach.length === 0 || guidance === undefined) return { text: "", found: [], sent: [], reports: [] };
+    if (call.attach.length === 0 || guidance === undefined) return { text: "", found: [], wanted: [], reports: [] };
     const [layout, delegation] = await Promise.all([guidance.part(GIVEN_PART), guidance.part(DELEGATION_PART)]);
     const said = lines(delegation);
     const wanted: Wanted[] = call.attach.map((name) => ({ ref: name, from: "delegate" }));
@@ -2374,7 +2380,7 @@ export class Turn {
     // Without the given part, what is handed goes as it is, one after another.
     const text = fresh.length === 0 ? "" : (part?.render({ attachments: fresh.map(({ name, text: body, had }) => ({ name: marksOff(name), text: body, ...(had ? { changed: true } : {}) })) }).text ?? joined(found.map((item) => item.text)));
     const reports = given.missing.flatMap((name) => said?.line("missing", { ...fieldsOf(ref), ref: name }) ?? []);
-    return { text: joined([text]), found, sent: sentOf(found, wanted, this.#settings.tokens.charsPerToken), reports };
+    return { text: joined([text]), found, wanted, reports };
   }
 
   /** A part of the reply draft by the name it is attached by (`reply:<part>`), or the whole draft (`reply:*`), as it stands now; none where the draft holds no such part. */

@@ -104,8 +104,8 @@ export function chatRead(deps: BaseToolsDeps): OwnTool {
       const range = words("chat_range", { from: first.index, to: end.index, length, ...(asked.cut ? { most } : {}), ...(leftOut > 0 ? { left_out: leftOut } : {}) });
       // Asked a question, a reader reads the stretch whole and answers it; the line that says which stretch it was ends the answer.
       const question = questionOf(given);
-      if (question !== undefined) return readerAnswer(ctx, notices, "chat_read", question, [{ name: `chat:${first.index}-${end.index}`, text: kept(shown.map((message) => laid(words, notices, message, {}, deps.sizes))).join("\n\n") }], [range]);
-      return linesAnswer([range, ...shown.map((message) => laid(words, notices, message, pull, deps.sizes))], "\n\n");
+      if (question !== undefined) return readerAnswer(ctx, notices, "chat_read", question, [{ name: `chat:${first.index}-${end.index}`, text: kept(shown.map((message) => laid(words, notices, message, {}, deps.sizes(ctx.agent)))).join("\n\n") }], [range]);
+      return linesAnswer([range, ...shown.map((message) => laid(words, notices, message, pull, deps.sizes(ctx.agent)))], "\n\n");
     },
   };
 }

@@ -1,0 +1,214 @@
+// The rescue (release 3.2.2's means, section 2.3): where a request would not fit its model, or its
+// provider refused it as too long, the largest answers it holds are turned into their door's lines,
+// the largest first and of two of a size the newer, before anything is summarized; each comes back
+// whole by its name; a refusal again turns one more; with no window known, the most the refusal
+// names stands for it, else one goes at each refusal. Its line names where the whole already stands,
+// with the whole's size, and never writes over it; after a restart the request holds the same line.
+// The door and the rescue hold for every kind of agent: a job's, a fork, a standing session's piece.
+// Every text is invented.
+import { afterEach, expect, test } from "bun:test";
+import type { RunScope } from "../../src/contract";
+import { promptTokens } from "../../src/model/tokens";
+import type { Answer, Reply } from "../../src/testing/rig";
+import { all, answered, call, keptAt, lead, LEDGER, LEDGER_PATH, PLACE, REPLY, shelf, TOO_LONG, TOO_LONG_BARE } from "./door-support";
+import { CHAT, type RecordedRequest, request, type Stage, stage, USER, WatchedSink } from "./support";
+
+let open: Stage | undefined;
+afterEach(async () => {
+  await open?.close();
+  open = undefined;
+});
+
+/** The room a request has at the stage's window (64,000) less the shipped reserve (16,384). */
+const ROOM = 64_000 - 16_384;
+/** Half the ledger: some 3,900 tokens at the setting's ratio. */
+const HALF = LEDGER.slice(0, Math.floor(LEDGER.length / 2));
+
+async function chief(answers: Answer[], more: Record<string, string> = {}, tools: readonly string[] = ["file_read"], config?: string): Promise<Stage> {
+  return (open = await stage({ ...(config !== undefined ? { config } : {}), files: { ".agents/chief.md": lead(tools), [`${PLACE}ledger.md`]: LEDGER, [`${PLACE}half.md`]: HALF, ...more }, answers }));
+}
+
+/**
+ * A refusal whose count is such that the request fits once `spared` tokens of it go, and not
+ * before: the provider's count of the request scaled from the harness's own, which it makes at the
+ * setting's ratio on a connection that has reported nothing.
+ */
+function refusedAt(spared: number): (req: RecordedRequest) => Reply {
+  return (req) => {
+    const tokens = promptTokens(req.messages, 3.2);
+    return TOO_LONG(Math.ceil((ROOM * tokens) / (tokens - spared)));
+  };
+}
+
+test("the rescue's order: of two answers of different sizes where one suffices, the larger goes and the other stays whole; of two of one size, the newer goes", async () => {
+  // The ledger is some 7,800 tokens, half of it some 3,900: the request fits once 5,000 go, which the ledger's line spares and half's does not.
+  const sizes = await chief([call("file_read", { path: LEDGER_PATH, whole: true }, "r-1"), call("file_read", { path: "persistent-workspace/half.md", whole: true }, "r-2"), refusedAt(5_000), REPLY]);
+  expect((await sizes.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  const after = sizes.model.requests[3]!;
+  expect(answered(after.messages, "r-1")).toStartWith("[file_read answered ");
+  expect(answered(after.messages, "r-2")).toBe(HALF);
+  await sizes.close();
+
+  // Two of one size, read one after the other: the request fits once 2,500 go, which either line spares.
+  const same = await chief([call("file_read", { path: "persistent-workspace/half.md", whole: true }, "r-1"), call("file_read", { path: "persistent-workspace/half.md", whole: true }, "r-2"), refusedAt(2_500), REPLY]);
+  expect((await same.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  const again = same.model.requests[3]!;
+  expect(answered(again.messages, "r-1")).toBe(HALF);
+  expect(answered(again.messages, "r-2")).toStartWith("[file_read answered ");
+});
+
+test("back by name: after a rescue, window brings the answer back by its name, and the next request holds it whole again", async () => {
+  const s = await chief([call("file_read", { path: LEDGER_PATH, whole: true }, "r-1"), TOO_LONG(70_000), call("window", { bring_back: ["call:r-1"] }, "w-1"), REPLY], {}, ["file_read", "window"]);
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  const [, , rescued, back] = s.model.requests;
+  expect(answered(rescued!.messages, "r-1")).toStartWith("[file_read answered ");
+  expect(all(rescued!)).toContain("Each comes back whole by its name (window with bring_back).");
+  expect(answered(back!.messages, "r-1")).toBe(LEDGER);
+});
+
+test("refused again: a refusal that names no count turns one answer at a time, one more at each refusal (two tries after a refusal set), the newer of two of a size first", async () => {
+  const s = await chief([call("file_read", { path: LEDGER_PATH, whole: true }, "r-1"), call("file_read", { path: LEDGER_PATH, whole: true }, "r-2"), TOO_LONG_BARE, TOO_LONG_BARE, REPLY], {}, ["file_read"], "compaction:\n  overflowTries: 2\n");
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  const [, , , once, twice] = s.model.requests;
+  expect(answered(once!.messages, "r-2")).toStartWith("[file_read answered ");
+  expect(answered(once!.messages, "r-1")).toBe(LEDGER);
+  expect(answered(twice!.messages, "r-1")).toStartWith("[file_read answered ");
+  expect(s.trace.of("compacted")).toEqual([]);
+});
+
+test("a durable thread holds an answer laid whole under a large window; its window then smaller than that answer, the next message goes through with the answer as its line, with no refusal played", async () => {
+  const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [file_read]\n---\nFixture keeper: you answer the user about the harbor.\n";
+  const THREAD: RunScope = { user: USER, chat: CHAT, session: "talk-small" };
+  const s = (open = await stage({
+    durable: true,
+    files: { ".agents/keeper.md": KEEPER, [`${PLACE}ledger.md`]: LEDGER },
+    answers: [call("file_read", { path: LEDGER_PATH, whole: true }, "r-1"), { pieces: [{ text: "Twelve shelves." }] }, { pieces: [{ text: "Rope and tar on every shelf." }] }],
+  }));
+  const first = new WatchedSink();
+  await s.harness.talk!(THREAD, "keeper", "Fixture: read the ledger.", first);
+  expect(answered(s.model.requests[1]!.messages, "r-1")).toBe(LEDGER);
+
+  // Its room is now some 6,000 tokens: less than the ledger alone.
+  await Bun.write(`${s.dir}/files/config.yml`, "compaction:\n  reserveTokens: 58000\n");
+  const next = new WatchedSink();
+  await s.harness.talk!(THREAD, "keeper", "Fixture: what is on the shelves?", next);
+  expect(next.text).toBe("Rope and tar on every shelf.");
+  const again = s.model.requests[2]!;
+  expect(answered(again.messages, "r-1")).toStartWith("[file_read answered ");
+  expect(all(again)).not.toContain("Fixture ledger shelf 3, line 7");
+  expect(s.trace.of("compacted")).toEqual([]);
+});
+
+test("the rescue never writes over a whole: an answer cut to fit, then turned into its line, names the file that holds it whole and gives the whole's size, and that file still holds it whole", async () => {
+  // Some 235,000 characters: more than the request has room for, so the answer asked whole is cut where it would not fit; cut so, the request is still past its room, and the rescue turns it into its line before the next call.
+  const HUGE = Array.from({ length: 20 }, (_, n) => shelf(n + 1)).join("\n\n").repeat(5);
+  const s = (open = await stage({
+    files: { ".agents/chief.md": lead(["survey"]) },
+    tools: { survey: { tier: "external", reading: true, description: "Fixture survey of the harbor.", run: async () => ({ content: [{ type: "text", text: HUGE }] }) } },
+    answers: [call("survey", { whole: true }, "x-1"), REPLY],
+  }));
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  expect(s.trace.of("window").map((record) => record.event.action)).toEqual(["rescued"]);
+  const scope = request("t1").scope;
+  const path = `${(await s.host.files.places(scope)).turn}cache/results/x-1.md`;
+
+  const line = answered(s.model.requests[1]!.messages, "x-1");
+  expect(line).toStartWith(`[survey answered ${Math.ceil(HUGE.length / 3.2)} tokens (${HUGE.length} characters)`);
+  expect(keptAt(line)).toBe(path);
+  const whole = await s.host.files.read(scope, path);
+  expect(whole.status === "read" ? whole.text.startsWith(HUGE) : false).toBe(true);
+});
+
+test("a model that lists no window: a refusal as too long is answered by the rescue, the most it names standing for the window; where it names none, one answer goes at each refusal; the summary only after", async () => {
+  const named = (open = await stage({
+    contextWindow: null,
+    files: { ".agents/chief.md": lead(["file_read"]), [`${PLACE}ledger.md`]: LEDGER },
+    answers: [call("file_read", { path: LEDGER_PATH, whole: true }, "r-1"), TOO_LONG(70_000), REPLY],
+  }));
+  expect((await named.turn(request("t1", { lead: "chief" }))).outcome).toMatchObject({ status: "released" });
+  expect(answered(named.model.requests[2]!.messages, "r-1")).toStartWith("[file_read answered ");
+  expect(named.trace.of("compacted")).toEqual([]);
+  await named.close();
+
+  const bare = (open = await stage({
+    contextWindow: null,
+    files: { ".agents/chief.md": lead(["file_read"]), [`${PLACE}ledger.md`]: LEDGER },
+    answers: [call("file_read", { path: LEDGER_PATH, whole: true }, "r-1"), TOO_LONG_BARE, REPLY],
+  }));
+  expect((await bare.turn(request("t1", { lead: "chief" }))).outcome).toMatchObject({ status: "released" });
+  expect(answered(bare.model.requests[2]!.messages, "r-1")).toStartWith("[file_read answered ");
+  expect(bare.trace.of("compacted")).toEqual([]);
+});
+
+test("after a restart the request holds the rescued answer's line byte for byte, with its path and its outline", async () => {
+  const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [file_read]\n---\nFixture keeper: you answer the user about the harbor.\n";
+  const THREAD: RunScope = { user: USER, chat: CHAT, session: "talk-restart" };
+  const s = (open = await stage({
+    durable: true,
+    files: { ".agents/keeper.md": KEEPER, [`${PLACE}ledger.md`]: LEDGER },
+    answers: [call("file_read", { path: LEDGER_PATH, whole: true }, "r-1"), { pieces: [{ text: "Twelve shelves." }] }, TOO_LONG(70_000), { pieces: [{ text: "Rope and tar." }] }, { pieces: [{ text: "Still rope and tar." }] }],
+  }));
+  await s.harness.talk!(THREAD, "keeper", "Fixture: read the ledger.", new WatchedSink());
+  await s.harness.talk!(THREAD, "keeper", "Fixture: what is on the shelves?", new WatchedSink());
+  const line = answered(s.model.requests[3]!.messages, "r-1");
+  expect(line).toStartWith("[file_read answered ");
+
+  const again = await s.restart(true);
+  await again.talk!(THREAD, "keeper", "Fixture: and now?", new WatchedSink());
+  expect(answered(s.model.requests[4]!.messages, "r-1")).toBe(line);
+});
+
+const READER_LEAD = (name: string, extra = "") => `---\nname: ${name}\ndescription: Fixture ${name}.\nmodel: default\ntools: [file_read]\n${extra}---\nFixture ${name}: you read the harbor's ledger.\n`;
+/** A read past the door, the same asked whole, a refusal, then the agent's own words: what each kind of agent is played. */
+const READS: Answer[] = [call("file_read", { path: LEDGER_PATH }, "d-1"), call("file_read", { path: LEDGER_PATH, whole: true }, "d-2"), TOO_LONG(70_000), { pieces: [{ text: "Fixture: rope and tar." }] }];
+
+/** What the agent read and how it went on, by its requests: the first answer a line, the second whole, then the second a line after the refusal. */
+function doorAndRescue(requests: readonly RecordedRequest[]): void {
+  const [, read, refused, after] = requests;
+  expect(answered(read!.messages, "d-1")).toStartWith("[file_read answered ");
+  expect(answered(refused!.messages, "d-2")).toBe(LEDGER);
+  expect(answered(after!.messages, "d-2")).toStartWith("[file_read answered ");
+}
+
+test("a job's agent: its answer past the door is its line, and a refusal as too long turns its largest answer into its line", async () => {
+  const s = (open = await stage({ files: { ".agents/keeper.md": READER_LEAD("keeper"), [`${PLACE}ledger.md`]: LEDGER }, answers: READS }));
+  const job = await s.harness.jobs.start(request("t1").scope, { agent: "keeper", brief: "Fixture brief: read the ledger." });
+  if ("refused" in job) throw new Error(`The job was refused: ${job.refused}`);
+  await s.trace.seen(() => s.trace.of("job").some((record) => record.event.job.state === "done"));
+  doorAndRescue(s.model.requests);
+});
+
+test("a fork, on a seat and with none: its answer past the door is its line, and a refusal as too long turns its largest answer into its line", async () => {
+  for (const durable of [true, false]) {
+    const s = (open = await stage({
+      durable,
+      files: { ".agents/chief.md": lead(["file_read", "task"]), [`${PLACE}ledger.md`]: LEDGER },
+      answers: [call("task", { pieces: [{ brief: "Fixture: read the ledger.", fork: true, name: "again" }] }, "t-1"), ...READS, REPLY],
+    }));
+    expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+    doorAndRescue(s.model.requests.slice(1, 5).map((req, at) => ({ ...req, index: at })));
+    await s.close();
+    open = undefined;
+  }
+});
+
+test("a standing session's piece: its answer past the door is its line, and a refusal as too long turns its largest answer into its line", async () => {
+  // A turn's lead wakes the watch, which stands, and does not wait on it; each model call is the watch's or the lead's by its system prompt.
+  const watch: RecordedRequest[] = [];
+  let chief = 0;
+  const s = (open = await stage({
+    files: { ".agents/chief.md": lead(["say"]), ".agents/watch.md": READER_LEAD("watch", "standing: true\n"), [`${PLACE}ledger.md`]: LEDGER },
+    answers: Array(8).fill((req: RecordedRequest) => {
+      const system = req.messages.filter((message) => message.role === "system").map((message) => JSON.stringify(message)).join("\n");
+      if (system.includes("Fixture watch:")) {
+        watch.push(req);
+        return READS[watch.length - 1] as Reply;
+      }
+      chief += 1;
+      return chief === 1 ? call("say", { to: "@watch", text: "Fixture words: read the ledger." }, "s-1") : REPLY;
+    }),
+  }));
+  await s.turn(request("t1", { lead: "chief" }));
+  await s.trace.seen(() => s.trace.of("agent_ended").some((record) => record.agent?.key === "watch"));
+  doorAndRescue(watch);
+});

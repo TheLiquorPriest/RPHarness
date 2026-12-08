@@ -5,8 +5,10 @@
 import type { FileText, FilesPort, FindStopped, GuidanceKind, Layer, LayerLevel, Scope, UserScope } from "../contract/index";
 import type { Problem } from "./api";
 import { CONFIG_KEYS, CONFIG_SECTION } from "./api";
+import { isShared } from "./folder";
 import type { At } from "./header";
 import { blockOf, fieldLine, isMapping, nameList, normalized, parseYaml, problemAt, valuesOf, WrittenItems } from "./header";
+import { type Moves, movesOf, NO_MOVES } from "./moved";
 
 /** What a listing looks for: instruction files at each level's root, or the files of one kind of guidance (`examples`: the rules under `<rules>/examples/`; `manifests`: the owner's tools' manifests, `<tools>/<name>.json`, and `mcp.json`, read at the shipped and global levels only). */
 export type Listing = "instructions" | "agents" | "rules" | "examples" | "skills" | "prompts" | "tools" | "manifests" | "workflows";
@@ -56,10 +58,16 @@ export interface Config {
   pins: Pin[];
 }
 
-/** A listing's files: the owner's, which are guidance, and those that are not (agents' notes, generated files), each by name, each name's files farthest first. */
+/**
+ * A listing's files: the owner's, which are guidance, and those that are not (agents' notes, generated
+ * files), each by name, each name's files farthest first. The agents' listing goes two deep: beside
+ * its whole files, `folders` holds each folder's files (`<folder>/<file>`, an agent's own folder and a
+ * folder for many agents), the owner's alone, farthest first.
+ */
 interface Listed {
   yours: Map<string, FileRef[]>;
   others: Map<string, FileRef[]>;
+  folders: Map<string, Map<string, FileRef[]>>;
 }
 
 const KINDS: readonly GuidanceKind[] = ["agents", "skills", "rules", "hooks", "prompts", "tools", "workflows"];
@@ -102,6 +110,13 @@ export function writtenKey(entry: string, layers: readonly Layer[]): string {
     if (kind !== undefined) return `${kind}/${s.slice(slash + 1)}`;
   }
   return s;
+}
+
+/** An item's key with a definition's or a skill's name that moved read as the new one (`agents/<old>` as `agents/<new>`). */
+export function movedKey(key: string, moves: Moves): string {
+  if (key.startsWith("agents/")) return `agents/${moves.definition(key.slice("agents/".length))}`;
+  if (key.startsWith("skills/")) return `skills/${moves.skill(key.slice("skills/".length))}`;
+  return key;
 }
 
 /** Where a listing looks at one level, as a path in the agents' view; undefined when the level holds no such folder. */
@@ -149,6 +164,7 @@ export class Tree {
   /** What went wrong reading: a refusal, or a port that failed. */
   readonly problems: Problem[] = [];
   #layers: Promise<Layer[]> | undefined;
+  #moves: Promise<Moves> | undefined;
   readonly #listed = new Map<Listing, Promise<Listed>>();
   readonly #reads = new Map<string, Promise<FileText | undefined>>();
   #config: Promise<Config> | undefined;
@@ -163,9 +179,20 @@ export class Tree {
     return this.#layers;
   }
 
+  /** The names that moved and what was added, as the host gives them (`FilesPort.moved`); without it, none. */
+  moves(): Promise<Moves> {
+    this.#moves ??= this.files.moved === undefined ? Promise.resolve(NO_MOVES) : this.files.moved(this.scope).then(movesOf);
+    return this.#moves;
+  }
+
   /** The files of a listing, by name, each name's files farthest first. */
   async found(listing: Listing): Promise<Map<string, FileRef[]>> {
     return (await this.#listing(listing)).yours;
+  }
+
+  /** Each folder of the agents' folders (an agent's own, one for many agents), its files by their names, each name's farthest first. */
+  async folders(): Promise<Map<string, Map<string, FileRef[]>>> {
+    return (await this.#listing("agents")).folders;
   }
 
   /** The files a listing finds that are not the owner's (agents' notes, generated files), by name: never guidance, though a name the user wrote may find only them. */
@@ -183,16 +210,18 @@ export class Tree {
   }
 
   async #list(listing: Listing): Promise<Listed> {
-    const layers = await this.layers();
+    const [layers, moves] = await Promise.all([this.layers(), this.moves()]);
+    // A definition's or a skill's file kept under a name that moved is the new one's; at one level, one kept under the new name is the nearer.
+    const renamed = (name: string): string => (listing === "agents" ? moves.definition(name) : listing === "skills" ? moves.skill(name) : name);
     const perLevel = await Promise.all(
-      layers.map(async (layer): Promise<{ ref: FileRef; yours: boolean }[]> => {
+      layers.map(async (layer): Promise<{ ref: FileRef; yours: boolean; folder?: string; moved: boolean }[]> => {
         const path = base(layer, listing);
         if (path === undefined) return [];
         let found;
         try {
           // Every file in the folder (§5.2 "everything loaded", R-183): a find that names no limit stops
           // at the host's own cap, which is for an agent's search, not for loading the owner's guidance.
-          found = await this.files.find(this.scope, { by: "list", path, depth: listing === "skills" || WORDED.includes(listing) ? 2 : 1, limit: Number.POSITIVE_INFINITY });
+          found = await this.files.find(this.scope, { by: "list", path, depth: listing === "skills" || listing === "agents" || WORDED.includes(listing) ? 2 : 1, limit: Number.POSITIVE_INFINITY });
         } catch (error) {
           this.problems.push({ path, level: layer.level, message: `The folder could not be listed: ${error instanceof Error ? error.message : String(error)}` });
           return [];
@@ -206,17 +235,35 @@ export class Tree {
         const prefix = path === "" || path.endsWith("/") ? path : `${path}/`;
         const refs = found.hits.flatMap((hit) => {
           if (hit.type !== "file" || !hit.path.startsWith(prefix)) return [];
-          const name = nameOf(listing, hit.path.slice(prefix.length));
-          return name === undefined ? [] : [{ ref: { name, path: hit.path, level: layer.level }, yours: hit.kind === "yours" }];
+          const rest = hit.path.slice(prefix.length);
+          // An agents' folder's own files, two deep: an agent's own folder (`<name>/<file>`), or one for many agents.
+          const nested = listing === "agents" ? /^([^/]+)\/([^/]+)$/.exec(rest) : null;
+          if (nested !== null) {
+            const folder = nested[1] ?? "";
+            const name = isShared(folder) ? folder : renamed(folder);
+            return hit.kind === "yours" ? [{ ref: { name: nested[2] ?? "", path: hit.path, level: layer.level }, yours: true, folder: name, moved: name !== folder }] : [];
+          }
+          const written = nameOf(listing, rest);
+          if (written === undefined) return [];
+          const name = renamed(written);
+          return [{ ref: { name, path: hit.path, level: layer.level }, yours: hit.kind === "yours", moved: name !== written }];
         });
+        // At one level, what is kept under a name that moved comes first, so the file of the new name is the nearer.
+        refs.sort((a, b) => Number(b.moved) - Number(a.moved));
         if (listing !== "manifests" || MANIFEST_LEVELS.includes(layer.level)) return refs;
         for (const { ref } of refs) this.problems.push({ path: ref.path, level: ref.level, message: "A tool that runs a command or calls out (a `.json` manifest, or `mcp.json`) is read at the shipped and global levels only, so this file is not read. A tool's description (`.md`) is read here." });
         return [];
       }),
     );
-    const listed: Listed = { yours: new Map(), others: new Map() };
+    const listed: Listed = { yours: new Map(), others: new Map(), folders: new Map() };
     for (const refs of perLevel) {
-      for (const { ref, yours } of refs) {
+      for (const { ref, yours, folder } of refs) {
+        if (folder !== undefined) {
+          const files = listed.folders.get(folder) ?? new Map<string, FileRef[]>();
+          listed.folders.set(folder, files);
+          files.set(ref.name, [...(files.get(ref.name) ?? []), ref]);
+          continue;
+        }
         const byName = yours ? listed.yours : listed.others;
         byName.set(ref.name, [...(byName.get(ref.name) ?? []), ref]);
       }
@@ -253,7 +300,8 @@ export class Tree {
   }
 
   async #readConfig(): Promise<Config> {
-    const layers = await this.layers();
+    // An agent a list or a pin names by a name that moved is the new one.
+    const [layers, moves] = await Promise.all([this.layers(), this.moves()]);
     const config: Config = { off: new Set(), layered: new Set(), added: new Map(), instructions: [], pins: [] };
     const files = await Promise.all(layers.map((layer) => (layer.config === undefined ? undefined : this.read(`${layer.mount}${layer.config}`))));
     for (const file of files) {
@@ -285,7 +333,7 @@ export class Tree {
       for (const off of written.length > 1 ? written : [stack[CONFIG_KEYS.off]]) {
         const offNames = nameList(off);
         if (offNames === undefined) this.problems.push(problemAt(at, fieldAt(CONFIG_KEYS.off), "`stack.off` is a list of the files switched off: `stack: { off: [rules/perceptions-owed, WORLD] }`."));
-        else for (const name of offNames) config.off.add(writtenKey(name, layers));
+        else for (const name of offNames) config.off.add(movedKey(writtenKey(name, layers), moves));
       }
 
       const layered = nameList(stack[CONFIG_KEYS.layered]);
@@ -302,7 +350,7 @@ export class Tree {
             const agentLine = written.find(agent, true) ?? line;
             const entries = nameList(value);
             if (entries === undefined) this.problems.push(problemAt(at, agentLine, `\`stack.instructions\` gives \`${agent}\` something other than a list of files: \`${agent}: [STYLE, house/canon.md]\`.`));
-            else config.instructions.push(listOf(entries, agentLine, agent));
+            else config.instructions.push(listOf(entries, agentLine, moves.definition(agent)));
           }
         } else {
           const entries = nameList(instructions);
@@ -328,7 +376,7 @@ export class Tree {
             const file = isMapping(pin) && typeof pin.file === "string" ? pin.file.trim() : "";
             const agent = isMapping(pin) && typeof pin.agent === "string" ? pin.agent.trim() : "";
             if (file === "" || agent === "") this.problems.push(problemAt(at, pinLine, `Pin ${i + 1} of \`stack.pins\` needs a \`file\` and an \`agent\`, as in \`{ file: persistent-workspace/plan.md, agent: keeper }\`, so it is left out.`));
-            else config.pins.push({ file, agent, at, ...(pinLine !== undefined ? { line: pinLine } : {}) });
+            else config.pins.push({ file, agent: moves.definition(agent), at, ...(pinLine !== undefined ? { line: pinLine } : {}) });
           }
         }
       }

@@ -4,6 +4,7 @@
 // The harness gives these (`ToolReach`); tool search only works out where each tool stands for the
 // agent that asks.
 import type { AgentRef, JsonValue, Switchable, SwitchesPort, SwitchState, ToolCtx } from "../../contract";
+import type { ToolStates } from "../../files/api";
 import type { LoopTool, LoopToolResult } from "../../loop/types";
 
 /** The two tools tool search is made of. Neither is ever found by a search or carried by `tool_use`. */
@@ -29,6 +30,29 @@ export interface AgentReach {
   fixed: readonly string[];
   /** Families its definition keeps out of its reach. A tool of one that its fixed list names is still held. */
   outOfReach: readonly string[];
+  /** Where each tool stands where its definition says more than `outOfReach` can (`tools.yml`: a tool of its own off or within reach, a family within reach, `"*"`); in its place where given. */
+  states?: ToolStates;
+}
+
+/**
+ * Where a tool stands by a definition's states (`4.01-definitions.md`, section 2.1): section by
+ * section, the more particular first, its own entry, else its family's, else `"*"`; nothing set,
+ * within reach.
+ */
+export function toolState(states: ToolStates, tool: { name: string; family: string }): "held" | "reach" | "off" {
+  for (const section of states.sections) {
+    const own = Object.hasOwn(section.tools, tool.name) ? section.tools[tool.name] : undefined;
+    if (own !== undefined) return own;
+    const family = Object.hasOwn(section.families, tool.family) ? section.families[tool.family] : Object.hasOwn(section.families, "*") ? section.families["*"] : undefined;
+    if (family !== undefined) return family === "out" ? "off" : "reach";
+    if (section.every !== undefined) return section.every;
+  }
+  return "reach";
+}
+
+/** Whether a tool not in an agent's list is out of its reach: by its definition's states where it has them, else by the families it keeps out. */
+function unreached(tool: { name: string; family: string }, outOfReach: ReadonlySet<string>, states: ToolStates | undefined): boolean {
+  return states !== undefined ? toolState(states, tool) === "off" : outOfReach.has(tool.family);
 }
 
 /** What tool search needs of the harness: the registry's view for an agent, and the gate. */
@@ -46,18 +70,18 @@ export interface ToolReach {
 /**
  * Whether a name an agent called, which is not in its own list, is within its reach through
  * `tool_use`: it holds both `tool_search` and `tool_use`, a tool answers to the name (`find`, the
- * registry), and that tool's family is not one its definition keeps out of its reach. A tool that runs
- * a command or calls out is not counted (whether the host's switches have it on is asked at its call,
- * and its call by name is answered as before).
+ * registry), and that tool is not out of its reach (its family kept out, or by its definition's
+ * states set off). A tool that runs a command or calls out is not counted (whether the host's
+ * switches have it on is asked at its call, and its call by name is answered as before).
  */
-export function reachableName(held: readonly { name: string }[], outOfReach: readonly string[], find: (name: string) => { family: string; switchable?: Switchable } | undefined): (name: string) => boolean {
+export function reachableName(held: readonly { name: string }[], outOfReach: readonly string[], find: (name: string) => { name: string; family: string; switchable?: Switchable } | undefined, states?: ToolStates): (name: string) => boolean {
   const names = new Set(held.map((tool) => tool.name));
   if (!names.has(TOOL_SEARCH) || !names.has(TOOL_USE)) return () => false;
   const out = new Set(outOfReach);
   return (name) => {
     if (name === TOOL_SEARCH || name === TOOL_USE || names.has(name)) return false;
     const tool = find(name);
-    return tool !== undefined && tool.switchable === undefined && !out.has(tool.family);
+    return tool !== undefined && tool.switchable === undefined && !unreached(tool, out, states);
   };
 }
 
@@ -69,6 +93,7 @@ export class Reach {
   readonly #byName: ReadonlyMap<string, ReachableTool>;
   readonly #fixed: ReadonlySet<string>;
   readonly #outOfReach: ReadonlySet<string>;
+  readonly #states: ToolStates | undefined;
   readonly #switches: SwitchesPort | undefined;
   /** The user whose agent's reach this is: the switches are his. */
   readonly #user: string;
@@ -78,6 +103,7 @@ export class Reach {
     this.#byName = new Map(reach.tools.map((tool) => [tool.name, tool]));
     this.#fixed = new Set(reach.fixed);
     this.#outOfReach = new Set(reach.outOfReach);
+    this.#states = reach.states;
     this.#switches = switches;
     this.#user = user;
   }
@@ -90,7 +116,7 @@ export class Reach {
   async standing(tool: ReachableTool | undefined): Promise<Standing> {
     if (tool === undefined || tool.name === TOOL_SEARCH || tool.name === TOOL_USE) return { at: "unreached" };
     const fixed = this.#fixed.has(tool.name);
-    if (!fixed && this.#outOfReach.has(tool.family)) return { at: "unreached" };
+    if (!fixed && unreached(tool, this.#outOfReach, this.#states)) return { at: "unreached" };
     if (tool.switchable !== undefined) {
       const state = await this.#state(tool.switchable);
       if (state === "waiting") return { at: "waiting", tool, thing: tool.switchable };

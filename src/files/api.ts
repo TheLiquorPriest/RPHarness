@@ -18,7 +18,7 @@
 // The files, by kind (each kind's folder at each level is the host's, `Layer.folders`):
 // - Instruction files: plain markdown at a level's root, named by a definition's `reads`
 //   (`TURN` is `TURN.md`). No header. Never filled in.
-// - Agent definitions, `<agents>/<name>.md`: a header (DEFINITION_FIELDS) and a body, a template that may name BODY_FIELDS.
+// - Agent definitions, `<agents>/<name>/`: a folder of six YAML files and the parts of its prompt (`folder.ts`), beside the folders for many agents; or `<agents>/<name>.md`, a header (DEFINITION_FIELDS) and a body, a template that may name BODY_FIELDS.
 // - Skills, `<skills>/<name>/SKILL.md`: a header and a body (SKILL_FIELDS); its `brief:`, where it has one, stands for it before an agent it is in brief for.
 // - Rules, `<rules>/<name>.md`: a header and a body (RULE_FIELDS). Under `<rules>/examples/` a rule is
 //   listed and never in force.
@@ -65,8 +65,15 @@
 // fields (a fact is such an object: `{{stage.unperceived}}` is its count and
 // `{{stage.unperceived.names}}` the names it counts). A name is looked for in the innermost block's
 // item first, then outwards; a prompt part's own header fields are the outermost.
+//
+// Agent definitions as folders (`4.01-definitions.md`, sections 2 to 3.3): `<agents>/<name>/` at each
+// level, beside `_all/`, `_tier.<tier>/` and `_lane.<lane>/`, six YAML files and the parts of the prompt
+// (`folder.ts`), each key found by the one order (`order.ts`); a whole file of the agent's name read in
+// the place of every folder of ours (section 8.2). Names that moved are read as the new ones (`moved.ts`).
 
-import type { AgentRef, BodyFields, DefinitionView, Effort, FactDef, FactsPort, FactValue, FileProblem, FilesPort, JsonObject, JsonValue, Layer, LayerLevel, RuleView, RunScope, Scope, SkillMode, StackLeft, StackPart, SwitchesPort, ToolResult, ToolsAs, UserScope, WorkflowPhase } from "../contract/index";
+import type { AgentRef, BodyFields, DefinitionKeySource, DefinitionView, Effort, FactDef, FactsPort, FactValue, FileProblem, FilesPort, JsonObject, JsonValue, Layer, LayerLevel, RuleView, RunScope, Scope, SkillMode, StackLeft, StackPart, SwitchesPort, ToolResult, ToolsAs, UserScope, WorkflowPhase } from "../contract/index";
+import type { FolderFileKind, Way } from "./folder";
+import type { Moves } from "./moved";
 import type { Fired, RunEndRules, StreamRules } from "../loop/rules";
 import type { HookEntry } from "../external/hooks";
 import type { McpRead } from "./mcp";
@@ -153,6 +160,78 @@ export const DEFINITION_FIELDS = Object.freeze(["name", "description", "model", 
 /** The fields a definition's body may name, each a field of the contract's `BodyFields`. Anything else it names is reported. */
 export const BODY_FIELDS = ["agent", "definition", "plays"] as const satisfies readonly (keyof BodyFields)[];
 
+/**
+ * One run of an agent, as its definition is resolved for it (`4.01-definitions.md`, section 4): how it
+ * is run, the more particular way first (a job whose first agent is a piece of a standing session is
+ * `["session", "job"]`), what it is for, whether it plays the user's own character, and its session's
+ * key. Every part absent: the general run, which reads the files' general keys alone.
+ */
+export interface RunAs {
+  ways?: readonly Way[];
+  purpose?: string;
+  playsUser?: true;
+  session?: string;
+}
+
+/**
+ * A key's value for one run, by the one order (section 3.1): its value, `~` as null where `~` is a
+ * value of none for the key; where it is set; and whether that is ours (the shipped level, or a whole
+ * file read in its place), under which the profile in force stands (section 3.2).
+ */
+export interface Settled {
+  value: JsonValue;
+  source: DefinitionKeySource;
+  ours: boolean;
+}
+
+/** An entry of a mapping for one run (a tool, a skill, a name `given` lists): its name as the mapping writes it (`"*"`, a pattern), its state, where it is set, and whether that is ours. */
+export interface SettledEntry {
+  name: string;
+  state: string;
+  source: DefinitionKeySource;
+  ours: boolean;
+}
+
+/**
+ * A definition's keys for one run of its agent, by the one order (section 3.1): each key of its six
+ * files by its path in its file (`effort`, `limits.calls`, `sizes.tellTokens`, a section's `profile`
+ * read as `profile` in a run the section is for), an entry of a mapping by its closest match, and a
+ * mapping's entries in the order they are laid. What no reader of a definition reads yet is read
+ * here: `hearsAtWork`, `sizes`, the rights but whom it may speak to and start, a tool's own settings,
+ * and what an agent runs on beyond what a header could say (the model, sampling, `cacheRetention`,
+ * `jobs`, a section's profile).
+ */
+export interface DefinitionKeys {
+  key(file: FolderFileKind, path: string): Settled | undefined;
+  /** How one of `names` stands in a mapping: the entry's own name, a tool's `family` where one is given, the pattern of `speak` or `start` that matches with the longest part that is not `*`, then `"*"`. */
+  entry(file: FolderFileKind, mapping: string, names: readonly string[], family?: string): SettledEntry | undefined;
+  /** A mapping's entries in the order they are laid (section 2.1), each as it stands; none for `"*"`. */
+  entries(file: FolderFileKind, mapping: string): readonly SettledEntry[];
+  /** A tool's own settings for its agents (`tools.yml`'s `settings`), by their names. */
+  own(tool: string): ReadonlyMap<string, Settled>;
+}
+
+/** One part of an agent's prompt (section 3.3), each its own entry of the stack: a whole file's body, or a part of its folder. */
+export interface DefinitionPart {
+  /** Its name in the stack: `agents/<name>` for a whole file's body, `agents/<name>/<part>` for a part of its folder. */
+  part: string;
+  template: Template;
+  source: Source;
+  /** A part laid from every level that has it (the user's own `<name>.md`), told apart from another level's by its level. */
+  layered?: true;
+}
+
+/**
+ * Where each tool stands for an agent beyond its fixed list, where `tools` and `outOfReach` cannot
+ * say it (a tool of its own set to `reach` or `off`, a family within reach, `"*"`, what a host added):
+ * for each section of its run, the more particular first, each tool named and each family named with
+ * its state, and what `"*"` gives the rest. A tool's own entry decides it, else its family's, else
+ * `"*"`, section by section; nothing set, it is within reach.
+ */
+export interface ToolStates {
+  sections: { tools: Record<string, "held" | "reach" | "off">; families: Record<string, "reach" | "out">; every?: "reach" | "off" }[];
+}
+
 /** An agent's own limits from its definition (§10.11). Each absent is no limit of the definition's. */
 export interface DefinitionLimits {
   calls?: number;
@@ -176,7 +255,14 @@ export interface DefinitionLimits {
   messages?: number;
 }
 
-/** An agent definition (§5.4): the nearest file of its name. */
+/**
+ * An agent definition (§5.4), as one run of its agent reads it (`RunAs`; the general run where none is
+ * named): a folder of its own, its keys by the one order (`4.01-definitions.md`, section 3.1), each
+ * key filling the field a header's would (section 2's table: `connection` the header's `model`,
+ * `toolsAs` its `tools_as`, the held tools its `tools`, the families out its `out_of_reach`, each
+ * purpose's `given` its `purposes`); or the nearest file of its name, whole, read in the place of every
+ * folder of ours with the user's keys over it where section 8.2 says.
+ */
 export interface AgentDefinition {
   /** Its file's name, without `.md`: what `AgentRef.definition` names. */
   name: string;
@@ -230,10 +316,21 @@ export interface AgentDefinition {
    * session of the chat, and every window it is a member of.
    */
   speaks?: string[];
-  /** Its body: the agent's instructions, a template a sub-agent's run fills with `BODY_FIELDS` (`You are {{plays}}.`). */
+  /** Its body: the agent's instructions, a template a sub-agent's run fills with `BODY_FIELDS` (`You are {{plays}}.`). For a folder, its parts in order, each rendered alone. */
   instructions: Template;
+  /** For a folder, its own `agent.yml` at the nearest level that has one, else its nearest part. */
   source: Source;
   replaces: Replaced[];
+  /** Read from a folder of its own, or from one file of its name. */
+  form: "folder" | "file";
+  /** Its prompt's parts in the order its agents get them, each its own entry of the stack. */
+  parts: DefinitionPart[];
+  /** Where each key in force for its run is set, and each key of the user's a whole file keeps from standing. */
+  sources: DefinitionKeySource[];
+  /** Its keys for its run, with where each is set: what no reader above reads yet is read here. */
+  keys: DefinitionKeys;
+  /** Where each tool stands beyond `tools` and `outOfReach`, where those two cannot say it; absent where they say it all. */
+  toolStates?: ToolStates;
 }
 
 // ---------------------------------------------------------------- skills
@@ -633,8 +730,12 @@ export interface Guidance {
   /** Every problem found in every file of the tree, and in what its configs name. Loads everything. */
   problems(): Promise<Problem[]>;
 
-  /** The definition in force of that name; undefined when there is none, it is off, or it is broken (see `problems`). */
-  definition(name: string): Promise<AgentDefinition | undefined>;
+  /** The definition in force of that name (a name that moved, as its new one), as `run` reads it (the general run where none is given); undefined when there is none, it is off, or it is broken (see `problems`). */
+  definition(name: string, run?: RunAs): Promise<AgentDefinition | undefined>;
+  /** The names that moved and what was added, as the host's file port gives them (`FilesPort.moved`). */
+  moved(): Promise<Moves>;
+  /** Each tool and family of tools a `tools.yml` names, at its file and line: what the harness checks against the tools a run is given. */
+  toolsNamed(): Promise<{ name: string; what: "tool" | "family"; mapping: string; path: string; level: LayerLevel; line?: number }[]>;
   /**
    * The files pinned for an agent (`stack.pins`, both levels', the farther's first), as a run's start
    * hands them: each with what keeps it from being handed now, if anything does (not there, refused,

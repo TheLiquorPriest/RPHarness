@@ -56,8 +56,8 @@ export interface StandingDeps {
   log: Log;
   /** The records of the sessions, each on its own seat; none where the host gives no `durable` port, and then no call reaches a standing session. */
   records?: SessionRecords;
-  /** The guidance for a scope: whether a definition stands, and `.prompts/inbox.md`. */
-  guidance(scope: Scope): Pick<Guidance, "definition" | "part">;
+  /** The guidance for a scope: whether a definition stands, `.prompts/inbox.md`, and the names that moved, where it gives them. */
+  guidance(scope: Scope): Pick<Guidance, "definition" | "part"> & Partial<Pick<Guidance, "moved">>;
   /**
    * The chat at its head: the session of its newest scene, and its newest turn on its line (none
    * where it has played none). The owner's words between turns are recorded under that turn
@@ -276,11 +276,23 @@ export class Standing implements StandingApi {
     return this.#resolved(scope, definition, plays);
   }
 
-  async #resolved(scope: Scope, definition: string, plays: string | undefined): Promise<Resolved> {
-    if (this.#d.records === undefined) return undefined;
-    const found = await this.#d.guidance(scope).definition(definition);
+  async #resolved(scope: Scope, asked: string, plays: string | undefined): Promise<Resolved> {
+    const records = this.#d.records;
+    if (records === undefined) return undefined;
+    const guidance = this.#d.guidance(scope);
+    const found = await guidance.definition(asked);
     if (found?.standing !== true) return undefined;
-    if (plays === undefined) return { key: definition };
+    // A definition named by a name that moved is the new one; a session kept under its old name goes on there, reached by the new.
+    const moves = await guidance.moved?.();
+    const definition = moves?.definition(asked) ?? asked;
+    const kept = async (key: SessionKey): Promise<SessionKey> => {
+      for (const old of moves?.formerly(definition) ?? []) {
+        const was = `${old}${key.slice(definition.length)}`;
+        if (!(await records.exists(scope, key)) && (await records.exists(scope, was))) return was;
+      }
+      return key;
+    };
+    if (plays === undefined) return { key: await kept(definition) };
     const names = this.#d.names;
     if (names?.played === undefined) return undefined;
     const named = await names.played(scope, plays, definition);
@@ -288,7 +300,7 @@ export class Standing implements StandingApi {
       const near = await names.near?.(scope, definition, plays);
       return { nobody: true, ...(near !== undefined && near.length > 0 ? { near } : {}) };
     }
-    const key = `${definition}:${named.id}`;
+    const key = await kept(`${definition}:${named.id}`);
     this.#chat(scope.user, scope.chat).named.set(key, named);
     return { key, plays: named };
   }

@@ -6,8 +6,9 @@
 // that tool as its own file describes it (`worded`); an agent holds a tool without the arguments the
 // file of it that it reads leaves out (`leaves_out:`), and what such a file names that cannot be left
 // out is a problem of the file (`leavingOutProblems`).
-import type { HostTool, JsonObject, JsonSchema, Switchable, ToolTier } from "../contract";
+import type { HostTool, JsonObject, JsonSchema, LayerLevel, Switchable, ToolTier } from "../contract";
 import type { Guidance, Problem, PromptPart } from "../files/api";
+import { namesNothing } from "../files/folder";
 import { problemAt } from "../files/header";
 import type { LoopTool, LoopToolResult } from "../loop/types";
 import { leftOutOf, type OwnTool, toolTextOf, withoutLeftOut } from "./kit";
@@ -149,4 +150,15 @@ export function leavingOutProblems(files: readonly { tool: string; part: PromptP
       return [problemAt(at, part.leavesOut?.line, has ? `\`leaves_out:\` names ${argument}, which ${name} must be given, so an agent that reads this file is handed it all the same.` : `\`leaves_out:\` names ${argument}, and ${name} takes no argument of that name, so it leaves nothing out there.`)];
     });
   });
+}
+
+/**
+ * Each tool and family of tools an agent's `tools.yml` names that no tool a run is given is, or
+ * belongs to (`Guidance.toolsNamed`): the key names nothing, and is left out (`4.01-definitions.md`,
+ * section 7), as a tool nobody registered is.
+ */
+export function namedToolsProblems(named: readonly { name: string; what: "tool" | "family"; mapping: string; path: string; level: LayerLevel; line?: number }[], tools: readonly Pick<HeldTool, "name" | "family">[]): Problem[] {
+  const names = new Set(tools.map((tool) => tool.name));
+  const families = new Set(tools.map((tool) => tool.family));
+  return named.flatMap((one) => ((one.what === "tool" ? names : families).has(one.name) ? [] : [problemAt({ path: one.path, level: one.level }, one.line, namesNothing(one.mapping, one.name, one.what === "tool" ? "tool" : "family of tools"))]));
 }

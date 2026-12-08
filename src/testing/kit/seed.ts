@@ -97,6 +97,12 @@ export const KIT_SEED: KitSeed = {
     // How skills stand before an agent (`definitions.skills`): a skill, a definition whose header gives it a mode, and a rule that names it.
     { level: "global", path: ".skills/kit-tides/SKILL.md", text: "---\nname: kit-tides\ndescription: How the tides of Vell are reckoned.\n---\nHigh water comes twice a day.\n" },
     { level: "global", path: ".agents/kit-keeper.md", text: '---\nname: kit-keeper\ndescription: Keeps the lighthouse log.\nskills: { "*": off, kit-tides: when }\n---\nThe kit keeper.\n' },
+    // A definition kept as a folder (`<agents>/<name>/`), as a whole file is kept: its keys and its parts at the shipped level, and a key of the user's at the global level over one of them.
+    { level: "shipped", path: ".agents/kit-pilot/agent.yml", text: 'description: "Brings the boats of Vell in past the rocks."\ntier: "staff"\n' },
+    { level: "shipped", path: ".agents/kit-pilot/config.yml", text: 'effort: "high"\n' },
+    { level: "shipped", path: ".agents/kit-pilot/identity.md", text: "The kit pilot knows every rock of the harbor.\n" },
+    { level: "shipped", path: ".agents/kit-pilot/system-prompt.md", text: "Bring each boat in on the rising tide.\n" },
+    { level: "global", path: ".agents/kit-pilot/config.yml", text: 'effort: "low"\n' },
     { level: "global", path: ".rules/kit-tides-start.md", text: "---\ndescription: The tides before each of the keeper's runs.\nagents: [kit-keeper]\nat: run-start\nskills: [kit-tides]\n---\n" },
     // A workflow at a level whose layer gives the folder: what its header says, a host's own field among it, and its body.
     { level: "global", path: ".workflows/kit-night-watch.md", text: "---\nwhen: the lamp is kept through a night of weather\nphases:\n  trim: Trim the wick and fill the oil.\n  watch: { line: Watch the harbor until dawn., skills: [kit-tides] }\nsituations: [kit-storm]\nmodes: [quiet]\n---\nKeep the lamp lit until the sun is up.\n" },

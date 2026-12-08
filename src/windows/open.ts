@@ -14,7 +14,8 @@
 // a job) each see what the other wrote; a window's changes in this run go one after another. What
 // an agent's role in a window is (`role`) is answered at once, from the windows as this run last read
 // them: every window of the turn, the scene and the chat is read when the run opens them.
-import type { AgentRef, JsonObject, SharedWindowView, TraceEvent } from "../contract/index";
+import type { AgentRef, JsonObject, Moved, SharedWindowView, TraceEvent } from "../contract/index";
+import { type Moves, movesOf, NO_MOVES } from "../files/moved";
 import { type DraftRecord, isPartName, mend, type PartEdit, ReplyDraft } from "../reply/draft";
 import type { MemberRole, OpenWindowsDeps, ReplyWindow, SharedWindows, WindowAnswer, WindowChange, WindowLife, WindowMember, WindowRefusal } from "./api";
 import { changesSince, editOf, hearers, insideOf, isWindowName, laidOut, load, memberOf, newest, partText, type Raw, RECORD, type RecordLine, REPLY, roleIn, SAID, type SaidEntry, standing, VERSIONS, type VersionLine, viewOf, whoOf } from "./kept";
@@ -393,12 +394,81 @@ class Opened implements SharedWindows {
 }
 
 /**
+ * The shared windows of a run with each window a call names by a name that moved read as the new one,
+ * where the host's table moves that name to a name (`FilesPort.moved`, `4.01-definitions.md` section 7);
+ * an entry that moves a name or a pattern to a pattern is read in patterns alone, never in a call.
+ */
+class Moving implements SharedWindows {
+  readonly #inner: SharedWindows;
+  #moves: Moves = NO_MOVES;
+  readonly #ready: Promise<void>;
+
+  constructor(inner: SharedWindows, moved: Promise<Moved>) {
+    this.#inner = inner;
+    this.#ready = moved.then((table) => {
+      this.#moves = movesOf(table);
+    });
+  }
+
+  async #name(name: string): Promise<string> {
+    await this.#ready;
+    return this.#moves.window(name);
+  }
+
+  async make(by: AgentRef, name: string, made: { life: WindowLife; members?: WindowMember[]; parts?: { name: string; text: string }[] }): Promise<WindowAnswer> {
+    return this.#inner.make(by, await this.#name(name), made);
+  }
+
+  async read(by: AgentRef, name: string): Promise<WindowAnswer> {
+    return this.#inner.read(by, await this.#name(name));
+  }
+
+  async text(reader: AgentRef, name: string, part?: string): Promise<string | undefined> {
+    return this.#inner.text(reader, await this.#name(name), part);
+  }
+
+  async write(by: AgentRef, name: string, part: string, change: PartEdit, reason?: string): Promise<WindowAnswer> {
+    return this.#inner.write(by, await this.#name(name), part, change, reason);
+  }
+
+  async lock(by: AgentRef, name: string, part?: string): Promise<WindowAnswer> {
+    return this.#inner.lock(by, await this.#name(name), part);
+  }
+
+  async members(by: AgentRef, name: string, change: { add?: WindowMember[]; remove?: string[] }): Promise<WindowAnswer> {
+    return this.#inner.members(by, await this.#name(name), change);
+  }
+
+  async say(by: AgentRef | { owner: true }, name: string, text: string): Promise<{ hear: string[] } | WindowAnswer> {
+    return this.#inner.say(by, await this.#name(name), text);
+  }
+
+  role(agent: AgentRef, name: string): MemberRole | undefined {
+    return this.#inner.role(agent, this.#moves.window(name));
+  }
+
+  writes(agent: AgentRef): Promise<string[]> {
+    return this.#inner.writes(agent);
+  }
+
+  async since(name: string, seen: number): Promise<WindowChange[]> {
+    return this.#inner.since(await this.#name(name), seen);
+  }
+
+  reply(): ReplyWindow {
+    return this.#inner.reply();
+  }
+}
+
+/**
  * The shared windows a run reaches: those of its turn, its scene and its chat, and the turn's reply
  * as the window `reply`. `deps.turn` is the turn's folder (`Places.turn`, ending in "/"), none for a
  * run of no turn; `deps.draft`, the draft's parts a turn gone on with read back (`readDraft`), each
  * with what the draft kept of it. `layout`: the layout of `.prompts/window-kept.md`, what `text` lays
- * a window out by; without it, its parts and its conversation one after another, plain.
+ * a window out by; without it, its parts and its conversation one after another, plain. Where the
+ * host gives the names that moved, a call that names a window by an old name is read as the new.
  */
 export function openWindows(deps: OpenWindowsDeps, layout?: () => Promise<KeptLayout | undefined>): SharedWindows {
-  return new Opened(deps, layout);
+  const opened = new Opened(deps, layout);
+  return deps.files.moved === undefined ? opened : new Moving(opened, deps.files.moved(deps.scope));
 }

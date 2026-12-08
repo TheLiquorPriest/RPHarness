@@ -1156,7 +1156,7 @@ export class Turn {
       context: messages,
       tools: declared,
       // A tool it does not hold, but reaches through `tool_use`, is answered so when it calls it by name.
-      reachable: reachableName(declared, opening.outOfReach, (name) => this.#registry?.hold([name]).tools[0]),
+      reachable: reachableName(declared, opening.outOfReach, (name) => this.#registry?.hold([name]).tools[0], opening.states),
       texts: this.#texts,
       settings: () => (settings.leadSampling === "preset" && req.presetSampling !== undefined ? { sampling: req.presetSampling } : undefined),
       limits: agentLimits(settings, definition),
@@ -1606,8 +1606,9 @@ export class Turn {
     const definition = lead === undefined ? await this.#guidance?.definition(agent.definition) : undefined;
     const fixed = lead?.tools ?? definition?.tools ?? [];
     const outOfReach = lead?.outOfReach ?? definition?.outOfReach ?? [];
+    const states = lead !== undefined ? lead.states : definition?.toolStates;
     const tools = this.#registry?.all() ?? [];
-    return { tools, fixed, outOfReach };
+    return { tools, fixed, outOfReach, ...(states !== undefined ? { states } : {}) };
   }
 
   /** A tool found by `tool_use`, run as itself by the runner of the agent whose call carries it. */

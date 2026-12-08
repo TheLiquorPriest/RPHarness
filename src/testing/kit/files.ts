@@ -406,6 +406,28 @@ export function fileCases(ctx: KitContext<"files">): void {
     });
   });
 
+  test("a definition kept as a folder is found two deep at each level, its keys the nearer level's over the farther, each part of its prompt its own entry of the stack", async () => {
+    const layers = await ctx.env.files.layers(ctx.scope);
+    const shipped = mountOf(layers, "shipped");
+    const guidance = loadGuidance(ctx.env.files, ctx.scope);
+    const pilot = await guidance.definition("kit-pilot");
+    // The shipped folder gives its description, its tier and its prompt; the user's global `config.yml` its effort, over the shipped one.
+    expect(pilot).toMatchObject({ name: "kit-pilot", form: "folder", description: "Brings the boats of Vell in past the rocks.", tier: "staff", effort: "low" });
+    expect(pilot?.keys.key("config", "effort")).toMatchObject({ value: "low", ours: false, source: { path: `${mountOf(layers, "global")}.agents/kit-pilot/config.yml`, level: "global" } });
+    // Without a `prompt` key, its identity, then its system prompt, each its own part.
+    expect(pilot?.parts.map((part) => ({ part: part.part, path: part.source.path, level: part.source.level }))).toEqual([
+      { part: "agents/kit-pilot/identity", path: `${shipped}.agents/kit-pilot/identity.md`, level: "shipped" },
+      { part: "agents/kit-pilot/system-prompt", path: `${shipped}.agents/kit-pilot/system-prompt.md`, level: "shipped" },
+    ]);
+    const stack = await guidance.stack("kit-pilot");
+    expect(stack.entries.filter((entry) => entry.kind === "definition").map((entry) => ({ part: entry.part, path: entry.path, level: entry.level }))).toEqual([
+      { part: "agents/kit-pilot/identity", path: `${shipped}.agents/kit-pilot/identity.md`, level: "shipped" },
+      { part: "agents/kit-pilot/system-prompt", path: `${shipped}.agents/kit-pilot/system-prompt.md`, level: "shipped" },
+    ]);
+    expect((await guidance.definitions()).find((one) => one.name === "kit-pilot")).toMatchObject({ name: "kit-pilot", description: "Brings the boats of Vell in past the rocks." });
+    expect((await guidance.problems()).filter((problem) => problem.path.includes("kit-pilot"))).toEqual([]);
+  });
+
   test("a workflow written at a level whose layer gives the folder is found by RPH, with what its header says and its body", async () => {
     const layers = await ctx.env.files.layers(ctx.scope);
     expect(layers.find((l) => l.level === "global")?.folders.workflows).toBeDefined();

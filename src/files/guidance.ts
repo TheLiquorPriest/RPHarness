@@ -2,17 +2,22 @@
 // levels, the nearest of a name in force and what config switches off kept off; and from them an
 // agent's definition and stack, the files pinned for it, the skills' index, prompt parts, tool
 // descriptions, the rules as the Rules page lists them, and one run's rule engine. Each file is read
-// and parsed once.
+// and parsed once. A definition is a folder of its own (`4.01-definitions.md`, section 2), its keys
+// found by the one order over its folders and the levels (section 3.1), or a whole file of its name
+// read in the place of every folder of ours (section 8.2); a name that moved is read as the new one.
 
 import type { DefinitionView, FileRead, FileText, FilesPort, Found as FoundFiles, LayerLevel, Refused, RuleView, Scope, StackLeft, SwitchesPort, UserScope } from "../contract/index";
-import type { AgentDefinition, Fields, Guidance, GuidanceOptions, LoadGuidance, ManifestRead, PartKind, Problem, PromptPart, Replaced, RuleRun, RuleRunOptions, Skill, SkillEntry, Stack, StackEntry, ToolManifest, Workflow, WorkflowEntry } from "./api";
-import { limitsWritten, parseDefinition } from "./definitions";
+import type { AgentDefinition, Fields, Guidance, GuidanceOptions, LoadGuidance, ManifestRead, PartKind, Problem, PromptPart, Replaced, RuleRun, RuleRunOptions, RunAs, Skill, SkillEntry, Stack, StackEntry, ToolManifest, Workflow, WorkflowEntry } from "./api";
+import { definitionOf, headerPlace, limitsWritten, movedHeader, parseDefinition } from "./definitions";
 import { createRuleRun } from "./engine";
 import type { HookEntry } from "../external/hooks";
-import { normalized, problemAt, WrittenItems } from "./header";
+import { ALL_FOLDER, FOLDER_FILES, type FolderFile, type FolderFileKind, isShared, keysForNobody, LANE_FOLDER, readFolderFile, sharedMarkdown, TIER_FOLDER } from "./folder";
+import { normalized, problemAt, splitHeader, WrittenItems } from "./header";
 import { HOOKS_FILE, parseHooks } from "./hooks";
 import { parseManifest } from "./manifest";
 import { type McpRead, parseMcp } from "./mcp";
+import type { Moves } from "./moved";
+import { type Chain, Keys, type Place } from "./order";
 import { mergedLines, parsePart } from "./parts";
 import { ownName, wordingOf } from "./worded";
 import type { ReadRule, Rule } from "./rules";
@@ -22,6 +27,32 @@ import { holdsNothing } from "./stack";
 import type { FileRef, InstructionsList, Listing } from "./tree";
 import { itemKey, LEVEL_ORDER, stoppedWhy, Tree, writtenKey } from "./tree";
 import { parseWorkflow, workflowText } from "./workflows";
+
+/** The general run of an agent: its files' general keys alone. */
+const GENERAL: RunAs = {};
+
+/** A run as the key its definition is read once under. */
+function runKey(run: RunAs): string {
+  return JSON.stringify([run.ways ?? [], run.purpose ?? null, run.playsUser === true, run.session ?? null]);
+}
+
+/** An agent's files at every level: its whole files, farthest first, and its own folder's files, by their names, each name's farthest first. */
+interface AgentFiles {
+  whole?: FileRef[];
+  own: Map<string, FileRef[]>;
+}
+
+/** The kind of a YAML file of an agent's folder, by its name; none for any other file. */
+function kindOfFile(file: string): FolderFileKind | undefined {
+  return FOLDER_FILES.find((kind) => `${kind}.yml` === file);
+}
+
+/** A rule as read, each agent its `agents:` names and each skill its `skills:` names that moved read as the new one. */
+function movedRule(read: ReadRule, moves: Moves): ReadRule {
+  if (moves.none) return read;
+  const agents = (named: "all" | string[]): "all" | string[] => (named === "all" ? named : named.map((agent) => moves.definition(agent)));
+  return { ...read, agents: agents(read.agents), ...(read.rule !== undefined ? { rule: { ...read.rule, agents: agents(read.rule.agents), skills: read.rule.skills.map((skill) => moves.skill(skill)) } } : {}) };
+}
 
 /** The name a definition's `reads:` gives the always-on rules it is named in (§5.2 part 2): `reads: [ALL-AGENTS, rules, …]`. */
 const RULES = "rules";
@@ -166,20 +197,137 @@ class TreeGuidance implements Guidance {
     });
   }
 
-  async #definition(name: string): Promise<Found<AgentDefinition> | undefined> {
-    // Every definition's name, at any level, against which the reader checks what a `writer:` names (§10.6).
-    const agents = await this.#tree.found("agents");
+  /**
+   * Every agent at any level, by its name (a name that moved, as its new one): where some level has
+   * a whole file of the name, or its own folder holds its `agent.yml` or a part of its prompt. A
+   * folder of keys alone belongs to an agent only where a whole file of its name is.
+   */
+  #agents(): Promise<Map<string, AgentFiles>> {
+    return this.#once("agents", async () => {
+      const [whole, folders] = await Promise.all([this.#tree.found("agents"), this.#tree.folders()]);
+      const out = new Map<string, AgentFiles>();
+      for (const [name, refs] of whole) out.set(name, { whole: refs, own: new Map() });
+      for (const [folder, files] of folders) {
+        if (isShared(folder)) continue;
+        const known = out.get(folder);
+        if (known === undefined && !files.has("agent.yml") && ![...files.keys()].some((file) => file.endsWith(".md"))) continue;
+        out.set(folder, { ...(known?.whole !== undefined ? { whole: known.whole } : {}), own: files });
+      }
+      return out;
+    });
+  }
+
+  /** Every agent's name, against which what a key names is checked. */
+  async #agentNames(): Promise<Set<string>> {
+    return new Set((await this.#agents()).keys());
+  }
+
+  /** One YAML file of a folder, read once, its problems among the tree's. */
+  #folderFile(ref: FileRef, kind: FolderFileKind, shared: boolean): Promise<FolderFile | undefined> {
+    return this.#once(`folder file ${ref.path}`, async () => {
+      const [file, moves, agents, skills] = await Promise.all([this.#tree.read(ref.path), this.#tree.moves(), this.#agentNames(), this.#tree.found("skills")]);
+      if (file === undefined) return undefined;
+      const { read, problems } = readFolderFile(file, kind, { shared, moves, skills, agents });
+      this.#problems.push(...problems);
+      return read;
+    });
+  }
+
+  /** A folder's YAML files at one level, as one place of the order; none where it has none there. */
+  async #place(folder: string, files: ReadonlyMap<string, FileRef[]> | undefined, level: LayerLevel, own: boolean): Promise<Place | undefined> {
+    const read: Partial<Record<FolderFileKind, FolderFile>> = {};
+    for (const [file, refs] of files ?? []) {
+      const kind = kindOfFile(file);
+      const ref = refs.find((one) => one.level === level);
+      if (kind === undefined || ref === undefined) continue;
+      const done = await this.#folderFile(ref, kind, !own);
+      if (done !== undefined) read[kind] = done;
+    }
+    return Object.keys(read).length === 0 ? undefined : { level, folder, own, files: read };
+  }
+
+  /**
+   * An agent's places, nearest first (section 3.1): at each level, its own folder, its lane's, its
+   * tier's and every agent's, `tier` and `lane` read from its own folder alone; with a whole file, ours
+   * left out and the file in their place, last.
+   */
+  async #chain(name: string, files: AgentFiles, header: { place: Place; level: LayerLevel; path: string } | undefined): Promise<Chain> {
+    const [layers, folders] = await Promise.all([this.layers(), this.#tree.folders()]);
+    const levels = layers.map((layer) => layer.level).filter((level) => header === undefined || level !== "shipped").reverse();
+    const own = new Map<LayerLevel, Place>();
+    for (const level of levels) {
+      const place = await this.#place(name, files.own, level, true);
+      if (place !== undefined) own.set(level, place);
+    }
+    const whole = header !== undefined ? { whole: { level: header.level, path: header.path } } : {};
+    const first = new Keys({ places: [...own.values(), ...(header !== undefined ? [header.place] : [])], ...whole }, GENERAL);
+    const tier = first.key("agent", "tier")?.value;
+    const lane = first.key("agent", "lane")?.value;
+    const shared = [...(typeof lane === "string" ? [`${LANE_FOLDER}${lane}`] : []), ...(typeof tier === "string" ? [`${TIER_FOLDER}${tier}`] : []), ALL_FOLDER];
+    const places: Place[] = [];
+    for (const level of levels) {
+      const mine = own.get(level);
+      if (mine !== undefined) places.push(mine);
+      for (const folder of shared) {
+        const place = await this.#place(folder, folders.get(folder), level, false);
+        if (place !== undefined) places.push(place);
+      }
+    }
+    return { places: header !== undefined ? [...places, header.place] : places, ...whole };
+  }
+
+  /** A whole file of an agent's name, the nearest, read by the header's reader once; a name it gives that moved, read as the new one. */
+  async #whole(name: string): Promise<Found<AgentDefinition> | undefined> {
+    const [agents, moves] = await Promise.all([this.#agentNames(), this.#tree.moves()]);
+    // Every definition's name, at any level, against which the reader checks what a `writer:` and a `starts:` name (§10.6).
+    const known = { has: (one: string) => agents.has(moves.definition(one)) };
     return this.#found("agents", name, (file, replaces) => {
-      const { definition, problems } = parseDefinition(file, name, replaces, agents);
-      return { item: definition, problems };
+      const { definition, problems } = parseDefinition(file, name, replaces, known);
+      return { item: definition === undefined ? undefined : movedHeader(definition, moves), problems };
+    });
+  }
+
+  async #definition(name: string, run: RunAs = GENERAL): Promise<Found<AgentDefinition> | undefined> {
+    // The listing of the agents is begun at once, beside the read of the names that moved, rather than after it.
+    const [moves] = await Promise.all([this.#tree.moves(), this.#tree.found("agents")]);
+    const agent = moves.definition(name);
+    return this.#once(`definition ${agent} ${runKey(run)}`, async () => {
+      const files = (await this.#agents()).get(agent);
+      if (files === undefined) return undefined;
+      const config = await this.#tree.config();
+      const whole = files.whole === undefined ? undefined : await this.#whole(agent);
+      // A whole file that cannot be read, or is broken, is the definition, as it always was: the farther file is not used in its place.
+      if (whole !== undefined && whole.item === undefined) return whole;
+      const header = whole?.item === undefined || whole.file === undefined ? undefined : { place: headerPlace(whole.item, splitHeader(whole.file.text, whole.file).lines, moves.added), level: whole.item.source.level, path: whole.item.source.path };
+      const chain = await this.#chain(agent, files, header);
+      // A whole file with no folder of its name beside it and none of the user's keys for many agents, where no name moved and nothing was added, reads as its header does.
+      if (whole?.item !== undefined && run === GENERAL && chain.places.length === 1 && files.own.size === 0 && moves.none) return whole;
+      const parts = new Map<string, { level: LayerLevel; path: string; file: FileText | undefined }[]>();
+      for (const [file, refs] of files.own) {
+        if (!file.endsWith(".md")) continue;
+        parts.set(file.slice(0, -".md".length), await Promise.all(refs.map(async (ref) => ({ level: ref.level, path: ref.path, file: await this.#tree.read(ref.path) }))));
+      }
+      const homes = files.own.get("agent.yml");
+      const nearest = homes?.at(-1);
+      const homeFile = nearest === undefined ? undefined : await this.#tree.read(nearest.path);
+      const anyOwn = [...files.own.values()].flat().sort((a, b) => LEVEL_ORDER.indexOf(a.level) - LEVEL_ORDER.indexOf(b.level)).at(-1);
+      const home = homeFile !== undefined ? { path: homeFile.path, level: homeFile.level, hash: homeFile.hash } : nearest !== undefined ? { path: nearest.path, level: nearest.level } : { path: anyOwn === undefined ? "" : `${anyOwn.path.slice(0, anyOwn.path.lastIndexOf("/") + 1)}agent.yml`, level: anyOwn?.level ?? "chat" };
+      const { definition, problems } = definitionOf({ name: agent, chain, parts, ...(whole?.item !== undefined ? { whole: whole.item } : {}), home, run, moves });
+      // What is wrong in the definition as a whole is said once, as its general run reads it.
+      if (run === GENERAL) this.#problems.push(...problems);
+      const off = config.off.has(itemKey("agents", agent)) || definition.keys.key("agent", "enabled")?.value === false;
+      const ref: FileRef = whole?.ref ?? { name: agent, path: definition.source.path, level: definition.source.level };
+      return { ref, replaces: definition.replaces, off, ...(whole?.file !== undefined ? { file: whole.file } : {}), item: definition };
     });
   }
 
   #skill(name: string): Promise<Found<Skill> | undefined> {
-    return this.#found("skills", name, (file, replaces) => {
-      const { skill, problems } = parseSkill(file, name, replaces);
-      return { item: skill, problems };
-    });
+    return this.#tree.moves().then((moves) =>
+      this.#found("skills", moves.skill(name), (file, replaces) => {
+        const { skill, problems } = parseSkill(file, moves.skill(name), replaces);
+        return { item: skill, problems };
+      }),
+    );
   }
 
   #workflow(name: string): Promise<Found<Workflow> | undefined> {
@@ -243,10 +391,12 @@ class TreeGuidance implements Guidance {
   }
 
   #rule(listing: "rules" | "examples", name: string): Promise<Found<ReadRule> | undefined> {
-    return this.#found(listing, name, (file, replaces) => {
-      const read = parseRule(file, name, replaces);
-      return { item: read, problems: read.problems };
-    });
+    return this.#tree.moves().then((moves) =>
+      this.#found(listing, name, (file, replaces) => {
+        const read = movedRule(parseRule(file, name, replaces), moves);
+        return { item: read, problems: read.problems };
+      }),
+    );
   }
 
   /**
@@ -335,12 +485,11 @@ class TreeGuidance implements Guidance {
   }
 
   async problems(): Promise<Problem[]> {
-    const [lists, config] = await Promise.all([Promise.all((["instructions", "agents", "skills", "prompts", "tools", "examples", "manifests", "workflows"] as const).map(async (l) => [l, [...(await this.#tree.found(l)).keys()]] as const)), this.#tree.config()]);
-    const loads: Promise<unknown>[] = [this.#ruleStates(), this.#mappedToNobody(), this.#pinned(), this.hooks()];
+    const [lists, config, agents] = await Promise.all([Promise.all((["instructions", "skills", "prompts", "tools", "examples", "manifests", "workflows"] as const).map(async (l) => [l, [...(await this.#tree.found(l)).keys()]] as const)), this.#tree.config(), this.#agents()]);
+    const loads: Promise<unknown>[] = [this.#ruleStates(), this.#mappedToNobody(), this.#pinned(), this.hooks(), this.#folders()];
     for (const [listing, names] of lists) {
       for (const name of names) {
         if (listing === "instructions") loads.push(this.#instructions(name));
-        else if (listing === "agents") loads.push(this.#definition(name));
         else if (listing === "skills") loads.push(this.#skill(name));
         else if (listing === "examples") loads.push(this.#rule("examples", name));
         else if (listing === "workflows") loads.push(this.#workflow(name));
@@ -349,24 +498,93 @@ class TreeGuidance implements Guidance {
       }
     }
     for (const list of config.instructions) for (const at of list.entries.keys()) loads.push(this.#listed(list, at));
-    for (const name of lists.find(([listing]) => listing === "agents")?.[1] ?? []) loads.push(this.#readsNothing(name));
+    for (const name of agents.keys()) loads.push(this.#definition(name), this.#readsNothing(name), this.#folderPins(name));
     await Promise.all(loads);
     return [...this.#tree.problems, ...this.#problems];
   }
 
-  async definition(name: string): Promise<AgentDefinition | undefined> {
-    const found = await this.#definition(name);
+  /**
+   * What is wrong in the agents' folders beyond any agent's own reading of them: each folder for many
+   * agents read whole, whichever agents it bears on, a markdown file in one said and not read, and a
+   * folder of keys that belongs to no agent said and not read. Checked once.
+   */
+  #folders(): Promise<void> {
+    return this.#once("folders", async () => {
+      const [folders, agents] = await Promise.all([this.#tree.folders(), this.#agents()]);
+      for (const [folder, files] of folders) {
+        if (isShared(folder)) {
+          for (const [file, refs] of files) {
+            const kind = kindOfFile(file);
+            for (const ref of refs) {
+              if (file.endsWith(".md")) this.#problems.push(problemAt({ path: ref.path, level: ref.level }, undefined, sharedMarkdown(folder, file)));
+              else if (kind !== undefined) await this.#folderFile(ref, kind, true);
+            }
+          }
+          continue;
+        }
+        if (agents.has(folder)) continue;
+        const at = new Map<LayerLevel, string>();
+        for (const ref of [...files.values()].flat()) at.set(ref.level, ref.path.slice(0, ref.path.lastIndexOf("/") + 1));
+        for (const [level, path] of at) this.#problems.push(problemAt({ path, level }, undefined, keysForNobody(folder)));
+      }
+    });
+  }
+
+  async definition(name: string, run?: RunAs): Promise<AgentDefinition | undefined> {
+    const found = await this.#definition(name, run);
     return found === undefined || found.off ? undefined : found.item;
   }
 
+  moved(): Promise<Moves> {
+    return this.#tree.moves();
+  }
+
+  async toolsNamed(): Promise<{ name: string; what: "tool" | "family"; mapping: string; path: string; level: LayerLevel; line?: number }[]> {
+    const folders = await this.#tree.folders();
+    const out: { name: string; what: "tool" | "family"; mapping: string; path: string; level: LayerLevel; line?: number }[] = [];
+    const agents = await this.#agents();
+    for (const [folder, files] of folders) {
+      if (!isShared(folder) && !agents.has(folder)) continue;
+      for (const ref of files.get("tools.yml") ?? []) {
+        const read = await this.#folderFile(ref, "tools", isShared(folder));
+        for (const one of read?.tools ?? []) out.push({ name: one.name, what: one.what, mapping: one.mapping, path: read?.path ?? ref.path, level: ref.level, ...(one.line !== undefined ? { line: one.line } : {}) });
+      }
+    }
+    return out;
+  }
+
   async pins(agent: string): Promise<{ file: string; problem?: Problem }[]> {
+    const name = (await this.#tree.moves()).definition(agent);
     const config = await this.#tree.config();
     const problems = await this.#pinned();
-    return config.pins.flatMap((pin, i) => {
-      if (pin.agent !== agent) return [];
+    const listed = config.pins.flatMap((pin, i) => {
+      if (pin.agent !== name) return [];
       const problem = problems.find((p) => p.at === i)?.problem;
       return [{ file: pin.file, ...(problem !== undefined ? { problem } : {}) }];
     });
+    return [...listed, ...(await this.#folderPins(name))];
+  }
+
+  /** A pinned file as a run looks for it: in the chat's folder, or failing that the turn's, as `attach` finds a `file:` name; its first line is enough to know it is there. */
+  async #pinRead(path: string): Promise<FileRead> {
+    const { scope } = this;
+    const files = this.#tree.files;
+    const read = await files.read(scope, path, { start: 1, end: 1 });
+    if (read.status !== "missing" || !("chat" in scope)) return read;
+    const turn = (await files.places(scope)).turn;
+    return turn === undefined || path.startsWith(turn) ? read : files.read(scope, `${turn}${path}`, { start: 1, end: 1 });
+  }
+
+  /** What keeps a file pinned for an agent from being handed now, in a problem's words; none where it is there. */
+  async #pinMessage(file: string, agent: string): Promise<string | undefined> {
+    try {
+      const read = await this.#pinRead(file);
+      if (read.status === "read") return undefined;
+      if (read.status === "refused") return `The host refused to read the file pinned for ${agent}, ${file} (${read.reason}), so ${agent} is handed nothing for it.`;
+      return `The file pinned for ${agent}, ${file}, is not there, so ${agent} is handed nothing for it.`;
+    } catch (error) {
+      return `The file pinned for ${agent}, ${file}, could not be read (${error instanceof Error ? error.message : String(error)}), so ${agent} is handed nothing for it.`;
+    }
   }
 
   /**
@@ -377,29 +595,8 @@ class TreeGuidance implements Guidance {
    */
   #pinned(): Promise<{ at: number; problem: Problem }[]> {
     return this.#once("pins", async () => {
-      const [agents, config] = await Promise.all([this.#tree.found("agents"), this.#tree.config()]);
-      const scope = this.scope;
-      const files = this.#tree.files;
-      // Its first line is enough to know it is there; the run reads it whole.
-      const there = async (path: string): Promise<FileRead> => {
-        const read = await files.read(scope, path, { start: 1, end: 1 });
-        if (read.status !== "missing" || !("chat" in scope)) return read;
-        const turn = (await files.places(scope)).turn;
-        return turn === undefined || path.startsWith(turn) ? read : files.read(scope, `${turn}${path}`, { start: 1, end: 1 });
-      };
-      const checked = await Promise.all(
-        config.pins.map(async (pin): Promise<string | undefined> => {
-          if (!agents.has(pin.agent)) return `\`stack.pins\` pins ${pin.file} for ${pin.agent}, and no agent definition has that name, so nobody is handed it.`;
-          try {
-            const read = await there(pin.file);
-            if (read.status === "read") return undefined;
-            if (read.status === "refused") return `The host refused to read the file pinned for ${pin.agent}, ${pin.file} (${read.reason}), so ${pin.agent} is handed nothing for it.`;
-            return `The file pinned for ${pin.agent}, ${pin.file}, is not there, so ${pin.agent} is handed nothing for it.`;
-          } catch (error) {
-            return `The file pinned for ${pin.agent}, ${pin.file}, could not be read (${error instanceof Error ? error.message : String(error)}), so ${pin.agent} is handed nothing for it.`;
-          }
-        }),
-      );
+      const [agents, config] = await Promise.all([this.#agentNames(), this.#tree.config()]);
+      const checked = await Promise.all(config.pins.map(async (pin): Promise<string | undefined> => (agents.has(pin.agent) ? this.#pinMessage(pin.file, pin.agent) : `\`stack.pins\` pins ${pin.file} for ${pin.agent}, and no agent definition has that name, so nobody is handed it.`)));
       const found = config.pins.flatMap((pin, at) => {
         const message = checked[at];
         return message === undefined ? [] : [{ at, problem: problemAt(pin.at, pin.line, message) }];
@@ -409,8 +606,30 @@ class TreeGuidance implements Guidance {
     });
   }
 
+  /** The files an agent's own keys pin for it (`pins` in its `context.yml`, every level's), each with what keeps it from being handed now; checked once. */
+  #folderPins(agent: string): Promise<{ file: string; problem?: Problem }[]> {
+    return this.#once(`folder pins ${agent}`, async () => {
+      const found = await this.#definition(agent);
+      const def = found?.item;
+      if (def === undefined) return [];
+      return Promise.all(
+        def.keys.entries("context", "pins").flatMap((entry) => {
+          if (entry.state !== "on") return [];
+          return [
+            this.#pinMessage(entry.name, agent).then((message) => {
+              if (message === undefined) return { file: entry.name };
+              const problem = problemAt({ path: entry.source.path, level: entry.source.level }, entry.source.line, message);
+              this.#problems.push(problem);
+              return { file: entry.name, problem };
+            }),
+          ];
+        }),
+      );
+    });
+  }
+
   async definitions(): Promise<DefinitionView[]> {
-    const names = [...(await this.#tree.found("agents")).keys()].sort();
+    const names = [...(await this.#agents()).keys()].sort();
     const out: DefinitionView[] = [];
     for (const found of await Promise.all(names.map((n) => this.#definition(n)))) {
       const d = found?.item;
@@ -422,6 +641,10 @@ class TreeGuidance implements Guidance {
         level: d.source.level,
         replaces: d.replaces,
         off: found.off,
+        // Where it is read from one whole file alone, the file's path says where every part and key comes from.
+        ...(d.form === "file" && d.parts.length === 1 && d.sources.every((source) => source.path === d.source.path && source.heldBy === undefined)
+          ? {}
+          : { parts: d.parts.map((part) => ({ part: part.part, path: part.source.path, level: part.source.level, hash: part.source.hash })), sources: d.sources.map((source) => ({ ...source })) }),
         ...(d.model !== undefined ? { model: d.model } : {}),
         ...(d.effort !== undefined ? { effort: d.effort } : {}),
         ...(d.limits !== undefined && Object.keys(d.limits).length > 0 ? { limits: limitsWritten(d.limits) } : {}),
@@ -546,7 +769,7 @@ class TreeGuidance implements Guidance {
   /** Each agent a `stack.instructions` mapping gives a list to that no definition has: that list reaches no stack. Checked once. */
   #mappedToNobody(): Promise<void> {
     return this.#once("instructions for nobody", async () => {
-      const [agents, config] = await Promise.all([this.#tree.found("agents"), this.#tree.config()]);
+      const [agents, config] = await Promise.all([this.#agentNames(), this.#tree.config()]);
       for (const list of config.instructions) {
         if (list.agent !== undefined && !agents.has(list.agent)) this.#problems.push(problemAt(list.at, list.line, `\`stack.instructions\` gives a list to ${list.agent}, and no agent definition has that name, so the list reaches no stack.`));
       }
@@ -564,14 +787,16 @@ class TreeGuidance implements Guidance {
     return this.#once(`reads ${agent}`, async () => {
       const found = await this.#definition(agent);
       const def = found?.item;
-      if (found === undefined || def === undefined || found.off || found.file === undefined) return;
-      const at = { path: found.file.path, level: found.file.level };
-      const written = new WrittenItems(normalized(found.file.text).split("\n"), "reads", 1);
+      if (found === undefined || def === undefined || found.off) return;
+      // A name its whole file's header writes is found on the line it is written on; one a folder's `reads` gives, at its entry.
+      const header = found.file === undefined ? undefined : { at: { path: found.file.path, level: found.file.level }, written: new WrittenItems(normalized(found.file.text).split("\n"), "reads", 1) };
       for (const read of def.reads) {
-        const line = written.find(read) ?? written.field;
         const name = read.replace(/\.md$/, "");
         if (BEFORE_DEFINITION.includes(name) || AFTER_DEFINITION.includes(name) || (await this.#instructions(name)).length > 0) continue;
-        this.#problems.push(problemAt(at, line, `\`reads:\` names ${read}, and no instruction file has that name, so ${agent}'s stack has nothing for it.`));
+        const entry = def.keys.entry("context", "reads", [read])?.source;
+        const at = header !== undefined && (entry === undefined || entry.path === header.at.path) ? { ...header.at, line: header.written.find(read) ?? header.written.field } : entry !== undefined ? { path: entry.path, level: entry.level, line: entry.line } : undefined;
+        if (at === undefined) continue;
+        this.#problems.push(problemAt(at, at.line, `\`reads:\` names ${read}, and no instruction file has that name, so ${agent}'s stack has nothing for it.`));
       }
     });
   }
@@ -609,7 +834,8 @@ class TreeGuidance implements Guidance {
     return out.sort((a, b) => LEVEL_ORDER.indexOf(a.level) - LEVEL_ORDER.indexOf(b.level) || (a.part < b.part ? -1 : a.part > b.part ? 1 : 0));
   }
 
-  async stack(agent: string, options: { situations?: readonly string[] } = {}): Promise<Stack> {
+  async stack(asked: string, options: { situations?: readonly string[] } = {}): Promise<Stack> {
+    const agent = (await this.#tree.moves()).definition(asked);
     const entries: StackEntry[] = [];
     // The problems of the `stack.instructions` entries that reach this stack: a run's start logs them. A pin's are its own (`pins`).
     const reached: Problem[] = [];
@@ -623,7 +849,7 @@ class TreeGuidance implements Guidance {
       // `reads:` chooses the parts and §5.2 orders them, whatever order `reads:` names them in. A file
       // is given once however often it is named, and the definition's own file only as part 5 (R-105).
       const reads = [...new Set(def.reads.map((read) => read.replace(/\.md$/, "")))];
-      const given = new Set([def.source.path]);
+      const given = new Set([def.source.path, ...def.parts.map((one) => one.source.path)]);
       const add = (list: readonly StackEntry[]): void => {
         for (const entry of list) {
           if (given.has(entry.path)) continue;
@@ -643,7 +869,8 @@ class TreeGuidance implements Guidance {
       add(listed.entries);
       reached.push(...listed.problems);
       for (const name of reads) if (!BEFORE_DEFINITION.includes(name) && !AFTER_DEFINITION.includes(name) && !forTurns.has(name)) add(await part(name));
-      entries.push({ part: itemKey("agents", agent), kind: "definition", where: "opening", path: def.source.path, level: def.source.level, hash: def.source.hash, replaces: def.replaces, text: def.instructions.text });
+      // Its parts (section 3.3), each its own entry with its own file and hash: a whole file's body, `agents/<name>`, or each part of its folder.
+      for (const one of def.parts) entries.push({ part: one.part, kind: "definition", where: "opening", path: one.source.path, level: one.source.level, hash: one.source.hash, replaces: one.part === itemKey("agents", agent) ? def.replaces : [], text: one.template.text, ...(one.layered !== undefined ? { layered: one.layered } : {}) });
       for (const name of AFTER_DEFINITION) if (reads.includes(name)) add(await part(name));
       if (def.given.includes(BRIEFING)) {
         const wanted = options.situations;

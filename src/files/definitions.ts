@@ -10,12 +10,17 @@
 // `given: [chat:history[scene], world:scene(full, map)]` holds two names, where YAML alone refuses
 // the first and cuts the second in two.
 
-import type { DefinitionLimitsView, Effort, FileText, SkillMode, ToolsAs } from "../contract/index";
-import type { AgentDefinition, DefinitionLimits, Fields, Problem, Replaced, SkillChoices } from "./api";
+import type { DefinitionKeySource, DefinitionLimitsView, Effort, FileText, JsonValue, LayerLevel, SkillMode, ToolsAs } from "../contract/index";
+import { AT_HAND_MARK, FIRST_MARK } from "../agents/attachments";
+import type { AgentDefinition, DefinitionLimits, DefinitionPart, Fields, Problem, Replaced, RunAs, SkillChoices, Template } from "./api";
 import { BODY_FIELDS, DEFINITION_FIELDS, NAME, SKILL_MODES } from "./api";
+import { beforeNothing, emptySection, EVERY, type FolderFile, type FolderFileKind, FOLDER_FILES, IDENTITY, isPattern, NEEDS_DESCRIPTION, OWN_PART, partHeader, pathText, promptNothing, type SectionKeys, SYSTEM_PROMPT, type WrittenEntry } from "./folder";
 import type { At, Split } from "./header";
-import { fieldLine, isMapping, nameList, problemAt, splitHeader, unknownFields } from "./header";
+import { fieldLine, isMapping, nameList, normalized, problemAt, splitHeader, unknownFields } from "./header";
+import { type Moves, NO_MOVES } from "./moved";
+import { type Chain, Keys, type Ordered, type Place } from "./order";
 import { parseTemplate } from "./template";
+import { itemKey, LEVEL_ORDER } from "./tree";
 
 const EFFORTS: readonly Effort[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 const TOOLS_AS: readonly ToolsAs[] = ["auto", "native", "text"];
@@ -384,13 +389,311 @@ export function parseDefinition(file: FileText, name: string, replaces: Replaced
   const body = parseTemplate(split.body, { ...at, firstLine: split.bodyLine });
   problems.push(...body.problems);
   if (body.template === undefined) return { problems };
-  const bodyLines = split.body.split("\n");
-  for (const field of body.template.fields) {
+  problems.push(...bodyFieldProblems(body.template, split.body, split.bodyLine, at));
+  const fields: HeaderFields = {
+    name,
+    description,
+    ...(model !== undefined ? { model } : {}),
+    ...(effort !== undefined ? { effort } : {}),
+    ...(toolsAs !== undefined ? { toolsAs } : {}),
+    tools,
+    outOfReach,
+    reads,
+    given,
+    ...(purposes !== undefined ? { purposes } : {}),
+    opening,
+    ...(starts !== undefined ? { starts } : {}),
+    limits,
+    ...(skills !== undefined ? { skills } : {}),
+    ...(writer !== undefined ? { writer } : {}),
+    ...(tier !== undefined ? { tier } : {}),
+    ...(lane !== undefined ? { lane } : {}),
+    ...(standing !== undefined ? { standing } : {}),
+    ...(speaks !== undefined ? { speaks } : {}),
+    instructions: body.template,
+    source: { path: file.path, level: file.level, hash: file.hash },
+    replaces,
+  };
+  const place = headerPlace(fields, split.lines, NO_MOVES.added);
+  return {
+    definition: { ...fields, form: "file", parts: [{ part: itemKey("agents", name), template: body.template, source: fields.source }], sources: placeSources(place), keys: new Keys({ places: [place], whole: { level: file.level, path: file.path } }, {}) },
+    problems,
+  };
+}
+
+/** Each field a body names that nothing fills, at the line it is named on: the field is put in empty. */
+function bodyFieldProblems(template: Template, text: string, firstLine: number, at: At): Problem[] {
+  const lines = text.split("\n");
+  return template.fields.flatMap((field) => {
     const head = field.split(".")[0] ?? "";
-    if ((BODY_FIELDS as readonly string[]).includes(head)) continue;
-    const named = bodyLines.findIndex((text) => [...text.matchAll(/\{\{\s*[#^/]?\s*([^}]*?)\s*\}\}/g)].some((tag) => tag[1] === field));
-    problems.push(problemAt(at, split.bodyLine + Math.max(named, 0), `The body names {{${field}}}, which nothing fills: a body may name ${BODY_FIELDS.map((name) => `{{${name}}}`).join(", ")}. It is put in empty.`));
+    if ((BODY_FIELDS as readonly string[]).includes(head)) return [];
+    const named = lines.findIndex((line) => [...line.matchAll(/\{\{\s*[#^/]?\s*([^}]*?)\s*\}\}/g)].some((tag) => tag[1] === field));
+    return [problemAt(at, firstLine + Math.max(named, 0), `The body names {{${field}}}, which nothing fills: a body may name ${BODY_FIELDS.map((name) => `{{${name}}}`).join(", ")}. It is put in empty.`)];
+  });
+}
+
+// ---------------------------------------------------------------- a definition as a folder
+
+/** What a header gives a definition, before what every definition carries besides: its form, its parts, its sources, its keys. */
+export type HeaderFields = Omit<AgentDefinition, "form" | "parts" | "sources" | "keys" | "toolStates">;
+
+/** The line that opens and closes a header. */
+const FENCE = /^---[ \t]*$/;
+
+/**
+ * A part of an agent's folder (`4.01-definitions.md`, section 3.3): prose alone, a template that
+ * may name `BODY_FIELDS` as a body may. One that opens with a header is said so, and the header is
+ * not read; the part is what follows it.
+ */
+export function readPart(file: FileText): { template?: Template; problems: Problem[] } {
+  const at = { path: file.path, level: file.level };
+  const lines = normalized(file.text).split("\n");
+  const problems: Problem[] = [];
+  let first = 1;
+  let body = lines;
+  const end = FENCE.test(lines[0] ?? "") ? lines.findIndex((line, i) => i > 0 && FENCE.test(line)) : -1;
+  if (end !== -1) {
+    problems.push(problemAt(at, 1, partHeader(file.path.slice(file.path.lastIndexOf("/") + 1))));
+    body = lines.slice(end + 1);
+    first = end + 2;
   }
+  const text = body.join("\n");
+  const parsed = parseTemplate(text, { ...at, firstLine: first });
+  problems.push(...parsed.problems);
+  if (parsed.template === undefined) return { problems };
+  problems.push(...bodyFieldProblems(parsed.template, text, first, at));
+  return { template: parsed.template, problems };
+}
+
+/** The parts' templates as one, for a reader of a definition's whole prose: each rendered alone, joined by a blank line. */
+function joinedParts(parts: readonly DefinitionPart[]): Template {
+  const only = parts.length === 1 ? parts[0] : undefined;
+  if (only !== undefined) return only.template;
+  const GAP = "\n\n";
+  return {
+    text: parts.map((part) => part.template.text.trimEnd()).join(GAP),
+    fields: [...new Set(parts.flatMap((part) => part.template.fields))],
+    render(fields) {
+      const each = parts.map((part) => part.template.render(fields));
+      return { text: each.map((one) => one.text.trimEnd()).join(GAP), missing: [...new Set(each.flatMap((one) => one.missing))] };
+    },
+  };
+}
+
+/** A `given:` name's state as an entry of `given` (`first:at-hand:<item>` is `first-at-hand`), and the name without its marks. */
+function givenEntry(written: string): { name: string; state: string } {
+  const first = written.startsWith(FIRST_MARK);
+  const rest = first ? written.slice(FIRST_MARK.length) : written;
+  const atHand = rest.startsWith(AT_HAND_MARK);
+  const name = atHand ? rest.slice(AT_HAND_MARK.length) : rest;
+  return { name, state: first && atHand ? "first-at-hand" : first ? "first" : atHand ? "at-hand" : "on" };
+}
+
+/** An entry of `given` as a name `given:` writes, its marks in front (`first`, `at-hand`, both). */
+function givenName(entry: { name: string; state: string }): string {
+  if (entry.state === "first") return `${FIRST_MARK}${entry.name}`;
+  if (entry.state === "at-hand") return `${AT_HAND_MARK}${entry.name}`;
+  if (entry.state === "first-at-hand") return `${FIRST_MARK}${AT_HAND_MARK}${entry.name}`;
+  return entry.name;
+}
+
+/**
+ * A whole file's definition with each name in it that moved read as the new one (section 8.2): a
+ * definition its `starts:` or `writer:` names, a session or a window its `speaks:` names, a skill of
+ * its `skills:`, a family of its `out_of_reach:`. As it is where none moved.
+ */
+export function movedHeader(definition: AgentDefinition, moves: Moves): AgentDefinition {
+  const starts = definition.starts?.map((name) => moves.definition(name));
+  const speaks = definition.speaks?.map((pattern) => moves.pattern(pattern));
+  const writer = definition.writer === undefined ? undefined : moves.definition(definition.writer);
+  const skills = definition.skills === undefined ? undefined : Object.fromEntries(Object.entries(definition.skills).map(([skill, mode]) => [skill === EVERY ? skill : moves.skill(skill), mode]));
+  const outOfReach = definition.outOfReach.map((family) => moves.family(family));
+  const same = (a: readonly string[] | undefined, b: readonly string[] | undefined): boolean => a === b || (a !== undefined && b !== undefined && a.length === b.length && a.every((one, at) => one === b[at]));
+  if (same(starts, definition.starts) && same(speaks, definition.speaks) && writer === definition.writer && same(Object.keys(skills ?? {}), Object.keys(definition.skills ?? {})) && same(outOfReach, definition.outOfReach)) return definition;
+  return { ...definition, ...(starts !== undefined ? { starts } : {}), ...(speaks !== undefined ? { speaks } : {}), ...(writer !== undefined ? { writer } : {}), ...(skills !== undefined ? { skills } : {}), outOfReach };
+}
+
+/**
+ * A whole file's header as the keys of a folder (section 8.2), read in the place of every folder of
+ * ours: each field under the key that stands for it, at the field's line, and what the host added
+ * out of reach but where its own `tools:` names it.
+ */
+export function headerPlace(fields: HeaderFields, lines: readonly string[], added: Moves["added"]): Place {
+  const line = (field: string): number | undefined => fieldLine(lines, field);
+  const file = (kind: FolderFileKind, general: SectionKeys, more: [string, SectionKeys][] = []): FolderFile => ({ kind, path: fields.source.path, level: fields.source.level, sections: new Map([["", general], ...more]), tools: [] });
+  const entries = (into: SectionKeys, mapping: string, names: Iterable<[string, string]>, at: number | undefined): void => {
+    const kept = new Map<string, WrittenEntry>();
+    for (const [name, state] of names) kept.set(name, { state, line: at });
+    into.entries.set(mapping, kept);
+  };
+  const agent = emptySection();
+  const set = (into: SectionKeys, key: string, value: string | number | boolean | undefined, at: number | undefined): void => {
+    if (value !== undefined) into.keys.set(key, { value, line: at });
+  };
+  if (fields.description !== "") set(agent, "description", fields.description, line("description"));
+  set(agent, "tier", fields.tier, line("tier"));
+  set(agent, "lane", fields.lane, line("lane"));
+  set(agent, "standing", fields.standing, line("standing"));
+  set(agent, "writer", fields.writer, line("writer"));
+  const config = emptySection();
+  set(config, "connection", fields.model, line("model"));
+  set(config, "effort", fields.effort, line("effort"));
+  set(config, "toolsAs", fields.toolsAs, line("tools_as"));
+  for (const [limit, value] of Object.entries(fields.limits)) set(config, `limits.${limit === "time" ? "seconds" : limit === "callTime" ? "callSeconds" : limit}`, limit === "time" || limit === "callTime" ? value / 1000 : value, line("limits"));
+  const tools = emptySection();
+  entries(tools, "tools", [...fields.tools.map((tool): [string, string] => [tool, "held"]), ...[...added.tools].filter((tool) => !fields.tools.includes(tool)).map((tool): [string, string] => [tool, "off"])], line("tools"));
+  entries(tools, "families", [...fields.outOfReach, ...added.families].map((family): [string, string] => [family, "out"]), line("out_of_reach"));
+  const skills = emptySection();
+  if (fields.skills !== undefined) entries(skills, "skills", Object.entries(fields.skills), line("skills"));
+  const permissions = emptySection();
+  entries(permissions, "start", fields.starts === undefined ? [[EVERY, "yes"]] : [...fields.starts.map((name): [string, string] => [name, "yes"]), [EVERY, "no"]], line("starts"));
+  entries(permissions, "speak", fields.speaks === undefined ? [[EVERY, "yes"]] : [...fields.speaks.map((name): [string, string] => [name, "yes"]), [EVERY, "no"]], line("speaks"));
+  const context = emptySection();
+  entries(context, "reads", fields.reads.map((name): [string, string] => [name, "on"]), line("reads"));
+  entries(context, "given", fields.given.map((name): [string, string] => { const entry = givenEntry(name); return [entry.name, entry.state]; }), line("given"));
+  entries(context, "opening", fields.opening.map((name): [string, string] => [name, "on"]), line("opening"));
+  const purposes = Object.entries(fields.purposes ?? {}).map(([purpose, names]): [string, SectionKeys] => {
+    const section = emptySection();
+    entries(section, "given", [...names.map((name): [string, string] => { const entry = givenEntry(name); return [entry.name, entry.state]; }), [EVERY, "off"]], line("purposes"));
+    return [`for.${purpose}`, section];
+  });
+  return {
+    level: fields.source.level,
+    folder: fields.name,
+    own: true,
+    whole: true,
+    files: { agent: file("agent", agent), config: file("config", config), tools: file("tools", tools), skills: file("skills", skills), permissions: file("permissions", permissions), context: file("context", context, purposes) },
+  };
+}
+
+/** Every key a place sets in its general keys, each with where it is set: the sources of a definition that is one file alone. */
+function placeSources(place: Place): DefinitionKeySource[] {
+  const out: DefinitionKeySource[] = [];
+  for (const kind of FOLDER_FILES) {
+    const file = place.files[kind];
+    const keys = file?.sections.get("");
+    if (file === undefined || keys === undefined) continue;
+    const at = (key: readonly string[], line: number | undefined): DefinitionKeySource => ({ key: pathText(key), path: file.path, level: file.level, ...(line !== undefined ? { line } : {}) });
+    for (const [path, written] of keys.keys) out.push(at(path.split("."), written.line));
+    for (const [mapping, entries] of keys.entries) for (const [name, written] of entries) if (written.line !== undefined) out.push(at([mapping, name], written.line));
+  }
+  return out;
+}
+
+/** What a definition's folder is read from: its places, its own folder's markdown, the whole file in ours' place, and the run. */
+export interface FolderReading {
+  name: string;
+  chain: Chain;
+  /** Each markdown file of its own folder by its name without `.md`, each level's that has one, farthest first; `file` undefined where it could not be read. */
+  parts: ReadonlyMap<string, readonly { level: LayerLevel; path: string; file: FileText | undefined }[]>;
+  /** The whole file read in ours' place, where there is one: its header's fields, its farther files of the name. */
+  whole?: AgentDefinition;
+  /** Its own `agent.yml` at the nearest level that has one, else where it would be at the nearest level that has its folder. */
+  home: { path: string; level: LayerLevel; hash?: string };
+  run: RunAs;
+  moves: Moves;
+}
+
+/**
+ * An agent's definition from its folder (`4.01-definitions.md`, sections 2 to 3.3), as one run reads
+ * it, or from a whole file of its name with the user's keys over it (section 8.2): each key by the
+ * one order, filling the field a header's would; its parts in the order `prompt` gives, `identity`,
+ * `system-prompt` and the user's own `<name>.md` where nothing sets it; and what is wrong in it,
+ * at the line it concerns.
+ */
+export function definitionOf(reading: FolderReading): { definition: AgentDefinition; problems: Problem[] } {
+  const { name, chain, whole, run, moves } = reading;
+  const keys = new Keys(chain, run);
+  const problems: Problem[] = [];
+  const said = (source: DefinitionKeySource, message: string): void => {
+    problems.push(problemAt({ path: source.path, level: source.level }, source.line, message));
+  };
+  const value = (kind: FolderFileKind, path: string): JsonValue | undefined => keys.key(kind, path)?.value ?? undefined;
+  const text = (kind: FolderFileKind, path: string): string | undefined => {
+    const found = value(kind, path);
+    return typeof found === "string" ? found : undefined;
+  };
+  const on = (kind: FolderFileKind, mapping: string, states: readonly string[] = ["on"]): Ordered[] => keys.entries(kind, mapping).filter((entry) => states.includes(entry.state));
+  /** Whether a place of the user's that stands over the whole file sets anything of a key or a mapping, in a section of this run: where none does, the header's field stands as it is. */
+  const usersSet = (kind: FolderFileKind, path: string): boolean => whole === undefined || keys.sets(kind, path, true);
+
+  // Its parts (section 3.3), in the order of `prompt`.
+  const parts: DefinitionPart[] = [];
+  const unset = !keys.sets("context", "prompt");
+  const laid = unset ? [IDENTITY, SYSTEM_PROMPT, OWN_PART].map((part) => ({ name: part, source: undefined })) : on("context", "prompt").map((entry) => ({ name: entry.name, source: entry.source }));
+  const usable = (level: LayerLevel): boolean => whole === undefined || LEVEL_ORDER.indexOf(level) >= LEVEL_ORDER.indexOf(whole.source.level);
+  const partOf = (one: { level: LayerLevel; path: string; file: FileText | undefined }, stack: string, layered?: true): void => {
+    if (one.file === undefined) return;
+    const read = readPart(one.file);
+    problems.push(...read.problems);
+    if (read.template !== undefined) parts.push({ part: stack, template: read.template, source: { path: one.file.path, level: one.file.level, hash: one.file.hash }, ...(layered !== undefined ? { layered } : {}) });
+  };
+  for (const { name: entry, source } of laid) {
+    if (entry === OWN_PART) {
+      for (const one of reading.parts.get(name) ?? []) if (usable(one.level)) partOf(one, `${itemKey("agents", name)}/${name}`, true);
+      continue;
+    }
+    const nearest = (reading.parts.get(entry) ?? []).filter((one) => usable(one.level)).at(-1);
+    if (nearest !== undefined) {
+      partOf(nearest, `${itemKey("agents", name)}/${entry}`);
+      continue;
+    }
+    // A whole file's body is its system prompt, at its own level: a part of the folder at that level or nearer stands over it.
+    if (whole !== undefined && entry === SYSTEM_PROMPT) {
+      parts.push({ part: itemKey("agents", name), template: whole.instructions, source: whole.source });
+      continue;
+    }
+    if (source !== undefined) said(source, promptNothing(entry));
+  }
+
+  // Its general keys, each where a header's field stood (section 2's table).
+  const description = whole !== undefined && !usersSet("agent", "description") ? whole.description : (text("agent", "description") ?? "");
+  if (whole === undefined && description === "") problems.push(problemAt({ path: reading.home.path, level: reading.home.level }, reading.home.hash !== undefined ? 1 : undefined, NEEDS_DESCRIPTION));
+  const model = text("config", "connection");
+  const effort = EFFORTS.find((one) => one === value("config", "effort"));
+  const toolsAs = TOOLS_AS.find((one) => one === value("config", "toolsAs"));
+  const tools = whole !== undefined && !usersSet("tools", "tools") && moves.added.tools.size === 0 ? whole.tools : on("tools", "tools", ["held"]).map((entry) => entry.name);
+  const outOfReach = whole !== undefined && !usersSet("tools", "families") && moves.added.families.size === 0 ? whole.outOfReach : on("tools", "families", ["out"]).map((entry) => entry.name);
+  // An entry of `reads` in a folder for many agents adds to its instruction files only where its own files read one (section 8.1).
+  const reads = (() => {
+    if (whole !== undefined && !usersSet("context", "reads")) return whole.reads;
+    const all = on("context", "reads");
+    const own = all.some((entry) => entry.own && entry.name !== RULES_READ);
+    return all.filter((entry) => own || entry.own).map((entry) => entry.name);
+  })();
+  const given = whole !== undefined ? whole.given : on("context", "given", ["on", "first", "at-hand", "first-at-hand"]).map(givenName);
+  const purposes = whole !== undefined ? whole.purposes : purposesOf(chain, run);
+  const opening = whole !== undefined ? whole.opening : on("context", "opening").map((entry) => entry.name);
+  const permitted = (mapping: "start" | "speak"): string[] | undefined => {
+    if (keys.entry("permissions", mapping, [EVERY])?.state === "yes") return undefined;
+    return keys.entries("permissions", mapping).filter((entry) => entry.state === "yes").map((entry) => entry.name);
+  };
+  const starts = whole !== undefined ? whole.starts : permitted("start");
+  const speaks = whole !== undefined ? whole.speaks : permitted("speak");
+  const limits: DefinitionLimits = whole !== undefined && !usersSet("config", "limits") ? whole.limits : {};
+  if (whole === undefined || usersSet("config", "limits")) {
+    for (const key of LIMITS) {
+      const written = key === "time" ? "seconds" : key === "callTime" ? "callSeconds" : key;
+      const found = value("config", `limits.${written}`);
+      if (typeof found === "number") limits[key] = key === "time" || key === "callTime" ? found * 1000 : found;
+    }
+  }
+  let skills: Record<string, SkillMode> | undefined = whole !== undefined && !usersSet("skills", "skills") ? whole.skills : undefined;
+  if (whole === undefined || usersSet("skills", "skills")) {
+    const named = keys.entries("skills", "skills");
+    const every = keys.entry("skills", "skills", [EVERY]);
+    if (named.length > 0 || every !== undefined) skills = Object.fromEntries([...named.map((entry) => [entry.name, entry.state]), ...(every !== undefined ? [[EVERY, every.state]] : [])]) as Record<string, SkillMode>;
+  }
+  const writer = whole !== undefined ? whole.writer : text("agent", "writer");
+  const tier = whole !== undefined && !usersSet("agent", "tier") ? whole.tier : text("agent", "tier");
+  const lane = whole !== undefined && !usersSet("agent", "lane") ? whole.lane : text("agent", "lane");
+  const standing = whole !== undefined ? whole.standing : value("agent", "standing") === true ? (true as const) : undefined;
+  const states = keys.toolStates();
+  const toolStates = whole === undefined || moves.added.tools.size > 0 || moves.added.families.size > 0 || usersSet("tools", "tools") || usersSet("tools", "families") ? states : undefined;
+  const nearest = parts.reduce<DefinitionPart | undefined>((near, part) => (near === undefined || LEVEL_ORDER.indexOf(part.source.level) > LEVEL_ORDER.indexOf(near.source.level) ? part : near), undefined);
+  const source = whole?.source ?? (reading.home.hash !== undefined ? { path: reading.home.path, level: reading.home.level, hash: reading.home.hash } : (nearest?.source ?? { path: reading.home.path, level: reading.home.level, hash: "" }));
+  const sources = [...keys.sources(), ...keys.held()];
+  for (const problem of keys.misplaced) said(problem.source, beforeNothing(problem.name, problem.mapping));
   return {
     definition: {
       name,
@@ -398,12 +701,12 @@ export function parseDefinition(file: FileText, name: string, replaces: Replaced
       ...(model !== undefined ? { model } : {}),
       ...(effort !== undefined ? { effort } : {}),
       ...(toolsAs !== undefined ? { toolsAs } : {}),
-      tools,
-      outOfReach,
-      reads,
-      given,
+      tools: [...tools],
+      outOfReach: [...outOfReach],
+      reads: [...reads],
+      given: [...given],
       ...(purposes !== undefined ? { purposes } : {}),
-      opening,
+      opening: [...opening],
       ...(starts !== undefined ? { starts } : {}),
       limits,
       ...(skills !== undefined ? { skills } : {}),
@@ -412,10 +715,64 @@ export function parseDefinition(file: FileText, name: string, replaces: Replaced
       ...(lane !== undefined ? { lane } : {}),
       ...(standing !== undefined ? { standing } : {}),
       ...(speaks !== undefined ? { speaks } : {}),
-      instructions: body.template,
-      source: { path: file.path, level: file.level, hash: file.hash },
-      replaces,
+      instructions: joinedParts(parts),
+      source,
+      replaces: whole?.replaces ?? [],
+      form: whole !== undefined ? "file" : "folder",
+      parts,
+      sources,
+      keys,
+      ...(toolStates !== undefined && toolStates.sections.length > 0 ? { toolStates } : {}),
     },
     problems,
   };
+}
+
+/** The name `reads` gives the always-on rules an agent is named in, which is no instruction file. */
+const RULES_READ = "rules";
+
+/** What a folder's agent is handed for each purpose its files declare (each `for.<purpose>` section of any of them): `given` as a run for that purpose reads it. */
+function purposesOf(chain: Chain, run: RunAs): Record<string, string[]> | undefined {
+  const declared = new Set<string>();
+  for (const place of chain.places) for (const file of Object.values(place.files)) for (const section of file?.sections.keys() ?? []) if (section.startsWith("for.")) declared.add(section.slice("for.".length));
+  if (declared.size === 0) return undefined;
+  return Object.fromEntries(
+    [...declared].map((purpose) => [
+      purpose,
+      new Keys(chain, { ...run, purpose })
+        .entries("context", "given")
+        .filter((entry) => entry.state !== "off")
+        .map(givenName),
+    ]),
+  );
+}
+
+/** Whether a definition's agents may start `agent` (`start`, by the one order; a whole file's `starts:`, absent: any). */
+export function mayStart(definition: Pick<AgentDefinition, "form" | "starts" | "keys">, agent: string): boolean {
+  if (definition.form === "file") return definition.starts === undefined || definition.starts.includes(agent);
+  return definition.keys.entry("permissions", "start", [agent])?.state === "yes";
+}
+
+/**
+ * Whether a definition's agents may speak to whom `names` name (a session's address and the name it
+ * was written by, or a window's name): `speak`'s closest entry says yes, or for a whole file a pattern
+ * of `speaks:` names one (absent: any). `resolves` says whether an entry written with a name the host
+ * resolves (`@character:Wren`) names the same session, which counts as the entry's own name.
+ */
+export async function maySpeak(definition: Pick<AgentDefinition, "form" | "speaks" | "keys">, names: readonly string[], resolves?: (entry: string) => Promise<boolean>): Promise<boolean> {
+  if (definition.form === "file") {
+    if (definition.speaks === undefined) return true;
+    if (definition.speaks.some((pattern) => names.some((name) => globMatches(pattern, name)))) return true;
+    for (const pattern of definition.speaks) if (!pattern.includes("*") && resolves !== undefined && (await resolves(pattern))) return true;
+    return false;
+  }
+  const own = definition.keys.entries("permissions", "speak").find((entry) => names.includes(entry.name));
+  if (own !== undefined) return own.state === "yes";
+  if (resolves !== undefined) for (const entry of definition.keys.entries("permissions", "speak")) if (entry.name.startsWith("@") && !isPattern(entry.name) && (await resolves(entry.name))) return entry.state === "yes";
+  return definition.keys.entry("permissions", "speak", names)?.state === "yes";
+}
+
+/** Whether a pattern (`@character:*`, `@gm`, a window's name; `*` any run of characters) names `name`. */
+function globMatches(pattern: string, name: string): boolean {
+  return new RegExp(`^${pattern.split("*").map((piece) => piece.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`).test(name);
 }

@@ -38,7 +38,7 @@ import { Turn, type TurnCore } from "./turn";
 import { haltedRun, resumableOf, tooOld } from "./resume";
 import { Talks } from "./talk";
 import { Registry } from "../tools";
-import { leavingOutProblems, worded } from "../tools/registry";
+import { leavingOutProblems, namedToolsProblems, worded } from "../tools/registry";
 import { UsageBook } from "./usage";
 import { StandingRecords } from "../durable/standing";
 import { Standing } from "../standing/standing";
@@ -473,10 +473,11 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
 
     async problems(scope) {
       const guidance = loadGuidance(env.files, scope);
-      const [found, leaving] = await Promise.all([guidance.problems(), guidance.leavingOut()]);
-      if (leaving.length === 0) return found;
-      // A tool file that leaves arguments out is judged against its tool as this scope's runs are given it.
-      return [...found, ...leavingOutProblems(leaving, (await registryOf(scope)).registry.all())];
+      const [found, leaving, named] = await Promise.all([guidance.problems(), guidance.leavingOut(), guidance.toolsNamed()]);
+      if (leaving.length === 0 && named.length === 0) return found;
+      // A tool file that leaves arguments out is judged against its tool as this scope's runs are given it, and a tool or a family an agent's folder names against those tools.
+      const tools = (await registryOf(scope)).registry.all();
+      return [...found, ...leavingOutProblems(leaving, tools), ...namedToolsProblems(named, tools)];
     },
 
     async close() {

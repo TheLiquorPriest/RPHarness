@@ -457,9 +457,15 @@ export async function readSettingsOf<const G extends readonly Group[]>(groups: G
 /** What a read of every setting needs of the host: its file port, its log, and its own setting keys, which share the harness's sections. */
 export type SettingsHost = Pick<Environment, "files" | "log" | "settingKeys">;
 
-/** The settings of a scope, as its config files set them over the defaults; a key the harness does not read, or reads no longer, in a section of its own is logged, but the host's own (`Environment.settingKeys`). */
+/**
+ * The settings of a scope, as its config files set them over the defaults; a key the harness does not read, or reads no longer, in a section of its own is logged, but the host's own (`Environment.settingKeys`).
+ * The definitions `turn.lead` and `tools.reader` name by a name that moved are the new ones (`FilesPort.moved`).
+ */
 export async function readSettings(guidance: Guidance, host: SettingsHost, scope: Scope | UserScope): Promise<Settings> {
-  return settingsFrom(GROUPS, await levelConfigs(guidance, host.files, scope, host.log), host.log, { gone: GONE, hostKeys: host.settingKeys ?? [] });
+  const [levels, moves] = await Promise.all([levelConfigs(guidance, host.files, scope, host.log), guidance.moved()]);
+  const settings = settingsFrom(GROUPS, levels, host.log, { gone: GONE, hostKeys: host.settingKeys ?? [] });
+  if (moves.none) return settings;
+  return { ...settings, ...(typeof settings.lead === "string" ? { lead: moves.definition(settings.lead) } : {}), ...(typeof settings.reader === "string" ? { reader: moves.definition(settings.reader) } : {}) };
 }
 
 /** Each level's config file of a scope, farthest first, as the settings are read from them: what a read that says which level sets a value walks. */

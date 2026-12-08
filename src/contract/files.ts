@@ -283,6 +283,28 @@ export interface Unapplied {
   matches?: number;
 }
 
+/**
+ * The names of the host's that changed (`4.01-definitions.md`, section 7), each old name to its new
+ * one: a definition, a skill, a family of tools, a shared window by its name or by a pattern (`*` any
+ * run of characters). Wherever a file or a call names an old one it is read as the new: a folder or a
+ * whole file kept under a definition's old name is read as the new one's, a standing session kept
+ * under it goes on under the new. And what the host added since its definitions could be written as
+ * one file: those tools and families reach a definition written so only where its own `tools:` names
+ * them, or a tool's or a family's own entry of the user's at its level or nearer does.
+ */
+export interface Moved {
+  definitions?: Readonly<Record<string, string>>;
+  skills?: Readonly<Record<string, string>>;
+  families?: Readonly<Record<string, string>>;
+  /**
+   * A window's name or a pattern (`campfire/*`) to a name or a pattern (`play/*`). One that moves to a
+   * pattern is read in patterns alone (a definition's `speak`, a whole file's `speaks:`); a call that
+   * names a window is read through those that move a name to a name.
+   */
+  windows?: Readonly<Record<string, string>>;
+  added?: { readonly tools?: readonly string[]; readonly families?: readonly string[] };
+}
+
 export interface FilesPort {
   /**
    * The levels in load order, farthest first: shipped < global < character < chat (§5.2). The chat
@@ -295,6 +317,8 @@ export interface FilesPort {
    * With `agent`, that agent's own places too (`own`, `reads`); a host that gives none answers as without it.
    */
   places(scope: RunScope, agent?: AgentRef): Promise<Places>;
+  /** The names that moved for a scope, and what was added (`Moved`). Without it, no name moved and nothing was added. */
+  moved?(scope: Scope | UserScope): Promise<Moved>;
   /**
    * Reads a file, or the lines `range` names. With a scope that names only the user, a path at a
    * character's or a chat's level (the root among them) is refused as `outside`, `writable` empty.

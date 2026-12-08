@@ -185,12 +185,15 @@ export interface JobHearing {
 /** Makes a job's run and its first agent, or gives the answer (in `.prompts/delegation.md`'s words) that says why none can be made; for the owner's words to a standing session, a run of their own with no first agent (`ask.owner`). */
 export function prepareJob(core: JobCore, ask: JobAsk & { owner: { signal: AbortSignal } }): Promise<OwnerRun>;
 export function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJob | LoopToolResult | JobHooked>;
-export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJob | LoopToolResult | JobHooked | OwnerRun> {
+export async function prepareJob(core: JobCore, asked: JobAsk): Promise<PreparedJob | LoopToolResult | JobHooked | OwnerRun> {
   const { env } = core;
-  const { scope } = ask;
+  const { scope } = asked;
   // Each part rendered for the job's agents keeps the values it was rendered with, for the Prompts page's preview (C17).
   const guidance = loadGuidance(env.files, scope, { rendered: core.fields.keeper(env.store, scope, env.log) });
-  const [settings, places, toolNotices, goOn, broke] = await Promise.all([readSettings(guidance, env, scope), env.files.places(scope), guidance.part("tool-notices"), guidance.part("continue-after-rule"), guidance.part("continue-after-break")]);
+  const [settings, places, toolNotices, goOn, broke, moves] = await Promise.all([readSettings(guidance, env, scope), env.files.places(scope), guidance.part("tool-notices"), guidance.part("continue-after-rule"), guidance.part("continue-after-break"), guidance.moved()]);
+  // A job asked of a definition by a name that moved, or kept under one, goes on under the new name.
+  const named = moves.definition(asked.call.agent);
+  const ask: JobAsk = named === asked.call.agent ? asked : { ...asked, call: { ...asked.call, agent: named } };
   const answers = lines(toolNotices);
   const words: Words = (name, fields) => answers?.line(name, fields);
   const texts = runnerTexts(words, template(goOn), template(broke), settings.schemaShown);
@@ -468,7 +471,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
       reach: {
         of: async (agent) => {
           const definition = await guidance.definition(agent.definition);
-          return { tools: registry?.all() ?? [], fixed: definition?.tools ?? [], outOfReach: definition?.outOfReach ?? [] };
+          return { tools: registry?.all() ?? [], fixed: definition?.tools ?? [], outOfReach: definition?.outOfReach ?? [], ...(definition?.toolStates !== undefined ? { states: definition.toolStates } : {}) };
         },
         run: runAs,
       },

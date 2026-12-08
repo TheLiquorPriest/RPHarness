@@ -21,7 +21,7 @@
 // until he answers.
 import type { DelegateCall } from "../agents/tools";
 import type { JobAnswer, JobDayCount, JobLimits, JobPage, JobQuery, JobRefusal, JobResumeOptions, JobsApi, JobStart, JobState, JobStopper, JobSwitches, JobView, JsonValue, LimitHit, ResumePoint, RunScope, Scope, TagCheck, ToolCtx, Usage, UserScope } from "../contract";
-import { givenFor, loadGuidance, purposeFields } from "../files";
+import { givenFor, loadGuidance, mayStart, purposeFields } from "../files";
 import type { Fields, LinesPart } from "../files/api";
 import { lines } from "../harness/means";
 import { type ConnectionCounts, jobCountsFor, readSettings, type Settings } from "../harness/settings";
@@ -171,15 +171,17 @@ export class Jobs implements JobsApi, JobsWork {
         run.started -= 1;
         return found;
       }
-      // A definition's `starts:` names the profiles its agent may start, a job's agent among them; without the line, any.
-      const starts = (await guidance.definition(ctx.agent.definition))?.starts;
-      if (starts !== undefined && !starts.includes(found.asked.agent)) {
+      // A definition named by a name that moved is the new one. A definition's `start` (a whole file's `starts:`) names the profiles its agent may start, a job's agent among them; a whole file without the line, any.
+      const moved: DelegateCall = { ...found.asked, agent: (await guidance.moved()).definition(found.asked.agent) };
+      const own = await guidance.definition(ctx.agent.definition);
+      if (own !== undefined && !mayStart(own, moved.agent)) {
         run.started -= 1;
-        return answer(part?.line("not_allowed", { agent: found.asked.agent, starts: [...starts], ...(starts.length > 0 ? { listed: true } : {}) }), true);
+        const starts = own.starts ?? [];
+        return answer(part?.line("not_allowed", { agent: moved.agent, starts: [...starts], ...(starts.length > 0 ? { listed: true } : {}) }), true);
       }
       const { limits } = found;
       // A name of the starting turn's folder is kept by its whole path: the job runs in a session of its own, whose turn folder is another.
-      const asked: DelegateCall = { ...found.asked, attach: await Promise.all(found.asked.attach.map((ref) => startedRef(this.#core.env.files, scope, ref))) };
+      const asked: DelegateCall = { ...moved, attach: await Promise.all(moved.attach.map((ref) => startedRef(this.#core.env.files, scope, ref))) };
       // His own starts in this chat built first: no job of an agent's is built in the instant his is.
       await this.#ownBuilt(scope.user, scope.chat);
       begun = await this.#begin({

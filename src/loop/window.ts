@@ -903,6 +903,8 @@ export class Window {
       // As its gate laid it: where its whole stands, which a rescue's line names; kept from before a restart where its gate is gone.
       const whole = saved?.whole ?? this.#d.rescue?.whole(message.toolCallId);
       this.#things.set(name, { name, kind: "call", what: { tool: message.toolName }, since: request.call - 1, text, tokens: tokensOf(text, this.#d.ratio()), state: "carried", ...(whole !== undefined ? { whole } : {}), call: { id: message.toolCallId, tool: message.toolName, result: message } });
+      // Where its whole stands is kept at this request, so a later run's rescue names that file.
+      if (whole?.path !== undefined && saved === undefined) this.#unkept = true;
     }
   }
 

@@ -216,5 +216,6 @@ for (const compacting of [false, true]) {
       if (JSON.stringify(said) !== JSON.stringify(told)) broken.push(`${at}: the answers said ${JSON.stringify(said)}, the trace was told ${JSON.stringify(told)}`);
     }
     expect(broken).toEqual([]);
-  });
+    // A run of every seed, each through the rig's provider, takes some three seconds alone: past bun's default of five under a loaded machine.
+  }, 30_000);
 }

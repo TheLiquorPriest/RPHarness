@@ -197,6 +197,16 @@ export class McpServers {
   }
 
   /**
+   * A server as a tool of the harness's own reaches it (the resource tools): its client once its switch
+   * is on and it is running, with what takes its secrets out of anything it says, or why there is none.
+   */
+  async reach(user: string, server: McpServer, terms: McpTerms): Promise<{ client: McpClient; clean: (text: string) => string } | { not: "waiting" | "off" } | { failed: string }> {
+    const running = await this.#running(user, server, terms);
+    if (!("running" in running)) return running;
+    return { client: running.running.client, clean: (text) => redact(text, running.secrets, { ...terms.secrets, wordsMost: Number.MAX_SAFE_INTEGER }) };
+  }
+
+  /**
    * The tools of the scope's servers that are switched on, each started or reached as it is first
    * needed: tools of the external tier under the server's family, their descriptions their guides'
    * (`.tools/<tool's name>.md`) where there is one, else the server's own. A server that waits, is
@@ -255,16 +265,29 @@ export class McpServers {
       });
     } catch (error) {
       if (ctx.signal.aborted) throw new Error("The call was stopped with its run.");
-      if (error instanceof McpTimeoutError) return answer(words("timed_out", { tool, seconds: terms.callMs / 1000 }), true);
+      // Nothing from its server, neither an answer nor word of its progress, for the setting's time: given up.
+      if (error instanceof McpTimeoutError) return answer(words("server_silent", { tool, seconds: terms.callMs / 1000 }), true);
       // A server that ended in the call, or was stopped for an answer past the read limit, is said; it is started again at the next call.
       if (error instanceof McpConnectionClosedError) return answer(words("server_stopped", { tool, server: server.name }), true);
       throw new Error(clean(`The MCP server ${server.name} failed the call: ${errorText(error)}`));
     }
+    // Each part as the model can take it: text and pictures as they are, an embedded text or picture as itself; what is neither is said in the file's lines, the resource a server only names with the tool that reads it, where its server offers resources.
+    const reads = running.running.client.serverCapabilities?.resources !== undefined;
     const content: ToolContent[] = [];
+    const said = (line: string | undefined): void => {
+      if (line !== undefined) content.push({ type: "text", text: clean(line) });
+    };
     for (const part of result.content) {
       if (part.type === "text") content.push({ type: "text", text: clean(part.text) });
       else if (part.type === "image") content.push({ type: "image", data: part.data, mimeType: part.mimeType });
-      else content.push({ type: "text", text: clean(JSON.stringify(part)) });
+      else if (part.type === "audio") said(words("mcp_audio", { tool, mime: part.mimeType }));
+      else if (part.type === "resource_link" && reads) said(words("mcp_resource_link", { name: part.title ?? part.name, uri: part.uri, server: server.name, read: "read_mcp_resource", ...(part.mimeType !== undefined ? { mime: part.mimeType } : {}), ...(part.size !== undefined ? { size: part.size } : {}), ...(part.description !== undefined ? { description: part.description } : {}) }));
+      else if (part.type === "resource") {
+        const resource = part.resource;
+        if ("text" in resource) content.push({ type: "text", text: clean(resource.text) });
+        else if (resource.mimeType?.startsWith("image/") === true) content.push({ type: "image", data: resource.blob, mimeType: resource.mimeType });
+        else said(words("mcp_binary", { uri: resource.uri, bytes: Buffer.byteLength(resource.blob, "base64"), ...(resource.mimeType !== undefined ? { mime: resource.mimeType } : {}) }));
+      } else content.push({ type: "text", text: clean(JSON.stringify(part)) });
     }
     if (content.length === 0 && result.structuredContent !== undefined) content.push({ type: "text", text: clean(JSON.stringify(result.structuredContent)) });
     const details: JsonValue = { server: server.name, ms: Math.round(performance.now() - started) };

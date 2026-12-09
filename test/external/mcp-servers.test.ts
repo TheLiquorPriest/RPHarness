@@ -83,10 +83,10 @@ test("a call stopped with its run ends as stopped", async () => {
   await pidsOf(tools);
 });
 
-test("a call past mcp.callTimeoutSeconds is given up and said", async () => {
+test("a call whose server sends nothing for mcp.callTimeoutSeconds is given up and said", async () => {
   const tools = await keep().tools(USER, [started()], guidance, terms({ callMs: 300 }), words);
   const slow = await toolNamed(tools, "slow").run({ ms: 2_000 }, ctx());
-  expect(lineOf(slow)).toEqual(["timed_out", { tool: toolNamed(tools, "slow").name, seconds: 0.3 }]);
+  expect(lineOf(slow)).toEqual(["server_silent", { tool: toolNamed(tools, "slow").name, seconds: 0.3 }]);
   expect(slow.error).toBe(true);
   await pidsOf(tools);
 });
@@ -196,5 +196,20 @@ test("a server that dies takes what it started with it", async () => {
   const { child } = await pidsOf(tools);
   expect(lineOf(await toolNamed(tools, "die").run({}, ctx()))[0]).toBe("server_stopped");
   expect(await ends(child)).toBe(true);
+  await pidsOf(tools);
+});
+
+test("each part of an answer as the model can take it: text, a picture and an embedded text as themselves; sound, a resource only named and data that is neither in their lines", async () => {
+  const tools = await keep().tools(USER, [started()], guidance, terms(), words);
+  const parts = await toolNamed(tools, "parts").run({}, ctx());
+  const tool = toolNamed(tools, "parts").name;
+  expect(parts.content).toEqual([
+    { type: "text", text: "a part" },
+    { type: "image", data: Buffer.from("fixture image").toString("base64"), mimeType: "image/png" },
+    { type: "text", text: words("mcp_audio", { tool, mime: "audio/wav" }) ?? "" },
+    { type: "text", text: words("mcp_resource_link", { name: "tide", uri: "fixture://tide", server: "harbor", read: "read_mcp_resource", mime: "text/plain", description: "The tide table." }) ?? "" },
+    { type: "text", text: "an embedded note" },
+    { type: "text", text: words("mcp_binary", { uri: "fixture://chart.bin", bytes: 13, mime: "application/octet-stream" }) ?? "" },
+  ]);
   await pidsOf(tools);
 });

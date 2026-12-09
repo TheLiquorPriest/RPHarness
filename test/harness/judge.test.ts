@@ -228,30 +228,77 @@ test("a classifier whose connection is gone is shown on the Rules page on a rule
   expect(judged(s)).toBe(2);
 });
 
-test("what the classifier spent is kept in Pi's ledger of the asking agent's conversation, under the classifier's model, and no conversation is made for it", async () => {
-  const classifier = scriptedClassifier([{ probability: 0.8, input: 40 }], { cost: CLASSIFIER_COST });
-  const s = (open = await stage({
-    durable: true,
-    config: CLASSIFIED,
-    classifier,
-    files: { ".agents/lead.md": LEAD, ".rules/fixture-reward.md": rule("interrupt: always\n") },
-    answers: [{ pieces: [{ text: "A reward awaits whoever climbs." }, { call: "todo", args: { items: [{ text: "climb the tower" }] } }] }, { pieces: [{ text: "<reply>The tower waits.</reply>" }] }],
-  }));
-  await s.turn(request("t1", { lead: "lead" }));
-  const file = await s.env.durable!.file({ user: USER, chat: CHAT, session: "s1" });
+/** The ledgers of the conversations that spent anything in a session's database, read after a restart: each one's models, by key. */
+async function spentLedgers(s: Stage, session: string): Promise<Record<string, { input: number; output: number; cost: { total: number } }>[]> {
+  const file = await s.env.durable!.file({ user: USER, chat: CHAT, session });
   await s.restart(true);
   const seat = await Seat.open({ file, restartLimit: 5, progressMs: 100, persistWithinMs: 1000, readOnly: true, report: () => undefined });
   try {
     const conversations = await seat.harness.commit((tx) => tx.scanConversations({}, 500), BACKGROUND_CONTEXT);
     const ledgers = await Promise.all(conversations.items.map((record) => seat.harness.snapshot(UsageDoc, record.id, BACKGROUND_CONTEXT)));
-    // One conversation spent anything, the lead's: its own calls and the classifier's beside them.
-    const spent = ledgers.filter((ledger) => ledger !== undefined && Object.keys(ledger.models).length > 0);
-    expect(spent).toHaveLength(1);
-    const ledger = spent[0]!;
-    expect(Object.keys(ledger.models).sort()).toEqual(["rig-classifier/scripted-classifier", "rig/scripted"]);
-    expect(ledger.models["rig-classifier/scripted-classifier"]).toMatchObject({ input: 40, output: 0 });
-    expect(ledger.models["rig-classifier/scripted-classifier"]?.cost.total).toBeCloseTo(0.000004, 12);
+    return ledgers.flatMap((ledger) => (ledger !== undefined && Object.keys(ledger.models).length > 0 ? [ledger.models] : []));
   } finally {
     await seat.close();
+  }
+}
+
+const KEEPER = "---\nname: keeper\ndescription: Fixture keeper of the tower.\nmodel: default\ntools: [todo]\n---\nFixture keeper: you keep the tower's records.\n";
+const asked = (agents: string, scope: string, extra = "") => `---\ndescription: Fixture - a reward promised.\nagents: [${agents}]\nscope: [${scope}]\nquestion: ${QUESTION}\n${extra}---\n${TEXT}\n`;
+
+test("what the classifier spent is kept in Pi's ledger of the asking agent's conversation, under the classifier's model, whenever it is answered, and no conversation is made for it: for what was written, for the reply, and for a job's", async () => {
+  const cases: { label: string; files: Record<string, string>; answers: Answer[]; job?: true }[] = [
+    {
+      label: "what was written, at once",
+      files: { ".agents/lead.md": LEAD, ".rules/fixture-reward.md": asked("lead", "text", "interrupt: always\n") },
+      answers: [{ pieces: [{ text: "A reward awaits whoever climbs." }, { call: "todo", args: { items: [{ text: "climb the tower" }] } }] }, { pieces: [{ text: "<reply>The tower waits.</reply>" }] }],
+    },
+    {
+      label: "the reply",
+      files: { ".agents/lead.md": LEAD, ".rules/fixture-reward.md": asked("lead", "reply") },
+      answers: [{ pieces: [{ text: "<reply>A reward awaits whoever climbs.</reply>" }] }, { pieces: [{ text: "Noted." }] }],
+    },
+    {
+      label: "a job's",
+      files: { ".agents/keeper.md": KEEPER, ".rules/fixture-reward.md": asked("keeper", "text") },
+      answers: [{ pieces: [{ text: "A reward awaits whoever climbs." }] }, { pieces: [{ text: "Noted." }] }],
+      job: true,
+    },
+  ];
+  for (const { label, files, answers, job } of cases) {
+    // The reply's question is answered once the lead's work has ended: the classifier's part is read only then.
+    let ended = async (): Promise<void> => undefined;
+    const s = (open = await stage({
+      durable: true,
+      config: CLASSIFIED,
+      classifier: scriptedClassifier([{ probability: 0.8, input: 40 }], { cost: CLASSIFIER_COST }),
+      files,
+      answers,
+      filesPort: (inner) => ({
+        layers: (scope) => inner.layers(scope),
+        readBytes: (scope, path, span) => inner.readBytes(scope, path, span),
+        places: (scope) => inner.places(scope),
+        find: (scope, query) => inner.find(scope, query),
+        read: async (scope, path, range) => {
+          if (path.endsWith(".prompts/classifier.md")) await ended();
+          return inner.read(scope, path, range);
+        },
+        write: (scope, path, op, by) => inner.write(scope, path, op, by),
+      }),
+    }));
+    if (label === "the reply") ended = () => s.trace.seen((record) => record.event.kind === "agent_ended" && record.agent?.definition === "lead");
+    let session = "s1";
+    if (job === true) {
+      const started = await s.harness.jobs.start(request("t1").scope, { agent: "keeper", brief: "Keep the records." });
+      if ("refused" in started) throw new Error(`The job was refused: ${JSON.stringify(started)}`);
+      session = started.scope.session;
+      await s.trace.seen(() => s.trace.of("job").some((record) => record.event.job.state === "done") && s.trace.of("rule_classified").length > 0);
+    } else await s.turn(request("t1", { lead: "lead" }));
+    // One conversation spent anything, the asking agent's: its own calls and the classifier's beside them.
+    const spent = await spentLedgers(s, session);
+    const classified = spent.map((models) => models["rig-classifier/scripted-classifier"]);
+    expect({ label, conversations: spent.length, keys: spent.map((models) => Object.keys(models).sort()), input: classified[0]?.input }).toEqual({ label, conversations: 1, keys: [["rig-classifier/scripted-classifier", "rig/scripted"]], input: 40 });
+    expect(classified[0]?.cost.total).toBeCloseTo(0.000004, 12);
+    await s.close();
+    open = undefined;
   }
 });

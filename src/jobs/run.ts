@@ -417,8 +417,11 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   const bounds = limits ?? budget;
   const working = new Set<{ runner: AgentRunner; work: Work }>();
   /** Tracks a run of the job's while it works, so that a stop or the job's time reaches it; a run made ready after the job was stopped, or after its time ran out, is stopped, or held at that limit, at once: nothing of it is sent. */
+  /** Every runner the job has run, by its agent's id, at work or done: a question about what one wrote, answered after its work ended, is still kept with its conversation. */
+  const ran = new Map<string, AgentRunner>();
   const track = (entry: { runner: AgentRunner; work: Work }): (() => void) => {
     working.add(entry);
+    ran.set(entry.runner.agent.id, entry.runner);
     if (halt.signal.aborted) entry.work.stop();
     else if (timeUp !== undefined) entry.runner.limit(timeUp);
     return () => working.delete(entry);
@@ -473,8 +476,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     track,
     keep: (agent) => runs.keep(agent),
     loop: (agent) => loops().own(agent),
-    // A classifier's spend on a question about what an agent wrote is kept with that agent's conversation, while it is at work; it stops with the job.
-    runner: (agent) => [...working].find((entry) => entry.runner.agent.id === agent.id)?.runner,
+    // A classifier's spend on a question about what an agent wrote is kept with that agent's conversation, whenever it is answered; it stops with the job.
+    runner: (agent) => ran.get(agent.id),
     signal: () => halt.signal,
     // A job has no briefing to hold a rule's text for.
     late: (agent, judged) => env.log.info("A rule's question was answered yes after its agent's work had ended; its text went to no agent.", { job: ask.id, agent: agent.id, rule: judged.fired.firing.rule }),
@@ -1006,6 +1009,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
           const work = runner.start(resumed ? { resume: true } : { messages }, { ...(ask.parent !== undefined ? { parent: ask.parent } : {}), given: first.given, sent: first.sent, ...(ask.goOn?.resume !== undefined ? { resumed: true } : {}), ...(room !== undefined ? { room: { ...room, added } } : {}) });
           entry = { runner, work };
           working.add(entry);
+          ran.set(runner.agent.id, runner);
           done = work.done;
         }
       }

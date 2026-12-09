@@ -388,6 +388,8 @@ export class Turn {
   #workflowsHanded: string[] = [];
   /** Every agent's work in flight, with its runner, so a stop or the turn's time reaches each. */
   readonly #working = new Set<{ runner: AgentRunner; work: Work }>();
+  /** Every agent's runner the turn has run, by the agent's id, at work or done: a question about what one wrote, answered after its work ended, is still kept with its conversation. */
+  readonly #ran = new Map<string, AgentRunner>();
   /** The turn's run as the cause of the stretches its words wake (`Standing.cause`). */
   #cause: CauseHandle | undefined;
   /** The shared windows the turn reaches: its own, its scene's and its chat's, and its reply as the window `reply`. */
@@ -1063,8 +1065,8 @@ export class Turn {
       late: (agent, judged) => this.#late(agent, judged),
       keep: (agent) => this.#agentRuns().keep(agent),
       loop: (agent) => this.#own(agent),
-      // A classifier's spend on a question about what an agent wrote is kept with that agent's conversation, while it is at work; it stops with the turn.
-      runner: (agent) => [...this.#working].find((entry) => entry.runner.agent.id === agent.id)?.runner,
+      // A classifier's spend on a question about what an agent wrote is kept with that agent's conversation, whenever it is answered; it stops with the turn.
+      runner: (agent) => this.#ran.get(agent.id),
       signal: () => this.#halt.signal,
     });
     this.#judges = judges;
@@ -1678,6 +1680,7 @@ export class Turn {
    */
   #track(entry: { runner: AgentRunner; work: Work }): () => void {
     this.#working.add(entry);
+    this.#ran.set(entry.runner.agent.id, entry.runner);
     if (this.#stopped) entry.work.stop();
     else if (this.#timeUp !== undefined) entry.runner.limit(this.#timeUp);
     return () => this.#working.delete(entry);

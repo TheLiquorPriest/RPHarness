@@ -63,7 +63,7 @@ export interface JudgeDeps {
   keep?(agent: AgentRef): KeepRequest | undefined;
   /** The loop a judge's call runs on: a conversation of its own on the run's seat (`TeamLoops.own`). */
   loop(agent: AgentRef): Promise<LoopMaker>;
-  /** The run's work of an agent, where it is at work: a classifier's spend on a question about what it wrote is kept with its conversation's, and observed under its span. Absent, or none at work: kept in the run's records alone. */
+  /** The runner of an agent the run has run, at work or done: a classifier's spend on a question about what it wrote is kept with its conversation's, and observed under its span. Absent, or none: kept in the run's records alone. */
   runner?(agent: AgentRef): AgentRunner | undefined;
   /** The run's stop: a classifier's call ends with it. */
   signal?(): AbortSignal;

@@ -270,9 +270,13 @@ export class EarlierChanged extends Error {
  * log held is in it. The earlier files and their folder are left as they were, byte for byte and
  * name for name, and need not be writable. Refused where they changed during the copy (a process of
  * an earlier build writing them): carried at the next open. Answers the SHA-256 of what was copied,
- * the file and its log.
+ * the file and its log, read from the copy (a clone on APFS shares the earlier file's blocks and not
+ * their cache, so the read brings in what the carry reads next); with `hashed` false, nothing is
+ * hashed (a copy looked into for its keys alone).
  */
-export function copyEarlier(path: string, to: string): string {
+export function copyEarlier(path: string, to: string): string;
+export function copyEarlier(path: string, to: string, hashed: false): void;
+export function copyEarlier(path: string, to: string, hashed = true): string | void {
   const parts = ["", "-wal", "-shm"];
   const state = (): string => JSON.stringify(parts.map((suffix) => {
     const one = statSync(`${path}${suffix}`, { throwIfNoEntry: false });
@@ -286,22 +290,24 @@ export function copyEarlier(path: string, to: string): string {
     // The copy is the chat's to write, whatever the earlier file's mode (a copy keeps it: one read-only is common).
     chmodSync(`${to}${suffix}`, 0o600);
   }
+  // What was copied, its file and its log: the same bytes are the same database.
+  const hash = hashed ? new Bun.CryptoHasher("sha256") : undefined;
+  if (hash !== undefined) {
+    // Read a piece at a time: the file may be larger than the memory the process may take.
+    const piece = Buffer.allocUnsafe(1 << 20);
+    for (const suffix of ["", "-wal"]) {
+      if (!existsSync(`${to}${suffix}`)) continue;
+      const fd = openSync(`${to}${suffix}`, "r");
+      try {
+        for (let read = readSync(fd, piece); read > 0; read = readSync(fd, piece)) hash.update(piece.subarray(0, read));
+      } finally {
+        closeSync(fd);
+      }
+    }
+  }
   if (state() !== before) {
     for (const suffix of parts) rmSync(`${to}${suffix}`, { force: true });
     throw new EarlierChanged(path);
-  }
-  // What was copied, its file and its log: the same bytes are the same database.
-  const hash = new Bun.CryptoHasher("sha256");
-  // Read a piece at a time: the file may be larger than the memory the process may take.
-  const piece = Buffer.allocUnsafe(1 << 20);
-  for (const suffix of ["", "-wal"]) {
-    if (!existsSync(`${to}${suffix}`)) continue;
-    const fd = openSync(`${to}${suffix}`, "r");
-    try {
-      for (let read = readSync(fd, piece); read > 0; read = readSync(fd, piece)) hash.update(piece.subarray(0, read));
-    } finally {
-      closeSync(fd);
-    }
   }
   // The copy's own: its log folded in, and the copy made a file of one piece (no log of its own), which a read alone can open as `copyInto`'s copies are.
   const db = new Database(to, { readwrite: true, create: false });
@@ -312,7 +318,7 @@ export function copyEarlier(path: string, to: string): string {
   } finally {
     db.close();
   }
-  return hash.digest("hex");
+  return hash?.digest("hex");
 }
 
 /**

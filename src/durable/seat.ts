@@ -802,6 +802,20 @@ export class Seat {
   }
 
   /**
+   * The bytes of each entry a scan of a conversation's history gives, as its record is stored, oldest
+   * first: the conversations `segments` name, each up to its `upper` entry where it is one a fork
+   * inherits from. pi durable bounds a page of entries by a count alone, so a reader that must hold
+   * about a bound's bytes at a time plans its pages by these. None for a seat in memory.
+   */
+  async entryBytes(segments: readonly { conversation: ConversationId; upper?: number }[]): Promise<{ ids: number[]; bytes: number[] }> {
+    if (this.#db === undefined || segments.length === 0) return { ids: [], bytes: [] };
+    const clauses = segments.map((segment) => (segment.upper === undefined ? "conversation_id = ?" : "(conversation_id = ? AND id <= ?)"));
+    const params = segments.flatMap((segment) => (segment.upper === undefined ? [segment.conversation as number] : [segment.conversation as number, segment.upper]));
+    const rows = await this.#db.all<{ id: number; bytes: number }>(`SELECT id, length(CAST(record AS BLOB)) AS bytes FROM entries WHERE ${clauses.join(" OR ")} ORDER BY id`, ...params);
+    return { ids: rows.map((row) => row.id), bytes: rows.map((row) => row.bytes) };
+  }
+
+  /**
    * Gives back the room of what was taken out of its database, between two of its commits, and folds
    * its log into it, emptied: the free pages at once (`incremental_vacuum`, which a database made with
    * `auto_vacuum = NONE` takes as nothing), or with `whole`, the database rewritten (`VACUUM`), its

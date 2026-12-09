@@ -246,7 +246,7 @@ function nameOf(folder: string, root: string, path: string): { name: string | un
   const copy = join(folder, `rph.carry-${root.replace(/[^A-Za-z0-9_-]/g, "-")}.sqlite`);
   removeCopy(copy);
   try {
-    copyEarlier(path, copy);
+    copyEarlier(path, copy, false);
     return { name: rootNamedBy(documentKeys(copy)) };
   } catch {
     return undefined;
@@ -457,11 +457,7 @@ async function* workOf(seat: Seat, handle: Conversation, context: Context, readi
   // The last record of the work, and the last one marked fresh, found from the newest entry back, keeping no other.
   let view: EntryRecord | undefined;
   let fresh: number | undefined;
-  let cursor: Parameters<Conversation["entries"]>[2];
-  let limit = 1;
-  for (;;) {
-    const page = await handle.entries({ order: "descending" }, limit, cursor, context);
-    limit = reading.page(page.items);
+  for await (const page of reading.pages(seat, handle, "descending", context)) {
     for (const entry of page.items) {
       if (entry.kind !== VIEW) continue;
       view ??= entry;
@@ -470,8 +466,7 @@ async function* workOf(seat: Seat, handle: Conversation, context: Context, readi
         break;
       }
     }
-    if (fresh !== undefined || page.next === undefined) break;
-    cursor = page.next;
+    if (fresh !== undefined) break;
   }
   let work: AgentMessage[] = [];
   let bytes = 0;
@@ -502,21 +497,18 @@ async function* workOf(seat: Seat, handle: Conversation, context: Context, readi
   named = undefined;
   // Then every entry after the record in its natural order, a page at a time: an answer's results follow it, so the entries from the last answer of a page on wait for the next.
   const placed = new Set(view !== undefined ? placedOf([view]) : []);
-  const queued: EntryRecord[] = [];
+  // The messages no request carried, by their entries' ids, each read again when its turn comes.
+  const queued: EntryRecord["id"][] = [];
   let held: EntryRecord[] = [];
   const after = view?.id ?? 0;
-  cursor = undefined;
-  limit = 1;
-  for (;;) {
-    const page = await handle.entries({ order: "ascending", minEntryId: ((fresh ?? 0) + 1) as EntryRecord["id"] }, limit, cursor, context);
-    limit = reading.page(page.items);
+  for await (const page of reading.pages(seat, handle, "ascending", context, (fresh ?? 0) + 1)) {
     for (const entry of page.items) {
       const id = isObject(entry.data) ? entry.data["id"] : undefined;
-      if (entry.kind === QUEUED && typeof id === "string" && !placed.has(id)) queued.push(entry);
+      if (entry.kind === QUEUED && typeof id === "string" && !placed.has(id)) queued.push(entry.id);
       if (entry.id > after) held.push(entry);
     }
     const answer = held.findLastIndex((entry) => entry.kind === "pi.assistant");
-    const last = page.next === undefined || answer < 0 ? held.length : answer;
+    const last = page.last || answer < 0 ? held.length : answer;
     if (last > 0) {
       for (const { message } of natural(held.slice(0, last))) {
         const full = take(message);
@@ -524,11 +516,12 @@ async function* workOf(seat: Seat, handle: Conversation, context: Context, readi
       }
       held = held.slice(last);
     }
-    if (page.next === undefined) break;
-    cursor = page.next;
   }
   if (work.length > 0) yield { work };
-  for (const entry of queued) yield { queued: entry };
+  for (const id of queued) {
+    const entry = await seat.harness.commit((tx) => tx.entry(id), context);
+    if (entry !== undefined) yield { queued: entry };
+  }
 }
 
 /** A piece of work as the carry writes it to `to`: messages as one input, with the places of the results pi durable had ended as cut off (`cut`), so that its rebuild answers them in the runner's words as the earlier build would; a message no request carried as it was. */
@@ -547,8 +540,12 @@ function pieceBytes(piece: WorkPiece): number {
 }
 
 /**
- * What a carry reads, a page at a time: how many entries the next page of a read takes (about
- * `bound` bytes, as many as the last page's held, each at least one and at most 200).
+ * What a carry reads, a page at a time: each page of a conversation's entries holds about `bound`
+ * bytes, or the one entry larger than it. pi durable bounds a page by a count alone, and reads one
+ * entry past it to know whether more follow, so each page is planned from the sizes of the entries
+ * (`Seat.entryBytes`, read once for the conversation) and asked between the ids of its first and its
+ * last: a guess from the pages before would take a whole conversation whose entries grow (a record
+ * of the work, each larger than the last) at once.
  */
 class Reading {
   readonly bound: number;
@@ -559,11 +556,58 @@ class Reading {
     this.room = room;
   }
 
-  /** The next page's limit after `items`, read. */
-  page(items: readonly EntryRecord[]): number {
-    const bytes = items.reduce((sum, entry) => sum + sizeOf(entry.model) + sizeOf(entry.data), 0);
-    return items.length === 0 ? 1 : Math.max(1, Math.min(200, Math.floor((this.bound * items.length) / Math.max(1, bytes))));
+  /** The entries of `handle`'s history on `seat`, a page at a time, in `order`, from `minEntryId` on where given. */
+  async *pages(seat: Seat, handle: Conversation, order: "ascending" | "descending", context: Context, minEntryId?: number): AsyncGenerator<{ items: readonly EntryRecord[]; last: boolean }> {
+    const { ids, bytes } = await seat.entryBytes(await segmentsOf(seat, handle.id, context));
+    // The position of the next entry to read in `ids`, and the step towards those after it.
+    const step = order === "ascending" ? 1 : -1;
+    let at = order === "ascending" ? lowerIndex(ids, minEntryId ?? 0) : ids.length - 1;
+    if (order === "descending" && minEntryId !== undefined && ids[at] !== undefined && ids[at]! < minEntryId) return;
+    while (at >= 0 && at < ids.length) {
+      // As many entries as fit in the bound, and at least one; the page asked between their ids, so pi durable reads none past them.
+      let count = 0;
+      let sum = 0;
+      for (let i = at; i >= 0 && i < ids.length && (order === "ascending" || minEntryId === undefined || ids[i]! >= minEntryId); i += step) {
+        sum += bytes[i]!;
+        if (count >= 1 && sum > this.bound) break;
+        count += 1;
+      }
+      const end = at + step * (count - 1);
+      const [low, high] = order === "ascending" ? [ids[at]!, ids[end]!] : [ids[end]!, ids[at]!];
+      const page = await handle.entries({ order, minEntryId: low as EntryRecord["id"], maxEntryId: high as EntryRecord["id"] }, count, undefined, context);
+      at = end + step;
+      const last = at < 0 || at >= ids.length || (order === "descending" && minEntryId !== undefined && ids[at]! < minEntryId);
+      yield { items: page.items, last };
+      if (last) return;
+    }
   }
+}
+
+/** The conversations a scan of `id`'s history reads, each up to the entry the one after it was forked at. */
+async function segmentsOf(seat: Seat, id: ConversationId, context: Context): Promise<{ conversation: ConversationId; upper?: number }[]> {
+  const out: { conversation: ConversationId; upper?: number }[] = [];
+  let upper: number | undefined;
+  let record = await seat.harness.commit((tx) => tx.conversation(id), context);
+  while (record !== undefined) {
+    out.push({ conversation: record.id, ...(upper !== undefined ? { upper } : {}) });
+    const parent = record.parent;
+    if (parent === undefined) break;
+    upper = upper === undefined ? parent.at : Math.min(upper, parent.at);
+    record = await seat.harness.commit((tx) => tx.conversation(parent.conversationId), context);
+  }
+  return out;
+}
+
+/** The index of the first of the ascending `ids` at or after `id`. */
+function lowerIndex(ids: readonly number[], id: number): number {
+  let low = 0;
+  let high = ids.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (ids[middle]! < id) low = middle + 1;
+    else high = middle;
+  }
+  return low;
 }
 
 /**
@@ -777,19 +821,11 @@ function sizeOf(value: unknown): number {
   return 8;
 }
 
-/** Each entry of the conversation `id` of `seat`, oldest first, a page of about the bound's bytes at a time (`Reading.page`). */
+/** Each entry of the conversation `id` of `seat`, oldest first, a page of about the bound's bytes at a time (`Reading.pages`). */
 async function* pagesOf(seat: Seat, id: ConversationId, context: Context, reading: Reading): AsyncGenerator<EntryRecord> {
   const handle = await seat.harness.conversation(id, context);
   if (handle === undefined) return;
-  let cursor: Parameters<Conversation["entries"]>[2];
-  let limit = 1;
-  for (;;) {
-    const page = await handle.entries({ order: "ascending" }, limit, cursor, context);
-    limit = reading.page(page.items);
-    yield* page.items;
-    if (page.next === undefined) return;
-    cursor = page.next;
-  }
+  for await (const page of reading.pages(seat, handle, "ascending", context)) yield* page.items;
 }
 
 /** One earlier root's carry, in commits of a bounded size: as the header says; `before`, what an earlier carry of it took, where its database changed since; `appended`, the pieces of lines a carry a kill cut had appended, by session. */

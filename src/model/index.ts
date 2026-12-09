@@ -38,7 +38,7 @@ import { MODELS } from "../harness/settings/models";
 import { promptMessages } from "../harness/prompt";
 import type { Connection } from "./book";
 import { Book, providerIdOf, withoutValues } from "./book";
-import type { CallDeps } from "./call";
+import type { CallDeps, CallShape } from "./call";
 import { agentShapeOf, onConnection, sessionKey, shapeOf, streamFunction, termsOf } from "./call";
 import { type ConnectionProvider, type Listed, NOWHERE, connectionProvider } from "./provider";
 import { unmadeIn } from "./unmade";
@@ -52,7 +52,7 @@ import { passRequest } from "./pass";
 import { Refusals } from "./refusals";
 import { Throttles } from "./throttle";
 import { createSignIn } from "./signin";
-import type { ModelSource, UserChoice } from "./source";
+import type { ModelSource, NextModel, UserChoice } from "./source";
 import type { Ratios } from "./ratio";
 import { promptTokens } from "./tokens";
 import type { ModelTexts } from "./texts";
@@ -481,12 +481,14 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
       // An agent whose connection is gone is made on the default's, as its calls go (`agentShapeOf`).
       const shape = await agentShapeOf(desk.calls, choice);
       const cacheLong = getPromptCacheTtlMs(shape.model, { cacheRetention: "long" });
-      // The model as the user's pi-ai models list it, under its connection's provider (provider.ts), which is made to list it where it did not: what a seat's conversation is configured to and pi durable finds it by.
-      const id = providerIdOf(shape.connection.id);
-      (desk.calls.pi.getProvider(id) as ConnectionProvider | undefined)?.lists(shape.model.id);
-      const model: Model<Api> = { ...shape.model, provider: id };
-      // Its stream function holds the agent's choice: each call is shaped from it as the connection then stands.
-      return { model, thinkingLevel: shape.reasoning ?? "off", ...(shape.asked !== undefined ? { asked: shape.asked } : {}), streamFn: streamFunction(desk.calls, { ...choice }), limits: shape.limits, ...(cacheLong !== undefined ? { cacheLong } : {}) };
+      /** The model as the user's pi-ai models list it, under its connection's provider (provider.ts), which is made to list it where it did not: what a seat's conversation is configured to and pi durable finds it by; and its level. */
+      const listed = (made: CallShape): NextModel => {
+        const id = providerIdOf(made.connection.id);
+        (desk.calls.pi.getProvider(id) as ConnectionProvider | undefined)?.lists(made.model.id);
+        return { model: { ...made.model, provider: id }, thinkingLevel: made.reasoning ?? "off", ...(made.asked !== undefined ? { asked: made.asked } : {}) };
+      };
+      // Its stream function holds the agent's choice: each call is shaped from it as the connection then stands; `next` reads the same shape ahead of the call.
+      return { ...listed(shape), streamFn: streamFunction(desk.calls, { ...choice }), next: async () => listed(await agentShapeOf(desk.calls, choice)), limits: shape.limits, ...(cacheLong !== undefined ? { cacheLong } : {}) };
     },
     async sentEffort(choice) {
       const shape = await shapeOf(deskOf(choice.user).calls, choice).catch(() => undefined);

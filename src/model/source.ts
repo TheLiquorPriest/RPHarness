@@ -42,6 +42,13 @@ export interface UserChoice extends AgentChoice {
   scope?: RunScope;
 }
 
+/** The model an agent's next call goes on, and its level (`AgentModel.next`). */
+export interface NextModel {
+  model: Model<Api>;
+  thinkingLevel: ThinkingLevel;
+  asked?: ModelThinkingLevel;
+}
+
 export interface AgentModel {
   /** `initialState.model` of the agent's loop: the model as the user's pi-ai models list it (`models`), under its connection's provider (`connection:<id>`), which a seat's conversation is configured to. */
   model: Model<Api>;
@@ -51,6 +58,12 @@ export interface AgentModel {
   asked?: ModelThinkingLevel;
   /** The agent's `streamFn`. */
   streamFn: StreamFn;
+  /**
+   * The model its next call goes on, as its connection stands now (`model` as the user's models list
+   * it, and the level, as `thinkingLevel` and `asked` are): another where its connection was removed
+   * (the default's stands in) or its model changed since it was made. Absent: always `model`.
+   */
+  next?(): Promise<NextModel>;
   limits: ModelLimits;
   /** How long its provider keeps a prompt it is asked to keep for the long lifetime, in milliseconds, where the layer knows it: what a chat is judged to be in play by (series 1.2's plan, its section 5.1). */
   cacheLong?: number;

@@ -5,7 +5,11 @@
 // to the connection for refusals is configured there before it goes again; and a connection removed
 // while its agent works leaves the work going on the default, the next run configured to it. Every
 // text and key is invented.
+import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
+import { copyFileSync, existsSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { createModels, createProvider } from "@earendil-works/pi-ai/models";
@@ -13,8 +17,11 @@ import { AgentDoc, type AgentState, type ConversationId, type Cursor, LiveDoc, U
 import type { ConnectionInput } from "../../src/contract";
 import { Seat } from "../../src/durable/seat";
 import { INPUT } from "../../src/durable/view";
+import { rigAgent, type Rigged, user } from "../loop/support";
+import { memorySeat } from "../../src/testing/rig";
 import { CHAT, request, type Stage, stage, USER } from "../harness/support";
 import { anthropicStream, anthropicTurn, chatStream, chunk } from "../model/support";
+import type { Api, Model } from "@earendil-works/pi-ai";
 
 let open: Stage | undefined;
 afterEach(async () => {
@@ -176,4 +183,92 @@ test("a seat finds a conversation's model in the user's models where no loop of 
     }
   }
   expect(failures).toEqual(["model_error", "no_model"]);
+});
+
+/** What the conversation of an agent holding `tool` is configured to now (`provider/modelId`), read from a copy of its database while the harness holds it. */
+function configuredNow(file: string, tool: string): string[] {
+  const copy = join(mkdtempSync(join(tmpdir(), "rph-models-")), "copy.sqlite");
+  copyFileSync(file, copy);
+  if (existsSync(`${file}-wal`)) copyFileSync(`${file}-wal`, `${copy}-wal`);
+  const db = new Database(copy);
+  try {
+    const rows = db.query<{ document_id: number; content: string }, []>("SELECT r.document_id, r.content FROM document_revisions r JOIN documents d ON d.id = r.document_id WHERE d.kind = 'pi.agent' ORDER BY r.document_id, r.seq").all();
+    const newest = new Map<number, { tools?: string[]; model?: { provider: string; modelId: string } }>();
+    for (const row of rows) newest.set(row.document_id, JSON.parse(row.content));
+    return [...newest.values()].filter((agent) => agent.tools?.includes(tool) === true && agent.model !== undefined).map((agent) => `${agent.model!.provider}/${agent.model!.modelId}`);
+  } finally {
+    db.close();
+  }
+}
+
+test("a connection removed in the middle of a run: the conversation is configured to the default's model before the next call goes there, and stays so for the call after it", async () => {
+  const DROPS = "---\nname: lead\ndescription: Fixture lead that lets its connection go.\nmodel: default\ntools: [todo, drop]\ngiven:\n  - prompt:*\n  - briefing\n---\nFixture lead: answer the player.\n";
+  let s!: Stage;
+  let ids!: { a: string; b: string };
+  const seen: { model: string; configured: string[] }[] = [];
+  const fetch = Object.assign(
+    async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const body = JSON.parse(await new Request(input, init).text()) as { model: string };
+      const file = await s.env.durable!.file({ user: USER, chat: CHAT, session: "s1" });
+      seen.push({ model: body.model, configured: configuredNow(file, "drop") });
+      const n = seen.length;
+      return streamed(n === 1 ? anthropicStream(anthropicTurn({ tool: { id: "toolu_1", name: "drop", input: {} } })) : n === 2 ? NOTE({ input: 1_000, output: 200 }) : REPLY("The gulls are seven."));
+    },
+    { preconnect: (): void => undefined },
+  );
+  s = open = await stage({
+    fetch,
+    answers: [],
+    durable: true,
+    files: { ".agents/lead.md": DROPS },
+    tools: {
+      drop: {
+        tier: "read",
+        description: "Fixture: lets the lead's connection go, the other the default.",
+        run: async () => {
+          await s.harness.models.setDefault(USER, ids.b);
+          await s.harness.models.remove(USER, ids.a);
+          return { content: [{ type: "text", text: "Let go." }] };
+        },
+      },
+    },
+  });
+  const a = await s.harness.models.save(USER, SONNET, KEY);
+  const b = await s.harness.models.save(USER, { name: "Gull", provider: "anthropic", auth: "key", model: "claude-opus-4-6" }, KEY);
+  ids = { a: a.id, b: b.id };
+  await s.harness.models.setDefault(USER, a.id);
+  const { outcome } = await s.turn(request("t1", { lead: "lead" }));
+  expect(outcome).toMatchObject({ status: "released", reply: "The gulls are seven." });
+  // Each call as it went out: the model it was sent on, and what the lead's conversation was configured to then.
+  expect(seen).toEqual([
+    { model: "claude-sonnet-4-6", configured: [`connection:${a.id}/claude-sonnet-4-6`] },
+    { model: "claude-opus-4-6", configured: [`connection:${b.id}/claude-opus-4-6`] },
+    { model: "claude-opus-4-6", configured: [`connection:${b.id}/claude-opus-4-6`] },
+  ]);
+});
+
+test("an agent whose connection changed between two runs of its own (a kept agent's) is configured to the model its next call goes on before that run starts", async () => {
+  let moved: Model<Api> | undefined;
+  const seat = await memorySeat();
+  /** What the agent's conversation is configured to. */
+  const configured = async (): Promise<string[]> => {
+    const named: string[] = [];
+    const page = await seat.seat.harness.commit((tx) => tx.scanConversations({}, 500, undefined), BACKGROUND_CONTEXT);
+    for (const record of page.items) {
+      const model = (await seat.seat.harness.snapshot(AgentDoc, record.id, BACKGROUND_CONTEXT))?.model;
+      if (model !== undefined) named.push(`${model.provider}/${model.modelId}`);
+    }
+    return named;
+  };
+  /** What the conversation was configured to as each request was made. */
+  const asked: string[][] = [];
+  const answer = (text: string) => async () => (asked.push(await configured()), { pieces: [{ text }] });
+  const rig: Rigged = await rigAgent({ id: "keeper-1", definition: "keeper" }, [answer("Lit."), answer("Still lit.")], { loop: await seat.loop(), next: async () => ({ model: moved ?? rig.scripted.model, thinkingLevel: "off" }) });
+  const { runner } = rig;
+  expect(await runner.start({ messages: [user("Is the lamp lit?")] }).done).toMatchObject({ status: "done", text: "Lit." });
+  // Its connection now gives another model.
+  moved = { ...rig.scripted.model, provider: "rig-moved", id: "model-moved" };
+  expect(await runner.start({ messages: [user("And now?")] }).done).toMatchObject({ status: "done", text: "Still lit." });
+  expect(asked).toEqual([["rig/model-of-keeper-1"], ["rig-moved/model-moved"]]);
+  await seat.close();
 });

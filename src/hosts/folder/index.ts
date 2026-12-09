@@ -100,7 +100,7 @@ export async function createFolderHost(options: FolderHostOptions): Promise<Fold
   const appender = new Appender((path, error) => console.error(`The folder host could not write to ${path}:`, error));
   const log = options.log ?? fileLog(join(site.host, "log.jsonl"), appender, clock);
   const fileSerial = new Serial();
-  const files = folderFiles(site, fileSerial);
+  const files = folderFiles(site, fileSerial, log);
   const switches = folderSwitches(site);
   const turns = folderTurns(site, () => clock.now());
 

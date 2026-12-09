@@ -20,10 +20,11 @@ import { type DraftRecord, isPartName, mend, type PartEdit, ReplyDraft } from ".
 import type { MemberRole, OpenWindowsDeps, ReplyWindow, SharedWindows, WindowAnswer, WindowChange, WindowLife, WindowMember, WindowRefusal } from "./api";
 import { AS_WRITTEN, changesSince, editOf, hearers, insideOf, isWindowName, laidOut, load, type MemberNow, memberOf, newest, partText, type Raw, RECORD, type RecordLine, REPLY, roleIn, SAID, type SaidEntry, standing, VERSIONS, type VersionLine, viewOf, whoOf } from "./kept";
 
-/** Where a window is kept: its life and its folder, ending in "/". */
+/** Where a window is kept: its life and its folder, ending in "/"; `kept`, the name it bore before where its folder is kept under that one. */
 interface Where {
   life: WindowLife;
   folder: string;
+  kept?: string;
 }
 
 /** The folders each life's windows are kept under, each ending in "/"; a turn's none where the run has no turn. */
@@ -53,6 +54,8 @@ class Opened implements SharedWindows {
   readonly #members = new Map<string, SharedWindowView["members"]>();
   /** Each member as the name it stands for now: a name that moved, as the opener read the table, is the new one. */
   readonly #now: MemberNow;
+  /** The names that moved, as the opener read the table: a window kept under a name it bore before is found by the one it bears now. */
+  readonly #moves: Moves | undefined;
   /** Each folder's changes under way, one after another. */
   readonly #chains = new Map<string, Promise<unknown>>();
   #draft: ReplyDraft | undefined;
@@ -63,6 +66,7 @@ class Opened implements SharedWindows {
     this.#d = deps;
     this.#layout = layout;
     const moves = deps.moves;
+    this.#moves = moves === undefined || moves.none ? undefined : moves;
     this.#now = moves === undefined || moves.none ? AS_WRITTEN : (who) => moves.member(who);
     this.#ready = this.#index();
   }
@@ -78,25 +82,39 @@ class Opened implements SharedWindows {
     return this.#bases;
   }
 
-  /** Every window the turn, the scene and the chat keep that this run does not know yet, read as the line stands: where each is, and its members. */
+  /**
+   * Every window the turn, the scene and the chat keep that this run does not know yet, read as the
+   * line stands: where each is, and its members. One kept under a name it bore before is the window of
+   * the name it bears now, where no folder stands under that name.
+   */
   async #index(): Promise<void> {
     const bases = await this.#folders();
     if (bases === undefined) return;
     const { files, scope } = this.#d;
+    const kept: { name: string; where: Where; members: SharedWindowView["members"] }[] = [];
     for (const base of new Set([bases.turn, bases.scene, bases.chat].filter((one): one is string => one !== undefined))) {
       const found = await files.find(scope, { by: "glob", pattern: `**/${RECORD}`, path: base, limit: Number.POSITIVE_INFINITY }).catch(() => undefined);
       if (found?.status !== "found") continue;
       for (const hit of found.hits) {
         if (!hit.path.startsWith(base)) continue;
-        const name = hit.path.slice(base.length, -`/${RECORD}`.length);
-        if (!isWindowName(name) || this.#where.has(name)) continue;
-        const folder = `${base}${name}/`;
+        const under = hit.path.slice(base.length, -`/${RECORD}`.length);
+        const name = this.#moves?.window(under) ?? under;
+        if (!isWindowName(under) || this.#where.has(name)) continue;
+        const folder = `${base}${under}/`;
         const raw = await standing(await load(files, scope, folder), this.#d.line);
         const view = viewOf(name, raw, [], undefined, this.#now);
         if (view === undefined) continue;
-        this.#where.set(name, { life: view.life, folder });
-        this.#members.set(name, view.members);
+        if (name !== under) kept.push({ name, where: { life: view.life, folder, kept: under }, members: view.members });
+        else {
+          this.#where.set(name, { life: view.life, folder });
+          this.#members.set(name, view.members);
+        }
       }
+    }
+    for (const one of kept) {
+      if (this.#where.has(one.name)) continue;
+      this.#where.set(one.name, one.where);
+      this.#members.set(one.name, one.members);
     }
   }
 
@@ -106,7 +124,7 @@ class Opened implements SharedWindows {
     return base === undefined ? undefined : `${base}${name}/`;
   }
 
-  /** Where a window is kept: as the run found it, else the first of the turn's, the scene's and the chat's folders that holds its making. */
+  /** Where a window is kept: as the run found it, else the first of the turn's, the scene's and the chat's folders that holds its making, under the name it bears now, and where none does, under each name it bore before. */
   async #locate(name: string): Promise<Where | undefined> {
     await this.#ready;
     const known = this.#where.get(name);
@@ -114,11 +132,13 @@ class Opened implements SharedWindows {
     const bases = await this.#folders();
     if (bases === undefined) return undefined;
     if (name === REPLY) return bases.turn === undefined ? undefined : { life: "turn", folder: `${bases.turn}${REPLY}/` };
-    for (const life of ["turn", "scene", "chat"] as const) {
-      const folder = this.#folderOf(bases, life, name);
-      if (folder === undefined) continue;
-      const made = (await load(this.#d.files, this.#d.scope, folder)).records.find((record) => record.op === "made");
-      if (made?.op === "made") return { life: made.life, folder };
+    for (const under of [name, ...(this.#moves?.windowFormerly(name) ?? [])]) {
+      for (const life of ["turn", "scene", "chat"] as const) {
+        const folder = this.#folderOf(bases, life, under);
+        if (folder === undefined) continue;
+        const made = (await load(this.#d.files, this.#d.scope, folder)).records.find((record) => record.op === "made");
+        if (made?.op === "made") return { life: made.life, folder, ...(under !== name ? { kept: under } : {}) };
+      }
     }
     return undefined;
   }
@@ -133,7 +153,7 @@ class Opened implements SharedWindows {
     const kept = await standing(raw, line);
     const reply = name === REPLY ? { turn: scope.turn ?? "", parts: this.#draft?.parts() ?? this.#d.draft ?? [] } : undefined;
     if (name === REPLY && reply?.parts.length === 0 && raw.records.length === 0 && raw.versions.length === 0 && this.#draft === undefined) return undefined;
-    const view = viewOf(name, kept, inside ? await insideOf(files, scope, where.folder, name, line) : [], reply, this.#now);
+    const view = viewOf(name, kept, inside ? await insideOf(files, scope, where.folder, where.kept ?? name, line) : [], reply, this.#now);
     if (view === undefined) return undefined;
     this.#where.set(name, where);
     this.#members.set(name, view.members);

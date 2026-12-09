@@ -8,7 +8,7 @@ import { CONFIG_KEYS, CONFIG_SECTION } from "./api";
 import { isShared, keptUnderOld } from "./folder";
 import type { At } from "./header";
 import { blockOf, fieldLine, isMapping, nameList, normalized, parseYaml, problemAt, valuesOf, WrittenItems } from "./header";
-import { type Moves, readMoves } from "./moved";
+import { circleWords, type Moves, readMoves } from "./moved";
 
 /** What a listing looks for: instruction files at each level's root, or the files of one kind of guidance (`examples`: the rules under `<rules>/examples/`; `manifests`: the owner's tools' manifests, `<tools>/<name>.json`, and `mcp.json`, read at the shipped and global levels only). */
 export type Listing = "instructions" | "agents" | "rules" | "examples" | "skills" | "prompts" | "tools" | "manifests" | "workflows";
@@ -188,9 +188,12 @@ export class Tree {
     return this.#layers;
   }
 
-  /** The names that moved and what was added, as the host gives them (`FilesPort.moved`); without it, none. */
+  /** The names that moved and what was added, as the host gives them (`FilesPort.moved`); without it, none. A circle of its entries is said among the tree's problems, once a read. */
   moves(): Promise<Moves> {
-    this.#moves ??= readMoves(this.files, this.scope);
+    this.#moves ??= readMoves(this.files, this.scope).then((moves) => {
+      for (const circle of moves.circles) this.problems.push({ path: "", message: circleWords(circle) });
+      return moves;
+    });
     return this.#moves;
   }
 

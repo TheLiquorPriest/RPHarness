@@ -120,7 +120,7 @@ export async function standing(raw: Raw, line: LineOf): Promise<Raw> {
   return { records: raw.records.filter(stands), versions: raw.versions.filter(stands), said: raw.said.filter(stands) };
 }
 
-/** The members of a window as it stands, from its making and each change of them after: a change names a member by any name it stands for now. */
+/** The members of a window as it stands, from its making and each change of them after, each by the name it stands for now: a change names a member by any name it stands for. The record keeps them as written. */
 function membersOf(made: Extract<RecordLine, { op: "made" }> | undefined, records: readonly RecordLine[], now: MemberNow): SharedWindowView["members"] {
   const members = { owner: made?.owner ?? "", writers: [...(made?.writers ?? [])], readers: [...(made?.readers ?? [])] };
   const same = (one: string, other: string): boolean => one === other || now(one) === now(other);
@@ -137,7 +137,9 @@ function membersOf(made: Extract<RecordLine, { op: "made" }> | undefined, record
       (added.as === "reader" ? members.readers : members.writers).push(added.who);
     }
   }
-  return members;
+  if (now === AS_WRITTEN) return members;
+  const named = (all: readonly string[]): string[] => [...new Set(all.map(now))];
+  return { owner: now(members.owner), writers: named(members.writers), readers: named(members.readers) };
 }
 
 /**

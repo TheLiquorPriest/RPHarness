@@ -14,8 +14,8 @@ import { type CarriedResults, carriedFields, compactionAt, pathTurns, summarySta
 import type { ClosedEntry, CompactedEntry, SessionEntry, SessionLog } from "./file";
 import { pageOf, type SessionListing } from "./listing";
 
-/** A change of a session, as its trace record tells it. */
-export type SessionChange = Omit<Extract<TraceEvent, { kind: "session" }>, "kind">;
+/** A change of a session, as its trace record tells it: one the host's word or a turn made, never a database not opened for a run. */
+export type SessionChange = Omit<Exclude<Extract<TraceEvent, { kind: "session" }>, { change: "unkept" }>, "kind">;
 
 /**
  * The closings that stand at the leaf, in the order of the file. A closing is judged by its turn,

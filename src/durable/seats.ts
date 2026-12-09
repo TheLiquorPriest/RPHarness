@@ -66,6 +66,15 @@ interface Open {
 const OPEN = new Map<string, Open>();
 /** The closes under way, and the copies made of a file no seat holds, by the same path: a seat opens again only once the last is done. */
 const CLOSING = new Map<string, Promise<void>>();
+/** Each failure of a hold, by the database's path where the hold had found it (none where it had not). */
+const FAILED_OPENS = new WeakMap<object, string | undefined>();
+
+/** Whether `error` is the failure of a seat's hold, and the path of its database where it was found. */
+export function failedOpen(error: unknown): { path?: string } | undefined {
+  if (typeof error !== "object" || error === null || !FAILED_OPENS.has(error)) return undefined;
+  const path = FAILED_OPENS.get(error);
+  return path !== undefined ? { path } : {};
+}
 
 /** A database's path as the file system has it (its folder's real path, which a link or a letter's case cannot change), its folder made where there is none (a writer's only). */
 function realFile(file: string, make: boolean): string {
@@ -107,8 +116,20 @@ export class Seats {
     return file !== undefined && (OPEN.has(file) || CLOSING.has(file));
   }
 
-  /** The root session's seat, opened where it is not open, held until the answer's `release`. */
+  /**
+   * The root session's seat, opened where it is not open, held until the answer's `release`. A hold
+   * that fails is known for one (`failedOpen`), with the database's path where it was found.
+   */
   async hold(owner: SeatOwner, settings: SeatSettings): Promise<HeldSeat> {
+    try {
+      return await this.#holding(owner, settings);
+    } catch (error) {
+      if (typeof error === "object" && error !== null) FAILED_OPENS.set(error, this.#files.get(ownerKey(owner)));
+      throw error;
+    }
+  }
+
+  async #holding(owner: SeatOwner, settings: SeatSettings): Promise<HeldSeat> {
     this.latest = settings;
     const readOnly = this.#port.readOnly === true;
     const file = realFile(await this.#port.file(owner), !readOnly);

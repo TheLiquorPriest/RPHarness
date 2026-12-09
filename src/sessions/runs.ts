@@ -106,11 +106,18 @@ export class RunSessions {
   /**
    * The characters to a token a session's start was laid at, as its opening names it
    * (`SessionHeader.laidAt`): what it is laid at again as it goes on. Undefined where it names none,
-   * or there is no such session yet. `standing`: it is a standing session, a root of its own.
+   * there is no such session yet, or its lines cannot be read (its database cannot be opened): this
+   * keeps a provider's cache warm, and never fails a run. `standing`: it is a standing session, a
+   * root of its own.
    */
   async laidAt(session: string, standing: boolean): Promise<number | undefined> {
     const own = sessionScope(this.#d.scope, session);
-    const held = await (standing ? this.#d.book.hold(own) : this.#d.book.hold(own, this.#d.scope.session));
+    let held: HeldFile;
+    try {
+      held = await (standing ? this.#d.book.hold(own) : this.#d.book.hold(own, this.#d.scope.session));
+    } catch {
+      return undefined;
+    }
     try {
       return held.file.header?.laidAt;
     } finally {

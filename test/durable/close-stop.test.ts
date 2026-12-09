@@ -218,13 +218,15 @@ for (const what of ["turn", "talk", "piece"] as const) {
         if (what === "turn") for (const stop of stops) stop.abort();
         else answered.push(...(await Promise.all(five.map((i) => (what === "talk" ? s.harness.talks!.stop({ ...THREAD, session: `talk-${i}` }) : s.harness.live.stopSession(USER, CHAT, `warden${i}`))))));
         await closing;
-        const outcomes = await Promise.all(turns);
-        const left: boolean[] = [];
-        for (const i of five) {
+        // Each database is read the moment the close has resolved, before anything waits on the turns' ends: a database the close left held is a failure, whatever a turn's end did after.
+        const left = five.map((i) => {
           const session = what === "turn" ? `s${i}` : what === "talk" ? `talk-${i}` : `st-warden${i}`;
           const [file] = [...new Bun.Glob(`files/**/sessions/${session}/rph.sqlite`).scanSync({ cwd: s.dir, absolute: true })];
-          const parked = file !== undefined && runsUnderWay(file) > 0;
-          left.push(parked);
+          return file !== undefined && runsUnderWay(file) > 0;
+        });
+        const outcomes = await Promise.all(turns);
+        for (const i of five) {
+          const parked = left[i]!;
           const told = what === "turn" ? outcomes[i]!.status : answered[i] ? "stopped" : "not stopped";
           const where = `${what} ${i}, ${delay} ms`;
           // Stopped where his stop ended its run, never where it stays; left parked (closed) only where it stays, or where it was told so before he stopped it.

@@ -48,7 +48,7 @@ import { defineDocFamily, type Conversation, type ConversationId, type EntryReco
 import type { Clock, DurablePort, JsonValue, Log, Scope } from "../contract";
 import type { KeptWindow } from "../loop/window";
 import type { BegunStretch, HandedItems, InboxItem, LineOf, SessionKey, SessionRecord, SessionRecords, StretchEnd, StretchRecord, StretchStatus } from "../standing/api";
-import { itemsOf, type Seat } from "./seat";
+import { itemsOf, type RunAbout, type Seat } from "./seat";
 import type { HeldSeat, SeatOwner, SeatSettings, Seats } from "./seats";
 import type { Message } from "@earendil-works/pi-ai";
 import { entriesOf, INPUT, type Item, natural, QUEUED, VIEW } from "./view";
@@ -256,6 +256,21 @@ export class StandingRecords implements SessionRecords {
     return record;
   }
 
+  stopParked(user: string, chat: string, key: SessionKey): boolean {
+    const owner = this.#owner(user, chat, key);
+    const parked = this.#seats.records?.waitingOn(owner, this.#seats.live(owner), (entry) => entry.what === "stretch") ?? [];
+    if (parked.length === 0) return false;
+    void (async () => {
+      const held = await this.#seats.hold(owner, this.#settings());
+      try {
+        for (const one of parked) await held.seat.stop(one.conversation as ConversationId, held.seat.own);
+      } finally {
+        held.release();
+      }
+    })().catch((error: unknown) => this.#log.warn("A standing session's piece a restart left parked could not be stopped.", { user, chat, key, error: error instanceof Error ? error.message : String(error) }));
+    return true;
+  }
+
   /**
    * The nearest ancestor chat's database for the key, copied whole where the chat has none: written
    * beside the file and moved into its place once whole, so a kill in the middle of it leaves no
@@ -347,7 +362,7 @@ class StandingRecord implements SessionRecord {
     await this.#onSeat(stretch, (seat) => seat.harness.commit((tx) => this.#taking(tx, ids, stretch), seat.own));
   }
 
-  async begin(start: { turn: string; cause: StretchRecord["cause"]; line: LineOf; took: readonly string[] }): Promise<BegunStretch> {
+  async begin(start: { turn: string; cause: StretchRecord["cause"]; line: LineOf; took: readonly string[]; about?: () => RunAbout | undefined }): Promise<BegunStretch> {
     const held = await this.#hold();
     const id = crypto.randomUUID();
     const state = stateOf(held.seat);
@@ -404,7 +419,7 @@ class StandingRecord implements SessionRecord {
       }, seat.own);
       record.opening = record.took.length;
       recorded = true;
-      const loop = await seat.loop(conversation, { fresh: true, view }, seat.own);
+      const loop = await seat.loop(conversation, { fresh: true, view }, seat.own, start.about);
       this.#held.set(id, held);
       return {
         record: stretchRecord(record),

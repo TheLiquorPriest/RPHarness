@@ -25,6 +25,8 @@ import { External } from "../external";
 import { closingOf, type SessionChange, sessionsApi, viewOf } from "../sessions/api";
 import { SessionListing } from "../sessions/listing";
 import { SessionBook } from "../sessions/book";
+import { RunRecords } from "../durable/runs";
+import type { Seat } from "../durable/seat";
 import { Seats } from "../durable/seats";
 import { sessionDatabase } from "../durable/sessions";
 import { LiveHub } from "./live";
@@ -107,7 +109,8 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   // Each chat's index of its sessions, brought up to date whenever a session's file changes, so the Sessions page lists without reading them.
   const listing = new SessionListing(env.store, env.log);
   // Every agent runs on pi durable, on a seat for each root session at work (build 2): over that root session's database where the host gives each one a place (its `durable` port), the sessions' lines kept there; in memory where it gives none, which keeps nothing.
-  const seats = new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable);
+  // What is at work or waits on each database is kept in the host's store, so a read of what waits finds it with the database closed, after a restart too.
+  const seats = new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable, undefined, env.durable !== undefined ? new RunRecords(env.store, env.log) : undefined);
   // A session of a chat is listed for its chat; a job's of no chat (C-23) is on no chat's list.
   const book = new SessionBook({
     files: env.files,
@@ -215,6 +218,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   // The owner's hand on the chat's standing sessions and its shared windows: those of its turn at work, else those at its head.
   hub.connect({
     standing,
+    waiting: async (user, chat) => (await seats.records?.waiting(user, chat, (owner) => seats.live(owner))) ?? [],
     windows: async (user, chat, at = {}) => {
       for (const turn of turns.values()) if (turn.scope.user === user && turn.scope.chat === chat && (at.session === undefined || turn.scope.session === at.session) && turn.windows !== undefined) return turn.windows;
       const scope = await ownerAt(user, chat, at);
@@ -225,6 +229,34 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       return scope === undefined ? undefined : (await readWindow(scope, window))?.life;
     },
   });
+  /** The seat of a session's root, held for `work` alone, where the host keeps databases; none, and nothing opened, where it keeps none. */
+  const onSessionSeat = async <T>(scope: Scope, work: (seat: Seat) => Promise<T>): Promise<T | undefined> => {
+    if (!seats.kept) return undefined;
+    const held = await seats.hold({ user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session }, seats.latest);
+    try {
+      return await work(held.seat);
+    } finally {
+      held.release();
+    }
+  };
+  /** Whether the session's lead's run, which a restart cut, is parked as it stood, to be taken up whole: its database is opened to see. */
+  const parkedLead = async (scope: Scope): Promise<boolean> =>
+    (await onSessionSeat(scope, async (seat) => {
+      const conversation = await seat.find(scope.session, seat.own);
+      return conversation !== undefined && (await seat.parked(conversation, seat.own));
+    })) ?? false;
+  /** Ends the lead's run of the turn that a restart left parked, where the session's record lists one. */
+  const endParkedTurn = async (scope: Scope): Promise<void> => {
+    const records = seats.records;
+    const turn = scope.turn;
+    if (records === undefined || turn === undefined) return;
+    const listed = (await records.waiting(scope.user, scope.chat, (owner) => seats.live(owner))).some((one) => one.what === "turn" && one.scope.session === scope.session && "turn" in one.scope && one.scope.turn === turn);
+    if (!listed) return;
+    await onSessionSeat(scope, async (seat) => {
+      const conversation = await seat.find(scope.session, seat.own);
+      if (conversation !== undefined && (await seat.endParked(conversation, seat.own))) env.log.info("A turn's run a restart left parked was ended: its turn left the path.", { session: scope.session, turn });
+    });
+  };
   const answering = new Set<Promise<unknown>>();
   // A change of a session made on the host's word, outside any agent's work, is a run of its own,
   // numbered 1, with no agent (S-1), told to the host's trace and the chat's live view as it happens.
@@ -327,12 +359,14 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
           const now = await runMeans({ connections: layer.api, scope, log: env.log, guidance, settings }, name, {});
           lead = { definition: name, connection: now.connection.name ?? "default", model: now.resolved.model.value ?? "" };
         }
-        return resumableOf(file.log, scope, run, lead, whole);
+        return resumableOf(file.log, scope, run, lead, whole, whole && run.cause === "restart" && (await parkedLead(scope)));
       });
     },
 
     async turnLeft(scope) {
       turns.get(turnKey(scope))?.stop();
+      // Its lead's run a restart left parked, which nothing of this process runs, ends: no Go on takes it up now.
+      await endParkedTurn(scope);
       await jobs.turnLeft(scope);
       // What the turn's words woke stops; its words stay, off every line without it.
       await standing.turnLeft(scope);

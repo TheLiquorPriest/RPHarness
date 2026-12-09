@@ -206,6 +206,7 @@ function rig(options: { line?: boolean; played?: (plays: string) => Promise<void
       if (record === undefined) records.set(key, (record = new FakeRecord(key, scope.session, options.giving, options.beginning, options.reading)));
       return record;
     },
+    stopParked: () => false,
   };
   const standing = new Standing({
     chat: options.line === true ? { line: async (scope, turns) => turns.map((turn) => (turn === "t2" && scope.turn === "t2b" ? null : turn === "t1" ? 0 : turn === scope.turn ? 1 : null)) } : {},

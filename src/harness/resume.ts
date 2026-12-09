@@ -56,8 +56,8 @@ export function tooOld(at: number, keepHours: number | undefined, now: number): 
   return keepHours !== undefined && now - at > keepHours * HOUR_MS;
 }
 
-/** What a host is shown of a run that can be gone on with. */
-export function resumableOf(log: SessionLog, scope: Scope, run: HaltedRun, lead: ResumableTurn["lead"], whole: boolean): ResumableTurn {
+/** What a host is shown of a run that can be gone on with; `parked`: a restart left its run parked as it stood, which going on takes up. */
+export function resumableOf(log: SessionLog, scope: Scope, run: HaltedRun, lead: ResumableTurn["lead"], whole: boolean, parked: boolean): ResumableTurn {
   const { points, calls } = workPoints(log, run.turn, run.from);
   const spent = log.spent(run.turn);
   const { halted } = run;
@@ -74,6 +74,7 @@ export function resumableOf(log: SessionLog, scope: Scope, run: HaltedRun, lead:
     lead,
     points,
     whole,
+    parked,
   };
 }
 

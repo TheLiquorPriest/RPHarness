@@ -19,9 +19,9 @@ import { Seat } from "../../src/durable/seat";
 import { gate, rigAgent, said, scriptedModel, tool, user } from "../loop/support";
 import { CHARACTER, CHAT, definition, type Stage, stage, textOf } from "../agents/support";
 
-/** A seat over `file`, with pi durable's own defaults for its pacing and limits, whose cut-off runs are taken up, as a job's are. */
+/** A seat over `file`, with pi durable's own defaults for its pacing and limits: a cut-off run of a conversation a key names waits there to be taken up. */
 function open(file: string): Promise<Seat> {
-  return Seat.open({ file, restartLimit: 5, progressMs: 100, persistWithinMs: 1000, takenUp: () => true, report: () => undefined });
+  return Seat.open({ file, restartLimit: 5, progressMs: 100, persistWithinMs: 1000, report: () => undefined });
 }
 
 /** The agent of the run that is killed: a tool that counts its runs (and, where `hang`, never finishes), its brief, and the answers it is given. */

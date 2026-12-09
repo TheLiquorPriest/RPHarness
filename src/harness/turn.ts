@@ -73,7 +73,7 @@ import type { HeldSeat, Seats } from "../durable/seats";
 import { SeatHeld } from "../durable/sqlite";
 import { failedOpen } from "../durable/seats";
 import { seatFailureWords, unkeptOf } from "../durable/unkept";
-import type { Seat } from "../durable/seat";
+import type { RunAbout, Seat } from "../durable/seat";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import { recordedOf, type SessionLog } from "../sessions/file";
 import { folderBatches, type ReplyPicture, type TurnBatches, turnBatches, type TurnPictures, turnPictures } from "../durable/turns";
@@ -1393,7 +1393,11 @@ export class Turn {
     const conversation = await seat.conversation(scope.session, this.#waits(seat));
     let loop: LoopMaker;
     let first: AgentMessage[] = [];
-    if (resuming === undefined || req.resume === undefined) loop = await seat.loop(conversation, { fresh: true }, this.#waits(seat));
+    if (resuming === undefined || req.resume === undefined) {
+      // A run of the session's last turn that a restart left parked is let go first, its work kept: this turn does not go on with it.
+      if (await seat.endParked(conversation, this.#waits(seat))) env.log.info("A run a restart left parked was ended: a new turn of its session began.", { session: scope.session, turn: scope.turn });
+      loop = await seat.loop(conversation, { fresh: true }, this.#waits(seat), this.#about());
+    }
     else ({ loop, messages: first } = await this.#goingOn(resuming, req.resume, { seat, conversation, log: file.log, model: model.model, notices: lines(notices), connection: leadOn.label, channel }));
     const runner = new AgentRunner({ ...leadOptions, point, loop });
     this.#leadRunner = runner;
@@ -1641,8 +1645,13 @@ export class Turn {
     }
     this.#resumed = { after: run.cause, ...(back !== undefined ? { back } : {}), ...(from !== undefined ? { from } : {}) };
     // On a seat that keeps it the work begins afresh from what the conversation holds, cut where the run went back, its messages known by their places there, so nothing of it is copied; else the session file's work goes in as the run's first messages.
-    if (whole) return { loop: await seat.loop(conversation, { fresh: true, view: kept }, this.#waits(seat)), messages: after };
-    return { loop: await seat.loop(conversation, { fresh: true }, this.#waits(seat)), messages: [...kept, ...after] };
+    if (whole) return { loop: await seat.loop(conversation, { fresh: true, view: kept }, this.#waits(seat), this.#about()), messages: after };
+    return { loop: await seat.loop(conversation, { fresh: true }, this.#waits(seat), this.#about()), messages: [...kept, ...after] };
+  }
+
+  /** What the lead's run is, for what a host is shown of it should a restart leave it to be taken up. */
+  #about(): () => RunAbout {
+    return () => ({ run: this.run, what: "turn", scope: this.scope, agent: this.#lead });
   }
 
   /** The context the turn waits on its seat under: the seat's own, cut short by the turn's stop. */

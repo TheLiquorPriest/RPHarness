@@ -5,8 +5,8 @@
 // have: a lead's `say` that waits is answered by the GM's piece, a wait into a window by every member
 // it woke, a `task` by both its pieces with the one that had ended not run again, a person's
 // question by the GM's words, the owner's approval asked again and the call run, a `listen` by what
-// it waited for; a session the owner paused stays held. Today a restart ends every run of a turn or
-// a piece at the open and answers each cut call as cut off; each such case is marked as failing, with
+// it waited for; a session the owner paused stays held. Today a restart leaves a turn's or a piece's
+// run parked to be taken up, but answers each call it cut as cut off; each such case is marked as failing, with
 // that fault in its name. The person's question fails today for a second fault, task 4.47's (the
 // asker is told there is nobody above it to ask), and turns plain only with both. The approval is
 // asked of the approvals port as it stands; 4.84 changes that port's shape and this case with it. A
@@ -221,7 +221,7 @@ if (process.env.WAITS_CHILD !== undefined) {
     await s.trace.seen(of(key, "agent_ended"));
   }
 
-  test.failing("a lead's say that waits on the GM, cut by a restart while the GM's piece works, is answered by the GM's piece once the GM is told the turn goes on and the turn is gone on with (fails today: the restart ends the lead's run at the database's open, and its say is answered as cut off)", async () => {
+  test.failing("a lead's say that waits on the GM, cut by a restart while the GM's piece works, is answered by the GM's piece once the GM is told the turn goes on and the turn is gone on with (fails today: the say's call is not kept across the restart; the lead's run is taken up, and its say answered as cut off)", async () => {
     const { s, asked } = await after("say", (whom) => ({ pieces: [{ text: whom === "gm" ? GM_DONE : REPLY }] }));
     try {
       await told(s, "gm");
@@ -233,7 +233,7 @@ if (process.env.WAITS_CHILD !== undefined) {
     }
   });
 
-  test.failing("a wait into a window with two members woken, cut by a restart after one answered, is answered by both once the other is told the turn goes on (fails today: the restart ends the lead's run, and its say is answered as cut off)", async () => {
+  test.failing("a wait into a window with two members woken, cut by a restart after one answered, is answered by both once the other is told the turn goes on (fails today: the say's call is not kept across the restart; the lead's run is taken up, and its say answered as cut off)", async () => {
     const { s, asked } = await after("window", (whom) => ({ pieces: [{ text: whom === "keeper" ? KEEPER_DONE : whom === "watch" ? WATCH_DONE : REPLY }] }));
     try {
       await told(s, "keeper");
@@ -247,7 +247,7 @@ if (process.env.WAITS_CHILD !== undefined) {
     }
   });
 
-  test.failing("a task of two pieces, cut by a restart after one ended, is answered by both once the turn is gone on with, and the piece that had ended is not run again (fails today: the restart ends the lead's run, and its task is answered as cut off)", async () => {
+  test.failing("a task of two pieces, cut by a restart after one ended, is answered by both once the turn is gone on with, and the piece that had ended is not run again (fails today: the task's call is not kept across the restart; the lead's run is taken up, and its task answered as cut off)", async () => {
     const { s, asked } = await after("task", (whom) => ({ pieces: [{ text: whom === "scribe" ? SCRIBE_B : REPLY }] }));
     try {
       await wentOn(s);
@@ -259,7 +259,7 @@ if (process.env.WAITS_CHILD !== undefined) {
     }
   });
 
-  test.failing("a person's question to the GM that woke it and waits on it, cut by a restart before the GM answered, is answered by the GM's words once the GM goes on (fails today for two faults: the asker is told there is no one above it to ask, which 4.47 mends; and the restart ends the asker's piece, its question answered as cut off)", async () => {
+  test.failing("a person's question to the GM that woke it and waits on it, cut by a restart before the GM answered, is answered by the GM's words once the GM goes on (fails today for two faults: the asker is told there is no one above it to ask, which 4.47 mends; and the asker's call is not kept across the restart, and is answered as cut off)", async () => {
     const { s, asked } = await after("ask", (whom, n) => {
       if (whom === "gm") return n === 1 ? { pieces: [{ call: "say", args: { to: "@watch", text: GM_ANSWER }, id: "g-2" }] } : { pieces: [{ text: "Fixture GM: done." }] };
       return { pieces: [{ text: whom === "watch" ? WATCH_DONE : REPLY }] };
@@ -274,7 +274,7 @@ if (process.env.WAITS_CHILD !== undefined) {
     }
   });
 
-  test.failing("the owner's approval of a call in a turn, cut by a restart while it was asked, is asked again with the same call, and on his yes the call runs once the turn is gone on with (fails today: the restart ends the turn's run, and its call is answered as cut off and never asked again)", async () => {
+  test.failing("the owner's approval of a call in a turn, cut by a restart while it was asked, is asked again with the same call, and on his yes the call runs once the turn is gone on with (fails today: the call asked about is not kept across the restart; the turn's run is taken up, and its call answered as cut off and never asked again)", async () => {
     let ran = 0;
     const port = approvals(async () => ({ go: true }));
     const lamp_light: HostToolFixture = {
@@ -297,7 +297,7 @@ if (process.env.WAITS_CHILD !== undefined) {
     }
   });
 
-  test.failing("a lead's listen until the watch rests, cut by a restart while the watch's piece works, is answered with the watch's answer once the watch is told the turn goes on and the turn is gone on with (fails today: the restart ends the lead's run, and its listen is answered as cut off)", async () => {
+  test.failing("a lead's listen until the watch rests, cut by a restart while the watch's piece works, is answered with the watch's answer once the watch is told the turn goes on and the turn is gone on with (fails today: the listen's call is not kept across the restart; the lead's run is taken up, and its listen answered as cut off)", async () => {
     const { s, asked } = await after("listen", (whom) => ({ pieces: [{ text: whom === "watch" ? WATCH_DONE : REPLY }] }));
     try {
       await told(s, "watch");

@@ -676,10 +676,34 @@ export interface RunView {
   what: "turn" | "job" | "talk" | "stretch";
   agents: AgentRef[];
   started: number;
-  /** Whether it is held now: by the owner's pause, by all jobs held, or by a job that asks. */
+  /** Whether it is held now: by the owner's pause, by all jobs held, or by a job that asks; after a restart too. */
   held: boolean;
   /** The standing sessions at work in this run now, each once: a piece's run lists its own session, a job's run the session its agent stands for; a turn's run lists none. Empty where none. */
   sessions: SessionAtWork[];
+}
+
+/** What a run waits on before its next request, or what one of its calls waits on, as the chat's record keeps it. */
+export type WaitOn =
+  /** A restart cut it; it goes on when the host goes on with its turn (`TurnRequest.resume`), when its session is told words (`LiveApi.tell`), or, for a job's run and work owed, by itself. */
+  | { on: "taken-up" }
+  /** Held by the owner's pause, by every job held, or by a job at its ask point. */
+  | { on: "hold"; reason: "paused" | "all" | "asking" }
+  /** A place among the chat's agents at once (`limits.chat.agentsAtOnce`). */
+  | { on: "place" }
+  /** A call that waits for words: what it said, the helpers it started, or what it listens for. */
+  | { on: "answer"; call: string; tool: string; from: string[] }
+  /** A call that waits for the user's word on an approval (`ApprovalsPort.asked`). */
+  | { on: "approval"; call: string; id: string };
+
+/** A run, or a call of it, that waits; read from the chat's record, in any process, after a restart too. */
+export interface WaitView {
+  run: string;
+  scope: RunScope;
+  what: RunView["what"];
+  agent: AgentRef;
+  wait: WaitOn;
+  /** When it began to wait, in milliseconds since 1970. */
+  since: number;
 }
 
 /** Which runs to follow: a user's, one chat's, or one run. */
@@ -729,6 +753,8 @@ export interface LiveApi {
   letGoSession(user: string, chat: string, key: string): boolean;
   /** Stops the stretch of one session under way, and what it started; its inbox and its work so far stay. False where no stretch of it is at work. Owner's presses only. */
   stopSession(user: string, chat: string, key: string): boolean;
+  /** Everything of the user's that waits now, of one chat where `chat` is given: what a host shows as waiting, and reads to learn whether anything of a chat is at work. A read: it changes nothing and takes nothing up. */
+  waiting(user: string, chat?: string): Promise<WaitView[]>;
 }
 
 // ---------------------------------------------------------------- usage

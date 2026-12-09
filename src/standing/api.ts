@@ -19,6 +19,7 @@ import type { ParentCall, RunTrace } from "../loop/trace";
 import type { LoopMaker, LoopToolResult } from "../loop/types";
 import type { KeptWindow, Window, WindowDeps } from "../loop/window";
 import type { TurnPrompt } from "../prompt/prompt";
+import type { RunAbout } from "../durable/seat";
 
 export type { StretchStatus };
 
@@ -124,8 +125,8 @@ export interface SessionRecord {
   waiting(line: LineOf): Promise<InboxItem[]>;
   /** Marks items taken by a stretch (at its start, at a request, or by `listen`). */
   take(ids: readonly string[], stretch: string): Promise<void>;
-  /** Begins a stretch on the line: its start by the line rule, recorded `working`. */
-  begin(start: { turn: string; cause: StretchRecord["cause"]; line: LineOf; took: readonly string[] }): Promise<BegunStretch>;
+  /** Begins a stretch on the line: its start by the line rule, recorded `working`. `about`: what its run is, kept on its seat while it works, for what a host is shown of it should a restart leave it to be taken up. */
+  begin(start: { turn: string; cause: StretchRecord["cause"]; line: LineOf; took: readonly string[]; about?: () => RunAbout | undefined }): Promise<BegunStretch>;
   /** Keeps the stretch's window as it stands, for its successor and after a restart. */
   keepWindow(stretch: string, kept: KeptWindow): void;
   /** Ends a stretch; one whose input is not in its work gives back every item it took to the inbox, untaken, in the order given, and holds nothing it was handed. */
@@ -148,6 +149,8 @@ export interface SessionRecords {
   exists(scope: Scope, key: SessionKey): Promise<boolean>;
   /** Opens a key's record, its database made at the first; where the chat has none and an ancestor chat (`ancestors`, nearest first) has one, that one is copied first. */
   open(scope: Scope, key: SessionKey, ancestors: () => Promise<string[]>): Promise<SessionRecord>;
+  /** Stops the key's piece that a restart left parked, where what this process knows of its database lists one (its database opened, or what waits read): whether it lists one. The stop goes on after the answer. */
+  stopParked(user: string, chat: string, key: SessionKey): boolean;
 }
 
 /** Opens a stretch's own window, restored from what its start kept. */

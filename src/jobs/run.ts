@@ -794,7 +794,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     const seats = core.seats;
     const owner = { user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session };
     const goesOn = ask.goOn === undefined ? undefined : { work: ask.goOn.resume !== undefined };
-    seated = await seatJob(seats, env.durable, owner, settings.durable, ask.id, env.log, ask.resume, goesOn).catch(async (error: unknown) => {
+    seated = await seatJob(seats, env.durable, owner, settings.durable, ask.id, env.log, ask.resume, goesOn, undefined, () => ({ run: ask.id, what: "job", scope, agent: asJob })).catch(async (error: unknown) => {
       if (env.durable === undefined) throw error;
       env.log.error("The job's database could not be opened; its agents run in memory.", { job: ask.id, error: error instanceof Error ? error.message : String(error) });
       unkept = unkeptOf(error);

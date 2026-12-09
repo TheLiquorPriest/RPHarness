@@ -156,6 +156,8 @@ export interface ResumableTurn {
   points: ResumePoint[];
   /** False: no session database holds the work, and it is rebuilt from the session file, without the lead's thinking. */
   whole: boolean;
+  /** True: the run is kept as it stood, its calls waiting where they waited, its helpers and its questions among them, and going on takes it up whole. False: it ended, and going on rebuilds its work (`whole` says from what). */
+  parked: boolean;
 }
 
 /** How a resumed run goes on. Each absent: as it stood. */

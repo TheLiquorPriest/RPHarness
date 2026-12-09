@@ -35,6 +35,7 @@ import type { AgentRef, ChatPort, JsonValue, LimitHit, Log, NamesPort, RunOutcom
 import type { RunTrace } from "../loop/trace";
 import type { WindowLife } from "../windows/api";
 import { chatSegment, keySegment } from "../keys";
+import type { RunAbout } from "../durable/seat";
 import { failedOpen } from "../durable/seats";
 import { unkeptOf } from "../durable/unkept";
 import type { Guidance } from "../files/api";
@@ -909,7 +910,9 @@ export class Standing implements StandingApi {
     const job = wakerCause !== undefined && wakerCause.run.own === session.key ? wakerCause.run.team : undefined;
     // Any other is run by a run of its own, made for it here, which works where its waking words were said.
     const where: Scope & { turn: string } = { user: chat.user, chat: chat.chat, session: pick.session, turn };
-    const begun = await record.begin({ turn, cause: wakerCause === undefined ? { owner: true } : wakerCause.run.ids, line, took: items.map((item) => item.id) });
+    // What its run is, once its agent is made, for what a host is shown of it should a restart leave it to be taken up: a run of its own's (not a job's, which its job's record shows).
+    let about: (() => RunAbout | undefined) | undefined;
+    const begun = await record.begin({ turn, cause: wakerCause === undefined ? { owner: true } : wakerCause.run.ids, line, took: items.map((item) => item.id), about: () => about?.() });
     await record.take(
       items.map((item) => item.id),
       begun.record.id,
@@ -989,6 +992,7 @@ export class Standing implements StandingApi {
         return;
       }
       stretch.ref = made.ref;
+      if (own !== undefined) about = () => ({ run: ownId(), what: "stretch", scope: where, agent: made.ref });
       stretch.runner = made.runner;
       warm = made.warmAfter === true;
       const { trace } = run;
@@ -1527,7 +1531,8 @@ export class Standing implements StandingApi {
 
   stop(user: string, chat: string, key: SessionKey): boolean {
     const stretch = this.#chats.get(chatKey(user, chat))?.sessions.get(key)?.stretch;
-    if (stretch === undefined) return false;
+    // None at work in this process: a piece a restart left parked is found where its database's record lists it.
+    if (stretch === undefined) return this.#d.records?.stopParked(user, chat, key) ?? false;
     this.#stopStretch(stretch);
     return true;
   }

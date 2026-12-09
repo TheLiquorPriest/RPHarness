@@ -17,7 +17,8 @@
 import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { DurablePort, Log, StoreCopy } from "../contract";
-import { Seat, type SeatOptions } from "./seat";
+import type { RunRecords } from "./runs";
+import { type RunEntry, Seat, type SeatOptions } from "./seat";
 import { copyDatabase } from "./sqlite";
 
 /** What the seats are opened and kept by, as the latest holder read the settings (`durable.*`). */
@@ -30,7 +31,7 @@ export interface SeatSettings {
   persistWithinMs: number;
   /** The page size of a database made now; absent: SQLite's own. */
   pageBytes?: number;
-  /** Whether a job's run a restart cut off is left for the job to take up; every other cut-off run is ended at the open. */
+  /** Whether a job's run a restart cut off goes on by itself at the next start (`durable.resumeJobs`); else the job is kept as interrupted, and its run ended. */
   resumeJobs: boolean;
   /** SQLite's `synchronous`. */
   synchronous: "normal" | "full";
@@ -104,13 +105,16 @@ export class Seats {
 
   /** How a seat is opened: `Seat.open`, but for a test that must see what pi durable reports. */
   readonly #open: (options: SeatOptions) => Promise<Seat>;
+  /** Where what is at work or waits on each database is kept, for a read of what waits with the database closed; none: nowhere. */
+  readonly records: RunRecords | undefined;
 
-  /** `port`: the host's place for each root session's database; none, and every seat is in memory. */
-  constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options)) {
+  /** `port`: the host's place for each root session's database; none, and every seat is in memory. `records`: where what is at work or waits on each database is kept. */
+  constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options), records?: RunRecords) {
     this.#port = port;
     this.#log = log;
     this.latest = settings;
     this.#open = open;
+    this.records = records;
   }
 
   /** Whether the host keeps each root session's database (its `durable` port): what needs a kept store (a session's lines in its database, standing sessions, talks, a copy, a run gone on with whole) asks this, and each run its own seat's `kept`. */
@@ -220,8 +224,8 @@ export class Seats {
         ...(settings.busyTimeout !== undefined ? { busyTimeoutMs: settings.busyTimeout } : {}),
         ...(settings.checkpointPages !== undefined ? { checkpointPages: settings.checkpointPages } : {}),
         ...(readOnly ? { readOnly: true } : {}),
-        takenUp: (kind) => settings.resumeJobs && kind === "rph.job",
-        ended: (conversation, kind) => this.#log.warn("A run a restart cut off was ended when its database was opened again: nothing takes it up after a restart.", { file, conversation, ...(kind !== undefined ? { owner: kind } : {}) }),
+        ended: (conversation, kind) => this.#log.info("A run a restart cut off was ended when its database was opened again: it ran beneath a call or apart from any, and nothing takes it up.", { file, conversation, ...(kind !== undefined ? { owner: kind } : {}) }),
+        ...(this.records !== undefined ? { runs: (entries: RunEntry[]) => this.records?.keep(owner, entries) } : {}),
         report: (report) => {
           const error = report.error instanceof Error ? report.error.message : String(report.error);
           // A model call RPH's stop cut off while the model answered is no failure of the database: the call is ended there, and the work goes on from what it holds.

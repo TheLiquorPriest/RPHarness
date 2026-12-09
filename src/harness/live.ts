@@ -12,7 +12,7 @@
 // agent, and every runner of the run asks the run's hold before each request. And his hand on the
 // chat's standing sessions (release 1.2.2): his words to one of them or into a shared window, his hold
 // of one session apart from its run, his stop of its stretch; and which of them work in each run.
-import type { AgentRef, JsonValue, LiveApi, LiveFilter, LiveItem, Log, RunScope, RunView, TracePort } from "../contract";
+import type { AgentRef, JsonValue, LiveApi, LiveFilter, LiveItem, Log, RunScope, RunView, TracePort, WaitView } from "../contract";
 import { Holds } from "../jobs/hold";
 import type { RunHold } from "../loop";
 import type { OwnerWords } from "../standing/api";
@@ -23,6 +23,8 @@ import { TRACE } from "./settings/trace";
 /** What the hub reaches the chat's standing sessions and shared windows by (RPH 3.6 gives it, once they are made: `LiveHub.connect`). */
 export interface LiveDeps {
   standing: Standing;
+  /** What waits of the user's, of one chat where it is given, as each root session's database keeps it. */
+  waiting(user: string, chat?: string): Promise<WaitView[]>;
   /** The shared windows the chat holds now: those of its turn at work (in the session `at` names, where it names one), else its scenes' and its own in the session and on the line of the turn `at` names, else at its head; undefined where `at` names no session and none is known. */
   windows(user: string, chat: string, at?: Pick<OwnerWords, "session" | "turn">): Promise<SharedWindows | undefined>;
   /** The life of a window of the chat, for the record of the owner's words said into it; undefined where it is not known where `at` names, else at the chat's head (the window of a turn at work). */
@@ -156,6 +158,10 @@ export class LiveHub implements LiveApi {
 
   stopSession(user: string, chat: string, key: string): boolean {
     return this.#live?.standing.stop(user, chat, key) ?? false;
+  }
+
+  async waiting(user: string, chat?: string): Promise<WaitView[]> {
+    return (await this.#live?.waiting(user, chat)) ?? [];
   }
 
   #owns(user: string, run: string): boolean {

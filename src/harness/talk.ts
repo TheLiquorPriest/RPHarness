@@ -271,8 +271,8 @@ export class Talks {
   /** One run of the thread, from what it was given that no run took; whether it got to work (made a call) and ended neither stopped nor failed. */
   async #once(scope: RunScope, agent: string, sink: ReplySink, thread: Thread, seat: Seat, conversation: Awaited<ReturnType<Seat["conversation"]>>, made: () => void): Promise<boolean> {
     const { core } = this.#d;
-    const loop = await seat.loop(conversation, { fresh: false }, seat.own);
     const id = core.ids();
+    const loop = await seat.loop(conversation, { fresh: false }, seat.own, () => ({ run: id, what: "talk", scope, agent: { id: agent, definition: agent } }));
     // Its rules go on from what they remembered after the thread's last message, this message one more turn of it.
     const record = await this.#record(scope);
     const kept = record?.rules as unknown as RuleMemory | undefined;
@@ -417,7 +417,7 @@ export class Talks {
         await thread.done;
         return true;
       }
-      // No run of it in this process: one a restart cut off is ended at its database's open, and one going on there is stopped.
+      // No run of it in this process: one a restart left parked is stopped where its database keeps it, and so is one going on there.
       const record = await this.#record(scope);
       if (record === undefined) return false;
       const settings = await this.#settings(scope);

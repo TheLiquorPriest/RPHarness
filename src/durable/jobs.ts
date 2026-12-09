@@ -23,7 +23,7 @@ import type { DurablePort, Log } from "../contract";
 import type { Batches, KeptBatch, TeamLoops } from "../agents/team";
 import type { LoopMaker } from "../loop/types";
 import { keptLoop } from "./kept";
-import type { Seat } from "./seat";
+import type { RunAbout, Seat } from "./seat";
 import type { HeldSeat, SeatOwner, Seats, SeatSettings } from "./seats";
 
 /** A batch as the job's task, or a turn's record of its batches, keeps it: which batch (`key`), the call it ended in, and how it ended. */
@@ -313,9 +313,10 @@ export async function endJob(seats: Seats, port: DurablePort, owner: SeatOwner, 
  * earlier run of its own (`goesOn`), the batches that run's task kept are carried into this run, so
  * a batch that had ended is not run again; with `work`, that run's first agent's work is read too.
  * `onto`: the seat it runs on where it is given one (in memory, its database not opened); else its
- * root session's, held here. `port`: none for a seat in memory, which no later start finds.
+ * root session's, held here. `port`: none for a seat in memory, which no later start finds. `about`:
+ * what its first agent's run is, kept with it, for what a host is shown of it should a restart leave it.
  */
-export async function seatJob(seats: Seats, port: DurablePort | undefined, owner: SeatOwner, settings: SeatSettings, job: string, log: Log, found?: FoundJob, goesOn?: { work: boolean }, onto?: HeldSeat): Promise<SeatedJob> {
+export async function seatJob(seats: Seats, port: DurablePort | undefined, owner: SeatOwner, settings: SeatSettings, job: string, log: Log, found?: FoundJob, goesOn?: { work: boolean }, onto?: HeldSeat, about?: () => RunAbout): Promise<SeatedJob> {
   const held = found?.held ?? onto ?? (await seats.hold(owner, settings));
   const key = keyOf(owner);
   const working = port !== undefined ? (WORKING.get(port) ?? new Set<string>()) : new Set<string>();
@@ -333,7 +334,7 @@ export async function seatJob(seats: Seats, port: DurablePort | undefined, owner
     let carried: StoredBatch[] = found?.batches ?? [];
     if (found !== undefined) {
       ({ task, conversation } = found);
-      loop = await seat.loop(conversation as ConversationId, { fresh: false }, context);
+      loop = await seat.loop(conversation as ConversationId, { fresh: false }, context, about);
     } else {
       const earlier = await harness.snapshot(JOBS, job, context);
       // The job goes on with an earlier run of its own at the owner's press: that run's work and the batches its task kept, read before anything of this run is made.
@@ -351,7 +352,7 @@ export async function seatJob(seats: Seats, port: DurablePort | undefined, owner
         doc.conversation = owned.id;
         return { task: made as number, conversation: owned.id as number };
       }, context));
-      loop = await seat.loop(conversation as ConversationId, { fresh: true }, context);
+      loop = await seat.loop(conversation as ConversationId, { fresh: true }, context, about);
     }
     const anchor = new Anchor(log);
     const batches = new JobBatches(carried, anchor);

@@ -6,9 +6,10 @@
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { cp, mkdtemp, rm, utimes } from "node:fs/promises";
+import { cp, mkdtemp, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Seat } from "../../src/durable/seat";
 import { CHARACTER, CHAT, type Stage, stageAt, USER } from "../harness/support";
 
 const FIXTURE = join(import.meta.dir, "fixtures", "build-4-chat");
@@ -41,7 +42,7 @@ test("a copy of a session's folder beside it is recorded a duplicate of that ses
   const lone = await s.harness.sessions.get(s1);
   const states = Object.fromEntries((await s.harness.sessions.earlier(USER, CHAT)).map((one) => [one.session, one.state]));
   expect(states["s1"]).toMatchObject({ carried: expect.any(Number) });
-  expect(states["s1-copy"]).toEqual({ duplicate: { of: "s1" } });
+  expect(states["s1-copy"]).toEqual({ duplicate: { of: "s1", written: expect.any(Number) } });
   await s.restart(true);
   expect(await s.harness.sessions.get(s1)).toEqual(lone);
   expect(hashOf(copy)).toBe(hash);
@@ -61,6 +62,56 @@ test("where the host's store names neither, the database last written is carried
   const s = (open = await stageAt(dir!, { durable: true, config: "durable:\n  resumeJobs: false\n", answers: [] }));
   const states = Object.fromEntries((await s.harness.sessions.earlier(USER, CHAT)).map((one) => [one.session, one.state]));
   expect(states["s1-copy"]).toMatchObject({ carried: expect.any(Number) });
-  expect(states["s1"]).toEqual({ duplicate: { of: "s1-copy" } });
+  expect(states["s1"]).toEqual({ duplicate: { of: "s1-copy", written: 1_000_000 } });
   expect((await s.harness.sessions.get(s1))?.turns).toBeGreaterThan(0);
+});
+
+test("where the database in the store's place cannot be read, its copy beside it is carried in its stead under the root it names, and the session reads once the broken one is removed", async () => {
+  await laid();
+  const whole = await stageAt(dir!, { durable: true, config: "durable:\n  resumeJobs: false\n", answers: [] });
+  const reads = await whole.harness.sessions.get(s1);
+  await whole.close();
+  await rm(dir!, { recursive: true, force: true });
+  await laid();
+  await writeFile(join(dir!, SESSIONS, "s1", "rph.sqlite"), "Fixture: not a database.");
+  const s = (open = await stageAt(dir!, { durable: true, config: "durable:\n  resumeJobs: false\n", answers: [] }));
+  const states = Object.fromEntries((await s.harness.sessions.earlier(USER, CHAT)).map((one) => [one.session, one.state]));
+  expect(states["s1-copy"]).toMatchObject({ carried: expect.any(Number) });
+  expect(states["s1"]).toMatchObject({ duplicate: { of: "s1-copy" } });
+  expect(await s.harness.sessions.get(s1)).toEqual(reads);
+  await s.harness.close();
+  await rm(join(dir!, SESSIONS, "s1"), { recursive: true, force: true });
+  await s.restart(true);
+  expect(await s.harness.sessions.get(s1)).toEqual(reads);
+});
+
+test("where the host's store names the copy for the root, the copy alone is carried and the database the store does not name is its duplicate", async () => {
+  await laid();
+  const store = (await readdir(join(dir!, "host", "user"))).map((user) => join(dir!, "host", "user", user, "store", "durable", "roots", CHAT, "s1.json"))[0]!;
+  await writeFile(store, '"s1-copy"');
+  const s = (open = await stageAt(dir!, { durable: true, config: "durable:\n  resumeJobs: false\n", answers: [] }));
+  const states = Object.fromEntries((await s.harness.sessions.earlier(USER, CHAT)).map((one) => [one.session, one.state]));
+  expect(states["s1-copy"]).toMatchObject({ carried: expect.any(Number) });
+  expect(states["s1"]).toMatchObject({ duplicate: { of: "s1-copy" } });
+  expect((await s.harness.sessions.get(s1))?.turns).toBeGreaterThan(0);
+});
+
+test("a talk's copy written after it, the store naming neither, is carried under the talk it names itself, never its folder's name", async () => {
+  await laid();
+  await cp(join(dir!, SESSIONS, "talk-1"), join(dir!, SESSIONS, "talk-1-copy"), { recursive: true });
+  for (const user of await readdir(join(dir!, "host", "user"))) await rm(join(dir!, "host", "user", user, "store", "durable", "roots", CHAT, "talk-1.json"), { force: true });
+  await utimes(join(dir!, SESSIONS, "talk-1", "rph.sqlite"), new Date(1_000_000), new Date(1_000_000));
+  await utimes(join(dir!, SESSIONS, "talk-1-copy", "rph.sqlite"), new Date(2_000_000), new Date(2_000_000));
+  const s = (open = await stageAt(dir!, { durable: true, config: "durable:\n  resumeJobs: false\n", answers: [] }));
+  const states = Object.fromEntries((await s.harness.sessions.earlier(USER, CHAT)).map((one) => [one.session, one.state]));
+  expect(states["talk-1-copy"]).toMatchObject({ carried: expect.any(Number) });
+  expect(states["talk-1"]).toMatchObject({ duplicate: { of: "talk-1-copy" } });
+  await s.harness.close();
+  const seat = await Seat.open({ file: join(dir!, "files", "chats", CHARACTER, CHAT, "rph.sqlite"), restartLimit: 5, progressMs: 100, persistWithinMs: 1000, report: () => undefined, readOnly: true });
+  try {
+    expect(await seat.find("talk:talk-1:keeper", seat.own)).toBeDefined();
+    expect(await seat.find("talk:talk-1-copy:keeper", seat.own)).toBeUndefined();
+  } finally {
+    await seat.close();
+  }
 });

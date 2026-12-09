@@ -126,8 +126,8 @@ export interface CarryOptions {
   commitBytes: number;
   /** Told at each root carried, from the carry's start to its end. */
   progress?: (progress: CarryProgress) => void;
-  /** The roots the host's store names, each whose lines a build kept: a database in another's place that holds one of theirs is a duplicate. */
-  named: readonly string[];
+  /** Each session whose lines a build kept, by its id: the root the host's store names for it. A database in another's place that holds one of theirs is a duplicate. */
+  named: ReadonlyMap<string, string>;
   /** The earlier files this process has tried and could not carry: one is tried again here only where it changed since. */
   tried: Set<string>;
   /** The cause of a failure, whole: where the chat's own storage failed, what it failed on. */
@@ -176,7 +176,8 @@ export async function carryEarlier(seat: Seat, options: CarryOptions): Promise<U
     // A session forgotten is never carried back.
     if (known?.forgotten !== undefined) continue;
     if (known?.carried !== undefined && sameMark(known, mark)) continue;
-    if (known?.duplicate !== undefined && sameMark(known, mark)) continue;
+    // A duplicate is passed over while the database it is the duplicate of stands and could be carried; where that one went, or could not be carried, it is looked at again.
+    if (known?.duplicate !== undefined && sameMark(known, mark) && (await stands(seat, options, known.duplicate))) continue;
     if (known?.uncarried !== undefined && sameMark(known, mark) && options.tried.has(path)) continue;
     roots.push({ root, path, mark, known });
   }
@@ -224,40 +225,65 @@ function rootNamedBy(keys: Map<string, string[]>): string | undefined {
 }
 
 /** The time a database was last written: its file's, or its log's where that is later. */
-function writtenAt(mark: Mark): number {
+export function writtenAt(mark: Mark): number {
   return Math.max(mark.mtime, mark.wal?.mtime ?? 0);
+}
+
+/** Whether the earlier database of `root` stands, and was carried or is yet to be looked at. */
+async function stands(seat: Seat, options: CarryOptions, root: string): Promise<boolean> {
+  if (statSync(await options.port.earlier({ user: options.user, chat: options.chat, session: root }), { throwIfNoEntry: false })?.isFile() !== true) return false;
+  const known = recordOf(await seat.harness.snapshot(CARRIED, root, seat.own));
+  return known?.uncarried === undefined || known.carried !== undefined;
+}
+
+/** The root an earlier database names itself, read from a copy of it in `folder`: undefined where it names none, or cannot be read. */
+function nameOf(folder: string, root: string, path: string): { name: string | undefined } | undefined {
+  const copy = join(folder, `rph.carry-${root.replace(/[^A-Za-z0-9_-]/g, "-")}.sqlite`);
+  removeCopy(copy);
+  try {
+    copyEarlier(path, copy);
+    return { name: rootNamedBy(documentKeys(copy)) };
+  } catch {
+    return undefined;
+  } finally {
+    removeCopy(copy);
+  }
 }
 
 /**
  * Of the roots to look at, those whose database is another of a root that has one in its own place,
- * by the root each is the duplicate of. Only a root the host's store does not name is looked into,
- * from a copy of its database, never the database itself: the store names every root whose lines a
- * build kept. Of two the store names neither of, the one written last is kept.
+ * by the root each is the duplicate of. Each is known by the root it names itself, read from a copy
+ * of it, never the database itself; only a root the host's store does not name is looked into, as
+ * the store names every root whose lines a build kept. Of two databases of one root, the one in the
+ * place the store names for it is carried, else one carried already, else the one written last; and
+ * where the other cannot be read, the one that can is carried in its stead.
  */
 async function duplicatesOf(seat: Seat, options: CarryOptions, roots: readonly { root: string; path: string; mark: Mark; known: CarriedRecord | undefined }[]): Promise<Map<string, string>> {
   const out = new Map<string, string>();
-  const named = new Set(options.named);
+  const named = new Set(options.named.values());
+  const placeOf = (root: string): Promise<string> => options.port.earlier({ user: options.user, chat: options.chat, session: root });
+  const isFile = (path: string): boolean => statSync(path, { throwIfNoEntry: false })?.isFile() === true;
+  // Whether a root's database in its own place can be carried: it was, or it was not found unreadable as it stands and a copy of it reads.
+  const sound = async (root: string, path: string): Promise<boolean> => {
+    const known = recordOf(await seat.harness.snapshot(CARRIED, root, seat.own));
+    if (known?.carried !== undefined) return true;
+    if (known?.uncarried !== undefined && sameMark(known, markOf(path))) return false;
+    return nameOf(options.folder, root, path) !== undefined;
+  };
   for (const { root, path, mark } of roots) {
     if (named.has(root)) continue;
-    const copy = join(options.folder, `rph.carry-${root.replace(/[^A-Za-z0-9_-]/g, "-")}.sqlite`);
-    removeCopy(copy);
-    let of: string | undefined;
-    try {
-      copyEarlier(path, copy);
-      of = rootNamedBy(documentKeys(copy));
-    } catch {
-      // One that cannot be read is told as the carry tells it.
-      continue;
-    } finally {
-      removeCopy(copy);
-    }
-    if (of === undefined || of === root) continue;
-    const other = await options.port.earlier({ user: options.user, chat: options.chat, session: of });
-    if (other === path || statSync(other, { throwIfNoEntry: false })?.isFile() !== true) continue;
-    const otherKnown = recordOf(await seat.harness.snapshot(CARRIED, of, seat.own));
+    // One that cannot be read is told as the carry tells it.
+    const of = nameOf(options.folder, root, path)?.name;
+    if (of === undefined) continue;
+    // The database in the place the store names for the root it names itself is carried, and this is its duplicate; where that one cannot be, this one is carried in its stead, and that one is its duplicate.
+    const stored = options.named.get(of) ?? (of !== root ? of : undefined);
+    if (stored === undefined || stored === root) continue;
+    const other = await placeOf(stored);
+    if (other === path || !isFile(other)) continue;
+    if (!(await sound(stored, other))) out.set(stored, root);
     // The store's root stays, and so does one carried already; else the one written last.
-    if (named.has(of) || otherKnown?.carried !== undefined || writtenAt(markOf(other)) >= writtenAt(mark)) out.set(root, of);
-    else out.set(of, root);
+    else if (named.has(stored) || recordOf(await seat.harness.snapshot(CARRIED, stored, seat.own))?.carried !== undefined || writtenAt(markOf(other)) >= writtenAt(mark)) out.set(root, stored);
+    else out.set(stored, root);
   }
   return out;
 }
@@ -679,6 +705,8 @@ async function carryFrom(seat: Seat, earlier: Seat, options: CarryOptions, root:
   const conversations = keys.get("rph.key") ?? [];
   const free = async (key: string): Promise<boolean> => (await seat.find(key, own)) === undefined;
   const commits = new Commits(seat, root, options.commitBytes, appended);
+  // Carried under the root the database names itself, whatever its folder is called (a copy carried in its original's stead); one that names none, under its folder's.
+  const as = rootNamedBy(keys) ?? root;
 
   // Each session's lines: the pieces an earlier carry, or one a kill cut, took are not taken again.
   const sessions: Record<string, number> = { ...(before?.sessions ?? {}) };
@@ -709,7 +737,7 @@ async function carryFrom(seat: Seat, earlier: Seat, options: CarryOptions, root:
     // Each conversation's work: a standing session's and a talk's whole, entry by entry, its places kept; a lead's as it last began afresh, which is all its rebuild reads.
     const places = new Map<string, Places>();
     for (const key of conversations) {
-      const carriedTo = targetOf(key, root, sessions);
+      const carriedTo = targetOf(key, as, sessions);
       if (carriedTo === undefined || !(await free(carriedTo))) continue;
       const id = await earlier.find(key, from);
       if (id === undefined) continue;
@@ -742,7 +770,7 @@ async function carryFrom(seat: Seat, earlier: Seat, options: CarryOptions, root:
     for (const [kind, token] of [["rph.turn", TURNS], ["rph.turn-pictures", PICTURES], ["rph.inbox", ITEM], ["rph.stretch-window", WINDOW], ["rph.window-text", TEXT], ["rph.stretch", STRETCH]] as const) {
       for (const key of keys.get(kind) ?? []) {
         // A turn's records are kept by the root session they are for, which the earlier database was.
-        const to = token === TURNS || token === PICTURES ? turnKey(root, key) : key;
+        const to = token === TURNS || token === PICTURES ? turnKey(as, key) : key;
         if ((await seat.harness.snapshot(token, to, own)) !== undefined) continue;
         let value = await earlier.harness.snapshot(token, key, from);
         if (value === undefined) continue;

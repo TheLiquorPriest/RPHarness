@@ -122,7 +122,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   const durablePort = env.durable;
   seats.roots = async (user, chat) => [...new Set([...(await earlierRoots(env.store, user, chat)), ...(durablePort !== undefined ? await durablePort.earlierSessions({ user, chat }) : [])])].sort();
   seats.now = () => env.clock.now();
-  seats.named = (user, chat) => earlierRoots(env.store, user, chat);
+  seats.named = (user, chat) => sessionRoots(env.store, user, chat);
   // A database's every open reads its user's own durable settings, the first of a process too.
   seats.settingsOf = async (user) => (await readSettingsOf([DURABLE] as const, { layers: () => env.files.layers({ user }) }, env.files, { user }, env.log)).durable as unknown as SeatSettings;
   // What a forget took is taken out of the host's keeping too: its store's records of it, and what the host was told of it; and out of this process's: no read of it after the forget answers from a copy.

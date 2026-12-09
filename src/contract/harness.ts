@@ -547,9 +547,9 @@ export interface EarlierStore {
   state: { carried: number; inPart?: SeatUnkept } | { uncarried: SeatUnkept } | { forgotten: number } | EarlierDuplicate;
 }
 
-/** Another database of the root `of` (a copy of its folder left beside it, say), which is carried in its place; this one was left as it lies and is never carried, and the host may show it and remove it. */
+/** Another database of the root `of` (a copy of its folder left beside it, say), which is carried in its place; this one was left as it lies and is never carried, and the host may show it and remove it. `written`: when it was last written (in milliseconds since 1970), the later of its file and its log, beside its size (`bytes`). */
 export interface EarlierDuplicate {
-  duplicate: { of: string };
+  duplicate: { of: string; written: number };
 }
 
 /** What `SessionsApi.copyStore` did: the copy's size in bytes, or that there is no such store. */

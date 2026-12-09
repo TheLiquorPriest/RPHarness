@@ -137,9 +137,13 @@ export function pictureDraw(deps: PictureToolDeps): OwnTool {
       if (right === undefined) return answer(deps.notices("not_held", { tool: DRAW_TOOL }), true);
       const answers: LinesPart | undefined = await deps.guidance.part(PICTURE_ANSWERS).then((part) => (part?.format === "lines" ? part : undefined));
       const words: Words = (name, fields) => answers?.line(name, fields);
-      // A picture that cannot go with the reply is not drawn for it: the caller may not send one, or the reply is already out. Nothing is sent or counted.
+      // A picture that cannot go with a reply is not drawn for one: the caller may not send one, the reply is already out, or the run has none. Nothing is sent or counted.
       if (askedReply && right !== "reply") return answer(words("not_with_reply"), true);
-      if (askedReply && deps.replyOpen?.() === false) return answer(words("reply_gone"), true);
+      if (askedReply) {
+        const open = deps.replyOpen?.();
+        if (open === false) return answer(words("reply_gone"), true);
+        if (open === undefined) return answer(words("no_reply"), true);
+      }
       // A limit on calls or tokens already spent: nothing is drawn, as no call of the agent's would be made.
       if ((ctx.spend?.reached() ?? []).length > 0) return answer(deps.notices("not_started", { tool: DRAW_TOOL }), true);
 

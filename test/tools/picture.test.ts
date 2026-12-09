@@ -253,6 +253,21 @@ test("a picture asked to go with the reply by an agent that may not send one is 
   expect((await s.harness.usage.day(USER)).calls).toBe(2);
 }, 30_000);
 
+test("a picture asked to go with a reply in a run that has none is not drawn, and nothing is counted", async () => {
+  const { fetch, chats, images } = server((n) =>
+    n === 1 ? anthropicTurn({ tool: { id: "toolu_1", name: "picture_draw", input: { prompt: "the harbour at dusk", reply: true } } }) : anthropicTurn({ text: "Fixture: nothing drawn." }),
+  );
+  const s = await staged(fetch, { config: NAMED, files: painter("reply") });
+  // A job's run of no turn: there is no reply for a picture to go with.
+  const started = await s.harness.jobs!.start(request("t1").scope, { agent: "painter", brief: "Fixture brief: draw the harbour for the reply." });
+  if ("refused" in started) throw new Error(started.refused);
+  await s.trace.seen(() => s.trace.of("job").some((record) => record.event.job.id === started.id && record.event.job.state === "done"));
+  expect(images).toHaveLength(0);
+  expect(JSON.stringify(chats[1])).toContain("Nothing was drawn: this run has no reply for a picture to go with. Call again without reply for a picture that is only kept.");
+  expect(s.trace.of("picture_drawn")).toHaveLength(0);
+  expect((await s.harness.usage.day(USER)).calls).toBe(2);
+}, 30_000);
+
 const WARDEN = "---\nname: warden\ndescription: Fixture lead that can drop what its sub-agents wrote.\nmodel: default\ntools: [delegate, agent_drop]\ngiven: [prompt:*]\n---\nFixture warden: you run the turn.\n";
 
 /** How many tools' results a request to Anthropic carries: how far its agent's work has gone. */

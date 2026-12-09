@@ -58,7 +58,7 @@ import { attach, type Given, type GivenBlock, type Hands, joined, headed, type K
 import { briefPlaced, givenThings, type HandedText, windowed, type Windows } from "../harness/window";
 import type { KeptWindow, PlacedHome } from "../loop/window";
 import type { AskCall, ConsentArgument, DelegateCall, DropCall, ListenCall, MessageCall, SayCall, TaskCall, TaskPiece, TeamWork } from "./tools";
-import type { CauseHandle, HandedItems, Heard, MadeStretch, SayAnswer, SessionKey, Speaker, StandingApi, StretchInput, StretchWindows } from "../standing/api";
+import type { CauseHandle, HandedItems, Heard, MadeStretch, Resolved, SayAnswer, SessionKey, Speaker, StandingApi, StretchInput, StretchWindows } from "../standing/api";
 import type { SharedWindows } from "../windows/api";
 import type { Hooks } from "../external/hooks";
 
@@ -629,6 +629,8 @@ export class Team implements TeamWork {
   readonly #stretches = new Map<string, { key: SessionKey; woke?: StretchInput["woke"] }>();
   /** The sessions each agent said words to this run, by its handle: whose writes its `agent_drop` may drop. */
   readonly #spoken = new Map<string, Set<SessionKey>>();
+  /** Each session `say`'s words found, by the words (`#resolve`). */
+  readonly #resolved = new Map<string, Promise<Resolved>>();
   /** What the team reads, as each definition words it (the general files under ""): read the first time it is asked. */
   readonly #loaded = new Map<string, Promise<Loaded>>();
   /** Where a sub-agent's work waits for a place past the sub-agents at once, made at its first use. */
@@ -1711,7 +1713,7 @@ export class Team implements TeamWork {
     }
     // A one-off helper speaks only into the windows it is a member of.
     if (this.#members.has(ctx.agent.id)) return answer(words("said_helper", { to: call.to }), true);
-    const resolved = await standing.resolve(scope, target.session.definition, target.session.words);
+    const resolved = await this.#resolve(standing, scope, target.session.definition, target.session.words);
     // A name the host finds nobody for reaches no session, and none is made for it.
     if (resolved !== undefined && "nobody" in resolved) return answer(words("said_off", { to: call.to, no_session: true, ...(resolved.near !== undefined ? { near: listOnce(resolved.near) } : {}) }), true);
     const key = resolved?.key ?? target.session.written;
@@ -1841,6 +1843,17 @@ export class Team implements TeamWork {
     return undefined;
   }
 
+  /** The session the host finds for `say`'s words, found once in the run: the order of an answer's calls and the call itself ask the host once. */
+  #resolve(standing: StandingApi, scope: Scope, definition: string, plays: string | undefined): Promise<Resolved> {
+    const key = JSON.stringify([scope.user, scope.chat ?? null, scope.session, definition, plays ?? null]);
+    let found = this.#resolved.get(key);
+    if (found === undefined) {
+      found = standing.resolve(scope, definition, plays);
+      this.#resolved.set(key, found);
+    }
+    return found;
+  }
+
   async named(as: "say" | "drop", words: string, agent: AgentRef): Promise<string[]> {
     if (as === "drop") {
       // As `drop` finds it: a helper by its handle, else a session its caller said words to.
@@ -1857,7 +1870,7 @@ export class Team implements TeamWork {
     if ("window" in target) return ["windows"];
     const scope = this.#chat();
     const standing = this.#d.standing;
-    const resolved = scope === undefined || standing === undefined ? undefined : await standing.resolve(scope, target.session.definition, target.session.words);
+    const resolved = scope === undefined || standing === undefined ? undefined : await this.#resolve(standing, scope, target.session.definition, target.session.words);
     return [`agent:${resolved !== undefined && !("nobody" in resolved) ? resolved.key : target.session.written}`];
   }
 

@@ -465,7 +465,12 @@ GM's session to write in and a character's session to read with these arguments:
 
 `window:<name>` and `window:<name>/<part>` are names `given:`, `opening:` and `attach` take: the
 window, or one part, as the agent handed it may read it; an agent that is no member is handed nothing
-of it. The turn's reply draft is the turn's window `reply` ([The reply draft](#the-reply-draft)): its
+of it. A window's name may hold `/` (`play/table`, `author/notebook`) and a part's never does, so a
+name with `/` is read first as the part after its last `/` of the window before it
+(`window:author/notebook/course` is the part `course` of `author/notebook`), and where that hands
+nothing, as the window the whole name names (`window:play/table`, `window:play/table/knot`). Under one
+window, then, a part hides a window inside it of the same name: name no two alike. The turn's reply
+draft is the turn's window `reply` ([The reply draft](#the-reply-draft)): its
 owner the lead, its writers the lead's `writer:` and every definition that holds `reply_edit`, its
 readers everyone, its parts where the draft keeps them; the reply tools work on it as before.
 

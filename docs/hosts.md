@@ -9,9 +9,26 @@ beside this page.
 A host imports only `rp-harness` (`createHarness` and the contract's types), `rp-harness/contract`,
 `rp-harness/helpers` (the settings list and its check, the owner-only list, `placeOf`, `runPattern`,
 `renderTemplate`, `templateOf`, `SHIPPED_GUIDANCE`, `keptLoreFile`, `firstOff`, `FIRST_MARK`, `marksOff` and `AT_HAND_MARK`,
-the rule of a definition's own wording: `ownName`, `wordingOf`, `mergedLineSet`, and the disk a host's
-files stand on: `machineEnv`, `hostDisk`, `sameFile` and Pi's file types, [below](#a-hosts-files-on-pis-environment)),
-`rp-harness/hosts/folder`, `rp-harness/testing/rig` and `rp-harness/testing/kit`.
+the rule of a definition's own wording: `ownName`, `wordingOf`, `mergedLineSet`, the disk a host's
+files stand on: `machineEnv`, `hostDisk`, `sameFile` and Pi's file types, [below](#a-hosts-files-on-pis-environment),
+and `readList`), `rp-harness/pi`, `rp-harness/hosts/folder`, `rp-harness/testing/rig` and `rp-harness/testing/kit`.
+
+`rp-harness/pi` is what of Pi a host takes through the harness, at the version the harness pins, so
+that it never pins a second Pi: `pi-mcp`'s protocol layer (the content of a tool's result, JSON-RPC's
+messages with `parseJsonRpcMessage`, their guards, error codes and errors, and the protocol's types
+and versions; no client and no transport), for a host's own MCP server, and Pi's ranker
+`rankDocuments` with the `SearchDocument` it ranks (BM25, as the harness's `tool_search` ranks), for a
+host's own search. It is Pi's code unchanged; a thing is added to it only when a host's task names it.
+
+A list a model sends as text is read as the list before Pi checks the call, for every tool, a host's
+as well as the harness's own: where the tool's schema refuses a string and takes a list, a text that
+is, trimmed, the JSON text of a list and nothing else is that list (parsed by pi-ai's
+`parseJsonWithRepair`, which only escapes a raw control character between quotes and doubles a
+backslash before a character that is no escape; it never adds quotes or brackets). Any other text,
+and any text where the schema takes text, reaches Pi's coercion as it was sent, which makes a single
+value a list of one. A host's tool so gets a declared list as the list. For an argument its tool
+leaves unchecked, a host reads a list by `readList(value)` from `rp-harness/helpers`: the same parse,
+a list as it is, the JSON text of one as that list, anything else `undefined`.
 
 RPH runs on Pi's packages as this repository patches them (`patchedDependencies` in its
 `package.json`, the files in `patches/`). A patch reaches only the project whose `package.json` names
@@ -416,6 +433,12 @@ What the harness gives for them:
   members, its lock, each part with every version whole, its conversation, the windows inside it), as
   the line of the scope's turn stands, at the chat's head where the scope names no turn; undefined
   where there is none. `name` `reply` is the turn's reply draft.
+- A window's name may hold `/` (`play/table`, a window inside `play/table` named
+  `play/table/knot`), and an agent is given one by name as `window:<name>` or
+  `window:<name>/<part>`. Such a name is read first as the part after its last `/` of the window
+  before it, and where that hands nothing as the window the whole name names, each as the agent
+  given it may read it ([files.md](files.md), Shared windows). Under one window, then, a part hides a
+  window inside it of the same name: a host names no two alike.
 - On `live`, the owner's presses alone (`OWNER_ONLY`): `tell(user, chat, to, words, {wake?,
   urgent?})`, the owner's words to `@<key>`, `@<definition>:<words>` or a shared window by name,
   answering what became of them (`at-work`, heard at its next request; `inbox`, taken at its next

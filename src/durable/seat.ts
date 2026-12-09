@@ -67,7 +67,7 @@ import { obj } from "@earendil-works/pi-schema";
 import type { AgentRef, RunScope, WaitOn } from "../contract";
 import type { TeamLoops } from "../agents/team";
 import type { AgentSpan } from "../loop/telemetry";
-import { type DataMisfit, dataMisfit, handedOnly, unreadSchema } from "../loop/check";
+import { type DataMisfit, dataMisfit, handedOnly, listsRead, unreadSchema } from "../loop/check";
 import { ASKED, LANES as LANES_KEPT, QUESTION, questionId, SETTLED } from "../loop/questions";
 import { bool, opt, str } from "@earendil-works/pi-schema";
 import type { ApprovalSettled, JsonValue, ToolContent } from "../contract";
@@ -1417,6 +1417,8 @@ export class Seat {
             ...tool,
             description: as.description,
             parameters: as.parameters,
+            // A list given as text read as the list, by the schema the agent holds, before Pi checks the call.
+            prepareArguments: (args) => listsRead(as.parameters, args),
             // What the agent was handed without never reaches the tool: an argument its file leaves out that the call sent anyway is dropped and the answer says so; one the harness added is the gate's.
             execute: async (args, api, context) => {
               const handed = handedOnly(as, argumentsOf(args));
@@ -1858,6 +1860,8 @@ export class Seat {
       name: held.name,
       description: held.general.description,
       parameters: held.general.parameters,
+      // A list given as text read as the list, before Pi checks the call (Pi's own means for it).
+      prepareArguments: (args) => listsRead(held.general.parameters, args),
       deferred: true,
       replay: held.replay ?? "unsafe",
       // A program's alone (code mode's model calls) is kept from the model by Pi. One the model alone calls is kept from a script by the harness (`LoopToolCtx.scriptMay`, the runner's steps), not by Pi, whose nested calls also carry a tool the model reaches through `tool_use`.

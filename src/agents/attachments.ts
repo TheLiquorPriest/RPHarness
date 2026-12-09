@@ -13,7 +13,11 @@
 //   reply:<part>, reply:*       a part of the turn's reply draft, or the whole draft, as it stands now
 //   window:<name>, window:<name>/<part>
 //                               a shared window, or one part of it, as the agent given it may read it
-//                               (its member's read), never as the caller's own window holds it
+//                               (its member's read), never as the caller's own window holds it; a
+//                               window's name may hold `/` (`play/table`), so a name with `/` is read
+//                               first as the window before its last `/` and the part after it, and
+//                               where that gives nothing, as a window whole (a part hides a window
+//                               inside of the same name)
 //   first:<item>                any of these, given where the moment is no standing session's stretch
 //                               or its first, and left out of a later stretch (neither given nor missing)
 //   at-hand:<item>              any of these, alone or after first:, given at hand: found as any other,
@@ -123,7 +127,7 @@ export interface AttachDeps {
 type Stretch = { named: string } | { last: number } | { from: number; to: number };
 
 /** What RPH makes of a name. */
-type Kind = { kind: "file"; path: string } | { kind: "chat"; stretch: Stretch } | { kind: "lore"; id: string } | { kind: "prompt" } | { kind: "window" } | { kind: "shared"; name: string; part?: string } | { kind: "reply" } | { kind: "host" };
+type Kind = { kind: "file"; path: string } | { kind: "chat"; stretch: Stretch } | { kind: "lore"; id: string } | { kind: "prompt" } | { kind: "window" } | { kind: "shared"; path: string } | { kind: "reply" } | { kind: "host" };
 
 /** RPH's own answer for a name: its text, or none (not found, or `withheld` from an agent that plays a character and could not read it itself); or the host is asked. */
 type Own = { own: true; text: string | undefined; withheld?: true } | { own: false };
@@ -134,8 +138,8 @@ const BETWEEN = /^#(\d+)\.\.#(\d+)$/;
 const NAMED = /^[\w-]+$/;
 /** A name of a thing of an agent's own window that no other kind of name has (`window`). */
 const WINDOW = /^(?:call:.+|work:.+\.\..+|briefing:.+|given:.+|carry)$/;
-/** A shared window by its name, or one part of it (`window`). */
-const SHARED = /^window:([^/]+)(?:\/(.+))?$/;
+/** A shared window by its name, or one part of it (`window`): what follows `window:`, read by `sharedText`. */
+const SHARED = /^window:([^/]+(?:\/.+)?)$/;
 /** `at-hand:prompt:kind(<kind>)`: each slice of the kind, at hand. */
 const KIND_SLICES = /^prompt:kind\(\s*([a-z]+)\s*\)$/i;
 /** The mark of an item given on a standing session's first stretch alone (`given: [first:<item>]`). */
@@ -169,8 +173,8 @@ function kindOf(ref: string): Kind {
   if (ref.startsWith("lore:") && ref.length > "lore:".length) return { kind: "lore", id: ref.slice("lore:".length) };
   if (ref.startsWith("prompt:")) return { kind: "prompt" };
   if (ref.startsWith("reply:") && ref.length > "reply:".length) return { kind: "reply" };
-  const shared = SHARED.exec(ref);
-  if (shared?.[1] !== undefined) return { kind: "shared", name: shared[1], ...(shared[2] !== undefined ? { part: shared[2] } : {}) };
+  const shared = SHARED.exec(ref)?.[1];
+  if (shared !== undefined) return { kind: "shared", path: shared };
   if (WINDOW.test(ref)) return { kind: "window" };
   const inner = HISTORY.exec(ref)?.[1]?.trim();
   if (inner !== undefined) {
@@ -181,6 +185,19 @@ function kindOf(ref: string): Kind {
     if (NAMED.test(inner)) return { kind: "chat", stretch: { named: inner } };
   }
   return { kind: "host" };
+}
+
+/**
+ * A shared window, or one part of it, by what follows `window:`, as `reader` may read it. A window's
+ * name may hold `/` and a part's never does, so a path with `/` is first the window before its last
+ * `/` and the part after it (what `window:<name>/<part>` has always meant), and where that gives
+ * nothing, the window the whole path names. Each is read as `reader` may read it, so neither hands
+ * what it may not.
+ */
+async function sharedText(deps: Pick<AttachDeps, "windows">, path: string, reader: AgentRef): Promise<string | undefined> {
+  const cut = path.lastIndexOf("/");
+  const part = cut > 0 ? await deps.windows?.(path.slice(0, cut), path.slice(cut + 1), reader) : undefined;
+  return part ?? (await deps.windows?.(path, undefined, reader));
 }
 
 /** Texts one after another: each without the line break it ends on, the empty ones left out, a blank line between. */
@@ -318,7 +335,7 @@ export async function attach(deps: AttachDeps, reader: AgentRef, wanted: readonl
           return { own: true, text: deps.draft?.(ref) };
         case "shared":
           // Read as the agent given it may read the window: a window it may not read, or none, is not found.
-          return { own: true, text: await deps.windows?.(kind.name, kind.part, reader) };
+          return { own: true, text: await sharedText(deps, kind.path, reader) };
         case "window": {
           // What the caller's window does not hold may be a view of the host's by that name.
           const text = deps.window?.(ref);

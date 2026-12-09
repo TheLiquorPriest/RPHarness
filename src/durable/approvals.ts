@@ -1,16 +1,19 @@
 // The user's word on a question a call waits on (`ApprovalsApi.answer`), from whichever client he
 // gave it in: delivered to the call's task in the seat of the root session its id names, under the
 // key the call waits on (Pi's `harness.signal`), where the call reads it at its next pass. A seat no
-// run holds is opened for it, so a question kept across a restart is answered the same way.
+// run holds is opened for it, so a question kept across a restart is answered the same way. Once the
+// harness's close has begun nothing is written: his word is refused as closed, and the question waits
+// for the next open, where it is told again.
 import type { TaskId } from "@earendil-works/pi-durable";
 import type { ApprovalsApi, DurablePort } from "../contract";
 import { questionOf } from "../loop/questions";
 import { APPROVAL } from "./seat";
 import type { Seats } from "./seats";
 
-export function approvalsApi(seats: Seats, port: DurablePort | undefined): ApprovalsApi {
+export function approvalsApi(seats: Seats, port: DurablePort | undefined, closing: () => boolean): ApprovalsApi {
   return {
     async answer(user, id, said) {
+      if (closing()) return { answered: false, why: "closed" };
       const at = questionOf(id);
       if (at === undefined) return { answered: false, why: "unknown" };
       const owner = { user, ...(at.chat !== undefined ? { chat: at.chat } : {}), session: at.session };

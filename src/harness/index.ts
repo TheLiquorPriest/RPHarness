@@ -232,6 +232,8 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   // A talk with an agent keeps its thread in a database of its own, so there is one only where the host gives each root session a place for one.
   const talks = env.durable !== undefined ? new Talks({ core: { env, ids, models: options.models ?? layer, pictures, connections: layer.api, hub, usage, book, jobs, external, fields, seats, standing, sharedWindows: windowsAt, ratios }, seats, starting: (user) => layer.turnStarting(user) }) : undefined;
   const turns = new Map<string, Turn>();
+  /** The harness's close has begun: nothing more is written for the owner's word (`ApprovalsApi.answer`). */
+  let closing = false;
   // The owner's hand on the chat's standing sessions and its shared windows: those of its turn at work, else those at its head.
   // The lists of what waits name the owner's holds as the hub holds them: his pause of a run, or of its session.
   seats.records?.holds(async (user, entry) => {
@@ -353,7 +355,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     },
     external: { list: (scope) => external.list(scope), signIn: external.signIn.bind(external) },
     parts: partsApi(env),
-    approvals: approvalsApi(seats, env.durable),
+    approvals: approvalsApi(seats, env.durable, () => closing),
     ...(talks !== undefined ? { talk: (scope: RunScope, agent: string, message: string, sink: ReplySink, signal?: AbortSignal) => talks.talk(scope, agent, message, sink, signal), talks: talks.api } : {}),
 
     async answer(req, sink, signal) {
@@ -619,6 +621,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     },
 
     async close() {
+      closing = true;
       // Every job is left for the next start or stopped, as its own close says; every turn, talk and piece of a standing session at work is left where it stands, its run parked in its database for the next start to take up, as a restart leaves it, never stopped: its seat is closed under it, and its caller told so (`closed`). One the owner stopped stays stopped; one whose seat keeps nothing, or not yet at work, is stopped. No other begins.
       await Promise.allSettled([jobs.close(), ...[...turns.values()].map((turn) => turn.leave()), talks?.close(), standing.close()]);
       // The close waits for each to its end, never for an answer.

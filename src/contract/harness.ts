@@ -18,8 +18,12 @@ import type { ApprovalAnswer } from "./approvals";
 
 // ---------------------------------------------------------------- approvals
 
-/** What an answer did: reached the question that waited (its call goes on), or found it `settled` (answered already, or taken down) or `unknown` (no such question). */
-export type ApprovalDelivery = { answered: true } | { answered: false; why: "settled" | "unknown" };
+/**
+ * What an answer did: reached the question that waited (its call goes on), or found it `settled` (answered already,
+ * or taken down) or `unknown` (no such question), or was refused as the harness has closed, or is closing (`closed`):
+ * the question still waits, and is told again once its run is taken up after the next open.
+ */
+export type ApprovalDelivery = { answered: true } | { answered: false; why: "settled" | "unknown" | "closed" };
 
 /** The user's word on a question a call waits on (`ApprovalsPort.asked`), from whichever client he gave it in. */
 export interface ApprovalsApi {

@@ -188,7 +188,7 @@ function rig(options: { line?: boolean; played?: (plays: string) => Promise<void
     guidance: () => ({
       definition: async (asked: string) => {
         const name = moves.definition(asked);
-        return options.gone?.(name) === true ? undefined : name === "gm" || name === "character" || name === "head" || name === "warden" ? ({ standing: true } as never) : name === "author" ? ({} as never) : undefined;
+        return options.gone?.(name) === true ? undefined : name === "gm" || name === "character" || name === "head" || name === "warden" || name === "beacon" ? ({ standing: true } as never) : name === "author" ? ({} as never) : undefined;
       },
       part: async () => undefined,
       moved: async () => moves,
@@ -576,5 +576,14 @@ describe("a standing session's life", () => {
     expect(await heard("warden", true)).toEqual([["keeper"], [["keeper", "warden"]]]);
     expect(await heard("keeper", true)).toEqual([["keeper"], [["keeper", "warden"]]]);
     expect(await heard("keeper", false)).toEqual([["warden"], [["warden", "warden"]]]);
+  });
+
+  test("a session kept under a name that moved twice goes on there, reached by every name of it, and its stretch runs the last name's definition", async () => {
+    const r = rig({ moved: { definitions: { keeper: "warden", warden: "beacon" } } });
+    keptUnder(r, "keeper");
+    for (const asked of ["beacon", "warden", "keeper"]) expect(await r.standing.resolve(r.scope, asked, undefined)).toEqual({ key: "keeper" });
+    const cause = r.standing.cause(r.causeRun("run1", "t1"));
+    expect(await words(r, { window: "lamp", hear: ["beacon"] } as never, "Fixture words: the lamp?", { cause, wait: true })).toMatchObject({ kind: "window", answers: [{ by: "keeper" }] });
+    expect(r.inputs.map((input) => [input.key, input.definition])).toEqual([["keeper", "beacon"]]);
   });
 });

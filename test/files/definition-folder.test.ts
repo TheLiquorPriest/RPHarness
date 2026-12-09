@@ -688,4 +688,26 @@ describe("a name that moved", () => {
       ["@global/.prompts/sluicer/tool-notices.md", undefined, "`@global/.prompts/sluicer/tool-notices.md` is kept under sluicer, which is lockkeeper now, and `@global/.prompts/lockkeeper/tool-notices.md` stands at the same level. This one is not read."],
     ]);
   });
+
+  test("that moved twice is followed to its end: the user's folder kept under the first name is the last name's, listed once, with no name between beside it", async () => {
+    b = await bench({
+      shipped: { ".agents/beacon.md": "---\nname: beacon\ndescription: Keeps the beacon of the point.\ntools: []\nreads: []\n---\nThe beacon.\n" },
+      global: { ".agents/keeper/config.yml": 'effort: "low"\n', ".agents/warden/skills.yml": 'skills:\n  tides: "when"\n', ".skills/tide-tables/SKILL.md": skill("tide-tables", "How the tides of the point are reckoned.") },
+    });
+    const g = loadGuidance(moving(b, { definitions: { keeper: "warden", warden: "beacon" }, skills: { tides: "neaps", neaps: "tide-tables" } }), scope);
+    expect((await g.definitions()).map((one) => one.name)).toEqual(["beacon"]);
+    const beacon = await g.definition("keeper");
+    expect(beacon).toMatchObject({ name: "beacon", effort: "low", skills: { "tide-tables": "when" } });
+    expect([await g.definition("warden"), await g.definition("beacon")]).toEqual([beacon, beacon]);
+    expect(beacon?.keys.key("config", "effort")?.source.path).toBe("@global/.agents/keeper/config.yml");
+  });
+
+  test("that name each other in a circle are said once where the tree says its problems, in the table's order, and none of them is read as moved", async () => {
+    const whole = (name: string) => `---\nname: ${name}\ndescription: Keeps the ${name} of the point.\ntools: []\nreads: []\n---\nThe ${name}.\n`;
+    b = await bench({ global: { ".agents/keeper.md": whole("keeper"), ".agents/warden.md": whole("warden"), ".agents/beacon.md": whole("beacon"), ".agents/lamp.md": whole("lamp") } });
+    const g = loadGuidance(moving(b, { definitions: { lamp: "warden", warden: "beacon", keeper: "warden", beacon: "keeper" } }), scope);
+    expect((await g.definitions()).map((one) => one.name)).toEqual(["beacon", "keeper", "warden"]);
+    expect([(await g.definition("keeper"))?.name, (await g.definition("warden"))?.name, (await g.definition("beacon"))?.name, (await g.definition("lamp"))?.name]).toEqual(["keeper", "warden", "beacon", "warden"]);
+    expect((await g.problems()).filter((one) => one.path === "")).toEqual([{ path: "", message: "The names that moved name each other in a circle (warden, keeper, beacon). None of them is read as moved." }]);
+  });
 });

@@ -1,10 +1,12 @@
 // A name that moved (`4.01-definitions.md`, section 7), as a turn and the folder host read it: a
 // request that names its lead by the old name plays the new definition, and its ref, its records and
 // its opening go by the new name; a standing session kept under the old name keeps its own folder,
-// and reads and writes what it kept there; and the host reads a window by the old name. The host's
-// table of names, the definitions and every word here are invented.
+// and reads and writes what it kept there, under any name its definition bore; the host reads a
+// window by the old name; and the host's table, `host/moved.json`, stops nothing where it cannot be
+// read, and is read again only when it changed. The host's table of names, the definitions and every
+// word here are invented.
 import { afterEach, expect, test } from "bun:test";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { FilesPort } from "../../src/contract";
 import { CHARACTER, CHAT, request, type Stage, stage, textOf, USER } from "./support";
@@ -87,4 +89,50 @@ test("the host reads a window by a name that moved: the new one is found", async
   const scope = { user: USER, chat: CHAT, session: "s1", turn: "t1" };
   const read = await s.harness.windows.read(scope, "campfire");
   expect([read?.name, read?.parts.map((part) => part.versions.at(-1)?.text)]).toEqual(["hearth", ["Fixture: the fire is low."]]);
+});
+
+test("an agent whose name moved twice keeps its own folder kept under a name it bore, the last it bore first, until one stands under its name", async () => {
+  const s = (open = await stage({ answers: [] }));
+  await moves(s, { definitions: { keeper: "warden", warden: "beacon" } });
+  const kept = join(s.dir, "files", "chats", CHARACTER, CHAT, "workspace", "agents");
+  const scope = { user: USER, chat: CHAT, session: "s1", turn: "t1" };
+  const agent = { id: "beacon-1", definition: "beacon", key: "keeper" };
+  await mkdir(join(kept, "keeper"), { recursive: true });
+  expect((await s.env.files.places(scope, agent)).own).toBe("workspace/agents/keeper/");
+  await mkdir(join(kept, "warden"), { recursive: true });
+  expect((await s.env.files.places(scope, agent)).own).toBe("workspace/agents/warden/");
+  await mkdir(join(kept, "beacon"), { recursive: true });
+  expect((await s.env.files.places(scope, agent)).own).toBe("workspace/agents/beacon/");
+});
+
+test("a host/moved.json that cannot be read as the table stops nothing: a turn runs and writes, and the host's log says it once", async () => {
+  const SCRIBE = "---\nname: scribe\ndescription: Fixture lead.\nmodel: default\ntools: [file_write]\n---\nFixture scribe: you keep the log.\n";
+  const s = (open = await stage({
+    files: { ".agents/scribe.md": SCRIBE },
+    answers: [{ pieces: [{ call: "file_write", args: { path: "persistent-workspace/log.md", op: "write", text: "Fixture log: the tide turned." }, id: "w-1" }] }, { pieces: [{ text: "<reply>Fixture reply: noted.</reply>" }] }],
+  }));
+  const file = join(s.dir, "host", "moved.json");
+  await writeFile(file, "{ the table is torn", "utf8");
+  expect((await s.turn(request("t1", { lead: "scribe" }))).outcome).toMatchObject({ status: "released", reply: "Fixture reply: noted." });
+  expect(await readFile(join(s.dir, "files", "chats", CHARACTER, CHAT, "persistent-workspace", "log.md"), "utf8")).toBe("Fixture log: the tide turned.");
+  const said = s.logged.filter((line) => line.fields?.["file"] === file);
+  expect(said.map((line) => [line.level, line.message.startsWith(`${file} is not JSON`)])).toEqual([["warn", true]]);
+});
+
+test("the folder host reads host/moved.json again only when its size or its time changed, and sees a change at the next ask", async () => {
+  const s = (open = await stage({ answers: [] }));
+  const file = join(s.dir, "host", "moved.json");
+  const scope = { user: USER, chat: CHAT, session: "s1", turn: "t1" };
+  const then = new Date(Math.floor(Date.now() / 1000) * 1000 - 60_000);
+  await writeFile(file, JSON.stringify({ definitions: { keeper: "warden" } }), "utf8");
+  await utimes(file, then, then);
+  expect(await s.env.files.moved?.(scope)).toEqual({ definitions: { keeper: "warden" } });
+  // Another table of the same size, its time put back: what was read stands.
+  await writeFile(file, JSON.stringify({ definitions: { keeper: "beacon" } }), "utf8");
+  await utimes(file, then, then);
+  expect(await s.env.files.moved?.(scope)).toEqual({ definitions: { keeper: "warden" } });
+  // Its time changed: it is read again.
+  const later = new Date(then.getTime() + 2000);
+  await utimes(file, later, later);
+  expect(await s.env.files.moved?.(scope)).toEqual({ definitions: { keeper: "beacon" } });
 });

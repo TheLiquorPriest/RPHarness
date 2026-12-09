@@ -195,7 +195,7 @@ export interface PreparedJob {
   key?: SessionKey;
 }
 
-/** What a job's run tells its job as it goes, so the job's record is true if the process is cut off: its first agent's latest text, what the run has spent (its own agents', and what its limits counted), and each write. */
+/** What a job's run tells its job as it goes, so the job's record is true if the process is cut off: its first agent's latest text, each write, and, as each call counted into its limits ends while it runs (its own agents', a piece's its words woke, a job's its agents started), what its own agents had spent as the last of theirs ended and what its limits have counted. */
 export interface JobHearing {
   text(text: string): void;
   spent(usage: Usage, counted: Usage): void;
@@ -334,6 +334,9 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
   // Its own `tokens` count a cached re-read at the weight the day's job tokens do, so the two limits on a job's tokens mean the same; tokens in and out count in full, as the run limits they tighten.
   // A stretch's own run is no job: it is held to its agents' definitions' limits and every agent's day, and to the limits of the run that binds it while that run is open (the job whose words woke it, else the turn it is tagged with).
   // A job's limits count what its own agents spend, what the pieces its words woke spend while it runs, and what the jobs its agents start spend; what it reports is its own agents' alone, counted into its limits, as a turn keeps the two. A job gone on with goes on with each from its own: its limits from what they had counted, its report from what its own agents had spent.
+  // Its record keeps both as each call counted into its limits ends while it runs, whoever made it, so a job cut off goes on from what its limits had counted: what its own agents spent as the last of their calls ended, and what its limits count now.
+  /** What its own agents had spent as the last of their calls ended. */
+  let ownSpent: Usage = { ...(ask.goOn?.used ?? emptyUsage()) };
   const limits =
     piece !== undefined
       ? undefined
@@ -341,12 +344,25 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
           "job",
           { ...(calls !== undefined ? { calls } : {}), ...(tokensIn !== undefined ? { tokensIn } : {}), ...(tokensOut !== undefined ? { tokensOut } : {}), ...(tokens !== undefined ? { tokens } : {}) },
           ask.over ?? day,
-          { cachedWeight: settings.cachedWeight, ...(ask.goOn !== undefined ? { used: { ...ask.goOn.counted } } : {}) },
+          {
+            cachedWeight: settings.cachedWeight,
+            ...(ask.goOn !== undefined ? { used: { ...ask.goOn.counted } } : {}),
+            ended: () => {
+              if (running) heard?.spent({ ...ownSpent }, { ...bounds.used });
+            },
+          },
         );
   const budget =
     limits === undefined
       ? new Budget("job", {}, everyAgent, { cachedWeight: settings.cachedWeight, under: () => bond()?.limits })
-      : new Budget("job", {}, limits, { cachedWeight: settings.cachedWeight, ...(ask.goOn !== undefined ? { used: { ...ask.goOn.used } } : {}) });
+      : new Budget("job", {}, limits, {
+          cachedWeight: settings.cachedWeight,
+          ...(ask.goOn !== undefined ? { used: { ...ask.goOn.used } } : {}),
+          // Told before its limits, which it counts into: a call of its own agents' that ended is in what the record says it spent.
+          ended: () => {
+            ownSpent = { ...budget.used };
+          },
+        });
   /** The budget its limits are kept in: a job's limits; a stretch's own run's own, under the run that binds it. */
   const bounds = limits ?? budget;
   const working = new Set<{ runner: AgentRunner; work: Work }>();
@@ -775,8 +791,6 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
         }
         const { event } = record;
         if (event.kind !== "call_ended") return;
-        // What its own agents have spent, as of the call that ended, and what its limits have counted.
-        hearing.spent({ ...budget.used }, { ...bounds.used });
         // What a call that broke off wrote is no text of the job's: the call is made again, or the job ends failed on it.
         if (record.agent?.id === ref.id && event.stop !== "error" && event.text.trim() !== "") hearing.text(event.text);
       });

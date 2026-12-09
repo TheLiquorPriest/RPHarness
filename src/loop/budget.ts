@@ -35,10 +35,11 @@ export function addUsage(into: Usage, usage: Usage): void {
  * tools); `spent`, a count kept elsewhere that the budget reads as it stands and never counts into
  * (the user's spend over the last 24 hours, which the usage book counts as each call ends);
  * `cachedWeight`, the share of a token that a token read again from a provider's cache counts as
- * against every limit on tokens sent (`limits.cachedWeight`; 1 when absent); and `under`, a budget
+ * against every limit on tokens sent (`limits.cachedWeight`; 1 when absent); `under`, a budget
  * whose limits hold here too and which what is counted here counts into, for as long as it answers
  * one, asked at each count and each check (a turn's, over the run of a piece of work tagged with
- * that turn while the turn's own run is open).
+ * that turn while the turn's own run is open); and `ended`, told as each call counted into it ends,
+ * whoever's call it is (`callEnded`): what keeps a record of its count keeps it then.
  */
 export interface BudgetCount {
   used?: Usage;
@@ -46,6 +47,7 @@ export interface BudgetCount {
   spent?: () => Usage;
   cachedWeight?: number;
   under?: () => Budget | undefined;
+  ended?: () => void;
 }
 
 /** What the next call is asked about its answer's room. */
@@ -80,6 +82,7 @@ export class Budget {
   #cachedWeight: number;
   readonly #spent: (() => Usage) | undefined;
   readonly #under: (() => Budget | undefined) | undefined;
+  readonly #ended: (() => void) | undefined;
   #rounds: number;
 
   /** Each limit absent is no limit. */
@@ -91,6 +94,7 @@ export class Budget {
     this.#rounds = count.rounds ?? 0;
     this.#spent = count.spent;
     this.#under = count.under;
+    this.#ended = count.ended;
     this.#cachedWeight = count.cachedWeight ?? 1;
   }
 
@@ -191,6 +195,21 @@ export class Budget {
   /** Counts `usage` into the budgets an earlier count went into (`count`'s answer), whatever they count into now: what is given back of a count goes where that count went. */
   static countIn(line: readonly Budget[], usage: Usage): void {
     for (const budget of line) if (budget.#spent === undefined) addUsage(budget.used, usage);
+  }
+
+  /**
+   * A call counted here has ended and been counted: each budget it was counted into that listens
+   * (`BudgetCount.ended`) is told, once, nearest first. Those of this budget's line as it stands,
+   * then those of `also`, the line the call was counted into as it began, where something was given
+   * back there.
+   */
+  callEnded(also: readonly Budget[] = []): void {
+    const told = new Set<Budget>();
+    for (const budget of [...this.#line(), ...also]) {
+      if (budget.#ended === undefined || told.has(budget)) continue;
+      told.add(budget);
+      budget.#ended();
+    }
   }
 
   /** Counts an answer that called tools, here and in every budget it counts into. */

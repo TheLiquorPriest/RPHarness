@@ -1278,6 +1278,8 @@ export class AgentRunner {
         addUsage(stint.usage, used);
         this.#budget.count({ ...used, calls: 0 });
         if (stint.unmade) Budget.countIn(stint.countedIn, { ...emptyUsage(), calls: -1 });
+        // Counted: whatever keeps a record of a count it went into keeps it now, as each call ends, whoever's it is.
+        this.#budget.callEnded(stint.unmade ? stint.countedIn : []);
         // An answer that calls tools is a tool round, the agent's and every budget's above it.
         if (stint.halt === undefined && stint.cut === undefined && message.stopReason !== "error" && message.stopReason !== "aborted" && message.content.some((part) => part.type === "toolCall")) this.#budget.round();
         // Pi's judge of the answer, with its model's window: a request too long, whether refused, cut to fit (a length stop with nothing written), or read past the window and answered.
@@ -1970,6 +1972,7 @@ export class AgentRunner {
     const { input, cacheRead, cacheWrite, output } = event.usage;
     const usage: Usage = { ...emptyUsage(), calls: 1, input: input + cacheRead + cacheWrite, cacheRead, cacheWrite, output };
     this.#budget.count({ ...usage, calls: 0 });
+    this.#budget.callEnded();
     const tell = (record: TraceEvent): void => this.#o.trace.event(ref, stint.parent, record);
     tell({ kind: "agent_started", definition: this.agent.definition, connection: this.#on.connection, model: event.model, session: this.#o.session, given: [], operation: "warm" });
     tell({ kind: "call_started", call: this.#warms, connection: this.#on.connection, model: event.model, messages: 0, tools: this.#tools.size, sinceLast: event.after });

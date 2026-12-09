@@ -210,10 +210,87 @@ describe("the four marks the API takes", () => {
   test("a request of another API, and one pi-ai placed no mark in, is left as it is", () => {
     const other = signedIn();
     const before = JSON.stringify(other);
-    fitMarks("openai-completions", other, { front: [LORE], tailShort: true });
+    fitMarks("openai-responses", other, { front: [LORE], tailShort: true });
     expect(JSON.stringify(other)).toBe(before);
     const unmarked = { system: [{ type: "text", text: "You narrate a harbour town." }], messages: [{ role: "user", content: LORE }] };
     fitMarks("anthropic-messages", unmarked, { front: [LORE] });
     expect(JSON.stringify(unmarked)).not.toContain("cache_control");
+  });
+});
+
+describe("the other shapes that carry Anthropic's marks", () => {
+  const opening = "You narrate a harbour town.";
+  const rest = "\n\nThe preset: second person, present tense.";
+  const long = { type: "ephemeral", ttl: "1h" };
+
+  test("chat completions in Anthropic's convention: the opening a part of its own in the system message, the front marked, the tools' mark given way past four, and the last mark the short lifetime", () => {
+    const payload = {
+      tools: [{ type: "function", function: { name: "lookup" }, cache_control: { ...long } }],
+      messages: [
+        { role: "system", content: [{ type: "text", text: `${opening}${rest}`, cache_control: { ...long } }] },
+        { role: "user", content: LORE },
+        { role: "assistant", content: "She waits by the nets." },
+        { role: "user", content: [{ type: "text", text: NEWEST, cache_control: { ...long } }] },
+      ],
+    };
+    fitMarks("openai-completions", payload, { front: [LORE], tailShort: true, opening });
+    expect(payload).toEqual({
+      tools: [{ type: "function", function: { name: "lookup" } }],
+      messages: [
+        { role: "system", content: [{ type: "text", text: opening, cache_control: long }, { type: "text", text: rest, cache_control: long }] },
+        { role: "user", content: [{ type: "text", text: LORE, cache_control: long }] },
+        { role: "assistant", content: "She waits by the nets." },
+        { role: "user", content: [{ type: "text", text: NEWEST, cache_control: { type: "ephemeral" } }] },
+      ],
+    } as unknown as typeof payload);
+  });
+
+  test("chat completions in Anthropic's convention, ending on a prefill: the prefill's mark moves to the last part before it", () => {
+    const payload = { messages: [{ role: "system", content: [{ type: "text", text: opening, cache_control: { type: "ephemeral" } }] }, { role: "user", content: NEWEST }, { role: "assistant", content: [{ type: "text", text: "Ilse", cache_control: { type: "ephemeral" } }] }] };
+    fitMarks("openai-completions", payload, {});
+    expect(payload.messages.slice(1)).toEqual([{ role: "user", content: [{ type: "text", text: NEWEST, cache_control: { type: "ephemeral" } }] }, { role: "assistant", content: [{ type: "text", text: "Ilse" }] }] as unknown as typeof payload.messages);
+  });
+
+  test("a chat completion with no mark of pi-ai's, as a provider that takes none is sent, is left as it is", () => {
+    const payload = { messages: [{ role: "system", content: `${opening}${rest}` }, { role: "user", content: LORE }, { role: "user", content: NEWEST }] };
+    const before = JSON.stringify(payload);
+    fitMarks("openai-completions", payload, { front: [LORE], opening });
+    expect(JSON.stringify(payload)).toBe(before);
+  });
+
+  test("Bedrock's Converse: each mark a point after the block it closes, the opening a block of its own with its point, the front's point, the last point the short lifetime", () => {
+    const point = { type: "default", ttl: "1h" };
+    const payload = {
+      system: [{ text: `${opening}${rest}` }, { cachePoint: { ...point } }],
+      toolConfig: { tools: [{ toolSpec: { name: "lookup" } }] },
+      messages: [
+        { role: "user", content: [{ text: LORE }] },
+        { role: "assistant", content: [{ text: "She waits by the nets." }] },
+        { role: "user", content: [{ text: NEWEST }, { cachePoint: { ...point } }] },
+      ],
+    };
+    fitMarks("bedrock-converse-stream", payload, { front: [LORE], tailShort: true, opening });
+    expect(payload).toEqual({
+      system: [{ text: opening }, { cachePoint: point }, { text: rest }, { cachePoint: point }],
+      // The tools' point, made and then given way: five past the four.
+      toolConfig: { tools: [{ toolSpec: { name: "lookup" } }] },
+      messages: [
+        { role: "user", content: [{ text: LORE }, { cachePoint: point }] },
+        { role: "assistant", content: [{ text: "She waits by the nets." }] },
+        { role: "user", content: [{ text: NEWEST }, { cachePoint: { type: "default" } }] },
+      ],
+    } as unknown as typeof payload);
+  });
+
+  test("Bedrock's Converse ending on a prefill: a point after the last block before it; and a request with no point of pi-ai's is left as it is", () => {
+    const payload = { system: [{ text: opening }, { cachePoint: { type: "default" } }], toolConfig: { tools: [{ toolSpec: { name: "lookup" } }] }, messages: [{ role: "user", content: [{ text: NEWEST }] }, { role: "assistant", content: [{ text: "Ilse" }] }] };
+    fitMarks("bedrock-converse-stream", payload, {});
+    expect(payload.messages[0]).toEqual({ role: "user", content: [{ text: NEWEST }, { cachePoint: { type: "default" } }] } as unknown as (typeof payload.messages)[0]);
+    // With room among the four, the tools have their point, as pi-ai gives them on the other shapes.
+    expect(payload.toolConfig.tools).toEqual([{ toolSpec: { name: "lookup" } }, { cachePoint: { type: "default" } }] as unknown as typeof payload.toolConfig.tools);
+    const none = { system: [{ text: `${opening}${rest}` }], messages: [{ role: "user", content: [{ text: LORE }] }, { role: "assistant", content: [{ text: "Ilse" }] }] };
+    const before = JSON.stringify(none);
+    fitMarks("bedrock-converse-stream", none, { front: [LORE], opening });
+    expect(JSON.stringify(none)).toBe(before);
   });
 });

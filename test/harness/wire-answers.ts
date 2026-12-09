@@ -1,6 +1,7 @@
 // A provider's answer as each API streams it, for the request tests that play scripted answers over
 // the model layer's own fetch: a tool call or text, in Anthropic's Messages, a chat-completions
-// server's, OpenAI's Responses and Google's Gemini. A call made at the server's `n`th request takes
+// server's, OpenAI's Responses and Google's Gemini; and Bedrock's Converse, whose answer is an event
+// stream of binary frames, for a server of the test's that the AWS SDK's own handler reaches. A call made at the server's `n`th request takes
 // the id `idOf` gives it, so a later step can name it (`call:<id>`). `wire.test.ts` keeps its own
 // copy of these, made before this file.
 import type { JsonObject } from "../../src/contract";
@@ -10,10 +11,11 @@ import { anthropicStream, anthropicTurn, chatStream, chunk } from "../model/supp
 export type Step = { call: string; args: JsonObject } | { text: string };
 
 /** The way a request's address speaks. */
-export type Api = "anthropic" | "chat" | "responses" | "gemini";
+export type Api = "anthropic" | "chat" | "responses" | "gemini" | "bedrock";
 
 /** The API a request's address speaks. */
 export function apiOf(url: string): Api {
+  if (url.includes("/converse-stream")) return "bedrock";
   if (url.includes("/messages")) return "anthropic";
   if (url.endsWith("/responses")) return "responses";
   if (url.includes(":streamGenerateContent")) return "gemini";
@@ -22,7 +24,7 @@ export function apiOf(url: string): Api {
 
 /** The id of the call made in the answer to the server's `n`th request (from 1), as pi-ai names it (a Responses call by its call's id and its item's). */
 export function idOf(api: Api, n: number): string {
-  return api === "anthropic" ? `toolu_${n}` : api === "responses" ? `call_${n}|fc_${n}` : `call_${n}`;
+  return api === "anthropic" ? `toolu_${n}` : api === "responses" ? `call_${n}|fc_${n}` : api === "bedrock" ? `tooluse_${n}` : `call_${n}`;
 }
 
 function anthropicAnswer(step: Step, n: number): string {
@@ -62,4 +64,56 @@ export function streamed(api: Api, step: Step, n: number): string {
   if (api === "responses") return responsesAnswer(step, n);
   if (api === "gemini") return geminiAnswer(step, n);
   return chatAnswer(step, n);
+}
+
+/** One frame of an event stream (`application/vnd.amazon.eventstream`): its length, its headers' length and their check, the headers (each a string), the event's JSON and the frame's check. */
+function frame(type: string, event: JsonObject): Uint8Array {
+  const encoder = new TextEncoder();
+  const headers: Uint8Array[] = [];
+  for (const [name, value] of [[":event-type", type], [":message-type", "event"], [":content-type", "application/json"]] as const) {
+    const n = encoder.encode(name);
+    const v = encoder.encode(value);
+    const header = new Uint8Array(1 + n.length + 1 + 2 + v.length);
+    header[0] = n.length;
+    header.set(n, 1);
+    header[1 + n.length] = 7;
+    new DataView(header.buffer).setUint16(2 + n.length, v.length);
+    header.set(v, 4 + n.length);
+    headers.push(header);
+  }
+  const head = new Uint8Array(headers.reduce((sum, header) => sum + header.length, 0));
+  let at = 0;
+  for (const header of headers) {
+    head.set(header, at);
+    at += header.length;
+  }
+  const payload = encoder.encode(JSON.stringify(event));
+  const total = 12 + head.length + payload.length + 4;
+  const out = new Uint8Array(total);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, total);
+  view.setUint32(4, head.length);
+  view.setUint32(8, Bun.hash.crc32(out.subarray(0, 8)));
+  out.set(head, 12);
+  out.set(payload, 12 + head.length);
+  view.setUint32(total - 4, Bun.hash.crc32(out.subarray(0, total - 4)));
+  return out;
+}
+
+/** The answer to a Bedrock server's `n`th request: its frames, text or one tool call, then its stop and its usage. */
+export function bedrockStreamed(step: Step, n: number): Uint8Array {
+  const frames = [frame("messageStart", { role: "assistant" })];
+  if ("text" in step) frames.push(frame("contentBlockDelta", { contentBlockIndex: 0, delta: { text: step.text } }));
+  else {
+    frames.push(frame("contentBlockStart", { contentBlockIndex: 0, start: { toolUse: { toolUseId: idOf("bedrock", n), name: step.call } } }));
+    frames.push(frame("contentBlockDelta", { contentBlockIndex: 0, delta: { toolUse: { input: JSON.stringify(step.args) } } }));
+  }
+  frames.push(frame("contentBlockStop", { contentBlockIndex: 0 }), frame("messageStop", { stopReason: "text" in step ? "end_turn" : "tool_use" }), frame("metadata", { usage: { inputTokens: 10, outputTokens: 3, totalTokens: 13 }, metrics: { latencyMs: 1 } }));
+  const out = new Uint8Array(frames.reduce((sum, one) => sum + one.length, 0));
+  let at = 0;
+  for (const one of frames) {
+    out.set(one, at);
+    at += one.length;
+  }
+  return out;
 }

@@ -50,6 +50,8 @@ export interface Part {
 export interface Read {
   api: Api;
   parts: Part[];
+  /** Whether it carries Anthropic's marks: Anthropic's Messages, chat completions in its convention, Bedrock's Converse. Its provider then keeps only what ends at a mark. */
+  marks: boolean;
   /** How many of `parts` are tools, and how many the opening: the tools and the system. */
   tools: number;
   opening: number;
@@ -64,7 +66,7 @@ export interface Read {
 /** The keys of a body that hold its parts, or that every request sets for itself. */
 const PART_KEYS: Record<string, true> = { tools: true, system: true, systemInstruction: true, instructions: true, messages: true, input: true, contents: true, stream: true };
 /** The room a request asks for its answer, wherever a body says it: the window less the request, which a call may set anew. */
-const ROOM_KEYS: Record<string, true> = { max_tokens: true, max_output_tokens: true, max_completion_tokens: true, maxOutputTokens: true };
+const ROOM_KEYS: Record<string, true> = { max_tokens: true, max_output_tokens: true, max_completion_tokens: true, maxOutputTokens: true, maxTokens: true };
 /** The headers that key or route a provider's cache. */
 const KEY_HEADERS = ["session-id", "x-session-id", "x-affinity"];
 /** The marks a provider's cache keeps by. */
@@ -96,7 +98,73 @@ function listOf(value: Json): JsonValue[] {
   return Array.isArray(value) ? value : [];
 }
 
-/** A request read as its provider reads its start; `openingChars`, the size of its agent's opening where the stage names it: on Anthropic's API a system block of that size ends the opening. */
+/** A block of a request and whether a mark closes it: Bedrock's `cachePoint` after it, or Anthropic's `cache_control` on it. */
+interface Block {
+  value: JsonValue;
+  marked: boolean;
+}
+
+/** A list's blocks, Bedrock's points read as the mark of the block before each. */
+function pointed(list: Json): Block[] {
+  const out: Block[] = [];
+  for (const item of listOf(list)) {
+    if (isObject(item) && isObject(item["cachePoint"])) {
+      if (out.length > 0) out[out.length - 1]!.marked = true;
+    } else out.push({ value: item, marked: false });
+  }
+  return out;
+}
+
+/** A message's content as blocks: a text given bare as one text block, none as no block. */
+function contentOf(content: Json): JsonValue[] {
+  return typeof content === "string" ? (content === "" ? [] : [{ type: "text", text: content }]) : listOf(content);
+}
+
+/** A request on a shape that carries Anthropic's marks, as its provider reads it: the tools, the system's blocks, then each message's blocks under its role. */
+interface MarkedShape {
+  tools: Block[];
+  system: Block[];
+  messages: { role: string; blocks: Block[] }[];
+}
+
+/** Anthropic's Messages, chat completions in its convention (its first system message the system), or Bedrock's Converse; undefined for any other request. */
+function markedShape(api: Api, body: Record<string, JsonValue>): MarkedShape | undefined {
+  const marked = (value: JsonValue): Block => ({ value, marked: partOf(value).marked });
+  if (api === "anthropic") {
+    return {
+      tools: listOf(body["tools"]).map(marked),
+      system: (typeof body["system"] === "string" ? [{ type: "text", text: body["system"] }] : listOf(body["system"])).map(marked),
+      messages: listOf(body["messages"]).flatMap((message) => (isObject(message) ? [{ role: String(message["role"]), blocks: contentOf(message["content"]).map(marked) }] : [])),
+    };
+  }
+  if (api === "bedrock") {
+    const toolConfig = body["toolConfig"];
+    return {
+      tools: pointed(isObject(toolConfig) ? toolConfig["tools"] : undefined),
+      system: pointed(body["system"]),
+      messages: listOf(body["messages"]).flatMap((message) => (isObject(message) ? [{ role: String(message["role"]), blocks: pointed(message["content"]) }] : [])),
+    };
+  }
+  if (api === "chat" && JSON.stringify(body).includes('"cache_control"')) {
+    const all = listOf(body["messages"]);
+    const first = all[0];
+    const lead = isObject(first) && typeof first["role"] === "string" && Object.hasOwn(SYSTEM_ROLES, first["role"]) ? first : undefined;
+    return {
+      tools: listOf(body["tools"]).map(marked),
+      system: lead === undefined ? [] : contentOf(lead["content"]).map(marked),
+      // A message's own fields besides its content (its calls, the call it answers) go with its role, and a message with no content is one block of none.
+      messages: (lead === undefined ? all : all.slice(1)).flatMap((message) => {
+        if (!isObject(message)) return [];
+        const { content, ...rest } = message;
+        const blocks = contentOf(content).map(marked);
+        return [{ role: JSON.stringify(rest), blocks: blocks.length > 0 ? blocks : [{ value: {}, marked: false }] }];
+      }),
+    };
+  }
+  return undefined;
+}
+
+/** A request read as its provider reads its start; `openingChars`, the size of its agent's opening where the stage names it: on a shape that carries Anthropic's marks, a system block of that size ends the opening. */
 export function readRequest(request: Wired, openingChars?: number): Read {
   const body = JSON.parse(request.body) as Record<string, JsonValue>;
   const api = apiOf(request.url);
@@ -105,22 +173,23 @@ export function readRequest(request: Wired, openingChars?: number): Read {
   let opening = 0;
   let system = 0;
   let prefill: number | undefined;
-  if (api === "anthropic") {
-    for (const tool of listOf(body["tools"])) parts.push(partOf(tool, "tool"));
+  const shape = markedShape(api, body);
+  const add = (block: Block, role: string): void => {
+    const bare = JSON.stringify(without(block.value, MARK_KEYS));
+    parts.push({ text: `${role}:${bare}`, marked: block.marked });
+  };
+  if (shape !== undefined) {
+    for (const tool of shape.tools) add(tool, "tool");
     tools = parts.length;
-    const systemBlocks = typeof body["system"] === "string" ? [{ type: "text", text: body["system"] }] : listOf(body["system"]);
-    for (const block of systemBlocks) parts.push(partOf(block, "system"));
+    for (const block of shape.system) add(block, "system");
     opening = parts.length;
     system = parts.length;
     // The agent's opening as a block of its own: what follows it of the system is the prompt's.
-    const own = openingChars === undefined ? -1 : systemBlocks.findIndex((block) => isObject(block) && typeof block["text"] === "string" && block["text"].length === openingChars);
-    if (own >= 0 && own < systemBlocks.length - 1) opening = tools + own + 1;
-    const messages = listOf(body["messages"]);
-    for (const [at, message] of messages.entries()) {
-      if (!isObject(message)) continue;
-      const content = typeof message["content"] === "string" ? [{ type: "text", text: message["content"] }] : listOf(message["content"]);
-      if (at === messages.length - 1 && message["role"] === "assistant" && at > 0) prefill = parts.length;
-      for (const block of content) parts.push(partOf(block, String(message["role"])));
+    const own = openingChars === undefined ? -1 : shape.system.findIndex((block) => isObject(block.value) && typeof block.value["text"] === "string" && block.value["text"].length === openingChars);
+    if (own >= 0 && own < shape.system.length - 1) opening = tools + own + 1;
+    for (const [at, message] of shape.messages.entries()) {
+      if (at === shape.messages.length - 1 && at > 0 && (message.role === "assistant" || message.role.startsWith('{"role":"assistant"'))) prefill = parts.length;
+      for (const block of message.blocks) add(block, message.role);
     }
   } else if (api === "gemini") {
     const instruction = body["systemInstruction"];
@@ -144,9 +213,12 @@ export function readRequest(request: Wired, openingChars?: number): Read {
     }
     if (head) opening = parts.length;
   }
-  const fields = without(Object.fromEntries(Object.entries(body).filter(([key]) => !Object.hasOwn(PART_KEYS, key))), ROOM_KEYS);
+  // Bedrock's tool configuration is a part of its tools and a field of its choice of tool.
+  const toolConfig = body["toolConfig"];
+  const settings = isObject(toolConfig) ? { ...body, toolConfig: Object.fromEntries(Object.entries(toolConfig).filter(([key]) => key !== "tools")) } : body;
+  const fields = without(Object.fromEntries(Object.entries(settings).filter(([key]) => !Object.hasOwn(PART_KEYS, key))), ROOM_KEYS);
   const keyed = Object.fromEntries(KEY_HEADERS.flatMap((name) => (request.headers[name] !== undefined ? [[name, request.headers[name]]] : [])));
-  return { api, parts, tools, opening, system: api === "anthropic" ? system : opening, ...(prefill !== undefined ? { prefill } : {}), fields: JSON.stringify({ url: request.url, fields, keyed }) };
+  return { api, marks: shape !== undefined, parts, tools, opening, system: shape !== undefined ? system : opening, ...(prefill !== undefined ? { prefill } : {}), fields: JSON.stringify({ url: request.url, fields, keyed }) };
 }
 
 /** How many parts two lists of parts share from their start. */
@@ -260,7 +332,7 @@ export function cachedStart(requests: readonly Wired[], played?: Played): Findin
     };
     const frontText = played?.fronts?.[turn];
     const front = frontText === undefined ? -1 : holding(r.parts, frontText);
-    if (r.api === "anthropic" && (call?.cached ?? r.parts.some((part) => part.marked))) {
+    if (r.marks && (call?.cached ?? r.parts.some((part) => part.marked))) {
       // The last tool the model is given (a deferred placeholder after it is not), the opening's block and the system's last, the front, the last part. Past the API's four, the tools' mark goes first: the opening's block, or the system's, stands for it.
       const tool = r.parts.slice(0, r.tools).findLastIndex((part) => !part.text.includes('"defer_loading":true'));
       // The system's last block: a system message in the conversation (a loaded tool's declaration) is history, marked as history is.
@@ -320,7 +392,7 @@ export function cachedStart(requests: readonly Wired[], played?: Played): Findin
       continue;
     }
     const readsText = played.reads?.[turn];
-    if (moment !== undefined || r.api !== "anthropic" || readsText === undefined) continue;
+    if (moment !== undefined || !r.marks || readsText === undefined) continue;
     const reads = holding(r.parts, readsText);
     if (!shares.some(({ i, shared: held }) => read[i]!.parts.slice(reads, held).some((part) => part.marked))) found("history", `no earlier call of its agent (requests ${candidates.join(", ")}) placed a mark at or past the history it reads, from part ${reads}: it reads no further than the marks before it`);
   }

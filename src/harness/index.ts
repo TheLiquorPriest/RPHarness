@@ -16,6 +16,7 @@ import { limitsWritten } from "../files/definitions";
 import { readMoves } from "../files/moved";
 import { workflowView } from "../files/workflows";
 import { createModelLayer, modelTexts } from "../model";
+import type { Provider } from "@earendil-works/pi-ai";
 import type { ModelSource } from "../model/source";
 import { Ratios } from "../model/ratio";
 import { charsTokens, tokensOf } from "../model/tokens";
@@ -65,6 +66,8 @@ export interface CreateHarnessOptions extends HarnessOptions {
   models?: ModelSource;
   /** How the model layer's HTTP goes out (a provider's calls, a server's list of its models): `globalThis.fetch` when absent. */
   fetch?: typeof globalThis.fetch;
+  /** pi-ai providers that stand in for the built-in ones of the same id (`ModelLayerDeps.providers`): a test's, for a provider whose client takes no fetch (Bedrock's). */
+  providers?: readonly Provider[];
   /** The name the app goes by where a provider's sign-in page shows one; the host's id when absent. */
   appName?: string;
   /** The ratios every count is made at (`model/ratio.ts`), in place of the process's own: a test hears each call through it. */
@@ -109,6 +112,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     log: (text, fields) => env.log.info(text, fields),
     warn: (text, fields) => env.log.warn(text, fields),
     fetch: options.fetch ?? globalThis.fetch,
+    ...(options.providers !== undefined ? { providers: options.providers } : {}),
     setTimeout: (run, ms) => env.clock.setTimeout(run, ms),
     clearTimeout: (handle) => env.clock.clearTimeout(handle),
     // What a search by meaning spent, in the user's day (the book is made below, before any call).

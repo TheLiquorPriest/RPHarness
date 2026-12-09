@@ -12,7 +12,7 @@ async function call(built: BuiltPrompt, lore: string[], args: JsonValue, edits: 
   const host = memoryHost();
   host.set(built, lore);
   const prompt = await TurnPrompt.read({ env: host.env, scope: SCOPE, messages: built.messages });
-  const tool = promptTool({ prompt: async () => prompt, guidance: shippedParts(edits), texts: new Map([["prompt", await shippedTool("prompt")]]), env: host.env, reading: { sizes: SIZES } });
+  const tool = promptTool({ prompt: async () => prompt, guidance: shippedParts(edits), texts: new Map([["prompt", await shippedTool("prompt")]]), env: host.env, reading: { sizes: () => SIZES } });
   const result = await tool.run(args, ctxOf());
   return { text: result.content.map((part) => (part.type === "text" ? part.text : "")).join(""), error: result.error === true, tool };
 }
@@ -67,7 +67,7 @@ test("the words are the file's: a line taken out of it takes those words out of 
 
 test("with no prompt in view, the tool says so", async () => {
   const host = memoryHost();
-  const tool = promptTool({ prompt: async () => undefined, guidance: shippedParts(), texts: new Map(), env: host.env, reading: { sizes: SIZES } });
+  const tool = promptTool({ prompt: async () => undefined, guidance: shippedParts(), texts: new Map(), env: host.env, reading: { sizes: () => SIZES } });
   const result = await tool.run({}, ctxOf());
   expect(result).toEqual({ content: [{ type: "text", text: "There is no prompt to read: this work is not for a reply." }], error: true });
 });

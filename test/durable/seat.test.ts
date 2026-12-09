@@ -16,7 +16,7 @@ import type { ConversationRecord } from "@earendil-works/pi-durable";
 import type { LoopMaker } from "../../src/loop";
 import type { RequestPoint } from "../../src/loop/types";
 import { Seat } from "../../src/durable/seat";
-import { gate, rigAgent, said, tool, user } from "../loop/support";
+import { gate, rigAgent, said, scriptedModel, tool, user } from "../loop/support";
 import { CHARACTER, CHAT, definition, type Stage, stage, textOf } from "../agents/support";
 
 /** A seat over `file`, with pi durable's own defaults for its pacing and limits, whose cut-off runs are taken up, as a job's are. */
@@ -189,6 +189,41 @@ if (process.env.SEAT_CHILD !== undefined) {
     expect(onSeat).toMatchObject({ status: offSeat.status, error: offSeat.error, failure: offSeat.failure });
     expect(rig.scripted.requests).toHaveLength(0);
     expect(await rig.runner.start({ messages: [user("Light it again.")] }).done).toMatchObject({ status: "done", text: "The lamp is lit." });
+  });
+
+  /** A run cut to fit, the process stopped before its request goes again, and the run gone on with (`input`) on the database opened again: its outcome and what it sent. */
+  async function goneOnAfterCut(input: { resume: true } | { messages: [] }) {
+    dir = await mkdtemp(join(tmpdir(), "rph-seat-"));
+    const file = join(dir, "sessions", "s1", "rph.sqlite");
+    seat = await open(file);
+    // Asked again after the cut, the point never answers: the process stops there, before the request goes again.
+    const holding: RequestPoint = { window: 64_000, reserve: 0, resend: 1, check: (request) => (request.refused === undefined ? undefined : new Promise(() => undefined)) };
+    const cut = scriptedModel([{ pieces: [], end: "length", usage: { input: 64_000, output: 0 } }], { contextWindow: 64_000, id: "lead-model" });
+    const first = rigAgent({ id: "lead-1", definition: "lead" }, [], { model: cut.model, streamFn: cut.streamFn, point: holding, loop: await seat.loop(await seat.conversation("lead-1"), { fresh: true }) });
+    void first.runner.start({ messages: [user("Count the crates.")] }).done;
+    // The cut is in: its end is traced, and the point is asked again.
+    while (!first.recorder.records.some((record) => record.event.kind === "call_ended")) await Bun.sleep(5);
+    await Bun.sleep(20);
+    await seat.close();
+
+    seat = await open(file);
+    const again = scriptedModel([{ pieces: [{ text: "Fixture: forty crates." }] }], { contextWindow: 64_000, id: "lead-model" });
+    const going = rigAgent({ id: "lead-1", definition: "lead" }, [], { model: again.model, streamFn: again.streamFn, point: { window: 64_000, reserve: 0, resend: 1, check: () => undefined }, loop: await seat.loop(await seat.conversation("lead-1"), { fresh: false }) });
+    return { outcome: await going.runner.start(input).done, requests: again.requests };
+  }
+
+  test("a restart between a cut to fit and its resend: the run gone on with on the database opened again sends the request again", async () => {
+    const { outcome, requests } = await goneOnAfterCut({ resume: true });
+    expect(outcome).toMatchObject({ status: "done", text: "Fixture: forty crates." });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.messages.map((message) => message.role)).toEqual(["user"]);
+  });
+
+  test("a restart between a cut to fit and its resend: a run gone on with an empty list of messages (a turn whose notice for going on is empty) sends the request again", async () => {
+    const { outcome, requests } = await goneOnAfterCut({ messages: [] });
+    expect(outcome).toMatchObject({ status: "done", text: "Fixture: forty crates." });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.messages.map((message) => message.role)).toEqual(["user"]);
   });
 
   test("a stop ends a run on a seat whose model never answers and does not heed the stop, and the seat closes", async () => {

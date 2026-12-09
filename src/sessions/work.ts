@@ -57,8 +57,8 @@ export function keptWork(log: SessionLog, turn: string, model: Model<Api>, unfin
   for (const entry of entries) {
     if (entry.type === "message") {
       close();
-      // A message cut short or failed left the transcript as it ran (the runner's settle, a retry); one a rule cut left it at the cut, its words with it: so here.
-      if (entry.stop === "error" || entry.stop === "aborted" || entry.stop === "cut") continue;
+      // A message cut short or failed left the transcript as it ran (the runner's settle, a retry); one a rule cut left it at the cut, its words with it; one its provider cut to fit was taken out to send its request again: so here.
+      if (entry.stop === "error" || entry.stop === "aborted" || entry.stop === "cut" || entry.cutToFit === true) continue;
       const message = assistantMessage(entry.text, model, entry.at);
       const thought = thinking?.get(entry.id) ?? [];
       open = { message: { ...message, content: [...thought, ...(entry.text === "" ? [] : message.content)] }, results: new Map() };
@@ -74,7 +74,7 @@ export function keptWork(log: SessionLog, turn: string, model: Model<Api>, unfin
 /**
  * What of the agent's work in `turn` can be gone back to (`ResumePoint`): each message of its that
  * ended whole, numbered from 1 in that work, with the tools it called; and how many calls of its
- * model the work holds, failed tries among them. `after` as for `keptWork`.
+ * model the work holds, failed tries and answers cut to fit among them. `after` as for `keptWork`.
  */
 export function workPoints(log: SessionLog, turn: string, after?: string): { points: ResumePoint[]; calls: number } {
   const points: ResumePoint[] = [];
@@ -84,7 +84,7 @@ export function workPoints(log: SessionLog, turn: string, after?: string): { poi
     if (entry.type === "message") {
       calls += 1;
       open = undefined;
-      if (entry.stop === "error" || entry.stop === "aborted" || entry.stop === "cut") continue;
+      if (entry.stop === "error" || entry.stop === "aborted" || entry.stop === "cut" || entry.cutToFit === true) continue;
       open = { call: points.length + 1, at: entry.at, tools: [] };
       points.push(open);
     } else if (entry.type === "call" && open !== undefined) open.tools.push(entry.tool);

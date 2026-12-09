@@ -30,6 +30,8 @@ import type { StreamRules } from "../loop/rules";
 import type { Window } from "../loop/window";
 import { promptTokens, tokensOf } from "../model/tokens";
 import { durationWords } from "../model/words";
+import { ratioOn, type Ratios } from "../model/ratio";
+import { leavesOf, ownOf, pullSizes, rescueOf } from "./door";
 import type { AgentModel, ModelSource } from "../model/source";
 import { heldSentences, KeepAlive, MessageReply, outsideTags, ReplyDesk, TagReply, ThinkingFeed } from "../reply";
 import { SILENCE_MOST_MS } from "../reply/progress";
@@ -69,7 +71,7 @@ import type { HeldSeat, Seats } from "../durable/seats";
 import { SeatHeld } from "../durable/sqlite";
 import type { Seat } from "../durable/seat";
 import type { ConversationId } from "@earendil-works/pi-durable";
-import type { SessionLog } from "../sessions/file";
+import { recordedOf, type SessionLog } from "../sessions/file";
 import { folderBatches, type TurnBatches, turnBatches } from "../durable/turns";
 import { connectionNamed } from "../model/runs-on";
 import { keptWork, workPoints } from "../sessions/work";
@@ -265,6 +267,8 @@ export interface TurnCore {
   seats?: Seats;
   /** The chat's standing sessions: the turn's run is the cause of the stretches its words wake, and its lead is the session `<its definition>` while it works. */
   standing: Standing;
+  /** The ratio each connection's own reports show, every count of the turn's agents' is made at; none: every count is at `tokens.charsPerToken`. */
+  ratios?: Ratios;
 }
 
 function errorWords(error: unknown): string {
@@ -439,6 +443,8 @@ export class Turn {
   #workFrom: string | undefined;
   /** The connection, model and effort the lead runs on this run, for a mark that it ended unfinished. */
   #leadOn: { connection: string; model: string; effort?: Effort } | undefined;
+  /** The characters to a token the lead is counted at, once its connection is known: what the sizes of its briefing are told at. */
+  #leadRatio: (() => number) | undefined;
   /** The channels the reply may be shown through this run: what of it the player was shown, for a mark that it ended unfinished. */
   readonly #channels: TextChannel[] = [];
   /** The turn's `task` batches on its seat, written as they end. */
@@ -658,6 +664,7 @@ export class Turn {
       places,
       guidance,
       sources: () => this.#sources(),
+      shared: () => this.#shared,
       settings: () => this.#settings,
       rules: () => this.#rulesRun(),
       words: (name, fields) => this.#words(name, fields),
@@ -665,6 +672,12 @@ export class Turn {
       tell: (written) => void this.#tell(written),
       book: this.#c.book,
       hooks,
+      // The lead's session is the turn's own file: what it keeps of each answer of the lead's.
+      recorded: async (agent, callId) => {
+        if (agent.id !== this.#lead.id) return undefined;
+        const entry = this.#file?.log.result(callId);
+        return entry === undefined ? undefined : recordedOf(entry);
+      },
     });
     // The turn's first entry in the session file: after the session's latest turn when the request names no parent, after no turn when it names none (null), and a swipe after the entry before the turn it replaces (§11).
     // A continue is the same turn, extended (§10.10): a turn the file holds already is not begun again, and its work goes on from the turn's newest entry.
@@ -795,14 +808,14 @@ export class Turn {
       fallback: (definition) => this.#fallbackOf(definition).fallback,
       hold: (names) => this.#registry?.hold(names) ?? { tools: [], missing: [...names] },
       unregistered: (name, tools) => void this.#unregistered(name, tools, "Tools a sub-agent's definition lists are registered by nobody; it holds the rest."),
-      gate: (agent, parent) => this.#agentRuns().gate(agent, parent),
+      gate: (agent, parent, _tools, own) => this.#agentRuns().gate(agent, parent, own),
       texts: (definition) => (definition === undefined ? this.#texts : this.#textsOf(definition)),
       rules: () => this.#rulesRun(),
       questions: () => this.#judges,
       budget: () => this.#budget,
       settings: () => this.#settings.subAgents,
       perCall: () => this.#settings.perCall,
-      terms: (definition) => callTerms(this.#settings, definition),
+      terms: (definition) => callTerms(this.#settings, definition, { ratios: this.#c.ratios, user: this.scope.user }),
       limits: (definition) => agentLimits(this.#settings, definition),
       skills: (definition) => this.#settings.agents[definition]?.skills,
       track: (entry) => {
@@ -813,7 +826,8 @@ export class Turn {
       progress: (name, fields, about) => this.#say(name, about === undefined ? fields : { ...fields, ...this.#named(about) }),
       keep: (agent, kind) => this.#keeper(agent, kind).keep,
       // Each agent the team makes is a session of its own; a standing session's stretch writes its own root's file.
-      session: (agent, kind, by) => this.#agentRuns().session(agent, kind, by),
+      session: (agent, kind, by, laidAt) => this.#agentRuns().session(agent, kind, by, laidAt),
+      laidAt: (session, standing) => this.#agentRuns().laidAt(session, standing),
       // Each sub-agent the lead starts by `delegate`, kept in the turn's folder by the call that started it: a run that goes on with the turn makes one a stop cut off again.
       delegated: (parent, started) => {
         if (parent.agent === this.#lead.id && places.turn !== undefined) this.#tell(env.files.write(scope, `${places.turn}${DELEGATED_FILE}`, { op: "append", text: `${JSON.stringify({ callId: parent.call, ...started })}\n` }, "harness"));
@@ -906,7 +920,12 @@ export class Turn {
     const held = registry.opened(opening.tools, opening.declared, async (tool) => answer(this.#words("withdrawn", { tool }), true));
     this.#unheld("withdrawn", req.lead, held.withdrawn, "Tools the lead's session declared as it opened are no longer offered by the host; each answers that it is gone.");
     const declared = held.tools;
-    const listSize = { tokens: tokensOf(JSON.stringify(declared.map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters }))), settings.tokens.charsPerToken), most: settings.fixedTokens };
+    // Every count of the lead's is made at the ratio its connection's own reports show, else the user's `tokens.charsPerToken`: its tool list's size the first.
+    const leadTerms = callTerms(settings, this.#lead.definition, { ratios: this.#c.ratios, user: this.scope.user });
+    // Once its runner counts it, at the connection its calls go on now (`RunTrace.ratioOf`).
+    const leadRatio = (): number => this.#trace.ratioOf(this.#lead.id) ?? ratioOn(leadTerms, leadOn.label);
+    this.#leadRatio = leadRatio;
+    const listSize = { tokens: tokensOf(JSON.stringify(declared.map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters }))), leadRatio()), most: settings.fixedTokens };
 
     const due = await rules.turnStart(this.#lead);
     for (const fired of due) if (fired.carried !== true) this.#trace.event(this.#lead, undefined, { kind: "rule_fired", firing: { ...fired.firing, agent: this.#lead, action: "briefing" } });
@@ -931,7 +950,10 @@ export class Turn {
     }
 
     const at = env.clock.now();
-    const ratio = settings.tokens.charsPerToken;
+    // Its gate lays a large answer as its door's line, naming only the tools it holds or reaches.
+    const ratio = leadRatio();
+    const leadReachable = reachableName(declared, opening.outOfReach, (name) => this.#registry?.hold([name]).tools[0]);
+    const leadGate = this.#agentRuns().gate(this.#lead, undefined, ownOf(leadRatio, declared, leadReachable, (name) => this.#registry?.hold([name]).tools[0], (name) => leavesOf(guidance.as(this.#lead.definition), name)));
     const messages: AgentMessage[] = [];
     // What the run is handed, by name, as its start record names it: only what its requests hold; and each with its size and who chose it, its opening block's items first.
     const handed: string[] = [];
@@ -954,8 +976,8 @@ export class Turn {
     // What the session carries, from where this run's work starts: fixed for the turn, after the prompt, so it never moves the cached front (§10.2).
     const layout = template(carried);
     const record = layout?.header["record"];
-    // How much of each call's answer is carried into later turns: the user's `sessions.carriedResultTokens`, none for the whole.
-    const results = { charsPerToken: settings.tokens.charsPerToken, ...(settings.sessions.carriedResult !== null ? { resultTokens: settings.sessions.carriedResult } : {}) };
+    // How much of each call's answer is carried into later turns: the user's `sessions.carriedResultTokens`, none for the whole, counted at the lead's ratio. The message it is carried in follows the turn's prompt, which is new each turn, so a cut that moves with the ratio moves nothing the provider's cache holds.
+    const results = { charsPerToken: ratio, ...(settings.sessions.carriedResult !== null ? { resultTokens: settings.sessions.carriedResult } : {}) };
     const carry: CarriedInput = { carry: req.carry, tree: file.log, from, scope, files: env.files, log: env.log, results, ...(typeof record === "string" ? { record } : {}) };
     let carryMessage: AgentMessage | undefined;
     let carriedNow: Fields | undefined;
@@ -1028,7 +1050,8 @@ export class Turn {
     // kept at the point of the lead's work it was made at, for a later run that goes back there.
     const leadWindow = await windows.open(this.#lead, {
       session: scope.session,
-      ratio,
+      ratio: leadRatio,
+      rescue: rescueOf(leadGate, this.#lead),
       ...(resuming !== undefined ? { again: true, ...(req.resume?.from !== undefined ? { upTo: req.resume.from } : {}) } : {}),
       point: () => workPoints(file.log, scope.turn, this.#workFrom).points.length,
       placed: leadPlaced({
@@ -1059,7 +1082,7 @@ export class Turn {
       carryMessage === undefined || carriedNow === undefined || layout === undefined
         ? undefined
         : {
-            starting: () => (file.log.asked !== undefined ? "asked" : recordsTokens(carriedNow, settings.tokens.charsPerToken) > settings.compaction.recordsTokens ? "fold" : undefined),
+            starting: () => (file.log.asked !== undefined ? "asked" : recordsTokens(carriedNow, leadRatio()) > settings.compaction.recordsTokens ? "fold" : undefined),
             // Earlier turns are left to summarize while the lead carries what the session carries as itself: one it let go stays let go.
             left: () => leadWindow.carried("carry") !== undefined && earlierPlan() !== undefined,
             compact: async (summarize, facts) => {
@@ -1091,7 +1114,7 @@ export class Turn {
       model,
       connection: connection.label,
       session: scope.session,
-      terms: callTerms(settings, this.#lead.definition),
+      terms: leadTerms,
       texts: this.#texts,
       budget: this.#budget,
       settings: settings.compaction,
@@ -1151,12 +1174,12 @@ export class Turn {
       session: scope.session,
       thinkingLevel: model.thinkingLevel,
       ...(model.asked !== undefined ? { effortSet: model.asked } : {}),
-      terms: callTerms(settings, this.#lead.definition),
+      terms: leadTerms,
       instructions: opening.text,
       context: messages,
       tools: declared,
       // A tool it does not hold, but reaches through `tool_use`, is answered so when it calls it by name.
-      reachable: reachableName(declared, opening.outOfReach, (name) => this.#registry?.hold([name]).tools[0]),
+      reachable: leadReachable,
       texts: this.#texts,
       settings: () => (settings.leadSampling === "preset" && req.presetSampling !== undefined ? { sampling: req.presetSampling } : undefined),
       limits: agentLimits(settings, definition),
@@ -1166,7 +1189,7 @@ export class Turn {
       afterMessage: rules.afterMessage,
       runStart: rules.runStart,
       questions: judges,
-      gate: this.#agentRuns().gate(this.#lead, undefined),
+      gate: leadGate,
       channel,
       ...this.#keeper(this.#lead),
       ...this.#fallbackOf(definition),
@@ -1506,6 +1529,8 @@ export class Turn {
       guidance,
       texts,
       settings: this.#settings,
+      // What a tool tells an agent of the turn is counted at that agent's own ratio.
+      ratioOf: (agent) => this.#trace.ratioOf(agent.id),
       keptSessions: (scope) => this.#c.book.seatedSessions(scope),
       words: (name, fields) => this.#words(name, fields),
       todos: this.#todos,
@@ -1584,14 +1609,14 @@ export class Turn {
     return own.state === "let_go" ? own.note : own.within !== undefined ? rows.get(own.within)?.note : undefined;
   }
 
-  /** How a `prompt:` name is read for an agent of this turn: the lore as the lead keeps it, with its note on what it let go, each size at the turn's ratio. */
+  /** How a `prompt:` name is read for an agent of this turn: the lore as the lead keeps it, with its note on what it let go, each size at the reader's own ratio. */
   #reading(): Reading {
-    return { kept: (id) => this.#loreKept(id), note: (id) => this.#loreNote(id), sizes: this.#sizes() };
+    return { kept: (id) => this.#loreKept(id), note: (id) => this.#loreNote(id), sizes: (agent, tool) => pullSizes(this.#settings, tool, this.#trace.ratioOf(agent.id) ?? this.#settings.tokens.charsPerToken) };
   }
 
-  /** How much a part of a text holds, and the ratio a size is told at (`tools.partTokens`, `tokens.charsPerToken`). */
+  /** How much a part of a text holds, and the ratio a size is told at (`tools.partTokens`; the lead's ratio, which the briefing's sizes are told at). */
   #sizes(): PullSizes {
-    return { partTokens: this.#settings.partTokens, charsPerToken: this.#settings.tokens.charsPerToken };
+    return { partTokens: this.#settings.partTokens, charsPerToken: this.#leadRatio?.() ?? this.#settings.tokens.charsPerToken };
   }
 
   /**
@@ -2077,10 +2102,12 @@ export class Turn {
       }
     } else throw new Error("write_reply found neither the turn's writer nor a definition to make one from.");
     given.push(...attached.found.map((item) => item.name));
-    sent.push(...attached.sent);
+    // Each counted at the writer's own ratio, its runner made by now.
+    const writerRatio = this.#trace.ratioOf(ref.id) ?? this.#settings.tokens.charsPerToken;
+    sent.push(...sentOf(attached.found, attached.wanted, writerRatio));
     if (writer.briefGiven) {
       given.push(WRITER_BRIEF);
-      sent.push({ name: WRITER_BRIEF, tokens: tokensOf(call.brief, this.#settings.tokens.charsPerToken), from: "definition" });
+      sent.push({ name: WRITER_BRIEF, tokens: tokensOf(call.brief, writerRatio), from: "definition" });
     }
     const check = call.live ? await this.#releaseCheck(ref, "narrator-live") : undefined;
     const shown = call.live
@@ -2249,7 +2276,12 @@ export class Turn {
     // What it is handed, by name, as its start record names it: only what its request holds; and each with its size and who chose it.
     const given: string[] = [];
     const sent: SentItem[] = [];
-    const ratio = this.#settings.tokens.charsPerToken;
+    // The preset's sampling comes by its settings; a writer has none of its own. Its counts are made at its connection's own reports' ratio.
+    const terms = callTerms(this.#settings, undefined, { ratios: this.#c.ratios, user: this.scope.user });
+    const counted = (): number => this.#trace.ratioOf(ref.id) ?? ratioOn(terms, connection.label);
+    const ratio = counted();
+    const reachable = reachableName(tools, definition.outOfReach, (tool) => this.#registry?.hold([tool]).tools[0]);
+    const gate = this.#agentRuns().gate(ref, parent, ownOf(counted, tools, reachable, (tool) => this.#registry?.hold([tool]).tools[0], (tool) => leavesOf(guidance.as(name), tool)));
     // The prompt's messages by their places in it, for each request's parts.
     const promptAt = new Map<AgentMessage, number>();
     const givesPrompt = definition.given.some((item) => item.startsWith("prompt:*"));
@@ -2294,7 +2326,7 @@ export class Turn {
     const channel = new SwitchedReply(new SilentReply());
     await this.#unregistered(name, held.missing, "Tools the writer's definition lists are registered by nobody; it holds the rest.");
     // Its window holds the prompt and the brief as its own work: what it can let go of is what it was handed by name and the results of its own calls.
-    const window = await this.#windows?.open(ref, { session, placed: start.things, ratio });
+    const window = await this.#windows?.open(ref, { session, placed: start.things, ratio: counted, rescue: rescueOf(gate, ref) });
     const parts = partsOf({ prompt: { at: promptAt, turn: this.#prompt }, given: [...givenFound, ...start.attached] });
     const runner = new AgentRunner({
       agent: ref,
@@ -2305,8 +2337,7 @@ export class Turn {
       session,
       thinkingLevel: model.thinkingLevel,
       ...(model.asked !== undefined ? { effortSet: model.asked } : {}),
-      // The preset's sampling comes by its settings; a writer has none of its own.
-      terms: callTerms(this.#settings),
+      terms,
       tools,
       texts: await this.#textsOf(name),
       settings: () => ({ ...(req.presetSampling !== undefined ? { sampling: req.presetSampling } : {}), ...(req.replyMaxTokens !== undefined ? { maxTokens: req.replyMaxTokens } : {}) }),
@@ -2317,7 +2348,7 @@ export class Turn {
       afterMessage: rules.afterMessage,
       runStart: rules.runStart,
       ...(this.#judges !== undefined ? { questions: this.#judges } : {}),
-      gate: this.#agentRuns().gate(ref, parent),
+      gate,
       ...this.#fallbackOf(definition),
       channel,
       ...this.#keeper(ref),
@@ -2341,9 +2372,9 @@ export class Turn {
    * is handed again, marked so. Laid out by the given part; each name nobody could give is a line of
    * the call's answer, as `delegate` says it.
    */
-  async #attached(ref: AgentRef, handed: Map<string, string>, call: WriteCall, ctx: ToolCtx): Promise<{ text: string; found: NamedText[]; sent: SentItem[]; reports: string[] }> {
+  async #attached(ref: AgentRef, handed: Map<string, string>, call: WriteCall, ctx: ToolCtx): Promise<{ text: string; found: NamedText[]; wanted: Wanted[]; reports: string[] }> {
     const guidance = this.#guidance;
-    if (call.attach.length === 0 || guidance === undefined) return { text: "", found: [], sent: [], reports: [] };
+    if (call.attach.length === 0 || guidance === undefined) return { text: "", found: [], wanted: [], reports: [] };
     const [layout, delegation] = await Promise.all([guidance.part(GIVEN_PART), guidance.part(DELEGATION_PART)]);
     const said = lines(delegation);
     const wanted: Wanted[] = call.attach.map((name) => ({ ref: name, from: "delegate" }));
@@ -2357,7 +2388,7 @@ export class Turn {
     // Without the given part, what is handed goes as it is, one after another.
     const text = fresh.length === 0 ? "" : (part?.render({ attachments: fresh.map(({ name, text: body, had }) => ({ name: marksOff(name), text: body, ...(had ? { changed: true } : {}) })) }).text ?? joined(found.map((item) => item.text)));
     const reports = given.missing.flatMap((name) => said?.line("missing", { ...fieldsOf(ref), ref: name }) ?? []);
-    return { text: joined([text]), found, sent: sentOf(found, wanted, this.#settings.tokens.charsPerToken), reports };
+    return { text: joined([text]), found, wanted, reports };
   }
 
   /** A part of the reply draft by the name it is attached by (`reply:<part>`), or the whole draft (`reply:*`), as it stands now; none where the draft holds no such part. */
@@ -2570,8 +2601,9 @@ export class Turn {
       case "call_failed":
         // The failed try's thinking is over; a try made again thinks under its own heading.
         this.#thinking?.ended(record.agent, event.call);
-        // A call made again: said in the progress file's words, with what broke it, the wait and the try it goes on to.
-        if (event.retried) this.#say("retrying", { failure: event.failure, is: { [event.failure]: true }, ...((event.wait ?? 0) > 0 ? { wait: durationWords(event.wait ?? 0) } : {}), next: event.tries + 1, most: event.retries + 1 });
+        // A request sent again smaller (too long for its model): said in its own words at every resend, with the wait made first where one was. Any other call made again: said with what broke it, the wait and the try it goes on to.
+        if (event.retried && event.failure === "too-long") this.#say("resending", { ...this.#named(record.agent), ...((event.wait ?? 0) > 0 ? { wait: durationWords(event.wait ?? 0) } : {}) });
+        else if (event.retried) this.#say("retrying", { failure: event.failure, is: { [event.failure]: true }, ...((event.wait ?? 0) > 0 ? { wait: durationWords(event.wait ?? 0) } : {}), next: event.tries + 1, most: event.retries + 1 });
         // A refused call whose tries are spent, with no connection for refusals left to go on: said now. Where one is left, its `call_fallback` says it.
         else if (event.failure === "refused" && ((this.#settings.model.refusalFallback ?? "").trim() === "" || this.#fellBack.has(agent))) this.#say("refused", this.#named(record.agent));
         return;

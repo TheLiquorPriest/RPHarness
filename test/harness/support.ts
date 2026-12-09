@@ -18,6 +18,7 @@ import { SHIPPED_GUIDANCE } from "../../src/helpers";
 import { createHarness } from "../../src/index";
 import { layLead } from "../lead-file";
 import type { AgentChoice } from "../../src/model/source";
+import type { Ratios } from "../../src/model/ratio";
 import { type Answer, FakeClock, scriptedModel, type ScriptedModel } from "../../src/testing/rig";
 import { SinkRecorder, textOf, TraceRecorder } from "../loop/support";
 
@@ -112,6 +113,8 @@ export interface HostToolFixture {
   /** What it runs or calls, for a tool that calls out: it runs only while the stage's switches say so. */
   switchable?: Switchable;
   run: ToolHandler;
+  /** Its answer is something it read (`HostTool.reading`). */
+  reading?: true;
 }
 
 /** A message of the chat's active path, as the folder host keeps it. */
@@ -159,6 +162,10 @@ export interface StageOptions {
   names?: NamesPort;
   /** The host gives each root session a database, so the turn's agents run on pi durable (build 2). Absent: so, unless `RPH_TEST_DURABLE=0` runs every stage in memory, each session its `.jsonl` file. */
   durable?: boolean;
+  /** The model's window in tokens; null: its model lists none. 64,000 when absent. */
+  contextWindow?: number | null;
+  /** The ratios every count is made at, kept by the test so that it hears each call. */
+  ratios?: Ratios;
 }
 
 export interface Stage {
@@ -246,7 +253,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
   const handlers: Record<string, ToolHandler> = {};
   const manifest = Object.entries(options.tools ?? {}).map(([name, tool]) => {
     handlers[name] = tool.run;
-    return { name, family: tool.family ?? "fixture", tier: tool.tier, ...(tool.lane !== undefined ? { lane: tool.lane } : {}), description: tool.description, parameters: { type: "object", properties: {}, ...(tool.parameters ?? {}) } };
+    return { name, family: tool.family ?? "fixture", tier: tool.tier, ...(tool.lane !== undefined ? { lane: tool.lane } : {}), ...(tool.reading === true ? { reading: true } : {}), description: tool.description, parameters: { type: "object", properties: {}, ...(tool.parameters ?? {}) } };
   });
   await writeFile(join(dir, "host", "tools.json"), JSON.stringify({ tools: manifest }));
 
@@ -300,7 +307,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
     ...(options.switches !== undefined ? { switches: options.switches } : {}),
     ...(options.names !== undefined ? { names: options.names } : {}),
   };
-  const model = scriptedModel(options.answers, { clock, contextWindow: 64_000, maxTokens: 4_000, ...(options.cacheLong !== undefined ? { cacheLong: options.cacheLong } : {}) });
+  const model = scriptedModel(options.answers, { clock, ...(options.contextWindow !== null ? { contextWindow: options.contextWindow ?? 64_000 } : {}), maxTokens: 4_000, ...(options.cacheLong !== undefined ? { cacheLong: options.cacheLong } : {}) });
   let next = 0;
   let asked = 0;
   const scripted = {
@@ -312,7 +319,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
     },
     ended: (_user: string, session: string) => options.ended?.(session),
   };
-  const made = (over: Environment) => createHarness(options.around?.(over) ?? over, { ...(options.fetch !== undefined ? { fetch: options.fetch } : { models: scripted }), ids: () => `id-${(next += 1)}` });
+  const made = (over: Environment) => createHarness(options.around?.(over) ?? over, { ...(options.fetch !== undefined ? { fetch: options.fetch } : { models: scripted }), ids: () => `id-${(next += 1)}`, ...(options.ratios !== undefined ? { ratios: options.ratios } : {}) });
   let harness = made(env);
   // A second host over the same folder, for its place of each root session's database alone.
   let other: FolderHost | undefined;

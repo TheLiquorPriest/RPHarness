@@ -8,4 +8,4 @@ lore_read takes `ids`, a list of entry ids as a search or the lore map gave them
     lore_read {"ids": ["e-112", "w-31"]}
     lore_read {"ids": ["e-112"], "how": "gist"}
     lore_read {"ids": ["e-112"], "how": "part", "start": 40, "end": 80}
-    lore_read {"ids": ["e-112", "w-31"], "question": "Which of the harbour's wardens owes the reeve, and for what?"}
+    lore_read {"ids": ["e-112", "w-31"], "question": "Which of the harbor's wardens owes the reeve, and for what?"}

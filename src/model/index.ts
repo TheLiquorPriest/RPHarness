@@ -49,6 +49,7 @@ import { Refusals } from "./refusals";
 import { Throttles } from "./throttle";
 import { createSignIn } from "./signin";
 import type { ModelSource, UserChoice } from "./source";
+import type { Ratios } from "./ratio";
 import { promptTokens } from "./tokens";
 import type { ModelTexts } from "./texts";
 import { REDIRECT_REFUSED, REDIRECT_WORDS, durationWords, errorWords, failureWords, redact, settingWords } from "./words";
@@ -90,6 +91,8 @@ export interface ModelLayerDeps {
   texts(scope: Scope | UserScope): Promise<ModelTexts>;
   /** The host's switches: without them, a key or a header's value that waits (book.ts) is sent nowhere. */
   switches?: SwitchesPort;
+  /** The ratio each of a user's connections' own reports show (`ratio.ts`), which `count` counts at; none: every count is at `tokens.charsPerToken`. */
+  ratios?: Ratios;
 }
 
 export interface ModelLayer extends ModelSource {
@@ -353,10 +356,10 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
       return (await shapeOf(deskOf(user).calls, { connectionId, model: model ?? null })).limits;
     },
     async count(scope, connectionId, prompt) {
-      // The connection must be one the call could go on. The prompt is counted as RPH's own fit check counts a request before a provider has: its messages as pi's loop is given them, at the chat's ratio. No provider has counted a host's prompt, so there is no count to start from.
-      const { model } = await shapeOf(deskOf(scope.user).calls, { connectionId, model: null });
+      // The connection must be one the call could go on. The prompt is counted as RPH's own fit check counts a request before a provider has: its messages as pi's loop is given them, at the ratio that connection's own reports show, else the chat's `tokens.charsPerToken`. No provider has counted a host's prompt, so there is no count to start from.
+      const { model, connection } = await shapeOf(deskOf(scope.user).calls, { connectionId, model: null });
       const { charsPerToken } = await deps.settings(scope);
-      return promptTokens(promptMessages(prompt, model, 0).messages, charsPerToken);
+      return promptTokens(promptMessages(prompt, model, 0).messages, deps.ratios?.of(scope.user, connection.name) ?? charsPerToken);
     },
     embed: (user, texts, signal) => embed(deskOf(user).calls, texts, signal),
     signIn: (user) => deskOf(user).signIn,

@@ -8,7 +8,7 @@
 // tool's is.
 import type { ChatMessage, JsonValue } from "../../contract";
 import { answer, argumentsOf, fieldsOf, type OwnTool, text, whole, type Words } from "../kit";
-import { firstLine, gistLine, partLine, partOf, type Pull, PULL_PROPERTIES, pullOf, type PullSizes, QUESTION_PROPERTY, questionOf, readerAnswer } from "../pull";
+import { firstLine, gistLine, partLine, partWithLine, type Pull, PULL_PROPERTIES, pullOf, type PullSizes, QUESTION_PROPERTY, questionOf, readerAnswer } from "../pull";
 import { type BaseToolsDeps, heldLimit, inChat, linesAnswer, noticesOf, shown as kept, wordsOf } from "./deps";
 
 /**
@@ -51,8 +51,10 @@ function laid(words: Words, notices: Words, message: ChatMessage, pull: Pull, si
   if (message.text === undefined) return words("chat_withheld", fields);
   const marks = { ...(message.hidden === true ? { hidden: true } : {}), ...(message.summarized === true ? { summarized: true } : {}) };
   const all = message.text;
-  const part = pull.how === "part" ? partOf(all, pull, sizes) : pull.how === "gist" ? firstLine(all) : undefined;
-  const note = part === undefined ? undefined : pull.how === "part" ? partLine(notices, "chat_read", part, all.length, sizes) : part.lines > 1 ? gistLine(notices, "chat_read", false, part.lines, all.length, sizes) : undefined;
+  // A part is held with its line and the message's own head to the part's size.
+  const fitted = pull.how === "part" ? partWithLine(all, pull, sizes, (cut) => partLine(notices, "chat_read", cut, all.length, sizes), (words("chat_message", { ...fields, text: "", ...marks }) ?? "").length + 1) : undefined;
+  const part = fitted !== undefined ? fitted.part : pull.how === "gist" ? firstLine(all) : undefined;
+  const note = part === undefined ? undefined : fitted !== undefined ? fitted.note : part.lines > 1 ? gistLine(notices, "chat_read", false, part.lines, all.length, sizes) : undefined;
   // A part that is the whole message, or a gist of a message of one line, is the message as it is.
   if (part === undefined || note === undefined) return words("chat_message", { ...fields, text: all, ...marks });
   return kept([words("chat_message", { ...fields, text: part.text, ...marks }), note]).join("\n");
@@ -64,6 +66,7 @@ export function chatRead(deps: BaseToolsDeps): OwnTool {
     name: "chat_read",
     family: "chat",
     tier: "read",
+    reading: true,
     description: own?.description ?? "",
     parameters: argumentsOf(
       {
@@ -103,8 +106,8 @@ export function chatRead(deps: BaseToolsDeps): OwnTool {
       const range = words("chat_range", { from: first.index, to: end.index, length, ...(asked.cut ? { most } : {}), ...(leftOut > 0 ? { left_out: leftOut } : {}) });
       // Asked a question, a reader reads the stretch whole and answers it; the line that says which stretch it was ends the answer.
       const question = questionOf(given);
-      if (question !== undefined) return readerAnswer(ctx, notices, "chat_read", question, [{ name: `chat:${first.index}-${end.index}`, text: kept(shown.map((message) => laid(words, notices, message, {}, deps.sizes))).join("\n\n") }], [range]);
-      return linesAnswer([range, ...shown.map((message) => laid(words, notices, message, pull, deps.sizes))], "\n\n");
+      if (question !== undefined) return readerAnswer(ctx, notices, "chat_read", question, [{ name: `chat:${first.index}-${end.index}`, text: kept(shown.map((message) => laid(words, notices, message, {}, deps.sizes(ctx.agent, "chat_read")))).join("\n\n") }], [range]);
+      return linesAnswer([range, ...shown.map((message) => laid(words, notices, message, pull, deps.sizes(ctx.agent, "chat_read")))], "\n\n");
     },
   };
 }
@@ -115,6 +118,7 @@ export function chatSearch(deps: BaseToolsDeps): OwnTool {
     name: "chat_search",
     family: "chat",
     tier: "read",
+    reading: true,
     description: own?.description ?? "",
     parameters: argumentsOf({ query: { type: "string" }, limit: { type: "integer", minimum: 1 }, story: { type: "boolean" } }, ["query"], own),
     async run(args, ctx) {

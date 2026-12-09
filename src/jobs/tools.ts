@@ -28,6 +28,7 @@ export function jobTools(work: JobsWork, texts: ReadonlyMap<string, ToolText>, m
       name: JOB_READ,
       family: "jobs",
       tier: "read",
+      reading: true,
       description: texts.get(JOB_READ)?.description ?? "",
       parameters: argumentsOf({ job: { type: "string" } }, ["job"], texts.get(JOB_READ)),
       run: (args, ctx) => work.readFor(ctx, text(fieldsOf(args), "job") ?? ""),

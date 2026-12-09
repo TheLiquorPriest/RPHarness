@@ -1,0 +1,14 @@
+{
+  "s1": {
+    "view": {
+      "id": "s1",
+      "user": "reader",
+      "chat": "lighthouse",
+      "kind": "scene",
+      "state": "open",
+      "opened": 0,
+      "turns": 1
+    },
+    "left": []
+  }
+}

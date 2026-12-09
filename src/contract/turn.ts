@@ -246,7 +246,9 @@ export interface ReplyError {
    * file in force for the chat defines it. `no-tags`: the connection's replies are marked by tags (§10.7) and no reply contract
    * in force names them. RPH words neither: the host does, from its own file. For `failed`, `detail` is the failure's own words, never an RPH sentence
    * written in code; for a run whose session file could not be written, it is the shipped line `session_unwritten` (`.prompts/tool-notices.md`),
-   * naming the file and the host's reason.
+   * naming the file and the host's reason; for one whose session's database could not be opened because its copy could not be made, is
+   * behind this build's schema on a host that reads alone, or could not be brought to it, the shipped line `session_copy_failed`,
+   * `session_behind` or `session_refused`, filled with its data (the code alone where the line is gone).
    */
   agent?: string;
   /**

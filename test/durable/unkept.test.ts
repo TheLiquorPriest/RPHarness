@@ -12,6 +12,7 @@ import { copyFile, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { CURRENT_SQLITE_SCHEMA_VERSION } from "@earendil-works/pi-durable/storage/sqlite";
 import type { JobView, SeatUnkept } from "../../src/contract";
+import { SHIPPED_GUIDANCE } from "../../src/helpers";
 import { CHARACTER, CHAT, request, type Stage, stage } from "../harness/support";
 import { FIXTURE_FILES } from "./fixtures/pi-schema-turn";
 
@@ -59,6 +60,19 @@ function unkept(s: Stage): ({ session: string; turn?: string } & SeatUnkept)[] {
   });
 }
 
+/** A line of the shipped `.prompts/tool-notices.md`, as written. */
+async function shipped(name: string): Promise<string> {
+  const file = await Bun.file(join(SHIPPED_GUIDANCE, ".prompts", "tool-notices.md")).text();
+  const line = file.split("\n").find((one) => one.startsWith(`${name}: `));
+  if (line === undefined) throw new Error(`The shipped tool notices have no ${name}.`);
+  return line.slice(name.length + 2);
+}
+
+/** A line with its fields put in. */
+function filled(line: string, fields: Record<string, string>): string {
+  return line.replace(/\{\{(\w+)\}\}/g, (_, name: string) => fields[name] ?? "");
+}
+
 test("a database of an earlier build whose copy cannot be made: the turn's trace says seat_copy_failed with the copy and the cause", async () => {
   const s = await stage({ durable: true, files: FIXTURE_FILES, answers: ANSWER });
   const file = await laid(s);
@@ -70,6 +84,8 @@ test("a database of an earlier build whose copy cannot be made: the turn's trace
   expect(outcome.status).toBe("failed");
   const told = unkept(s);
   expect(told).toEqual([{ session: "s1", turn: "t2", code: "seat_copy_failed", path: file, to: join(folderOf(s, "s1"), "rph.schema-2.sqlite"), cause: expect.any(String) }]);
+  // Why, in its shipped line.
+  expect(outcome.error).toEqual({ code: "failed", detail: filled(await shipped("session_copy_failed"), { path: file, cause: told[0]!.cause! }) });
   expect(versionOf(file)).toBe(2);
 });
 
@@ -82,6 +98,7 @@ test("a database of an earlier build on a host that reads alone: the turn's trac
 
   expect(outcome.status).toBe("failed");
   expect(unkept(s)).toEqual([{ session: "s1", turn: "t2", code: "seat_behind", path: file, version: 2, current: CURRENT_SQLITE_SCHEMA_VERSION }]);
+  expect(outcome.error).toEqual({ code: "failed", detail: filled(await shipped("session_behind"), { path: file, version: "2", current: String(CURRENT_SQLITE_SCHEMA_VERSION) }) });
   expect(versionOf(file)).toBe(2);
 });
 
@@ -100,6 +117,7 @@ test("a database pi durable refuses to move on: the turn's trace says seat_migra
   expect(outcome.status).toBe("failed");
   const told = unkept(s);
   expect(told).toEqual([{ session: "s1", turn: "t2", code: "seat_migration_refused", path: file, version: 2, current: CURRENT_SQLITE_SCHEMA_VERSION, cause: expect.stringContaining("lone surrogate") }]);
+  expect(outcome.error).toEqual({ code: "failed", detail: filled(await shipped("session_refused"), { path: file, cause: told[0]!.cause! }) });
   expect(versionOf(file)).toBe(2);
   expect(versionOf(join(folderOf(s, "s1"), "rph.schema-2.sqlite"))).toBe(2);
 });

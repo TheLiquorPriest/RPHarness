@@ -22,7 +22,8 @@
 // given at work joined it, which the lines do not.
 import type { AgentRef, JsonObject, JsonValue, ReplySink, RunScope, TalkEntry, TalksApi, TalkView, Usage, UserScope } from "../contract";
 import type { Seat } from "../durable/seat";
-import type { Seats } from "../durable/seats";
+import type { HeldSeat, Seats } from "../durable/seats";
+import { seatFailureWords } from "../durable/unkept";
 import { CUT_RESULTS, entriesOf, INPUT, QUEUED, resultOf, VIEW } from "../durable/view";
 import { loadGuidance } from "../files";
 import { type JobCore, prepareJob } from "../jobs/run";
@@ -32,6 +33,7 @@ import type { Joins } from "../loop/types";
 import { closingOf } from "../sessions/api";
 import type { OpeningMark } from "./opening";
 import { readSettings } from "./settings";
+import { lines } from "./means";
 import { userMessage } from "./prompt";
 import { chatSegment, idOfSegment, keySegment } from "../keys";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -220,7 +222,17 @@ export class Talks {
     await this.#d.starting(scope.user);
     const guidance = loadGuidance(env.files, scope);
     const settings = await readSettings(guidance, env, scope);
-    const held = await seats.hold({ user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session }, settings.durable);
+    let held: HeldSeat;
+    try {
+      held = await seats.hold({ user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session }, settings.durable);
+    } catch (error) {
+      // A copy not made, a record behind or one pi durable would not move on: the talk fails in its line. Any other failure goes as it did.
+      const notices = lines(await guidance.part("tool-notices").catch(() => undefined));
+      const said = seatFailureWords(error, (name, fields) => notices?.line(name, fields));
+      if (said === undefined) throw error;
+      sink.error({ code: "failed", detail: said });
+      return;
+    }
     try {
       const { seat } = held;
       // Its agent's one conversation in the thread, its work as the conversation keeps it.

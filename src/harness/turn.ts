@@ -70,7 +70,7 @@ import { briefPlaced, type HandedText, leadPlaced, type LoreText, type Placed, w
 import type { HeldSeat, Seats } from "../durable/seats";
 import { SeatHeld } from "../durable/sqlite";
 import { failedOpen } from "../durable/seats";
-import { unkeptOf } from "../durable/unkept";
+import { seatFailureWords, unkeptOf } from "../durable/unkept";
 import type { Seat } from "../durable/seat";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import { recordedOf, type SessionLog } from "../sessions/file";
@@ -527,9 +527,11 @@ export class Turn {
       env.log.error("A turn failed in the harness.", { turn: this.scope.turn, run: this.run, error: errorWords(error) });
       // A run that broke before it began says it began, its end after it.
       this.#begin();
-      // One that broke because its session's database could not be opened (the session's lines are read from it first) says so, not hidden.
-      if (failedOpen(error) !== undefined) this.#tellUnkept(unkeptOf(error));
-      outcome = this.#outcome({ status: "failed", error: { code: "failed", detail: errorWords(error) } });
+      // One that broke because its session's database could not be opened (the session's lines are read from it first) says so, not hidden; for a copy not made, a record behind or one pi durable would not move on, in its line.
+      const unopened = failedOpen(error) !== undefined;
+      if (unopened) this.#tellUnkept(unkeptOf(error));
+      const notices = unopened ? lines(await this.#guidance?.part("tool-notices").catch(() => undefined)) : undefined;
+      outcome = this.#outcome({ status: "failed", error: { code: "failed", detail: seatFailureWords(error, (name, fields) => notices?.line(name, fields)) ?? errorWords(error) } });
     }
     this.#played = true;
     this.#keep?.stop();

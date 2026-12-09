@@ -800,7 +800,9 @@ export class Standing implements StandingApi {
           // Its database could not be opened: told, not hidden, on the trace of the run whose words woke it, as the session's own record.
           if (picked !== undefined && "cause" in picked && failedOpen(error) !== undefined) {
             const { run } = picked.cause;
-            const as: AgentRef = { id: session.key, definition: session.definition, ...(session.plays !== undefined ? { plays: session.plays.id } : {}) };
+            // Named by the definition it runs as; its key stays as it is kept.
+            const definition = await this.#runsAs({ user: chat.user, chat: chat.chat, session: session.session, ...(run.ids.turn !== undefined ? { turn: run.ids.turn } : {}) }, session.definition);
+            const as: AgentRef = { id: session.key, definition, ...(session.plays !== undefined ? { plays: session.plays.id } : {}) };
             run.trace.event(as, undefined, { kind: "session", session: session.session, change: "unkept", key: session.key, ...(run.ids.turn !== undefined ? { turn: run.ids.turn } : {}), ...unkeptOf(error) });
           }
         } finally {
@@ -844,8 +846,7 @@ export class Standing implements StandingApi {
     const scope: Scope & { turn: string } = { user: chat.user, chat: chat.chat, session: record.session, turn };
     // The host is asked with no turn where the stretch's is before any turn: the chat has played none.
     const asked: Scope = turn === BEFORE_ANY ? { user: chat.user, chat: chat.chat, session: record.session } : scope;
-    // A session kept under a definition's old name keeps its key and its record; its agent is of the definition's new name.
-    const definition = (await this.#d.guidance(asked).moved?.())?.definition(session.definition) ?? session.definition;
+    const definition = await this.#runsAs(asked, session.definition);
     let cause: CauseState;
     let owner: OwnerRun | undefined;
     if ("cause" in pick) cause = pick.cause;
@@ -962,6 +963,11 @@ export class Standing implements StandingApi {
       this.#pulse();
       if (owner !== undefined) this.#hold(this.#ownerEnded(owner, cause, stretch.ref, outcome ?? { status: "failed", released: false, usage: emptyUsage() }));
     }
+  }
+
+  /** The definition a session runs as: a session kept under a definition's old name keeps its key and its record; its agent is of the definition's new name. */
+  async #runsAs(scope: Scope, definition: string): Promise<string> {
+    return (await this.#d.guidance(scope).moved?.())?.definition(definition) ?? definition;
   }
 
   /**
@@ -1176,8 +1182,11 @@ export class Standing implements StandingApi {
     if (this.#d.records === undefined) return [];
     const state = this.#chat(user, chat);
     const known = await this.#keys(user, chat);
+    const head = await this.#d.head(user, chat);
     // The chat's line at its head, asked in its newest scene's session: a host keeps its chat's turns by the sessions it was asked them in.
-    const line = this.#lineOf(state, (await this.#d.head(user, chat)).session, undefined);
+    const line = this.#lineOf(state, head.session, undefined);
+    // Each named by the definition it runs as; a session kept under a name its definition moved from keeps its key.
+    const moves = await this.#d.guidance({ user, chat, session: head.session }).moved?.();
     const out: StandingView[] = [];
     for (const [key, about] of Object.entries(known)) {
       state.known.add(key);
@@ -1209,7 +1218,7 @@ export class Standing implements StandingApi {
       out.push({
         key,
         session,
-        definition: about.definition,
+        definition: moves?.definition(about.definition) ?? about.definition,
         ...(about.plays !== undefined ? { plays: about.plays } : {}),
         state: this.#stateOf(user, chat, key, held),
         stretches: stretches.length,

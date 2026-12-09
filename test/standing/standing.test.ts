@@ -660,4 +660,34 @@ describe("a standing session's life", () => {
     expect(await words(r, { window: "lamp", hear: ["beacon"] } as never, "Fixture words: the lamp?", { cause, wait: true })).toMatchObject({ kind: "window", answers: [{ by: "keeper" }] });
     expect(r.inputs.map((input) => [input.key, input.definition])).toEqual([["keeper", "beacon"]]);
   });
+
+  test("a session kept under a definition's old name is listed by the definition it runs as, under the key it is kept by", async () => {
+    const r = rig({ moved: { definitions: { keeper: "warden" } } });
+    keptUnder(r, "keeper");
+    const cause = r.standing.cause(r.causeRun("run1", "t1"));
+    expect(await words(r, "warden", "Fixture words: the lamp?", { cause, wait: true })).toMatchObject({ kind: "answered", by: "keeper", status: "done" });
+    expect((await r.standing.views(USER, CHAT)).map((view) => [view.key, view.definition])).toEqual([["keeper", "warden"]]);
+  });
+
+  test("a session kept under a definition's old name whose database cannot be opened is told as the definition it runs as, under the key it is kept by", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "rph-standing-"));
+    try {
+      const file = join(dir, "st-keeper", "rph.sqlite");
+      const failure = await failedHold(file);
+      const r = rig({ moved: { definitions: { keeper: "warden" } } });
+      r.records.set(
+        "keeper",
+        new FakeRecord("keeper", "st-keeper", undefined, () => {
+          throw failure;
+        }),
+      );
+      const cause = r.standing.cause(r.causeRun("run1", "t1"));
+      expect(await words(r, "warden", "Fixture words: the lamp?", { cause })).toMatchObject({ kind: "given", became: "woken" });
+      await settle();
+      expect(r.ofKind("stretch_began")).toEqual([]);
+      expect(r.ofKind("session").map((one) => [one.agent?.id, one.agent?.definition, one.event])).toEqual([["keeper", "warden", { kind: "session", session: "st-keeper", change: "unkept", key: "keeper", turn: "t1", code: "seat_unopened", path: file, cause: "Fixture: the disk is gone." }]]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

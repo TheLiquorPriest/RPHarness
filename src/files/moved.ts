@@ -28,6 +28,8 @@ export interface Moves {
   member(who: string): string;
   /** Every name a definition bore before, each that ends at it, the last it bore first: for what is kept under one of them. */
   formerly(definition: string): string[];
+  /** Every name a skill bore before, each that ends at it, the last it bore first: for a skill kept under one of them. */
+  skillFormerly(name: string): string[];
   /** Every name a window a call names bore before, each that ends at it, the last first: for a window kept under one of them. */
   windowFormerly(name: string): string[];
   /** Each circle of the table's entries, its names in the order the table gives them: none of them is read as moved. */
@@ -155,6 +157,7 @@ export function movesOf(moved: Moved | undefined): Moves {
     address: (to) => (to.startsWith("@") ? session(to) : window(to)),
     member: (who) => (who.startsWith("@") ? session(who) : who === "*" ? who : definition(who)),
     formerly: (name) => definitions.before(name),
+    skillFormerly: (name) => skills.before(name),
     windowFormerly: (name) => names.before(name),
     circles: [...definitions.circles, ...skills.circles, ...families.circles, ...names.circles],
     added: { tools: new Set(moved?.added?.tools ?? []), families: new Set(moved?.added?.families ?? []) },

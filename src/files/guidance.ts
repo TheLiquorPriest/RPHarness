@@ -324,7 +324,7 @@ class TreeGuidance implements Guidance {
   #skill(name: string): Promise<Found<Skill> | undefined> {
     return this.#tree.moves().then((moves) =>
       this.#found("skills", moves.skill(name), (file, replaces) => {
-        const { skill, problems } = parseSkill(file, moves.skill(name), replaces);
+        const { skill, problems } = parseSkill(file, moves.skill(name), replaces, moves);
         return { item: skill, problems };
       }),
     );

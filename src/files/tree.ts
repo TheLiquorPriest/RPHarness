@@ -266,13 +266,21 @@ export class Tree {
           if (written === undefined) return [];
           return [{ ref: { name: renamed(written), path: hit.path, level: layer.level }, yours: hit.kind === "yours", written }];
         });
-        // At one level, where a file is kept under a name that moved and one of the new name stands too, the new one's is read and the old one's is said.
+        // At one level, where a file is kept under more than one name it bore, or under an old name beside one of the name it bears now, the one under the name it bore last is read, and each other is said.
+        const rank = (written: string, now: string): number => {
+          const was = keptAs(written);
+          const is = keptAs(now);
+          if (was === is) return 0;
+          const at = (listing === "skills" ? moves.skillFormerly(is) : moves.formerly(is)).indexOf(was);
+          return at < 0 ? Number.POSITIVE_INFINITY : at + 1;
+        };
+        const sameFile = (one: LevelRef, two: LevelRef): boolean => (one.folder ?? one.ref.name) === (two.folder ?? two.ref.name) && (one.folder === undefined ? two.folder === undefined : two.folder !== undefined && two.ref.name === one.ref.name);
         const kept = refs.filter((one) => {
           const now = one.folder ?? one.ref.name;
           if (one.written === now) return true;
-          const other = refs.find((two) => two.written === now && (two.folder ?? two.ref.name) === now && (one.folder === undefined ? two.folder === undefined : two.folder !== undefined && two.ref.name === one.ref.name));
-          if (other === undefined) return true;
-          this.problems.push({ path: one.ref.path, level: layer.level, message: keptUnderOld(one.ref.path, keptAs(one.written), keptAs(now), other.ref.path) });
+          const read = refs.filter((two) => sameFile(one, two)).reduce((best, two) => (rank(two.written, now) < rank(best.written, now) ? two : best), one);
+          if (read === one) return true;
+          this.problems.push({ path: one.ref.path, level: layer.level, message: keptUnderOld(one.ref.path, keptAs(one.written), keptAs(now), read.ref.path) });
           return false;
         });
         if (listing !== "manifests" || MANIFEST_LEVELS.includes(layer.level)) return kept;

@@ -111,7 +111,7 @@ test("agents and standing written as no mapping took back every key the farther 
       "config.yml",
       1,
       "agents",
-      "`agents` is set here, where it is no longer read. Written as ~ it took back everything your farther levels set under it. In the agents' own files each key they set is taken back by setting it to `~` at this level. Its model and its effort have no such form, since ~ means something else for each: what a farther level set for them stands until you set them here.",
+      "`agents` is set here, where it is no longer read. Written as ~ it took back everything your farther levels set under it. In the agents' own files each key they set is taken back by setting it to `~` at this level. An agent's model and its effort have no such form, since ~ means something else for each: what a farther level set for them stands until you set them here.",
     ],
     ["config.yml", 2, "standing", "`standing` is set here, where it is no longer read. Written as ~ it took back everything your farther levels set under it. In the agents' own files each key they set is taken back by setting it to `~` at this level."],
   ]);

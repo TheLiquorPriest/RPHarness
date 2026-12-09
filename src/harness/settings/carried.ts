@@ -62,6 +62,7 @@ const WORDS = {
   never: (key: string) => `\`${key}\` is set here, where it is no longer read, and it never was a setting.`,
   taken: (key: string, value: string, places: string) => `\`${key}\` is set here, where it is no longer read. Written as ${value} it took back what your farther levels set there. In the agents' own files that is ${places}, each set to \`~\` at this level.`,
   noForm: "Its model and its effort have no such form, since ~ means something else for each: what a farther level set for them stands until you set them here.",
+  noFormAll: "An agent's model and its effort have no such form, since ~ means something else for each: what a farther level set for them stands until you set them here.",
   takenAll: (key: string, value: string) => `\`${key}\` is set here, where it is no longer read. Written as ${value} it took back everything your farther levels set under it. In the agents' own files each key they set is taken back by setting it to \`~\` at this level.`,
   level: (key: string, levels: string) => `\`${key}\` is set here, at a level where it was never read: it was read from ${levels} alone.`,
   lead: (key: string) => `\`${key}\` is set here, where it was never read: the lead of a turn ran on no session's profile.`,
@@ -266,7 +267,7 @@ export function unreadProblem(one: UnreadKey): FileProblem | undefined {
           : one.none === "lead"
             ? WORDS.lead(key)
             : one.key.length === 1
-              ? `${WORDS.takenAll(key, value)}${noForm}`
+              ? `${WORDS.takenAll(key, value)}${one.none === "agent" ? ` ${WORDS.noFormAll}` : ""}`
               : !setting
                 ? `${WORDS.taken(key, value, placesWords(places))}${noForm}`
                 : single?.profile !== undefined

@@ -56,8 +56,8 @@ export function isYaml(file: string): boolean {
   return file.endsWith(".yml") || file.endsWith(".yaml");
 }
 
-/** What the names a key gives are, so a name that moved is read as the new one: a definition's, a skill's, a family's, a pattern of whom one speaks to, a window's. */
-type Names = "definition" | "skill" | "family" | "pattern" | "window" | undefined;
+/** What the names a key gives are, so a name that moved is read as the new one: a definition's, a skill's, a family's, a pattern of whom one speaks to, a window's, a tool's. */
+type Names = "definition" | "skill" | "family" | "pattern" | "window" | "tool" | undefined;
 
 /** What a key of a folder's file takes. */
 type Takes =
@@ -118,7 +118,7 @@ const KEYS: Readonly<Record<FolderFileKind, Readonly<Record<string, Takes>>>> = 
   },
   config: CONFIG,
   tools: {
-    tools: { type: "entries", states: ["held", "reach", "off"], every: ["reach", "off"] },
+    tools: { type: "entries", states: ["held", "reach", "off"], every: ["reach", "off"], names: "tool" },
     // `families` takes no `"*"`: a tool stands by its own entry, then its family's, then `tools."*"`.
     families: { type: "entries", states: ["reach", "out"], every: [], names: "family" },
     settings: { type: "own" },
@@ -479,7 +479,7 @@ export function readFolderFile(file: FileText, kind: FolderFileKind, ctx: Folder
   };
   const { moves } = ctx;
   const moved = (names: Names, one: string): string =>
-    names === "definition" ? moves.definition(one) : names === "skill" ? moves.skill(one) : names === "family" ? moves.family(one) : names === "pattern" ? moves.pattern(one) : names === "window" ? moves.window(one) : one;
+    names === "definition" ? moves.definition(one) : names === "skill" ? moves.skill(one) : names === "family" ? moves.family(one) : names === "pattern" ? moves.pattern(one) : names === "window" ? moves.window(one) : names === "tool" ? moves.tool(one) : one;
 
   /** One key's value, `full` its path in the file and `own` its path within its section. */
   const value = (full: readonly string[], own: readonly string[], given: unknown, takes: Takes, into: SectionKeys): void => {

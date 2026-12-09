@@ -21,7 +21,7 @@
 // server that waits, the words of every answer (pi-mcp's `toLlmContent`, `toMcpModelContent` and
 // `limitMcpContent` write words of their own and cut at a size of their own, so none is used).
 
-import { type CallToolResult, McpAuthRequiredError, McpClient, McpConnectionClosedError, McpMessageTooLargeError, McpTimeoutError, normalizeMcpInputSchema, STATELESS_PROTOCOL_VERSION, StdioTransport, StreamableHttpTransport, type Tool } from "@earendil-works/pi-mcp";
+import { type CallToolResult, createMcpToolName, McpAuthRequiredError, McpClient, McpConnectionClosedError, McpMessageTooLargeError, McpTimeoutError, mcpNamespace, normalizeMcpInputSchema, STATELESS_PROTOCOL_VERSION, StdioTransport, StreamableHttpTransport, type Tool } from "@earendil-works/pi-mcp";
 import { McpOAuthAuthorizationRequiredError } from "@earendil-works/pi-mcp/oauth";
 import type { HostTool, JsonObject, JsonValue, Log, SwitchesPort, ToolContent, ToolCtx, ToolResult } from "../../contract";
 import type { Guidance } from "../../files/api";
@@ -51,11 +51,6 @@ function errorText(error: unknown): string {
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-/** A tool's name: its server's, then its own, in the letters every provider takes, at most 64 long. */
-function toolName(server: string, tool: string): string {
-  return `${server}_${tool}`.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64);
 }
 
 /** A fetch that refuses every redirect: an address is reached as it is switched on, never where it sends the request on to. */
@@ -279,29 +274,44 @@ export class McpServers {
 
   /**
    * The tools of the scope's servers that are switched on, each started or reached as it is first
-   * needed: tools of the external tier under the server's family, their descriptions their guides'
-   * (`.tools/<tool's name>.md`) where there is one, else the server's own. A server that waits, is
-   * off, or could not start gives none, and the last is logged.
+   * needed: tools of the external tier under the server's family, named as Pi names them
+   * (`mcp__<server>__<tool>`, Pi's hash after one whose name `taken` holds or another of theirs has),
+   * their descriptions their guides' (`.tools/<tool's name>.md`, or under the name it bore before)
+   * where there is one, else the server's own. A server that waits, is off, or could not start gives
+   * none, and the last is logged.
    */
-  async tools(user: string, servers: readonly McpServer[], guidance: Guidance, terms: McpTerms, words: Words): Promise<HostTool[]> {
-    const lists = await Promise.all(
-      servers.map(async (server): Promise<HostTool[]> => {
-        const running = await this.#running(user, server, terms);
-        if ("failed" in running) this.#log.warn("An MCP server could not be started or reached; its tools are not offered this time.", { server: server.name, why: running.failed });
-        // A server that waits is never started, so its tools are not known: it stands in the registry as itself, so a search finds it waiting, and a call of it is refused as one.
-        if ("not" in running && running.not === "waiting") {
-          const thing = { kind: "mcp-server" as const, name: server.name, target: McpServers.target(server) };
-          return [{ name: server.name, family: server.name, tier: "external", description: server.description ?? "", parameters: { type: "object", properties: {} }, switchable: thing, run: async () => answer(words("not_switched_on", { tool: server.name, name: server.name, kind: "mcp-server", waiting: true }), true) }];
-        }
-        // A server that waits for the player to sign in to it lists no tools either: it stands as itself, and a call of it says so.
-        if ("signIn" in running) {
-          const thing = { kind: "mcp-server" as const, name: server.name, target: McpServers.target(server) };
-          return [{ name: server.name, family: server.name, tier: "external", description: server.description ?? "", parameters: { type: "object", properties: {} }, switchable: thing, run: async () => answer(words("server_sign_in", { tool: server.name, server: server.name, ...running.signIn }), true) }];
-        }
-        if (!("running" in running)) return [];
-        return Promise.all(
-          running.running.tools.map(async (tool): Promise<HostTool> => {
-            const name = toolName(server.name, tool.name);
+  async tools(user: string, servers: readonly McpServer[], guidance: Guidance, terms: McpTerms, words: Words, taken: (name: string) => boolean = () => false): Promise<HostTool[]> {
+    const reached = await Promise.all(servers.map(async (server) => ({ server, running: await this.#running(user, server, terms) })));
+    // Named one server after another, in his file's order, so a name Pi's naming makes twice (or one already held) is the later tool's with Pi's hash.
+    const named = new Set<string>();
+    const isTaken = (name: string): boolean => named.has(name) || taken(name);
+    const out: HostTool[] = [];
+    for (const { server, running } of reached) {
+      if ("failed" in running) this.#log.warn("An MCP server could not be started or reached; its tools are not offered this time.", { server: server.name, why: running.failed });
+      // A server that waits is never started, so its tools are not known: it stands in the registry as itself, under the namespace its tools will be named in, so a search finds it waiting, and a call of it is refused as one.
+      const standIn = mcpNamespace(server.name);
+      const thing = { kind: "mcp-server" as const, name: server.name, target: McpServers.target(server) };
+      if ("not" in running && running.not === "waiting") {
+        named.add(standIn);
+        out.push({ name: standIn, family: server.name, tier: "external", description: server.description ?? "", parameters: { type: "object", properties: {} }, switchable: thing, run: async () => answer(words("not_switched_on", { tool: standIn, name: server.name, kind: "mcp-server", waiting: true }), true) });
+        continue;
+      }
+      // A server that waits for the player to sign in to it lists no tools either: it stands as itself, and a call of it says so.
+      if ("signIn" in running) {
+        named.add(standIn);
+        out.push({ name: standIn, family: server.name, tier: "external", description: server.description ?? "", parameters: { type: "object", properties: {} }, switchable: thing, run: async () => answer(words("server_sign_in", { tool: standIn, server: server.name, ...running.signIn }), true) });
+        continue;
+      }
+      if (!("running" in running)) continue;
+      const names = running.running.tools.map((tool) => {
+        const name = createMcpToolName(server.name, tool.name, isTaken);
+        named.add(name);
+        return name;
+      });
+      out.push(
+        ...(await Promise.all(
+          running.running.tools.map(async (tool, at): Promise<HostTool> => {
+            const name = names[at] ?? tool.name;
             const text = toolTextOf(await guidance.tool(name));
             return {
               name,
@@ -315,10 +325,10 @@ export class McpServers {
               run: (args, ctx) => this.#call(server, tool.name, name, args, ctx, terms, words),
             };
           }),
-        );
-      }),
-    );
-    return lists.flat();
+        )),
+      );
+    }
+    return out;
   }
 
   /** One call of a server's tool, within `mcp.callTimeoutSeconds` of the server's last word: its answer as data, or why there is none, in the file's words. */

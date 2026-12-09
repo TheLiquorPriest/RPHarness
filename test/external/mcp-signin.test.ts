@@ -93,8 +93,8 @@ async function signedIn() {
 
   // Not signed in: it stands as itself, and a call of it says it waits for the player's sign-in.
   const waiting = await servers.tools(USER, [vault], guidance, terms, words);
-  expect(waiting.map((tool) => tool.name)).toEqual(["vault"]);
-  expect(lineOf(await (waiting[0] as (typeof waiting)[0]).run({}, ctx()))).toEqual(["server_sign_in", { tool: "vault", server: "vault" }]);
+  expect(waiting.map((tool) => tool.name)).toEqual(["mcp__vault"]);
+  expect(lineOf(await (waiting[0] as (typeof waiting)[0]).run({}, ctx()))).toEqual(["server_sign_in", { tool: "mcp__vault", server: "vault" }]);
   expect((await servers.signIns.state(USER, vault)).needed).toBe(true);
 
   // The authorization server's origin is not switched on: nothing is sent there, and the sign-in says it waits for it.
@@ -125,7 +125,7 @@ async function signedIn() {
 
   // Signed in, its tools are offered, and a call carries the token while no answer shows it.
   const tools = await servers.tools(USER, [vault], guidance, terms, words);
-  expect(tools.map((tool) => tool.name)).toEqual(["vault_open"]);
+  expect(tools.map((tool) => tool.name)).toEqual(["mcp__vault__open"]);
   expect(textOf(await toolNamed(tools, "open").run({}, ctx()))).toBe("opened with Bearer [secret]");
   return { authorization, revoked, switched, tools, vault };
 }

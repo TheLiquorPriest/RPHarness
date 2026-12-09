@@ -2,7 +2,10 @@
 // of an entry: what each server comes to, and the sentence each mistake is said in. Every server, name
 // and value is invented.
 import { expect, test } from "bun:test";
-import { parseMcp } from "../../src/files/mcp";
+import { createFacts, loadGuidance } from "../../src/files/index";
+import { parseMcp, toolMovesOf } from "../../src/files/mcp";
+import { toolTextOf } from "../../src/tools/kit";
+import { author, bench, scope } from "./support";
 
 const read = (body: unknown) => {
   const text = JSON.stringify(body);
@@ -96,4 +99,37 @@ test("each mistake in a server of Pi's shape is said in its own sentence, and th
 test("an unknown field of a sign-in names the fields a sign-in takes", () => {
   const said = problemsOf({ url: "https://beacon.example/mcp", oauth: { colour: "red" } });
   expect(said).toEqual(["Server harbor: `oauth.colour` is no field of a server, and is not read. A server takes `oauth.clientId`, `oauth.clientSecret`, `oauth.callbackPort`, `oauth.callbackUrl`, `oauth.scope`, `oauth.clientName`, `oauth.clientRegistration` or `oauth.authServerMetadataUrl`."]);
+});
+
+test("a server's tool named in the former form is Pi's name now, by the longest server's name it begins with; and back", () => {
+  const moves = toolMovesOf(["harbor", "harbor-east"]);
+  expect(moves.tool("harbor_tide")).toBe("mcp__harbor__tide");
+  expect(moves.tool("harbor-east_bell-rope")).toBe("mcp__harbor_east__bell_rope");
+  expect(moves.tool("file_read")).toBe("file_read");
+  expect(moves.tool("mcp__harbor__tide")).toBe("mcp__harbor__tide");
+  expect(moves.formerly("mcp__harbor__tide")).toEqual(["harbor_tide"]);
+  expect(moves.formerly("file_read")).toEqual([]);
+  expect(toolMovesOf([]).none).toBe(true);
+});
+
+test("a name of the former form in an agent's tools.yml, in a rule's glob and in the name of a tool's file reaches the tool by its name now", async () => {
+  const b = await bench({
+    global: {
+      ".tools/mcp.json": JSON.stringify({ mcpServers: { harbor: { command: "harbor" } } }),
+      ".tools/harbor_tide.md": "The harbor's tide table, as the keeper reads it.\n",
+      ".agents/keeper/agent.yml": 'description: "Keeps the lamp of the point."\n',
+      ".agents/keeper/tools.yml": 'tools:\n  harbor_tide: "held"\n',
+    },
+    chat: { "rules/tide-watch.md": "---\ndescription: Fixture.\nagents: all\nscope: [arguments:harbor_*]\ncondition: 'spring'\n---\nA spring tide was asked of {{tool}}.\n" },
+  });
+  try {
+    const guidance = loadGuidance(b.host.files, scope);
+    expect((await guidance.definition("keeper"))?.tools).toEqual(["mcp__harbor__tide"]);
+    expect(toolTextOf(await guidance.tool("mcp__harbor__tide"))?.description).toBe("The harbor's tide table, as the keeper reads it.");
+    const run = await guidance.ruleRun({ facts: createFacts(b.host.facts, () => ({})), patternTime: 50 });
+    const fired = await run.toolCall(author, { id: "c1", tool: "mcp__harbor__tide", args: { tide: "spring" } });
+    expect(fired.remind.map((one) => one.text)).toEqual(["A spring tide was asked of mcp__harbor__tide.\n"]);
+  } finally {
+    await b.close();
+  }
 });

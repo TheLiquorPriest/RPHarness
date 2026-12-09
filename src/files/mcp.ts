@@ -12,6 +12,7 @@
 // one file is read under neither. A server that cannot be read whole is a problem on the Files page, and
 // left out; nothing is guessed.
 
+import { createMcpToolName, mcpNamespace } from "@earendil-works/pi-mcp";
 import { McpHttpServerSchema, McpStdioServerSchema } from "@earendil-works/pi-mcp/config-schema";
 import { compile } from "@earendil-works/pi-schema";
 import type { FileText, LayerLevel } from "../contract/index";
@@ -55,6 +56,49 @@ export interface McpServer {
   protocol?: string;
   path: string;
   level: LayerLevel;
+}
+
+/**
+ * A server's tool's name as RPH named it before Pi's naming: its server's name, then its own, joined by
+ * `_`, every character outside `[A-Za-z0-9_-]` made `_`, cut to 64.
+ */
+export function formerToolName(server: string, tool: string): string {
+  return `${server}_${tool}`.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64);
+}
+
+/** How a tool's name of the former form reaches its name now, and back, for the servers his files name (`Moves.tool`, `Moves.toolFormerly`). */
+export interface ToolMoves {
+  /** A name of the former form (`<server>_<tool>`) as Pi names that tool (`mcp__<server>__<tool>`); any other name as it is. */
+  tool(name: string): string;
+  /** The name of the former form a name now had, where it is a server's tool's and had another. */
+  formerly(name: string): string[];
+  /** Whether his files name no server, so that no name moves. */
+  readonly none: boolean;
+}
+
+/**
+ * The tools' names that moved to Pi's naming, by the servers' names alone: a name of the former form
+ * is its server's name, `_`, and the rest, read by the longest server's name it begins with. That is
+ * the tool's own name as the former form wrote it, so Pi's name of it is its name now; save where the
+ * former form cut it at 64, or Pi's adds a hash for a name already held. A name of Pi's form is never
+ * moved again.
+ */
+export function toolMovesOf(servers: readonly string[]): ToolMoves {
+  const longestFirst = [...new Set(servers)].sort((a, b) => b.length - a.length);
+  return {
+    tool: (name) => {
+      if (name.startsWith("mcp__")) return name;
+      const server = longestFirst.find((one) => name.startsWith(`${one}_`));
+      return server === undefined ? name : createMcpToolName(server, name.slice(server.length + 1));
+    },
+    formerly: (name) => {
+      const server = longestFirst.find((one) => name.startsWith(`${mcpNamespace(one)}__`));
+      if (server === undefined) return [];
+      const was = formerToolName(server, name.slice(mcpNamespace(server).length + 2));
+      return was === name ? [] : [was];
+    },
+    none: longestFirst.length === 0,
+  };
 }
 
 /** A server of a file as read: the server where it reads whole, what it runs or calls as far as it says, and why it is left out. */

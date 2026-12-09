@@ -497,7 +497,9 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     windowWriteTool({ ...(shared !== undefined ? { shared } : {}), words: async () => (await windows.words()).lines, text: own.get(WINDOW_WRITE) }),
   ];
   // His own tools from the manifests are the registry's third source, after RPH's own and the host's. A run with no shared windows (a job of no chat) offers its reading tools no `into`.
-  registry = new Registry(tools, await env.tools.all(scope), await core.external.tools(guidance, settings, words), shared !== undefined);
+  // His servers' tools are named clear of the names RPH's own and the host's hold; a name that moved (an MCP tool's of the former form) finds its tool.
+  const hostTools = await env.tools.all(scope);
+  registry = new Registry(tools, hostTools, await core.external.tools(guidance, settings, words, [...tools, ...hostTools].map((tool) => tool.name)), shared !== undefined, await guidance.moved());
   if (registry.shadowed.length > 0) env.log.warn("Host tools, and his own, that take the name of a tool before them are left out.", { tools: registry.shadowed });
   // Its stop stops what it caused; the owner's words' run stops with the signal it was given.
   const halt = new AbortController();

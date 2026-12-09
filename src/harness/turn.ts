@@ -892,7 +892,9 @@ export class Turn {
     this.#team = team;
     // The turn's run is the cause of every stretch its words wake: its trace, its budget, its stop, and a team for each stretch made with the turn's own means.
     this.#cause = standing.cause({ ids: { run: this.run, turn: scope.turn }, scope, trace: this.#trace, signal: this.#halt.signal, budget: () => this.#budget, team: (key) => this.#stretchTeam(key) });
-    const registry = new Registry(this.#ownTools(texts, team, guidance), await env.tools.all(scope), await this.#c.external.tools(guidance, settings, this.#words));
+    // His servers' tools are named clear of the names RPH's own and the host's hold; a name that moved (an MCP tool's of the former form) finds its tool.
+    const [ownTools, hostTools] = [this.#ownTools(texts, team, guidance), await env.tools.all(scope)];
+    const registry = new Registry(ownTools, hostTools, await this.#c.external.tools(guidance, settings, this.#words, [...ownTools, ...hostTools].map((tool) => tool.name)), true, moves);
     this.#registry = registry;
     if (registry.shadowed.length > 0) this.#unheld("shadowed", req.lead, registry.shadowed, "Host tools that take the name of one of RPH's own are left out.");
 

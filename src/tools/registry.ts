@@ -8,6 +8,7 @@
 // out is a problem of the file (`leavingOutProblems`).
 import type { HostTool, JsonObject, JsonSchema, LayerLevel, Switchable, ToolTier } from "../contract";
 import type { Guidance, Problem, PromptPart } from "../files/api";
+import type { Moves } from "../files/moved";
 import { namesNothing } from "../files/folder";
 import { problemAt } from "../files/header";
 import type { LoopTool, LoopToolResult } from "../loop/types";
@@ -33,6 +34,7 @@ export interface Held {
 
 export class Registry {
   readonly #tools = new Map<string, HeldTool>();
+  readonly #moves: Pick<Moves, "tool"> | undefined;
   /** Host tools, and his own, left out because a tool before them has the name: RPH's own, then the host's. */
   readonly shadowed: string[] = [];
 
@@ -40,8 +42,11 @@ export class Registry {
    * RPH's own tools, the host's, and his own from manifests (C3), in that order; a later one of a name
    * already taken is left out. A reading tool holds the arguments the harness adds
    * (`withDoorArguments`): `into` only where the run has shared windows to put an answer in (`windows`).
+   * A name no tool has that moved (`moves`, an MCP server's tool named in the former form) finds the
+   * tool by its name now.
    */
-  constructor(own: readonly OwnTool[], host: readonly HostTool[], owner: readonly HostTool[] = [], windows = true) {
+  constructor(own: readonly OwnTool[], host: readonly HostTool[], owner: readonly HostTool[] = [], windows = true, moves?: Pick<Moves, "tool">) {
+    this.#moves = moves;
     for (const tool of own) this.#tools.set(tool.name, withDoorArguments({ ...tool, from: "rph" as const }, windows));
     for (const [tools, from] of [
       [host, "host"],
@@ -58,9 +63,17 @@ export class Registry {
     }
   }
 
-  /** Whether a tool answers to the name. */
+  /** The tool a name finds: its own, else the one it moved to. */
+  #named(name: string): HeldTool | undefined {
+    const own = this.#tools.get(name);
+    if (own !== undefined || this.#moves === undefined) return own;
+    const moved = this.#moves.tool(name);
+    return moved === name ? undefined : this.#tools.get(moved);
+  }
+
+  /** Whether a tool answers to the name, or to the name it moved to. */
   has(name: string): boolean {
-    return this.#tools.has(name);
+    return this.#named(name) !== undefined;
   }
 
   /** Every tool registered, RPH's own first: everything an agent may reach by searching (§6.8). */
@@ -68,14 +81,18 @@ export class Registry {
     return [...this.#tools.values()];
   }
 
-  /** The tools an agent whose definition lists `names` holds, each once. */
+  /** The tools an agent whose definition lists `names` holds, each once, a name that moved finding the tool by its name now. */
   hold(names: readonly string[]): Held {
     const tools: HeldTool[] = [];
     const missing: string[] = [];
+    const held = new Set<string>();
     for (const name of new Set(names)) {
-      const tool = this.#tools.get(name);
+      const tool = this.#named(name);
       if (tool === undefined) missing.push(name);
-      else tools.push(tool);
+      else if (!held.has(tool.name)) {
+        held.add(tool.name);
+        tools.push(tool);
+      }
     }
     return { tools, missing };
   }
@@ -93,9 +110,10 @@ export class Registry {
     for (const name of new Set(names)) {
       const as = Object.hasOwn(declared, name) ? declared[name] : undefined;
       if (as === undefined) continue;
-      const now = this.#tools.get(name);
+      // One declared under a name that moved since is the tool it moved to, still under the name the session declared.
+      const now = this.#named(name);
       if (now !== undefined) {
-        tools.push({ ...now, description: as.description, parameters: as.parameters, ...(as.leftOut !== undefined && as.leftOut.length > 0 ? { leftOut: [...as.leftOut] } : {}) });
+        tools.push({ ...now, name, description: as.description, parameters: as.parameters, ...(as.leftOut !== undefined && as.leftOut.length > 0 ? { leftOut: [...as.leftOut] } : {}) });
         continue;
       }
       gone.push(name);

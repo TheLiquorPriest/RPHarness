@@ -52,13 +52,20 @@ export class External implements ExternalApi {
     return externalList(loadGuidance(this.#d.files, scope), this.#d.switches, this.#servers);
   }
 
-  /** His tools as the run's files write them, for its registry: his manifests' and those of his MCP servers that are switched on, each server started when first needed. */
-  async tools(guidance: Guidance, settings: ExternalSettings, words: Words): Promise<HostTool[]> {
+  /**
+   * His tools as the run's files write them, for its registry: his manifests' and those of his MCP
+   * servers that are switched on, each server started when first needed. `taken` are the names the
+   * registry holds before them (RPH's own tools', the host's): a server's tool Pi's naming would give
+   * one of them, or one of his manifests', is named with Pi's hash.
+   */
+  async tools(guidance: Guidance, settings: ExternalSettings, words: Words, taken: readonly string[] = []): Promise<HostTool[]> {
     const terms = { commandTimeout: settings.commandTimeout, httpTimeout: settings.httpTimeout, answerMax: settings.answerMax, secrets: { wordsMost: settings.model.wordsMost, secretFloor: settings.model.secretFloor } };
     // A server his file switches off (`enabled: false`) is listed, and neither started nor offered.
     const servers = (await guidance.mcpServers()).flatMap((read) => (read.server !== undefined && read.server.off !== true ? [read.server] : []));
     const mcpTerms = { ...terms, startMs: settings.mcpStartTimeout, callMs: settings.mcpCallTimeout };
-    const [own, mcp] = await Promise.all([ownerTools({ guidance, switches: this.#d.switches, shell: this.#d.shell, words, terms, secret: this.#d.secret }), this.#servers.tools(guidance.scope.user, servers, guidance, mcpTerms, words)]);
+    const own = await ownerTools({ guidance, switches: this.#d.switches, shell: this.#d.shell, words, terms, secret: this.#d.secret });
+    const held = new Set([...taken, ...own.map((tool) => tool.name)]);
+    const mcp = await this.#servers.tools(guidance.scope.user, servers, guidance, mcpTerms, words, (name) => held.has(name));
     // His servers' resources, read through three tools of the harness's own while some server offers them.
     const resources = await resourceTools({ servers: this.#servers, user: guidance.scope.user, list: servers, guidance, terms: mcpTerms, words });
     return [...own, ...mcp, ...resources];

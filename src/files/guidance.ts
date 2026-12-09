@@ -15,8 +15,8 @@ import { ALL_FOLDER, FOLDER_FILES, type FolderFile, type FolderFileKind, isShare
 import { normalized, problemAt, splitHeader, WrittenItems } from "./header";
 import { HOOKS_FILE, parseHooks } from "./hooks";
 import { parseManifest } from "./manifest";
-import { type McpRead, parseMcp } from "./mcp";
-import type { Moves } from "./moved";
+import { type McpRead, parseMcp, toolMovesOf } from "./mcp";
+import { type Moves, withTools } from "./moved";
 import { type Chain, Keys, type Place } from "./order";
 import { mergedLines, parsePart } from "./parts";
 import { ownName, wordingOf } from "./worded";
@@ -226,7 +226,7 @@ class TreeGuidance implements Guidance {
   /** One YAML file of a folder, read once, its problems among the tree's. */
   #folderFile(ref: FileRef, kind: FolderFileKind, shared: boolean): Promise<FolderFile | undefined> {
     return this.#once(`folder file ${ref.path}`, async () => {
-      const [file, moves, agents, skills] = await Promise.all([this.#tree.read(ref.path), this.#tree.moves(), this.#agentNames(), this.#tree.found("skills")]);
+      const [file, moves, agents, skills] = await Promise.all([this.#tree.read(ref.path), this.moved(), this.#agentNames(), this.#tree.found("skills")]);
       if (file === undefined) return undefined;
       const { read, problems } = readFolderFile(file, kind, { shared, moves, skills, agents });
       this.#problems.push(...problems);
@@ -279,7 +279,7 @@ class TreeGuidance implements Guidance {
 
   /** A whole file of an agent's name, the nearest, read by the header's reader once; a name it gives that moved, read as the new one, and a header that names the agent by its old name no other name. */
   async #whole(name: string): Promise<Found<AgentDefinition> | undefined> {
-    const [agents, moves] = await Promise.all([this.#agentNames(), this.#tree.moves()]);
+    const [agents, moves] = await Promise.all([this.#agentNames(), this.moved()]);
     // Every definition's name, at any level, against which the reader checks what a `writer:` and a `starts:` name (§10.6).
     const known = { has: (one: string) => agents.has(moves.definition(one)) };
     return this.#found("agents", name, (file, replaces) => {
@@ -289,7 +289,7 @@ class TreeGuidance implements Guidance {
   }
 
   async #definition(name: string, run: RunAs = GENERAL): Promise<Found<AgentDefinition> | undefined> {
-    const moves = await this.#tree.moves();
+    const moves = await this.moved();
     const agent = moves.definition(name);
     return this.#once(`definition ${agent} ${runKey(run)}`, async () => {
       const files = (await this.#agents()).get(agent);
@@ -541,8 +541,12 @@ class TreeGuidance implements Guidance {
     return found === undefined || found.off ? undefined : found.item;
   }
 
+  /** The host's table of names that moved, with the MCP servers' tools' names that moved to Pi's naming, for the servers his files name. */
   moved(): Promise<Moves> {
-    return this.#tree.moves();
+    return this.#once("moved", async () => {
+      const [moves, servers] = await Promise.all([this.#tree.moves(), this.#mcp()]);
+      return withTools(moves, toolMovesOf(servers.map((read) => read.name)));
+    });
   }
 
   async toolsNamed(): Promise<{ name: string; what: "tool" | "family"; mapping: string; path: string; level: LayerLevel; line?: number }[]> {
@@ -926,16 +930,25 @@ class TreeGuidance implements Guidance {
     return this.#worded("prompts", name);
   }
 
-  tool(name: string): Promise<PromptPart | undefined> {
-    return this.#worded("tools", name);
+  /** A tool's file by its name, else by a name it bore before (an MCP server's tool named in the former form), nearest first. */
+  async tool(name: string): Promise<PromptPart | undefined> {
+    const now = await this.#worded("tools", name);
+    if (now !== undefined) return now;
+    for (const was of (await this.moved()).toolFormerly(name)) {
+      const before = await this.#worded("tools", was);
+      if (before !== undefined) return before;
+    }
+    return undefined;
   }
 
   async leavingOut(): Promise<{ tool: string; part: PromptPart }[]> {
-    const names = [...(await this.#tree.found("tools")).keys()].sort();
+    const [listed, moves] = await Promise.all([this.#tree.found("tools"), this.moved()]);
+    const names = [...listed.keys()].sort();
     const found = await Promise.all(names.map((name) => this.#part("tools", name)));
+    // A file kept under a tool's name in the former form is judged against the tool by its name now.
     return names.flatMap((name, at) => {
       const part = found[at];
-      return part === undefined || part.off || part.item?.leavesOut === undefined ? [] : [{ tool: listedOf(name).name, part: part.item }];
+      return part === undefined || part.off || part.item?.leavesOut === undefined ? [] : [{ tool: moves.tool(listedOf(name).name), part: part.item }];
     });
   }
 
@@ -1071,7 +1084,9 @@ class TreeGuidance implements Guidance {
     if ("chat" in scope) {
       // Each moment reads the levels' config, the rules and what their `needs:` name as they stand then (decision 16).
       const read = (): Promise<Rule[]> => new TreeGuidance(this.#files, scope, this.#options).#triggered();
-      return createRuleRun({ scope, rules: await this.#triggered(), read, ...terms });
+      // A rule's `arguments:<glob>` or `result:<glob>` matches a tool by its name, or by a name it bore before.
+      const moves = await this.moved();
+      return createRuleRun({ scope, rules: await this.#triggered(), read, toolFormerly: (tool) => moves.toolFormerly(tool), ...terms });
     }
     // A scope of no chat has no rules to run (a job of no chat, C-23): its run is given none and reads none at any moment, whatever rule files its levels hold.
     if (!("session" in scope) || typeof scope.session !== "string") throw new Error("A rule run is a run's: a guidance read that names only the user, and no run's session, has none to hold rules for.");

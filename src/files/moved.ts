@@ -6,8 +6,12 @@
 // once is followed to its end (a to b and b to c: a is c). Entries that name each other in a circle
 // (a to b and b to a, or longer) move none of the names in it, and the tree says the circle. What the
 // host added stays out of a whole-file definition's reach unless its own `tools:` names it (section 8.2).
+// An MCP server's tool named in the former form (`<server>_<tool>`) is read as Pi names it now
+// (`mcp__<server>__<tool>`): that is the harness's own reckoning from his servers (`toolMovesOf`), not
+// the host's table.
 
 import type { FilesPort, Moved, Scope, UserScope } from "../contract/index";
+import type { ToolMoves } from "./mcp";
 
 /** The names that moved, read: each old name as its new one, and what was added. */
 export interface Moves {
@@ -32,6 +36,10 @@ export interface Moves {
   skillFormerly(name: string): string[];
   /** Every name a window a call names bore before, each that ends at it, the last first: for a window kept under one of them. */
   windowFormerly(name: string): string[];
+  /** A tool's name as it is now: an MCP server's tool named in the former form as Pi names it (`toolMovesOf`); any other as it is. */
+  tool(name: string): string;
+  /** The names a tool bore before, where it is an MCP server's tool that had another. */
+  toolFormerly(name: string): string[];
   /** Each circle of the table's entries, its names in the order the table gives them: none of them is read as moved. */
   readonly circles: readonly (readonly string[])[];
   readonly added: { readonly tools: ReadonlySet<string>; readonly families: ReadonlySet<string> };
@@ -113,7 +121,11 @@ function chainOf(table: Readonly<Record<string, string>> | undefined, steps: (fr
   return { end, before, circles, inCircle };
 }
 
-export function movesOf(moved: Moved | undefined): Moves {
+/** No tool's name moved. */
+const NO_TOOL_MOVES: ToolMoves = { tool: (name) => name, formerly: () => [], none: true };
+
+/** The host's table read (`moved`), and the tools' names that moved to Pi's naming (`tools`), which are the harness's own, not the host's. */
+export function movesOf(moved: Moved | undefined, tools: ToolMoves = NO_TOOL_MOVES): Moves {
   const windows = moved?.windows;
   const definitions = chainOf(moved?.definitions);
   const skills = chainOf(moved?.skills);
@@ -159,10 +171,17 @@ export function movesOf(moved: Moved | undefined): Moves {
     formerly: (name) => definitions.before(name),
     skillFormerly: (name) => skills.before(name),
     windowFormerly: (name) => names.before(name),
+    tool: (name) => tools.tool(name),
+    toolFormerly: (name) => tools.formerly(name),
     circles: [...definitions.circles, ...skills.circles, ...families.circles, ...names.circles],
     added: { tools: new Set(moved?.added?.tools ?? []), families: new Set(moved?.added?.families ?? []) },
-    none: [moved?.definitions, moved?.skills, moved?.families, windows].every((table) => table === undefined || Object.keys(table).length === 0) && (moved?.added?.tools ?? []).length === 0 && (moved?.added?.families ?? []).length === 0,
+    none: tools.none && [moved?.definitions, moved?.skills, moved?.families, windows].every((table) => table === undefined || Object.keys(table).length === 0) && (moved?.added?.tools ?? []).length === 0 && (moved?.added?.families ?? []).length === 0,
   };
+}
+
+/** A table read, with the tools' names that moved to Pi's naming besides (`toolMovesOf`). */
+export function withTools(moves: Moves, tools: ToolMoves): Moves {
+  return { ...moves, tool: (name) => tools.tool(name), toolFormerly: (name) => tools.formerly(name), none: moves.none && tools.none };
 }
 
 /** No name moved, and nothing was added. */

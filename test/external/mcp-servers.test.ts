@@ -9,9 +9,11 @@ import { afterEach, expect, test } from "bun:test";
 import { join } from "node:path";
 import type { Server } from "bun";
 import type { HostTool, JsonValue, SwitchesPort } from "../../src/contract";
+import { createMcpToolName } from "@earendil-works/pi-mcp";
 import { McpServers, type McpTerms } from "../../src/external/mcp/servers";
 import type { Guidance } from "../../src/files/api";
-import { type McpServer, parseMcp } from "../../src/files/mcp";
+import { type McpServer, parseMcp, toolMovesOf } from "../../src/files/mcp";
+import { Registry } from "../../src/tools";
 import { alive, ctx, ends, FIXTURE_SERVER, lineOf, quiet, secrets, textOf, toolNamed, USER, words } from "./support";
 
 const SECRET = "fixture-secret-value-7731";
@@ -106,7 +108,7 @@ test("the folder a server starts in is part of what its switch allows: a server 
   expect(textOf(await toolNamed(tools, "echo").run({ tide: "high" }, ctx()))).toBe('{"tide":"high"}');
   await pidsOf(tools);
   const moved: McpServer = { ...started(), runs: { command: FIXTURE_SERVER, cwd: join(import.meta.dir, "fixtures") } };
-  expect((await servers?.tools(USER, [moved], guidance, terms(), words))?.map((tool) => [tool.name, tool.switchable?.target])).toEqual([["harbor", `${FIXTURE_SERVER} (in ${join(import.meta.dir, "fixtures")})`]]);
+  expect((await servers?.tools(USER, [moved], guidance, terms(), words))?.map((tool) => [tool.name, tool.switchable?.target])).toEqual([["mcp__harbor", `${FIXTURE_SERVER} (in ${join(import.meta.dir, "fixtures")})`]]);
 });
 
 test("a call whose server sends nothing for mcp.callTimeoutSeconds is given up and said", async () => {
@@ -144,9 +146,23 @@ test("closing ends every server", async () => {
   expect(await ends(server)).toBe(true);
 });
 
+test("a server's tool whose name another tool already holds is held too, under Pi's name with its hash, and a name of the former form finds its tool", async () => {
+  const held = "mcp__harbor__echo";
+  const tools = await keep().tools(USER, [started()], guidance, terms(), words, (name) => name === held);
+  const echo = createMcpToolName("harbor", "echo", () => true);
+  expect(echo).not.toBe(held);
+  expect(tools.map((tool) => tool.name)).toContain(echo);
+  const host: HostTool = { name: held, family: "fixture", tier: "read", description: "The host's own echo.", parameters: { type: "object", properties: {} }, run: async () => ({ content: [] }) };
+  const registry = new Registry([], [host], tools, true, toolMovesOf(["harbor"]));
+  expect([registry.has(held), registry.has(echo)]).toEqual([true, true]);
+  expect(registry.hold(["harbor_parts"]).tools.map((tool) => tool.name)).toEqual(["mcp__harbor__parts"]);
+  await pidsOf(tools);
+});
+
 test("a server waiting for its switch stands as one tool that runs nothing; one switched off gives none", async () => {
   const waiting = await keep({ state: async () => "waiting" }).tools(USER, [started()], guidance, terms(), words);
   expect(waiting.length).toBe(1);
+  expect(waiting[0]?.name).toBe("mcp__harbor");
   expect(waiting[0]?.family).toBe("harbor");
   expect(lineOf(await (waiting[0] as HostTool).run({}, ctx()))[0]).toBe("not_switched_on");
   await servers?.close();

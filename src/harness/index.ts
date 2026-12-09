@@ -204,7 +204,8 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   const registryOf = async (scope: Scope | UserScope) => {
     const guidance = loadGuidance(env.files, scope);
     const [settings, texts] = await Promise.all([readSettings(guidance, env, scope), ownTexts(guidance)]);
-    return { guidance, settings, registry: new Registry(listedTools(env, guidance, texts, settings, jobs), "chat" in scope ? await env.tools.all(scope) : [], await external.tools(guidance, settings, () => undefined)) };
+    const [ownTools, hostTools] = [listedTools(env, guidance, texts, settings, jobs), "chat" in scope ? await env.tools.all(scope) : []];
+    return { guidance, settings, registry: new Registry(ownTools, hostTools, await external.tools(guidance, settings, () => undefined, [...ownTools, ...hostTools].map((tool) => tool.name)), true, await guidance.moved()) };
   };
   // An agent's opening block as the one builder makes it for a run starting now, for the pages: its stack, for a lead (the agent given
   // the briefing) the reply contract in the form its connection's replies take, its tools as its definition words them, each family

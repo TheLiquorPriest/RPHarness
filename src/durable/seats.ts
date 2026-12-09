@@ -71,6 +71,8 @@ export interface SeatOwner {
 export interface HeldSeat {
   seat: Seat;
   release(): void;
+  /** Lets it go, as `release`, and settles once nothing of this harness holds its database open where the harness is closing (its last hold's release closes it then); else at once. */
+  letGo(): Promise<void>;
   /**
    * RPH stops with work on the seat that the next start takes up (a job's run, `durable.resumeJobs`):
    * the seat is closed now, whatever else holds it, which stops what runs on it where it stands and
@@ -126,6 +128,16 @@ export class Seats {
   readonly #open: (options: SeatOptions) => Promise<Seat>;
   /** Where what is at work or waits on each database is kept, for a read of what waits with the database closed; none: nowhere. */
   readonly records: RunRecords | undefined;
+
+  /** The harness is closing: a seat is closed at its last hold's release, never kept idle. */
+  #closing = false;
+  /** Who waits for a hold to be let go while the harness closes. */
+  readonly #released = new Set<() => void>();
+
+  #wake(): void {
+    for (const resolve of this.#released) resolve();
+    this.#released.clear();
+  }
 
   /** The pi-ai models of each user, which his seats' conversations find their models in (`SeatOptions.models`); none: each as its agent's loop holds it. */
   readonly #models: ((user: string) => Models) | undefined;
@@ -328,6 +340,12 @@ export class Seats {
         // Nothing works on it now, and nothing of it is kept: it is closed.
         if (held.holds === 0) void drop();
       },
+      letGo: async () => {
+        if (released) return;
+        released = true;
+        held.holds -= 1;
+        if (held.holds === 0) await drop();
+      },
       close: async () => {
         released = true;
         await drop();
@@ -409,21 +427,32 @@ export class Seats {
       throw error;
     }
     let released = false;
+    const release = (): void => {
+      if (released) return;
+      released = true;
+      held.holds -= 1;
+      if (held.holds > 0 || OPEN.get(file) !== held) return;
+      // While the harness closes, a seat nothing holds is closed at once: nothing of it stays open past the close, whenever its last hold began.
+      if (this.#closing) {
+        this.#drop(file, held);
+        this.#wake();
+        return;
+      }
+      // Nothing works on it now: the loops of the work that ended are let go, and the seat is closed once it has stayed idle.
+      seat.forget();
+      if (settings.idle === undefined) return;
+      held.timer = setTimeout(() => {
+        if (held.holds > 0 || OPEN.get(file) !== held) return;
+        this.#drop(file, held);
+      }, settings.idle);
+      held.timer.unref?.();
+    };
     return {
       seat,
-      release: () => {
-        if (released) return;
-        released = true;
-        held.holds -= 1;
-        if (held.holds > 0 || OPEN.get(file) !== held) return;
-        // Nothing works on it now: the loops of the work that ended are let go, and the seat is closed once it has stayed idle.
-        seat.forget();
-        if (settings.idle === undefined) return;
-        held.timer = setTimeout(() => {
-          if (held.holds > 0 || OPEN.get(file) !== held) return;
-          this.#drop(file, held);
-        }, settings.idle);
-        held.timer.unref?.();
+      release,
+      letGo: async () => {
+        release();
+        if (this.#closing) await CLOSING.get(file);
       },
       close: async () => {
         this.#drop(file, held);
@@ -538,14 +567,29 @@ export class Seats {
   }
 
   /** The harness is closing: every seat it opened or held that nothing holds now is closed, and waited for. */
+  /**
+   * Closes every seat over a database this harness opened, and waits until none is open: one still
+   * held is closed at its last hold's release, as is one a hold opens while the close goes on or after
+   * it (an owner's stop that opens a database to stop a run there), so nothing of the harness holds a
+   * database once this resolves. Asked again, it does the same for what was opened since.
+   */
   async close(): Promise<void> {
-    for (const file of this.#mine) {
-      const open = OPEN.get(file);
-      if (open !== undefined && open.holds === 0) this.#drop(file, open);
-    }
+    this.#closing = true;
     const memory = [...this.#memory].filter(([, open]) => open.holds === 0);
     for (const [key] of memory) this.#memory.delete(key);
-    await Promise.allSettled([...[...this.#mine].map((file) => CLOSING.get(file)), ...memory.map(([, open]) => open.seat.then((seat) => seat.close()))]);
+    const memoryClosed = Promise.allSettled(memory.map(([, open]) => open.seat.then((seat) => seat.close())));
+    for (;;) {
+      for (const file of this.#mine) {
+        const open = OPEN.get(file);
+        if (open !== undefined && open.holds === 0) this.#drop(file, open);
+      }
+      const held = [...this.#mine].some((file) => OPEN.has(file));
+      const released = held ? new Promise<void>((resolve) => this.#released.add(resolve)) : undefined;
+      await Promise.allSettled([...this.#mine].map((file) => CLOSING.get(file)));
+      if (released === undefined) break;
+      await released;
+    }
+    await memoryClosed;
     // What the seats told of their runs is kept before the close is done.
     await this.records?.settled();
     this.#files.clear();

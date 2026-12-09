@@ -25,7 +25,7 @@ export function approvalsApi(seats: Seats, port: DurablePort | undefined, closin
         if (delivered === "delivered") return { answered: true };
         return { answered: false, why: delivered === "duplicate" || delivered === "closed" ? "settled" : "unknown" };
       } finally {
-        held.release();
+        await held.letGo();
       }
     },
   };

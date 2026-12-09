@@ -270,7 +270,7 @@ export class StandingRecords implements SessionRecords {
       const conversation = await held.seat.find(conversationKey(key), held.seat.own);
       return conversation !== undefined && (await held.seat.stop(conversation, held.seat.own));
     } finally {
-      held.release();
+      await held.letGo();
     }
   }
 

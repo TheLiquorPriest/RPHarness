@@ -456,7 +456,7 @@ export class Talks {
         }
         return stopped;
       } finally {
-        held.release();
+        await held.letGo();
       }
     },
 

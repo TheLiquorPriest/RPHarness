@@ -271,7 +271,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     try {
       return await work(held.seat);
     } finally {
-      held.release();
+      await held.letGo();
     }
   };
   /** Whether the session's lead's run, which a restart cut, is parked as it stood, to be taken up whole: its database is opened to see. */
@@ -663,6 +663,8 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       leftStops.open = false;
       await leftStops.settled();
       await book.settled();
+      // And every database a stop or a read opened while the close went on is closed: nothing of the harness holds one once it is done.
+      await seats.close();
       await seats.records?.close();
     },
   };

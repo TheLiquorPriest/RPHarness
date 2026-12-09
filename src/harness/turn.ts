@@ -809,7 +809,7 @@ export class Turn {
           // Stopped there now, or already: the ordinary stop that reached the run before the close marked the turn left ended it.
           won = (await held.seat.stop(conversation, held.seat.own)) || !(await held.seat.live(held.seat.own)).includes(conversation);
         } finally {
-          held.release();
+          await held.letGo();
         }
       } catch (error) {
         this.#c.env.log.warn("The owner's stop of a turn RPH's close left could be neither kept in the host's store nor made in the session's database; the turn's run stays parked, and the next start offers it to be gone on with.", { session: this.scope.session, turn: this.scope.turn, error: errorWords(error) });

@@ -34,7 +34,8 @@ import { Seats } from "../durable/seats";
 import { approvalsApi } from "../durable/approvals";
 import { sessionDatabase } from "../durable/sessions";
 import { LiveHub } from "./live";
-import { connectionOf, definitionRun, runMeans, type RunsOnDeps, template } from "./means";
+import { connectionOf, definitionRun, lines as linesPart, runMeans, type RunsOnDeps, template } from "./means";
+import { HarnessClosed } from "./closed";
 import { leadOpening, openingOf, ownFolderOf } from "./opening";
 import { listedTools, ownTexts } from "./own";
 import { keptOpening, type Opening, Sessions } from "./sessions";
@@ -101,6 +102,14 @@ function sessionLine(scope: Scope): string {
 
 function sameSession(a: Scope, b: Scope): boolean {
   return a.user === b.user && a.chat === b.chat && a.session === b.session;
+}
+
+/** The user a call of the host's is for: its first argument, a user's name or a scope, or a turn's request that holds one. */
+function userOf(first: unknown): string {
+  if (typeof first === "string") return first;
+  const scope = first as { user?: unknown; scope?: { user?: unknown } } | null;
+  const user = scope?.user ?? scope?.scope?.user;
+  return typeof user === "string" ? user : "";
 }
 
 /** What the testing entry's `createTestHarness` takes beyond `CreateHarnessOptions`: nothing a host needs. */
@@ -273,8 +282,40 @@ function harnessOf(env: Environment, options: TestHarnessOptions): Harness {
   // A talk with an agent keeps its thread in a database of its own, so there is one only where the host gives each root session a place for one.
   const talks = env.durable !== undefined ? new Talks({ core: { env, ids, models: options.models ?? layer, pictures, connections: layer.api, hub, usage, book, jobs, external, fields, seats, standing, sharedWindows: windowsAt, ratios }, seats, starting: (user) => layer.turnStarting(user) }) : undefined;
   const turns = new Map<string, Turn>();
-  /** The harness's close has begun: nothing more is written for the owner's word (`ApprovalsApi.answer`). */
+  /** The harness's close has begun: nothing new starts, and nothing more is written for the owner's word (`ApprovalsApi.answer`). */
   let closing = false;
+  /** The error a closed harness answers with, in the words of the user's file (`.prompts/harness-closed.md`, `line` of it, filled with `fields`): its code and what it refused alone where that file says nothing or cannot be read. */
+  const closedError = async (entry: string, user: string, line: "entry" | "database", fields: Record<string, string>): Promise<HarnessClosed> => {
+    let words: string | undefined;
+    try {
+      words = linesPart(await loadGuidance(env.files, { user }).part("harness-closed"))?.line(line, fields);
+    } catch (error) {
+      env.log.warn("The words of a closed harness's refusal could not be read; it carries its code alone.", { entry, error: error instanceof Error ? error.message : String(error) });
+    }
+    return new HarnessClosed(entry, words?.trim() ?? "");
+  };
+  /**
+   * `api` as the host reaches it: once the close has begun, each member in `refused` (one that would
+   * start work, answering a promise) starts none and fails at once with `HarnessClosed`, `entry` its
+   * name under `at`; every other member is the api's own.
+   */
+  const shut = <T extends object>(api: T, at: string, refused: readonly (keyof T & string)[]): T => {
+    const made = new Map<PropertyKey, unknown>();
+    return new Proxy(api, {
+      get(target, key) {
+        const value: unknown = Reflect.get(target, key, target);
+        if (typeof value !== "function") return value;
+        let member = made.get(key);
+        if (member === undefined) {
+          const name = String(key);
+          const own = (...args: unknown[]): unknown => value.apply(target, args);
+          member = (refused as readonly string[]).includes(name) ? (...args: unknown[]) => (closing ? closedError(`${at}.${name}`, userOf(args[0]), "entry", { entry: `${at}.${name}` }).then((error) => Promise.reject(error)) : own(...args)) : own;
+          made.set(key, member);
+        }
+        return member;
+      },
+    });
+  };
   // The owner's hand on the chat's standing sessions and its shared windows: those of its turn at work, else those at its head.
   // The lists of what waits name the owner's holds as the hub holds them: his pause of a run, or of its session.
   seats.records?.holds(async (user, entry) => {
@@ -402,9 +443,16 @@ function harnessOf(env: Environment, options: TestHarnessOptions): Harness {
     external: { list: (scope) => external.list(scope), signIn: external.signIn.bind(external) },
     parts: partsApi(env),
     approvals: approvalsApi(seats, env.durable, () => closing),
-    ...(talks !== undefined ? { talk: (scope: RunScope, agent: string, message: string, sink: ReplySink, signal?: AbortSignal) => talks.talk(scope, agent, message, sink, signal), talks: talks.api } : {}),
+    // A talk asked once the close has begun starts nothing: its caller is told the application stopped, as a talk the close left is.
+    ...(talks !== undefined ? { talk: async (scope: RunScope, agent: string, message: string, sink: ReplySink, signal?: AbortSignal) => (closing ? sink.error({ code: "closed", agent }) : talks.talk(scope, agent, message, sink, signal)), talks: talks.api } : {}),
 
     async answer(req, sink, signal) {
+      // A turn asked once the close has begun starts nothing: its caller is told the application stopped, as a turn the close left is.
+      if (closing) {
+        const error = { code: "closed" as const };
+        sink.error(error);
+        return { status: "failed", released: false, error, usage: { calls: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, reply: "" };
+      }
       // A request that would go on with the turn's earlier run, while that turn is itself at work, does not: nothing of it runs.
       if (req.resume !== undefined && turns.has(turnKey(req.scope))) {
         const error = { code: "resume" as const, resume: { refused: "running" as const } };
@@ -546,10 +594,12 @@ function harnessOf(env: Environment, options: TestHarnessOptions): Harness {
       test: (scope, rule, turn) => testRule({ env, shell: machine, book, hub, models: options.models ?? layer, connections: layer.api, ids, seats }, scope, rule, turn),
     },
 
-    live: hub,
+    // A message to a standing session starts its work: none once the close has begun.
+    live: shut(hub, "live", ["tell"]),
     windows: { read: readWindow },
     usage,
-    jobs,
+    // A job's start, and each press that sets a job to work again, starts none once the close has begun.
+    jobs: shut(jobs, "jobs", ["start", "again", "carryOn", "resume", "answer", "tagCheck"]),
 
     definitions: {
       // Each with what it runs on and is held to at the scope in its general run, as the one order resolves them (`runMeans`): its files, the profile in force, its connection's effort setting; with where each comes from.

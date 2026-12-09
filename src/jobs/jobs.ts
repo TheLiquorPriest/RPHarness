@@ -133,6 +133,8 @@ export class Jobs implements JobsApi, JobsWork {
   readonly #writes = new Map<string, Promise<unknown>>();
   /** For each user this process has acted for: settles once the jobs a restart found him under way are kept as interrupted or queued again. */
   readonly #recovered = new Map<string, Promise<void>>();
+  /** The harness's close has begun: nothing a restart cut off is taken up. */
+  #closed = false;
   /** Every job this process made, running or ended: none is one a restart cut off, whatever a search of the store reads of it. */
   readonly #made = new Set<string>();
   /** The owner's switches over all of each user's jobs, as read from the store at his first call. */
@@ -609,6 +611,8 @@ export class Jobs implements JobsApi, JobsWork {
    * waited for its place is kept running again, for the next start to take up.
    */
   async close(): Promise<void> {
+    // Nothing a restart cut off is taken up from now: a list or a read answers from the store.
+    this.#closed = true;
     await Promise.allSettled([...this.#recovered.values()]);
     await Promise.all([...this.#live.values()].map((live) => this.#closing(live)));
     while (this.#pending.size > 0) await Promise.allSettled([...this.#pending]);
@@ -923,6 +927,7 @@ export class Jobs implements JobsApi, JobsWork {
   #recovery(user: string): Promise<void> {
     const known = this.#recovered.get(user);
     if (known !== undefined) return known;
+    if (this.#closed) return Promise.resolve();
     const finding = this.#recover(user).catch((error: unknown) => {
       this.#core.env.log.error("The jobs a restart cut off could not be found.", { user, error: errorWords(error) });
       if (this.#recovered.get(user) === finding) this.#recovered.delete(user);

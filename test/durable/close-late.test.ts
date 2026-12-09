@@ -1,0 +1,118 @@
+// What is asked of the harness once its close has begun (task 4.89): a turn, a talk, a message to a
+// standing session, a job's start and the take-up of a parked job start nothing, and each caller is
+// told the harness is closed, in the form it is told that today; once the close has resolved nothing
+// opens a database: a read is refused as closed (`HarnessClosed`), a stop answers that nothing is at
+// work. A stop asked during the close answers once its database is closed again, two at once alike. A
+// step that never lets go of its database holds the close only `durable.closeStepSeconds`: the
+// database is closed under it, and the log says so once. And whatever the close ends, every database
+// is free to another process once it has resolved. Every name and text is invented.
+import { expect, test } from "bun:test";
+import type { Environment, ReplyError, RunScope } from "../../src/contract";
+import { HarnessClosed } from "../../src/harness/closed";
+import { CHAT, request, type Stage, stage, USER, WatchedSink } from "../harness/support";
+
+const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: []\n---\nFixture keeper: you look after the lamp.\n";
+const WARDEN = "---\nname: warden\ndescription: Fixture warden.\nmodel: default\nstanding: true\ntools: []\n---\nFixture warden: you keep the gate.\n";
+const FILES = { ".agents/keeper.md": KEEPER, ".agents/warden.md": WARDEN };
+const THREAD: RunScope = { user: USER, chat: CHAT, session: "talk-1" };
+
+/** A model call nobody answers, and a promise settled once `n` were made. */
+function silent(n = 1): { answer: () => Promise<never>; all: Promise<void> } {
+  let made = 0;
+  const all = Promise.withResolvers<void>();
+  return {
+    answer: () => {
+      if ((made += 1) === n) all.resolve();
+      return new Promise<never>(() => undefined);
+    },
+    all: all.promise,
+  };
+}
+
+/** The session databases under the stage that another process cannot open and lock at once. */
+export function lockedToAnother(dir: string): string[] {
+  const files = [...new Bun.Glob("**/rph.sqlite").scanSync({ cwd: dir, absolute: true })];
+  if (files.length === 0) return [];
+  const check = `import { Database } from "bun:sqlite"; const out = []; for (const file of process.argv.slice(1)) { try { const db = new Database(file); try { db.run("PRAGMA busy_timeout = 0"); db.run("BEGIN EXCLUSIVE"); db.run("ROLLBACK"); } finally { db.close(); } } catch { out.push(file); } } console.log(JSON.stringify(out));`;
+  const run = Bun.spawnSync([process.execPath, "-e", check, ...files], { env: process.env });
+  return (JSON.parse(run.stdout.toString().trim() || "[]") as string[]).map((file) => file.slice(dir.length + 1));
+}
+
+/** A stage with a talk at work in a model call nobody answers, so its close has a database to close. */
+async function atWork(options: { config?: string; around?: (env: Environment) => Environment } = {}): Promise<Stage> {
+  const model = silent();
+  const s = await stage({ durable: true, files: FILES, answers: Array(8).fill(model.answer), ...options });
+  void s.harness.talk!({ ...THREAD, session: "talk-0" }, "keeper", "Fixture: is the lamp lit?", new WatchedSink());
+  await model.all;
+  return s;
+}
+
+for (const delay of [0, 10, 30]) {
+  test(`work asked ${delay} ms into the close starts nothing, and each caller is told the harness is closed: a turn and a talk as the close tells one it left, a message to a session and a job's start refused as closed; the close ends, and every database is free`, async () => {
+    const s = await atWork();
+    try {
+      const closing = s.harness.close();
+      if (delay > 0) await Bun.sleep(delay);
+      const turnSink = new WatchedSink();
+      const turn = await s.harness.answer({ ...request("t7", { lead: "keeper" }), scope: { ...request("t7").scope, session: "s7" } }, turnSink, new AbortController().signal);
+      expect(turn).toMatchObject({ status: "failed", released: false, error: { code: "closed" } });
+      expect(turnSink.errors.map((error: ReplyError) => error.code)).toEqual(["closed"]);
+      const talkSink = new WatchedSink();
+      await s.harness.talk!({ ...THREAD, session: "talk-7" }, "keeper", "Fixture: and now?", talkSink);
+      expect(talkSink.errors.map((error: ReplyError) => error.code)).toEqual(["closed"]);
+      const told = await s.harness.live.tell(USER, CHAT, "@warden", "Fixture words: is the gate shut?").then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      expect(told).toBeInstanceOf(HarnessClosed);
+      expect(told).toMatchObject({ code: "harness_closed", entry: "live.tell" });
+      const started = await s.harness.jobs.start({ user: USER, chat: CHAT, session: "s8" }, { agent: "keeper", brief: "Fixture: count the lamps." }).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      expect(started).toMatchObject({ code: "harness_closed", entry: "jobs.start" });
+      await closing;
+      expect(lockedToAnother(s.dir)).toEqual([]);
+      // Nothing of the work refused was begun: no session of it has a database.
+      expect([...new Bun.Glob("**/sessions/{s7,s8,talk-7,st-warden}/rph.sqlite").scanSync({ cwd: s.dir })]).toEqual([]);
+    } finally {
+      await s.close();
+    }
+  }, 30_000);
+}
+
+test("a parked job is not taken up by a list asked once the close has begun: the list answers as the store keeps it, no database is opened, and the next start takes the job up whole", async () => {
+  let hang = true;
+  let runs = 0;
+  const route = (r: { messages: { role: string }[] }) => {
+    if (r.messages.some((message) => message.role === "toolResult")) return hang ? new Promise<never>(() => undefined) : { pieces: [{ text: "Fixture: the lamp is lit." }] };
+    return { pieces: [{ call: "lamp_check", args: {}, id: "l-1" }] };
+  };
+  const keeper = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [lamp_check]\n---\nFixture keeper: you look after the lamp.\n";
+  const s = await stage({ durable: true, files: { ".agents/keeper.md": keeper }, tools: { lamp_check: { tier: "read", description: "Fixture: checks the lamp.", run: async () => ((runs += 1), { content: [{ type: "text", text: `Fixture: checked, run ${runs}.` }] }) } }, answers: Array(12).fill(route) });
+  try {
+    await s.harness.jobs.start({ user: USER, chat: CHAT, session: "s1" }, { agent: "keeper", brief: "Fixture: check the lamp." });
+    while (s.model.requests.length < 2) await Bun.sleep(5);
+    // The close parks the job in its database; the harness made again over the folder closes before anything took it up.
+    const after = await s.restart(true);
+    const closing = after.close();
+    const listed = await after.jobs.list({ user: USER });
+    await closing;
+    expect(listed.jobs.map((job) => job.state)).toEqual(["running"]);
+    expect(lockedToAnother(s.dir)).toEqual([]);
+    expect(runs).toBe(1);
+    // The next start takes it up whole: the call it had made is not made again.
+    hang = false;
+    const next = await s.restart(true);
+    let state = "running";
+    while (state === "running" || state === "queued") {
+      await s.clock.idle();
+      state = (await next.jobs.list({ user: USER })).jobs[0]?.state ?? "none";
+      await Bun.sleep(1);
+    }
+    expect(state).toBe("done");
+    expect(runs).toBe(1);
+  } finally {
+    await s.close();
+  }
+}, 30_000);

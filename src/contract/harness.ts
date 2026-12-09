@@ -1464,6 +1464,14 @@ export interface Harness {
    * question), nothing told; the next start takes it up (`JobsApi`). Any other running job is kept as
    * interrupted (§13.5), stopped by `stopping`. A job that only waited is kept queued, and queued again
    * at the next start.
+   *
+   * From the moment `close` is called nothing new starts. A turn asked (`answer`) and a talk asked
+   * (`talk`) start nothing and are told `closed`, as one the close left is. `live.tell`, and
+   * `jobs.start`, `again`, `carryOn`, `resume`, `answer` and `tagCheck`, start nothing and fail at once
+   * with `HarnessClosed` (from `rp-harness/helpers`; `code` `harness_closed`, `entry` the member's
+   * name as written here: `live.tell`, `jobs.start`). A read of the jobs takes up nothing a restart
+   * left: it answers as the host's store keeps them. His word to a question is refused as `closed`
+   * (`ApprovalDelivery`).
    */
   close(): Promise<void>;
 }

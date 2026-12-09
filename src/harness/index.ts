@@ -110,6 +110,17 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   const seats = new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable);
   seats.roots = (user, chat) => earlierRoots(env.store, user, chat);
   seats.now = () => env.clock.now();
+  seats.ancestors = async ({ user, chat, session }) => {
+    const out: string[] = [];
+    const source = env.chat.source;
+    if (source === undefined) return out;
+    for (let at = chat; ; ) {
+      const from = await source.call(env.chat, { user, chat: at, session });
+      if (from === undefined || from.chat === chat || out.includes(from.chat)) return out;
+      out.push(from.chat);
+      at = from.chat;
+    }
+  };
   // A session of a chat is listed for its chat; a job's of no chat (C-23) is on no chat's list.
   const book = new SessionBook({
     files: env.files,

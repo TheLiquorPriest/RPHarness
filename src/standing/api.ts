@@ -148,8 +148,8 @@ export interface SessionRecords {
   /** The root session's id a key is kept under (`st-character-c-12`). */
   sessionOf(key: SessionKey): string;
   exists(scope: Scope, key: SessionKey): Promise<boolean>;
-  /** Opens a key's record, its database made at the first; where the chat has none and an ancestor chat (`ancestors`, nearest first) has one, that one is copied first. */
-  open(scope: Scope, key: SessionKey, ancestors: () => Promise<string[]>): Promise<SessionRecord>;
+  /** Opens a key's record, its index made at the first (its chat's database too, which a branched chat begins as a copy of its nearest ancestor's). */
+  open(scope: Scope, key: SessionKey): Promise<SessionRecord>;
 }
 
 /** Opens a stretch's own window, restored from what its start kept. */

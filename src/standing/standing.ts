@@ -1426,7 +1426,7 @@ export class Standing implements StandingApi {
     if (held !== undefined) return read(await held.record);
     const records = this.#d.records!;
     const scope: Scope = { user: state.user, chat: state.chat, session: records.sessionOf(key) };
-    const record = await records.open(scope, key, () => this.#ancestors(scope));
+    const record = await records.open(scope, key);
     try {
       return await read(record);
     } finally {
@@ -1578,7 +1578,7 @@ export class Standing implements StandingApi {
     const sessionId = records.sessionOf(key);
     const scope: Scope = { user: chat.user, chat: chat.chat, session: sessionId };
     const record = (async () => {
-      const opened = await records.open(scope, key, () => this.#ancestors(scope));
+      const opened = await records.open(scope, key);
       await opened.settle();
       return opened;
     })();
@@ -1594,19 +1594,6 @@ export class Standing implements StandingApi {
     this.#hold(record);
     if (!met) this.#hold(this.#remember(chat, key, definition, plays?.id));
     return session;
-  }
-
-  /** The chats this one was branched from, nearest first. */
-  async #ancestors(scope: Scope): Promise<string[]> {
-    const out: string[] = [];
-    const source = this.#d.chat.source;
-    if (source === undefined) return out;
-    for (let at = scope.chat; ; ) {
-      const from = await source.call(this.#d.chat, { ...scope, chat: at });
-      if (from === undefined || from.chat === scope.chat || out.includes(from.chat)) return out;
-      out.push(from.chat);
-      at = from.chat;
-    }
   }
 
   /** Keeps the chat's standing keys, so its sessions are listed whether or not this process opened them. */

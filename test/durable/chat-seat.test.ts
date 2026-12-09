@@ -3,13 +3,19 @@
 // scenes' sessions, its standing sessions and its talks with all beneath them, and no root session of
 // the chat has one of its own; while another process holds the chat's database, a turn in any session
 // of the chat is refused at once with seat_held, played nowhere; and two talk threads of the chat with
-// the same agent keep two conversations. The other process is this file run again. Every text is
-// invented.
+// the same agent keep two conversations; a branched chat's database, the first time any work of it
+// opens it, begins as a copy of its nearest ancestor's, unless the chat has earlier databases of its
+// own to carry. The other process is this file run again. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { DurablePort, Log } from "../../src/contract";
 import { Seat } from "../../src/durable/seat";
+import { Seats, type SeatSettings } from "../../src/durable/seats";
 import { CHARACTER, CHAT, request, type Stage, stage, textOf, USER, WatchedSink } from "../harness/support";
 
 const OPTIONS = { restartLimit: 5, progressMs: 100, persistWithinMs: 1000, report: () => undefined };
@@ -108,5 +114,30 @@ if (process.env.CHAT_SEAT_CHILD !== undefined) {
     expect(sent(2)).not.toContain("Fixture: the boat came at noon.");
     expect(sent(3)).toContain("Fixture: the boat came at noon.");
     expect(sent(3)).not.toContain("Fixture: the lamp was lit at dusk.");
+  });
+
+  test("a branched chat's database, the first time any work of it opens it, begins as a copy of its nearest ancestor's, unless the chat has earlier databases of its own to carry", async () => {
+    const dir = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "rph-branch-"));
+    const settings: SeatSettings = { progressMs: 100, persistWithinMs: 1000, resumeJobs: true, synchronous: "normal" };
+    const quiet: Log = { debug: () => undefined, info: () => undefined, warn: () => undefined, error: () => undefined };
+    const port: DurablePort = { file: async (owner) => join(dir, "chat" in owner ? owner.chat : `_${owner.session}`, "rph.sqlite"), earlier: async (owner) => join(dir, owner.chat ?? "_", "sessions", owner.session, "rph.sqlite") };
+    const seats = new Seats(port, quiet, settings);
+    seats.roots = async (_user, chat) => (chat === "c-own" ? ["s-old"] : []);
+    seats.ancestors = async ({ chat }) => (chat === "c-1" ? [] : ["c-1"]);
+    try {
+      const source = await seats.hold({ user: USER, chat: "c-1", session: "s1" }, settings);
+      await (await source.seat.harness.conversation(await source.seat.conversation("session:s1", BACKGROUND_CONTEXT), BACKGROUND_CONTEXT))!.submit({ type: "write", entry: { kind: "rph.session", data: { lines: "Fixture: before the branch.\n" } } }, BACKGROUND_CONTEXT);
+      source.release();
+      // A turn of the branch, its first work, opens its database: the source's, as it stood.
+      const branch = await seats.hold({ user: USER, chat: "c-2", session: "s2" }, settings);
+      expect(await branch.seat.find("session:s1", BACKGROUND_CONTEXT)).toBeDefined();
+      branch.release();
+      const own = await seats.hold({ user: USER, chat: "c-own", session: "s3" }, settings);
+      expect(await own.seat.find("session:s1", BACKGROUND_CONTEXT)).toBeUndefined();
+      own.release();
+    } finally {
+      await seats.close();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 }

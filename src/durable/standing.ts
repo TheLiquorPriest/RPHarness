@@ -42,8 +42,6 @@
 // callers has a stop that should cut one short; a stretch's work is stopped by its runner, not here.
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, rename, rm } from "node:fs/promises";
-import { dirname } from "node:path";
 import { defineDocFamily, type Conversation, type ConversationId, type EntryRecord, type JsonObject } from "@earendil-works/pi-durable";
 import type { Clock, DurablePort, JsonValue, Log, Scope, SeatUnkept } from "../contract";
 import { carriedRecords, SeatCarryPending } from "./carry";
@@ -212,9 +210,6 @@ function stateOf(seat: Seat): SeatState {
   return state;
 }
 
-/** The copies of an ancestor chat's database under way, by the file they make: a second open waits for the first. */
-const COPYING = new Map<string, Promise<void>>();
-
 /** The records of a process's standing sessions, each on its chat's seat, held through the harness's seats and the host's port; every time they stamp is the host's `clock`'s. */
 export class StandingRecords implements SessionRecords {
   readonly #seats: Seats;
@@ -247,7 +242,7 @@ export class StandingRecords implements SessionRecords {
     }
   }
 
-  async open(scope: Scope, key: SessionKey, ancestors: () => Promise<string[]>): Promise<SessionRecord> {
+  async open(scope: Scope, key: SessionKey): Promise<SessionRecord> {
     const owner = this.#owner(scope.user, scope.chat, key);
     const file = await placeOf(this.#port, owner);
     // A host that reads alone carries nothing: where the chat has no database yet and an earlier build kept this session in one of its own, it is said so, never read as empty.
@@ -255,43 +250,10 @@ export class StandingRecords implements SessionRecords {
       const pending = await this.#seats.pendingCarry(owner, this.#settings());
       if (pending !== undefined) throw new SeatCarryPending(pending.path!);
     }
-    for (;;) {
-      const copying = COPYING.get(file);
-      if (copying === undefined) break;
-      await copying;
-    }
-    if (!existsSync(file) && this.#port.readOnly !== true) {
-      const copy = this.#copy(scope.user, scope.chat, key, file, ancestors);
-      COPYING.set(file, copy);
-      try {
-        await copy;
-      } finally {
-        if (COPYING.get(file) === copy) COPYING.delete(file);
-      }
-    }
     const record = new StandingRecord(key, owner, this.#seats, this.#settings, this.#log, this.#clock);
     // Its index made in its chat's database where there is none (the database too), and a stretch an earlier process left at work settled.
     await record.ready(this.#port.readOnly !== true);
     return record;
-  }
-
-  /**
-   * The nearest ancestor chat's database, copied whole where the chat has none: written beside the
-   * file and moved into its place once whole, so a kill in the middle of it leaves no database the
-   * next open would take for one.
-   */
-  async #copy(user: string, branched: string, key: SessionKey, file: string, ancestors: () => Promise<string[]>): Promise<void> {
-    for (const chat of await ancestors()) {
-      if (!existsSync(await placeOf(this.#port, this.#owner(user, chat, key)))) continue;
-      const making = `${file}.copying`;
-      await mkdir(dirname(file), { recursive: true });
-      await rm(making, { force: true });
-      const copied = await this.#seats.copy({ user, chat }, making);
-      if (!copied.copied) continue;
-      await rename(making, file);
-      this.#log.info("A chat's database was copied from the chat it was branched from.", { user, chat: branched, from: chat });
-      return;
-    }
   }
 
   #owner(user: string, chat: string, key: SessionKey): SeatOwner {

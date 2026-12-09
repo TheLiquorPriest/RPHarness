@@ -19,7 +19,7 @@
 // database through its seat where one is open, and by opening the file for the copy alone where none
 // is, a seat asked for meanwhile waiting for that copy as for a close; an earlier build's database
 // of a root session is copied by its earlier place alone, never opened by a seat.
-import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { CompactView, DurablePort, EarlierStore, ForgetView, Log, SeatUnkept, StoreCopy } from "../contract";
 import { compactChat, finishForgets, forgetSession } from "./forget";
@@ -134,6 +134,12 @@ export class Seats {
    * carried.
    */
   roots: ((user: string, chat: string) => Promise<string[]>) | undefined;
+  /**
+   * The chats `chat` was branched from, nearest first, as the host's chat says (`ChatPort.source`):
+   * a chat's database first opened, where it has no earlier build's of its own, begins as a copy of
+   * the nearest of them that has one. None: no chat is a branch.
+   */
+  ancestors: ((owner: SeatOwner & { chat: string }) => Promise<string[]>) | undefined;
   /** The host's clock, in milliseconds: what a carry stamps. */
   now: () => number = () => Date.now();
 
@@ -147,6 +153,7 @@ export class Seats {
     this.latest = settings;
     this.#open = open;
     this.roots = undefined;
+    this.ancestors = undefined;
   }
 
   /** Whether the host keeps each chat's database (its `durable` port): what needs a kept store (a session's lines in its database, standing sessions, talks, a copy, a run gone on with whole) asks this, and each run its own seat's `kept`. */
@@ -402,7 +409,9 @@ export class Seats {
     if (open === undefined) {
       const opening: Open = { seat: Promise.resolve(undefined as never), holds: 0, timer: undefined, chat: owner.chat !== undefined };
       const roots = owner.chat !== undefined && !readOnly ? this.roots : undefined;
-      opening.seat = this.#open({
+      // A branched chat's database, the first time it is opened, begins as a copy of its nearest ancestor's, where it has no earlier build's of its own to carry.
+      const begun = owner.chat !== undefined && !readOnly && !isFile(file) ? this.#branch(port, file, { ...owner, chat: owner.chat }) : Promise.resolve();
+      opening.seat = begun.then(() => this.#open({
         file,
         ...(owner.chat !== undefined ? { chat: owner.chat } : {}),
         restartLimit: settings.restartLimit ?? Number.POSITIVE_INFINITY,
@@ -426,7 +435,7 @@ export class Seats {
           // Its storage failed: pi durable closed it. It is let go now, so the next hold opens the database again.
           if (report.kind === "storage_failed") this.#drop(file, opening);
         },
-      }).then(async (seat) => {
+      })).then(async (seat) => {
         // Before anything runs on it, every earlier root of the chat not carried yet is carried; one that cannot be stays a record of why, and the chat plays on.
         const chat = owner.chat;
         if (chat === undefined || readOnly) return seat;
@@ -484,6 +493,27 @@ export class Seats {
         await CLOSING.get(file);
       },
     };
+  }
+
+  /**
+   * Makes `file`, the chat's database where it has none, a copy of its nearest ancestor chat's,
+   * between two of that one's commits, where the chat has no earlier build's databases of its own:
+   * written beside it and moved into its place once whole, so a kill in the middle leaves none the
+   * next open would take for one.
+   */
+  async #branch(port: DurablePort, file: string, owner: SeatOwner & { chat: string }): Promise<void> {
+    const { user, chat } = owner;
+    if (this.ancestors === undefined || ((await this.roots?.(user, chat)) ?? []).length > 0) return;
+    for (const from of await this.ancestors(owner)) {
+      if (!isFile(await placeOf(port, { user, chat: from, session: "" }))) continue;
+      const making = `${file}.copying`;
+      rmSync(making, { force: true });
+      const copied = await this.copy({ user, chat: from }, making);
+      if (!copied.copied) continue;
+      renameSync(making, file);
+      this.#log.info("A chat's database was copied from the chat it was branched from.", { user, chat, from });
+      return;
+    }
   }
 
   /** Closes the seat of the root session's chat where it is open and nothing holds it (a look that opened it is done): the next hold opens the database again. Resolves once it is closed. */

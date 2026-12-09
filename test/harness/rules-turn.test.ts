@@ -47,6 +47,8 @@ test("TURN.md switched off between two calls of the lead: history-leaving does n
   // Switched off while the lead's second call is answered: the run's end reads the files as they stand.
   let s: Stage | undefined;
   s = open = await stage({
+    // Read at each moment, as with no watch: a watch tells of a change made just before a moment one moment later (`test/harness/watches.test.ts`).
+    config: "files:\n  watch: false\n",
     files,
     answers: [
       READ,

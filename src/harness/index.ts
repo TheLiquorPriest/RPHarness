@@ -22,6 +22,7 @@ import { charsTokens, tokensOf } from "../model/tokens";
 import { keptPrompt, promptMapApi, promptSlice, type TurnPrompt } from "../prompt";
 import { Jobs } from "../jobs";
 import { machineEnv } from "../hosts/disk";
+import { Watches } from "./watches";
 import { External } from "../external";
 import { closingOf, type SessionChange, sessionsApi, viewOf } from "../sessions/api";
 import { SessionListing } from "../sessions/listing";
@@ -225,11 +226,13 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     holds: hub.holds,
     ended: (user, session) => (options.models ?? layer).ended?.(user, session),
   });
-  const jobs = new Jobs({ env, ids, models: options.models ?? layer, pictures, connections: layer.api, hub, usage, book, external, fields, seats, standing, sharedWindows: windowsAt, ratios });
-  const jobCore: JobCore = { env, ids, models: options.models ?? layer, pictures, connections: layer.api, hub, usage, book, external, fields, seats, standing, sharedWindows: windowsAt, jobs, ratios };
-  const core: TurnCore = { env, ids, models: options.models ?? layer, pictures, connections: layer.api, hub, usage, sessions: new Sessions(), book, jobs, external, fields, seats, standing, windows: inProcess, ratios };
+  // The watches on the files guidance is loaded from, where the host gives a watch: what an agent's work reads of them before each request is read again only where a file changed.
+  const watches = new Watches(env.files, env.log);
+  const jobs = new Jobs({ env, ids, models: options.models ?? layer, pictures, connections: layer.api, hub, usage, book, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios });
+  const jobCore: JobCore = { env, ids, models: options.models ?? layer, pictures, connections: layer.api, hub, usage, book, external, fields, seats, watches, standing, sharedWindows: windowsAt, jobs, ratios };
+  const core: TurnCore = { env, ids, models: options.models ?? layer, pictures, connections: layer.api, hub, usage, sessions: new Sessions(), book, jobs, external, fields, seats, watches, standing, windows: inProcess, ratios };
   // A talk with an agent keeps its thread in a database of its own, so there is one only where the host gives each root session a place for one.
-  const talks = env.durable !== undefined ? new Talks({ core: { env, ids, models: options.models ?? layer, pictures, connections: layer.api, hub, usage, book, jobs, external, fields, seats, standing, sharedWindows: windowsAt, ratios }, seats, starting: (user) => layer.turnStarting(user) }) : undefined;
+  const talks = env.durable !== undefined ? new Talks({ core: { env, ids, models: options.models ?? layer, pictures, connections: layer.api, hub, usage, book, jobs, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios }, seats, starting: (user) => layer.turnStarting(user) }) : undefined;
   const turns = new Map<string, Turn>();
   // The owner's hand on the chat's standing sessions and its shared windows: those of its turn at work, else those at its head.
   hub.connect({
@@ -580,6 +583,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       // What the turns and jobs rendered is still on its way to the store: a closed harness writes nothing more.
       await fields.settled();
       await external.close();
+      await watches.close();
       await usage.settled();
       await book.settled();
       // Every root session's database, once its work has ended and what the turns wrote of it is kept.

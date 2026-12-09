@@ -52,6 +52,7 @@ import { answer, type Held, type HeldTool, type Words } from "../tools";
 import { worded } from "../tools/registry";
 import { keptReaches } from "../tools/files";
 import { reachableName, TOOL_USE } from "../tools/search";
+import type { Watches } from "../harness/watches";
 import { changedText, guidanceChange, guidanceChangedLine, type OpeningBlock, type OpeningMark, openingOf, ownFolderOf, pinsOf } from "../harness/opening";
 import { lines, type RunMeans } from "../harness/means";
 import { attach, type Given, type GivenBlock, type Hands, joined, headed, type KindSlice, marksOff, thingOf, type Wanted } from "./attachments";
@@ -116,6 +117,8 @@ export interface Batches {
 /** What the turn gives its team. What the turn decides after making the team is asked for when it is needed. */
 export interface TeamDeps {
   env: Pick<Environment, "files" | "chat" | "lore" | "events" | "log">;
+  /** The watches on the files guidance is loaded from: an agent's check before each request of what of its opening block no longer stands reads again only where they say a file changed. None: it reads every time. */
+  watches?: Watches;
   /** The turn's trace. Every agent of the turn writes through it, so each is counted and shown under its own name; its scope is where they work. */
   trace: RunTrace;
   /** The turn's guidance: definitions, stacks, parts. */
@@ -1226,11 +1229,11 @@ export class Team implements TeamWork {
       ...(d.atRunEnd !== undefined ? { atRunEnd: () => d.atRunEnd?.(ref, origin.parent) ?? Promise.resolve(undefined) } : {}),
       // A run that goes on past an edit (a job's agent; one continued) is told what of its block no
       // longer stands, against its block made again from the files as they stand (R-128).
-      changed: async () => {
+      changed: this.#kept(async () => {
         const now = loadGuidance(d.env.files, d.trace.scope);
         const [current, forRun, notices] = await Promise.all([now.definition(definition.name), now.definition(definition.name, run), now.as(definition.name).part("notices")]);
         return changedText(block, await openingOf({ guidance: now, agent: definition.name, definition: current, tools, isTool: (name) => d.hold([name]).tools.length > 0, skills: forRun?.skills, fields, ...(ownFolder !== undefined ? { own: ownFolder } : {}) }), notices);
-      },
+      }),
       operation: origin.operation,
       ...(origin.purpose !== undefined ? { purpose: origin.purpose } : {}),
       reader: (ctx, question, read) => this.reader(question, read, ctx),
@@ -1690,6 +1693,13 @@ export class Team implements TeamWork {
     const left = wanted.left.map((ref) => words("preview_left", { ref }));
     const text = [head, ...rows, ...left].filter((line): line is string => line !== undefined && line !== "").join("\n");
     return said(text, { details: { preview: true, agent: definition.name, ...(call.for !== undefined ? { for: call.for } : {}), items, ...(wanted.left.length > 0 ? { left: wanted.left } : {}) } });
+  }
+
+  /** A read of the run's guidance kept by the watches (`Watches.fresh`): read again only where they say a file changed; read every time where there are none, or no chat. */
+  #kept(read: () => Promise<string>): () => Promise<string> {
+    const scope = this.#d.trace.scope;
+    const watches = this.#d.watches;
+    return watches !== undefined && scope.chat !== undefined ? watches.fresh({ user: scope.user, chat: scope.chat, session: scope.session }, read) : read;
   }
 
   /**

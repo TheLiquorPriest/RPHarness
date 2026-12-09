@@ -15,6 +15,7 @@
 // Blocks 2 to 4 are placed when the lead's definition is given them (`prompt:*`, `session:carry`,
 // `briefing`). Anything else it is given by name is found as a sub-agent's is, and placed after the
 // briefing, laid out by the given part.
+import type { Watches } from "./watches";
 import { type Context, withAbortSignal } from "@earendil-works/chord/context";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Api, AssistantMessage, Model, ThinkingContent } from "@earendil-works/pi-ai";
@@ -272,6 +273,8 @@ export interface TurnCore {
   fields: PartFields;
   /** The root sessions' seats (build 2): the turn's agents run on its session's, kept where the host gives it a place, else in memory. */
   seats: Seats;
+  /** The watches on the files guidance is loaded from: what is read before each request is read again only where they say a file changed. None: it is read every time. */
+  watches?: Watches;
   /** The chat's standing sessions: the turn's run is the cause of the stretches its words wake, and its lead is the session `<its definition>` while it works. */
   standing: Standing;
   /** The process's shared windows, which every run of the harness reaches its windows through. None: the turn's have their own. */
@@ -931,8 +934,10 @@ export class Turn {
     this.#facts = facts;
     // The rules go on from what they remembered where this run starts in the session file, or at the turn it follows in the scene before, so a swipe starts where the attempt it replaces did, and a continue where its turn left off.
     const memory = await memoryAt(session, env, scope, file.log, from, req.parent);
+    const watches = this.#c.watches;
     const rules = await guidance.ruleRun({
       facts,
+      ...(watches !== undefined ? { fresh: (read) => watches.fresh(scope, read) } : {}),
       ...(settings.ruleWindow !== undefined ? { window: settings.ruleWindow } : {}),
       patternTime: settings.patternTime,
       // A rule's glob of tools matches a tool by a name it bore before that no tool of the run bears now, as the registry knows them.
@@ -981,6 +986,7 @@ export class Turn {
     const shared = { ...this.#teamShared, places: new PlaceLine(settings.subAgents.agentsAtOnce) };
     const teamDeps: TeamDeps = {
       env: this.#env,
+      ...(this.#c.watches !== undefined ? { watches: this.#c.watches } : {}),
       // A dropped agent's pictures do not go with the reply; their files stay.
       dropped: (agent) => this.#unsend(agent.id),
       trace: this.#trace,

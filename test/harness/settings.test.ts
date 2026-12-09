@@ -258,17 +258,21 @@ async function holdsEveryEntry(groups: readonly Group[]): Promise<void> {
   }
 }
 
-/** Every entry's default is a value it takes; one that is none is `~`, which it takes, and says what none means. */
+/** Every entry's default is a value it takes; one that is none is `~`, which it takes, and says what none means. One of no value of its own that takes no none (a truth value of an agent's files) is unset where no level sets it, and says what that means. */
 function holdsDefaults(groups: readonly Group[]): void {
   for (const def of listOf(groups)) {
+    if (def.default === null && def.orNone !== true) {
+      expect({ key: def.key, unset: typeof def.unset === "string" && def.unset.trim() !== "" }).toEqual({ key: def.key, unset: true });
+      continue;
+    }
     expect({ key: def.key, check: checkSettingValue(def, def.default) }).toEqual({ key: def.key, check: { ok: true, value: def.default } });
     if (def.default === null) expect({ key: def.key, none: typeof def.none === "string" && def.none.trim() !== "" }).toEqual({ key: def.key, none: true });
   }
 }
 
-/** For every entry whose default is none: a chat's `~` lifts the global value for that chat alone, where the chat's file is read, and the global value holds for other chats. */
+/** For every entry whose default is none and which takes `~`: a chat's `~` lifts the global value for that chat alone, where the chat's file is read, and the global value holds for other chats. */
 async function holdsNoneLifted(groups: readonly Group[]): Promise<void> {
-  for (const def of entriesOf(groups).filter((entry) => entry.default === null)) {
+  for (const def of entriesOf(groups).filter((entry) => entry.default === null && entry.orNone === true)) {
     const key = def.key.replace("<connection>", CONNECTION);
     const [, global] = takenValues(def);
     const held = readsAt(def, "global") ? global : null;

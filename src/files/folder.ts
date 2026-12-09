@@ -115,7 +115,7 @@ const KEYS: Readonly<Record<FolderFileKind, Readonly<Record<string, Takes>>>> = 
     tier: { type: "name", rule: NAME },
     lane: { type: "name", rule: NAME },
     standing: { type: "truth" },
-    hearsAtWork: { type: "truth" },
+    hearsAtWork: setting("hearsAtWork"),
     writer: { type: "name", names: "definition" },
     enabled: { type: "truth" },
   },
@@ -144,11 +144,11 @@ const KEYS: Readonly<Record<FolderFileKind, Readonly<Record<string, Takes>>>> = 
     sizes: {
       type: "keys",
       keys: {
-        thinkingCrosses: { type: "truth" },
-        tellTokens: { type: "count", least: 0, none: true },
-        tellAtSceneEnd: { type: "truth" },
-        compactAtCloseTokens: { type: "count", least: 0, none: true },
-        compactAtWorkTokens: { type: "count", least: 0, none: true },
+        thinkingCrosses: setting("sizes.thinkingCrosses"),
+        tellTokens: setting("sizes.tellTokens"),
+        tellAtSceneEnd: setting("sizes.tellAtSceneEnd"),
+        compactAtCloseTokens: setting("sizes.compactAtCloseTokens"),
+        compactAtWorkTokens: setting("sizes.compactAtWorkTokens"),
       },
     },
   },
@@ -533,6 +533,7 @@ export function readFolderFile(file: FileText, kind: FolderFileKind, ctx: Folder
         if (t.type === "whole") return say(full, WORDS.whole(path, t.least, takes.def.orNone === true, given as JsonValue));
         if (t.type === "number") return say(full, WORDS.number(path, boundOf(t.least, t.most), given as JsonValue));
         if (t.type === "oneOf") return say(full, WORDS.state(path, t.values, given as JsonValue));
+        if (t.type === "yesNo") return say(full, WORDS.truth(path, given as JsonValue));
         return say(full, WORDS.name(path, given as JsonValue));
       }
       case "count":

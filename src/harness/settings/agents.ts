@@ -37,12 +37,18 @@ export const EFFORTS: Record<Effort, true> = { off: true, minimal: true, low: tr
 const OWN = `agents.${DEFINITION}` as const;
 const LIMIT = `${OWN}.limits` as const;
 const JOBS = `${OWN}.jobs` as const;
+const SIZES = `${OWN}.sizes` as const;
 const NO_LIMIT = "no limit";
 const AS_ITS_DEFINITION = "as its definition says";
 
 /** Where a key of this group now lives: in the agent's `config.yml`, at `key` (`4.01-definitions.md`, section 8.1). */
 function inConfig<const K extends string>(key: K) {
   return { file: "config.yml", key } as const;
+}
+
+/** Where a size of this group now lives: in the agent's `context.yml`, at `key`. */
+function inContext<const K extends string>(key: K) {
+  return { file: "context.yml", key } as const;
 }
 
 export const AGENTS = worded(
@@ -74,6 +80,13 @@ export const AGENTS = worded(
     toolsAtOnce: { key: `${LIMIT}.toolsAtOnce`, takes: { type: "whole", least: 1 }, default: null, orNone: true, none: "as limits.toolsAtOnce says", unset: AS_ITS_DEFINITION, perConnection: false, at: `${LIMIT}.toolsAtOnce`, noneKept: true, file: inConfig("limits.toolsAtOnce") },
     // 0: a sub-agent is sent no message after its first answer.
     messages: { key: `${LIMIT}.messages`, takes: { type: "whole", least: 0 }, default: null, orNone: true, none: NO_LIMIT, unset: AS_ITS_DEFINITION, perConnection: false, at: `${LIMIT}.messages`, noneKept: true, file: inConfig("limits.messages") },
+    // Release 1.2.2's patch 4.04 (tasks file, section 4.1): what kind of agent it is (`agent.yml`) and its sizes (`context.yml`), each as its definition says where no level sets it.
+    hearsAtWork: { key: `${OWN}.hearsAtWork`, takes: { type: "yesNo" }, default: null, unset: AS_ITS_DEFINITION, perConnection: false, at: `${OWN}.hearsAtWork`, file: { file: "agent.yml", key: "hearsAtWork" } },
+    thinkingCrosses: { key: `${SIZES}.thinkingCrosses`, takes: { type: "yesNo" }, default: null, unset: AS_ITS_DEFINITION, perConnection: false, at: `${SIZES}.thinkingCrosses`, file: inContext("sizes.thinkingCrosses") },
+    tellTokens: { key: `${SIZES}.tellTokens`, takes: { type: "whole", least: 0 }, default: null, orNone: true, none: "never told", unset: AS_ITS_DEFINITION, perConnection: false, at: `${SIZES}.tellTokens`, file: inContext("sizes.tellTokens") },
+    tellAtSceneEnd: { key: `${SIZES}.tellAtSceneEnd`, takes: { type: "yesNo" }, default: null, unset: AS_ITS_DEFINITION, perConnection: false, at: `${SIZES}.tellAtSceneEnd`, file: inContext("sizes.tellAtSceneEnd") },
+    compactAtCloseTokens: { key: `${SIZES}.compactAtCloseTokens`, takes: { type: "whole", least: 0 }, default: null, orNone: true, none: "nothing summarized at a close", unset: AS_ITS_DEFINITION, perConnection: false, at: `${SIZES}.compactAtCloseTokens`, file: inContext("sizes.compactAtCloseTokens") },
+    compactAtWorkTokens: { key: `${SIZES}.compactAtWorkTokens`, takes: { type: "whole", least: 0 }, default: null, orNone: true, none: "only when a request would not fit its model", unset: AS_ITS_DEFINITION, perConnection: false, at: `${SIZES}.compactAtWorkTokens`, file: inContext("sizes.compactAtWorkTokens") },
   },
   AGENTS_WORDS,
 );

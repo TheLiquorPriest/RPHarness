@@ -72,3 +72,12 @@ test("a key under a name that moved is said as he wrote it, in the file of the n
     ["config.yml", 12, "profiles.quiet.hushed", null],
   ]);
 });
+
+test("whether an agent hears words at work lives in its agent.yml, and its sizes in its context.yml, a whole sizes mapping there whole", () => {
+  const chat = level("chat", "config.yml", "agents:\n  scribe:\n    hearsAtWork: true\n    sizes:\n      tellTokens: 5000\n  keeper:\n    sizes: ~\n");
+  expect(report([chat]).map(([, line, key, words]) => [line, key, words])).toEqual([
+    [3, "agents.scribe.hearsAtWork", "`agents.scribe.hearsAtWork` is set here, where it is no longer read. What an agent runs on is kept in the agents' own files now: this is `hearsAtWork` in `scribe/agent.yml`, at this level."],
+    [5, "agents.scribe.sizes.tellTokens", "`agents.scribe.sizes.tellTokens` is set here, where it is no longer read. What an agent runs on is kept in the agents' own files now: this is `sizes.tellTokens` in `scribe/context.yml`, at this level."],
+    [7, "agents.keeper.sizes", "`agents.keeper.sizes` is set here, where it is no longer read. What an agent runs on is kept in the agents' own files now: this is `sizes` in `keeper/context.yml`, at this level."],
+  ]);
+});

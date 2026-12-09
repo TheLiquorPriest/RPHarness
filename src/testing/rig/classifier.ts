@@ -88,7 +88,9 @@ export function scriptedClassifier(answers: readonly ClassifierAnswer[], options
         const result = await listed.classify(model, context, { ...(signal !== undefined ? { signal } : {}), ...(call.sessionId !== undefined ? { sessionId: call.sessionId } : {}) });
         if (result.usage !== undefined) call.spent?.(result.usage, `${model.provider}/${model.id}`);
         const usage = { ...usageOf(result.usage ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, price !== undefined), calls: 1 };
-        const failure = failures.get(result) ?? (result.stopReason !== "stop" ? { code: "stopped" as const } : undefined);
+        // A failure the script did not give is a failed call, as a provider's is, but where the run's signal stopped it.
+        const unscripted = (): ClassifyFailure => (result.stopReason === "aborted" || signal?.aborted === true ? { code: "stopped" } : { code: "failed", connection: ask.connection, model: model.id, kind: "other", ...(result.errorMessage !== undefined ? { said: result.errorMessage } : {}), tries: 1 });
+        const failure = failures.get(result) ?? (result.stopReason !== "stop" ? unscripted() : undefined);
         if (failure !== undefined) return { status: "failed", failure, usage, tries: 1 };
         const answer = result.answers[ask.name];
         if (answer?.type !== "bool") return { status: "failed", failure: { code: "no_answer", connection: ask.connection, model: model.id, tries: 1 }, usage, tries: 1 };

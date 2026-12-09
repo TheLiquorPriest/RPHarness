@@ -212,6 +212,21 @@ test("a classifier that answers how likely yes is past 0 to 1 gave no answer: th
   expect(s.logged.filter((line) => line.message.startsWith("A rule's question was put to the judging model")).map((line) => line.fields?.["code"])).toEqual(["no_answer"]);
 });
 
+test("a classifier that fails where its script gave no failure fails as a provider's call does: the question goes to the judging model", async () => {
+  const s = (open = await stage({
+    config: CLASSIFIED,
+    classifier: scriptedClassifier([]),
+    files: { ".agents/lead.md": LEAD, ".rules/fixture-reward.md": rule("interrupt: always\n") },
+    answers: routed([{ pieces: [{ text: "A reward awaits whoever climbs." }, { call: "todo", args: { items: [{ text: "climb the tower" }] } }] }, { pieces: [{ text: "<reply>The tower waits.</reply>" }] }], [{ pieces: [{ text: "No." }] }, { pieces: [{ text: "No." }] }]),
+  }));
+  const { outcome } = await s.turn(request("t1", { lead: "lead" }));
+  expect(outcome.status).toBe("released");
+  // Each of the lead's two texts: the classifier fails, and the judging model is asked.
+  expect(judged(s)).toBe(2);
+  const failed = { code: "failed", connection: "fixture-classifier", model: "scripted-classifier", kind: "other", said: "The scripted classifier has no answer left for this question.", tries: 1 } as const;
+  expect(s.trace.of("rule_unclassified").map((record) => record.event.failure)).toEqual([failed, failed]);
+});
+
 test("a rule that names its own judge is asked of that judge though a classifier is named", async () => {
   const classifier = scriptedClassifier([]);
   const s = (open = await stage({

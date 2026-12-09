@@ -1,0 +1,27 @@
+{
+  "id": "id-2",
+  "agent": "keeper",
+  "brief": "Fixture: read the log and say when the lamp was lit.",
+  "state": "running",
+  "scope": {
+    "user": "reader",
+    "chat": "lighthouse",
+    "session": "id-1"
+  },
+  "startedBy": "user",
+  "started": 0,
+  "usage": {
+    "calls": 2,
+    "input": 0,
+    "cacheRead": 0,
+    "cacheWrite": 0,
+    "output": 0
+  },
+  "counted": {
+    "calls": 2,
+    "input": 0,
+    "cacheRead": 0,
+    "cacheWrite": 0,
+    "output": 0
+  }
+}

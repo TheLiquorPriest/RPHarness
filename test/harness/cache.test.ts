@@ -2,7 +2,8 @@
 // the lead's requests carry the texts of the last whole messages its prompt shares with the prompt
 // the session's previous turn sent, the last first, which the layer places its mark at the shared
 // front by; and whether the chat is in play, which is when this turn began within the cache's long
-// lifetime of the turn before it. A session's first turn shares nothing and is not in play; a
+// lifetime of the turn before it. A session's first turn shares nothing and is not in play: its
+// mark goes at the end of its own prompt, so the turn after it reads all of it from the cache; a
 // sub-agent is told whether the chat is in play and no front. An agent that holds no tool is told it
 // makes one call, unless it is the turn's lead or its writer. Everything here is invented.
 import { afterEach, expect, test } from "bun:test";
@@ -32,8 +33,8 @@ const LATER: PromptMessage[] = [
 test("a session's second turn tells the layer every whole message its prompt shares with the first's, the last first, and that the chat is in play when it began within the long lifetime of the first", async () => {
   const s = (open = await stage({ files: { ".agents/lead.md": LEAD }, answers: [REPLY, REPLY, REPLY], cacheLong: HOUR }));
   expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
-  // Its first turn shares nothing with a turn before, and no turn came before it.
-  expect(s.model.requests[0]?.options.cache).toEqual({ inPlay: false });
+  // Its first turn shares nothing with a turn before, and no turn came before it: its whole prompt is told, the last first, so that the turn after it reads all of it.
+  expect(s.model.requests[0]?.options.cache).toEqual({ inPlay: false, front: PROMPT.map((message) => String(message.content)).reverse() });
 
   s.clock.advance(HOUR - 1);
   expect((await s.turn(request("t2", { lead: "lead", parent: "t1", prompt: LATER }))).outcome.status).toBe("released");
@@ -105,7 +106,7 @@ test("a lead that holds no tool is not told it makes one call: its session is re
   expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
   expect((await s.turn(request("t2", { lead: "lead", parent: "t1" }))).outcome.status).toBe("released");
   expect(s.model.requests.map((made) => made.tools.length)).toEqual([0, 0]);
-  expect(s.model.requests[0]?.options.cache).toEqual({ inPlay: false });
+  expect(s.model.requests[0]?.options.cache?.inPlay).toBe(false);
   expect(s.model.requests[1]?.options.cache?.inPlay).toBe(true);
   expect(s.model.requests[1]?.options.cache?.oneCall).toBeUndefined();
 });

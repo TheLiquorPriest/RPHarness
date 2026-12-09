@@ -1,0 +1,74 @@
+[
+  {
+    "messages": [
+      [
+        "system",
+        "Fixture keeper: you keep the lighthouse's log and answer between <reply> and </reply>.\n\n# The reply contract\n\n- **An intent record,** when your instructions ask for one: between `<intent>` and `</intent>`, at the head of your first message.\n- **The reply:** whatever the player should see goes between `<reply>` and `</reply>`. Nothing else you write reaches the chat. The replies among this conversation's assistant turns are shown unmarked, as the chat saved them; the reply you write is marked.\n- One reply per turn. Within one message the text comes first and its calls after it. Calls may come before the reply, after it, or both.\n\nWhatever language you write in, a name these instructions give you is written exactly as given: a tag, a file's path, the label of a line of the intent record, a field of a record, a tool and its arguments, an id.\n\nA message of yours that makes no call ends your run.\n\nPaths are the files as the agents see them, from the chat's folder; the other levels are under their own names, such as `@global/`. file_find looks by `by` (list, glob or grep) with a `pattern` and where, and gives each file with its size; file_read reads one file, or the lines from `start` to `end`, counted from 1. With `how` set to `part`, file_read gives the lines from `start` (as many as one part holds when no `end` is named) and a line that says which lines they are of how many; with `gist`, the file's first line and its size. With `question`, a reader reads the file (or the lines from `start` to `end`) and answers it: you are given its answer and none of the text.\n\n    file_find {\"by\": \"grep\", \"pattern\": \"harbor\", \"glob\": \"**/*.md\"}\n    file_read {\"path\": \"persistent-workspace/notes.md\", \"start\": 1, \"end\": 40}\n    file_read {\"path\": \"persistent-workspace/notes.md\", \"how\": \"part\", \"start\": 200}\n    file_read {\"path\": \"persistent-workspace/notes.md\", \"question\": \"Which of these notes are about the harbor, and what does each say?\"}\n\nfile_write changes one file where agents may write: the notes folder and this turn's own folders. `op` is write, append, edit (`old` is the text to replace exactly as the file has it, `new` what replaces it) or delete. The answer shows what the file now says, so no read is needed after it.\n\n    file_write {\"path\": \"persistent-workspace/notes.md\", \"op\": \"edit\", \"old\": \"dusk\", \"new\": \"dawn\"}\n\nA write that waits for the player's answer, because the player set it to Confirm, holds the other calls of its message until the answer comes. Such a write is best sent alone or last.\n\nYour own folder is workspace/agents/keeper/. What you keep there lasts from one turn and session to the next: keep in it what a later turn will want, and name each file for what it holds."
+      ],
+      [
+        "assistant",
+        ""
+      ],
+      [
+        "toolResult",
+        "[Let go: call:h-1, 473 tokens, the result of file_read. window {\"bring_back\": [\"call:h-1\"]} brings it back whole.]"
+      ],
+      [
+        "assistant",
+        ""
+      ],
+      [
+        "toolResult",
+        "call:h-1 is let go from your next call: its 473 tokens become a line of 36.\nFrom your next call each call is spared 437 tokens (44 at the cached weight of 0.1), and that call writes 36 tokens to the cache again, once (45 at the write weight of 1.25)."
+      ],
+      [
+        "user",
+        "Your work on this turn was cut off, and it now goes on from where it stood. Everything above is your own work as you left it. What it shows as done is done, and none of it is done a second time. It was cut off when a model call failed after its tries. This turn still owes the player its reply."
+      ]
+    ],
+    "tools": [
+      "window",
+      "file_read"
+    ]
+  },
+  {
+    "messages": [
+      [
+        "system",
+        "Fixture keeper: you keep the lighthouse's log and answer between <reply> and </reply>.\n\n# The reply contract\n\n- **An intent record,** when your instructions ask for one: between `<intent>` and `</intent>`, at the head of your first message.\n- **The reply:** whatever the player should see goes between `<reply>` and `</reply>`. Nothing else you write reaches the chat. The replies among this conversation's assistant turns are shown unmarked, as the chat saved them; the reply you write is marked.\n- One reply per turn. Within one message the text comes first and its calls after it. Calls may come before the reply, after it, or both.\n\nWhatever language you write in, a name these instructions give you is written exactly as given: a tag, a file's path, the label of a line of the intent record, a field of a record, a tool and its arguments, an id.\n\nA message of yours that makes no call ends your run.\n\nPaths are the files as the agents see them, from the chat's folder; the other levels are under their own names, such as `@global/`. file_find looks by `by` (list, glob or grep) with a `pattern` and where, and gives each file with its size; file_read reads one file, or the lines from `start` to `end`, counted from 1. With `how` set to `part`, file_read gives the lines from `start` (as many as one part holds when no `end` is named) and a line that says which lines they are of how many; with `gist`, the file's first line and its size. With `question`, a reader reads the file (or the lines from `start` to `end`) and answers it: you are given its answer and none of the text.\n\n    file_find {\"by\": \"grep\", \"pattern\": \"harbor\", \"glob\": \"**/*.md\"}\n    file_read {\"path\": \"persistent-workspace/notes.md\", \"start\": 1, \"end\": 40}\n    file_read {\"path\": \"persistent-workspace/notes.md\", \"how\": \"part\", \"start\": 200}\n    file_read {\"path\": \"persistent-workspace/notes.md\", \"question\": \"Which of these notes are about the harbor, and what does each say?\"}\n\nfile_write changes one file where agents may write: the notes folder and this turn's own folders. `op` is write, append, edit (`old` is the text to replace exactly as the file has it, `new` what replaces it) or delete. The answer shows what the file now says, so no read is needed after it.\n\n    file_write {\"path\": \"persistent-workspace/notes.md\", \"op\": \"edit\", \"old\": \"dusk\", \"new\": \"dawn\"}\n\nA write that waits for the player's answer, because the player set it to Confirm, holds the other calls of its message until the answer comes. Such a write is best sent alone or last.\n\nYour own folder is workspace/agents/keeper/. What you keep there lasts from one turn and session to the next: keep in it what a later turn will want, and name each file for what it holds."
+      ],
+      [
+        "assistant",
+        ""
+      ],
+      [
+        "toolResult",
+        "Fixture log: the lamp was lit at dusk and trimmed at midnight; the lamp was lit at dusk and trimmed at midnight; the lamp was lit at dusk and trimmed at midnight; the lamp was lit at dusk and trimmed at midnight; the lamp was lit at dusk and trimmed at midnight; the lamp was lit at dusk and trimmed at midnight; the lamp was lit at dusk and trimmed at midnight; the lamp was lit at dusk and trimmed at midnight; the lamp was lit at dusk and trimmed at midnight; the lamp was lit at dusk and trimmed at midnight; the lamp was lit at dusk and trimmed at midnight; the lamp was lit at dusk and trimmed at midnight; the lamp was lit at dusk and trimmed at midnight; the lamp was lit at dusk and trimmed at midnight; the lamp was lit at dusk and trimmed at midnight; the lamp was lit at dusk and trimmed at midnight; the lamp was lit at dusk and trimmed at midnight; the lamp was lit at dusk and trimmed at midnight; the lamp was lit at dusk and trimmed at midnight; the lamp was lit at dusk and trimmed at midnight; the lamp was lit at dusk and trimmed at midnight; the lamp was lit at dusk and trimmed at midnight; the lamp was lit at dusk and trimmed at midnight; the lamp was lit at dusk and trimmed at midnight; the lamp was lit at dusk and trimmed at midnight; the lamp was lit at dusk and trimmed at midnight; the lamp was lit at dusk and trimmed at midnight; the lamp was lit at dusk and trimmed at midnight; the lamp was lit at dusk and trimmed at midnight; the lamp was lit at dusk and trimmed at midnight;\n"
+      ],
+      [
+        "assistant",
+        ""
+      ],
+      [
+        "toolResult",
+        "call:h-1 is let go from your next call: its 473 tokens become a line of 36.\nFrom your next call each call is spared 437 tokens (44 at the cached weight of 0.1), and that call writes 36 tokens to the cache again, once (45 at the write weight of 1.25)."
+      ],
+      [
+        "user",
+        "Your work on this turn was cut off, and it now goes on from where it stood. Everything above is your own work as you left it. What it shows as done is done, and none of it is done a second time. It was cut off when a model call failed after its tries. This turn still owes the player its reply."
+      ],
+      [
+        "assistant",
+        ""
+      ],
+      [
+        "toolResult",
+        "call:h-1 comes back whole at your next call: its line of 36 tokens becomes its 473.\nFrom your next call each call carries 437 tokens more, and that call writes 656 tokens to the cache again, once (820 at the write weight of 1.25)."
+      ]
+    ],
+    "tools": [
+      "window",
+      "file_read"
+    ]
+  }
+]

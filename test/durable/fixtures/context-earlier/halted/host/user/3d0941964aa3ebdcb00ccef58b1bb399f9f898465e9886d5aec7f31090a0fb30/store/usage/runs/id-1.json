@@ -1,0 +1,38 @@
+{
+  "run": "id-1",
+  "total": {
+    "calls": 3,
+    "input": 0,
+    "cacheRead": 0,
+    "cacheWrite": 0,
+    "output": 0
+  },
+  "agents": [
+    {
+      "agent": {
+        "id": "id-2",
+        "definition": "keeper",
+        "key": "keeper"
+      },
+      "usage": {
+        "calls": 3,
+        "input": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "output": 0
+      }
+    }
+  ],
+  "operations": [
+    {
+      "operation": "lead",
+      "usage": {
+        "calls": 3,
+        "input": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "output": 0
+      }
+    }
+  ]
+}

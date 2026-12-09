@@ -1,0 +1,2 @@
+call:g-1 is let go from your next call: its 473 tokens become a line of 36.
+From your next call each call is spared 437 tokens (44 at the cached weight of 0.1), and that call writes 36 tokens to the cache again, once (45 at the write weight of 1.25).

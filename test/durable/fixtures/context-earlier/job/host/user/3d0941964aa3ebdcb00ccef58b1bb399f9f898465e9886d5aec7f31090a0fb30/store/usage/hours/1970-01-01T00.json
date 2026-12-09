@@ -1,0 +1,29 @@
+{
+  "starts": [
+    {
+      "at": 0,
+      "all": 1,
+      "connections": {}
+    }
+  ],
+  "spends": [
+    {
+      "at": 0,
+      "in": "job",
+      "calls": 1,
+      "input": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "output": 0
+    },
+    {
+      "at": 0,
+      "in": "job",
+      "calls": 1,
+      "input": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "output": 0
+    }
+  ]
+}

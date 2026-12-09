@@ -336,7 +336,7 @@ export async function shapeOf(deps: Pick<CallDeps, "pi" | "book">, choice: Agent
   const kind = kindOf(connection.provider);
   if (kind === undefined) throw new Error(`The connection "${connection.name}" names a provider that isn't offered.`);
   // A provider of classifiers alone answers rules' questions and no agent: refused by its code, which a host words.
-  if (!kind.writes) throw new UnmadeCall({ code: "writes_none", data: { connection: connection.name, provider: kind.id }, words: `The connection "${connection.name}" only classifies: it answers rules' questions and writes nothing. Pick a connection that writes for this.` });
+  if (!kind.writes) throw new UnmadeCall({ code: "writes_none", data: { connection: connection.name, provider: kind.id }, words: `The connection "${connection.name}" only classifies. It answers rules' questions and writes nothing, so it cannot do this work: name a connection that writes.` });
   const id = choice.model ?? connection.model;
   if (id === undefined || id === "") throw new Error(`The connection "${connection.name}" names no model, and neither does this agent: pick one on the Connections page or in the agent's settings.`);
   const { model, limits } = modelOn(deps.pi, kind, connection, id);

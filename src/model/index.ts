@@ -395,8 +395,8 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
   const classifierTest = async (calls: CallDeps, c: Connection, signal: AbortSignal | undefined, t0: number): Promise<ConnectionTest> => {
     const terms = await termsOf(calls, { user: calls.user });
     const part = terms.texts.classifier;
-    if (part === undefined) return { ok: false, ms: deps.now() - t0, error: "The classifier's part, .prompts/classifier.md, is missing or switched off: a connection that only classifies is tested by it." };
-    if (c.model === undefined || c.model === "") return { ok: false, ms: deps.now() - t0, error: `The connection "${c.name}" names no classifier model: pick one on the Connections page.` };
+    if (part === undefined) return { ok: false, ms: deps.now() - t0, error: "A connection that only classifies is tested with .prompts/classifier.md, which is missing or switched off." };
+    if (c.model === undefined || c.model === "") return { ok: false, ms: deps.now() - t0, error: `The connection "${c.name}" names no classifier model. Choose one of its classifiers for it.` };
     const timed = deadline(terms.settings, (ms) => `The provider didn't answer within ${ms}.`);
     try {
       const ended = signal === undefined ? timed.signal : AbortSignal.any([signal, timed.signal]);

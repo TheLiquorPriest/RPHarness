@@ -163,9 +163,12 @@ that time takes the file as it was.
 - `harness.models.pass(user, request, sink, signal)`: a request that is no turn, passed through to
   the user's connection, its answer streamed to the sink. A call that failed before any of its
   answer came is made again as `calls.*` says. An answer its provider cut to fit (a stop at its
-  length with nothing written, the request past the model's window) is no answer: it is a failed
-  call, too long, which no try helps, and the sink is told `error` with the code `provider` (and no
-  words of the provider's, which gave none), never `finish` at its length.
+  length with no text or tool call written, thinking alone being none, the request past the model's window) is no answer: the sink is told
+  `error` with the code `provider` and `failure: "too-long"`, with no `detail` (the provider gave no
+  words) and never `finish`. Every `provider` error names in `failure` the kind of failure the
+  layer judged its last try to have ended in, as the trace's `call_failed` names it for an agent's
+  call; word it for your user in your own files by that kind, beside the provider's own words in
+  `detail` where there are any. `detail` is absent wherever there are no words.
 - `harness.turnLeft(scope)` when a turn leaves the path (a swipe, a delete, or a turn you dropped
   because it kept nothing); `harness.turnShown(scope)` when an earlier attempt is shown again.
 - **A turn that ended unfinished** (failed after its tries, stopped, at one of the turn's limits, or

@@ -19,9 +19,9 @@
 // repository carries adds; without it pi-mcp sends a sign-in's requests through the global fetch.
 
 import type { AuthProvider } from "@earendil-works/pi-mcp";
-import { completeMcpSignIn, createMcpAuthProvider, listenForLoopbackSignIn, type McpOAuthServerStore, type McpOAuthSettings, type McpOAuthState, type McpSignInRedirect, type OAuthCallbackServer, responseFromRedirectUrl, startMcpSignIn, waitForLoopbackSignIn } from "@earendil-works/pi-mcp/oauth";
+import { completeMcpSignIn, createMcpAuthProvider, listenForLoopbackSignIn, type McpOAuthServerStore, type McpOAuthSettings, type McpOAuthState, type McpSignInRedirect, type OAuthCallbackPage, type OAuthCallbackServer, responseFromRedirectUrl, startMcpSignIn, waitForLoopbackSignIn } from "@earendil-works/pi-mcp/oauth";
 import { mcpNamespace } from "@earendil-works/pi-mcp";
-import type { JsonObject, Log, ServerSignInStart, ServerSignInState, SwitchesPort } from "../../contract";
+import type { JsonObject, Log, ServerSignInStart, ServerSignInState, SignInPage, SwitchesPort } from "../../contract";
 import type { McpServer } from "../../files/mcp";
 import type { ServerSignIns } from "../../model";
 import { serverSecrets } from "../../model/book";
@@ -52,6 +52,16 @@ function pastedRedirect(settings: McpOAuthSettings): string {
 }
 
 type Reached = McpServer & { runs: Extract<McpServer["runs"], { address: string }> };
+
+/**
+ * The fetch of a server's sign-in refused a request to the server's own origin: its switch is not on for
+ * exactly its address. A `TypeError`, as `SignInWaits` is, so discovery never falls back past it.
+ */
+export class ServerNotOn extends TypeError {
+  constructor(server: string) {
+    super(`The server "${server}" is not switched on: switch it on, then sign in.`);
+  }
+}
 
 /** A server that may sign in: one reached at an address whose file gives its sign-in (`oauth`), or no `Authorization` header. */
 export function signsIn(server: McpServer): server is Reached {
@@ -157,14 +167,16 @@ export class SignIns {
 
   /**
    * The fetch every request of a server's sign-in, and of its transport, goes through: to the server's own
-   * origin, or to an origin whose `mcp-sign-in` switch is on; never a redirect. Anything else is refused,
-   * nothing sent, and the origin kept as one the sign-in waits for.
+   * origin while its own switch is on for exactly its address, or to an origin whose `mcp-sign-in` switch is
+   * on; never a redirect. Anything else is refused, nothing sent; another origin is kept as one the sign-in
+   * waits for.
    */
   fetchFor(user: string, server: Reached): typeof fetch {
     const own = new URL(server.runs.address).origin;
     const seen = this.#seenOf(user, server);
     const guarded = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
       const origin = new URL(input instanceof Request ? input.url : String(input)).origin;
+      if (origin === own && !(await this.#serverOn(user, server))) throw new ServerNotOn(server.name);
       if (origin !== own) {
         seen.add(origin);
         const state = this.#d.switches === undefined ? "off" : await this.#d.switches.state(user, { kind: "mcp-sign-in", name: server.name, target: origin });
@@ -188,6 +200,11 @@ export class SignIns {
     const origin = this.#refused.get(at);
     this.#refused.delete(at);
     return origin;
+  }
+
+  /** Whether the server's own switch is on for exactly its address. */
+  async #serverOn(user: string, server: Reached): Promise<boolean> {
+    return this.#d.switches !== undefined && (await this.#d.switches.state(user, { kind: "mcp-server", name: server.name, target: server.runs.address })) === "on";
   }
 
   #seenOf(user: string, server: Reached): Set<string> {
@@ -256,11 +273,10 @@ export class SignIns {
   }
 
   /** Starts, or goes on with, a server's sign-in, once its own switch is on (`ExternalApi.signIn`'s `start`). */
-  async start(user: string, server: McpServer, options: { redirect?: string; listen?: true } = {}): Promise<ServerSignInStart> {
+  async start(user: string, server: McpServer, options: { redirect?: string; listen?: true; page?: (page: SignInPage) => string } = {}): Promise<ServerSignInStart> {
     if (server.off === true) throw new Error(`The server "${server.name}" is switched off in its file, so nothing signs in to it.`);
     if (!signsIn(server)) throw new Error(`The server "${server.name}" asks for no sign-in.`);
-    const state = this.#d.switches === undefined ? "off" : await this.#d.switches.state(user, { kind: "mcp-server", name: server.name, target: server.runs.address });
-    if (state !== "on") throw new Error(`The server "${server.name}" is not switched on: switch it on, then sign in.`);
+    if (!(await this.#serverOn(user, server))) throw new Error(new ServerNotOn(server.name).message);
     const at = `${user}\0${keyOf(server)}`;
     // A new start replaces the server's open flow.
     for (const flow of [...this.#flows.values()]) if (flow.user === user && flow.server.name === server.name) await this.#end(flow);
@@ -272,7 +288,10 @@ export class SignIns {
     } catch (error) {
       throw new Error(`Signing in to "${server.name}" failed: ${errorText(error)}`);
     }
-    const listening = options.listen === true && options.redirect === undefined ? await listenForLoopbackSignIn({ serverUrl: server.runs.address, store, settings }) : undefined;
+    // The page the browser comes back to is the host's, written from what is true then: a code arrived, or none did and what the authorization server said. pi-mcp's own words are never shown.
+    const { page } = options;
+    const renderPage = page === undefined ? undefined : (got: OAuthCallbackPage): string => page(got.ok ? { arrived: true } : { arrived: false, ...(got.details !== undefined ? { details: this.#clean(user, server, got.details) } : {}) });
+    const listening = options.listen === true && options.redirect === undefined ? await listenForLoopbackSignIn({ serverUrl: server.runs.address, store, settings, ...(renderPage !== undefined ? { renderPage } : {}) }) : undefined;
     const redirectUrl = options.redirect ?? listening?.redirectUrl ?? pastedRedirect(settings);
     const stop = new AbortController();
     const signIn = { serverUrl: server.runs.address, store, settings, clientName: CLIENT_NAME, redirectUrl, fetch: this.fetchFor(user, server), signal: stop.signal };
@@ -282,6 +301,7 @@ export class SignIns {
     } catch (error) {
       await listening?.callback.close();
       if (error instanceof SignInWaits) return { waits: [error.origin] };
+      if (error instanceof ServerNotOn) throw new Error(error.message);
       throw new Error(`Signing in to "${server.name}" failed: ${this.#clean(user, server, errorText(error))}`);
     }
     if (started.kind === "authorized") {
@@ -324,9 +344,21 @@ export class SignIns {
   async #complete(flow: Flow, response: { code: string; state: string; iss?: string }): Promise<void> {
     if (this.#flows.get(flow.id) !== flow) throw new Error("That sign-in is no longer open: start it again.");
     const at = `${flow.user}\0${keyOf(flow.server)}`;
+    // A finish, pasted or by the listener, asks the server's own switch first: while it is not on, nothing of the sign-in is sent, and the flow ends as a server not switched on.
+    if (!(await this.#serverOn(flow.user, flow.server))) {
+      const said = new ServerNotOn(flow.server.name).message;
+      this.#ended.set(at, said);
+      await this.#end(flow);
+      throw new Error(said);
+    }
     try {
       await completeMcpSignIn({ serverUrl: flow.server.runs.address, store: this.#store(flow.user, flow.server), settings: flow.settings, clientName: CLIENT_NAME, redirectUrl: flow.redirectUrl, fetch: this.fetchFor(flow.user, flow.server), signal: flow.stop.signal, authorization: flow.authorization, response });
     } catch (error) {
+      if (error instanceof ServerNotOn) {
+        this.#ended.set(at, error.message);
+        await this.#end(flow);
+        throw new Error(error.message);
+      }
       const why = error instanceof SignInWaits ? `${error.origin} is not switched on.` : this.#clean(flow.user, flow.server, errorText(error));
       this.#ended.set(at, `Signing in to "${flow.server.name}" failed: ${why}`);
       await this.#end(flow);

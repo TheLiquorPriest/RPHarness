@@ -41,6 +41,7 @@ import { createFolderHost, type FolderHost } from "./index";
 import type { GivenMessage } from "./shape";
 import { chatRecord, storedMessage } from "./shape";
 import { Site } from "./site";
+import { signInPage } from "./signin-page";
 import { setSwitch } from "./switches";
 
 const USAGE = `rph-folder <dir> [--manifest <file>] [--chat <id>] [--user <name>] [--lead <definition>] [--carry continuing|records|nothing] <command>
@@ -568,7 +569,7 @@ async function run(argv: readonly string[]): Promise<number> {
         if (name === undefined) throw new Usage("signin <server>");
         const signIn = p.harness.external.signIn(user);
         // On the folder host the browser is on this machine as a rule, so it asks for the listener; a pasted address finishes it as well.
-        const started = await signIn.start(name, { listen: true });
+        const started = await signIn.start(name, { listen: true, page: (page) => signInPage(name, page) });
         if ("signedIn" in started) {
           out(`Signed in to ${name}.`);
           break;

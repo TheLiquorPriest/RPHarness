@@ -6,7 +6,7 @@
 // and no token shows in an answer or in words. Every server, name and value is invented.
 import { afterEach, expect, test } from "bun:test";
 import type { Server } from "bun";
-import type { JsonObject, JsonValue, SwitchesPort, SwitchState } from "../../src/contract";
+import type { JsonObject, JsonValue, SignInPage, SwitchesPort, SwitchState } from "../../src/contract";
 import { externalList } from "../../src/external/list";
 import { McpServers, type McpTerms } from "../../src/external/mcp/servers";
 import type { Guidance } from "../../src/files/api";
@@ -31,34 +31,48 @@ afterEach(async () => {
   opened = [];
 });
 
-/** An authorization server at its own origin: its metadata, a client's registration and the token, each request counted. */
+/** What an authorization server answers: its metadata, a client's registration and the token; none for any other path. */
+async function authorizing(req: Request): Promise<Response | undefined> {
+  const url = new URL(req.url);
+  const origin = url.origin;
+  if (url.pathname === "/.well-known/oauth-authorization-server") {
+    return Response.json({ issuer: origin, authorization_endpoint: `${origin}/authorize`, token_endpoint: `${origin}/token`, registration_endpoint: `${origin}/register`, response_types_supported: ["code"], code_challenge_methods_supported: ["S256"], grant_types_supported: ["authorization_code", "refresh_token"], token_endpoint_auth_methods_supported: ["none"] });
+  }
+  if (url.pathname === "/register") return Response.json({ client_id: "fixture-client", ...((await req.json()) as JsonObject) }, { status: 201 });
+  if (url.pathname === "/token") return Response.json({ access_token: ACCESS, refresh_token: REFRESH, token_type: "Bearer", expires_in: 3600 });
+  return undefined;
+}
+
+/** An authorization server at its own origin, each request counted. */
 function authorizationServer(): { origin: string; asked: string[] } {
   const asked: string[] = [];
   const server = Bun.serve({
     port: 0,
     fetch: async (req) => {
-      const url = new URL(req.url);
-      asked.push(url.pathname);
-      const origin = url.origin;
-      if (url.pathname === "/.well-known/oauth-authorization-server") {
-        return Response.json({ issuer: origin, authorization_endpoint: `${origin}/authorize`, token_endpoint: `${origin}/token`, registration_endpoint: `${origin}/register`, response_types_supported: ["code"], code_challenge_methods_supported: ["S256"], grant_types_supported: ["authorization_code", "refresh_token"], token_endpoint_auth_methods_supported: ["none"] });
-      }
-      if (url.pathname === "/register") return Response.json({ client_id: "fixture-client", ...((await req.json()) as JsonObject) }, { status: 201 });
-      if (url.pathname === "/token") return Response.json({ access_token: ACCESS, refresh_token: REFRESH, token_type: "Bearer", expires_in: 3600 });
-      return new Response(null, { status: 404 });
+      asked.push(new URL(req.url).pathname);
+      return (await authorizing(req)) ?? new Response(null, { status: 404 });
     },
   });
   opened.push(server);
   return { origin: `http://localhost:${server.port}`, asked };
 }
 
-/** An MCP server that answers only a request that carries the token (none once `revoked`), and says where its authorization server is. */
-function protectedServer(authorization: string, revoked: { now: boolean } = { now: false }): string {
+/**
+ * An MCP server that answers only a request that carries the token (none once `revoked`), and says where
+ * its authorization server is; with none named, it is its own, at its own origin; `sent` counts what it
+ * is sent.
+ */
+function protectedServer(authorization?: string, revoked: { now: boolean } = { now: false }, sent: string[] = []): string {
   const server = Bun.serve({
     port: 0,
     fetch: async (req) => {
       const url = new URL(req.url);
-      if (url.pathname.startsWith("/.well-known/oauth-protected-resource")) return Response.json({ resource: `${url.origin}/mcp`, authorization_servers: [authorization] });
+      sent.push(url.pathname);
+      if (authorization === undefined) {
+        const answered = await authorizing(req);
+        if (answered !== undefined) return answered;
+      }
+      if (url.pathname.startsWith("/.well-known/oauth-protected-resource")) return Response.json({ resource: `${url.origin}/mcp`, authorization_servers: [authorization ?? url.origin] });
       if (revoked.now || req.headers.get("authorization") !== `Bearer ${ACCESS}`) return new Response(null, { status: 401, headers: { "www-authenticate": 'Bearer error="invalid_token"' } });
       if (req.method === "GET") return new Response(null, { status: 405 });
       if (req.method !== "POST") return new Response(null, { status: 200 });
@@ -183,4 +197,58 @@ test("a sign-in is refused while the server's own switch is not on, and for a se
   await expect(servers.signIns.start(USER, vault)).rejects.toThrow('The server "vault" is not switched on: switch it on, then sign in.');
   const keyed: McpServer = { name: "keyed", runs: { address: "http://localhost:1/mcp", headers: { Authorization: [{ secret: "keyed-token" }] } }, env: {}, path: ".tools/mcp.json", level: "global" };
   await expect(servers.signIns.start(USER, keyed)).rejects.toThrow('The server "keyed" asks for no sign-in.');
+});
+
+/** A server that is its own authorization server, its sign-in started with its switch on; and the switch. */
+async function ownStarted(options: { listen?: true; page?: (page: SignInPage) => string } = {}) {
+  const asked: string[] = [];
+  const vault: McpServer = { name: "vault", runs: { address: protectedServer(undefined, undefined, asked), headers: {} }, env: {}, path: ".tools/mcp.json", level: "global" };
+  const switched = { state: "on" as SwitchState };
+  const kept = new Map<string, JsonObject>();
+  servers = new McpServers({ switches: { state: async () => switched.state }, secret: async () => undefined, log: quiet, kept: () => ({ load: async (key) => kept.get(key), save: async (key, state) => void (state === null ? kept.delete(key) : kept.set(key, state)) }) });
+  const started = await servers.signIns.start(USER, vault, options);
+  if (!("flow" in started)) throw new Error(`It did not start: ${JSON.stringify(started)}.`);
+  const back = (query: Record<string, string>) => {
+    const url = new URL(started.redirect);
+    url.search = new URLSearchParams({ ...query, state: new URL(started.url).searchParams.get("state") ?? "" }).toString();
+    return url;
+  };
+  return { vault, asked, switched, started, back, signIns: servers.signIns };
+}
+
+const NOT_ON = 'The server "vault" is not switched on: switch it on, then sign in.';
+
+test("a sign-in sends its server's own origin nothing once the server's switch is not on: a pasted address ends it as a server not switched on", async () => {
+  const { vault, asked, switched, started, back, signIns } = await ownStarted();
+  switched.state = "waiting";
+  const before = asked.length;
+  await expect(signIns.finish(USER, started.flow, { url: back({ code: "fixture-code" }).href })).rejects.toThrow(NOT_ON);
+  expect(asked.slice(before)).toEqual([]);
+  const state = await signIns.state(USER, vault);
+  expect([state.signedIn, state.flow, state.ended]).toEqual([false, null, NOT_ON]);
+});
+
+test("a sign-in the listener on this machine completes asks the server's switch too, and ends as a server not switched on", async () => {
+  const { vault, asked, switched, back, signIns } = await ownStarted({ listen: true });
+  switched.state = "waiting";
+  const before = asked.length;
+  await fetch(back({ code: "fixture-code" }));
+  for (let tries = 0; tries < 50 && (await signIns.state(USER, vault)).flow !== null; tries++) await Bun.sleep(20);
+  expect(asked.slice(before)).toEqual([]);
+  const state = await signIns.state(USER, vault);
+  expect([state.signedIn, state.flow, state.ended]).toEqual([false, null, NOT_ON]);
+});
+
+test("the page a browser comes back to is the host's: told a code arrived, or that none did and what the authorization server said, cleaned", async () => {
+  const pages: SignInPage[] = [];
+  const page = (one: SignInPage) => {
+    pages.push(one);
+    return `<p>${JSON.stringify(one)}</p>`;
+  };
+  const arrived = await ownStarted({ listen: true, page });
+  expect(await (await fetch(arrived.back({ code: "fixture-code" }))).text()).toBe('<p>{"arrived":true}</p>');
+  await servers?.close();
+  const refused = await ownStarted({ listen: true, page });
+  await fetch(refused.back({ error: "access_denied", error_description: "The keeper said no." }));
+  expect(pages).toEqual([{ arrived: true }, { arrived: false, details: "The keeper said no." }]);
 });

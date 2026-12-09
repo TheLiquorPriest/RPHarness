@@ -88,14 +88,22 @@ export type ServerSignInStart =
   /** The address he opens, and the address the answer comes back to. */
   | { flow: string; url: string; redirect: string };
 
+/**
+ * What the page a browser comes back to on the harness's listener is written from: a code arrived (the
+ * browser's part is done; the harness has yet to finish the sign-in), or none did, with what the
+ * authorization server said of why where it said anything, cleaned of secrets.
+ */
+export type SignInPage = { arrived: true } | { arrived: false; details?: string };
+
 export interface ServerSignInApi {
   /**
    * Starts, or goes on with, signing in to a server of his that asks for it, once its own switch is on (refused,
    * named, while it is not). `redirect`: the host's own https route that hands the answer to `finish`. `listen`:
    * the harness listens on this machine for the answer; only where the host asks. Without either, the answer is
-   * the address his browser ended at, pasted to `finish`.
+   * the address his browser ended at, pasted to `finish`. `page`: with `listen`, the host's HTML for the page
+   * the browser comes back to.
    */
-  start(server: string, options?: { redirect?: string; listen?: true }): Promise<ServerSignInStart>;
+  start(server: string, options?: { redirect?: string; listen?: true; page?: (page: SignInPage) => string }): Promise<ServerSignInStart>;
   /** Finishes a flow with the address his browser ended at, pasted, or with what the host's route received. */
   finish(flow: string, answer: { url: string } | { code: string; state: string; iss?: string }): Promise<ServerSignInState>;
   cancel(flow: string): Promise<void>;

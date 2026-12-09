@@ -17,8 +17,8 @@
 // have changed where the watch was not whole; a pinned file new to the watch sets it again.
 //
 // A file written through the files port in this process is known at once (`writes`): as the write
-// answers, the watches it may touch are told as if they had reported it, so a run's next request,
-// whoever's, has it without waiting on the host's watch. A change by another program is told when the
+// answers, each watch of its user that stands over it is told as if it had reported it, so a run's
+// next request, whoever's, has it without waiting on the host's watch. A change by another program is told when the
 // host's watch reports it, after the time it gives itself to settle.
 //
 // Built on Pi: the watch is Pi's (`FileWatcher`, `FileChange`); the harness keeps only what it reads
@@ -45,6 +45,8 @@ interface Watch {
   /** Files pinned for a run, watched besides the guidance; and those the watch stands over now. */
   pins: Set<string>;
   covers: Set<string>;
+  /** What the watch stands over now, as it was set. */
+  targets: readonly WatchTarget[];
   /** What each run that asked for pinned files has not yet been told, held only while the run holds it. */
   told: Set<WeakRef<Pending>>;
 }
@@ -131,11 +133,7 @@ export class Watches {
     };
   }
 
-  /**
-   * `files`, its writes told to the watches as they answer: a file written at a level every chat
-   * shares or a character's (a path under a mount, `@…/`) to every watch of the user; one of a chat's
-   * own to that chat's.
-   */
+  /** `files`, its writes told as they answer to each watch of the writer's user that stands over the file written. */
   writes(files: FilesPort): FilesPort {
     return new Proxy(files, {
       get: (target, key) => {
@@ -153,12 +151,12 @@ export class Watches {
     });
   }
 
-  /** A file written in this process, at its view `path`, told as a report to each watch it may touch. */
+  /** A file written in this process, at its view `path`, told as a report to each watch of its user that stands over it: a target that is the file, a folder watched whole above it, or the folder it is in. */
   #wrote(scope: RunScope | UserScope, path: string): void {
-    const shared = path.startsWith("@");
-    const own = "chat" in scope && scope.chat !== undefined ? JSON.stringify([scope.user, scope.chat]) : undefined;
+    const folder = path.includes("/") ? path.slice(0, path.lastIndexOf("/") + 1) : "";
+    const over = (target: WatchTarget) => target.path === path || target.path === folder || (target.recursive === true && path.startsWith(target.path));
     for (const [key, watch] of this.#watches) {
-      if (shared ? (JSON.parse(key) as string[])[0] !== scope.user : key !== own) continue;
+      if ((JSON.parse(key) as string[])[0] !== scope.user || !watch.targets.some(over)) continue;
       watch.count += 1;
       for (const ref of watch.told) {
         const pending = ref.deref();
@@ -215,7 +213,7 @@ export class Watches {
   #watch(key: string): Watch {
     let watch = this.#watches.get(key);
     if (watch === undefined) {
-      watch = { whole: false, count: 0, said: new Set(), pins: new Set(), covers: new Set(), told: new Set() };
+      watch = { whole: false, count: 0, said: new Set(), pins: new Set(), covers: new Set(), targets: [], told: new Set() };
       this.#watches.set(key, watch);
     }
     return watch;
@@ -270,6 +268,7 @@ export class Watches {
     }
     watch.watcher = made;
     watch.covers = covers;
+    watch.targets = targets;
     watch.whole = true;
     if (settings.watchIdle !== undefined) watch.idleMs = settings.watchIdle;
     this.#keep(watch);

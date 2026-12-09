@@ -2471,3 +2471,1020 @@ index 82f975a763f2069281a68ab9a6039778215b5c7d..97141cbc8e07e9b03c92925932dcf7dd
  export { DEFAULT_IMAGE_LIMITS, imageLimits, } from "./image-processor.js";
  export { createReadTool } from "./read.js";
  export { createWriteTool } from "./write.js";
+diff --git a/dist/codemode/codemode.d.ts b/dist/codemode/codemode.d.ts
+index 05ee22665d03a4edf7f3d8aeed314cb0928f95c9..5268bd674a34d604ef8b01c0b3dad3f88112ea85 100644
+--- a/dist/codemode/codemode.d.ts
++++ b/dist/codemode/codemode.d.ts
+@@ -36,7 +36,9 @@
+  */
+ import type { Context } from "@earendil-works/chord/context";
+ import { type JsonValue } from "@earendil-works/chord/json";
+-import type { CodemodeSandboxBase } from "@earendil-works/pi-codemode/portable";
++import type { CodemodeLimits, CodemodeSandboxBase, CodemodeWords } from "@earendil-works/pi-codemode/portable";
++import type { CodemodeSourceWords } from "@earendil-works/pi-codemode/source";
++import type { Models } from "@earendil-works/pi-ai";
+ import { type Static } from "@earendil-works/pi-schema";
+ import type { Extension, ToolExecutionApi, ToolRegistration } from "../harness/types.ts";
+ import type { JsonObject } from "../types.ts";
+@@ -83,8 +85,10 @@ type Start = {
+         name: string;
+         spread: boolean;
+     }[];
+-    /** `max_output_tokens` of the script's options line, or the default. */
+-    maxOutputTokens: number;
++    /** `max_output_tokens` of the script's options line, else the host's default; `null`: none. */
++    maxOutputTokens: number | null;
++    /** The host's values the script began under (`CodemodeToolOptions`), so a rerun runs under them; absent in a start kept before they were. */
++    limits?: CodemodeRunLimits;
+     store: Record<string, JsonValue>;
+ };
+ type RunState = {
+@@ -154,15 +158,71 @@ declare const codemodeSchema: import("@earendil-works/pi-schema").Schema<{
+     code: string;
+ }>;
+ export type CodemodeToolInput = Static<typeof codemodeSchema>;
++/** The host's values a script runs under, as its start keeps them. */
++export type CodemodeRunLimits = {
++    memoryLimitBytes?: number | null;
++    maxOutputChars?: number;
++    maxOutputItems?: number;
++    maxStoreValueChars?: number;
++    maxStoreTotalChars?: number;
++    maxConcurrentModelCalls?: number;
++    searchLimit?: number;
++    charsPerToken?: number;
++};
++/**
++ * Every message of code mode the model may read, by its key: the script's result, a failure, a resume refused,
++ * discovery, the model catalog and the model calls. The fills each is given are documented at its use.
++ */
++export type CodemodeWord = "header" | "text_item" | "console_block" | "script_error" | "timed_out" | "aborted" | "sandbox_failed" | "no_calls" | "calls_before" | "truncated" | "full_output" | "full_output_unsaved" | "image_saved" | "image_unsaved" | "images_not_shown" | "cannot_resume_version" | "cannot_resume_sandbox" | "deadline_passed" | "diverged" | "diverged_ended_early" | "diverged_was" | "diverged_not_tool" | "diverged_call" | "diverged_first_count" | "diverged_count" | "diverged_waits" | "diverged_other" | "sandbox_closed" | "nested_truncated" | "nested_truncated_more" | "tool_failed" | "unknown_global" | "describe_tool_expects" | "describe_namespace_expects" | "search_expects_query" | "search_bad_limit" | "search_bad_namespace" | "tool_sample" | CodemodeModelWord;
++/** The messages of the model catalog and the model calls (`models.ts`). */
++export type CodemodeModelWord = "model_done" | "model_stopped" | "value" | "unknown_model_type" | "provider_not_string" | "catalog_expects" | "model_expects" | "model_expects_none" | "model_list_hint" | "model_wrong_type" | "model_unknown" | "classify_expected" | "classify_context" | "classify_state" | "classify_images" | "classify_image" | "classify_questions" | "classify_question" | "classify_instructions" | "classify_choice" | "classify_score" | "classify_bool" | "classify_type" | "images_expected" | "images_context" | "images_input" | "images_block";
++/** The host's words of a message, given its key and fills; `undefined` leaves the English. */
++export type CodemodeToolWords = (key: CodemodeWord, fills: Readonly<Record<string, string | number | boolean>>) => string | undefined;
++/** How code mode words a message: the host's words, else `english`. */
++export type CodemodeSay = (key: CodemodeWord, fills: Readonly<Record<string, string | number | boolean>>, english: string) => string;
++/**
++ * The model catalog a script reads, in place of the Harness's `Models`; where it has `classify` or `generateImages`,
++ * a script's call of it is made through it too.
++ */
++export type CodemodeModels = Pick<Models, "getModelsOfType" | "getAvailableOfType" | "getModelOfType"> & Partial<Pick<Models, "classify" | "generateImages">>;
+ export type CodemodeToolOptions = {
+     /** Runs the scripts: `CodemodeSandbox` on Node, `RemoteCodemodeSandbox` on Cloudflare. */
+     readonly sandbox: CodemodeSandboxBase;
+     /** Estimated tokens the tool declarations in the `codemode` section may use. Default 3000. */
+     readonly inlineBudget?: number;
+-    /** Give scripts `models.*`: the model catalog, classifiers, and image generation. Default true. */
+-    readonly models?: boolean;
++    /**
++     * Give scripts `models.*`: the model catalog, classifiers, and image generation. Default true. An object gives them
++     * and is the catalog they read, and the models `models.classify()` and `models.generateImages()` resolve, in place
++     * of the Harness's `Models`.
++     */
++    readonly models?: boolean | CodemodeModels;
+     /** @internal Host functions scripts call as globals. */
+     readonly globals?: readonly CodemodeGlobal[];
++    /** The deadline of a script whose options line sets none, in ms. Default: none. */
++    readonly timeoutMs?: number;
++    /** The output budget of a script whose options line sets none, in tokens; `null`: none. Default 10,000. */
++    readonly maxOutputTokens?: number | null;
++    /** `models.classify()` and `models.generateImages()` calls one script may have in flight. Default 4. */
++    readonly maxConcurrentModelCalls?: number;
++    /** Hits `searchTools()` gives where the script names no limit. Default 8. */
++    readonly searchLimit?: number;
++    /** Characters to a token, for the output budget and what the result says of it. Default 4. */
++    readonly charsPerToken?: number;
++    /** A script's heap, in place of the sandbox's; `null`: none. */
++    readonly memoryLimitBytes?: number | null;
++    /** A script's limits on output and store, in place of the sandbox's. */
++    readonly limits?: CodemodeLimits;
++    /** The tool's own output limits, and the bound of its result. Default 4 MiB and 100,000 lines. */
++    readonly outputLimits?: {
++        readonly maxBytes: number;
++        readonly maxLines: number;
++    };
++    /** The words of every message of the tool's result and of its model calls. */
++    readonly words?: CodemodeToolWords;
++    /** The words of what a script's own code reads, and of the sandbox's host side. */
++    readonly sandboxWords?: CodemodeWords;
++    /** The words of what is wrong with a script's options line. */
++    readonly sourceWords?: CodemodeSourceWords;
+ };
+ /** The code mode tool. Scripts call the conversation's callable tools as `tools.<name>(args)`. */
+ export declare function createCodemodeTool(options: CodemodeToolOptions): ToolRegistration<typeof codemodeSchema>;
+diff --git a/dist/codemode/codemode.js b/dist/codemode/codemode.js
+index 6fafd93d0c6a167a61768777812d714e6bf07dd5..92c13fd1473ce8fffb6115392f725e6053cf7cc0 100644
+--- a/dist/codemode/codemode.js
++++ b/dist/codemode/codemode.js
+@@ -1,6 +1,6 @@
+ import { ownedSlice } from "@earendil-works/chord/delta";
+ import { copyJson } from "@earendil-works/chord/json";
+-import { toCodemodeIdentifier } from "@earendil-works/pi-codemode/declarations";
++import { renderToolSignature, toCodemodeIdentifier } from "@earendil-works/pi-codemode/declarations";
+ import { CODEMODE_SOURCE_GRAMMAR, parseCodemodeSource } from "@earendil-works/pi-codemode/source";
+ import { obj, str } from "@earendil-works/pi-schema";
+ import { defineDoc } from "../documents.js";
+@@ -8,7 +8,7 @@ import { errorMessage } from "../errors.js";
+ import { defineExtension, defineTool, section } from "../harness/define.js";
+ import { NestedCallDoc } from "../harness/tool.js";
+ import { rankDocuments } from "../search.js";
+-import { codemodeDescription, codemodeSection, DEFAULT_CODEMODE_INLINE_BUDGET, declaredNamespaces, namespacesOf, sampleOf, } from "./describe.js";
++import { codemodeDescription, codemodeSection, DEFAULT_CODEMODE_INLINE_BUDGET, declarationOf, declaredNamespaces, namespacesOf, sampleOf, } from "./describe.js";
+ import { CATALOG_GLOBALS, CODEMODE_INTERNAL_PREFIX, catalogCall, createModelTools, GENERATE_IMAGES_TOOL, MAX_CONCURRENT_MODEL_CALLS, MODEL_CALLS, } from "./models.js";
+ import { DEFAULT_MAX_OUTPUT_TOKENS, formatResult } from "./output.js";
+ /**
+@@ -66,7 +66,7 @@ export function createCodemodeTool(options) {
+         name: CODEMODE_TOOL_NAME,
+         description: codemodeDescription(options.models !== false),
+         parameters: codemodeSchema,
+-        outputLimits: OUTPUT_LIMITS,
++        outputLimits: options.outputLimits ?? OUTPUT_LIMITS,
+         // Capable models write the script as raw text instead of a JSON-escaped string; pi-ai applies it only for them.
+         constrainedSampling: { type: "grammar", variants: { openai_lark: CODEMODE_SOURCE_GRAMMAR } },
+         callers: ["model"],
+@@ -80,7 +80,7 @@ export function createCodemodeTool(options) {
+ export function createCodemodeExtension(options) {
+     return defineExtension({
+         name: "codemode",
+-        tools: [createCodemodeTool(options), ...(options.models === false ? [] : createModelTools())],
++        tools: [createCodemodeTool(options), ...(options.models === false ? [] : createModelTools(options))],
+         sections: [
+             section("codemode", (input) => codemodeSection(
+             // Deferred tools are found with `searchTools()`, as the coding agent leaves them out too.
+@@ -94,7 +94,7 @@ export function createCodemodeExtension(options) {
+  * resolves with its text output, images left out, as its declaration says. Any other error rejects, with its text: a
+  * schema-less tool's output, else its error diagnostics.
+  */
+-function outcomeOf(name, structured, result) {
++function outcomeOf(name, structured, result, say) {
+     const value = structured ? result.structuredOutput : textOf(result.structuredOutput);
+     if (!result.isError || (structured && value !== undefined))
+         return { ok: true, value };
+@@ -105,7 +105,7 @@ function outcomeOf(name, structured, result) {
+         .join("\n");
+     return {
+         ok: false,
+-        message: message || diagnostics || `Tool ${name} failed`,
++        message: message || diagnostics || say("tool_failed", { tool: name }, `Tool ${name} failed`),
+         ...(value === undefined ? {} : { properties: { structuredOutput: value } }),
+     };
+ }
+@@ -123,9 +123,45 @@ function isText(item) {
+ function errorResult(message) {
+     return { output: [{ type: "text", text: message }], isError: true };
+ }
++/** A whole number at least 0, or `null` for none: a value a start keeps of the host's options. */
++function kept(value) {
++    return value === null || (typeof value === "number" && Number.isFinite(value) && value >= 0) ? value : undefined;
++}
++/** The values a script runs under, from the host's options, as its start keeps them: JSON, each only where given. */
++function runLimitsOf(options) {
++    const limits = {};
++    const given = {
++        memoryLimitBytes: kept(options.memoryLimitBytes),
++        maxOutputChars: kept(options.limits?.maxOutputChars),
++        maxOutputItems: kept(options.limits?.maxOutputItems),
++        maxStoreValueChars: kept(options.limits?.maxStoreValueChars),
++        maxStoreTotalChars: kept(options.limits?.maxStoreTotalChars),
++        maxConcurrentModelCalls: kept(options.maxConcurrentModelCalls),
++        searchLimit: kept(options.searchLimit),
++        charsPerToken: kept(options.charsPerToken),
++    };
++    for (const [key, value] of Object.entries(given))
++        if (value !== undefined)
++            limits[key] = value;
++    return limits;
++}
++/** What a run of the sandbox is started with of a start's values, and the host's words for it. */
++function runOptionsOf(limits, words) {
++    const sandbox = {};
++    for (const key of ["maxOutputChars", "maxOutputItems", "maxStoreValueChars", "maxStoreTotalChars"])
++        if (typeof limits[key] === "number")
++            sandbox[key] = limits[key];
++    return {
++        ...(limits.memoryLimitBytes === undefined ? {} : { memoryLimitBytes: limits.memoryLimitBytes }),
++        ...(Object.keys(sandbox).length === 0 ? {} : { limits: sandbox }),
++        ...(words === undefined ? {} : { words }),
++    };
++}
+ /** One execution of the code mode tool: a first run, or a rerun after a restart that replays the journal. */
+ class CodemodeCall {
+     options;
++    /** A message by its key: the host's words (`CodemodeToolOptions.words`), else the English. */
++    say = (key, fills, english) => this.options.words?.(key, fills) ?? english;
+     api;
+     context;
+     controller = new AbortController();
+@@ -186,13 +222,14 @@ class CodemodeCall {
+         });
+     }
+     async execute(source) {
+-        const { code, options: sourceOptions } = parseCodemodeSource(source);
++        const { code, options: sourceOptions } = parseCodemodeSource(source, this.options.sourceWords);
+         const { api, context } = this;
+         const agent = await api.agent(context);
+         const tools = agent.callable.map((tool) => ({
+             name: tool.name,
+             jsName: toCodemodeIdentifier(tool.name),
+-            description: sampleOf(tool),
++            // What `describeTool()` and `searchTools()` give of it: its description and its declaration, in the host's words.
++            description: this.say("tool_sample", { description: tool.description?.trim() ?? "", declaration: `declare const tools: { ${renderToolSignature(declarationOf(tool))} };` }, sampleOf(tool)),
+             ...(tool.structuredOutputSchema === undefined ? {} : { structured: true }),
+             ...(tool.name.startsWith(CODEMODE_INTERNAL_PREFIX) ? { hidden: true } : {}),
+         }));
+@@ -221,7 +258,8 @@ class CodemodeCall {
+             const rerun = run.start !== undefined;
+             if (run.start === undefined) {
+                 const store = await tx.doc(CodemodeStoreDoc, api.conversationId);
+-                const timeout = sourceOptions.timeoutMs;
++                // The script's own line first, else the host's default; with neither, none.
++                const timeout = sourceOptions.timeoutMs ?? this.options.timeoutMs;
+                 run.start = {
+                     version: CODEMODE_MODULE_VERSION,
+                     startedAt: now,
+@@ -230,7 +268,10 @@ class CodemodeCall {
+                     tools,
+                     namespaces,
+                     globals,
+-                    maxOutputTokens: sourceOptions.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
++                    // `null`: no budget, where the host gives none and the script asks for none.
++                    maxOutputTokens: sourceOptions.maxOutputTokens ?? (this.options.maxOutputTokens === undefined ? DEFAULT_MAX_OUTPUT_TOKENS : this.options.maxOutputTokens),
++                    // The values the script runs under, kept so that a rerun after a restart runs under them too.
++                    limits: runLimitsOf(this.options),
+                     store: copyJson(store.values),
+                 };
+             }
+@@ -255,11 +296,11 @@ class CodemodeCall {
+         // A loop, not spread arguments: a journal can hold more entries than a call takes arguments.
+         this.durableIssued = found.journal.reduce((max, entry) => Math.max(max, entry.issuedAfter ?? 0), found.firstIssued ?? 0);
+         if (this.start.version !== CODEMODE_MODULE_VERSION) {
+-            return this.decide(errorResult(`The script cannot resume: it started under code mode version ${this.start.version}, this is ${CODEMODE_MODULE_VERSION}.`));
++            return this.decide(errorResult(this.say("cannot_resume_version", { was: this.start.version, now: CODEMODE_MODULE_VERSION }, `The script cannot resume: it started under code mode version ${this.start.version}, this is ${CODEMODE_MODULE_VERSION}.`)));
+         }
+         const remaining = this.start.deadline === undefined ? undefined : this.start.deadline - this.api.now();
+         if (remaining !== undefined && remaining <= 0) {
+-            return this.decide(errorResult(`Script timed out: its deadline passed while it was interrupted.`));
++            return this.decide(errorResult(this.say("deadline_passed", {}, `Script timed out: its deadline passed while it was interrupted.`)));
+         }
+         const onAbort = () => this.controller.abort(context.abortSignal?.reason);
+         context.abortSignal?.addEventListener("abort", onAbort, { once: true });
+@@ -274,6 +315,8 @@ class CodemodeCall {
+                 store: this.start.store,
+                 signal: this.controller.signal,
+                 ...(remaining === undefined ? {} : { timeoutMs: remaining }),
++                // As it began: a start recorded before these were kept runs under the host's values now.
++                ...runOptionsOf(this.start.limits ?? runLimitsOf(this.options), this.options.sandboxWords),
+                 onStarted: (fingerprint) => void this.checkFingerprint(fingerprint),
+                 onCall: (call) => this.onCall(call),
+                 onIdle: (seq, issued) => this.onIdle(seq, issued),
+@@ -295,7 +338,7 @@ class CodemodeCall {
+                         context.abortSignal.addEventListener("abort", () => resolve(), { once: true });
+                 });
+                 context.abortSignal?.throwIfAborted();
+-                throw new Error("The code mode sandbox was closed while the script ran");
++                throw new Error(this.say("sandbox_closed", {}, "The code mode sandbox was closed while the script ran"));
+             }
+             // A replay that ends where the live run went on is a divergence (design §4.3).
+             const during = result.during;
+@@ -308,7 +351,7 @@ class CodemodeCall {
+                     : this.replayed[during.seq - 1]?.issuedAfter !== undefined) ||
+                     this.replayed.slice(during.seq).some((entry) => entry.id > during.issued);
+                 if (continued) {
+-                    return this.decide(errorResult(`The script took a different path when resumed after a restart: it ended after result ${during.seq}, where it went on before.`));
++                    return this.decide(errorResult(this.divergence(this.say("diverged_ended_early", { seq: during.seq }, `it ended after result ${during.seq}, where it went on before.`))));
+                 }
+             }
+             return this.complete(result);
+@@ -317,6 +360,10 @@ class CodemodeCall {
+             context.abortSignal?.removeEventListener("abort", onAbort);
+         }
+     }
++    /** The words of a script that took another path when resumed, with what it did. */
++    divergence(detail) {
++        return this.say("diverged", { detail }, `The script took a different path when resumed after a restart: ${detail}`);
++    }
+     /** Store an outcome the call decided, and end the VM if it runs; returns the outcome. */
+     async decide(decided) {
+         const result = { ...decided, details: this.details() };
+@@ -330,7 +377,7 @@ class CodemodeCall {
+     diverge(message) {
+         if (this.ended !== undefined || this.failure !== undefined)
+             return;
+-        const result = errorResult(`The script took a different path when resumed after a restart: ${message}`);
++        const result = errorResult(this.divergence(message));
+         this.ended = result;
+         this.decide(result).then(() => this.controller.abort(new Error(message)), (error) => this.fail(error));
+     }
+@@ -357,14 +404,16 @@ class CodemodeCall {
+             diagnostics.push({
+                 severity: "warn",
+                 code: "nested_output_truncated",
+-                message: `Additional nested calls with truncated output: ${omitted}.`,
++                message: this.say("nested_truncated_more", { count: omitted }, `Additional nested calls with truncated output: ${omitted}.`),
+             });
+         const formatted = await formatResult(result, {
+             generatedImages: this.generatedImages,
+             wallMs: this.api.now() - this.start.startedAt,
+             maxOutputTokens: this.start.maxOutputTokens,
+             calls: details.calls,
+-            limits: OUTPUT_LIMITS,
++            limits: this.options.outputLimits ?? OUTPUT_LIMITS,
++            charsPerToken: this.start.limits?.charsPerToken ?? this.options.charsPerToken,
++            say: this.say,
+             write: this.outputFiles(),
+         });
+         const tool = {
+@@ -428,7 +477,7 @@ class CodemodeCall {
+         const recorded = this.start.fingerprint;
+         if (recorded !== undefined) {
+             if (recorded !== fingerprint) {
+-                this.ended = errorResult(`The script cannot resume: the sandbox changed since it started (${recorded} -> ${fingerprint}).`);
++                this.ended = errorResult(this.say("cannot_resume_sandbox", { was: recorded, now: fingerprint }, `The script cannot resume: the sandbox changed since it started (${recorded} -> ${fingerprint}).`));
+                 await this.decide(this.ended).catch((error) => this.fail(error));
+                 this.controller.abort(new Error("Sandbox fingerprint changed"));
+                 return;
+@@ -475,7 +524,7 @@ class CodemodeCall {
+         const entry = this.replayed[index];
+         if (entry.global !== undefined) {
+             if (call.target !== "global" || call.name !== entry.global.name || !sameJson(call.args, entry.global.args)) {
+-                this.diverge(`call ${call.id} is ${describe(call)}, but was a call to ${entry.global.name}`);
++                this.diverge(this.say("diverged_was", { id: call.id, call: describe(call), was: entry.global.name }, `call ${call.id} is ${describe(call)}, but was a call to ${entry.global.name}`));
+                 return;
+             }
+             this.ready.set(call.id, entry.global.outcome);
+@@ -483,7 +532,7 @@ class CodemodeCall {
+             return;
+         }
+         if (call.target !== "tool") {
+-            this.diverge(`call ${call.id} is ${describe(call)}, but was a tool call`);
++            this.diverge(this.say("diverged_not_tool", { id: call.id, call: describe(call) }, `call ${call.id} is ${describe(call)}, but was a tool call`));
+             return;
+         }
+         void this.gate
+@@ -498,7 +547,7 @@ class CodemodeCall {
+                 this.fail(error);
+             // The key names another tool or other arguments.
+             else
+-                this.diverge(`call ${call.id} is ${describe(call)}: ${errorMessage(error)}`);
++                this.diverge(this.say("diverged_call", { id: call.id, call: describe(call), error: errorMessage(error) }, `call ${call.id} is ${describe(call)}: ${errorMessage(error)}`));
+         });
+     }
+     /** Replay: deliver journaled results in journal order, each once the VM has issued its call. */
+@@ -521,8 +570,8 @@ class CodemodeCall {
+             const recorded = seq === 0 ? this.firstIssued : this.replayed[seq - 1].issuedAfter;
+             if (recorded !== undefined && recorded !== issued) {
+                 this.diverge(seq === 0
+-                    ? `its first run made ${issued} calls, where it had made ${recorded}`
+-                    : `after result ${seq} it had made ${issued} calls, where it had made ${recorded}`);
++                    ? this.say("diverged_first_count", { made: issued, had: recorded }, `its first run made ${issued} calls, where it had made ${recorded}`)
++                    : this.say("diverged_count", { seq, made: issued, had: recorded }, `after result ${seq} it had made ${issued} calls, where it had made ${recorded}`));
+                 return;
+             }
+         }
+@@ -544,7 +593,7 @@ class CodemodeCall {
+         const next = this.replayed[seq];
+         if (next !== undefined) {
+             if (next.id > issued)
+-                this.diverge(`it waits without making call ${next.id}, which it made before`);
++                this.diverge(this.say("diverged_waits", { id: next.id }, `it waits without making call ${next.id}, which it made before`));
+             return;
+         }
+         // The last replayed result is acknowledged: continue live, admitting the calls the journal did not have once their
+@@ -578,7 +627,7 @@ class CodemodeCall {
+                 if (this.stopped)
+                     return;
+                 if (other !== undefined) {
+-                    this.diverge(`call ${call.id} is ${describe(call)}, but was ${other}`);
++                    this.diverge(this.say("diverged_other", { id: call.id, call: describe(call), was: other }, `call ${call.id} is ${describe(call)}, but was ${other}`));
+                     return;
+                 }
+             }
+@@ -640,7 +689,7 @@ class CodemodeCall {
+                 this.fail(error);
+             // A key an earlier attempt admitted with another tool or other arguments: this attempt took another path.
+             else
+-                this.diverge(`call ${call.id} is ${describe(call)}: ${errorMessage(error)}`);
++                this.diverge(this.say("diverged_call", { id: call.id, call: describe(call), error: errorMessage(error) }, `call ${call.id} is ${describe(call)}: ${errorMessage(error)}`));
+         });
+     }
+     async callTool(call) {
+@@ -669,7 +718,7 @@ class CodemodeCall {
+         // A structured tool's preview may be cut even though its value for scripts is complete.
+         if (!structured && result.diagnostics.length > 0 && !this.stopped)
+             this.noteTruncation(call, result.diagnostics);
+-        const outcome = outcomeOf(call.name, structured, result);
++        const outcome = outcomeOf(call.name, structured, result, this.say);
+         this.finishRow(call.id, outcome, result);
+         return outcome;
+     }
+@@ -709,7 +758,7 @@ class CodemodeCall {
+             this.truncations.pop();
+         }
+         const spill = diagnostics.find((note) => note.code === "full_output");
+-        let message = cut(`tools.${toCodemodeIdentifier(call.name)}: ${truncated.message}`, MAX_TRUNCATION_MESSAGE_CHARS);
++        let message = cut(this.say("nested_truncated", { tool: `tools.${toCodemodeIdentifier(call.name)}`, message: truncated.message }, `tools.${toCodemodeIdentifier(call.name)}: ${truncated.message}`), MAX_TRUNCATION_MESSAGE_CHARS);
+         if (spill !== undefined)
+             message += `\n${cut(spill.message, MAX_TRUNCATION_MESSAGE_CHARS)}`;
+         this.truncations.push({ id: call.id, message });
+@@ -727,13 +776,13 @@ class CodemodeCall {
+         const catalog = CATALOG_GLOBALS.includes(call.name);
+         const global = discovery || catalog ? undefined : this.options.globals?.find((candidate) => candidate.name === call.name);
+         if (!discovery && !catalog && global === undefined)
+-            return { ok: false, message: `Unknown global ${call.name}` };
++            return { ok: false, message: this.say("unknown_global", { name: call.name }, `Unknown global ${call.name}`) };
+         try {
+             // `undefined` stays undefined: the journal omits the value, and a replay resolves with undefined again.
+             const value = discovery
+                 ? this.discover(call)
+                 : catalog
+-                    ? await catalogCall(call.name, call.args, this.api.models, this.context)
++                    ? await catalogCall(call.name, call.args, typeof this.options.models === "object" ? this.options.models : this.api.models, this.context, this.say)
+                     : await global.execute(call.args, this.api, this.context);
+             return { ok: true, value };
+         }
+@@ -744,7 +793,7 @@ class CodemodeCall {
+         }
+     }
+     async modelSlot() {
+-        if (this.modelCalls >= MAX_CONCURRENT_MODEL_CALLS) {
++        if (this.modelCalls >= (this.start.limits?.maxConcurrentModelCalls ?? this.options.maxConcurrentModelCalls ?? MAX_CONCURRENT_MODEL_CALLS)) {
+             await new Promise((resolve) => this.modelWaiters.push(resolve));
+         }
+         this.modelCalls++;
+@@ -763,13 +812,13 @@ class CodemodeCall {
+         if (call.name === "describeTool") {
+             const [name] = args;
+             if (typeof name !== "string")
+-                throw new Error("describeTool() expects a tool name");
++                throw new Error(this.say("describe_tool_expects", {}, "describeTool() expects a tool name"));
+             return tools.find((tool) => tool.name === name || tool.jsName === name)?.description;
+         }
+         if (call.name === "describeNamespace") {
+             const [name] = args;
+             if (typeof name !== "string")
+-                throw new Error("describeNamespace() expects a namespace name");
++                throw new Error(this.say("describe_namespace_expects", {}, "describeNamespace() expects a namespace name"));
+             const namespace = namespaces.find((candidate) => matchesNamespace(candidate, name));
+             if (namespace === undefined)
+                 return undefined;
+@@ -782,14 +831,14 @@ class CodemodeCall {
+         }
+         const [query, options] = args;
+         if (typeof query !== "string")
+-            throw new Error("searchTools() expects a query string");
+-        const limit = options?.limit ?? DEFAULT_SEARCH_LIMIT;
++            throw new Error(this.say("search_expects_query", {}, "searchTools() expects a query string"));
++        const limit = options?.limit ?? this.start.limits?.searchLimit ?? this.options.searchLimit ?? DEFAULT_SEARCH_LIMIT;
+         if (typeof limit !== "number" || !Number.isInteger(limit) || limit <= 0) {
+-            throw new Error("searchTools() limit must be a positive integer");
++            throw new Error(this.say("search_bad_limit", {}, "searchTools() limit must be a positive integer"));
+         }
+         const namespace = options?.namespace;
+         if (namespace !== undefined && namespace !== null && typeof namespace !== "string") {
+-            throw new Error("searchTools() namespace must be a string");
++            throw new Error(this.say("search_bad_namespace", {}, "searchTools() namespace must be a string"));
+         }
+         const documents = tools.flatMap((tool) => {
+             const own = namespaceOfTool(tool.name);
+diff --git a/dist/codemode/index.d.ts b/dist/codemode/index.d.ts
+index 8674287084a2b7bdd32a2d2e8810334aaf81e5aa..c4df11c5e5ff1526c48ca258072e25d2fae11f32 100644
+--- a/dist/codemode/index.d.ts
++++ b/dist/codemode/index.d.ts
+@@ -1,3 +1,5 @@
+-export { CODEMODE_MODULE_VERSION, CODEMODE_TOOL_NAME, type CodemodeGlobal, type CodemodeNestedCall, CodemodeStoreDoc, type CodemodeToolDetails, type CodemodeToolInput, type CodemodeToolOptions, createCodemodeExtension, createCodemodeTool, } from "./codemode.ts";
++export { CODEMODE_MODULE_VERSION, CODEMODE_TOOL_NAME, type CodemodeGlobal, type CodemodeModels, type CodemodeModelWord, type CodemodeNestedCall, type CodemodeRunLimits, type CodemodeSay, CodemodeStoreDoc, type CodemodeToolDetails, type CodemodeToolInput, type CodemodeToolOptions, type CodemodeToolWords, type CodemodeWord, createCodemodeExtension, createCodemodeTool, } from "./codemode.ts";
+ export { DEFAULT_CODEMODE_INLINE_BUDGET, namespacesOf } from "./describe.ts";
++export { CLASSIFY_TOOL, CODEMODE_INTERNAL_PREFIX, createModelTools, GENERATE_IMAGES_TOOL, MAX_CONCURRENT_MODEL_CALLS, } from "./models.ts";
++export { DEFAULT_MAX_OUTPUT_TOKENS } from "./output.ts";
+ //# sourceMappingURL=index.d.ts.map
+\ No newline at end of file
+diff --git a/dist/codemode/index.js b/dist/codemode/index.js
+index 46d35813d61288d7bc567881d56bc2168d9e3b84..fd02a030d5d4a0b052a230795b8cf9f90d3493b8 100644
+--- a/dist/codemode/index.js
++++ b/dist/codemode/index.js
+@@ -1,3 +1,5 @@
+ export { CODEMODE_MODULE_VERSION, CODEMODE_TOOL_NAME, CodemodeStoreDoc, createCodemodeExtension, createCodemodeTool, } from "./codemode.js";
+ export { DEFAULT_CODEMODE_INLINE_BUDGET, namespacesOf } from "./describe.js";
++export { CLASSIFY_TOOL, CODEMODE_INTERNAL_PREFIX, createModelTools, GENERATE_IMAGES_TOOL, MAX_CONCURRENT_MODEL_CALLS, } from "./models.js";
++export { DEFAULT_MAX_OUTPUT_TOKENS } from "./output.js";
+ //# sourceMappingURL=index.js.map
+\ No newline at end of file
+diff --git a/dist/codemode/models.d.ts b/dist/codemode/models.d.ts
+index 60c3bb68ccc0aff8d127d8a9b54e1ef6590f17a8..d1d3d922757531dc124a0cd72590737d65382078 100644
+--- a/dist/codemode/models.d.ts
++++ b/dist/codemode/models.d.ts
+@@ -10,6 +10,7 @@
+ import type { Context } from "@earendil-works/chord/context";
+ import type { JsonValue } from "@earendil-works/chord/json";
+ import type { Models } from "@earendil-works/pi-ai";
++import type { CodemodeModels, CodemodeSay, CodemodeToolWords } from "./codemode.ts";
+ import type { ToolRegistration } from "../harness/types.ts";
+ /** Reserved names of code mode's internal tools; they are never listed to scripts or the model. */
+ export declare const CODEMODE_INTERNAL_PREFIX = "pi.codemode.";
+@@ -22,8 +23,19 @@ export declare const CATALOG_GLOBALS: readonly ["models.getModelsOfType", "model
+ /** `models.classify()` and `models.generateImages()` calls one script may have in flight; the rest wait. */
+ export declare const MAX_CONCURRENT_MODEL_CALLS = 4;
+ export declare const MODELS_DESCRIPTION: string;
++/** How the host's words of `options` word a message, else its English. */
++export declare function sayOf(options: {
++    readonly words?: CodemodeToolWords;
++} | undefined): CodemodeSay;
+ /** The catalog functions: what a script's call of `name` with `args` (the argument list) resolves to. */
+-export declare function catalogCall(name: string, args: unknown, models: Models, context: Context): Promise<JsonValue | undefined>;
+-/** The internal tools behind `models.classify()` and `models.generateImages()`. */
+-export declare function createModelTools(): ToolRegistration[];
++export declare function catalogCall(name: string, args: unknown, models: CodemodeModels | Models, context: Context, say?: CodemodeSay): Promise<JsonValue | undefined>;
++/**
++ * The internal tools behind `models.classify()` and `models.generateImages()`. `options.models`, an object, is what
++ * they resolve a script's model in, in place of the Harness's `Models`, and makes the call where it has the method;
++ * `options.words` words their messages.
++ */
++export declare function createModelTools(options?: {
++    readonly models?: boolean | CodemodeModels;
++    readonly words?: CodemodeToolWords;
++}): ToolRegistration[];
+ //# sourceMappingURL=models.d.ts.map
+\ No newline at end of file
+diff --git a/dist/codemode/models.js b/dist/codemode/models.js
+index 65fca86484dda7e40d9992a9f8c2ec0b72c8489b..e45ea104e54894386966fe0d2ce84b22d0047912 100644
+--- a/dist/codemode/models.js
++++ b/dist/codemode/models.js
+@@ -28,34 +28,46 @@ export const MODELS_DESCRIPTION = [
+ function isRecord(value) {
+     return typeof value === "object" && value !== null && !Array.isArray(value);
+ }
+-/** A script value in an error message: `undefined`, `a string`, `an array`, or its keys (`{ prompt }`). */
+-function describeValue(value) {
++/** The English where the host gives no words (`CodemodeToolOptions.words`). */
++const english = (_key, _fills, text) => text;
++/** How the host's words of `options` word a message, else its English. */
++export function sayOf(options) {
++    const words = options?.words;
++    return words === undefined ? english : (key, fills, text) => words(key, fills) ?? text;
++}
++/**
++ * A script value in an error message: `undefined`, `a string`, `an array`, or its keys (`{ prompt }`). The host words
++ * it by its kind (`undefined`, `null`, `empty_array`, `array`, `empty_object`, `object` with `keys`, or the value's
++ * type), as the fill `got` of the message it goes into.
++ */
++function describeValue(value, say) {
+     if (value === undefined || value === null)
+-        return String(value);
++        return say("value", { kind: String(value) }, String(value));
+     if (Array.isArray(value))
+-        return value.length === 0 ? "an empty array" : "an array";
++        return value.length === 0 ? say("value", { kind: "empty_array" }, "an empty array") : say("value", { kind: "array" }, "an array");
+     if (typeof value === "object") {
+         const keys = Object.keys(value);
+         if (keys.length === 0)
+-            return "{}";
+-        return `{ ${keys.slice(0, 6).join(", ")}${keys.length > 6 ? ", ..." : ""} }`;
++            return say("value", { kind: "empty_object" }, "{}");
++        const named = `${keys.slice(0, 6).join(", ")}${keys.length > 6 ? ", ..." : ""}`;
++        return say("value", { kind: "object", keys: named }, `{ ${named} }`);
+     }
+-    return typeof value === "string" ? "a string" : `a ${typeof value}`;
++    return say("value", { kind: typeof value }, typeof value === "string" ? "a string" : `a ${typeof value}`);
+ }
+ /** `an image`, `a classifier`. */
+ function withArticle(word) {
+     return `${/^[aeiou]/.test(word) ? "an" : "a"} ${word}`;
+ }
+-function toModelType(value) {
++function toModelType(value, say) {
+     if (typeof value === "string" && MODEL_TYPES.has(value))
+         return value;
+-    throw new Error(`Unknown model type ${JSON.stringify(value)}. Use "chat", "image", or "classifier".`);
++    throw new Error(say("unknown_model_type", { type: JSON.stringify(value) ?? String(value) }, `Unknown model type ${JSON.stringify(value)}. Use "chat", "image", or "classifier".`));
+ }
+-function toProvider(value) {
++function toProvider(value, say) {
+     if (value === undefined || value === null)
+         return undefined;
+     if (typeof value !== "string")
+-        throw new Error("provider must be a string");
++        throw new Error(say("provider_not_string", {}, "provider must be a string"));
+     return value;
+ }
+ /** Catalog entry for scripts. `headers` is dropped because configured headers can carry credentials. */
+@@ -65,85 +77,94 @@ function toModelInfo(model) {
+     return JSON.parse(JSON.stringify(info));
+ }
+ /** The catalog functions: what a script's call of `name` with `args` (the argument list) resolves to. */
+-export async function catalogCall(name, args, models, context) {
++export async function catalogCall(name, args, models, context, say = english) {
+     const list = Array.isArray(args) ? args : [];
+     const [type, provider, id] = list;
+     if (name === "models.getModelsOfType")
+-        return models.getModelsOfType(toModelType(type), toProvider(provider)).map(toModelInfo);
++        return models.getModelsOfType(toModelType(type, say), toProvider(provider, say)).map(toModelInfo);
+     if (name === "models.getAvailableOfType") {
+-        const available = await models.getAvailableOfType(toModelType(type), toProvider(provider), {
++        const available = await models.getAvailableOfType(toModelType(type, say), toProvider(provider, say), {
+             ...(context.abortSignal === undefined ? {} : { signal: context.abortSignal }),
+         });
+         return available.map(toModelInfo);
+     }
+     if (typeof provider !== "string" || typeof id !== "string") {
+-        throw new Error(`models.getModelOfType(type, provider, id) expects three strings, got (${list.map(describeValue).join(", ")}). The provider and the id are separate arguments, for example models.getModelOfType("classifier", "typesafe", "jev-latest").`);
++        const got = list.map((value) => describeValue(value, say)).join(", ");
++        throw new Error(say("catalog_expects", { got }, `models.getModelOfType(type, provider, id) expects three strings, got (${got}). The provider and the id are separate arguments, for example models.getModelOfType("classifier", "typesafe", "jev-latest").`));
+     }
+-    const model = models.getModelOfType(toModelType(type), provider, id);
++    const model = models.getModelOfType(toModelType(type, say), provider, id);
+     return model === undefined ? undefined : toModelInfo(model);
+ }
+ const CLASSIFIER_CONTEXT_SHAPE = '{ state: { ... }, images?: [{ type: "image", data: <base64>, mimeType }], questions: { <id>: { type: "choice", instructions, criteria: { <label>: <meaning> } } | { type: "score", instructions, criteria: [<lowest level>, ..., <highest level>] } | { type: "bool", instructions, criteria: { true: <meaning>, false: <meaning> } } } }';
+ /** Check a script's classifier context, so mistakes fail with the expected shape instead of a provider error. */
+-function checkClassifierContext(context) {
+-    const fail = (problem) => new Error(`models.classify() ${problem}. Expected context: ${CLASSIFIER_CONTEXT_SHAPE}.`);
++function checkClassifierContext(context, say) {
++    const fail = (key, fills, problem) => {
++        const said = say(key, fills, problem);
++        return new Error(say("classify_expected", { problem: said }, `models.classify() ${said}. Expected context: ${CLASSIFIER_CONTEXT_SHAPE}.`));
++    };
++    const got = (value) => describeValue(value, say);
+     if (!isRecord(context))
+-        throw fail(`expects a context object as its second argument, got ${describeValue(context)}`);
++        throw fail("classify_context", { got: got(context) }, `expects a context object as its second argument, got ${got(context)}`);
+     if (!isRecord(context.state))
+-        throw fail(`context.state must be an object, got ${describeValue(context.state)}`);
++        throw fail("classify_state", { got: got(context.state) }, `context.state must be an object, got ${got(context.state)}`);
+     const { images } = context;
+     if (images !== undefined) {
+         if (!Array.isArray(images))
+-            throw fail(`context.images must be an array, got ${describeValue(images)}`);
++            throw fail("classify_images", { got: got(images) }, `context.images must be an array, got ${got(images)}`);
+         images.forEach((image, index) => {
+             if (!isRecord(image) ||
+                 image.type !== "image" ||
+                 typeof image.data !== "string" ||
+                 typeof image.mimeType !== "string") {
+-                throw fail(`context.images[${index}] must be an image block, got ${describeValue(image)}`);
++                throw fail("classify_image", { index, got: got(image) }, `context.images[${index}] must be an image block, got ${got(image)}`);
+             }
+         });
+     }
+     const { questions } = context;
+     if (!isRecord(questions) || Object.keys(questions).length === 0) {
+-        throw fail(`context.questions must map question IDs to questions, got ${describeValue(questions)}`);
++        throw fail("classify_questions", { got: got(questions) }, `context.questions must map question IDs to questions, got ${got(questions)}`);
+     }
+     const isStrings = (values) => values.length > 0 && values.every((value) => typeof value === "string");
+     for (const [id, question] of Object.entries(questions)) {
+         const at = `context.questions.${id}`;
+         if (!isRecord(question))
+-            throw fail(`${at} must be a question object, got ${describeValue(question)}`);
++            throw fail("classify_question", { at, got: got(question) }, `${at} must be a question object, got ${got(question)}`);
+         if (typeof question.instructions !== "string")
+-            throw fail(`${at}.instructions must be a string`);
++            throw fail("classify_instructions", { at }, `${at}.instructions must be a string`);
+         const { criteria } = question;
+         if (question.type === "choice") {
+             if (!isRecord(criteria) || !isStrings(Object.values(criteria))) {
+-                throw fail(`${at} is a "choice" question, so criteria must map each label to its meaning`);
++                throw fail("classify_choice", { at }, `${at} is a "choice" question, so criteria must map each label to its meaning`);
+             }
+         }
+         else if (question.type === "score") {
+             if (!Array.isArray(criteria) || !isStrings(criteria)) {
+-                throw fail(`${at} is a "score" question, so criteria must list the levels as strings, lowest first`);
++                throw fail("classify_score", { at }, `${at} is a "score" question, so criteria must list the levels as strings, lowest first`);
+             }
+         }
+         else if (question.type === "bool") {
+             if (!isRecord(criteria) || typeof criteria.true !== "string" || typeof criteria.false !== "string") {
+-                throw fail(`${at} is a "bool" question, so criteria must be { true: string, false: string }`);
++                throw fail("classify_bool", { at }, `${at} is a "bool" question, so criteria must be { true: string, false: string }`);
+             }
+         }
+         else {
+-            throw fail(`${at}.type must be "choice", "score", or "bool", got ${JSON.stringify(question.type)}`);
++            throw fail("classify_type", { at, type: JSON.stringify(question.type) ?? String(question.type) }, `${at}.type must be "choice", "score", or "bool", got ${JSON.stringify(question.type)}`);
+         }
+     }
+     return context;
+ }
+ /** Check a script's image context, so mistakes such as `{ prompt }` fail with the expected shape. */
+-function checkImagesContext(context) {
+-    const fail = (problem) => new Error(`models.generateImages() ${problem}. Expected context: { input: [{ type: "text", text: <prompt> }, ...optional { type: "image", data: <base64>, mimeType } references] }.`);
++function checkImagesContext(context, say) {
++    const fail = (key, fills, problem) => {
++        const said = say(key, fills, problem);
++        return new Error(say("images_expected", { problem: said }, `models.generateImages() ${said}. Expected context: { input: [{ type: "text", text: <prompt> }, ...optional { type: "image", data: <base64>, mimeType } references] }.`));
++    };
++    const got = (value) => describeValue(value, say);
+     if (!isRecord(context))
+-        throw fail(`expects a context object as its second argument, got ${describeValue(context)}`);
++        throw fail("images_context", { got: got(context) }, `expects a context object as its second argument, got ${got(context)}`);
+     const { input } = context;
+     if (!Array.isArray(input) || input.length === 0) {
+-        throw fail(`context.input must be a non-empty array of blocks, got ${describeValue(input)}`);
++        throw fail("images_input", { got: got(input) }, `context.input must be a non-empty array of blocks, got ${got(input)}`);
+     }
+     input.forEach((block, index) => {
+         if (isRecord(block) && block.type === "text" && typeof block.text === "string")
+@@ -153,7 +174,7 @@ function checkImagesContext(context) {
+             typeof block.data === "string" &&
+             typeof block.mimeType === "string")
+             return;
+-        throw fail(`context.input[${index}] must be a text or image block, got ${describeValue(block)}`);
++        throw fail("images_block", { index, got: got(block) }, `context.input[${index}] must be a text or image block, got ${got(block)}`);
+     });
+     return context;
+ }
+@@ -161,13 +182,14 @@ function checkImagesContext(context) {
+  * Resolve the script's model by provider and id only, so a script-supplied baseUrl or headers never receive the
+  * credentials, with errors that say what to do.
+  */
+-function resolveModel(name, type, model, models) {
+-    const listHint = `List the ${type} models you can use with models.getAvailableOfType("${type}").`;
++function resolveModel(name, type, model, models, say) {
++    const listHint = say("model_list_hint", { type }, `List the ${type} models you can use with models.getAvailableOfType("${type}").`);
+     if (!isRecord(model) || typeof model.provider !== "string" || typeof model.id !== "string") {
+         const undefinedHint = model === undefined || model === null
+-            ? " models.getModelOfType() returns undefined for an unknown provider or id."
++            ? say("model_expects_none", {}, " models.getModelOfType() returns undefined for an unknown provider or id.")
+             : "";
+-        throw new Error(`${name}() expects ${withArticle(type)} model as its first argument, got ${describeValue(model)}.${undefinedHint} ${listHint}`);
++        const got = describeValue(model, say);
++        throw new Error(say("model_expects", { call: name, type, got, none: undefinedHint, hint: listHint }, `${name}() expects ${withArticle(type)} model as its first argument, got ${got}.${undefinedHint} ${listHint}`));
+     }
+     const { provider, id } = model;
+     const resolved = models.getModelOfType(type, provider, id);
+@@ -175,18 +197,21 @@ function resolveModel(name, type, model, models) {
+         return resolved;
+     const actualType = [...MODEL_TYPES].find((other) => other !== type && models.getModelOfType(other, provider, id) !== undefined);
+     throw new Error(actualType
+-        ? `"${provider}/${id}" is ${withArticle(actualType)} model, not ${withArticle(type)} model. ${listHint}`
+-        : `Unknown ${type} model "${provider}/${id}". ${listHint}`);
++        ? say("model_wrong_type", { provider, id, type, actual: actualType, hint: listHint }, `"${provider}/${id}" is ${withArticle(actualType)} model, not ${withArticle(type)} model. ${listHint}`)
++        : say("model_unknown", { provider, id, type, hint: listHint }, `Unknown ${type} model "${provider}/${id}". ${listHint}`));
+ }
+ const ModelCallParameters = obj({ model: unknown(), context: unknown() }, { open: true });
+ /** The result of a model call as the tool returns it: the whole result for the script, usage counted by the Harness. */
+-function modelResult(label, result, value) {
++function modelResult(call, model, result, value, say) {
+     const ok = result.stopReason === "stop";
++    const named = `${model.provider}/${model.id}`;
+     return {
+         output: [
+             {
+                 type: "text",
+-                text: ok ? `${label} done` : `${label} ${result.stopReason}: ${result.errorMessage ?? ""}`,
++                text: ok
++                    ? say("model_done", { call, model: named }, `${call} ${named} done`)
++                    : say("model_stopped", { call, model: named, reason: result.stopReason, error: result.errorMessage ?? "" }, `${call} ${named} ${result.stopReason}: ${result.errorMessage ?? ""}`),
+             },
+         ],
+         structuredOutput: JSON.parse(JSON.stringify(value)),
+@@ -194,8 +219,14 @@ function modelResult(label, result, value) {
+         ...(result.usage === undefined ? {} : { usage: result.usage }),
+     };
+ }
+-/** The internal tools behind `models.classify()` and `models.generateImages()`. */
+-export function createModelTools() {
++/**
++ * The internal tools behind `models.classify()` and `models.generateImages()`. `options.models`, an object, is what
++ * they resolve a script's model in, in place of the Harness's `Models`, and makes the call where it has the method;
++ * `options.words` words their messages.
++ */
++export function createModelTools(options = {}) {
++    const say = sayOf(options);
++    const catalog = (api) => (typeof options.models === "object" ? options.models : api.models);
+     const classify = defineTool({
+         name: CLASSIFY_TOOL,
+         description: "models.classify() of code mode scripts.",
+@@ -203,13 +234,14 @@ export function createModelTools() {
+         structuredOutputSchema: unknown(),
+         callers: ["tools"],
+         execute: async (args, api, context) => {
+-            const model = resolveModel("models.classify", "classifier", args.model, api.models);
+-            const checked = checkClassifierContext(args.context);
+-            const result = await api.models.classify(model, checked, {
++            const models = catalog(api);
++            const model = resolveModel("models.classify", "classifier", args.model, models, say);
++            const checked = checkClassifierContext(args.context, say);
++            const result = await (models.classify !== undefined ? models : api.models).classify(model, checked, {
+                 telemetry: context.telemetry,
+                 ...(context.abortSignal === undefined ? {} : { signal: context.abortSignal }),
+             });
+-            return modelResult(`classify ${model.provider}/${model.id}`, result, result);
++            return modelResult("classify", model, result, result, say);
+         },
+     });
+     const generateImages = defineTool({
+@@ -219,13 +251,14 @@ export function createModelTools() {
+         structuredOutputSchema: unknown(),
+         callers: ["tools"],
+         execute: async (args, api, context) => {
+-            const model = resolveModel("models.generateImages", "image", args.model, api.models);
+-            const checked = checkImagesContext(args.context);
+-            const result = await api.models.generateImages(model, checked, {
++            const models = catalog(api);
++            const model = resolveModel("models.generateImages", "image", args.model, models, say);
++            const checked = checkImagesContext(args.context, say);
++            const result = await (models.generateImages !== undefined ? models : api.models).generateImages(model, checked, {
+                 telemetry: context.telemetry,
+                 ...(context.abortSignal === undefined ? {} : { signal: context.abortSignal }),
+             });
+-            return modelResult(`generateImages ${model.provider}/${model.id}`, result, result);
++            return modelResult("generateImages", model, result, result, say);
+         },
+     });
+     return [classify, generateImages];
+diff --git a/dist/codemode/output.d.ts b/dist/codemode/output.d.ts
+index 10c9021c55431dfa5d62f90a3d25d1b1c1b643e2..41c2b5acbf5bc108090b5395097263ccda7d788c 100644
+--- a/dist/codemode/output.d.ts
++++ b/dist/codemode/output.d.ts
+@@ -6,6 +6,7 @@
+  * too, with their path next to them, because a script has no other way to hand their bytes on.
+  */
+ import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
++import type { CodemodeSay } from "./codemode.ts";
+ import type { CodemodeResult } from "@earendil-works/pi-codemode/portable";
+ type Item = TextContent | ImageContent;
+ /** Writes a file of the result under a fixed name; its path, or why it could not be written. */
+@@ -28,12 +29,17 @@ export declare function formatResult(result: CodemodeResult, options: {
+     /** Images `models.generateImages()` returned; when the script showed none, the result says so. */
+     readonly generatedImages: number;
+     readonly wallMs: number;
+-    readonly maxOutputTokens: number;
++    /** `null`: no budget; the limits alone bound the text. */
++    readonly maxOutputTokens: number | null;
+     readonly calls: readonly {
+         name: string;
+         status: string;
+     }[];
+     readonly limits: Limits;
++    /** Characters to a token, for the budget and what the result says of it. Default 4. */
++    readonly charsPerToken?: number;
++    /** The words of every line of the result, else its English. */
++    readonly say?: CodemodeSay;
+     readonly write: OutputFile;
+ }): Promise<{
+     content: Item[];
+diff --git a/dist/codemode/output.js b/dist/codemode/output.js
+index 4475c78ffb300f47783000bcdf93df26259eaf14..78bf57e1ddd487258d851adbdc47916ea15d738d 100644
+--- a/dist/codemode/output.js
++++ b/dist/codemode/output.js
+@@ -3,8 +3,10 @@ import { fromBase64 } from "../tools/image-processor.js";
+ const LINE_MARGIN = 100;
+ /** Default token budget for script output. */
+ export const DEFAULT_MAX_OUTPUT_TOKENS = 10_000;
+-/** Characters per token when estimating. */
++/** Characters per token when estimating, where the host gives none. */
+ const CHARS_PER_TOKEN = 4;
++/** The English where the host gives no words (`CodemodeToolOptions.words`). */
++const english = (_key, _fills, text) => text;
+ /** File extensions of the image types `image()` accepts. */
+ const IMAGE_EXTENSIONS = {
+     "image/png": ".png",
+@@ -22,7 +24,7 @@ function valueText(value) {
+  * Lay out the script's output so the model can tell items apart: with more than one text item, each starts with a
+  * `==> text N/M <==` line; `console` lines follow all other output in one `<console_output>` block.
+  */
+-function formatItems(output) {
++function formatItems(output, say) {
+     const total = output.filter((item) => item.type === "text" && !item.console).length;
+     const items = [];
+     const consoleLines = [];
+@@ -34,11 +36,11 @@ function formatItems(output) {
+             consoleLines.push(item.text);
+         else {
+             index++;
+-            items.push({ type: "text", text: total > 1 ? `==> text ${index}/${total} <==\n${item.text}` : item.text });
++            items.push({ type: "text", text: total > 1 ? say("text_item", { index, total, text: item.text }, `==> text ${index}/${total} <==\n${item.text}`) : item.text });
+         }
+     }
+     if (consoleLines.length > 0) {
+-        items.push({ type: "text", text: `<console_output>\n${consoleLines.join("\n")}\n</console_output>` });
++        items.push({ type: "text", text: say("console_block", { lines: consoleLines.join("\n") }, `<console_output>\n${consoleLines.join("\n")}\n</console_output>`) });
+     }
+     return items;
+ }
+@@ -76,13 +78,14 @@ function joinAdjacentText(items) {
+ }
+ /**
+  * Apply the token budget: when the combined text exceeds it, the text items become one item that keeps the start and
+- * end of the text, and images follow it. The complete text is written to a temp file.
++ * end of the text, and images follow it. The complete text is written to a temp file. A budget of `null` is none: only
++ * the limits bound it.
+  */
+-async function truncate(items, maxTokens, limits, write) {
++async function truncate(items, maxTokens, limits, write, charsPerToken, say) {
+     const texts = items.filter((item) => item.type === "text").map((item) => item.text);
+     const combined = texts.join("\n");
+     // Within the limits too: a UTF-16 unit is at most 3 UTF-8 bytes, and the rest of the result is a few short lines.
+-    const budget = Math.min(maxTokens * CHARS_PER_TOKEN, Math.floor(limits.maxBytes / 4));
++    const budget = Math.min(maxTokens === null ? Number.POSITIVE_INFINITY : maxTokens * charsPerToken, Math.floor(limits.maxBytes / 4));
+     const lineBudget = Math.floor((limits.maxLines - LINE_MARGIN) / 2);
+     const lines = combined.split("\n").length;
+     if (texts.length === 0 || (combined.length <= budget && lines <= 2 * lineBudget))
+@@ -92,19 +95,24 @@ async function truncate(items, maxTokens, limits, write) {
+     const head = combined.slice(0, headChars).split("\n").slice(0, lineBudget).join("\n");
+     const tail = tailChars > 0 ? combined.slice(-tailChars).split("\n").slice(-lineBudget).join("\n") : "";
+     const removed = combined.length - head.length - tail.length;
+-    let text = `Warning: truncated output (original token count: ${Math.ceil(combined.length / CHARS_PER_TOKEN)})\nTotal output lines: ${combined.split("\n").length}\n\n${head}…${Math.ceil(removed / CHARS_PER_TOKEN)} tokens truncated…${tail}`;
++    const tokens = Math.ceil(combined.length / charsPerToken);
++    const removedTokens = Math.ceil(removed / charsPerToken);
++    let text = say("truncated", { tokens, lines, head, removed: removedTokens, tail }, `Warning: truncated output (original token count: ${tokens})\nTotal output lines: ${lines}\n\n${head}…${removedTokens} tokens truncated…${tail}`);
+     const spilled = await write("output.txt", combined);
+     text +=
+         spilled.kind === "saved"
+-            ? `\n\n[Full output: ${spilled.path} (read with offset/limit)]`
+-            : `\n\n[Could not save the full output: ${spilled.error}]`;
++            ? say("full_output", { path: spilled.path }, `\n\n[Full output: ${spilled.path} (read with offset/limit)]`)
++            : say("full_output_unsaved", { error: spilled.error }, `\n\n[Could not save the full output: ${spilled.error}]`);
+     return {
+         items: [{ type: "text", text }, ...items.filter((item) => item.type === "image")],
+         ...(spilled.kind === "saved" ? { fullOutputPath: spilled.path } : {}),
+     };
+ }
+-/** Save each image to a file and put a text item with its path before it; an image shown twice is saved once. */
+-async function saveImages(items, write) {
++/**
++ * Save each image to a file and put a text item with its path before it; an image shown twice is saved once. A label
++ * the host words as nothing is left out, the image kept.
++ */
++async function saveImages(items, write, say) {
+     const labels = new Map();
+     const label = async ({ data, mimeType }, index) => {
+         const bytes = fromBase64(data);
+@@ -112,8 +120,8 @@ async function saveImages(items, write) {
+         // A failed write must not discard the result of a script whose calls already ran: it becomes part of the label.
+         const saved = await write(`image-${index}${IMAGE_EXTENSIONS[mimeType] ?? ".bin"}`, bytes);
+         return saved.kind === "saved"
+-            ? `[Image saved to ${saved.path} (${kind})]`
+-            : `[Image (${kind}) could not be saved: ${saved.error}]`;
++            ? say("image_saved", { path: saved.path, mimeType, bytes: bytes.length }, `[Image saved to ${saved.path} (${kind})]`)
++            : say("image_unsaved", { mimeType, bytes: bytes.length, error: saved.error }, `[Image (${kind}) could not be saved: ${saved.error}]`);
+     };
+     const result = await Promise.all(items.map(async (item) => {
+         if (item.type !== "image")
+@@ -123,43 +131,50 @@ async function saveImages(items, write) {
+             pending = label(item, labels.size + 1);
+             labels.set(item.data, pending);
+         }
+-        return [{ type: "text", text: await pending }, item];
++        const text = await pending;
++        return text === "" ? [item] : [{ type: "text", text }, item];
+     }));
+     return result.flat();
+ }
+-function formatError(result, calls) {
++function formatError(result, calls, say) {
+     const { error } = result;
+     const head = error.kind === "script"
+         ? (error.stack ?? `${error.name ?? "Error"}: ${error.message}`)
+         : error.kind === "timeout"
+-            ? `Script timed out: ${error.message}`
++            ? say("timed_out", { message: error.message }, `Script timed out: ${error.message}`)
+             : error.kind === "aborted"
+-                ? `Script aborted: ${error.message}`
+-                : `Script sandbox failed: ${error.message}`;
++                ? say("aborted", { message: error.message }, `Script aborted: ${error.message}`)
++                : say("sandbox_failed", { message: error.message }, `Script sandbox failed: ${error.message}`);
++    const made = calls.map((call) => `${call.name} (${call.status})`).join(", ");
+     const summary = calls.length === 0
+-        ? "No tool calls were made."
+-        : `Tool calls made before the failure (they are not undone): ${calls.map((call) => `${call.name} (${call.status})`).join(", ")}`;
++        ? say("no_calls", {}, "No tool calls were made.")
++        : say("calls_before", { calls: made }, `Tool calls made before the failure (they are not undone): ${made}`);
+     return `${head}\n\n${summary}`;
+ }
+ /** The tool result's content for a script's result, and the path of the complete text when it was cut. */
+ export async function formatResult(result, options) {
++    const say = options.say ?? english;
++    const charsPerToken = options.charsPerToken ?? CHARS_PER_TOKEN;
+     const output = [...result.output];
+     if (result.ok && result.value !== undefined)
+         output.push({ type: "text", text: valueText(result.value) });
+-    const items = formatItems(output);
+-    if (!result.ok)
+-        items.push({ type: "text", text: `Script error:\n${formatError(result, options.calls)}` });
++    const items = formatItems(output, say);
++    if (!result.ok) {
++        const error = formatError(result, options.calls, say);
++        items.push({ type: "text", text: say("script_error", { error }, `Script error:\n${error}`) });
++    }
+     const generated = options.generatedImages;
+     if (generated > 0 && !items.some((item) => item.type === "image")) {
+         items.push({
+             type: "text",
+-            text: `Note: models.generateImages() returned ${generated} image${generated === 1 ? "" : "s"} that the script did not show. Show each image block of result.output with image(block).`,
++            text: say("images_not_shown", { count: generated }, `Note: models.generateImages() returned ${generated} image${generated === 1 ? "" : "s"} that the script did not show. Show each image block of result.output with image(block).`),
+         });
+     }
+-    const truncated = await truncate(joinAdjacentText(items), options.maxOutputTokens, options.limits, options.write);
++    const truncated = await truncate(joinAdjacentText(items), options.maxOutputTokens, options.limits, options.write, charsPerToken, say);
+     // After truncation, which joins the text items and moves images after them, so each path stays next to its image.
+-    const content = joinAdjacentText(await saveImages(truncated.items, options.write));
+-    const header = `${result.ok ? "Script completed" : "Script failed"}\nWall time ${(options.wallMs / 1000).toFixed(1)} seconds\nOutput:\n`;
++    const content = joinAdjacentText(await saveImages(truncated.items, options.write, say));
++    const seconds = (options.wallMs / 1000).toFixed(1);
++    const header = say("header", { ok: result.ok, seconds }, `${result.ok ? "Script completed" : "Script failed"}\nWall time ${seconds} seconds\nOutput:\n`);
+     return {
+         content: [{ type: "text", text: header }, ...content],
+         ...(truncated.fullOutputPath === undefined ? {} : { fullOutputPath: truncated.fullOutputPath }),

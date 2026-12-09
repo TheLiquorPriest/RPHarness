@@ -34,3 +34,24 @@ test("a read that opens a chat's database first in the process makes it with the
     db.close();
   }
 });
+
+/** The collections a first open's carry made, as its last "was carried" line tells them, with `config` as the user's. */
+async function collectedWith(config: string): Promise<number> {
+  dir = await mkdtemp(join(tmpdir(), "rph-first-open-"));
+  await cp(join(import.meta.dir, "fixtures", "build-4-chat"), dir, { recursive: true });
+  const s = (open = await stageAt(dir, { durable: true, config, answers: [] }));
+  expect(await s.harness.sessions.get({ user: USER, chat: CHAT, session: "s1" })).toMatchObject({ id: "s1" });
+  const carried = s.logged.filter((line) => line.message.startsWith("An earlier build's database of a session was carried"));
+  expect(carried.length).toBeGreaterThan(0);
+  const collected = Math.max(...carried.map((line) => Number(line.fields?.["collected"])));
+  await s.close();
+  open = undefined;
+  await rm(dir, { recursive: true, force: true });
+  dir = undefined;
+  return collected;
+}
+
+test("the room a carry may take is the user's: set to its least in the config, the carry gives memory back as it goes, where at the default it gives none back", async () => {
+  expect(await collectedWith("durable:\n  resumeJobs: false\n")).toBe(0);
+  expect(await collectedWith("durable:\n  resumeJobs: false\n  carryRoomBytes: 1048576\n")).toBeGreaterThan(0);
+});

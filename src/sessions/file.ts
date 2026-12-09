@@ -26,6 +26,10 @@ export interface SessionHeader {
   kind?: "agent" | "job" | "talk" | "standing";
   parent?: SessionParent;
   agent?: string;
+  /** Its agent's handle in the run that started it: with `agent`, what its files in that run's turn folder are named by (`transcripts/<agent>-<handle>…`). */
+  handle?: string;
+  /** The session and turn of the run it ran in, whose turn folder holds its files (a standing session's helper ran in the run that woke it). */
+  ranIn?: { session: string; turn?: string };
   /** For a standing session (`kind: "standing"`): its key (`character:c-12`). */
   key?: string;
   /**

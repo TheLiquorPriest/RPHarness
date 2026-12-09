@@ -30,7 +30,7 @@ import { Seats } from "../durable/seats";
 import { approvalsApi } from "../durable/approvals";
 import { earlierRoots, sessionDatabase, sessionRoots } from "../durable/sessions";
 import { type Owners, takenBy } from "../durable/forget";
-import { answersOfCalls, filesOf, foldersOf, heldOutside, takeOutside } from "./forgotten";
+import { type AgentStart, agentFilesOf, answersOfCalls, filesOf, foldersOf, heldOutside, takeOutside } from "./forgotten";
 import { LiveHub } from "./live";
 import { connectionOf, definitionRun, runMeans, template } from "./means";
 import { leadOpening, openingOf, ownFolderOf } from "./opening";
@@ -50,7 +50,7 @@ import { Registry } from "../tools";
 import { leavingOutProblems, namedToolsProblems, worded } from "../tools/registry";
 import { UsageBook } from "./usage";
 import { StandingRecords } from "../durable/standing";
-import { Standing } from "../standing/standing";
+import { Standing, standingAgentsOf } from "../standing/standing";
 import { openWindows, ProcessWindows, type SharedWindows, windowReader } from "../windows";
 import { RunTrace } from "../loop";
 import { type JobCore, prepareJob } from "../jobs/run";
@@ -132,7 +132,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       standing.forgotten(user, chat, sessions);
     },
   };
-  seats.outside = (user, chat, taken) => takeOutside(keeping, user, chat, { sessions: new Set(taken.sessions), jobs: new Set(taken.jobs), folders: taken.folders, files: taken.files });
+  seats.outside = (user, chat, taken) => takeOutside(keeping, user, chat, { sessions: new Set(taken.sessions), jobs: new Set(taken.jobs), folders: taken.folders, files: taken.files, helpers: taken.helpers });
   // The carry of a chat's earlier databases at its open is a run of its own, with no agent, told at each root from its start to its end to the host's trace and the chat's live view (`carry`).
   const carries = new Map<string, { run: string; seq: number }>();
   seats.carrying = ({ user, chat }, progress) => {
@@ -439,11 +439,16 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
               const uncarried = await book.unkept(scope);
               const owners = await ownersOf(env.store, scope.user, scope.chat);
               const taken = takenBy(scope.session, owners);
-              const outsideHolds = await heldOutside(keeping, scope.user, scope.chat, taken);
+              const starts: AgentStart[] = await Promise.all([...taken.sessions].map((session) => book.with({ user: scope.user, chat: scope.chat, session }, (file): AgentStart => file.header ?? {}).catch((): AgentStart => ({}))));
+              // The taken helpers that ran in a kept session's run: a helper is its starter's, whatever run it ran in.
+              const helpers = starts.flatMap((start) => (start.handle !== undefined && start.ranIn?.turn !== undefined && !taken.sessions.has(start.ranIn.session) ? [{ handle: start.handle, session: start.ranIn.session, turn: start.ranIn.turn }] : []));
+              const outsideHolds = await heldOutside(keeping, scope.user, scope.chat, { ...taken, helpers });
               const folders = await foldersOf(env.files, scope.user, scope.chat, taken.sessions);
-              const files = await filesOf(env, scope.user, scope.chat, taken.sessions, folders);
+              const files = [...new Set([...(await filesOf(env, scope.user, scope.chat, taken.sessions, folders)), ...(await agentFilesOf(env.files, scope.user, scope.chat, starts, folders))])].sort();
               const answersOf = (callIds: readonly string[]) => answersOfCalls(env.files, scope.user, scope.chat, scope.session, callIds, folders);
-              return seats.forget({ user: scope.user, chat: scope.chat, session: scope.session }, { plan, owners, outsideHolds, folders, files, answersOf, ...(uncarried !== undefined ? { uncarried } : {}) });
+              // The handles of the taken agents that ran in a kept session's run: the standing sessions' agents, and the helpers that ran there.
+              const rows = { standing: (await standingAgentsOf(env.store, scope.user, scope.chat, taken.sessions)).map((one) => one.handle), helpers: helpers.map((one) => one.handle) };
+              return seats.forget({ user: scope.user, chat: scope.chat, session: scope.session }, { plan, owners, outsideHolds, folders, files, answersOf, rows, helpers, ...(uncarried !== undefined ? { uncarried } : {}) });
             },
             compactStore: async (user, chat) => seats.compact(user, chat, await ownersOf(env.store, user, chat)),
           }

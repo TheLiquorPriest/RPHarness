@@ -33,7 +33,7 @@ import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync, writ
 import { basename, dirname, join } from "node:path";
 import type { Models } from "@earendil-works/pi-ai";
 import type { ApprovalSettled, ApprovalsPort, CarryProgress, CompactView, DurablePort, EarlierStore, ForgetView, Log, RunScope, SeatUnkept, StoreCopy } from "../contract";
-import { compactChat, finishForgets, type ForgetHooks, forgetSession, type Owners, takenBy } from "./forget";
+import { compactChat, finishForgets, type ForgetHooks, forgetSession, type Owners, takenBy, type TakenOutside } from "./forget";
 import { Seat, type SeatOptions, type SeatTelemetry } from "./seat";
 import { carriedRecords, carryEarlier, type CarriedRecord, type Uncarried } from "./carry";
 import { copyDatabase, copyEarlier, copyShared, openBunSqlite, SeatHeld } from "./sqlite";
@@ -184,7 +184,7 @@ export class Seats {
    * chat took (`ForgetHooks.outside`), run with the forget's last step and again wherever a forget
    * not yet whole is finished. None: nothing is kept there.
    */
-  outside: ((user: string, chat: string, taken: { sessions: string[]; jobs: string[]; folders: string[]; files: string[] }) => Promise<void>) | undefined;
+  outside: ((user: string, chat: string, taken: TakenOutside) => Promise<void>) | undefined;
   /**
    * The chats `chat` was branched from, nearest first, as the host's chat says (`ChatPort.source`):
    * a chat's database first opened, where it has no earlier build's of its own, begins as a copy of
@@ -584,7 +584,7 @@ export class Seats {
    * seat counts for no session's `live`. None where the chat has no database (none is made), and
    * none a host that reads alone can forget.
    */
-  async forget(owner: SeatOwner & { chat: string }, how: { plan: boolean; owners: Owners; uncarried?: SeatUnkept; outsideHolds?: boolean; folders?: string[]; files?: string[]; answersOf?: (callIds: readonly string[]) => Promise<string[]> }): Promise<ForgetView> {
+  async forget(owner: SeatOwner & { chat: string }, how: { plan: boolean; owners: Owners; uncarried?: SeatUnkept; outsideHolds?: boolean; folders?: string[]; files?: string[]; answersOf?: (callIds: readonly string[]) => Promise<string[]>; rows?: { standing: string[]; helpers: string[] }; helpers?: TakenOutside["helpers"] }): Promise<ForgetView> {
     const port = this.#port;
     const extra = how.uncarried !== undefined ? { uncarried: how.uncarried } : {};
     const taken = takenBy(owner.session, how.owners);
@@ -610,14 +610,14 @@ export class Seats {
     this.#storageFailed.delete(real);
     let kept = false;
     try {
-      return await forgetSession(held.seat, { user: owner.user, chat: owner.chat, session: owner.session, noted: () => void (kept = true), plan: how.plan, owners: how.owners, taken, working: this.working(owner.user, owner.chat), earlier, ...extra, outsideHolds: how.outsideHolds === true, folders: how.folders ?? [], files: how.files ?? [], ...(how.answersOf !== undefined ? { answersOf: how.answersOf } : {}), bytes: () => sizeWithLog(real), ...this.#hooks(owner.user, owner.chat) });
+      return await forgetSession(held.seat, { user: owner.user, chat: owner.chat, session: owner.session, noted: () => void (kept = true), plan: how.plan, owners: how.owners, taken, working: this.working(owner.user, owner.chat), earlier, ...extra, outsideHolds: how.outsideHolds === true, folders: how.folders ?? [], files: how.files ?? [], ...(how.answersOf !== undefined ? { answersOf: how.answersOf } : {}), ...(how.rows !== undefined ? { rows: how.rows } : {}), helpers: how.helpers ?? [], bytes: () => sizeWithLog(real), ...this.#hooks(owner.user, owner.chat) });
     } catch (error) {
       // The database's storage failed under the removal (a disk too full for it, say): pi durable let the seat go, and the next hold opens the database again; a forget whose note was kept is finished then.
       const cause = this.#storageFailed.get(real);
       if (cause === undefined) throw error;
       this.#storageFailed.delete(real);
       // A forget whose note was kept stands: what the harness keeps of it outside the database goes now, as its finish would take it, so no read answers it meanwhile.
-      if (kept) await this.#hooks(owner.user, owner.chat).outside?.({ sessions: [...taken.sessions], jobs: [...taken.jobs], folders: how.folders ?? [], files: how.files ?? [] });
+      if (kept) await this.#hooks(owner.user, owner.chat).outside?.({ sessions: [...taken.sessions], jobs: [...taken.jobs], folders: how.folders ?? [], files: how.files ?? [], helpers: how.helpers ?? [] });
       return { session: owner.session, refused: "unwritten", cause, ...(kept ? { kept: true as const } : {}) };
     } finally {
       held.release();
@@ -642,7 +642,7 @@ export class Seats {
   /** What finishing a forget of the chat is told (`ForgetHooks`). */
   #hooks(user: string, chat: string): ForgetHooks {
     const outside = this.outside;
-    return { now: this.now, log: this.#log, ...(outside !== undefined ? { outside: (taken: { sessions: string[]; jobs: string[]; folders: string[]; files: string[] }) => outside(user, chat, taken) } : {}) };
+    return { now: this.now, log: this.#log, ...(outside !== undefined ? { outside: (taken: TakenOutside) => outside(user, chat, taken) } : {}) };
   }
 
   /** `held`, counted for its root session's `live` until it is let go. */

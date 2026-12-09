@@ -95,13 +95,24 @@ interface Note {
   /** The tree's folders and files of what it takes (`ForgetTaken`), for the host to remove when the forget is finished. */
   folders?: string[];
   files?: string[];
+  /** The taken helpers that ran in a kept session's run: their handles, and that run's session and turn, by which their part values are found. */
+  helpers?: { handle: string; session: string; turn: string }[];
 }
 
 /** What finishing a forget is told: the clock, where to log, and what takes out of the host's keeping what the harness kept for the sessions and jobs it took, outside the database (none: nothing is kept there). */
 export interface ForgetHooks {
   now: () => number;
   log: Log;
-  outside?: (taken: { sessions: string[]; jobs: string[]; folders: string[]; files: string[] }) => Promise<void>;
+  outside?: (taken: TakenOutside) => Promise<void>;
+}
+
+/** What a forget hands to be taken outside the database: its sessions and jobs, the tree's folders and files of them, and the taken helpers that ran in a kept session's run. */
+export interface TakenOutside {
+  sessions: string[];
+  jobs: string[];
+  folders: string[];
+  files: string[];
+  helpers: { handle: string; session: string; turn: string }[];
 }
 
 /** Each session's root, by the session (the host's store); each job's own session, and the session it was started in where its record names one, by the job's id. */
@@ -324,7 +335,7 @@ async function finish(seat: Seat, session: string, note: Note, hooks: ForgetHook
       }
     }, seat.own);
   }
-  await hooks.outside?.({ sessions: note.sessions ?? [session], jobs: note.jobs ?? [], folders: note.folders ?? [], files: note.files ?? [] });
+  await hooks.outside?.({ sessions: note.sessions ?? [session], jobs: note.jobs ?? [], folders: note.folders ?? [], files: note.files ?? [], helpers: note.helpers ?? [] });
   let ms: number | undefined;
   if (removing) {
     const began = performance.now();
@@ -383,6 +394,10 @@ export interface ForgetOptions extends ForgetHooks {
   files: string[];
   /** The files of the tree that keep answers to the calls these conversations made, outside the folders it names (an agent's answer kept whole in the turn's folder of the run it was a piece of, by its caller's call id). */
   answersOf?: (callIds: readonly string[]) => Promise<string[]>;
+  /** The handles of the taken agents that ran in other sessions' runs: the standing sessions' agents (each `-<n>` after it too) and their helpers. */
+  rows?: { standing: string[]; helpers: string[] };
+  /** The taken helpers that ran in a kept session's run (`Note.helpers`). */
+  helpers?: { handle: string; session: string; turn: string }[];
   /** The chat's database's size in bytes with its log, as it stands. */
   bytes: () => number;
 }
@@ -440,9 +455,18 @@ export async function forgetSession(seat: Seat, options: ForgetOptions): Promise
   const files = options.answersOf !== undefined ? [...new Set([...options.files, ...(await options.answersOf(await callIdsOf(seat, ids)))])].sort() : options.files;
   const counts = { session, ...footprint, sessions, jobs, folders: options.folders, files };
   if (options.plan) return { ...counts, done: false, earlier: paths, ...extra };
-  const note: Note = { step: "taking", conversations: ids.map((id) => id as number), documents, ...(earlier.length > 0 ? { earlier } : {}), sessions, jobs, folders: options.folders, files };
+  const note: Note = { step: "taking", conversations: ids.map((id) => id as number), documents, ...(earlier.length > 0 ? { earlier } : {}), sessions, jobs, folders: options.folders, files, helpers: options.helpers ?? [] };
+  // A standing session's agent and its helpers ran in another session's run: their rows of that run's repeated calls (their calls' arguments) go, the run's own stay.
+  const rows = options.rows;
+  const theirs = (agent: string): boolean => rows !== undefined && (rows.standing.some((handle) => agent === handle || new RegExp(`^${handle}-[0-9]+$`).test(agent)) || rows.helpers.includes(agent));
+  const repeated = rows !== undefined && rows.standing.length > 0 ? (await seat.keysOf(REPEATS.definition.kind)).filter((key) => !taken.has(key.slice(0, key.indexOf(":")))) : [];
   await seat.harness.commit(async (tx) => {
     for (const one of mine) await tx.retireDoc(KEYS, one.key);
+    for (const key of repeated) {
+      const doc = await tx.doc(REPEATS, key, null);
+      if (!Object.keys(doc.rows).some((agent) => rows!.standing.some((handle) => agent === handle || new RegExp(`^${handle}-[0-9]+$`).test(agent)))) continue;
+      for (const agent of Object.keys(doc.rows)) if (theirs(agent)) delete doc.rows[agent];
+    }
     const doc = await tx.doc(FORGETTING, session, null);
     for (const [key, value] of Object.entries(note)) doc[key] = JSON.parse(JSON.stringify(value)) as JsonObject;
   }, seat.own);

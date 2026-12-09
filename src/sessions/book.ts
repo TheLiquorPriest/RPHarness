@@ -206,7 +206,7 @@ export class SessionFile {
   }
 
   /** Begins the file of an agent's run that is a session of its own: its first line names what it is and what started it. A file begun already is left as it is. */
-  begin(run: Required<Pick<SessionHeader, "kind" | "parent" | "agent">> & Pick<SessionHeader, "key" | "laidAt">): void {
+  begin(run: Required<Pick<SessionHeader, "kind" | "parent" | "agent">> & Pick<SessionHeader, "key" | "laidAt" | "handle" | "ranIn">): void {
     if (this.#begun) return;
     this.#begun = true;
     this.header = { type: "session", version: 1, id: this.scope.session, user: this.scope.user, ...chatOf(this.scope), at: this.#d.now(), ...run };

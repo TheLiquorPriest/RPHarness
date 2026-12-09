@@ -23,29 +23,51 @@ function writersKey(chat: string | undefined): string {
   return `parts/written/${chat === undefined ? "user" : textHash(chat)}`;
 }
 
-/** Notes that `session` wrote the values at `key`: alone where it wrote them whole, beside the others where it wrote one line of them. */
-async function wrote(store: StorePort, user: string, chat: string | undefined, key: string, session: string, whole: boolean): Promise<void> {
+/**
+ * Notes that `session`'s run wrote the values at `key`, at `turn` (`<session>@<turn>` beside it):
+ * alone where it wrote them whole, beside the others where it wrote one line of them.
+ */
+async function wrote(store: StorePort, user: string, chat: string | undefined, key: string, session: string, turn: string | undefined, whole: boolean): Promise<void> {
+  const by = [session, ...(turn !== undefined ? [`${session}@${turn}`] : [])];
   await store.update({ user }, writersKey(chat), (current) => {
     const writers = typeof current === "object" && current !== null && !Array.isArray(current) ? current : {};
     const before = Array.isArray(writers[key]) ? (writers[key] as string[]) : [];
-    return { ...writers, [key]: whole ? [session] : [...new Set([...before, session])] };
+    return { ...writers, [key]: whole ? by : [...new Set([...before, ...by])] };
   });
+}
+
+/** A helper a forget takes that ran in another session's run: its handle, and that run's session and turn. */
+export interface HelperRan {
+  handle: string;
+  session: string;
+  turn: string;
 }
 
 /**
  * Takes, or with `plan` counts, the chat's parts' last values that any of `sessions` wrote: their
- * render's whole values, the session's words among them. Values no note names a writer of (kept
- * before the notes were) may be any session's, and go too. Answers how many records.
+ * render's whole values, the session's words among them. A helper is its starter's: values a run
+ * of a session that stays wrote for one of `helpers` (written at that run's turn, for that agent)
+ * go too. Values no note names a writer of (kept before the notes were) may be any session's, and
+ * go too. Answers how many records.
  */
-export async function forgetFields(store: StorePort, user: string, chat: string, sessions: ReadonlySet<string>, plan: boolean): Promise<number> {
+export async function forgetFields(store: StorePort, user: string, chat: string, sessions: ReadonlySet<string>, plan: boolean, helpers: readonly HelperRan[] = []): Promise<number> {
   const prefix = `parts/fields/${textHash(chat)}/`;
   const keys = await store.list({ user }, prefix);
   const current = await store.get({ user }, writersKey(chat));
   const writers = typeof current === "object" && current !== null && !Array.isArray(current) ? current : {};
-  const gone = keys.filter((key) => {
+  const gone: string[] = [];
+  for (const key of keys) {
     const by = writers[key];
-    return !Array.isArray(by) || by.some((one) => typeof one === "string" && sessions.has(one));
-  });
+    if (!Array.isArray(by) || by.some((one) => typeof one === "string" && sessions.has(one))) {
+      gone.push(key);
+      continue;
+    }
+    const ran = helpers.filter((helper) => by.includes(`${helper.session}@${helper.turn}`));
+    if (ran.length === 0) continue;
+    const value = await store.get({ user }, key);
+    const agent = typeof value === "object" && value !== null && !Array.isArray(value) ? value["agent"] : undefined;
+    if (ran.some((helper) => helper.handle === agent)) gone.push(key);
+  }
   if (plan || gone.length === 0) return gone.length;
   for (const key of gone) await store.delete({ user }, key);
   await store.update({ user }, writersKey(chat), (now) => {
@@ -84,7 +106,7 @@ export class PartFields {
       for (const [key, kept] of writes) {
         try {
           // Who wrote it, first: values whose writer is noted are taken by that session's forget alone.
-          await wrote(store, scope.user, scope.chat, key, scope.session, kept.whole !== undefined);
+          await wrote(store, scope.user, scope.chat, key, scope.session, scope.turn, kept.whole !== undefined);
           if (kept.whole !== undefined) await store.set({ user: scope.user }, key, kept.whole);
           else await store.update({ user: scope.user }, key, (current) => ({ ...(typeof current === "object" && current !== null && !Array.isArray(current) ? current : {}), ...kept.lines }));
         } catch (error) {
@@ -175,7 +197,7 @@ export function partsApi(env: Pick<Environment, "files" | "store">): PartsApi {
 
     async keep(scope, kind, name, fields) {
       const key = fieldsKey(scope.chat, KIND[kind], name);
-      await wrote(env.store, scope.user, scope.chat, key, scope.session, true);
+      await wrote(env.store, scope.user, scope.chat, key, scope.session, scope.turn, true);
       await env.store.set({ user: scope.user }, key, fields);
     },
   };

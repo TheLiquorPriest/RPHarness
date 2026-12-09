@@ -175,7 +175,7 @@ export class RunSessions {
     const opened: Opened = { scope: own, root, held: this.#d.book.hold(own, root), ...(asked.kind === "talk" ? { open: true as const } : {}) };
     this.#opened.set(agent.id, opened);
     this.#on(opened, (file) => {
-      file.begin({ kind: asked.kind, parent: asked.parent, agent: agent.definition, ...(asked.laidAt !== undefined ? { laidAt: asked.laidAt } : {}) });
+      file.begin({ kind: asked.kind, parent: asked.parent, agent: agent.definition, handle: agent.id, ranIn: { session: this.#d.scope.session, ...(this.#d.scope.turn !== undefined ? { turn: this.#d.scope.turn } : {}) }, ...(asked.laidAt !== undefined ? { laidAt: asked.laidAt } : {}) });
       if (file.log.turn(this.#turn) === undefined) file.add({ type: "turn", parent: file.log.leaf, turn: this.#turn, kind: "new", lead: agent.definition });
     });
   }

@@ -13,9 +13,9 @@
 import { fileName } from "../agents/team";
 import type { Environment } from "../contract";
 import { forgetRoots } from "../durable/sessions";
-import { forgetFields } from "../files/preview";
+import { forgetFields, type HelperRan } from "../files/preview";
 import { dropKeptTurns, keptTurns } from "../prompt/memory";
-import { TRANSCRIPTS } from "./requests";
+import { agentFileName, TRANSCRIPTS } from "./requests";
 import type { SessionListing } from "../sessions/listing";
 import { forgetStanding, standingAgentsOf } from "../standing/standing";
 import { forgetMemories } from "./sessions";
@@ -28,6 +28,8 @@ export interface Taken {
   /** The tree's folders and files of them, which the host removes (`ForgetTaken`). */
   folders?: readonly string[];
   files?: readonly string[];
+  /** The taken helpers that ran in a kept session's run, whose part values go too (`forgetFields`). */
+  helpers?: readonly HelperRan[];
 }
 
 /** What reaching the host's keeping needs, and what this process keeps of a session in memory to let go of. */
@@ -63,7 +65,7 @@ async function inStore(keeping: Keeping, user: string, chat: string, taken: Take
   count += await dropKeptTurns(store, user, chat, taken.sessions, plan);
   count += await forgetTalks(store, user, chat, taken.sessions, plan);
   count += await forgetStanding(store, user, chat, taken.sessions, plan);
-  count += await forgetFields(store, user, chat, taken.sessions, plan);
+  count += await forgetFields(store, user, chat, taken.sessions, plan, taken.helpers ?? []);
   count += await keeping.listing.drop(user, chat, taken.sessions, plan);
   for (const job of taken.jobs) {
     if ((await store.jobs.get({ user }, job)) === undefined) continue;
@@ -106,9 +108,12 @@ export async function filesOf(env: Pick<Environment, "files" | "store">, user: s
   const [first] = sessions;
   if (agents.length === 0 || first === undefined) return [];
   const names = agents.map(({ definition, handle }) => new RegExp(`^${`${definition}-${handle}`.replace(/[^A-Za-z0-9_-]/g, "-")}(-[0-9]+)?\\.`));
-  const found = await env.files.find({ user, chat, session: first }, { by: "glob", pattern: `**/${TRANSCRIPTS}*`, limit: Number.POSITIVE_INFINITY });
-  if (found.status !== "found") return [];
-  return found.hits
+  const hits = [];
+  for (const under of [TRANSCRIPTS, "queries/"]) {
+    const found = await env.files.find({ user, chat, session: first }, { by: "glob", pattern: `**/${under}*`, limit: Number.POSITIVE_INFINITY });
+    if (found.status === "found") hits.push(...found.hits);
+  }
+  return hits
     .filter((hit) => hit.type === "file" && !folders.some((folder) => hit.path.startsWith(folder)))
     .filter((hit) => names.some((name) => name.test(hit.path.slice(hit.path.lastIndexOf("/") + 1))))
     .map((hit) => hit.path)
@@ -127,4 +132,37 @@ export async function answersOfCalls(files: Environment["files"], user: string, 
   const found = await files.find({ user, chat, session }, { by: "glob", pattern: "**/cache/answers/*", limit: Number.POSITIVE_INFINITY });
   if (found.status !== "found") return [];
   return found.hits.filter((hit) => hit.type === "file" && !folders.some((folder) => hit.path.startsWith(folder)) && names.has(hit.path.slice(hit.path.lastIndexOf("/") + 1))).map((hit) => hit.path).sort();
+}
+
+/** What a run's agent session says of itself at its start: its definition, its handle in that run, and the session and turn of the run that started it. */
+export interface AgentStart {
+  agent?: string;
+  handle?: string;
+  /** The session and turn of the run it ran in, whose turn folder holds its files. */
+  ranIn?: { session: string; turn?: string };
+}
+
+/**
+ * The files of the taken agents' sessions that lie in the turn folder of the run that started them,
+ * where that folder is a session's that stays: each agent's transcripts and requests
+ * (`transcripts/<definition>-<handle>…`) and its saved reads (`queries/<definition>-<handle>.…`).
+ * A helper is its starter's: a standing session's helper ran in the run that woke it. Found by what
+ * each session's start says of it (`AgentStart`); none under a folder the forget names already.
+ */
+export async function agentFilesOf(files: Environment["files"], user: string, chat: string, starts: readonly AgentStart[], folders: readonly string[]): Promise<string[]> {
+  const out = new Set<string>();
+  for (const start of starts) {
+    const ran = start.ranIn;
+    if (start.agent === undefined || start.handle === undefined || ran?.turn === undefined) continue;
+    const at = { user, chat, session: ran.session, turn: ran.turn };
+    const folder = (await files.places(at)).turn;
+    if (folder === undefined || folders.some((one) => folder.startsWith(one))) continue;
+    const name = agentFileName({ id: start.handle, definition: start.agent });
+    for (const under of [TRANSCRIPTS, "queries/"]) {
+      const found = await files.find(at, { by: "list", path: `${folder}${under}`, limit: Number.POSITIVE_INFINITY });
+      if (found.status !== "found") continue;
+      for (const hit of found.hits) if (hit.type === "file" && hit.path.slice(hit.path.lastIndexOf("/") + 1).startsWith(`${name}.`)) out.add(hit.path);
+    }
+  }
+  return [...out].sort();
 }

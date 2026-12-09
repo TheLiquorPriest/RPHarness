@@ -40,6 +40,7 @@
   },
   "patchedDependencies": {
     "@earendil-works/pi-durable@1.8.0": "patches/@earendil-works%2Fpi-durable@1.8.0.patch",
-    "@earendil-works/pi-mcp@1.8.0": "patches/@earendil-works%2Fpi-mcp@1.8.0.patch"
+    "@earendil-works/pi-mcp@1.8.0": "patches/@earendil-works%2Fpi-mcp@1.8.0.patch",
+    "@earendil-works/pi-ai@1.8.0": "patches/@earendil-works%2Fpi-ai@1.8.0.patch"
   }
 }

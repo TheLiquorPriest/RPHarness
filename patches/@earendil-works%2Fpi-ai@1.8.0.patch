@@ -1,0 +1,54 @@
+diff --git a/dist/utils/provider-env.d.ts b/dist/utils/provider-env.d.ts
+index a9388fcb1b3cf44da7de7b870635646409b79c29..3f06d9f5991d271c22d3b818682e7c315b9273ca 100644
+--- a/dist/utils/provider-env.d.ts
++++ b/dist/utils/provider-env.d.ts
+@@ -1,7 +1,16 @@
+ import type { ProviderEnv } from "../types.ts";
++/**
++ * Whether provider env lookups fall back to the process environment (process.env, then the Bun
++ * sandbox fallback) when the scoped env gives no value. On by default. An application that keeps
++ * every provider's configuration itself turns it off, so that no request, login or refresh reads
++ * an endpoint, a region, an account or a credential from the process environment: each value
++ * comes from the `env` it passes (`StreamOptions.env`, `AuthResult.env`) or is absent.
++ */
++export declare function setProviderEnvFallback(enabled: boolean): void;
+ /**
+  * Resolve a provider env value from scoped overrides, normal process.env, then
+- * the duplicated Bun sandbox fallback for direct pi-ai consumers.
++ * the duplicated Bun sandbox fallback for direct pi-ai consumers. The last two only while
++ * {@link setProviderEnvFallback} has not turned them off.
+  */
+ export declare function getProviderEnvValue(name: string, env?: ProviderEnv): string | undefined;
+ //# sourceMappingURL=provider-env.d.ts.map
+\ No newline at end of file
+diff --git a/dist/utils/provider-env.js b/dist/utils/provider-env.js
+index c50f7d233be7a6470a9e98bf4c85fa062065bf12..e79c972f51999228e1b6b1e7340cce729be611ca 100644
+--- a/dist/utils/provider-env.js
++++ b/dist/utils/provider-env.js
+@@ -31,11 +31,25 @@ function getBunSandboxEnvValue(name) {
+     }
+     return procEnvCache.get(name);
+ }
++let processEnvFallback = true;
++/**
++ * Whether provider env lookups fall back to the process environment (process.env, then the Bun
++ * sandbox fallback) when the scoped env gives no value. On by default. An application that keeps
++ * every provider's configuration itself turns it off, so that no request, login or refresh reads
++ * an endpoint, a region, an account or a credential from the process environment: each value
++ * comes from the `env` it passes (`StreamOptions.env`, `AuthResult.env`) or is absent.
++ */
++export function setProviderEnvFallback(enabled) {
++    processEnvFallback = enabled;
++}
+ /**
+  * Resolve a provider env value from scoped overrides, normal process.env, then
+- * the duplicated Bun sandbox fallback for direct pi-ai consumers.
++ * the duplicated Bun sandbox fallback for direct pi-ai consumers. The last two only while
++ * {@link setProviderEnvFallback} has not turned them off.
+  */
+ export function getProviderEnvValue(name, env) {
++    if (!processEnvFallback)
++        return env?.[name] || undefined;
+     return (env?.[name] ||
+         (typeof process !== "undefined" ? process.env[name] : undefined) ||
+         getBunSandboxEnvValue(name) ||

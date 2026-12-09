@@ -50,7 +50,7 @@ import { MODELS } from "../harness/settings/models";
 import { isRecord } from "../contract/json";
 import { isTokenCount, own } from "./json";
 import type { ProviderKind } from "./kinds";
-import { holdsSerial, keyWayOf, kindOf, settingWordsOf, settingsAddress } from "./kinds";
+import { holdsSerial, keyWayOf, kindOf, readEveryKeyWay, settingWordsOf, settingsAddress, settingsBeside } from "./kinds";
 import { placeOf } from "./place";
 import { errorWords, settingWords } from "./words";
 
@@ -243,9 +243,17 @@ function isSettings(value: unknown): value is Record<string, string> {
   return isRecord(value) && Object.values(value).every((v) => typeof v === "string");
 }
 
-/** The place a connection's key and headers' values are given for (`placeOf`): its provider and its address, or, where its provider's address holds values of its settings (Cloudflare's account and gateway), that address with them filled. */
+/**
+ * The place a connection's key and headers' values are given for (`placeOf`): its provider and its
+ * address, or, where its provider's address holds values of its settings (Cloudflare's account and
+ * gateway), that address with them filled; and, after them, every other setting its key setup asks
+ * that it gives (`settingsBeside`), since each is handed on with the key and may change where or how
+ * it goes.
+ */
 export function placeOfConnection(c: { provider: string; baseUrl?: string | undefined; settings?: Readonly<Record<string, string>> | undefined }): string {
-  return placeOf(c.provider, c.baseUrl ?? settingsAddress(c.provider, c.settings));
+  const place = placeOf(c.provider, c.baseUrl ?? settingsAddress(c.provider, c.settings));
+  const beside = settingsBeside(c.provider, c.settings);
+  return beside === undefined ? place : JSON.stringify([...(JSON.parse(place) as unknown[]), beside]);
 }
 
 function tokenOf(value: unknown): SignInToken | null {
@@ -455,6 +463,8 @@ export class Book {
 
   constructor(private readonly deps: BookDeps) {
     this.opened = this.serial(async () => {
+      // A connection's place counts the settings its key setup asks (`placeOfConnection`): each kind's is read before any place is.
+      await readEveryKeyWay().catch(() => undefined);
       await this.readSecrets();
       await this.readAgain().catch(() => undefined);
     });

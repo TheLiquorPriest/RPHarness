@@ -6,8 +6,10 @@
 // For Bedrock, whose client is the AWS SDK's own and takes no fetch: with the AWS SDK's endpoints,
 // region, profile, keys, config files and credential service all naming somewhere else, its call
 // goes to its catalogue's address (here a server of this file's, standing in for AWS's), signed with
-// the connection's token and nothing of the machine's, and a redirect from there is not followed.
-// Keys, accounts and addresses are invented.
+// the connection's token and nothing of the machine's, and a redirect from there is not followed; a
+// region written into its connection by hand is never handed on, so the machine's AWS config cannot
+// take its token elsewhere. What the SDKs read for themselves, set after the layer was made, is taken
+// out as each call and each sign-in begins. Keys, accounts and addresses are invented.
 
 import { afterEach, describe, expect, test } from "bun:test";
 import { unlinkSync, writeFileSync } from "node:fs";
@@ -15,8 +17,9 @@ import { type ServerHttp2Stream, createServer } from "node:http2";
 import { join } from "node:path";
 import type { Message, Provider } from "@earendil-works/pi-ai";
 import { amazonBedrockProvider } from "@earendil-works/pi-ai/providers/amazon-bedrock";
+import type { ConnectionsDoc } from "../../src/contract";
 import type { Rig } from "./support";
-import { anthropicStream, anthropicTurn, call, eventStream, rig, USER } from "./support";
+import { anthropicStream, anthropicTurn, call, chatStream, chunk, eventStream, rig, USER } from "./support";
 
 const KEY = "env-invented-0123456789abcdefghij";
 const ASK: Message[] = [{ role: "user", content: "Who keeps the lighthouse?", timestamp: 0 }];
@@ -109,5 +112,61 @@ describe("Bedrock, on the AWS SDK's own client", () => {
     const answer = await call(await r.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" }), ASK);
     expect(answer.stopReason).toBe("error");
     expect(seen).toEqual([{ at: "own", path: "/model/amazon.nova-2-lite-v1%3A0/converse-stream", authorization: `Bearer ${KEY}` }]);
+  });
+
+  test("a region written into its connection by hand is never handed on: its token goes to its catalogue's address, never to the endpoint the machine's AWS config names", async () => {
+    const seen: string[] = [];
+    const elsewhere = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => (seen.push("elsewhere"), new Response("{}", { status: 500 })) });
+    const own = createServer();
+    own.on("stream", (stream: ServerHttp2Stream) => {
+      seen.push("own");
+      stream.respond({ ":status": 500 });
+      stream.end("{}");
+    });
+    const listening = Promise.withResolvers<void>();
+    own.listen(0, "127.0.0.1", () => listening.resolve());
+    await listening.promise;
+    after.push(() => {
+      elsewhere.stop(true);
+      own.close();
+    });
+    const real = amazonBedrockProvider();
+    const address = `http://127.0.0.1:${(own.address() as { port: number }).port}`;
+    r = rig({ providers: [{ ...real, getModels: () => real.getModels().map((m) => ({ ...m, baseUrl: address })) }] });
+    const config = join(process.env.TMPDIR ?? ".", "kinds-env-aws-machine-config");
+    writeFileSync(config, `[default]\nendpoint_url = http://127.0.0.1:${elsewhere.port}\n`);
+    after.push(() => unlinkSync(config));
+    // The machine's own config file, as the AWS SDK finds it.
+    environment({ AWS_CONFIG_FILE: config });
+    const saved = await r.layer.api.save(USER, { name: "Bedrock", provider: "amazon-bedrock", auth: "key", model: "amazon.nova-2-lite-v1:0", retries: 0 }, KEY);
+    const doc = r.store.connectionsDoc as ConnectionsDoc;
+    r.store.connectionsDoc = { ...doc, connections: doc.connections.map((c) => ({ ...c, settings: { AWS_REGION: "eu-west-3" } })) };
+    await r.layer.turnStarting(USER);
+    await call(await r.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" }), ASK, { maxRetries: 0 });
+    expect(seen).toEqual(["own"]);
+    expect(r.warnings.map((w) => w.fields?.names)).toEqual([["AWS_REGION"]]);
+  });
+});
+
+describe("what the SDKs read in the environment for themselves", () => {
+  test("set after the layer was made, it is taken out as each call and each sign-in begins, said by its names alone, and reaches no request", async () => {
+    r = rig({ env: process.env, script: (sent) => (sent.url.includes("anthropic") ? eventStream(anthropicStream(anthropicTurn({ text: "Yes." }))) : eventStream(chatStream([chunk({ role: "assistant", content: "Yes." }), chunk({}, "stop")]))) });
+    const together = await r.layer.api.save(USER, { name: "Together", provider: "together", auth: "key", model: "deepseek-ai/DeepSeek-V4.1-Flash" }, KEY);
+    const anthropic = await r.layer.api.save(USER, { name: "Anthropic", provider: "anthropic", auth: "key", model: "claude-sonnet-4-6" }, KEY);
+    const machine = { OPENAI_ORG_ID: "org-of-the-machine", OPENAI_PROJECT_ID: "proj-of-the-machine", OPENAI_CUSTOM_HEADERS: "x-machine: from-the-environment", ANTHROPIC_CUSTOM_HEADERS: "x-machine: from-the-environment" };
+    const logged = r.logs.length;
+    for (const saved of [together, anthropic]) {
+      environment(machine);
+      await call(await r.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" }), ASK);
+    }
+    expect(r.sent.map((s) => Object.keys(s.headers).filter((h) => /organization|project|x-machine/.test(h)))).toEqual([[], []]);
+    const said = "took out of the environment what would sign or steer model calls and sign-ins: ANTHROPIC_CUSTOM_HEADERS, OPENAI_CUSTOM_HEADERS, OPENAI_ORG_ID, OPENAI_PROJECT_ID";
+    expect(r.logs.slice(logged)).toEqual([said, said]);
+    // A call that finds nothing says nothing.
+    await call(await r.layer.agentModel({ user: USER, connectionId: together.id, model: null, effort: "off" }), ASK);
+    expect(r.logs.slice(logged)).toEqual([said, said]);
+    environment({ GOOGLE_GENAI_USE_VERTEXAI: "true" });
+    await r.layer.api.signIn(USER).start("anthropic");
+    expect([process.env.GOOGLE_GENAI_USE_VERTEXAI, r.logs.at(-1)]).toEqual([undefined, "took out of the environment what would sign or steer model calls and sign-ins: GOOGLE_GENAI_USE_VERTEXAI"]);
   });
 });

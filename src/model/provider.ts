@@ -21,6 +21,7 @@ import type { CallDeps, ConnectionCall, Given } from "./call";
 import { providerIdOf } from "./book";
 import { CONNECTION_CALL, NO_KEY, askOf, emptyAnswer, endWith, makeCall, modelOn, shapeOf, termsOf } from "./call";
 import type { ProviderKind } from "./kinds";
+import { keyWayOf } from "./kinds";
 import { unmadeAuth, unmadeIn } from "./unmade";
 import { errorWords } from "./words";
 
@@ -44,7 +45,7 @@ export type ListModels = (connection: Connection, auth: AuthResult, signal: Abor
 export const NOWHERE: AuthContext = { env: async () => undefined, fileExists: async () => false };
 
 /** What a connection's auth answers for a call: its key (none where it signs with none, a sign-in's token where it signs in) and its headers' values, or what it found that keeps the call from being signed. */
-async function authOf(deps: Pick<CallDeps, "pi" | "book">, set: Connection, kind: ProviderKind, signal: AbortSignal | undefined): Promise<AuthResult> {
+async function authOf(deps: Pick<CallDeps, "pi" | "book" | "warn" | "dropped">, set: Connection, kind: ProviderKind, signal: AbortSignal | undefined): Promise<AuthResult> {
   // The connection as the book holds it at the call: its place and its values may have changed since its provider was set (`set`).
   const connection = await deps.book.connection(set.id);
   if (connection === null) return unmadeAuth({ code: "connection_gone", data: { connection: set.name }, words: "This call's connection is no longer there: pick another on the Connections page." });
@@ -72,8 +73,16 @@ async function authOf(deps: Pick<CallDeps, "pi" | "book">, set: Connection, kind
   if (connection.auth === "none") return { auth: { apiKey: NO_KEY, ...(signing.headers !== undefined ? { headers: signing.headers } : {}) } };
   if (signing.key === undefined) return unmadeAuth({ code: "no_key", data: { connection: connection.name }, words: `The connection "${connection.name}" has no key: add one on the Connections page.` });
   // The key, and what the connection gives beside it, go into a request as its provider's own auth says (Cloudflare's gateway sends the key in a header of its own, with its account in the address): its resolve is given them as the credential pi-ai would keep, and reads nothing of the machine's (`NOWHERE`).
+  // Only the settings its key setup asks are handed on, each a part of the key's place (book.ts); one of another name, written into the document by hand, would steer where the key goes with no switch asked: it stays in the document, is never handed on, and is said once by its name.
+  const asked = (await keyWayOf(kind))?.settings.map((s) => s.name) ?? [];
+  const settings = Object.fromEntries(Object.entries(connection.settings ?? {}).filter(([name]) => asked.includes(name)));
+  const unasked = Object.keys(connection.settings ?? {}).filter((name) => !asked.includes(name) && !deps.dropped.has(JSON.stringify([connection.id, "setting", name])));
+  if (unasked.length > 0) {
+    for (const name of unasked) deps.dropped.add(JSON.stringify([connection.id, "setting", name]));
+    deps.warn("A setting of a connection is not one its provider asks; it is not sent.", { connection: connection.name, provider: kind.id, names: unasked });
+  }
   const resolve = deps.pi.getProvider(kind.id)?.auth.apiKey?.resolve;
-  const resolved = resolve === undefined ? undefined : await resolve({ ctx: NOWHERE, credential: { type: "api_key", key: signing.key, ...(connection.settings !== undefined ? { env: { ...connection.settings } } : {}) }, signal: signal ?? new AbortController().signal });
+  const resolved = resolve === undefined ? undefined : await resolve({ ctx: NOWHERE, credential: { type: "api_key", key: signing.key, ...(Object.keys(settings).length > 0 ? { env: settings } : {}) }, signal: signal ?? new AbortController().signal });
   if (resolved === undefined) return unmadeAuth({ code: "no_key", data: { connection: connection.name }, words: `The connection "${connection.name}" has no key: add one on the Connections page.` });
   const headers = resolved.auth.headers !== undefined || signing.headers !== undefined ? { headers: { ...resolved.auth.headers, ...signing.headers } } : {};
   return { auth: { ...resolved.auth, ...headers }, ...(resolved.env !== undefined ? { env: resolved.env } : {}) };

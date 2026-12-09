@@ -85,7 +85,7 @@ export interface ModelLayerDeps {
   appName: string;
   /** pi-ai providers that stand in for the built-in ones of the same id: tests give pi-ai's faux provider. */
   providers?: readonly Provider[];
-  /** The process's environment, `process.env` when not given: what the SDKs under pi-ai would read in it for themselves (`STEERING`) is taken out as the layer is made. */
+  /** The process's environment, `process.env` when not given: what the SDKs under pi-ai would read in it for themselves (`STEERING`) is taken out as the layer is made, and again as each call and each sign-in begins. */
   env?: Record<string, string | undefined>;
   /**
    * The layer's settings (`calls.*`) at a scope's levels, read as each is used: an agent's call reads
@@ -221,10 +221,14 @@ interface Desk {
 
 export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
   const env = deps.env ?? process.env;
-  const steering = [...STEERING.filter((name) => env[name] !== undefined), ...Object.keys(env).filter((name) => env[name] !== undefined && STEERING_PREFIXES.some((prefix) => name.startsWith(prefix))).sort()];
-  for (const name of steering) delete env[name];
-  // Their names alone: a value may be a credential.
-  if (steering.length > 0) deps.log(`took out of the environment what would sign or steer model calls and sign-ins: ${steering.join(", ")}`);
+  /** Takes out of the environment what the SDKs read in it for themselves (`STEERING`): as the layer is made, and again as each call and each sign-in begins, since the SDKs read it at each client they make and a name may be set after. Said in the log only when it finds one. */
+  const unsteer = (): void => {
+    const steering = [...STEERING.filter((name) => env[name] !== undefined), ...Object.keys(env).filter((name) => env[name] !== undefined && STEERING_PREFIXES.some((prefix) => name.startsWith(prefix))).sort()];
+    for (const name of steering) delete env[name];
+    // Their names alone: a value may be a credential.
+    if (steering.length > 0) deps.log(`took out of the environment what would sign or steer model calls and sign-ins: ${steering.join(", ")}`);
+  };
+  unsteer();
   // pi-ai's own reads of the environment give only what a call's own `env` holds, for every desk (see `STEERING`).
   setProviderEnvFallback(false);
   // pi-ai loads its sign-in flows by a path a single-file bundle can't follow; these load them from the bundle. pi-ai registers all its flows at once (its other providers' too): it has no way to register two alone.
@@ -269,9 +273,9 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
       if (provider === undefined) throw new Error(`The connection names a provider that isn't offered.`);
       return provider.streamSimple(model, normalizeContext(context), options);
     };
-    const calls: CallDeps = { pi, request, book, user, fetch: deps.fetch, now: deps.now, id: deps.id, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, log: deps.log, warn: deps.warn, dropped: new Set(), settings: deps.settings, texts: deps.texts, refusals: new Refusals(), throttles: new Throttles({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }), warmer: new Warmer({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }) };
+    const calls: CallDeps = { pi, request, book, user, fetch: deps.fetch, now: deps.now, id: deps.id, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, log: deps.log, warn: deps.warn, dropped: new Set(), unsteer, settings: deps.settings, texts: deps.texts, refusals: new Refusals(), throttles: new Throttles({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }), warmer: new Warmer({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }) };
     // A sign-in has no chat in view: its settings are the levels every chat shares.
-    const signIn = createSignIn({ pi, book, id: deps.id, uuid: deps.uuid, now: deps.now, log: deps.log, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, settings: () => deps.settings({ user }), appName: deps.appName });
+    const signIn = createSignIn({ pi, book, id: deps.id, uuid: deps.uuid, now: deps.now, log: deps.log, unsteer, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, settings: () => deps.settings({ user }), appName: deps.appName });
     const desk: Desk = { book, calls, signIn };
     desks.set(user, desk);
     // A user the host refused, as one it does not serve, keeps no desk: his name holds nothing here.
@@ -392,8 +396,9 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
       const kind = kindOf(c.provider);
       if (kind === undefined) throw new Error(`The connection "${c.name}" names a provider that isn't offered.`);
       if (kind.compatible === undefined) {
-        if (c.auth !== "signin") return calls.pi.getModels(kind.id).map((m) => ({ id: m.id, name: m.name }));
-        // A sign-in's models are its provider's as the provider's own policy gives them to that sign-in (an account's, on GitHub Copilot), its catalogue refreshed first where the provider fetches one; a refresh that failed leaves the catalogue last known, and the log says why.
+        // A connection by a key, and one that signs in before any sign-in is there, list the whole catalogue.
+        if (c.auth !== "signin" || (await book.signin(kind.id)) === undefined) return calls.pi.getModels(kind.id).map((m) => ({ id: m.id, name: m.name }));
+        // Once signed in, a sign-in's models are its provider's as the provider's own policy gives them to that sign-in (an account's, on GitHub Copilot), its catalogue refreshed first where the provider fetches one; a refresh that failed leaves the catalogue last known, and the log says why.
         if (calls.pi.getProvider(kind.id)?.refreshModels !== undefined) {
           const { errors } = await calls.pi.refresh({ providers: [kind.id], force: true });
           const failed = errors.get(kind.id);

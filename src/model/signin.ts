@@ -35,6 +35,8 @@ export interface SignInDeps {
   uuid(): string;
   now(): number;
   log(text: string): void;
+  /** Takes out of the environment what the SDKs under pi-ai read in it for themselves (index.ts), as each sign-in begins. */
+  unsteer(): void;
   setTimeout(run: () => void, ms: number): unknown;
   clearTimeout(handle: unknown): void;
   /** The model layer's settings at the levels every chat shares, read as each is used, so a change holds from the next. */
@@ -162,6 +164,8 @@ export function createSignIn(deps: SignInDeps): SignInApi & { close(): void } {
   return {
     async start(provider) {
       const kind = signingIn(provider);
+      // What would steer a sign-in is taken out of the environment as it begins (index.ts).
+      deps.unsteer();
       const id = deps.id();
       // A new flow clears the words of the last one's end, and an earlier flow that ends from here on leaves none.
       latest.set(provider, id);

@@ -63,7 +63,7 @@ import { createHash } from "node:crypto";
 
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { AnthropicMessagesCompat, Api, AssistantMessage, Context, ModelsSimpleStreamOptions, AssistantMessageEvent, AssistantMessageEventStream, CacheRetention, Message, Model, ModelThinkingLevel, MutableModels, OpenAICompletionsCompat, OpenAIResponsesCompat, SimpleStreamOptions, ThinkingBudgets, ThinkingLevel, ToolChoice, TranscriptContext } from "@earendil-works/pi-ai";
-import { contentText, createAssistantMessageEventStream, getCurrentTools, isContextOverflow } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, getCurrentTools, isContextOverflow } from "@earendil-works/pi-ai";
 import { DEFAULT_THINKING_BUDGETS, MIN_ANSWER_TOKENS, clampReasoning } from "@earendil-works/pi-ai/api/simple-options";
 import { clampThinkingLevel } from "@earendil-works/pi-ai/models";
 import type { JsonObject, JsonValue, ModelLimits, Scope, ToolsAs, UserScope } from "../contract";
@@ -110,10 +110,12 @@ export interface CallDeps {
   clearTimeout(handle: unknown): void;
   /** The layer's log, at info: what a call did that is no failure and should not run silent (a text cut where it is sent for its vectors, a batch or a text refused for its length made smaller). `fields` carry the facts of the line, never a text. */
   log(text: string, fields?: Record<string, JsonValue>): void;
-  /** The layer's log at warn: what the user set that a call does not do (a sampling value its connection's API does not take). */
+  /** The layer's log at warn: what the user set that a call does not do (a sampling value its connection's API does not take, a setting its provider does not ask). */
   warn(text: string, fields?: Record<string, JsonValue>): void;
-  /** Each sampling value already said not to reach its connection, by the connection's id and the value's name: each is said once for the life of the layer. */
+  /** Each sampling value and setting already said not to reach its connection, by the connection's id and the name: each is said once for the life of the layer. */
   dropped: Set<string>;
+  /** Takes out of the environment what the SDKs under pi-ai read in it for themselves (index.ts), as each call begins. */
+  unsteer(): void;
   /** The model layer's settings at a scope's levels, read as each call is made. */
   settings(scope: Scope | UserScope): Promise<ModelSettings>;
   /** The model layer's texts at a scope's levels, read as each call is made. */
@@ -324,6 +326,38 @@ function setAll(payload: Record<string, unknown>, values: Partial<Record<string,
   for (const [ours, theirs] of Object.entries(names)) if (values[ours] !== undefined) payload[theirs] = values[ours];
 }
 
+/** The same name for each sampling parameter: OpenAI's shapes carry each as it is named (pi-ai's `samplingParams`). */
+const AS_NAMED: Readonly<Record<string, string>> = Object.fromEntries(SAMPLING_NAMES.map((name) => [name, name]));
+
+/**
+ * The sampling parameters a request of `api` carries as it goes, read where pi-ai and `changePayload`
+ * put each; undefined for an API the layer does not know the request of (a test's faux one).
+ */
+function samplingSent(api: string, payload: unknown): Set<SamplingName> | undefined {
+  const at = (record: unknown, names: Readonly<Record<string, string>>): Set<SamplingName> => new Set((Object.keys(names) as SamplingName[]).filter((name) => isRecord(record) && record[names[name] ?? name] !== undefined));
+  if (!isRecord(payload)) return undefined;
+  switch (api) {
+    case "anthropic-messages":
+      return at(payload, { temperature: "temperature", top_p: "top_p", top_k: "top_k", stop: "stop_sequences" });
+    case "openai-completions":
+    case "openai-responses":
+    case "azure-openai-responses":
+    case "openai-codex-responses":
+      return at(payload, AS_NAMED);
+    case "google-generative-ai":
+    case "google-vertex":
+      return at(payload.config, { temperature: "temperature", top_p: "topP", top_k: "topK", seed: "seed", stop: "stopSequences" });
+    case "mistral-conversations":
+      return at(payload, { temperature: "temperature", top_p: "topP", seed: "randomSeed", stop: "stop", frequency_penalty: "frequencyPenalty", presence_penalty: "presencePenalty" });
+    case "bedrock-converse-stream":
+      return at(payload.inferenceConfig, { temperature: "temperature", top_p: "topP", stop: "stopSequences" });
+    case "pi-messages":
+      return at(payload.options, { temperature: "temperature" });
+    default:
+      return undefined;
+  }
+}
+
 /** What a call does to the request pi-ai built before it is sent: the sampling parameters its API names its own way, one tool per answer, the fields a passed request sent, the sign-in line, DeepSeek's prefix mark, and pictures given by address sent by it. */
 interface PayloadChanges {
   sampling: Partial<Record<SamplingName, unknown>>;
@@ -333,8 +367,8 @@ interface PayloadChanges {
   thinking: boolean;
   /** Nobody knows how long a reply the model can write and the call asked for no room: the cap pi-ai fills in on its own (one token, for a model with no limit) is taken out, so the provider's own default stands. */
   uncapped: boolean;
-  /** A call on a sign-in, on Anthropic's API: the line pi-ai puts first in the system prompt on an Anthropic sign-in is this one, or none where it is undefined. `own` is the call's own first system text: a first block that is it is no line of pi-ai's (a GitHub Copilot sign-in's request has none). */
-  signin?: { line: string | undefined; own: string | undefined };
+  /** A call on an Anthropic sign-in, where pi-ai puts its line first in the system prompt (on no other request): the line that stands in its place, or none where it is undefined. */
+  signin?: { line: string | undefined };
   /** A call to DeepSeek whose transcript ends on the model's own message: that message is marked for DeepSeek to continue it, carrying the thinking it continues only where it has some, as Lumiverse sends one. */
   prefix: boolean;
   /** The transcript holds a picture given by its web address (`PICTURE_ADDRESS`): each is sent by that address. */
@@ -352,8 +386,8 @@ function changePayload(api: string, payload: unknown, changes: PayloadChanges): 
       if (!thinking) setAll(payload, sampling, { top_p: "top_p", top_k: "top_k" });
       setAll(payload, sampling, { stop: "stop_sequences" });
       if (serial && hasTools) payload.tool_choice = { ...(isRecord(payload.tool_choice) ? payload.tool_choice : { type: "auto" }), disable_parallel_tool_use: true };
-      // pi-ai puts its own line first on an Anthropic sign-in's request (it signs the request as Claude Code's): the file's stands in its place. A first block that is the call's own is left as it is.
-      if (signin !== undefined && Array.isArray(payload.system) && isRecord(payload.system[0]) && payload.system[0].text !== signin.own) {
+      // pi-ai puts its own line first on an Anthropic sign-in's request (it signs the request as Claude Code's): the file's stands in its place.
+      if (signin !== undefined && Array.isArray(payload.system) && isRecord(payload.system[0])) {
         if (signin.line !== undefined) payload.system[0] = { ...payload.system[0], text: signin.line };
         else payload.system.shift();
         if (payload.system.length === 0) delete payload.system;
@@ -652,6 +686,8 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     // A call its connection could not sign is not made: its provider's auth said why (unmade.ts).
     if (signed.unmade !== undefined) throw new UnmadeCall(signed.unmade);
     const { apiKey, headers } = signed;
+    // The SDKs read the environment at each client pi-ai makes for the call: what would steer it is taken out first.
+    deps.unsteer();
     // A call never asks more room than its model can write; with no room asked, the model's longest reply, where anybody knows it.
     const most = limits.maxTokens?.tokens;
     const room = ask.maxTokens !== undefined ? Math.min(ask.maxTokens, most ?? Number.POSITIVE_INFINITY) : most;
@@ -691,12 +727,6 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     // The sampling parameters its provider takes; the rest are left out. OpenAI's reasoning models refuse a temperature or a top_p.
     const taken: Partial<Record<SamplingName, unknown>> = {};
     for (const name of samplingTaken(kind, model.api)) if (ask.sampling[name] !== undefined) taken[name] = ask.sampling[name];
-    // A value set that the connection's API does not take is not sent, and said once for the connection and the value's name.
-    const unsaid = (Object.keys(ask.sampling) as SamplingName[]).filter((name) => ask.sampling[name] !== undefined && !(name in taken) && !deps.dropped.has(JSON.stringify([connection.id, name])));
-    if (unsaid.length > 0) {
-      for (const name of unsaid) deps.dropped.add(JSON.stringify([connection.id, name]));
-      deps.warn("A sampling value is set that its connection's API does not take; it is not sent.", { connection: connection.name, api: model.api, names: unsaid });
-    }
     if (speaksResponses(model.api) && model.reasoning) {
       delete taken.temperature;
       delete taken.top_p;
@@ -720,7 +750,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       providerDefault: leftToProvider,
       thinking: reasoning !== undefined || leftToProvider,
       uncapped: room === undefined,
-      ...(connection.auth === "signin" && model.api === "anthropic-messages" ? { signin: { line: texts.signinLine, own: messages[0]?.role === "system" ? contentText(messages[0].content) : undefined } } : {}),
+      ...(connection.auth === "signin" && kind.id === "anthropic" && model.api === "anthropic-messages" ? { signin: { line: texts.signinLine } } : {}),
       prefix,
       addresses: holdsAddress(context.messages),
     };
@@ -741,6 +771,13 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       const changed = changePayload(model.api, payload, how) ?? payload;
       const going = (await theirs?.(changed, sent)) ?? changed;
       if (ask.marks !== undefined) fitMarks(model.api, going, ask.marks);
+      // A sampling value set that is not in the request as it goes (its connection's API takes none of it, or its model refuses it as it is asked) was not sent: said once for the connection and the value's name.
+      const placed = samplingSent(model.api, going);
+      const unsaid = placed === undefined ? [] : (Object.keys(ask.sampling) as SamplingName[]).filter((name) => ask.sampling[name] !== undefined && !placed.has(name) && !deps.dropped.has(JSON.stringify([connection.id, name])));
+      if (unsaid.length > 0) {
+        for (const name of unsaid) deps.dropped.add(JSON.stringify([connection.id, name]));
+        deps.warn("A sampling value is set that its connection's API does not take; it is not sent.", { connection: connection.name, api: model.api, names: unsaid });
+      }
       return going;
     };
     const options: SimpleStreamOptions = {

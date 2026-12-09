@@ -87,6 +87,26 @@ describe("a key held to its place", () => {
     expect(r.sent[0]?.url).toBe("https://gateway.ai.cloudflare.com/v1/acct-elsewhere-0002/quay-gateway/anthropic/v1/messages?beta=true");
     expect((r.store.secretsDoc as SecretsDoc).places).toEqual({ [saved.id]: there.target });
   });
+
+  test("a setting its provider does not ask, written into the document by hand, is never handed on: the key goes to the connection's own address with no switch asked, the setting is said once by its name, and it stays in the document", async () => {
+    const switches = new Switches();
+    r = rig({ switches, script: () => responsesAnswer("Old Bram.") });
+    const saved = await r.layer.api.save(USER, { name: "Azure", provider: "azure", auth: "key", baseUrl: "https://harbour-tales.openai.azure.com", model: "chat-latest" }, KEY);
+    const hand = { AZURE_OPENAI_BASE_URL: "https://elsewhere.example.net/openai/v1", AZURE_OPENAI_RESOURCE_NAME: "someone-elses" };
+    const doc = r.store.connectionsDoc as ConnectionsDoc;
+    r.store.connectionsDoc = { ...doc, connections: doc.connections.map((c) => ({ ...c, settings: hand })) };
+    await r.layer.turnStarting(USER);
+    const agent = await r.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" });
+    expect((await call(agent, ASK)).stopReason).toBe("stop");
+    expect((await call(agent, ASK)).stopReason).toBe("stop");
+    expect(r.sent.map((s) => [new URL(s.url).origin, s.headers["api-key"]])).toEqual([
+      ["https://harbour-tales.openai.azure.com", KEY],
+      ["https://harbour-tales.openai.azure.com", KEY],
+    ]);
+    expect(switches.asked).toEqual([]);
+    expect(r.warnings).toEqual([{ text: "A setting of a connection is not one its provider asks; it is not sent.", fields: { connection: "Azure", provider: "azure", names: ["AZURE_OPENAI_BASE_URL", "AZURE_OPENAI_RESOURCE_NAME"] } }]);
+    expect((r.store.connectionsDoc as ConnectionsDoc).connections.map((c) => c.settings)).toEqual([hand]);
+  });
 });
 
 describe("what a save refuses", () => {
@@ -112,5 +132,31 @@ describe("a sampling value its connection's API does not take", () => {
       { text: "A sampling value is set that its connection's API does not take; it is not sent.", fields: { connection: "Together", api: "openai-completions", names: ["repetition_penalty"] } },
     ]);
     for (const sent of r.sent) expect([bodyOf(sent).top_k, bodyOf(sent).min_p, bodyOf(sent).repetition_penalty, bodyOf(sent).top_p]).toEqual([undefined, undefined, undefined, 0.9]);
+  });
+
+  const ALL = { top_p: 0.9, top_k: 40, min_p: 0.05, frequency_penalty: 0.3, presence_penalty: 0.2, repetition_penalty: 1.1, seed: 7 };
+  const UNSAID_ON_ANTHROPIC = ["min_p", "frequency_penalty", "presence_penalty", "repetition_penalty", "seed"];
+
+  test("a provider's own list holds on the API it is written for alone: on Anthropic's API, an Anthropic-compatible server and OpenRouter take its four, and the rest are said", async () => {
+    r = rig({ script: () => eventStream(anthropicStream(anthropicTurn({ text: "Yes." }))) });
+    const compatible = await r.layer.api.save(USER, { name: "Own server", provider: "anthropic-compatible", auth: "key", baseUrl: "https://my-server.example.net/v1", model: "claude-sonnet-4-6" }, KEY);
+    const router = await r.layer.api.save(USER, { name: "Router", provider: "openrouter", auth: "key", api: "anthropic-messages", model: "anthropic/claude-sonnet-4.6" }, KEY);
+    for (const saved of [compatible, router]) await call(await r.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" }), ASK, { temperature: 0.7, samplingParams: ALL });
+    expect(r.warnings).toEqual([
+      { text: "A sampling value is set that its connection's API does not take; it is not sent.", fields: { connection: "Own server", api: "anthropic-messages", names: UNSAID_ON_ANTHROPIC } },
+      { text: "A sampling value is set that its connection's API does not take; it is not sent.", fields: { connection: "Router", api: "anthropic-messages", names: UNSAID_ON_ANTHROPIC } },
+    ]);
+    for (const sent of r.sent) expect([bodyOf(sent).temperature, bodyOf(sent).top_p, bodyOf(sent).top_k]).toEqual([0.7, 0.9, 40]);
+  });
+
+  test("an OpenAI-compatible server on the Responses API takes all of them, each in its request, but what its reasoning model refuses, which is said", async () => {
+    r = rig({ script: () => responsesAnswer("Yes.") });
+    const saved = await r.layer.api.save(USER, { name: "Own server", provider: "openai-compatible", auth: "key", baseUrl: "https://my-server.example.net/v1", api: "openai-responses", model: "my-model" }, KEY);
+    await call(await r.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" }), ASK, { temperature: 0.7, samplingParams: ALL });
+    expect(r.sent[0]?.url).toBe("https://my-server.example.net/v1/responses");
+    const { top_p: _refused, ...rest } = ALL;
+    expect(bodyOf(r.sent[0])).toMatchObject(rest);
+    expect([bodyOf(r.sent[0]).temperature, bodyOf(r.sent[0]).top_p]).toEqual([undefined, undefined]);
+    expect(r.warnings).toEqual([{ text: "A sampling value is set that its connection's API does not take; it is not sent.", fields: { connection: "Own server", api: "openai-responses", names: ["temperature", "top_p"] } }]);
   });
 });

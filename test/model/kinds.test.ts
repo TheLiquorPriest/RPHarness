@@ -6,7 +6,8 @@
 
 import { afterEach, expect, test } from "bun:test";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
-import { SETTING_WORDS, kinds, offerOf } from "../../src/model/kinds";
+import type { KeyWay } from "../../src/model/kinds";
+import { SETTING_WORDS, keySetupOf, kinds, offerOf } from "../../src/model/kinds";
 import type { Rig } from "./support";
 import { rig, USER } from "./support";
 
@@ -40,7 +41,7 @@ test("the providers offered are pi-ai's chat providers in pi-ai's order, then th
   expect(of("openai-compatible")).toMatchObject({ auth: ["key", "none"], needsBaseUrl: true, settings: [] });
 });
 
-test("reading what every provider's key setup asks sends no request", async () => {
+test("reading what every provider's key setup asks sends no request: each read afresh, the process's fetch failing it", async () => {
   const real = globalThis.fetch;
   const sent: string[] = [];
   globalThis.fetch = Object.assign(
@@ -50,12 +51,19 @@ test("reading what every provider's key setup asks sends no request", async () =
     },
     { preconnect: real.preconnect },
   );
+  // pi-ai's providers made anew, those offered, and each setup read by `keySetupOf`, never the readings the process keeps.
+  const offered = new Set(kinds().map((k) => k.id));
+  const providers = builtinProviders().filter((p) => offered.has(p.id) && p.auth.apiKey?.login !== undefined);
+  let ways: (KeyWay | undefined)[];
   try {
-    await Promise.all(kinds().map(offerOf));
+    ways = await Promise.all(providers.map(keySetupOf));
   } finally {
     globalThis.fetch = real;
   }
   expect(sent).toEqual([]);
+  // Every setup ran to its end: those that end with a key say what they ask, as the offers do.
+  const offers = await Promise.all(kinds().map(offerOf));
+  expect(providers.map((p, at) => [p.id, ways[at]?.settings.map((s) => s.name) ?? null])).toEqual(providers.map((p) => [p.id, offers.find((o) => o.id === p.id)?.auth.includes("key") === true ? (offers.find((o) => o.id === p.id)?.settings.map((s) => s.name) ?? null) : null]));
 });
 
 test("every setting a provider of the pin asks beside its key has the layer's words", async () => {

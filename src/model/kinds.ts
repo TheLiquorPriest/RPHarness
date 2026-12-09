@@ -86,17 +86,23 @@ const BY_API: Readonly<Record<string, readonly SamplingName[]>> = {
   "pi-messages": ["temperature"],
 };
 
-/** The providers that take other sampling parameters than their API's: OpenRouter passes all of them on to the model it routes to; DeepSeek takes no seed. A compatible server takes them all, as a chat application's custom connection sends them. */
-const BY_PROVIDER: Readonly<Record<string, readonly SamplingName[]>> = {
-  openrouter: SAMPLING_NAMES,
-  deepseek: ["temperature", "top_p", "frequency_penalty", "presence_penalty", "stop"],
-  "openai-compatible": SAMPLING_NAMES,
-  "anthropic-compatible": SAMPLING_NAMES,
+/**
+ * The providers that take other sampling parameters than an API's, on that API alone: OpenRouter
+ * passes all of them on to the model it routes to on its chat completions; DeepSeek takes no seed. An
+ * OpenAI-compatible server takes them all on either of its APIs, as a chat application's custom
+ * connection sends them (pi-ai's `samplingParams` puts each in the request as it is named). On any
+ * other API of theirs, the API's own list holds: an Anthropic-compatible server takes its API's four.
+ */
+const BY_PROVIDER: Readonly<Record<string, Readonly<Record<string, readonly SamplingName[]>>>> = {
+  openrouter: { "openai-completions": SAMPLING_NAMES },
+  deepseek: { "openai-completions": ["temperature", "top_p", "frequency_penalty", "presence_penalty", "stop"] },
+  "openai-compatible": { "openai-completions": SAMPLING_NAMES, "openai-responses": SAMPLING_NAMES },
 };
 
-/** The sampling parameters a call of `kind` on `api` takes. */
+/** The sampling parameters a call of `kind` on `api` takes: each is placed in its request. */
 export function samplingTaken(kind: ProviderKind, api: Api): readonly SamplingName[] {
-  if (Object.hasOwn(BY_PROVIDER, kind.id)) return BY_PROVIDER[kind.id] ?? SAMPLING_NAMES;
+  const own = Object.hasOwn(BY_PROVIDER, kind.id) ? BY_PROVIDER[kind.id] : undefined;
+  if (own !== undefined && Object.hasOwn(own, api)) return own[api] ?? SAMPLING_NAMES;
   return (Object.hasOwn(BY_API, api) ? BY_API[api] : undefined) ?? ["temperature"];
 }
 
@@ -260,7 +266,8 @@ class Branch extends Error {
  * by its marks which prompt gave the key and which gave which value of its `env`. A way that ends
  * with a key, one secret asked and every other answer one of its values, is a way a connection may
  * sign; one that ends with none leaves the call to credentials of the machine's and is not offered,
- * nor is one that asks a second secret. Every such setup of pi-ai's makes no request (held by a test).
+ * nor is one that asks a second secret. Every such setup of pi-ai's makes no request (held by a test,
+ * which reads each afresh by `keySetupOf`).
  */
 async function readKeyWays(login: NonNullable<NonNullable<Provider["auth"]["apiKey"]>["login"]>): Promise<KeyWay[]> {
   const ways: KeyWay[] = [];
@@ -306,7 +313,18 @@ async function readKeyWays(login: NonNullable<NonNullable<Provider["auth"]["apiK
   return ways;
 }
 
+/**
+ * How a connection of `provider` signs with a key, read afresh from its own key setup; undefined
+ * where it has no way that ends with a key.
+ */
+export async function keySetupOf(provider: Provider): Promise<KeyWay | undefined> {
+  const login = provider.auth.apiKey?.login;
+  return login === undefined ? undefined : (await readKeyWays(login))[0];
+}
+
 const keyWays = new Map<string, Promise<KeyWay | undefined>>();
+/** The ways read so far, by kind, once each has ended. */
+const keyWaysRead = new Map<string, KeyWay | undefined>();
 
 /**
  * How a connection of `kind` signs with a key, read from its provider's own key setup once for the
@@ -317,10 +335,42 @@ export function keyWayOf(kind: ProviderKind): Promise<KeyWay | undefined> {
   if (kind.compatible !== undefined) return Promise.resolve({ settings: [] });
   const known = keyWays.get(kind.id);
   if (known !== undefined) return known;
-  const login = table().providers.find((p) => p.id === kind.id)?.auth.apiKey?.login;
-  const way = login === undefined ? Promise.resolve(undefined) : readKeyWays(login).then((ways) => ways[0]);
+  const provider = table().providers.find((p) => p.id === kind.id);
+  const way = (provider === undefined ? Promise.resolve(undefined) : keySetupOf(provider)).then((read) => {
+    keyWaysRead.set(kind.id, read);
+    return read;
+  });
   keyWays.set(kind.id, way);
   return way;
+}
+
+/** Reads every kind's key way, so that `settingsAsked` answers for each from then on. */
+export async function readEveryKeyWay(): Promise<void> {
+  await Promise.all(kinds().map(keyWayOf));
+}
+
+/** The names `kind`'s key way asks beside the key, where it has been read (`readEveryKeyWay`); undefined before. */
+export function settingsAsked(kind: ProviderKind): readonly string[] | undefined {
+  if (kind.compatible !== undefined) return [];
+  if (!keyWaysRead.has(kind.id)) return undefined;
+  return (keyWaysRead.get(kind.id)?.settings ?? []).map((s) => s.name);
+}
+
+/**
+ * The settings of a connection of `provider` that its key setup asks and its address does not hold
+ * (`settingsAddress` fills those it names), sorted by name; undefined where there are none. They are
+ * handed to its provider beside the key, so they are a part of the key's place too (book.ts). Before
+ * its key way is read, every setting its address does not hold is counted.
+ */
+export function settingsBeside(provider: string, settings: Readonly<Record<string, string>> | undefined): Record<string, string> | undefined {
+  const kind = kindOf(provider);
+  if (kind === undefined || settings === undefined) return undefined;
+  const inAddress = new Set([...(kind.addressTemplate ?? "").matchAll(/\{([^}]+)\}/g)].map((m) => m[1]));
+  const asked = settingsAsked(kind);
+  const beside = Object.keys(settings)
+    .filter((name) => !inAddress.has(name) && (asked === undefined || asked.includes(name)))
+    .sort();
+  return beside.length === 0 ? undefined : Object.fromEntries(beside.map((name) => [name, settings[name] ?? ""]));
 }
 
 /** What the Connections page is told of a kind (`ProviderOffer`): a key offered only where its setup has a way that ends with one, and what that way asks beside it. */

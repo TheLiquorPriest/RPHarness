@@ -341,15 +341,30 @@ describe("signing in to providers not wired before", () => {
     await expect(r.layer.api.signIn(USER).start("lighthouse")).rejects.toThrow('"lighthouse" isn\'t a provider that is offered.');
   });
 
-  test("a GitHub Copilot sign-in's request on Anthropic's API keeps its own first system block: pi-ai puts no line there, so none is replaced", async () => {
+  test("a GitHub Copilot sign-in's request on Anthropic's API keeps its own first system block, a text pi-ai cleans before it sends among them: pi-ai puts no line there, so none is replaced", async () => {
     const store = new MemoryStore();
     store.connectionsDoc = { v: 1, default: "c1", connections: [{ id: "c1", name: "Copilot", provider: "github-copilot", auth: "signin", model: "claude-fable-5" }] };
     store.secretsDoc = { v: 1, keys: {}, signins: { "github-copilot": { type: "oauth", access: "tid=invented-harbour;exp=4102444800", refresh: "ghu_invented_harbour", expires: Date.now() + 3_600_000 } } };
     const made = rig({ store, script: () => eventStream(anthropicStream(anthropicTurn({ text: "At the quay." }))) });
     r = made;
-    await call(await made.layer.agentModel({ user: USER, connectionId: "c1", model: null, effort: "off" }), ASK);
-    expect((bodyOf(made.sent[0]).system as unknown[]).map((block) => textOf([block]))).toEqual(["You narrate a harbour town."]);
+    const agent = await made.layer.agentModel({ user: USER, connectionId: "c1", model: null, effort: "off" });
+    await call(agent, ASK);
+    // A lone surrogate, which pi-ai takes out of the text it sends.
+    await call(agent, [{ role: "system", content: "You narrate a harbour town \ud800.", timestamp: 1 }, ASK[1] as Message]);
+    expect(made.sent.map((sent) => (bodyOf(sent).system as unknown[]).map((block) => textOf([block])))).toEqual([["You narrate a harbour town."], ["You narrate a harbour town ."]]);
     expect(made.sent[0]?.headers.authorization).toBe("Bearer tid=invented-harbour;exp=4102444800");
+  });
+
+  test("a connection that signs in lists its provider's whole catalogue before it is signed in, and what the provider gives the sign-in after", async () => {
+    const store = new MemoryStore();
+    store.connectionsDoc = { v: 1, default: "c1", connections: [{ id: "c1", name: "Claude sign-in", provider: "anthropic", auth: "signin", model: "claude-sonnet-4-6" }] };
+    const made = rig({ store });
+    r = made;
+    const catalogue = await made.layer.api.models(USER, "c1");
+    expect(catalogue.length).toBeGreaterThan(0);
+    tokenEndpoint(anthropicTokens(3600));
+    await signIn(made);
+    expect(await made.layer.api.models(USER, "c1")).toEqual(catalogue);
   });
 
   test("Kimi's sign-in goes to Kimi's own address, whatever host the process's environment names for it", async () => {
@@ -366,51 +381,60 @@ describe("signing in to providers not wired before", () => {
 });
 
 describe("the ways of pi-ai's sign-ins as pinned", () => {
-  test("every choice of way a sign-in of the pin asks holds one a page can finish, and no sign-in asks a question before it starts but the one the layer knows; reading them sends nothing", async () => {
-    const refused: string[] = [];
-    const real = globalThis.fetch;
-    realFetch = real;
-    globalThis.fetch = Object.assign(
-      async (input: Parameters<typeof globalThis.fetch>[0]): Promise<Response> => {
-        refused.push(input instanceof Request ? input.url : String(input));
-        throw new Error("A sign-in made a request.");
-      },
-      { preconnect: real.preconnect },
+  test("each sign-in of the pin, driven until it gives an address to open or a code, every request it makes answered on this machine: every choice holds a way a page can finish, and none asks a question but GitHub Copilot, once, before its first request", async () => {
+    // Every request a flow makes is answered here, as a provider's device authorization answers (every field one of them reads), and nothing leaves.
+    const answered = tokenEndpoint(() =>
+      json({ device_code: "device-invented", device_auth_id: "device-invented", user_code: "QUAY-0001", verification_uri: "https://device.example.invalid/", verification_uri_complete: "https://device.example.invalid/?code=QUAY-0001", interval: 1, expires_in: 600, authorizationEndpoint: "https://device.example.invalid/authorize" }),
     );
-    const choices: { provider: string; ways: string[] }[] = [];
-    /** The providers whose flow asked a question of its own before it started: the one the layer knows, answered empty; any other, stopped there. */
-    const known: string[] = [];
-    const unknown: string[] = [];
-    for (const provider of builtinProviders()) {
+    type Seen = { provider: string; ways: string[] | null; question: string | null; requestsBefore: number };
+    const seen: Seen[] = [];
+    const reached: string[] = [];
+    const failures: { provider: string; error: string }[] = [];
+    const oauthProviders = builtinProviders().filter((p) => p.auth.oauth !== undefined);
+    for (const provider of oauthProviders) {
       const oauth = provider.auth.oauth;
       if (oauth === undefined) continue;
       const stop = new AbortController();
-      let answered = false;
-      // Each flow is read to its first choice, or to where it asks a page's answer or calls out, and stopped there.
-      const interaction = {
+      const opened = Promise.withResolvers<void>();
+      let asked = false;
+      const interaction: AuthInteraction & { signal: AbortSignal } = {
         signal: stop.signal,
-        async prompt(p: Parameters<AuthInteraction["prompt"]>[0]): Promise<string> {
-          if (p.type === "select") choices.push({ provider: provider.id, ways: p.options.map((o) => o.id) });
-          if (p.type === "text") {
-            if (!answered && ASKED_BEFORE.includes(provider.id)) {
-              answered = true;
-              known.push(provider.id);
-              return "";
-            }
-            unknown.push(provider.id);
+        // As the layer answers (signin.ts): a choice by a way a page can finish, GitHub Copilot's one question empty; anything else fails the flow here.
+        async prompt(p) {
+          const before = answered.length;
+          if (p.type === "select") {
+            const ways = p.options.map((o) => o.id);
+            const way = PAGE_WAYS.find((w) => ways.includes(w));
+            if (way === undefined) seen.push({ provider: provider.id, ways, question: null, requestsBefore: before });
+            if (way === undefined) throw new Error("No way a page can finish.");
+            return way;
           }
-          throw new Error("Read to here.");
+          if (p.type === "manual_code") return new Promise<string>((_, reject) => p.signal?.addEventListener("abort", () => reject(new Error("Stopped.")), { once: true }) ?? stop.signal.addEventListener("abort", () => reject(new Error("Stopped.")), { once: true }));
+          seen.push({ provider: provider.id, ways: null, question: p.type, requestsBefore: before });
+          if (p.type === "text" && !asked && ASKED_BEFORE.includes(provider.id)) {
+            asked = true;
+            return "";
+          }
+          throw new Error("A question the layer does not know.");
         },
-        notify(): void {},
+        notify(event) {
+          if (event.type === "auth_url" || event.type === "device_code") opened.resolve();
+        },
       };
       // The provider's own flow, never `Models.login`: nothing is stored.
-      await oauth.login(interaction).catch(() => undefined);
+      const done = oauth.login(interaction, { getDeviceId: () => "00000000-0000-4000-8000-000000000001", agentName: "Harbour" });
+      const ended = await Promise.race([opened.promise.then(() => "opened"), done.then(() => "signed in", (error: unknown) => `failed: ${error instanceof Error ? error.message : String(error)}`)]);
+      if (ended === "opened") reached.push(provider.id);
+      else failures.push({ provider: provider.id, error: ended });
       stop.abort();
+      await Promise.race([done.catch(() => undefined), Bun.sleep(2_000)]);
     }
-    expect(choices.map((c) => c.provider)).toEqual(["anthropic", "openai-codex", "radius"]);
-    expect(choices.filter((c) => !c.ways.some((w) => PAGE_WAYS.includes(w)))).toEqual([]);
-    expect([known, unknown]).toEqual([["github-copilot"], []]);
-    // What a flow that calls out before it asks anything tried to send was refused above, before it left.
-    expect(refused.every((url) => new URL(url).protocol === "https:")).toBe(true);
+    // The flows that call out before they give a code were answered here past that first request.
+    expect(answered.map((a) => a.url)).toEqual(
+      expect.arrayContaining(["https://github.com/login/device/code", "https://auth.kimi.com/api/oauth/device_authorization", "https://auth.meta.com/oidc/device/authorization/", "https://auth.openai.com/api/accounts/deviceauth/usercode", "https://radius.pi.dev/v1/oauth/device", "https://auth.x.ai/oauth2/device/code"]),
+    );
+    expect(failures).toEqual([]);
+    expect(reached).toEqual(oauthProviders.map((p) => p.id));
+    expect(seen).toEqual([{ provider: "github-copilot", ways: null, question: "text", requestsBefore: 0 }]);
   });
 });

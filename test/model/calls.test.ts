@@ -8,8 +8,9 @@
 // tries again as the connection or `calls.retries` says, after `calls.retryWaitSeconds`, doubling.
 
 import { afterEach, describe, expect, test } from "bun:test";
-import type { Message, SimpleStreamOptions, Tool } from "@earendil-works/pi-ai";
+import type { Message, Provider, SimpleStreamOptions, Tool } from "@earendil-works/pi-ai";
 import { isContextOverflow, normalizeContext } from "@earendil-works/pi-ai";
+import { openrouterProvider } from "@earendil-works/pi-ai/providers/openrouter";
 import type { ConnectionInput, UserScope } from "../../src/contract";
 import type { LayerEvent, LayerOptions, ModelEffort } from "../../src/model";
 import { promptTokens } from "../../src/model/tokens";
@@ -547,7 +548,7 @@ describe("a call that ends on the model's own message", () => {
   });
 });
 
-describe("a number of thinking tokens the user set, on Anthropic's API", () => {
+describe("a number of thinking tokens the user set, on Anthropic's API and on a chat-completions server's", () => {
   /**
    * What a call at high effort on a model that thinks to a number sends of its room and its thinking
    * (`max_tokens`/`budget_tokens`), under the settings `global`, its room bound by the call's own
@@ -565,7 +566,7 @@ describe("a number of thinking tokens the user set, on Anthropic's API", () => {
   };
   const set = (high: number): string => `calls:\n  thinkingBudgets:\n    high: ${high}\n`;
 
-  test("under the call's own room and under the model's longest reply: sent as set where the room holds it beside what a reply keeps, under the least a provider takes or not; held back to what the room holds; where that is under the least, the call is made as with none set", async () => {
+  test("under the call's own room and under the model's longest reply: sent as set where the room holds it beside what a reply keeps, under the least a provider takes or not; held back to what the room holds; where that is under the least, the thinking gives way and the call goes without it, its whole room the answer's", async () => {
     for (const bound of ["call", "model"] as const) {
       // Held in full: 6,000 at 7,025, and 900 (under the least) at 3,000.
       expect([bound, await sentAt(bound, 7_025, set(6_000))]).toEqual([bound, "7025/6000"]);
@@ -573,9 +574,9 @@ describe("a number of thinking tokens the user set, on Anthropic's API", () => {
       // Held back to what the room holds beside the 1,024 a reply keeps.
       expect([bound, await sentAt(bound, 3_000, set(6_000))]).toEqual([bound, "3000/1976"]);
       expect([bound, await sentAt(bound, 20_000, set(20_000))]).toEqual([bound, "20000/18976"]);
-      // 1,500 holds 476, under the least: the request is the one with nothing set, for 6,000 and for 900 alike.
+      // 1,500 holds 476, under the least: the call goes without thinking, for 6,000 and for 900 alike, never with pi-ai's own budget on top of its room.
       const unset = await sentAt(bound, 1_500, "");
-      expect([bound, unset]).toEqual([bound, bound === "call" ? "17884/16384" : "1500/476"]);
+      expect([bound, unset]).toEqual([bound, "1500/undefined"]);
       expect([bound, await sentAt(bound, 1_500, set(6_000))]).toEqual([bound, unset]);
       expect([bound, await sentAt(bound, 1_500, set(900))]).toEqual([bound, unset]);
     }
@@ -588,6 +589,43 @@ describe("a number of thinking tokens the user set, on Anthropic's API", () => {
     expect(await sentAt("call", 20_000, kept(500))).toBe("20000/19500");
     // A budget the room holds beside them is sent as set, whatever they are.
     expect(await sentAt("call", 7_025, `${set(6_000)}  answerLeastTokens: 1000\n`)).toBe("7025/6000");
+  });
+
+  test("at its edges: the answer keeps one token at the least, its budget always below its room; where the answer's least leaves no budget a provider takes, the call goes without thinking within its room, and the log says so once", async () => {
+    const kept = (least: number, budget = ""): string => `${budget === "" ? "calls:\n" : budget}  answerLeastTokens: ${least}\n`;
+    // None is not taken: the answer keeps the default.
+    expect(await sentAt("call", 20_000, kept(0, set(20_000)))).toBe("20000/18976");
+    expect(await sentAt("call", 20_000, kept(1, set(20_000)))).toBe("20000/19999");
+    // 19,500 leaves 500, under the least a provider takes, with a budget set and without one.
+    expect(await sentAt("call", 20_000, kept(19_500, set(20_000)))).toBe("20000/undefined");
+    const made = rig({ script: () => eventStream(anthropicStream(anthropicTurn({ text: "At the quay." }))), global: kept(19_500) });
+    r = made;
+    const saved = await made.layer.api.save(USER, claude("claude-haiku-4-5"), ANTHROPIC_KEY);
+    const model = await made.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "high" });
+    await call(model, ASK, { reasoning: "high", maxTokens: 20_000 });
+    await call(model, ASK, { reasoning: "high", maxTokens: 20_000 });
+    const bodies = made.sent.map((sent) => bodyOf(sent) as { max_tokens: unknown; thinking?: { type?: unknown; budget_tokens?: unknown } });
+    expect(bodies.map((body) => [body.max_tokens, body.thinking?.budget_tokens])).toEqual([[20_000, undefined], [20_000, undefined]]);
+    expect(made.warnings.filter((warning) => warning.text.startsWith("A call went without thinking")).map((warning) => warning.fields)).toEqual([{ connection: "Claude", model: "claude-haiku-4-5", room: 20_000, answerLeastTokens: 19_500, least: 1024 }]);
+  });
+
+  test("on a chat-completions server that takes a thinking budget: the answer keeps one token at the least, and the budget stays within the call's room", async () => {
+    const real = openrouterProvider();
+    const ID = "~deepseek/deepseek-flash-latest";
+    const budgeted: Provider = { ...real, getModels: () => real.getModels().map((m) => (m.id === ID ? { ...m, compat: { ...m.compat, supportsThinkingTokenBudget: true } } : m)) };
+    const at = async (global: string): Promise<string> => {
+      const made = rig({ providers: [budgeted], script: () => eventStream(chatStream([chunk({ role: "assistant", content: "At the quay." }), chunk({}, "stop")])), global });
+      r = made;
+      const saved = await made.layer.api.save(USER, { name: "Router", provider: "openrouter", auth: "key", model: ID }, "sk-or-v1-0123456789abcdefghijklmnop");
+      await call(await made.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "high" }), ASK, { reasoning: "high", maxTokens: 20_000 });
+      const body = bodyOf(made.sent[0]!) as { max_tokens?: unknown; max_completion_tokens?: unknown; thinking_token_budget?: unknown };
+      await made.done();
+      r = undefined;
+      return `${String(body.max_tokens ?? body.max_completion_tokens)}/${String(body.thinking_token_budget)}`;
+    };
+    expect(await at(`${set(20_000)}  answerLeastTokens: 0\n`)).toBe("20000/18976");
+    expect(await at(`${set(20_000)}  answerLeastTokens: 1\n`)).toBe("20000/19999");
+    expect(await at("calls:\n  answerLeastTokens: 19500\n")).toBe("20000/500");
   });
 });
 

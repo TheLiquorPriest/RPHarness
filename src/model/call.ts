@@ -751,11 +751,12 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     // The numbers of thinking tokens the user set, the connection's own over the general ones: given to pi-ai only where he set one.
     const set = budgetsOf(settings, connection);
     // An Anthropic model that thinks to a budget gets the budget on top of the room it was asked for; the budget is taken out of the room instead, so the call writes no more than it was allowed.
-    const budgetAt = (thinksAt: ThinkingLevel | undefined): Pick<SimpleStreamOptions, "maxTokens" | "thinkingBudgets"> => {
+    // Undefined where the room holds no budget a provider takes beside what the answer keeps (`calls.answerLeastTokens`): the thinking then gives way (`fitted`).
+    const budgetAt = (thinksAt: ThinkingLevel | undefined): Pick<SimpleStreamOptions, "maxTokens" | "thinkingBudgets"> | undefined => {
       const budgetLevel = clampReasoning(thinksAt);
       if (room !== undefined && thinksAt !== undefined && budgetLevel !== undefined && model.api === "anthropic-messages" && !compatSays(model, "forceAdaptiveThinking")) {
         const own = set[budgetLevel];
-        // A number the user set is sent as he set it where the room holds it beside what the answer keeps (`calls.answerLeastTokens`), under the least a provider takes or not; where the room holds less of it, as much as it holds; where that is under the least, the call goes as with no number set.
+        // A number the user set is sent as he set it where the room holds it beside what the answer keeps, under the least a provider takes or not; where the room holds less of it, as much as it holds; where that is under the least, the call goes as with no number set.
         const answer = settings.answerLeastTokens;
         if (own !== undefined) {
           const holds = room - answer;
@@ -764,12 +765,25 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
         }
         const thinking = Math.min(ask.thinkingBudgets?.[budgetLevel] ?? DEFAULT_THINKING_BUDGETS[budgetLevel] ?? LEAST_THINKING_BUDGET, room - answer);
         if (thinking >= LEAST_THINKING_BUDGET) return { maxTokens: room - thinking, thinkingBudgets: { [budgetLevel]: thinking } };
-        return { maxTokens: room };
+        return undefined;
       }
       // Elsewhere pi-ai is given the numbers the user set (Google's API takes them), and keeps its own for the rest.
       return { ...(room === undefined ? {} : { maxTokens: room }), ...(Object.keys(set).length > 0 ? { thinkingBudgets: set } : {}) };
     };
-    const budget = budgetAt(reasoning);
+    // A call at a level whose budget its room does not hold beside its answer's least goes without thinking, its whole room the answer's: never with pi-ai's own budget on top of the room. Said once for the connection's model in its log.
+    const fitted = (thinksAt: ThinkingLevel | undefined): { reasoning: ThinkingLevel | undefined; budget: Pick<SimpleStreamOptions, "maxTokens" | "thinkingBudgets"> } => {
+      const budget = budgetAt(thinksAt);
+      if (budget !== undefined) return { reasoning: thinksAt, budget };
+      const said = JSON.stringify([connection.id, model.id, "thinking"]);
+      if (!deps.dropped.has(said)) {
+        deps.dropped.add(said);
+        deps.warn("A call went without thinking: its room holds no thinking budget its provider takes beside the least its answer keeps.", { connection: connection.name, model: model.id, ...(room !== undefined ? { room } : {}), answerLeastTokens: settings.answerLeastTokens, least: LEAST_THINKING_BUDGET });
+      }
+      return { reasoning: undefined, budget: room === undefined ? {} : { maxTokens: room } };
+    };
+    const first = fitted(reasoning);
+    reasoning = first.reasoning;
+    const budget = first.budget;
 
     // The sampling parameters its provider takes; the rest are left out. OpenAI's reasoning models refuse a temperature or a top_p.
     const taken: Partial<Record<SamplingName, unknown>> = {};
@@ -902,11 +916,12 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     // The call goes at a lower level than it asked, where its provider refused that one: its budget with it, and the agent's run is told.
     const lowered = (to: ModelThinkingLevel): void => {
       level = to;
-      reasoning = to === "off" ? undefined : to;
+      const at = fitted(to === "off" ? undefined : to);
+      reasoning = at.reasoning;
       changes.thinking = reasoning !== undefined || leftToProvider;
       delete options.reasoning;
       delete options.thinkingBudgets;
-      Object.assign(options, budgetAt(reasoning), reasoning !== undefined ? { reasoning } : {});
+      Object.assign(options, at.budget, reasoning !== undefined ? { reasoning } : {});
       if (asked !== undefined) ask.heard?.({ kind: "effort_lowered", connection: connection.name, model: model.id, asked, sent: to });
     };
     if (asked !== undefined && level !== undefined && level !== asked) lowered(level);

@@ -81,7 +81,8 @@ export const MODELS = worded(
     roomMarginTokens: { key: "calls.roomMarginTokens", takes: { type: "whole", least: 0 }, default: 4096, perConnection: false, levels: SHARED, at: "model.roomMarginTokens" },
     roomMarginShare: { key: "calls.roomMarginShare", takes: { type: "number", least: 0 }, default: 0.15, perConnection: false, levels: SHARED, at: "model.roomMarginShare" },
     roomMarginLeastReply: { key: "calls.roomMarginLeastReply", takes: { type: "whole", least: 0 }, default: 32768, perConnection: false, levels: SHARED, at: "model.roomMarginLeastReply" },
-    answerLeastTokens: { key: "calls.answerLeastTokens", takes: { type: "whole", least: 0 }, default: 1024, perConnection: false, levels: SHARED, at: "model.answerLeastTokens" },
+    // At least one token: an answer given no room beside its thinking is no answer, and Anthropic's API refuses a budget that is not below the reply's room.
+    answerLeastTokens: { key: "calls.answerLeastTokens", takes: { type: "whole", least: 1 }, default: 1024, perConnection: false, levels: SHARED, at: "model.answerLeastTokens" },
     // A mark at the end of what a turn's request shares with the one the session's previous turn sent: the next turn reads that front, and writes it no more.
     cacheFront: { key: "calls.cacheFront", takes: { type: "yesNo" }, default: true, perConnection: false, levels: SHARED, at: "model.cacheFront" },
     // One read of an agent's front, asked for one token, where its cache is about to lapse while it works: one read of it against one write of it.

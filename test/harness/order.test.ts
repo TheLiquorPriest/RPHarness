@@ -268,7 +268,9 @@ test("two says of one answer to one character, by its name and by the host's id 
   const CHIEF = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [say]\n---\nFixture chief: you run the turn.\n";
   const CHARACTER = "---\nname: character\ndescription: Fixture character.\nmodel: default\nstanding: true\ntools: []\n---\nFixture character: you are {{plays}}.\n";
   const answered = gate();
+  // Standing sessions run on a session's database: in memory there are none to speak to.
   const s = await stage({
+    durable: true,
     files: { ".agents/chief.md": CHIEF, ".agents/character.md": CHARACTER },
     names: { agent: () => ({}), played: async (_scope, plays) => (plays === name || plays === id ? { id, name } : undefined) },
     answers: [

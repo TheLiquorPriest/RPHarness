@@ -97,6 +97,8 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     fetch: options.fetch ?? globalThis.fetch,
     setTimeout: (run, ms) => env.clock.setTimeout(run, ms),
     clearTimeout: (handle) => env.clock.clearTimeout(handle),
+    // What a search by meaning spent, in the user's day (the book is made below, before any call).
+    embedded: (user, spent) => usage.embedded(user, spent),
     appName: options.appName ?? env.id,
     texts: (scope) => modelTexts(env.files, scope),
     settings: (scope) => readModelSettings(env.files, scope, env.log),

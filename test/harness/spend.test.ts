@@ -386,6 +386,25 @@ test("a kept run keeps its pictures' output tokens", async () => {
   expect((await again.run(USER, "t1"))?.agents[0]?.usage.imageOutput).toBe(1_024);
 });
 
+test("a search by meaning's spend is kept in the day apart, priced at the price the user entered for its model, and counted in no cap", async () => {
+  const fetch = Object.assign(
+    async (_url: unknown, init?: RequestInit) => {
+      const input = (JSON.parse(String(init?.body)) as { input: string[] }).input;
+      return new Response(JSON.stringify({ model: "fixture-embed", data: input.map((text, index) => ({ index, embedding: [text.length, index] })), usage: { prompt_tokens: 40, total_tokens: 40 } }), { status: 200, headers: { "content-type": "application/json" } });
+    },
+    { preconnect: (): void => undefined },
+  );
+  const s = (open = await stage({ fetch, answers: [], config: "embedding:\n  connection: Shelf\n  model: fixture-embed\nlimits:\n  day:\n    tokens: 1\n" }));
+  await s.harness.models.save(USER, { name: "Shelf", provider: "openai-compatible", auth: "key", baseUrl: "http://127.0.0.1:8080/v1", model: "fixture-chat", limits: { "fixture-embed": { cost: { input: 0.02, output: 0 } } } }, KEY);
+  expect((await s.harness.models.embed(USER, ["the harbour log", "the tide table"])).status).toBe("embedded");
+  await s.harness.models.embed(USER, ["the gulls"]);
+  const embeddings = await s.harness.usage.day(USER, "embeddings");
+  expect(embeddings).toMatchObject({ calls: 2, input: 80, output: 0 });
+  expect(embeddings.cost?.total).toBeCloseTo((80 * 0.02) / 1e6, 12);
+  // No cap counts it: the day's spend of agents is untouched, under a cap of a single token.
+  expect((await s.harness.usage.day(USER)).calls).toBe(0);
+});
+
 test("a day's book of the published build is read on: what it held counts with what this build adds, its calls unpriced and never free", async () => {
   const s = await staged((_who, n) => streamed(anthropicStream(anthropicTurn(n === 1 ? { tool: TODO, usage: { input: 1_000, output: 200 } } : { text: "<reply>Seven gulls.</reply>", usage: { input: 1_200, output: 20 } }))));
   // The published build's hour of spend: two calls, kept before costs were.
@@ -474,9 +493,9 @@ test("a call that read less of its agent's front than the provider held after th
   expect(cache?.differs).toBeUndefined();
 });
 
-test.failing("a run's usage is told by the connection and model that served it (fails today: a run is told by agent and by operation alone; turns plain at 4.87's sixth commit)", async () => {
+test("a run's usage is told by the connection and model that served it", async () => {
   const s = await helped();
   const run = await s.harness.usage.run(USER, s.trace.records[0]!.run);
-  const connections = (run as typeof run & { connections?: { connection: string; model: string; usage: Usage }[] })?.connections;
+  const connections = run?.connections;
   expect(connections?.map(({ connection, model, usage }) => [connection, model, usage.calls])).toEqual([["Harbour", "claude-sonnet-4-6", 3]]);
 });

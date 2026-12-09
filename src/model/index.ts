@@ -32,7 +32,7 @@ import { cleanupSessionResources, getPromptCacheTtlMs, normalizeContext } from "
 import { registerLazyOAuthFlows } from "@earendil-works/pi-ai/lazy-oauth";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { setProviderEnvFallback } from "@earendil-works/pi-ai/utils/provider-env";
-import type { ConnectionView, DrawAsk, Drawn, Effort, JsonObject, JsonValue, ModelsApi, ModelsPort, Scope, SignInApi, Switchable, SwitchesPort, UserScope } from "../contract";
+import type { ConnectionView, DrawAsk, Drawn, Effort, JsonObject, JsonValue, ModelsApi, ModelsPort, Scope, SignInApi, Switchable, SwitchesPort, Usage, UserScope } from "../contract";
 import type { ModelSettings } from "../harness/settings";
 import { MODELS } from "../harness/settings/models";
 import { promptMessages } from "../harness/prompt";
@@ -99,6 +99,8 @@ export interface ModelLayerDeps {
   switches?: SwitchesPort;
   /** The ratio each of a user's connections' own reports show (`ratio.ts`), which `count` counts at; none: every count is at `tokens.charsPerToken`. */
   ratios?: Ratios;
+  /** Told of what each request for a user's vectors spent, for his day's record (`UsageApi.day(user, "embeddings")`). */
+  embedded?(user: string, usage: Usage): void;
 }
 
 export interface ModelLayer extends ModelSource {
@@ -297,7 +299,7 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
       unsteer();
       return provider.streamSimple(model, normalizeContext(context), options);
     };
-    const calls: CallDeps = { pi, request, book, user, fetch, now: deps.now, id: deps.id, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, log: deps.log, warn: deps.warn, dropped: new Set(), unsteer, settings: deps.settings, texts: deps.texts, refusals: new Refusals(), throttles: new Throttles({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }), warmer: new Warmer({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }) };
+    const calls: CallDeps = { pi, request, book, user, fetch, now: deps.now, id: deps.id, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, log: deps.log, warn: deps.warn, dropped: new Set(), unsteer, settings: deps.settings, texts: deps.texts, refusals: new Refusals(), throttles: new Throttles({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }), warmer: new Warmer({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }), ...(deps.embedded !== undefined ? { embedded: (usage: Usage) => deps.embedded?.(user, usage) } : {}) };
     // A sign-in has no chat in view: its settings are the levels every chat shares.
     const signIn = createSignIn({ pi, book, id: deps.id, uuid: deps.uuid, now: deps.now, log: deps.log, unsteer, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, settings: () => deps.settings({ user }), appName: deps.appName });
     const desk: Desk = { book, calls, signIn };

@@ -43,8 +43,8 @@ const KEPT = "usage/kept";
 const OLD_DAYS = "usage/days/";
 const OLD_JOB_DAYS = "jobs/days/";
 
-/** What a spend counts into: a turn's call (every agent's spend), a job's (the jobs' too), or an older day record of every agent's spend or of the jobs' tokens alone. */
-type SpentIn = "turn" | "job" | "day" | "jobs";
+/** What a spend counts into: a turn's call (every agent's spend), a job's (the jobs' too), an older day record of every agent's spend or of the jobs' tokens alone, or a request for vectors (in no cap: the caps are of agents' spend). */
+type SpentIn = "turn" | "job" | "day" | "jobs" | "embed";
 
 interface Spent {
   at: number;
@@ -58,6 +58,8 @@ export interface DaySpend {
   all(): Usage;
   /** His jobs' agents' alone. */
   jobs(): Usage;
+  /** His requests for vectors. */
+  embeddings(): Usage;
 }
 
 interface RunBook {
@@ -68,6 +70,8 @@ interface RunBook {
   agents: Map<string, { agent: AgentRef; usage: Usage }>;
   /** The same counts by what the agents' calls were for, as their start records name it. */
   operations: Map<AgentOperation, Usage>;
+  /** Its calls' spend by connection and model, as each call's start names them. */
+  connections: Map<string, { connection: string; model: string; usage: Usage }>;
 }
 
 /** Jobs started, as the counts of jobs a day keep them: when, how many (one, or an older day record's count at its day's end), and how many of them on each connection's own count, by its settings key. */
@@ -144,7 +148,7 @@ function spentOf(value: JsonValue): Spent | undefined {
   if (!isObject(value) || typeof value["at"] !== "number") return undefined;
   const kept = value["in"];
   const at = value["at"];
-  return kept === "turn" || kept === "job" || kept === "day" || kept === "jobs" ? { at, in: kept, usage: storedUsage(value) } : undefined;
+  return kept === "turn" || kept === "job" || kept === "day" || kept === "jobs" || kept === "embed" ? { at, in: kept, usage: storedUsage(value) } : undefined;
 }
 
 function spentValue(spent: Spent): JsonObject {
@@ -213,11 +217,28 @@ function runUsageOf(value: JsonValue | undefined, run: string): RunUsage | undef
   const kept = value["operations"];
   // What this book wrote: each operation's name is one a start record gave.
   const operations = Array.isArray(kept) ? kept.flatMap((item) => (isObject(item) && typeof item["operation"] === "string" ? [{ operation: item["operation"] as AgentOperation, usage: storedUsage(item["usage"]) }] : [])) : undefined;
-  return { run, total: storedUsage(value["total"]), agents, ...(operations !== undefined ? { operations } : {}) };
+  const served = value["connections"];
+  const connections = Array.isArray(served) ? served.flatMap((item) => (isObject(item) && typeof item["connection"] === "string" && typeof item["model"] === "string" ? [{ connection: item["connection"], model: item["model"], usage: storedUsage(item["usage"]) }] : [])) : undefined;
+  return { run, total: storedUsage(value["total"]), agents, ...(operations !== undefined ? { operations } : {}), ...(connections !== undefined ? { connections } : {}) };
 }
 
 function runUsage(book: RunBook): RunUsage {
-  return { run: book.run, total: { ...book.total }, agents: [...book.agents.values()].map(({ agent, usage }) => ({ agent, usage: { ...usage } })), operations: [...book.operations].map(([operation, usage]) => ({ operation, usage: { ...usage } })) };
+  return {
+    run: book.run,
+    total: { ...book.total },
+    agents: [...book.agents.values()].map(({ agent, usage }) => ({ agent, usage: { ...usage } })),
+    operations: [...book.operations].map(([operation, usage]) => ({ operation, usage: { ...usage } })),
+    connections: [...book.connections.values()].map(({ connection, model, usage }) => ({ connection, model, usage: { ...usage } })),
+  };
+}
+
+/** Counts `usage` in the run's spend of `connection` and `model`. */
+function served(book: RunBook | undefined, connection: string, model: string, usage: Usage): void {
+  if (book === undefined) return;
+  const key = JSON.stringify([connection, model]);
+  const entry = book.connections.get(key) ?? { connection, model, usage: emptyUsage() };
+  addUsage(entry.usage, usage);
+  book.connections.set(key, entry);
 }
 
 function sum(spends: readonly Spent[], counted: readonly SpentIn[]): Usage {
@@ -259,6 +280,8 @@ export class UsageBook implements UsageApi {
    * beyond its own calls.
    */
   readonly #stints = new Map<string, { ended: Usage; operation?: AgentOperation }[]>();
+  /** The connection each working agent's call under way went out on (`call_started`), by run and agent. */
+  readonly #calling = new Map<string, { connection: string; model: string }>();
   /** Writes not yet kept. */
   readonly #writing = new Set<Promise<unknown>>();
 
@@ -268,7 +291,7 @@ export class UsageBook implements UsageApi {
 
   /** A run begins. */
   begin(run: string): void {
-    this.#runs.set(run, { run, total: emptyUsage(), agents: new Map(), operations: new Map() });
+    this.#runs.set(run, { run, total: emptyUsage(), agents: new Map(), operations: new Map(), connections: new Map() });
   }
 
   /** An agent's model and the room it keeps for its answer, for its gauge while the run lasts. */
@@ -294,7 +317,13 @@ export class UsageBook implements UsageApi {
       this.#stints.set(working, stints);
       return;
     }
+    if (event.kind === "call_started") {
+      this.#calling.set(working, { connection: event.connection, model: event.model });
+      return;
+    }
     if (event.kind === "call_ended") {
+      const on = this.#calling.get(working);
+      if (on !== undefined) served(book, on.connection, event.model, event.usage);
       const gauge = this.#gauges.get(gaugeKey(record.scope, agent.id));
       // What the call was sent is what the agent's context held.
       if (gauge !== undefined && event.usage.input > 0) gauge.used = event.usage.input;
@@ -305,6 +334,7 @@ export class UsageBook implements UsageApi {
     }
     // A picture's try, drawn or failed, is a call on the user's account: counted the moment it ends, as a model call is. A failure before any try spent nothing.
     if ((event.kind === "picture_drawn" || event.kind === "picture_failed") && event.usage !== undefined) {
+      if (event.connection !== undefined && event.model !== undefined) served(book, event.connection, event.model, event.usage);
       const ended = this.#stints.get(working)?.at(-1)?.ended;
       if (ended !== undefined) addUsage(ended, event.usage);
       this.#spend(record.scope.user, { at: record.at, in: kind, usage: event.usage });
@@ -313,7 +343,10 @@ export class UsageBook implements UsageApi {
     if (event.kind !== "agent_ended") return;
     const stints = this.#stints.get(working);
     const stint = stints?.pop();
-    if (stints !== undefined && stints.length === 0) this.#stints.delete(working);
+    if (stints !== undefined && stints.length === 0) {
+      this.#stints.delete(working);
+      this.#calling.delete(working);
+    }
     const operation = stint?.operation;
     if (book !== undefined) {
       addUsage(book.total, event.usage);
@@ -366,10 +399,15 @@ export class UsageBook implements UsageApi {
     return runUsageOf(await this.#d.store.get({ user }, runKey(run)), run);
   }
 
-  /** What the user's agents spent over the last 24 hours; with `"jobs"`, his jobs' agents' alone. */
-  async day(user: string, of?: "jobs"): Promise<Usage> {
+  /** What the user's agents spent over the last 24 hours; with `"jobs"`, his jobs' agents' alone; with `"embeddings"`, his requests for vectors. */
+  async day(user: string, of?: "jobs" | "embeddings"): Promise<Usage> {
     const spend = await this.spend(user);
-    return of === "jobs" ? spend.jobs() : spend.all();
+    return of === "jobs" ? spend.jobs() : of === "embeddings" ? spend.embeddings() : spend.all();
+  }
+
+  /** A request for the user's vectors spent `usage`: kept in his day at once, in no cap. */
+  embedded(user: string, usage: Usage): void {
+    this.#spend(user, { at: this.#d.clock.now(), in: "embed", usage }, "An embedding's usage could not be kept in the day's record.");
   }
 
   /** The user's spend over the last 24 hours, as it stands each time it is asked: what the daily caps hold every turn and job to. */
@@ -380,7 +418,7 @@ export class UsageBook implements UsageApi {
       if (day.spends.some((spent) => spent.at <= since)) day.spends = day.spends.filter((spent) => spent.at > since);
       return day.spends;
     };
-    return { all: () => sum(window(), ["turn", "job", "day"]), jobs: () => sum(window(), ["job", "jobs"]) };
+    return { all: () => sum(window(), ["turn", "job", "day"]), jobs: () => sum(window(), ["job", "jobs"]), embeddings: () => sum(window(), ["embed"]) };
   }
 
   async window(scope: Scope, agent: string): Promise<WindowGauge | undefined> {
@@ -421,12 +459,12 @@ export class UsageBook implements UsageApi {
   }
 
   /** Counts a spend in the user's day at once and keeps it in its hour's document. */
-  #spend(user: string, spent: Spent): void {
+  #spend(user: string, spent: Spent, failed = "A call's usage could not be kept in the day's record."): void {
     const kept = this.#day(user).then(async (day) => {
       day.spends.push(spent);
       await this.#keepIn(user, day, spent.at, (doc) => ({ ...doc, spends: [...hourSpends(doc).map(spentValue), spentValue(spent)] }));
     });
-    this.#pend(kept, "A call's usage could not be kept in the day's record.", { at: spent.at });
+    this.#pend(kept, failed, { at: spent.at });
   }
 
   /** Changes the user's document of the hour `at` falls in, the rest of it kept; once an hour, lets go of the hours that hold nothing of the last 24. */

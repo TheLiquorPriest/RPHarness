@@ -737,13 +737,16 @@ export interface LiveApi {
  * What one run spent, in all and by agent; and `operations`, the same counts split by what the
  * agents' calls were for (`agent_started.operation`), each in the order its first agent's work ended.
  * An agent whose start named none counts in no operation. Absent for a run kept before RPH split
- * them.
+ * them. `connections`: its calls' spend by the connection (its name, as `call_started.connection`
+ * names it) and the model that served each, a warm read's and a picture's among them, in the order
+ * each first ended; absent for a run kept before RPH split it so.
  */
 export interface RunUsage {
   run: string;
   total: Usage;
   agents: { agent: AgentRef; usage: Usage }[];
   operations?: { operation: AgentOperation; usage: Usage }[];
+  connections?: { connection: string; model: string; usage: Usage }[];
 }
 
 /** How full an agent's context is (the window gauge): tokens it holds, its model's window, and the room kept for its answer. */
@@ -759,9 +762,12 @@ export interface UsageApi {
   /**
    * What the user's agents spent over the last 24 hours, turns and jobs alike: what the daily cap of
    * every agent counts (§10.11). Asked for `"jobs"`, his jobs' agents' alone: what the jobs' daily
-   * cap (`jobs.tokensPerDay`) counts.
+   * cap (`jobs.tokensPerDay`) counts. Asked for `"embeddings"`, his requests for vectors (a search by
+   * meaning's), which no cap counts: each a call, its provider's count of its tokens (else the
+   * estimate it was sent under), and its cost at the price he entered for the embedding model (else
+   * none: unpriced).
    */
-  day(user: string, of?: "jobs"): Promise<Usage>;
+  day(user: string, of?: "jobs" | "embeddings"): Promise<Usage>;
   /** An agent's gauge, by its handle, while its run lasts. */
   window(scope: Scope, agent: string): Promise<WindowGauge | undefined>;
 }

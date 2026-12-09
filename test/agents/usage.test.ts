@@ -47,7 +47,7 @@ test("a sub-agent's calls are counted and shown under its own name", async () =>
   const gm = { id: "gm-1", definition: "gm", parent: turn.lead.id };
   const gmUsage = { calls: 2, input: 940, cacheRead: 300, cacheWrite: 0, output: 27 };
   const leadUsage = { calls: 2, input: 2_200, cacheRead: 0, cacheWrite: 0, output: 70 };
-  // The run's usage, by agent and by what each agent's calls were for, and its total; the user's day counts both.
+  // The run's usage, by agent, by what each agent's calls were for and by the connection and model that served them, and its total; the user's day counts both.
   expect(await s.usage.run(USER, "t1")).toEqual({
     run: "t1",
     total: { calls: 4, input: 3_140, cacheRead: 300, cacheWrite: 0, output: 97 },
@@ -58,6 +58,10 @@ test("a sub-agent's calls are counted and shown under its own name", async () =>
     operations: [
       { operation: "sub", usage: gmUsage },
       { operation: "lead", usage: leadUsage },
+    ],
+    connections: [
+      { connection: "lead-model", model: "lead-model", usage: leadUsage },
+      { connection: "gm-model", model: "gm-model", usage: gmUsage },
     ],
   });
   expect(await s.usage.day(USER)).toEqual({ calls: 4, input: 3_140, cacheRead: 300, cacheWrite: 0, output: 97 });
@@ -226,7 +230,7 @@ describe("the day", () => {
     await first.settled();
     const again = book(store, clock);
     expect(await again.run(USER, "t1")).toBeUndefined();
-    expect(await again.run(USER, "t3")).toEqual({ run: "t3", total: spent(100, 10), agents: [{ agent: lead, usage: spent(100, 10) }], operations: [{ operation: "lead", usage: spent(100, 10) }] });
+    expect(await again.run(USER, "t3")).toEqual({ run: "t3", total: spent(100, 10), agents: [{ agent: lead, usage: spent(100, 10) }], operations: [{ operation: "lead", usage: spent(100, 10) }], connections: [] });
     expect(await again.run("second-reader", "t3")).toBeUndefined();
   });
 });

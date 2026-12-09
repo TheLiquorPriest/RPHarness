@@ -16,7 +16,8 @@
 // pi-ai): its engine makes them, and the decision and the wait it asks for are the user's settings,
 // as for every call; the wait is on the layer's clock.
 
-import type { Embedded, JsonValue } from "../contract";
+import type { Embedded, JsonValue, Usage } from "../contract";
+import { own } from "./json";
 import { MODELS } from "../harness/settings/models";
 import type { Connection } from "./book";
 import { providerIdOf } from "./book";
@@ -210,6 +211,12 @@ export async function embed(deps: CallDeps, texts: readonly string[], signal?: A
 
   const terms = retryTermsOf(settings);
   const forever = new AbortController().signal;
+  // What a request spent, kept in the user's day: its provider's count of its tokens, else the estimate its throttle was held for; its cost at the price the user entered for the model, per million tokens, else none, so it is counted unpriced.
+  const price = own(connection.limits, model)?.cost;
+  const spentOn = (tokens: number): Usage => {
+    const input = price === undefined ? undefined : (tokens * price.input) / 1_000_000;
+    return { calls: 1, input: tokens, cacheRead: 0, cacheWrite: 0, output: 0, ...(input !== undefined ? { cost: { input, output: 0, cacheRead: 0, cacheWrite: 0, total: input } } : {}) };
+  };
   const sizeOf = (batch: readonly Piece[]): Record<string, JsonValue> => ({ texts: batch.length, characters: batch.reduce((n, p) => n + p.text.length, 0) });
 
   /** One request for `batch`, in its connection's throttle, made again as a failed one is: its vectors, the words that end the call, or the words of a refusal for length. */
@@ -249,6 +256,7 @@ export async function embed(deps: CallDeps, texts: readonly string[], signal?: A
       }
       if ("vectors" in sent) {
         spent = sent.tokens;
+        deps.embedded?.(spentOn(sent.tokens ?? estimate));
         return { vectors: sent.vectors };
       }
       if (sent.long === true) return { long: sent.failed };

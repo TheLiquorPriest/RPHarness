@@ -68,7 +68,7 @@ import { createAssistantMessageEventStream, getCurrentTools, isContextOverflow }
 import { DEFAULT_THINKING_BUDGETS, MIN_ANSWER_TOKENS, clampReasoning } from "@earendil-works/pi-ai/api/simple-options";
 import { clampThinkingLevel } from "@earendil-works/pi-ai/models";
 import { retryAssistantCall } from "@earendil-works/pi-ai/utils/retry";
-import type { CallFailureKind, JsonObject, JsonValue, ModelLimits, Scope, ToolsAs, UnmadeCode, UserScope } from "../contract";
+import type { CallFailureKind, JsonObject, JsonValue, ModelLimits, Scope, ToolsAs, UnmadeCode, Usage, UserScope } from "../contract";
 import type { ModelSettings } from "../harness/settings";
 import { MODELS } from "../harness/settings/models";
 import type { Book, Connection } from "./book";
@@ -128,6 +128,8 @@ export interface CallDeps {
   throttles: Throttles;
   /** The user's warm reads (warm.ts), set as each request of an agent goes out; absent: none is made. */
   warmer?: Warmer;
+  /** Told of what each request for vectors spent (embed.ts), for the user's day; absent: told nowhere. */
+  embedded?(usage: Usage): void;
 }
 
 /** What a call is made under, read at its scope's levels as it is made: the layer's settings and its texts. */

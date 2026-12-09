@@ -261,6 +261,10 @@ export class StandingRecords implements SessionRecords {
     return record;
   }
 
+  async stopLeft(user: string, chat: string, key: SessionKey, run: string): Promise<boolean> {
+    return (await this.#seats.records?.stopListedAtOpen(this.#owner(user, chat, key), run)) ?? false;
+  }
+
   async stopParked(user: string, chat: string, key: SessionKey): Promise<boolean> {
     const owner = this.#owner(user, chat, key);
     // A session with no database has nothing parked: none is made by looking.

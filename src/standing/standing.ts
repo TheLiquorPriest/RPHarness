@@ -155,6 +155,8 @@ interface Stretch {
   stopped: boolean;
   /** RPH stopped in order while its agent worked: its run is left parked in its session's database, as a restart leaves it. */
   left?: boolean;
+  /** The run its run's record names (`RunAbout.run`), where one is kept: what a stop of it while the close leaves it names. */
+  about?: string;
   /** Its stop: what it waits for (a place) stops waiting. */
   readonly halt: AbortController;
   /** The items it took, in the order taken. */
@@ -996,6 +998,7 @@ export class Standing implements StandingApi {
       stretch.ref = made.ref;
       if (own !== undefined) about = () => ({ run: ownId(), what: "stretch", scope: where, agent: made.ref });
       else if (job !== undefined && wakerCause !== undefined) about = () => ({ run: wakerCause.run.ids.job ?? wakerCause.run.ids.run, what: "job", scope: wakerCause.run.scope, agent: made.ref });
+      stretch.about = about?.()?.run;
       stretch.runner = made.runner;
       warm = made.warmAfter === true;
       const { trace } = run;
@@ -1541,8 +1544,10 @@ export class Standing implements StandingApi {
   async stop(user: string, chat: string, key: SessionKey): Promise<boolean> {
     const stretch = this.#chats.get(chatKey(user, chat))?.sessions.get(key)?.stretch;
     if (stretch !== undefined) {
+      // One RPH's close is leaving, or left, parked: his stop is kept for the next open, which ends its run before anything can take it up. One the close is done with is stopped in its database, below.
+      const kept = stretch.left !== true || (stretch.about !== undefined && (await this.#d.records?.stopLeft(user, chat, key, stretch.about)) === true);
       this.#stopStretch(stretch);
-      return true;
+      if (kept) return true;
     }
     // None at work in this process: a piece a restart or a close left parked is found in its session's database, opened for it where it must be.
     return (await this.#d.records?.stopParked(user, chat, key)) ?? false;

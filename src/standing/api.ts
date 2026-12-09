@@ -153,6 +153,8 @@ export interface SessionRecords {
   open(scope: Scope, key: SessionKey, ancestors: () => Promise<string[]>): Promise<SessionRecord>;
   /** Stops the key's piece that a restart or a close left parked in its database, opening it where no seat of this process has it open: whether there was one. Settles once it has ended. */
   stopParked(user: string, chat: string, key: SessionKey): Promise<boolean>;
+  /** The owner stopped the key's piece of `run` while RPH's close was leaving it: kept so that the database's next open ends that run before anything can take it up. Whether it was kept (none is once the close is done). */
+  stopLeft(user: string, chat: string, key: SessionKey, run: string): Promise<boolean>;
 }
 
 /** Opens a stretch's own window, restored from what its start kept. */

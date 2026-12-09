@@ -155,6 +155,20 @@ export class RunRecords {
     });
   }
 
+  /**
+   * The owner stopped `run` while RPH's close was leaving it, as `stopAtOpen` keeps a stop, its
+   * conversation found in the root session's list of runs: whether it was kept. One the list does not
+   * name (it was not listed) keeps nothing.
+   */
+  async stopListedAtOpen(owner: SeatOwner, run: string): Promise<boolean> {
+    if (this.#closed) return false;
+    const key = runsKey(owner);
+    await this.#chains.get(key);
+    const listed = await this.#store.get({ user: owner.user }, key).catch(() => undefined);
+    const entry = Array.isArray(listed) ? (listed as unknown as RunEntry[]).find((one) => one.run === run) : undefined;
+    return entry !== undefined && (await this.stopAtOpen(owner, entry.conversation, run));
+  }
+
   /** The runs the owner stopped while a close left them, of the root session's database, by their conversations: what its open ends first, each only while its conversation's run is that run. */
   async stopsOf(owner: SeatOwner): Promise<ReadonlyMap<number, ReadonlySet<string>>> {
     await this.#chains.get(runsKey(owner));

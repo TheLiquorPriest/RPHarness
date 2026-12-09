@@ -71,8 +71,8 @@
 // (`folder.ts`), each key found by the one order (`order.ts`); a whole file of the agent's name read in
 // the place of every folder of ours (section 8.2). Names that moved are read as the new ones (`moved.ts`).
 
-import type { AgentRef, BodyFields, DefinitionKeySource, DefinitionPartView, DefinitionView, Effort, FactDef, FactsPort, FactValue, FileProblem, FilesPort, JsonObject, JsonValue, Layer, LayerLevel, RuleView, RunScope, Scope, SkillMode, StackLeft, StackPart, SwitchesPort, ToolResult, ToolsAs, UserScope, WorkflowPhase } from "../contract/index";
-import type { FolderFileKind, Way } from "./folder";
+import type { AgentRef, BodyFields, DefinitionKeySource, DefinitionPartView, DefinitionView, Effort, FactDef, FactsPort, FactValue, FileProblem, FilesPort, JsonObject, JsonValue, Layer, LayerLevel, RuleView, RunAs, RunScope, Scope, SkillMode, StackLeft, StackPart, SwitchesPort, ToolResult, ToolsAs, UserScope, WorkflowPhase } from "../contract/index";
+import type { FolderFileKind } from "./folder";
 import type { Moves } from "./moved";
 import type { Fired, RunEndRules, StreamRules } from "../loop/rules";
 import type { HookEntry } from "../external/hooks";
@@ -163,17 +163,11 @@ export const DEFINITION_FIELDS = Object.freeze(["name", "description", "model", 
 export const BODY_FIELDS = ["agent", "definition", "plays"] as const satisfies readonly (keyof BodyFields)[];
 
 /**
- * One run of an agent, as its definition is resolved for it (`4.01-definitions.md`, section 4): how it
- * is run, the more particular way first (a job whose first agent is a piece of a standing session is
- * `["session", "job"]`), what it is for, whether it plays the user's own character, and its session's
- * key. Every part absent: the general run, which reads the files' general keys alone.
+ * One run of an agent, as its definition is resolved for it (`4.01-definitions.md`, section 4): the
+ * contract's `RunAs`. A run's `weighty` and `connection` bear on what it runs on alone, not on how its
+ * definition is read. Every part absent: the general run, which reads the files' general keys alone.
  */
-export interface RunAs {
-  ways?: readonly Way[];
-  purpose?: string;
-  playsUser?: true;
-  session?: string;
-}
+export type { RunAs };
 
 /**
  * A key's value for one run, by the one order (section 3.1): its value, `~` as null where `~` is a

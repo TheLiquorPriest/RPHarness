@@ -10,7 +10,7 @@
 // line, and the rest of the file is read: a file that cannot be read at all is the only one none of
 // which is read. The line of a nested key is found by reading the file's own lines.
 
-import type { FileText, JsonValue, LayerLevel, SettingDef } from "../contract/index";
+import type { AgentWay, FileText, JsonValue, LayerLevel, SettingDef } from "../contract/index";
 import { AGENTS } from "../harness/settings/agents";
 import { CALLS } from "../harness/settings/calls";
 import { checkSettingValue, valueWords } from "../harness/settings/check";
@@ -24,9 +24,9 @@ import type { Moves } from "./moved";
 export const FOLDER_FILES = ["agent", "config", "tools", "skills", "permissions", "context"] as const;
 export type FolderFileKind = (typeof FOLDER_FILES)[number];
 
-/** How an agent is run (section 4, `as.<way>`). */
-export const WAYS = ["session", "helper", "fork", "job", "job-helper", "reader", "talk"] as const;
-export type Way = (typeof WAYS)[number];
+/** How an agent is run (section 4, `as.<way>`): the contract's `AgentWay`, each. */
+export const WAYS = ["session", "helper", "fork", "job", "job-helper", "reader", "talk"] as const satisfies readonly AgentWay[];
+export type Way = AgentWay;
 
 /** The folder for every agent, and the starts of a tier's and a lane's (section 3.1). */
 export const ALL_FOLDER = "_all";

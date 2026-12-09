@@ -426,7 +426,19 @@ export type TraceEvent =
    * refused; `confirm`: with the user's word), a call a limit or a switch kept from starting included.
    * `refused`: why a call that never ran did not (C1's note). A found tool's record is under its own name.
    */
-  | { kind: "tool_ended"; callId: string; tool: string; result: ToolResult; clean: boolean; endedRun: boolean; ms: number; permission?: CallPermission; refused?: CallRefusal }
+  | {
+      kind: "tool_ended";
+      callId: string;
+      tool: string;
+      result: ToolResult;
+      clean: boolean;
+      endedRun: boolean;
+      ms: number;
+      permission?: CallPermission;
+      /** For a tool that gives `lanes`: each lane's permission, in the order the tool gave the lanes. */
+      permissions?: CallPermission[];
+      refused?: CallRefusal;
+    }
   /** A rule fired (§5.4), as it fired: its `then` comes later, in `TurnEvents.ruleFired`. */
   | { kind: "rule_fired"; firing: RuleFiring }
   /** A rule's pattern ran out of `rules.patternMs` on a text (R-55): that check counted as no match, and the rule stays in force. `length`: the text's, in characters. */

@@ -20,7 +20,7 @@ import type { LoopToolCtx, LoopToolResult } from "../loop/types";
 import type { DrawCall, DrawEvent } from "../model/draw";
 import { sessionKey } from "../model/call";
 import { durationWords } from "../model/words";
-import { reachOf, refusal } from "./files";
+import { fileNamed, reachOf, refusal } from "./files";
 import { answer, argumentsOf, fieldsOf, type OwnTool, text, type ToolText, type Words } from "./kit";
 
 /** The part the agent's words are laid into, and the part of the tool's answers. */
@@ -106,6 +106,11 @@ export function pictureDraw(deps: PictureToolDeps): OwnTool {
   const own = deps.text;
   return {
     name: DRAW_TOOL,
+    // It reads the pictures `from` names: a call of one answer after a write of one of them draws from what was written. What it draws goes to a file of a name of its own.
+    touches: (args) => {
+      const from = fieldsOf(args)["from"];
+      return Array.isArray(from) ? from.flatMap((path) => (typeof path === "string" && path.trim() !== "" ? [fileNamed(path)] : [])) : [];
+    },
     family: DRAW_FAMILY,
     tier: "external",
     description: own?.description ?? "",

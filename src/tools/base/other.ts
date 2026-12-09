@@ -47,6 +47,8 @@ export function skillLoad(deps: BaseToolsDeps): OwnTool {
     name: SKILL_LOAD,
     family: "skills",
     tier: "read",
+    // It reads a skill's guidance: run again after a crash cut it off, it does so again and changes nothing anyone keeps.
+    replay: "safe",
     description: own?.description ?? "",
     parameters: argumentsOf({ name: { type: "string" } }, ["name"], own),
     async run(args, ctx) {
@@ -68,6 +70,8 @@ export function suggest(deps: BaseToolsDeps): OwnTool {
   const own = deps.texts.get("suggest");
   return {
     name: "suggest",
+    // It records a suggestion in the session's list of them: calls of one answer that add to it take effect in the answer's order.
+    touches: () => ["suggestions"],
     family: "suggestions",
     tier: "read",
     description: own?.description ?? "",

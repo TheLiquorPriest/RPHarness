@@ -10,6 +10,8 @@ export function sayTool(work: TeamWork, own: ToolText | undefined): OwnTool {
   const names = { type: "array", items: { type: "string" } };
   return {
     name: "say",
+    // It says words to whom its `to` names, as it finds them (a session by its name or the host's id for it, or a shared window): calls of one answer to the same one take effect in the answer's order.
+    touches: (args, agent, callId) => work.named("say", text(fieldsOf(args), "to") ?? "", agent, callId),
     family: "agents",
     tier: "read",
     description: own?.description ?? "",

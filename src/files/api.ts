@@ -118,6 +118,8 @@ export interface ToolManifest {
   timeout?: number;
   /** `reading: true`: its answer is something it read, which may be asked for again and does nothing twice (`HostTool.reading`): the harness gives it `whole` and `into`. */
   reading?: true;
+  /** `parallel: true`: it may run beside the other calls of its answer (`HostTool.parallel`); none: it runs alone. */
+  parallel?: true;
   path: string;
   level: LayerLevel;
 }

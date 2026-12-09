@@ -2,17 +2,19 @@
 // runner drives (`AgentLoop`), over a conversation pi durable keeps, whose generation is the loop.
 // The runner's hooks keep their places and their meaning: its request hook builds the whole of each
 // request (pi durable's `beforeRequest`), its stream is the model call (the seat's `Models` hands it
-// each request), each tool call runs through pi-agent-core's own `runToolCall` with the runner's
-// hooks before and after it, inside the call's durable tool task, and the end of a round and an
-// answer ask the runner's `finishTurn` and place what it queued, as pi-agent-core's loop does. The
-// events the runner hears are pi-agent-core's, in its order.
+// each request), each tool call is Pi's own tool task, whose hooks before and after it and whose
+// tool's `execute` ask the runner's steps for it (`LoopCalls`), and the end of a round and an answer
+// ask the runner's `finishTurn` and place what it queued. The events the runner hears are
+// pi-agent-core's, in its order. The calls of one answer are Pi's to order: each is asked about at
+// once, and a tool that runs alone makes its whole round run one call after another.
 //
 // The agent's own work as the runner sees it (`state.messages`) is the loop's; what pi durable
 // stores is the record it is rebuilt from after the storage is opened again (`view.ts`).
-import { runToolCall, type AgentEvent, type AgentMessage, type AgentOptions, type AgentTool, type AgentToolResult, type AgentTurnDecision, type ThinkingLevel } from "@earendil-works/pi-agent-core";
-import { createAssistantMessageEventStream, normalizeContext, type Api, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type Usage as PiUsage, type UserMessage } from "@earendil-works/pi-ai";
-import { type AgentLoop, CUT_OFF, type Joins, type SpentAside } from "../loop/types";
-import type { ConversationId } from "@earendil-works/pi-durable";
+import type { AgentEvent, AgentMessage, AgentOptions, AgentToolResult, AgentTurnDecision, ThinkingLevel } from "@earendil-works/pi-agent-core";
+import { createAssistantMessageEventStream, normalizeContext, type Api, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type TextContent, type Tool, type ToolCall, type ToolResultMessage, type TranscriptContext, type Usage as PiUsage, type UserMessage } from "@earendil-works/pi-ai";
+import { type AgentLoop, type FoundCall, type RepeatsKept, type CallBefore, type CallEnding, type CallPass, CUT_OFF, type Joins, type LoopCalls, type LoopHeldTool, type SpentAside } from "../loop/types";
+import type { ConversationId, JsonObject, TaskId, ToolExecutionResult, ToolPark } from "@earendil-works/pi-durable";
+import type { JsonValue } from "../contract";
 import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
 import type { AgentSpan } from "../loop/telemetry";
 import type { Seat } from "./seat";
@@ -36,7 +38,7 @@ export class DurableLoop implements AgentLoop {
   provider: string | undefined;
   readonly #seat: Seat;
   readonly #o: AgentOptions;
-  readonly #tools: AgentTool<any>[];
+  readonly #tools: LoopHeldTool[];
   readonly #listeners = new Set<(event: AgentEvent) => void>();
   readonly #steering: AgentMessage[] = [];
   readonly #followUps: AgentMessage[] = [];
@@ -44,8 +46,10 @@ export class DurableLoop implements AgentLoop {
   readonly #left: AgentMessage[] = [];
   readonly #pending = new Set<string>();
   readonly #round = new Map<string, Ended>();
-  /** Each call of the answer under way: when its steps before its tool are done, and when it has ended (`#turn`). */
-  readonly #gates = new Map<string, { started: PromiseWithResolvers<void>; ended: PromiseWithResolvers<void> }>();
+  /** The calls of the round under way that have begun (`tool_execution_start` given), and when each one's tool began to run. */
+  readonly #begun = new Map<string, number | undefined>();
+  /** Settles once a run of its work has begun in this process: a call a restart left to run again waits for it. */
+  readonly #running = Promise.withResolvers<void>();
   #messages: AgentMessage[];
   #model: Model<Api>;
   #thinkingLevel: ThinkingLevel;
@@ -59,8 +63,8 @@ export class DurableLoop implements AgentLoop {
   #aborted = false;
   /** What threw before a request (`fail`): the request is not made, and the run fails with it, whole. */
   #failed: { error: unknown } | undefined;
-  /** The runner's words for a call cut off before it finished. */
-  readonly #unfinished: (tool: string) => string | undefined;
+  /** The runner's steps around each call. */
+  readonly #calls: LoopCalls;
   /** The answer its last call ended in, where it ended whole: what pi durable's context ends in until something is written after it. */
   #answer: AssistantMessage | undefined;
   /** Its conversation configured to the model its runner last gave it (`configure`): a run starts once it is. */
@@ -71,14 +75,14 @@ export class DurableLoop implements AgentLoop {
   /** How each run of its work is made in its agent's span (`rph.agent`), where its seat keeps telemetry. */
   readonly span: AgentSpan | undefined;
 
-  constructor(seat: Seat, conversation: ConversationId, options: AgentOptions, tools: readonly AgentTool<any>[], view: AgentMessage[], unfinished: (tool: string) => string | undefined, queued: readonly AgentMessage[] = [], span?: AgentSpan) {
+  constructor(seat: Seat, conversation: ConversationId, options: AgentOptions, tools: readonly LoopHeldTool[], view: AgentMessage[], calls: LoopCalls, queued: readonly AgentMessage[] = [], span?: AgentSpan) {
     this.#seat = seat;
     this.span = span;
     this.conversation = conversation;
     this.#o = options;
     this.#tools = [...tools];
     this.#messages = view;
-    this.#unfinished = unfinished;
+    this.#calls = calls;
     // What was given to it and went into no request before this loop was made (a message given at work, a talk's message whose run never took it): it goes in first at its next run, in the order given, since the work it was given to has ended.
     this.#left.push(...queued);
     const initial = options.initialState ?? {};
@@ -121,14 +125,14 @@ export class DurableLoop implements AgentLoop {
     return this.#answer !== undefined && !this.#messages.includes(this.#answer);
   }
 
-  /** The tools it holds, by the names its conversation offers them under. */
-  get toolNames(): string[] {
-    return this.#tools.map((tool) => tool.name);
+  /** The tools it holds, as its agent holds them, in its definition's order. */
+  get tools(): readonly LoopHeldTool[] {
+    return this.#tools;
   }
 
-  /** Whether its loop ran the call `callId` of the round under way (else pi durable answered it itself). */
-  ran(callId: string): boolean {
-    return this.#round.has(callId);
+  /** The tools its conversation offers, as Pi resolves them, each as a request declares it: what its requests open with. */
+  declared(): Promise<Tool[]> {
+    return this.#seat.declared(this);
   }
 
   /**
@@ -139,49 +143,123 @@ export class DurableLoop implements AgentLoop {
   cutOff(callId: string): Ended {
     const found = this.#answerOf(callId);
     const tool = found?.call.name ?? "";
-    const text = this.#unfinished(tool);
+    const text = this.#calls.unfinished(tool);
     const content: TextContent[] = text !== undefined && text !== "" ? [{ type: "text", text }] : [];
     const message: ToolResultMessage = { role: "toolResult", toolCallId: callId, toolName: tool, content, isError: true, timestamp: Date.now() };
     const ended = { message, terminate: false };
+    this.#begin(callId, tool, found?.call.arguments ?? {});
     this.#round.set(callId, ended);
+    this.#pending.delete(callId);
     this.#emit({ type: "tool_execution_end", toolCallId: callId, toolName: tool, result: { content: [...content], details: { [CUT_OFF]: true } }, isError: true });
-    this.passed(callId);
     return ended;
   }
 
+  /** A call begins, once: the event the runner hears it begin by, before anything is asked about it. */
+  #begin(callId: string, tool: string, args: unknown): void {
+    if (this.#begun.has(callId)) return;
+    this.#begun.set(callId, undefined);
+    this.#pending.add(callId);
+    this.#emit({ type: "tool_execution_start", toolCallId: callId, toolName: tool, args });
+  }
+
   /**
-   * The calls of one answer run as pi-agent-core runs them: each one's steps before its tool (its
-   * arguments, the runner's hook) one call after another in the answer's order, the tools themselves
-   * at once, and a tool that must run alone (`executionMode: "sequential"`) only once the call
-   * before it has ended, and before the call after it begins. A call waits here for its turn.
+   * Before a call (Pi's `beforeTool`): it begins, and the runner's steps before it decide whether it
+   * runs, and with what arguments. A block's mark is the harness's own; the words for it are given after.
    */
-  async #turn(message: AssistantMessage, call: ToolCall): Promise<void> {
-    const calls = message.content.filter((part): part is ToolCall => part.type === "toolCall");
-    const before = calls[calls.indexOf(call) - 1];
-    if (before === undefined) return;
-    const gate = this.#gate(before.id);
-    await gate.started.promise;
-    if (this.#alone(call.name) || this.#alone(before.name)) await gate.ended.promise;
+  async before(callId: string, tool: string, args: JsonObject, pass: CallPass, signal: AbortSignal | undefined): Promise<Decided> {
+    this.#begin(callId, tool, args);
+    return decidedOf(await this.#calls.before(callId, tool, args, signal, pass));
   }
 
-  #alone(tool: string): boolean {
-    return this.#tools.find((one) => one.name === tool)?.executionMode === "sequential";
+  /** How a question of a call the work's end cut off is taken down: `stopped` where the work was stopped, else `ended`. */
+  takenDown(): "stopped" | "ended" {
+    return this.#calls.takenDown();
   }
 
-  #gate(callId: string): { started: PromiseWithResolvers<void>; ended: PromiseWithResolvers<void> } {
-    let gate = this.#gates.get(callId);
-    if (gate === undefined) {
-      gate = { started: Promise.withResolvers<void>(), ended: Promise.withResolvers<void>() };
-      this.#gates.set(callId, gate);
+  /** A call's tool (Pi's `execute`), with its arguments as Pi hands them, once a run of its work has begun in this process (one a restart left to run again waits for it). */
+  async execute(callId: string, tool: string, args: JsonObject, signal: AbortSignal | undefined): Promise<ToolExecutionResult | ToolPark> {
+    await this.#running.promise;
+    this.#begin(callId, tool, args);
+    if (this.#begun.get(callId) === undefined) this.#begun.set(callId, Date.now());
+    const ran = await this.#calls.execute(callId, tool, args, signal);
+    // A carrier that started its found tool's call waits on it, holding nothing, and runs again once it has ended.
+    if (ran.parked !== undefined) return { kind: "wait", on: [ran.parked as TaskId], policy: "allSettled" };
+    return { output: ran.content, ...(ran.error === true ? { isError: true } : {}), ...(ran.usage !== undefined ? { usage: ran.usage } : {}) };
+  }
+
+  /**
+   * After a call (Pi's `afterTool`), however it ended: `code`, the diagnostic Pi ended it with where
+   * it ran no tool of its own or cut it off. One cut off is answered in the runner's words for that;
+   * any other is put through the runner's steps after it. What the model reads replaces Pi's result
+   * whole, with no diagnostic of Pi's; its result message joins the work with the round's others.
+   */
+  async after(callId: string, tool: string, args: JsonObject, result: ToolExecutionResult, code: string | undefined, signal: AbortSignal | undefined): Promise<ToolExecutionResult> {
+    if (code === "interrupted" || code === "restart_limit" || code === "aborted" || code === "abandoned") {
+      // A tool a restart cut off may have done its work: a write of it breaks the row of the same call.
+      if (code === "interrupted" || code === "restart_limit") await this.#calls.cut(callId, tool);
+      const ended = this.cutOff(callId);
+      return { output: ended.message.content, isError: true };
     }
-    return gate;
+    this.#begin(callId, tool, args);
+    const answer = await this.#calls.after(callId, tool, args, endingOf(result, code), signal);
+    const began = this.#begun.get(callId);
+    const durationMs = began === undefined ? undefined : Date.now() - began;
+    this.#pending.delete(callId);
+    const made: AgentToolResult<unknown> = { content: [...answer.content], details: answer.details };
+    this.#emit({ type: "tool_execution_end", toolCallId: callId, toolName: tool, result: made, isError: answer.isError, ...(durationMs !== undefined ? { durationMs } : {}) });
+    // The result message is made after its end is heard: the runner may change what the model reads of it there.
+    const message: ToolResultMessage = {
+      role: "toolResult",
+      toolCallId: callId,
+      toolName: tool,
+      content: made.content,
+      details: answer.details,
+      ...(result.usage !== undefined ? { usage: result.usage } : {}),
+      isError: answer.isError,
+      ...(durationMs !== undefined ? { durationMs } : {}),
+      timestamp: Date.now(),
+    };
+    this.#round.set(callId, { message, terminate: answer.terminate });
+    return {
+      output: message.content,
+      isError: answer.isError,
+      ...(answer.details !== undefined ? { details: answer.details } : {}),
+      ...(result.usage !== undefined ? { usage: result.usage } : {}),
+      ...(answer.terminate ? { control: { terminate: true } } : {}),
+    };
   }
 
-  /** A call is done with, however it ended (its tool, pi durable's own answer, a crash): the calls after it go on. */
-  passed(callId: string): void {
-    const gate = this.#gate(callId);
-    gate.started.resolve();
-    gate.ended.resolve();
+  /** Runs a tool found through `tool_use` as a call nested under the carrier's call `callId` (Pi's `executeTool`); settles once it ended. */
+  found(callId: string, tool: LoopHeldTool, args: JsonObject): Promise<FoundCall> {
+    return this.#seat.found(this, callId, tool, args);
+  }
+
+  repeats(run: string, agent: string): RepeatsKept {
+    return this.#seat.repeats(run, agent);
+  }
+
+  /** Before a found tool's call nested under the carrier's call `parent` (Pi's `beforeTool`): the runner's steps before it, under the carrier's call. */
+  async beforeFound(parent: string, tool: string, args: JsonObject, pass: CallPass, signal: AbortSignal | undefined): Promise<Decided> {
+    return decidedOf(await this.#calls.before(parent, tool, args, signal, pass));
+  }
+
+  /** A found tool's call nested under the carrier's call `parent` (Pi's `execute`): its tool, in the carrier's place. */
+  async executeFound(parent: string, tool: string, args: JsonObject, signal: AbortSignal | undefined): Promise<ToolExecutionResult> {
+    const ran = await this.#calls.execute(parent, tool, args, signal);
+    return { output: ran.content, ...(ran.error === true ? { isError: true } : {}), ...(ran.usage !== undefined ? { usage: ran.usage } : {}) };
+  }
+
+  /** After a found tool's call nested under the carrier's call `parent` (Pi's `afterTool`): the runner's steps after it, under the carrier's call, whose answer the carrier gives. */
+  async afterFound(parent: string, tool: string, args: JsonObject, result: ToolExecutionResult, code: string | undefined, signal: AbortSignal | undefined): Promise<ToolExecutionResult> {
+    if (code === "interrupted" || code === "restart_limit") await this.#calls.cut(parent, tool);
+    const answer = await this.#calls.after(parent, tool, args, endingOf(result, code), signal);
+    // What the model reads of it is kept with its record too, where its carrier, run again after a restart, reads it.
+    return { output: answer.content, isError: answer.isError, details: { [FOUND_READ]: answer.content as unknown as JsonValue, ...(answer.details !== undefined ? { [FOUND_DETAILS]: answer.details } : {}) } };
+  }
+
+  /** The runner's words for the arguments a call sent that its tool was handed without (`left_out`); none says nothing. */
+  leftOut(tool: string, names: readonly string[]): string | undefined {
+    return this.#calls.leftOut(tool, names);
   }
 
   subscribe(listener: (event: AgentEvent) => void): () => void {
@@ -235,6 +313,7 @@ export class DurableLoop implements AgentLoop {
     this.#aborted = false;
     this.#failed = undefined;
     this.#added = [];
+    this.#running.resolve();
     this.#emit({ type: "agent_start" });
     let given = 0;
     if (messages !== undefined) {
@@ -254,6 +333,8 @@ export class DurableLoop implements AgentLoop {
       thrown = { error };
     } finally {
       this.#streaming = false;
+      // A stopped round never reaches its end: the calls of it that ended keep their answers in the work, in the order of the calls, as each was answered.
+      if (this.#aborted) this.#placeRound();
       this.#emit({ type: "agent_end", messages: this.#added });
     }
     // What threw before a request is the run's failure, over whatever pi durable made of the call it ended.
@@ -273,7 +354,7 @@ export class DurableLoop implements AgentLoop {
   async beforeRequest(): Promise<Message[]> {
     this.#place(this.#left);
     this.#place(this.#steering);
-    const update = await this.#o.prepareRequest?.({ context: { messages: this.#messages, tools: this.#tools }, model: this.#model, thinkingLevel: this.#thinkingLevel });
+    const update = await this.#o.prepareRequest?.({ context: { messages: this.#messages }, model: this.#model, thinkingLevel: this.#thinkingLevel });
     const context = update?.context?.messages ?? this.#messages;
     if (update?.model !== undefined) this.#model = update.model;
     if (update?.thinkingLevel !== undefined) this.#thinkingLevel = update.thinkingLevel;
@@ -351,7 +432,7 @@ export class DurableLoop implements AgentLoop {
       if (this.#answer !== undefined && this.#messages.includes(message)) this.#seat.answered(this, message);
       // An answer that failed or was stopped ends the work, after the runner's `finishTurn`, as in pi-agent-core's loop.
       if (message.stopReason === "error" || message.stopReason === "aborted") {
-        await this.#o.finishTurn?.({ message, toolResults: [], context: { messages: this.#messages, tools: this.#tools }, newMessages: this.#added });
+        await this.#o.finishTurn?.({ message, toolResults: [], context: { messages: this.#messages }, newMessages: this.#added });
         this.#emit({ type: "turn_end", message, toolResults: [] });
       }
       out.end(message);
@@ -390,63 +471,6 @@ export class DurableLoop implements AgentLoop {
   }
 
   /**
-   * One tool call, in its durable tool task: pi-agent-core's steps for it (its arguments prepared and
-   * checked against its tool, the runner's hook before it, the tool, the hook after), with the
-   * events pi-agent-core gives around them. `signal` is the task's own.
-   */
-  async tool(callId: string, signal: AbortSignal | undefined): Promise<Ended> {
-    const found = this.#answerOf(callId);
-    if (found === undefined) {
-      const message: ToolResultMessage = { role: "toolResult", toolCallId: callId, toolName: "", content: [], isError: true, timestamp: Date.now() };
-      return { message, terminate: false };
-    }
-    const { message: assistantMessage, call } = found;
-    await this.#turn(assistantMessage, call);
-    this.#emit({ type: "tool_execution_start", toolCallId: call.id, toolName: call.name, args: call.arguments });
-    this.#pending.add(call.id);
-    const before = this.#o.beforeToolCall;
-    let outcome: Awaited<ReturnType<typeof runToolCall>>;
-    try {
-      outcome = await runToolCall(call, {
-        tools: this.#tools,
-        assistantMessage,
-        context: { messages: this.#messages, tools: this.#tools },
-        // Its steps before the tool are done once the runner's hook lets it run: the next call's begin then. One it holds back ends first.
-        beforeToolCall: async (...args) => {
-          const held = await before?.(...args);
-          if (held?.block !== true) this.#gate(call.id).started.resolve();
-          return held;
-        },
-        ...(this.#o.afterToolCall !== undefined ? { afterToolCall: this.#o.afterToolCall } : {}),
-        ...(signal !== undefined ? { signal } : {}),
-        onUpdate: (partialResult) => this.#emit({ type: "tool_execution_update", toolCallId: call.id, toolName: call.name, args: call.arguments, partialResult }),
-      });
-    } catch (error) {
-      this.passed(call.id);
-      throw error;
-    }
-    this.#pending.delete(call.id);
-    const result: AgentToolResult<any> = outcome.result;
-    this.#emit({ type: "tool_execution_end", toolCallId: call.id, toolName: call.name, result, isError: outcome.isError, ...(outcome.durationMs !== undefined ? { durationMs: outcome.durationMs } : {}) });
-    this.passed(call.id);
-    // The result message is made after its end is heard: the runner may change what the model reads of it there.
-    const message: ToolResultMessage = {
-      role: "toolResult",
-      toolCallId: call.id,
-      toolName: call.name,
-      content: result.content ?? [],
-      details: result.details,
-      ...(result.usage !== undefined ? { usage: result.usage } : {}),
-      isError: outcome.isError,
-      ...(outcome.durationMs !== undefined ? { durationMs: outcome.durationMs } : {}),
-      timestamp: Date.now(),
-    };
-    const ended = { message, terminate: result.terminate === true };
-    this.#round.set(call.id, ended);
-    return ended;
-  }
-
-  /**
    * A round's tools are done (pi durable's `afterTools`): their results join its work in the order
    * of the calls, the runner's `finishTurn` is asked, and what was steered in meanwhile is placed.
    * Whether the work ends here.
@@ -454,22 +478,32 @@ export class DurableLoop implements AgentLoop {
   async afterTools(): Promise<boolean> {
     const last = this.#messages.findLast((message) => message.role === "assistant");
     if (last?.role !== "assistant") return false;
-    const results: ToolResultMessage[] = [];
-    for (const part of last.content) {
-      if (part.type !== "toolCall") continue;
-      const ended = this.#round.get(part.id);
-      if (ended === undefined) continue;
-      results.push(ended.message);
-      this.#messages.push(ended.message);
-      this.#added.push(ended.message);
-      this.#emit({ type: "message_start", message: ended.message });
-      this.#emit({ type: "message_end", message: ended.message });
-    }
-    this.#round.clear();
-    const decision: AgentTurnDecision | undefined = (await this.#o.finishTurn?.({ message: last, toolResults: results, context: { messages: this.#messages, tools: this.#tools }, newMessages: this.#added })) ?? undefined;
+    const results = this.#placeRound();
+    const decision: AgentTurnDecision | undefined = (await this.#o.finishTurn?.({ message: last, toolResults: results, context: { messages: this.#messages }, newMessages: this.#added })) ?? undefined;
     this.#emit({ type: "turn_end", message: last, toolResults: results });
     if (decision?.action === "end" || this.#aborted) return true;
     return false;
+  }
+
+  /** The results of the round under way's calls that ended, into its work, in the order of the calls; the round is done with. */
+  #placeRound(): ToolResultMessage[] {
+    const last = this.#messages.findLast((message) => message.role === "assistant");
+    const results: ToolResultMessage[] = [];
+    if (last?.role === "assistant") {
+      for (const part of last.content) {
+        if (part.type !== "toolCall") continue;
+        const ended = this.#round.get(part.id);
+        if (ended === undefined) continue;
+        results.push(ended.message);
+        this.#messages.push(ended.message);
+        this.#added.push(ended.message);
+        this.#emit({ type: "message_start", message: ended.message });
+        this.#emit({ type: "message_end", message: ended.message });
+      }
+    }
+    this.#round.clear();
+    this.#begun.clear();
+    return results;
   }
 
   /**
@@ -484,7 +518,7 @@ export class DurableLoop implements AgentLoop {
     const message = last.role === "assistant" ? last : answer;
     const cut = message.stopReason === "length" ? message.content.filter((part): part is ToolCall => part.type === "toolCall") : [];
     const results = cut.map((call) => this.#unrun(call));
-    const decision: AgentTurnDecision | undefined = (await this.#o.finishTurn?.({ message, toolResults: results, context: { messages: this.#messages, tools: this.#tools }, newMessages: this.#added })) ?? undefined;
+    const decision: AgentTurnDecision | undefined = (await this.#o.finishTurn?.({ message, toolResults: results, context: { messages: this.#messages }, newMessages: this.#added })) ?? undefined;
     this.#emit({ type: "turn_end", message, toolResults: results });
     if (decision?.action === "end" || this.#aborted) return undefined;
     const steered = this.#place(this.#steering);
@@ -518,6 +552,29 @@ export class DurableLoop implements AgentLoop {
     return placed;
   }
 }
+
+/** What the steps before a call decided, as the seat's hook gives it to Pi: a block (its mark the harness's own), the keys it waits on, or the arguments it runs with. */
+export type Decided = { block?: string; sleep?: string[]; arguments?: JsonObject } | undefined;
+
+function decidedOf(decided: CallBefore): Decided {
+  if (decided === undefined) return undefined;
+  if ("block" in decided) return { block: BLOCKED };
+  if ("sleep" in decided) return { sleep: decided.sleep };
+  return { arguments: decided.args };
+}
+
+/** How a call ended before the steps after it, from Pi's result and the diagnostic code it ended the call with (none where its tool ran); a call Pi cut off is a failure here, its words the runner's. */
+function endingOf(result: ToolExecutionResult, code: string | undefined): CallEnding {
+  if (code === undefined) return { ran: result.output ?? [], isError: result.isError === true };
+  return { not: code === "tool_unavailable" ? "unavailable" : code === "invalid_arguments" ? "invalid" : code === "blocked" ? "blocked" : "failed" };
+}
+
+/** What a found tool's call keeps of what the model read of it, with its record (`NestedToolExecutionResult.details`): the read, and the tool's own details. */
+export const FOUND_READ = "rph.read";
+export const FOUND_DETAILS = "rph.details";
+
+/** The mark a call the runner's steps before it blocked is blocked with: the harness's own, never read by a model (its words are given after it). */
+const BLOCKED = "rph.blocked";
 
 function isMessage(message: AgentMessage): message is Message {
   if (!("role" in message)) return false;

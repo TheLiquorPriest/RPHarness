@@ -5,7 +5,7 @@
 // chat's level (`Places.reads`, `Places.unreached`), these tools reach only what it leaves them
 // there, by every way in.
 import { posix } from "node:path";
-import type { FileHit, FileOp, FileQuery, FileRead, FilesPort, FindStopped, Found, Places, Refused, RunScope, Scope, ToolCtx, Written } from "../contract";
+import type { FileHit, FileOp, FileQuery, FileRead, FilesPort, FindStopped, Found, JsonValue, Places, Refused, RunScope, Scope, ToolCtx, Written } from "../contract";
 import { answer, argumentsOf, fieldsOf, type OwnTool, text, type ToolText, whole, type Words } from "./kit";
 import { firstLine, gistLine, partLine, type PartOf, partWithLine, PULL_PROPERTIES, pullOf, type SizesOf, QUESTION_PROPERTY, questionOf, readerAnswer, tokensOf } from "./pull";
 
@@ -31,6 +31,17 @@ export function refusal(words: Words, refused: Refused) {
 function viewPath(path: string): string {
   const clean = posix.normalize(path.trim() === "" ? "." : path.trim()).replace(/^\/+/, "");
   return clean === "." ? "" : clean;
+}
+
+/** What a call names of a file (`LoopTool.touches`): the file at `path` as the view reads it, so `a.md`, `./a.md` and `//a.md` are one file; a folder names every file below it, and the root (`file:`) every file. */
+export function fileNamed(path: string): string {
+  return `file:${viewPath(path)}`;
+}
+
+/** What a file tool's call names (`LoopTool.touches`): the file at its path; nothing where it sends no path. */
+function fileTouched(args: JsonValue): string[] {
+  const path = text(fieldsOf(args), "path");
+  return path === undefined || path.trim() === "" ? [] : [fileNamed(path)];
 }
 
 /**
@@ -85,6 +96,10 @@ export function fileRead(deps: FileToolsDeps): OwnTool {
     name: "file_read",
     family: "files",
     tier: "read",
+    // It reads what its path names: a call of one answer after a write of that path reads what was written.
+    touches: fileTouched,
+    // It reads a file, or asks a reader a question of it (a model call, asked again): run again after a crash cut it off, it does so again and changes nothing anyone keeps.
+    replay: "safe",
     reading: true,
     description: own?.description ?? "",
     parameters: argumentsOf({ path: { type: "string" }, start: { type: "integer", minimum: 1 }, end: { type: "integer", minimum: 1 }, how: PULL_PROPERTIES.how, ...QUESTION_PROPERTY }, ["path"], own),
@@ -138,6 +153,10 @@ export function fileFind(deps: FileToolsDeps): OwnTool {
     name: "file_find",
     family: "files",
     tier: "read",
+    // It reads every file below the folder its path names (the root where it names none): a call of one answer after a write below it finds what was written.
+    touches: (args) => [fileNamed(text(fieldsOf(args), "path") ?? "")],
+    // It lists files: run again after a crash cut it off, it does so again and changes nothing anyone keeps.
+    replay: "safe",
     reading: true,
     description: own?.description ?? "",
     parameters: argumentsOf(
@@ -231,6 +250,8 @@ export function fileWrite(deps: FileToolsDeps): OwnTool {
     name: "file_write",
     family: "files",
     tier: "write",
+    // It writes the file its path names: calls of one answer that name that path take effect in the answer's order.
+    touches: fileTouched,
     description: own?.description ?? "",
     parameters: argumentsOf(
       {

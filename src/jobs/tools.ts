@@ -3,7 +3,7 @@
 // agent sees the jobs of its own chat: lists them, reads one whole (its brief and its report), and
 // cancels one an agent started. What each does and says is the harness's jobs' (`JobsWork`), in the
 // words of `.prompts/jobs.md`.
-import { argumentsOf, fieldsOf, type OwnTool, text, type ToolText } from "../tools/kit";
+import { argumentsOf, fieldsOf, type OwnTool, text, type ToolText, touchedBy } from "../tools/kit";
 import type { JobsWork } from "./tool";
 
 export const JOB_LIST = "job_list";
@@ -18,8 +18,12 @@ export function jobTools(work: JobsWork, texts: ReadonlyMap<string, ToolText>, m
   return [
     {
       name: JOB_LIST,
+      // It lists every job of the chat: calls of one answer that start, cancel or read a job take effect in the answer's order around it.
+      touches: () => ["job:"],
       family: "jobs",
       tier: "read",
+      // It lists the jobs: run again after a crash cut it off, it does so again and changes nothing anyone keeps.
+      replay: "safe",
       description: texts.get(JOB_LIST)?.description ?? "",
       parameters: argumentsOf({}, [], texts.get(JOB_LIST)),
       run: (_args, ctx) => work.listFor(ctx, most),
@@ -28,13 +32,19 @@ export function jobTools(work: JobsWork, texts: ReadonlyMap<string, ToolText>, m
       name: JOB_READ,
       family: "jobs",
       tier: "read",
+      // It reads a job: run again after a crash cut it off, it does so again and changes nothing anyone keeps.
+      replay: "safe",
       reading: true,
       description: texts.get(JOB_READ)?.description ?? "",
       parameters: argumentsOf({ job: { type: "string" } }, ["job"], texts.get(JOB_READ)),
+      // It reads the job it names: a call of one answer after a cancel of that job reads it cancelled.
+      touches: (args) => touchedBy("job", args, "job"),
       run: (args, ctx) => work.readFor(ctx, text(fieldsOf(args), "job") ?? ""),
     },
     {
       name: JOB_CANCEL,
+      // It cancels the job it names: calls of one answer that name that job take effect in the answer's order.
+      touches: (args) => touchedBy("job", args, "job"),
       family: "jobs",
       tier: "read",
       description: texts.get(JOB_CANCEL)?.description ?? "",

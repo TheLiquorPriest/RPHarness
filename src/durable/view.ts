@@ -8,7 +8,6 @@
 // stood (`rph.view`) is written beside the entries, each item an entry's message by its place or a
 // message whole; the work is that record, then the natural order of every entry after it. A new
 // agent on a conversation (a turn's lead, a fork) writes one at its start, so it begins from its own.
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, Message, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { Context } from "@earendil-works/chord/context";
 import type { Conversation, EntryRecord } from "@earendil-works/pi-durable";
@@ -93,7 +92,7 @@ export function resultOf(entry: EntryRecord): ToolResultMessage | undefined {
  * work rebuilt elsewhere (the carry's, `cut` in its data): a rebuild marks them again (`CUT_RESULTS`),
  * as it marks those it reads from their own entries.
  */
-export function cutPlaces(work: readonly AgentMessage[]): number[] {
+export function cutPlaces(work: readonly Message[]): number[] {
   return work.flatMap((message, i) => (CUT_RESULTS.has(message) ? [i] : []));
 }
 
@@ -197,7 +196,7 @@ export function passedOf(entries: readonly EntryRecord[]): Map<string, { size: n
  * the conversation (the last record marked `fresh`) that the last record does not name and none was
  * passed over (`PASSED`), in the order given.
  */
-export function unplaced(entries: readonly EntryRecord[]): { id: string; message: AgentMessage }[] {
+export function unplaced(entries: readonly EntryRecord[]): { id: string; message: Message }[] {
   const placed = new Set([...placedOf(entries), ...passedOf(entries).keys()]);
   const from = entries.findLastIndex((entry) => entry.kind === VIEW && typeof entry.data === "object" && entry.data !== null && !Array.isArray(entry.data) && (entry.data as { fresh?: unknown }).fresh === true);
   return entries.slice(from + 1).flatMap((entry) => {
@@ -205,12 +204,12 @@ export function unplaced(entries: readonly EntryRecord[]): { id: string; message
     if (entry.kind !== QUEUED || typeof data !== "object" || data === null || Array.isArray(data)) return [];
     const { id, message } = data as { id?: unknown; message?: unknown };
     if (typeof id !== "string" || placed.has(id)) return [];
-    return typeof message === "object" && message !== null && "role" in message ? [{ id, message: message as AgentMessage }] : [];
+    return typeof message === "object" && message !== null && "role" in message ? [{ id, message: message as Message }] : [];
   });
 }
 
 /** The work as it stood at the last record of it and every entry after: what an agent on this conversation goes on from. */
-export function rebuilt(entries: readonly EntryRecord[]): AgentMessage[] {
+export function rebuilt(entries: readonly EntryRecord[]): Message[] {
   let from = -1;
   for (let at = entries.length - 1; at >= 0; at -= 1) {
     if (entries[at]?.kind === VIEW) {
@@ -221,7 +220,7 @@ export function rebuilt(entries: readonly EntryRecord[]): AgentMessage[] {
   const byId = new Map(entries.map((entry) => [entry.id as number, entry]));
   const recorded = from >= 0 ? entries[from]?.data : undefined;
   const items: Item[] = recorded !== undefined && typeof recorded === "object" && recorded !== null && "items" in recorded && isItems(recorded.items) ? recorded.items : [];
-  const work: AgentMessage[] = [];
+  const work: Message[] = [];
   for (const item of items) {
     if ("m" in item) work.push(item.m);
     else {

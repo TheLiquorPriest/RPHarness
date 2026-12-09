@@ -800,6 +800,13 @@ goes on from. The database holds the session's work and, beside it, its stretche
 window each stretch left. Words said to a turn's lead while no run of it works wait in the host's
 store (`standing/<chat>/<key>/`) for its next run, which is handed them in its first request.
 
+Beside a job's record, the host's store keeps RPH's own record of what the job spent,
+`jobs/spent/<job>` (on the folder host `host/user/<hash>/store/jobs/spent/<job>.json`): what its own
+agents spent, what its limits counted, and the highest call of each of its agents those hold, written
+at once as each of its calls ends. It holds numbers and its agents' names, no text. A job that a
+restart cut off goes on from it, its record put right from it where the restart came between the two;
+it goes when the job's record goes, with a forget of the session that started the job.
+
 A shared window is kept as files, by its life: a turn's in the turn's folder (`windows/<name>/`), a
 scene's in the session's folder (`sessions/<session>/windows/<name>/`), and the chat's in the host's
 place for them (`Places.windows`), else in the session's folder as a scene's. Each holds

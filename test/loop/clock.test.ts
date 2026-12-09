@@ -4,7 +4,7 @@
 // (pi's `toolcall_start`), which the floor test reads to take the intent record's own time out of
 // "first words" on a two-step connection (§17.1). Everything here is invented.
 import { describe, expect, test } from "bun:test";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { Message } from "@earendil-works/pi-ai";
 import { FakeClock, gate, replyMissing, rigAgent, said, tool, user } from "./support";
 
 const author = { id: "author", definition: "author" };
@@ -13,7 +13,7 @@ const author = { id: "author", definition: "author" };
 const RIG_START = 7_000;
 
 /** The time of each message of `role` in a transcript, after the first `from`. */
-function times(transcript: readonly AgentMessage[], role: string, from = 0): number[] {
+function times(transcript: readonly Message[], role: string, from = 0): number[] {
   return transcript.slice(from).flatMap((message) => ("role" in message && message.role === role && "timestamp" in message ? [message.timestamp] : []));
 }
 

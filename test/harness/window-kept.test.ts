@@ -2,7 +2,7 @@
 // gone on with inside the run that kept its window reads what was last kept, never a write still on
 // its way. Every text is invented.
 import { expect, test } from "bun:test";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { Message } from "@earendil-works/pi-ai";
 import type { FilesPort, Places } from "../../src/contract";
 import { Windows } from "../../src/harness/window";
 import { RunTrace } from "../../src/loop";
@@ -14,7 +14,7 @@ const BRIEF = `Fixture brief: find out whether the supply boat came.\n\n${LORE}`
 
 /** The brief, with the lore in it as a thing of the window. */
 function placed() {
-  const brief = { role: "user", content: BRIEF, timestamp: 0 } as AgentMessage;
+  const brief = { role: "user", content: BRIEF, timestamp: 0 } as Message;
   const start = BRIEF.indexOf(LORE);
   return { brief, placed: { homes: [{ message: brief, part: "brief" as const }], things: [{ name: "lore:bell", kind: "lore" as const, what: { title: "The drowned bell" }, places: [{ message: brief, ranges: [[start, start + LORE.length] as [number, number]] }] }] } };
 }

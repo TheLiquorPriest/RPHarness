@@ -3,8 +3,7 @@
 // gives one for a connection's model (index.ts); the scripted-model rig gives one for a script
 // (testing/rig), in the same shape, so a runner takes either.
 
-import type { StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { Api, Message, Model, Models, ModelThinkingLevel } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessageEventStream, Message, Model, Models, ModelThinkingLevel, SimpleStreamOptions, TranscriptContext } from "@earendil-works/pi-ai";
 import type { CacheLifetime, CacheMark, ClassifyFailure, ModelLimits, RunScope, ToolsAs, TraceEvent, UsageCost } from "../contract";
 import type { Classified, ClassifiedWhole, ClassifyAsk, ClassifyCall, ClassifyWholeAsk } from "./classify";
 import type { FailureFacts } from "./failure";
@@ -46,15 +45,18 @@ export interface UserChoice extends AgentChoice {
 /** The model an agent's next call goes on, and its level (`AgentModel.next`). */
 export interface NextModel {
   model: Model<Api>;
-  thinkingLevel: ThinkingLevel;
+  thinkingLevel: ModelThinkingLevel;
   asked?: ModelThinkingLevel;
 }
 
+/** A model call as an agent's calls are made: on a model, with a request's messages and tools, its answer streamed as it comes (settled first where the call waits before it is made). */
+export type StreamFn = (model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions) => AssistantMessageEventStream | Promise<AssistantMessageEventStream>;
+
 export interface AgentModel {
-  /** `initialState.model` of the agent's loop: the model as the user's pi-ai models list it (`models`), under its connection's provider (`connection:<id>`), which a seat's conversation is configured to. */
+  /** The model of the agent's loop (`LoopOptions.model`): the model as the user's pi-ai models list it (`models`), under its connection's provider (`connection:<id>`), which a seat's conversation is configured to. */
   model: Model<Api>;
-  /** `initialState.thinkingLevel`. */
-  thinkingLevel: ThinkingLevel;
+  /** The level of the agent's loop (`LoopOptions.thinkingLevel`). */
+  thinkingLevel: ModelThinkingLevel;
   /** The level its choice set (its definition's, a setting's or its connection's), before it was fitted to the levels the model has (`thinkingLevel` is what it is sent); absent where the provider's own default stands. */
   asked?: ModelThinkingLevel;
   /** The agent's `streamFn`. */

@@ -160,6 +160,15 @@ that time takes the file as it was.
   with already let go (`letGo`: `lore:<id>`, `briefing:<block>` and the rest, each one line from the
   lead's first request until it brings it back). The reply streams to the sink (`content`, with
   `progress` lines apart) and ends with `finish` or `error`. Give the prompt to the prompt port first.
+- `harness.models.pass(user, request, sink, signal)`: a request that is no turn, passed through to
+  the user's connection, its answer streamed to the sink. A call that failed before any of its
+  answer came is made again as `calls.*` says. An answer its provider cut to fit (a stop at its
+  length with no text or tool call written, thinking alone being none, the request past the model's window) is no answer: the sink is told
+  `error` with the code `provider` and `failure: "too-long"`, with no `detail` (the provider gave no
+  words) and never `finish`. Every `provider` error names in `failure` the kind of failure the
+  layer judged its last try to have ended in, as the trace's `call_failed` names it for an agent's
+  call; word it for your user in your own files by that kind, beside the provider's own words in
+  `detail` where there are any. `detail` is absent wherever there are no words.
 - `harness.turnLeft(scope)` when a turn leaves the path (a swipe, a delete, or a turn you dropped
   because it kept nothing); `harness.turnShown(scope)` when an earlier attempt is shown again.
 - **A turn that ended unfinished** (failed after its tries, stopped, at one of the turn's limits, or
@@ -250,7 +259,11 @@ that time takes the file as it was.
 - **At start,** list each user's jobs (`harness.jobs.list({ user })`): a job a restart cut off goes
   on where the host gives the `durable` port and `durable.resumeJobs` is on, and is otherwise kept as
   interrupted and told; one that only waited is queued again, and one that was asking still asks,
-  its question kept, with no call until it is answered. A job started with
+  its question kept, with no call until it is answered. Either way its `usage` and `counted` are put
+  right from RPH's own record of the job's spend (`jobs/spent/<job>` in your store, `docs/files.md`),
+  where the restart came between the two writes of its last call. A host that removes a job's
+  record by its own means removes `jobs/spent/<job>` with it, or forgets the job through the
+  harness, which removes both. A job started with
   `JobStart.afterRestart: "interrupted"` (for a host whose own record of it does not outlast the
   process) is always kept as interrupted, with Resume, and nothing of it runs. A job that failed or
   was cancelled can be gone on with too (`harness.jobs.resume(user, id, options)`, its points from
@@ -308,7 +321,9 @@ that time takes the file as it was.
   on a database is left where it stands, as a restart leaves it, never stopped. Its model call is
   cut, its run is kept parked in the database, and the next start lists it (`live.waiting`,
   `resumable` with `parked: true`) and takes it up whole: the turn gone on with, the thread's next
-  message, the session's next words. A question its call waits on stays kept and is told again by
+  message, the session's next words. The model call the close or a restart cut is made again at once
+  as the run is taken up, outside the retries and whatever their switches say; the trace says it as
+  a `call_failed` of the kind `restarted`, and a turn's chat as its progress line `restarting`. A question its call waits on stays kept and is told again by
   the same id. The turn's caller and the talk's sink are told `closed`, never waited for to an
   answer. A run the owner stops while the close goes on stays stopped. A run on a seat in memory, or
   not yet at work, is stopped. A running or asking job goes on at the next start, as after a crash,
@@ -457,6 +472,11 @@ either the name or your id to reach it.
   stretch made, wrote in and spoke into found whole after one; the chat's windows kept in your
   `Places.windows`; a scene's window read as the line stands; the reply as the window `reply` under
   the reply tools; `window:<name>` given to a member and not to another.
+
+Every run of the kit, whole or of one part, also plays a turn whose first model call's stream drops:
+the call is made again inside the same run, as Pi's retries make it, and the turn's reply is
+released. A host whose install leaves out the patches RPH runs Pi with (`patchedDependencies` and
+the files in `patches/`, above) fails it.
 
 The kit does not check that a branched chat's sessions begin as its source's stood: that needs a host
 that makes a branch, and no host the kit plays makes one. Its `source` case asks only that a chat made

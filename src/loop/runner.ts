@@ -922,10 +922,11 @@ export class AgentRunner {
     const last = stint.last;
     const facts = stint.facts ?? {};
     stint.facts = undefined;
-    if (last?.stopReason === "length" && stint.overflow === true) return { failure: { kind: "too-long" }, retries: undefined };
-    if (last?.stopReason !== "error") return undefined;
+    if (last === undefined) return undefined;
     // The provider's stop reason, where the answer kept it: a seat's loop keeps the answer as the model layer gave it.
     const stop = last.rawStopReason ?? facts.stop;
+    if (last.stopReason === "length" && stint.overflow === true) return { failure: { kind: "too-long" }, retries: undefined, ...(stop !== undefined ? { stop } : {}) };
+    if (last.stopReason !== "error") return undefined;
     return { failure: failureOf(last.errorMessage ?? "", { ...facts, ...(stop !== undefined ? { stop } : {}), ...(stint.overflow === true ? { overflow: true } : {}) }), retries: facts.retries, ...(stop !== undefined ? { stop } : {}) };
   }
 

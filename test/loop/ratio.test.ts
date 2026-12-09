@@ -100,3 +100,20 @@ test("a writer's prefilled start is in the size the run's point weighs, as it is
   expect(sent.at(-1)).toMatchObject({ role: "assistant" });
   expect(seen[0]).toBe(promptTokens(sent, terms.charsPerToken, terms.pictureTokens));
 });
+
+test("a call a stand-in carries is fitted at the stand-in's ratio: the ratio the layer reads, once it said who carries the call, is the stand-in's", async () => {
+  const heard = new Heard();
+  // The stand-in was heard before at two characters a token; the agent's own connection never.
+  heard.heard("connection-s", 2_000, 1_000);
+  const scripted = scriptedModel([{ pieces: [{ text: "Fixture: north." }] }], { id: "model-a" });
+  const fittedAt: (number | undefined)[] = [];
+  const standIn: StreamFn = (model, context, options) => {
+    const layer = options as LayerOptions | undefined;
+    layer?.heard?.({ kind: "connection_stand_in", named: "connection-a", used: "connection-s" });
+    fittedAt.push(layer?.ratio?.());
+    return scripted.streamFn(model, context, options);
+  };
+  const { runner, clock } = await rigAgent(author, [], { model: scripted.model, streamFn: standIn, terms: { ...terms, ratios: heard } });
+  expect((await clock.settle(runner.start({ messages: [user("Where is the hall?")] }).done)).status).toBe("done");
+  expect(fittedAt).toEqual([2]);
+});

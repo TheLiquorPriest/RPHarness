@@ -1200,7 +1200,7 @@ export function askOf(options: SimpleStreamOptions & LayerOptions, choice: UserC
     ...(choice.toolsAs !== undefined ? { toolsAs: choice.toolsAs } : {}),
     ...(options.heard !== undefined ? { heard: options.heard } : {}),
     ...(options.retries !== undefined ? { retries: options.retries } : {}),
-    ...(options.ratio !== undefined ? { ratio: options.ratio } : {}),
+    ...(options.ratio !== undefined ? { ratio: options.ratio() } : {}),
     carried,
   };
 }

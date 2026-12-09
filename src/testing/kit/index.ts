@@ -80,7 +80,7 @@ export function runContractKit(name: string, make: KitFactory, gives: KitGives =
       const again = await make(seed, place);
       return { ...portsOf(again.env), close: () => again.close() };
     };
-    const ctx = { seed: KIT_SEED, scope: KIT_SEED.scope, make: reopen } as KitContext<KitArea>;
+    const ctx = { seed: KIT_SEED, scope: KIT_SEED.scope, make: reopen, gives } as KitContext<KitArea>;
 
     beforeAll(async () => {
       ctx.place = await mkdtemp(join(tmpdir(), "rph-kit-"));
@@ -103,12 +103,13 @@ export function runContractKit(name: string, make: KitFactory, gives: KitGives =
 /**
  * Registers one area's cases, under `name`, against the one port it runs against: `make` gives
  * that port (`{ lore: LorePort, close }` for `lore`) over a new folder holding the seed, and the
- * folder is removed after.
+ * folder is removed after. `gives`: the optional ports of its own the port gives (`carried` for the
+ * files' area); none where absent.
  */
-export function runKitPart<A extends KitArea>(name: string, area: A, make: KitPartFactory<A>): void {
+export function runKitPart<A extends KitArea>(name: string, area: A, make: KitPartFactory<A>, gives: KitGives = {}): void {
   describe(`contract kit: ${name}`, () => {
     let ports: KitPorts<A> | undefined;
-    const ctx = { seed: KIT_SEED, scope: KIT_SEED.scope, make } as KitContext<A>;
+    const ctx = { seed: KIT_SEED, scope: KIT_SEED.scope, make, gives } as KitContext<A>;
 
     beforeAll(async () => {
       ctx.place = await mkdtemp(join(tmpdir(), "rph-kit-"));

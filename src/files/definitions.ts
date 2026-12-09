@@ -37,34 +37,27 @@ export function limitsWritten(limits: DefinitionLimits): DefinitionLimitsView {
   return { ...rest, ...(time !== undefined ? { time: time / 1000 } : {}), ...(callTime !== undefined ? { callTime: callTime / 1000 } : {}) };
 }
 
-/** How a skill stands before a definition's agents, and what says so: the setting `agents.<definition>.skills` or the header's `skills:`, by the skill's own entry or by `*`; or neither, and it is listed. */
+/** How a skill stands before an agent in its run, and the entry of its files' `skills` that says so (a folder's `skills.yml`, a whole file's header): the skill's own, or `*`; none where neither is there, and it is listed. */
 export interface SkillStanding {
   mode: SkillMode;
-  from: "setting" | "header" | "default";
   /** The entry that says so: the skill's name, or `*`. Absent for the default. */
   entry?: string;
 }
 
-/** `*` in a header's or a setting's `skills:`: every skill it does not name. */
+/** `*` in an agent's `skills`: every skill it does not name. */
 export const EVERY_SKILL = "*";
 
 /**
- * How a skill stands before a definition's agents (series 1.2.1's design of agents, item 5), in
- * this order: the setting's entry for it, the header's, the setting's `*`, the header's `*`, and
- * else `listed`, which is how every skill stood before there were modes.
+ * How a skill stands before an agent in its run (series 1.2.1's design of agents, item 5), by its
+ * files' `skills` as read for that run (`AgentDefinition.skills`, `RunMeans.skills`): the skill's own
+ * entry, then `*`, and else `listed`, which is how every skill stood before there were modes.
  */
-export function skillStanding(skill: string, header: SkillChoices | undefined, setting: SkillChoices | undefined): SkillStanding {
-  const order: [SkillStanding["from"], SkillChoices | undefined, string][] = [
-    ["setting", setting, skill],
-    ["header", header, skill],
-    ["setting", setting, EVERY_SKILL],
-    ["header", header, EVERY_SKILL],
-  ];
-  for (const [from, choices, entry] of order) {
-    const mode = choices !== undefined && Object.hasOwn(choices, entry) ? choices[entry] : undefined;
-    if (mode !== undefined) return { mode, from, entry };
+export function skillStanding(skill: string, skills: SkillChoices | undefined): SkillStanding {
+  for (const entry of [skill, EVERY_SKILL]) {
+    const mode = skills !== undefined && Object.hasOwn(skills, entry) ? skills[entry] : undefined;
+    if (mode !== undefined) return { mode, entry };
   }
-  return { mode: "listed", from: "default" };
+  return { mode: "listed" };
 }
 
 /** A list field's line when its value is a bracketed list, up to and with its `[`. */

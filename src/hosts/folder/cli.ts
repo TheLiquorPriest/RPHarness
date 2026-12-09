@@ -29,13 +29,13 @@
 import { access, appendFile, cp, mkdir, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import type { ChatRole, Harness, JobLimits, JobView, JobRefusal, PromptMessage, ReplySink, Scope, SwitchableKind, SwitchState } from "../../contract/index";
+import type { ChatRole, ConnectionView, Harness, JobLimits, JobView, JobRefusal, PromptMessage, ReplySink, Scope, SwitchableKind, SwitchState } from "../../contract/index";
 import { isRecord } from "../../contract/json";
 import { loadGuidance } from "../../files/index";
 import { createHarness } from "../../harness/index";
 import { readSettings } from "../../harness/settings/index";
 import { SHIPPED_GUIDANCE } from "../../harness/shipped";
-import { placeOf } from "../../model/place";
+import { placeOfConnection } from "../../model/book";
 import { readJson, readLines, readText, writeJson, writeWhole } from "./disk";
 import { createFolderHost, type FolderHost } from "./index";
 import type { GivenMessage } from "./shape";
@@ -332,8 +332,13 @@ async function switchables(p: Played): Promise<{ kind: SwitchableKind; name: str
   const tools = await Promise.all(
     (await p.host.tools.all(scope)).flatMap((t) => (t.switchable !== undefined ? [t.switchable] : [])).map(async (s) => ({ kind: s.kind, name: s.name, runs: s.target, state: p.host.switches === undefined ? ("off" as const) : await p.host.switches.state(p.user, s), where: "the tools manifest" })),
   );
-  const connections = (await p.harness.models.list(p.user)).connections.flatMap((c) => (c.key?.waiting === true ? [{ kind: "connection" as const, name: c.name, runs: placeOf(c.provider, c.baseUrl), state: "waiting" as const, where: "connections" }] : []));
+  const connections = waitingConnections((await p.harness.models.list(p.user)).connections);
   return [...files, ...tools, ...connections];
+}
+
+/** The connections whose key waits, each at its place as the model layer keeps it (`placeOfConnection`): the target its switch is set on. */
+export function waitingConnections(connections: readonly ConnectionView[]): { kind: "connection"; name: string; runs: string; state: "waiting"; where: string }[] {
+  return connections.flatMap((c) => (c.key?.waiting === true ? [{ kind: "connection" as const, name: c.name, runs: placeOfConnection(c), state: "waiting" as const, where: "connections" }] : []));
 }
 
 /** The numbers `jobs carry` gives a job more of. */

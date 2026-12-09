@@ -20,18 +20,21 @@ import { type CallDeps, throttleOf } from "./call";
 import { unmadeIn } from "./unmade";
 import { askedWait, type FailureFacts, failureOf, retried, retriesOf, retryTermsOf, retryWait } from "./failure";
 import { isRecord } from "../contract/json";
-import { KINDS, type ProviderKind, kindOf } from "./kinds";
+import { type EmbeddingWire, type ProviderKind, kindOf, kinds } from "./kinds";
 import { REDIRECT_REFUSED, REDIRECT_WORDS, durationWords, errorWords, failureWords, redact, settingWords } from "./words";
 
-type Wire = NonNullable<ProviderKind["embeddings"]>;
+type Wire = EmbeddingWire;
 
 /** One request's end: its vectors (with the tokens its provider counted, where it did), or why none came and, where it may be made again, what was known of it. */
 type Sent = { vectors: number[][]; tokens?: number } | { failed: string; again?: FailureFacts; long?: true };
 
 /** The providers that make embeddings, by name, for words that say which to name. */
-const OFFERING = KINDS.filter((k) => k.embeddings !== undefined)
-  .map((k) => k.name)
-  .join(", ");
+function offering(): string {
+  return kinds()
+    .filter((k) => k.embeddings !== undefined)
+    .map((k) => k.name)
+    .join(", ");
+}
 
 const STOPPED = "Making the vectors was stopped.";
 /** A provider's words for what it was sent being too long, as OpenAI's, Mistral's, Ollama's and the compatible servers' refusals put it. */
@@ -100,10 +103,10 @@ function pause(deps: Pick<CallDeps, "setTimeout" | "clearTimeout">, ms: number, 
   return promise;
 }
 
-/** Where `connection`'s embedding requests go: its own address, or its provider's where it gives none or may give none of its own. */
+/** Where `connection`'s embedding requests go: its own address, or its provider's where it gives none. */
 function addressOf(deps: Pick<CallDeps, "pi">, kind: ProviderKind, connection: Connection): string {
   const provider = deps.pi.getProvider(kind.id)?.baseUrl ?? "";
-  return (kind.ownAddress === true ? provider : (connection.baseUrl ?? provider)).replace(/\/+$/, "");
+  return (connection.baseUrl ?? provider).replace(/\/+$/, "");
 }
 
 /** The embedding connection the user's settings name, by its name or its id, with its provider's way to embeddings; or words that say why it makes none. */
@@ -113,7 +116,7 @@ async function embedderOf(deps: CallDeps, named: string): Promise<{ connection: 
   const setting = settingWords(MODELS.embeddingConnection);
   if (connection === undefined) return `${setting} names "${named}", and none of your connections is called that: name one that is there.`;
   const kind = kindOf(connection.provider);
-  if (kind?.embeddings === undefined) return `${setting} names the connection "${connection.name}", whose provider${kind === undefined ? "" : `, ${kind.name},`} offers no embeddings: name a connection on one that does (${OFFERING}).`;
+  if (kind?.embeddings === undefined) return `${setting} names the connection "${connection.name}", whose provider${kind === undefined ? "" : `, ${kind.name},`} offers no embeddings: name a connection on one that does (${offering()}).`;
   if (connection.auth === "signin") return `${setting} names the connection "${connection.name}", which is signed in to ${kind.name}, and a sign-in makes no embeddings: name a connection that has a key.`;
   return { connection, kind, wire: kind.embeddings };
 }

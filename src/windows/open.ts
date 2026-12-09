@@ -355,7 +355,7 @@ class Opened implements SharedWindows {
     return { at: this.#d.trace.clock.now(), ...(this.#d.scope.turn !== undefined ? { turn: this.#d.scope.turn } : {}) };
   }
 
-  async make(by: AgentRef, name: string, made: { life: WindowLife; members?: WindowMember[]; parts?: { name: string; text: string }[] }): Promise<WindowAnswer> {
+  async make(by: AgentRef, name: string, made: { life: WindowLife; weighty?: true; members?: WindowMember[]; parts?: { name: string; text: string }[] }): Promise<WindowAnswer> {
     if (name === REPLY || (await this.#fresh(name)) !== undefined) return { refused: "exists", window: name };
     const bases = isWindowName(name) ? await this.#s.folders() : undefined;
     const folder = bases === undefined ? undefined : this.#folderOf(bases, made.life, name);
@@ -370,7 +370,7 @@ class Opened implements SharedWindows {
       const given = (made.members ?? []).filter((member) => member.who !== owner && member.as !== "owner");
       const writers = [...new Set(given.filter((member) => member.as === "writer").map((member) => member.who))];
       const readers = [...new Set(given.filter((member) => member.as === "reader" && !writers.includes(member.who)).map((member) => member.who))];
-      const records: RecordLine[] = [{ n: ++n, ...stamp, op: "made", by: whoOf(by), life: made.life, owner, writers, readers }];
+      const records: RecordLine[] = [{ n: ++n, ...stamp, op: "made", by: whoOf(by), life: made.life, ...(made.weighty === true ? { weighty: true as const } : {}), owner, writers, readers }];
       const versions: VersionLine[] = [];
       for (const [at, part] of (made.parts ?? []).entries()) {
         records.push({ n: ++n, ...stamp, op: "part", part: part.name, order: at + 1 });
@@ -588,7 +588,7 @@ class Moving implements SharedWindows {
     this.#moves = moves;
   }
 
-  make(by: AgentRef, name: string, made: { life: WindowLife; members?: WindowMember[]; parts?: { name: string; text: string }[] }): Promise<WindowAnswer> {
+  make(by: AgentRef, name: string, made: { life: WindowLife; weighty?: true; members?: WindowMember[]; parts?: { name: string; text: string }[] }): Promise<WindowAnswer> {
     return this.#inner.make(by, this.#moves.window(name), made);
   }
 

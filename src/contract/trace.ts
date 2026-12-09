@@ -284,9 +284,11 @@ export type TraceEvent =
    * used up): the work ends on this failure, or, for `refused`, goes on on the connection for
    * refusals where one is named (`call_fallback`). For `refused`: `words` are the provider's own
    * explanation, `category` the category it gave the refusal where one reached RPH, and `kept` the
-   * file of the turn's folder the refused request is kept in, whole (`trace.keepRefused`).
+   * file of the turn's folder the refused request is kept in, whole (`trace.keepRefused`). `stop`:
+   * the provider's own reason for the stop, where it gave one (pi-ai's `rawStopReason`; for an answer
+   * OpenRouter stopped, `stop.` and its upstream's own reason).
    */
-  | { kind: "call_failed"; call: number; failure: CallFailureKind; words: string; at: CallBreakPoint; status?: number; tries: number; retries: number; retried: boolean; wait?: number; asked?: number; category?: string; kept?: string }
+  | { kind: "call_failed"; call: number; failure: CallFailureKind; words: string; at: CallBreakPoint; status?: number; tries: number; retries: number; retried: boolean; wait?: number; asked?: number; category?: string; kept?: string; stop?: string }
   /**
    * A call failed as `failure` (`refused`) and its tries are spent: it is made again on another
    * connection (`to`, its name and model) in place of the one it was made on (`from`), and the rest

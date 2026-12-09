@@ -903,7 +903,8 @@ export class AgentRunner {
     if (terms === undefined || last?.stopReason !== "error" || isContextOverflow(last)) return undefined;
     const words = last.errorMessage ?? "";
     // The provider's stop reason, where the answer kept it: a seat's loop keeps the answer as the model layer gave it.
-    const failure = failureOf(words, last.rawStopReason !== undefined ? { ...facts, stop: last.rawStopReason } : facts);
+    const stop = last.rawStopReason ?? facts.stop;
+    const failure = failureOf(words, stop !== undefined ? { ...facts, stop } : facts);
     const retries = retriesOf(terms, failure, facts.retries);
     const wait = retried(terms, failure, stint.retried, retries) ? retryWait(terms, stint.retried, failure.asked) : undefined;
     const tries = stint.retried + 1;
@@ -923,6 +924,7 @@ export class AgentRunner {
       ...(failure.asked !== undefined ? { asked: failure.asked } : {}),
       ...(failure.category !== undefined ? { category: failure.category } : {}),
       ...(kept !== undefined ? { kept } : {}),
+      ...(stop !== undefined ? { stop } : {}),
     });
     if (wait === undefined) {
       if (refused !== undefined && (await this.#fallBack(stint, failure))) {

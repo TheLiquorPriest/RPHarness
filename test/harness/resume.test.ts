@@ -308,3 +308,22 @@ test("a later turn of the session, the turn leaving the path, and the setting sw
   expect(await off.harness.resumable(request("t1").scope)).toBeUndefined();
   expect((await off.turn(request("t1", { resume: {} }))).outcome).toMatchObject({ error: { code: "resume", resume: { refused: "none" } } });
 });
+
+test("going back to a point, an answer counted before it keeps the size it was first counted at, though the connection's ratio moved since", async () => {
+  const clerk = "---\nname: clerk\ndescription: Fixture clerk of the hall.\nmodel: default\ntools: [ledger]\n---\nFixture clerk: you read the ledger, then answer between <reply> and </reply>.\n";
+  const LEDGER = "Fixture ledger: the hall's lamps were trimmed at dusk, the stair swept at dawn. ".repeat(40);
+  const tools = { ledger: { tier: "read" as const, description: "Fixture: reads the ledger.", run: async () => said(LEDGER) } };
+  /** A call whose provider counts a token for every `per` characters sent, so the connection's ratio is heard at `per`. */
+  const at = (per: number, id: string): Answer => (req) => ({ pieces: [{ call: "ledger", args: {}, id }], usage: { input: Math.ceil(JSON.stringify(req.messages).length / per), output: 5 } });
+  const s = await stage({ config: CONFIG, tools, files: { ".agents/clerk.md": clerk }, answers: [at(6, "l-1"), at(1, "l-2"), REFUSED, REPLY] });
+  const sizes = async (): Promise<Record<string, number>> => {
+    const [kept] = (await Array.fromAsync(new Bun.Glob("**/cache/window/*.json").scan({ cwd: s.dir, absolute: true }))).filter((path) => !path.includes("@"));
+    return ((await Bun.file(kept!).json()) as { sizes?: Record<string, number> }).sizes ?? {};
+  };
+  await s.turn(request("t1", { lead: "clerk" }));
+  // Counted at the next request after it came, at the ratio heard then; the next call's report moves the ratio.
+  const first = (await sizes())["call:l-1"];
+  expect(first).toBeGreaterThan(0);
+  expect((await s.turn(request("t1", { lead: "clerk", resume: { from: 1 } }))).outcome.status).toBe("released");
+  expect((await sizes())["call:l-1"]).toBe(first!);
+});

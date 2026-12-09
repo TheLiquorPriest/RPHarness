@@ -20,7 +20,7 @@ import { createHarness } from "../../src/index";
 import { layLead } from "../lead-file";
 import type { AgentChoice } from "../../src/model/source";
 import type { Ratios } from "../../src/model/ratio";
-import { type Answer, FakeClock, scriptedModel, type ScriptedModel } from "../../src/testing/rig";
+import { type Answer, FakeClock, rigModels, scriptedModel, type ScriptedModel } from "../../src/testing/rig";
 import { SinkRecorder, textOf, TraceRecorder } from "../loop/support";
 
 export { gate, type RecordedRequest } from "../../src/testing/rig";
@@ -312,6 +312,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
     ...(options.names !== undefined ? { names: options.names } : {}),
   };
   const model = scriptedModel(options.answers, { clock, ...(options.contextWindow !== null ? { contextWindow: options.contextWindow ?? 64_000 } : {}), maxTokens: 4_000, ...(options.cacheLong !== undefined ? { cacheLong: options.cacheLong } : {}) });
+  const listed = rigModels([model]);
   let next = 0;
   let asked = 0;
   const scripted = {
@@ -322,6 +323,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
       return model.agentModel(choice.effort === undefined || choice.effort === "auto" || choice.effort === "inherit" ? "off" : choice.effort);
     },
     ended: (_user: string, session: string) => options.ended?.(session),
+    models: () => listed,
   };
   const made = (over: Environment) => createHarness(options.around?.(over) ?? over, { ...(options.fetch !== undefined ? { fetch: options.fetch } : { models: scripted }), ids: () => `id-${(next += 1)}`, ...(options.ratios !== undefined ? { ratios: options.ratios } : {}) });
   let harness = made(env);

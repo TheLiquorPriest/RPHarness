@@ -38,7 +38,7 @@ import { MODELS } from "../harness/settings/models";
 import { promptMessages } from "../harness/prompt";
 import type { Connection } from "./book";
 import { Book, providerIdOf, withoutValues } from "./book";
-import type { CallDeps } from "./call";
+import type { CallDeps, CallShape } from "./call";
 import { agentShapeOf, onConnection, sessionKey, shapeOf, streamFunction, termsOf } from "./call";
 import { type ConnectionProvider, type Listed, NOWHERE, connectionProvider } from "./provider";
 import { unmadeIn } from "./unmade";
@@ -52,7 +52,7 @@ import { passRequest } from "./pass";
 import { Refusals } from "./refusals";
 import { Throttles } from "./throttle";
 import { createSignIn } from "./signin";
-import type { ModelSource, UserChoice } from "./source";
+import type { ModelSource, NextModel, UserChoice } from "./source";
 import type { Ratios } from "./ratio";
 import { promptTokens } from "./tokens";
 import type { ModelTexts } from "./texts";
@@ -262,6 +262,8 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
     const switchedOn = async (thing: Switchable): Promise<boolean> => deps.switches !== undefined && (await deps.switches.state(user, thing)) === "on";
     /** Each connection's provider as set, by the connection's id, with the connection it was set for (provider.ts). */
     const set = new Map<string, string>();
+    /** The models agents were made on that each connection's provider lists beside its own, by the connection's id: a provider made again lists them still. */
+    const named = new Map<string, Set<string>>();
     // His connections' providers follow his connections: set when one is new, replaced when it changed, deleted when it went.
     const changed = (connections: readonly Connection[]): void => {
       const now = new Set<string>();
@@ -274,11 +276,14 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
         const as = JSON.stringify(bare);
         if (set.get(c.id) === as) continue;
         set.set(c.id, as);
-        pi.setProvider(connectionProvider(calls, bare, kind, (listed, auth, signal) => serverModels(calls, listed, auth, signal)));
+        let names = named.get(c.id);
+        if (names === undefined) named.set(c.id, (names = new Set()));
+        pi.setProvider(connectionProvider(calls, bare, kind, (listed, auth, signal) => serverModels(calls, listed, auth, signal), names));
       }
       for (const id of set.keys()) {
         if (now.has(id)) continue;
         set.delete(id);
+        named.delete(id);
         pi.deleteProvider(providerIdOf(id));
       }
     };
@@ -475,10 +480,15 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
       const desk = deskOf(choice.user);
       // An agent whose connection is gone is made on the default's, as its calls go (`agentShapeOf`).
       const shape = await agentShapeOf(desk.calls, choice);
-      const model: Model<Api> = { ...shape.model };
-      const cacheLong = getPromptCacheTtlMs(model, { cacheRetention: "long" });
-      // Its stream function holds the agent's choice: each call is shaped from it as the connection then stands.
-      return { model, thinkingLevel: shape.reasoning ?? "off", ...(shape.asked !== undefined ? { asked: shape.asked } : {}), streamFn: streamFunction(desk.calls, { ...choice }), limits: shape.limits, ...(cacheLong !== undefined ? { cacheLong } : {}) };
+      const cacheLong = getPromptCacheTtlMs(shape.model, { cacheRetention: "long" });
+      /** The model as the user's pi-ai models list it, under its connection's provider (provider.ts), which is made to list it where it did not: what a seat's conversation is configured to and pi durable finds it by; and its level. */
+      const listed = (made: CallShape): NextModel => {
+        const id = providerIdOf(made.connection.id);
+        (desk.calls.pi.getProvider(id) as ConnectionProvider | undefined)?.lists(made.model.id);
+        return { model: { ...made.model, provider: id }, thinkingLevel: made.reasoning ?? "off", ...(made.asked !== undefined ? { asked: made.asked } : {}) };
+      };
+      // Its stream function holds the agent's choice: each call is shaped from it as the connection then stands; `next` reads the same shape ahead of the call.
+      return { ...listed(shape), streamFn: streamFunction(desk.calls, { ...choice }), next: async () => listed(await agentShapeOf(desk.calls, choice)), limits: shape.limits, ...(cacheLong !== undefined ? { cacheLong } : {}) };
     },
     async sentEffort(choice) {
       const shape = await shapeOf(deskOf(choice.user).calls, choice).catch(() => undefined);

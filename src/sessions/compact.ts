@@ -356,6 +356,7 @@ export class Compactor {
       trace: d.trace,
       model: d.model.model,
       streamFn: d.model.streamFn,
+      ...(d.model.next !== undefined ? { next: d.model.next } : {}),
       connection: d.connection,
       session,
       thinkingLevel: d.model.thinkingLevel,

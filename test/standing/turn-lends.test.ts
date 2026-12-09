@@ -95,6 +95,7 @@ class ThinkingSink extends WatchedSink {
 test("two pieces of two sessions saying into one window and writing one part of it at once: every line of the window is numbered once, and the part's versions are 1 and 2", async () => {
   const lines = (who: string) => [1, 2, 3, 4].map((n) => ({ call: "say", args: { to: "camp", text: `Fixture ${who} line ${n}.`, wake: false } as never, id: `${who}-s${n}` }));
   const s = await stage({
+    durable: true,
     files: { ".agents/chief.md": chief("window, say"), ".agents/watch.md": standing("watch", "say, window_write"), ".agents/keeper.md": standing("keeper", "say, window_write") },
     answers: by({
       chief: [
@@ -125,6 +126,7 @@ test("two pieces of two sessions saying into one window and writing one part of 
 
 test("a piece tagged with the open turn writes its part into the turn's one draft through the window reply, and the turn releases it after its own part: each part kept once, in its place", async () => {
   const s = await stage({
+    durable: true,
     files: { ".agents/chief.md": chief("window_write, say, reply_release"), ".agents/keeper.md": standing("keeper", "window_write, reply_edit") },
     answers: by({
       chief: [
@@ -145,6 +147,7 @@ test("a piece tagged with the open turn writes its part into the turn's one draf
 
 test("while the turn's run is open, a piece tagged with it shows the chat its thinking under its agent's name, and that its call is made again", async () => {
   const s = await stage({
+    durable: true,
     config: "progress:\n  thinking: all\ncalls:\n  retryWaitSeconds: 0\n",
     files: { ".agents/chief.md": chief("say"), ".agents/keeper.md": standing("keeper") },
     answers: by({
@@ -164,6 +167,7 @@ test("while the turn's run is open, the helpers a piece tagged with it starts co
   const asked: RecordedRequest[] = [];
   const brief = (n: number) => ({ call: "delegate", args: { agent: "scribe", brief: `Fixture brief ${n}: count the lamps.` } as never, id: `d-k${n}` });
   const s = await stage({
+    durable: true,
     files: { ".agents/chief.md": chief("delegate, say"), ".agents/keeper.md": standing("keeper", "delegate"), ".agents/scribe.md": SCRIBE, "config.yml": "limits:\n  turn:\n    agents: 3\n" },
     answers: by(
       {
@@ -184,6 +188,7 @@ test("while the turn's run is open, the helpers a piece tagged with it starts co
 
 test("while the turn's run is open, its lead finds what a piece tagged with it took, and its drop of that session drops what the piece wrote", async () => {
   const s = await stage({
+    durable: true,
     files: { ".agents/chief.md": chief("say, agent_drop"), ".agents/keeper.md": standing("keeper", "file_write") },
     answers: by({
       chief: [say("@keeper", "Fixture words: log the storm.", true, "s-1"), call("agent_drop", { agent: "@keeper" }, "x-1"), reply("Fixture reply: the log stays blank.")],
@@ -201,6 +206,7 @@ test("while the turn's run is open, its lead finds what a piece tagged with it t
 
 test("across a continue, the turn's limits go on from what the pieces tagged with it spent in its earlier runs; what it reports counts its own agents alone", async () => {
   const s = await stage({
+    durable: true,
     config: "limits:\n  turn:\n    calls: 3\n",
     files: { ".agents/chief.md": chief("say, lamp_check"), ".agents/keeper.md": standing("keeper", "lamp_check") },
     tools: TOOLS,
@@ -221,6 +227,7 @@ test("while the turn's run is open, a piece the user's words woke under it is he
   const held = gate();
   const asked: RecordedRequest[] = [];
   const s = await stage({
+    durable: true,
     files: { ".agents/chief.md": chief(""), ".agents/keeper.md": standing("keeper", "lamp_check") },
     tools: TOOLS,
     answers: by({ chief: [{ pieces: [{ hold: lead }, { text: "<reply>Fixture reply: the night is calm.</reply>" }] }], keeper: [{ pieces: [{ hold: held }, { call: "lamp_check", args: {}, id: "k-1" }] }, words("Fixture keeper: the lamp is trimmed.")] }, asked),
@@ -245,6 +252,7 @@ test("while the turn's run is open, a piece the user's words woke under it is he
 test("while the turn's run is open, a piece the user's words woke under it counts toward the turn's limits and is stopped at them", async () => {
   const lead = gate();
   const s = await stage({
+    durable: true,
     config: "limits:\n  turn:\n    calls: 2\n",
     files: { ".agents/chief.md": chief(""), ".agents/keeper.md": standing("keeper", "lamp_check") },
     tools: TOOLS,
@@ -264,6 +272,7 @@ test("the turn's time running out reaches a piece tagged with it at work while t
   const lead = gate();
   const held = gate();
   const s = await stage({
+    durable: true,
     config: "limits:\n  turn:\n    seconds: 60\n",
     files: { ".agents/chief.md": chief("say"), ".agents/keeper.md": standing("keeper") },
     answers: by({ chief: [say("@keeper", "Fixture words: trim the lamp.", false, "s-1"), { pieces: [{ hold: lead }, { text: "<reply>Fixture reply: never sent.</reply>" }] }], keeper: [{ pieces: [{ hold: held }, { text: "Fixture keeper: the lamp is trimmed." }] }] }),
@@ -284,6 +293,7 @@ test("the turn's time running out reaches a piece tagged with it at work while t
 test("a piece tagged with the turn says to another session after the turn's run has ended: that session wakes, works and ends", async () => {
   const held = gate();
   const s = await stage({
+    durable: true,
     files: { ".agents/chief.md": chief("say"), ".agents/keeper.md": standing("keeper", "say"), ".agents/watch.md": standing("watch") },
     answers: by({
       chief: [say("@keeper", "Fixture words: tell the watch.", false, "s-1"), reply("Fixture reply: word goes out.")],
@@ -323,6 +333,7 @@ test("the turn ends while a piece of its writer that stands is at work: the writ
   const letGo: { session: string; at: number }[] = [];
   const at = { records: () => 0 };
   const s = await stage({
+    durable: true,
     files: { ".agents/chief.md": lead, ".agents/scribe.md": standing("scribe") },
     ended: (session) => letGo.push({ session, at: at.records() }),
     answers: by({
@@ -366,6 +377,7 @@ async function draftFiles(s: Stage): Promise<string[]> {
 
 test("while the turn's run is open, a write to the window reply after the reply went out, by its lead and by a piece tagged with it, is answered as reply_edit answers one, and nothing is written", async () => {
   const s = await stage({
+    durable: true,
     files: { ".agents/chief.md": chief("window_write, say, reply_release"), ".agents/keeper.md": standing("keeper", "window_write, reply_edit") },
     answers: by({
       chief: [
@@ -392,6 +404,7 @@ test("while the turn's run is open, a write to the window reply after the reply 
 test("after the turn's run has ended, a write to the window reply by a piece tagged with it is answered as reply_edit answers one after the reply went out, and nothing is written; so too after a restart", async () => {
   const held = gate();
   const s = await stage({
+    durable: true,
     files: { ".agents/chief.md": chief("say"), ".agents/keeper.md": standing("keeper", "window_write, reply_edit") },
     answers: by({
       chief: [say("@keeper", "Fixture words: write the closing.", false, "s-1"), reply("Fixture reply: the lamp is lit.")],
@@ -440,6 +453,7 @@ test("a piece at work across a continue of its turn: what it spends before the c
     write: (scope, path, change, by) => inner.write(scope, path, change, by),
   });
   const s = await stage({
+    durable: true,
     config: "limits:\n  turn:\n    calls: 2\n",
     filesPort,
     files: { ".agents/chief.md": chief("say, lamp_check"), ".agents/keeper.md": standing("keeper") },
@@ -499,6 +513,7 @@ for (const end of ["stopped", "limit", "released"] as const) {
     const lead = gate();
     const asked: RecordedRequest[] = [];
     const s = await stage({
+      durable: true,
       ...(end === "limit" ? { config: "limits:\n  turn:\n    seconds: 60\n" } : {}),
       files: { ".agents/chief.md": chief("say"), ".agents/keeper.md": standing("keeper") },
       answers: by(
@@ -529,6 +544,7 @@ for (const end of ["stopped", "limit"] as const) {
     const lead = gate();
     const asked: RecordedRequest[] = [];
     const s = await stage({
+      durable: true,
       ...(end === "limit" ? { config: "limits:\n  turn:\n    seconds: 60\n" } : {}),
       files: { ".agents/chief.md": chief(""), ".agents/keeper.md": standing("keeper") },
       answers: by({ chief: [{ pieces: [{ hold: lead }, { text: "<reply>Fixture reply: never sent.</reply>" }] }], keeper: [words("Fixture keeper: the door is barred.")] }, asked),
@@ -553,6 +569,7 @@ for (const end of ["stopped", "limit"] as const) {
     const lead = gate();
     const asked: RecordedRequest[] = [];
     const s = await stage({
+      durable: true,
       ...(end === "limit" ? { config: "limits:\n  turn:\n    seconds: 60\n" } : {}),
       files: { ".agents/chief.md": chief("say"), ".agents/keeper.md": standing("keeper") },
       answers: by(
@@ -593,6 +610,7 @@ for (const end of ["stopped", "limit"] as const) {
       const lead = gate();
       const asked: RecordedRequest[] = [];
       const s = await stage({
+        durable: true,
         ...(end === "limit" ? { config: "limits:\n  turn:\n    seconds: 60\n" } : {}),
         files: { ".agents/chief.md": chief("say"), ".agents/keeper.md": standing("keeper") },
         answers: by(
@@ -630,6 +648,7 @@ test("once the turn's run has ended, nothing a piece of its writer that stands w
   const lead = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [write_reply]\nwriter: scribe\n---\nFixture chief: you run the turn.\n";
   const late = gate();
   const s = await stage({
+    durable: true,
     files: { ".agents/chief.md": lead, ".agents/scribe.md": standing("scribe", "say") },
     answers: by({
       chief: [call("write_reply", { brief: "Fixture brief: the quay.", live: true }, "w-1"), words("Fixture chief: the scribe asks; the turn ends here.")],
@@ -656,6 +675,7 @@ test("while the turn's run is open, what is left under its limits is in limits.l
   const lead = gate();
   const asked: RecordedRequest[] = [];
   const s = await stage({
+    durable: true,
     config: "limits:\n  turn:\n    calls: 3\n",
     files: { ".agents/chief.md": chief(""), ".agents/keeper.md": standing("keeper", "lamp_check"), ".rules/last-call.md": "---\ndescription: Fixture - one call is left.\nagents: [keeper]\nfact: limits.left <= 1\nat: after-message\n---\nFixture rule: one call is left.\n" },
     tools: TOOLS,
@@ -676,6 +696,7 @@ test("while the turn's run is open, what is left under its limits is in limits.l
 test("while the turn's run is open, a piece tagged with it hands on a part of the turn's draft by name, reply:<part>, as it stands", async () => {
   const asked: RecordedRequest[] = [];
   const s = await stage({
+    durable: true,
     files: { ".agents/chief.md": chief("window_write, say"), ".agents/keeper.md": standing("keeper", "say"), ".agents/watch.md": standing("watch") },
     answers: by(
       {
@@ -724,6 +745,7 @@ test("while the turn's run is open, a piece tagged with it that reads a view of 
     },
   });
   const s = await stage({
+    durable: true,
     filesPort,
     // The views are of the prompt as the lead is given it.
     files: { ".agents/chief.md": "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [say]\ngiven:\n  - prompt:*\n---\nFixture chief: you run the turn.\n", ".agents/keeper.md": standing("keeper", "file_read") },
@@ -749,6 +771,7 @@ test("while the turn's run is open, a rule's memory is the turn's in each piece 
   const lead = gate();
   const asked: RecordedRequest[] = [];
   const s = await stage({
+    durable: true,
     files: { ".agents/chief.md": chief(""), ".agents/keeper.md": standing("keeper"), ".rules/keeper-note.md": "---\ndescription: Fixture - a note for the keeper.\nagents: [keeper]\nat: run-start\nrepeat: after 2 turns\n---\nFixture rule: mind the tide.\n" },
     answers: by({ chief: [{ pieces: [{ hold: lead }, { text: "<reply>Fixture reply: the night is calm.</reply>" }] }], keeper: [words("Fixture keeper: the first lamp."), words("Fixture keeper: the second lamp.")] }, asked),
   });
@@ -768,6 +791,7 @@ test("while the turn's run is open, a rule's memory is the turn's in each piece 
 
 test("while the turn's run is open, a piece whose request is longer than its model takes is said in the turn's lines to be sent again smaller, as the turn's own agents are", async () => {
   const s = await stage({
+    durable: true,
     files: { ".agents/chief.md": chief("say"), ".agents/keeper.md": standing("keeper", "file_read"), [`${PLACE}ledger.md`]: LEDGER },
     answers: by({
       chief: [say("@keeper", "Fixture words: read the harbor ledger.", true, "s-1"), reply("Fixture reply: the ledger is read.")],
@@ -783,6 +807,7 @@ test("while the turn's run is open, a piece tagged with it is told the chat is i
   const HOUR = 3_600_000;
   const asked: RecordedRequest[] = [];
   const s = await stage({
+    durable: true,
     cacheLong: HOUR,
     files: { ".agents/chief.md": chief("say"), ".agents/keeper.md": standing("keeper", "lamp_check") },
     tools: TOOLS,
@@ -796,6 +821,7 @@ test("while the turn's run is open, a piece tagged with it is told the chat is i
 
 test("while the turn's run is open, a piece tagged with it reads the turn's facts: a rule of its agent on the reply the turn still owes fires", async () => {
   const s = await stage({
+    durable: true,
     files: {
       ".agents/chief.md": chief("say"),
       ".agents/keeper.md": standing("keeper"),
@@ -810,6 +836,7 @@ test("while the turn's run is open, a piece tagged with it reads the turn's fact
 test("while the turn's run is open, what a piece tagged with it has its helpers do is in the turn's progress lines", async () => {
   const progress = "---\ndescription: Fixture progress lines.\nformat: lines\n---\ndelegate: Asking {{name}}.\n";
   const s = await stage({
+    durable: true,
     files: { ".agents/chief.md": chief("say"), ".agents/keeper.md": standing("keeper", "delegate"), ".agents/scribe.md": SCRIBE, ".prompts/progress.md": progress },
     answers: by({
       chief: [say("@keeper", "Fixture words: count the lamps.", true, "s-1"), reply("Fixture reply: the lamps are counted.")],
@@ -826,6 +853,7 @@ test("while the turn's run is open, a lore entry a piece tagged with it reads wh
   const BELL = "Fixture lore: the drowned bell lies under the harbour and rings in storms.";
   const writes: string[] = [];
   const s = await stage({
+    durable: true,
     filesPort: (inner) => ({
       layers: (scope) => inner.layers(scope),
       readBytes: (scope, path, span) => inner.readBytes(scope, path, span),
@@ -862,6 +890,7 @@ test("while the turn's run is open, the map of the prompt a piece tagged with it
   const blocks: RawBlock[] = [{ name: "Persona", type: "persona_description", role: "system", text: persona, kind: "persona" }];
   const writes: string[] = [];
   const s = await stage({
+    durable: true,
     filesPort: (inner) => ({
       layers: (scope) => inner.layers(scope),
       readBytes: (scope, path, span) => inner.readBytes(scope, path, span),

@@ -72,6 +72,7 @@ test("a piece woken by a say that did not wait is at work after the speaker's ca
   const held = gate();
   const asked: RecordedRequest[] = [];
   const s = await stage({
+    durable: true,
     files: { ".agents/chief.md": chief("say"), ".agents/keeper.md": standing("keeper", "delegate"), ".agents/scribe.md": SCRIBE },
     answers: by(
       {
@@ -104,6 +105,7 @@ test("the turn's stop reaches a piece that the user's words woke under it, and t
   const lead = gate();
   const held: Record<string, Gate> = { watch: gate(), keeper: gate() };
   const s = await stage({
+    durable: true,
     files: { ".agents/chief.md": chief("say"), ".agents/watch.md": standing("watch"), ".agents/keeper.md": standing("keeper") },
     answers: by({
       chief: [{ pieces: [{ hold: lead }, { text: "<reply>Fixture reply: never sent.</reply>" }] }],
@@ -138,6 +140,7 @@ test("the turn's pause holds a piece tagged with it before its next request, and
   const held = gate();
   const asked: RecordedRequest[] = [];
   const s = await stage({
+    durable: true,
     files: { ".agents/chief.md": chief("say"), ".agents/keeper.md": standing("keeper", "lamp_check") },
     tools: TOOLS,
     answers: by(
@@ -169,6 +172,7 @@ test("while the turn's run is open, a piece tagged with it counts toward the tur
   const lead = gate();
   const held = gate();
   const s = await stage({
+    durable: true,
     files: { ".agents/chief.md": chief("say"), ".agents/keeper.md": standing("keeper", "lamp_check"), "config.yml": "limits:\n  turn:\n    calls: 3\n" },
     tools: TOOLS,
     answers: by({
@@ -193,6 +197,7 @@ test("a piece tagged with the turn that is at work after the turn's run has ende
   const watch = gate();
   const asked: RecordedRequest[] = [];
   const s = await stage({
+    durable: true,
     files: { ".agents/chief.md": chief("say"), ".agents/watch.md": standing("watch"), ".agents/keeper.md": standing("keeper", "lamp_check"), "config.yml": "limits:\n  turn:\n    calls: 2\n  chat:\n    agentsAtOnce: 1\n" },
     tools: TOOLS,
     answers: by(
@@ -221,6 +226,7 @@ test("a piece is tagged with the turn its waking words were said under, though a
   const first = gate();
   const later = gate();
   const s = await stage({
+    durable: true,
     files: { ".agents/chief.md": chief("say"), ".agents/keeper.md": standing("keeper") },
     answers: by({
       chief: [{ pieces: [{ call: "say", args: { to: "@keeper", text: "Fixture words: the second task." }, id: "s-1" }] }, { pieces: [{ text: "<reply>Fixture reply: one.</reply>" }] }, { pieces: [{ hold: later }, { text: "<reply>Fixture reply: two.</reply>" }] }],
@@ -252,6 +258,7 @@ test("a job of the chat takes a place in the chat's line for its agent: with one
   const watch = gate();
   const asked: RecordedRequest[] = [];
   const s = await stage({
+    durable: true,
     files: { ".agents/watch.md": standing("watch"), ".agents/scout.md": SCOUT, "config.yml": "limits:\n  chat:\n    agentsAtOnce: 1\n" },
     answers: by({ watch: [{ pieces: [{ hold: watch }, { text: "Fixture watch: all is quiet." }] }], scout: [{ pieces: [{ text: "Fixture scout: the path is clear." }] }] }, asked),
   });
@@ -274,6 +281,7 @@ test("a job of the chat takes a place in the chat's line for its agent: with one
 test("a piece that waits on a helper it started gives back its place in the chat's line: with one place, the helper works and the piece ends", async () => {
   const asked: RecordedRequest[] = [];
   const s = await stage({
+    durable: true,
     files: { ".agents/keeper.md": standing("keeper", "delegate"), ".agents/scribe.md": SCRIBE, "config.yml": "limits:\n  chat:\n    agentsAtOnce: 1\n" },
     answers: by(
       {

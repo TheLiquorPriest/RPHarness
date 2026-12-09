@@ -89,6 +89,10 @@ export const MODELS = worded(
     cacheFront: { key: "calls.cacheFront", takes: { type: "yesNo" }, default: true, perConnection: false, levels: SHARED, at: "model.cacheFront" },
     // One read of an agent's front, asked for one token, where its cache is about to lapse while it works: one read of it against one write of it.
     cacheWarm: { key: "calls.cacheWarm", takes: { type: "yesNo" }, default: true, perConnection: false, levels: SHARED, at: "model.cacheWarm" },
+    // Today's reads unless he asks otherwise: pi-ai's reckoning weighs money alone, and a cache lost costs the time of writing it again too.
+    cacheWarmWhen: { key: "calls.cacheWarmWhen", takes: { type: "oneOf", values: ["always", "pays"] }, default: "always", perConnection: false, levels: SHARED, at: "model.cacheWarmWhen" },
+    // pi-ai's own least saving (`CACHE_WARMING_MINIMUM_EXPECTED_SAVINGS`), measured from Pi's own use, in US dollars.
+    cacheWarmMinSaving: { key: "calls.cacheWarmMinSavingUsd", takes: { type: "number", least: 0 }, default: 0.05, perConnection: false, levels: SHARED, at: "model.cacheWarmMinSaving" },
     // None: the model layer's own rule, pi-ai's (at nine tenths of the lifetime, ten seconds before its end at least).
     cacheWarmMargin: { key: "calls.cacheWarmMarginSeconds", takes: { type: "whole", least: 1 }, default: null, orNone: true, none: "a tenth of the lifetime, ten seconds at least", perConnection: false, levels: SHARED, at: "model.cacheWarmMargin", ms: true },
     // §13.2 "moved as it is": Build 1's 60 minutes, then native tools are tried again.

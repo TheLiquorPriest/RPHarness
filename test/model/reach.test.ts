@@ -191,6 +191,13 @@ describe("redirects", () => {
       const settings = Object.fromEntries(kind.settings.map((s) => [s.name, "invented-id"]));
       const saved = await made.layer.api.save(USER, { name: kind.name, provider: kind.id, auth: "key", ...moved, ...(kind.settings.length > 0 ? { settings } : {}) }, SERVER_KEY);
       const before = asked;
+      // A provider of classifiers alone runs no agent: its classifier's call is held the same.
+      if (!kind.writes) {
+        const [classifier] = await made.layer.api.models(USER, saved.id, "classifier");
+        const classified = await made.layer.classify!({ connection: saved.id, model: classifier!.id, name: "fixture_question", instructions: "Fixture: is it so?", meansYes: "Fixture: yes.", meansNo: "Fixture: no.", state: { text: "Fixture." } }, { scope: { user: USER } });
+        expect([kind.id, classified.status === "failed" ? classified.failure.code : classified.status, asked - before]).toEqual([kind.id, "redirected", 1]);
+        continue;
+      }
       const answer = await call(await made.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" }), ASK);
       // The call went out, met the redirect, and went no further.
       expect([kind.id, answer.stopReason, asked - before]).toEqual([kind.id, "error", 1]);

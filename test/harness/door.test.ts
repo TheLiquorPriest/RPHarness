@@ -371,6 +371,7 @@ test("into in a run with no turn: a window with no life named lasts the scene; o
   const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [file_read, window]\n---\nFixture keeper: you answer the user about the harbor.\n";
   const THREAD: RunScope = { user: USER, chat: CHAT, session: "talk-into" };
   const s = (open = await stage({
+    durable: true,
     files: { ".agents/keeper.md": KEEPER, [`${PLACE}ledger.md`]: LEDGER },
     answers: [call("file_read", { path: LEDGER_PATH, start: 1, end: 2, into: { name: "tides", life: "turn" } }, "r-1"), call("file_read", { path: LEDGER_PATH, start: 1, end: 2, into: { name: "notes" } }, "r-2"), { pieces: [{ text: "Fixture: noted." }] }],
   }));
@@ -471,6 +472,7 @@ test("a talk's next message lays what it was handed the same, byte for byte, tho
   const NOTE = Array.from({ length: 40 }, (_, n) => `Fixture note ${n}: the tide turned at the pier.`).join("\n");
   // The first message's report counts a token a character: the ratio moves far from the setting's.
   const s = (open = await stage({
+    durable: true,
     files: { ".agents/keeper.md": KEEPER, [`${PLACE}ledger.md`]: LEDGER, [`${PLACE}note.md`]: NOTE },
     answers: [(req) => ({ pieces: [{ text: "Fixture: twelve shelves." }], usage: { input: promptChars(req.messages).chars, output: 5 } }), { pieces: [{ text: "Fixture: rope and tar." }] }],
   }));

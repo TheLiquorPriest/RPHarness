@@ -67,6 +67,7 @@ export const KIT_DEFINITIONS: readonly KitFile[] = [
   definition("kit-scribe", "tools: [say, window, window_write]\n", "The kit's scribe: it writes down what it is asked to."),
   definition("kit-runner", "tools: []\n", "The kit's runner: it carries what it is handed."),
   definition("kit-clerk", "tools: [tool_search, tool_use]\n", "The kit's clerk: it finds the host's tools and calls them."),
+  definition("kit-teller", "tools: [listen]\ngiven: [prompt:*]\n", "The kit's teller: it tells the story from what the chat sent."),
 ];
 
 /** Every file of a folder, by its path below it, dotted folders too. */

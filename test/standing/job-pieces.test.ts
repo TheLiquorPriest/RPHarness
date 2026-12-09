@@ -88,6 +88,7 @@ async function over(s: Stage, id: string): Promise<JobView> {
 
 test("with one place in the chat's line, a job whose agent says to a session and ends gives its place back: the session's piece works, and the piece and the job both end", async () => {
   const s = await stage({
+    durable: true,
     files: { ".agents/scout.md": scout("say"), ".agents/keeper.md": standing("keeper"), "config.yml": "limits:\n  chat:\n    agentsAtOnce: 1\n" },
     answers: by({ scout: [call("say", { to: "@keeper", text: "Fixture words: trim the lamp." }, "s-1"), words("Fixture scout: word is sent.")], keeper: [words("Fixture keeper: the lamp is trimmed.")] }),
   });
@@ -101,6 +102,7 @@ test("with one place in the chat's line, a job whose agent says to a session and
 test("a job's time does not run while its agent waits in the chat's line: held there past its time, it works once the place is free and ends at no limit", async () => {
   const watch = gate();
   const s = await stage({
+    durable: true,
     files: { ".agents/watch.md": standing("watch"), ".agents/scout.md": scout(""), "config.yml": "limits:\n  chat:\n    agentsAtOnce: 1\n" },
     answers: by({ watch: [{ pieces: [{ hold: watch }, { text: "Fixture watch: all is quiet." }] }], scout: [words("Fixture scout: the path is clear.")] }),
   });
@@ -121,6 +123,7 @@ test("a job's time does not run while its agent waits in the chat's line: held t
 test("a job's time does not run while the piece of its own session waits in the chat's line: held there past its time, it works once the place is free and the job ends at no limit", async () => {
   const watch = gate();
   const s = await stage({
+    durable: true,
     files: { ".agents/watch.md": standing("watch"), ".agents/keeper.md": standing("keeper"), "config.yml": "limits:\n  chat:\n    agentsAtOnce: 1\n" },
     answers: by({ watch: [{ pieces: [{ hold: watch }, { text: "Fixture watch: all is quiet." }] }], keeper: [words("Fixture keeper: the lamp is trimmed.")] }),
   });
@@ -143,6 +146,7 @@ test("a job's time does not run while the piece of its own session waits in the 
 test("a piece a job's words woke is the job's work: it counts toward the job's limits and ends at them, and the open turn it is tagged with does not count it", async () => {
   const lead = gate();
   const s = await stage({
+    durable: true,
     files: { ".agents/chief.md": chief("lamp_check"), ".agents/scout.md": scout("say"), ".agents/keeper.md": standing("keeper", "lamp_check"), "config.yml": "limits:\n  turn:\n    calls: 2\n" },
     tools: TOOLS,
     answers: by({
@@ -167,6 +171,7 @@ test("a piece a job's words woke is the job's work: it counts toward the job's l
 test("a piece a job's words woke is stopped by the job's stop", async () => {
   const held = gate();
   const s = await stage({
+    durable: true,
     files: { ".agents/scout.md": scout("say"), ".agents/keeper.md": standing("keeper") },
     answers: by({ scout: [call("say", { to: "@keeper", text: "Fixture words: trim the lamp." }, "s-1"), words("Fixture scout: word is sent.")], keeper: [{ pieces: [{ hold: held }, { text: "Fixture keeper: never said." }] }] }),
   });
@@ -183,6 +188,7 @@ test("a piece a job's words woke is stopped by the job's stop", async () => {
 
 test("a job that woke a piece reports its own agents' calls alone: the piece's are reported by its own run", async () => {
   const s = await stage({
+    durable: true,
     files: { ".agents/scout.md": scout("say"), ".agents/keeper.md": standing("keeper", "lamp_check") },
     tools: TOOLS,
     answers: by({ scout: [call("say", { to: "@keeper", text: "Fixture words: trim the lamp." }, "s-1"), words("Fixture scout: word is sent.")], keeper: [call("lamp_check", {}, "k-1"), words("Fixture keeper: the lamp is trimmed.")] }),
@@ -199,6 +205,7 @@ test("a job's pause holds a piece its words woke before its next request, and it
   const held = gate();
   const asked: RecordedRequest[] = [];
   const s = await stage({
+    durable: true,
     files: { ".agents/scout.md": scout("say"), ".agents/keeper.md": standing("keeper", "lamp_check") },
     tools: TOOLS,
     answers: by({ scout: [call("say", { to: "@keeper", text: "Fixture words: trim the lamp." }, "s-1"), words("Fixture scout: word is sent.")], keeper: [{ pieces: [{ hold: held }, { call: "lamp_check", args: {}, id: "k-1" }] }, words("Fixture keeper: the lamp is trimmed.")] }, asked),
@@ -219,6 +226,7 @@ test("a job's pause holds a piece its words woke before its next request, and it
 test("a job's time running out reaches a piece its words woke while it is at work: it ends at that limit, and so does the job", async () => {
   const held = gate();
   const s = await stage({
+    durable: true,
     files: { ".agents/scout.md": scout("say"), ".agents/keeper.md": standing("keeper") },
     answers: by({ scout: [call("say", { to: "@keeper", text: "Fixture words: trim the lamp." }, "s-1"), words("Fixture scout: word is sent.")], keeper: [{ pieces: [{ hold: held }, { text: "Fixture keeper: the lamp is trimmed." }] }] }),
   });
@@ -239,6 +247,7 @@ test("a job whose piece spent most of its limit, carried on with one call more, 
   const round = gate();
   const asked: RecordedRequest[] = [];
   const s = await stage({
+    durable: true,
     files: { ".agents/scout.md": scout("say, lamp_check"), ".agents/keeper.md": standing("keeper", "lamp_check") },
     tools: TOOLS,
     answers: by(
@@ -273,6 +282,7 @@ test("a job whose piece spent most of its limit, carried on with one call more, 
 test("a job that waits while a piece its words woke works, cut off by a restart after a call of the piece's ended, has that call in what its record says its limits counted", async () => {
   const held = gate();
   const s = await stage({
+    durable: true,
     files: { ".agents/scout.md": scout("say"), ".agents/keeper.md": standing("keeper", "lamp_check") },
     tools: TOOLS,
     answers: by({

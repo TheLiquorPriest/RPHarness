@@ -37,6 +37,7 @@ function startedOn(s: Stage, definition: string): string[] {
 
 test("a standing session's piece runs on the connection its session's profile names, over the agent's own; the lead, in the general run, as before", async () => {
   const s = (open = await stage({
+    durable: true,
     files: { ...FILES, ...SEER_ON_LAMPLIGHT },
     answers: [{ pieces: [{ call: "say", args: { to: "@seer", text: "Fixture words: what does the lamp show?", wait: true }, id: "s-1" }] }, { pieces: [{ text: "The lamp shows the harbour." }] }, { pieces: [{ text: "<reply>The lamp shows the harbour.</reply>" }] }],
   }));
@@ -64,6 +65,7 @@ test("a job's first agent runs on the profile its `as.job` section names, and th
 test("a stream rule that interrupts a standing session's piece reads the connection of its session's profile: set there to remind, it reminds", async () => {
   const rule = "---\ndescription: Fixture lamp-talk.\nagents: [seer]\nscope: [text]\ncondition: 'lamp shows'\n---\nFixture: say what the lamp lights.\n";
   const s = (open = await stage({
+    durable: true,
     config: ["connections:", "  lamp-line:", "    rules: { interrupt: remind }", ""].join("\n"),
     files: { ...FILES, ...SEER_ON_LAMPLIGHT, ".rules/lamp-talk.md": rule },
     answers: [{ pieces: [{ call: "say", args: { to: "@seer", text: "Fixture words: what does the lamp show?", wait: true }, id: "s-1" }] }, { pieces: [{ text: "The lamp shows the harbour." }] }, { pieces: [{ text: "It lights the quay." }] }, { pieces: [{ text: "<reply>The lamp shows the harbour.</reply>" }] }],

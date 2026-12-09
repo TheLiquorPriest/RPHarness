@@ -372,6 +372,7 @@ test("a standing session's piece: its answer past the door is its line, and a re
   const watch: RecordedRequest[] = [];
   let chief = 0;
   const s = (open = await stage({
+    durable: true,
     files: { ".agents/chief.md": lead(["say"]), ".agents/watch.md": READER_LEAD("watch", "standing: true\n"), [`${PLACE}ledger.md`]: LEDGER },
     answers: Array(8).fill((req: RecordedRequest) => {
       const system = req.messages.filter((message) => message.role === "system").map((message) => JSON.stringify(message)).join("\n");

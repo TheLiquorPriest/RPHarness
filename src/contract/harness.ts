@@ -594,6 +594,8 @@ export interface RuleView {
   why?: "off" | "needs" | "example" | "broken" | "judge";
   /** For a question rule that cannot be asked (§5.4, §17.2): the judging model's part is missing or switched off (`part`), names no `yes:` (`yes`), or the connection that judges is none of his (`connection`). */
   judge?: "part" | "yes" | "connection";
+  /** For a question rule in force where a classifier is named for rules' questions (`rules.classifier.*`) and cannot answer them: its part is missing or switched off (`part`), its connection is none of his (`connection`), its connection's provider classifies nothing (`classifies_none`), or its model is none of that provider's classifiers (`unknown_model`). Its questions go to the judging model, and the rule stays in force. */
+  classifier?: "part" | "connection" | "classifies_none" | "unknown_model";
   /** The farther files of the same name it replaces (§5.2). */
   replaces: { level: LayerLevel; path: string }[];
   /** The skills whose whole text follows its own (`skills:`), by name; absent where it names none. */

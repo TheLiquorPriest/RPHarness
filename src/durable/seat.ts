@@ -1217,13 +1217,14 @@ export class Seat {
 
   /**
    * A call outside a loop's runs' requests spent `usage` (a warm read of its last request, a picture a
-   * tool of its drew): kept in its conversation's ledger (`pi.usage`) in the models' part, as the
-   * requests of its runs are, under the model it was asked of (a warm read's, the one its
-   * conversation is configured to), in a commit of its own under the seat's own context.
+   * tool of its drew, a classifier's answer to a question about what it wrote): kept in its
+   * conversation's ledger (`pi.usage`) in the models' part, as the requests of its runs are, under the
+   * model it was asked of (a warm read's, the one its conversation is configured to), in a commit of its
+   * own under the seat's own context.
    */
   spent(loop: DurableLoop, usage: PiUsage, aside: SpentAside): void {
     const { provider, id } = loop.configuredModel;
-    const key = aside.of === "picture" ? aside.model : `${provider}/${id}`;
+    const key = aside.of === "warm" ? `${provider}/${id}` : aside.model;
     void this.harness.commit((tx) => recordUsage(tx, loop.conversation, "models", key, usage), this.own).catch((error: unknown) => this.#unkept?.(loop.conversation, aside.of, error));
   }
 

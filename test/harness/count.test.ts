@@ -133,19 +133,25 @@ test("a thread after a restart, and the request after a summary: each call heard
   heardAsSent(summed, t.model.requests, 5);
 });
 
-test("a part a reading tool gives is held to tools.partTokens at the calling agent's own ratio: set just under the door, a part read on a connection that counts a token a character is laid whole, not as a line", async () => {
+test("a part a reading tool gives, with its line, is held to tools.partTokens and to its tool's door, at the calling agent's own ratio: set at the door or past it, a part read on a connection that counts a token a character comes whole, not as the door's line", async () => {
   // A connection whose provider reports a token for each character: some 23,000 characters of ledger are some 23,000 tokens to it.
   const LONG = [LEDGER, LEDGER.replaceAll("Fixture ledger", "Fixture tally")].join("\n\n");
   const once = (req: RecordedRequest, reply: Reply): Reply => ({ ...reply, usage: { input: promptChars(req.messages).chars, output: 5 } });
-  const s = (open = await stage({
-    // Under the door by more than the part's own line, which goes with it.
-    config: "tools:\n  partTokens: 5800\n",
-    files: { ".agents/chief.md": lead(["file_read"]), [`${PLACE}long.md`]: LONG },
-    answers: [(req) => once(req, call("file_read", { path: "persistent-workspace/note.md" }, "r-0")), (req) => once(req, call("file_read", { path: "persistent-workspace/long.md", how: "part" }, "r-1")), REPLY],
-  }));
-  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
-  const part = s.model.requests[2]!.messages.find((message) => message.role === "toolResult" && message.toolCallId === "r-1");
-  const text = part === undefined ? "" : JSON.stringify(part.content);
-  expect(text).toContain("# Fixture harbor ledger");
-  expect(text).not.toContain("file_read answered");
+  for (const partTokens of [6000, 8000]) {
+    const s = (open = await stage({
+      config: `tools:\n  partTokens: ${partTokens}\n`,
+      files: { ".agents/chief.md": lead(["file_read"]), [`${PLACE}long.md`]: LONG },
+      answers: [(req) => once(req, call("file_read", { path: "persistent-workspace/note.md" }, "r-0")), (req) => once(req, call("file_read", { path: "persistent-workspace/long.md", how: "part" }, "r-1")), REPLY],
+    }));
+    expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+    const part = s.model.requests[2]!.messages.find((message) => message.role === "toolResult" && message.toolCallId === "r-1");
+    const text = part?.role === "toolResult" ? part.content.flatMap((piece) => (piece.type === "text" ? [piece.text] : [])).join("") : "";
+    expect(text).toContain("# Fixture harbor ledger");
+    expect(text).toMatch(/\[Lines 1 to \d+ of \d+ shown, about \d+ of \d+ tokens\. file_read reads more/);
+    expect(text).not.toContain("file_read answered");
+    // The part and its line, a token a character, are no more than the door (6,000 tokens shipped).
+    expect(text.length).toBeLessThanOrEqual(6000);
+    await s.close();
+    open = undefined;
+  }
 });

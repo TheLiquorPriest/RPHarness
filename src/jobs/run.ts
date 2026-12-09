@@ -32,6 +32,7 @@ import type { Ratios } from "../model/ratio";
 import { fileFind, fileRead, fileWrite, type OwnTool, Registry, todo, TodoLists, type ToolText, toolTextOf, type Words } from "../tools";
 import { BASE_TOOLS, baseTools, WorkflowRuns } from "../tools/base";
 import type { PullSizes } from "../tools/pull";
+import { pullSizes } from "../harness/door";
 import { SEARCH_TOOLS, searchTools } from "../tools/search";
 import { WINDOW, windowTool } from "../tools/window";
 import { WINDOW_WRITE, windowWriteTool } from "../tools/window-write";
@@ -450,7 +451,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     return Promise.resolve({ content: [], error: true });
   };
   // How much a part of a text holds, and the ratio the reading tools tell a size at: the calling agent's own.
-  const sizes = (agent: AgentRef): PullSizes => ({ partTokens: settings.partTokens, charsPerToken: trace.ratioOf(agent.id) ?? settings.tokens.charsPerToken });
+  const sizes = (agent: AgentRef, tool: string): PullSizes => pullSizes(settings, tool, trace.ratioOf(agent.id) ?? settings.tokens.charsPerToken);
   const tools: OwnTool[] = [
     fileRead({ files: env.files, words, texts: own, most: settings.perCall, sizes }),
     fileFind({ files: env.files, words, texts: own, most: settings.perCall, sizes }),

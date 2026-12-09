@@ -309,7 +309,7 @@ describe("a call that failed before any piece of its answer came", () => {
     const heard: LayerEvent[] = [];
     const once: SimpleStreamOptions & LayerOptions = { retries: 0, heard: (event) => heard.push(event) };
     expect(await sent(once)).toEqual([0]);
-    expect(heard.filter((event) => event.kind !== "cache" && event.kind !== "sent")).toEqual([{ kind: "call_facts", facts: { status: 429, asked: 7_000 } }]);
+    expect(heard.filter((event) => event.kind !== "cache")).toEqual([{ kind: "call_facts", facts: { status: 429, asked: 7_000 } }]);
   });
 
   test("a call stopped before its request went out tells its run it was no call; one whose request went out does not", async () => {
@@ -326,8 +326,7 @@ describe("a call that failed before any piece of its answer came", () => {
     heard.length = 0;
     const sent: SimpleStreamOptions & LayerOptions = { heard: (event) => heard.push(event) };
     expect((await made.clock.settle(call(agent, ASK, sent))).stopReason).toBe("stop");
-    // One whose request went out tells its run what it sent, which its connection's ratio hears.
-    expect([heard.filter((event) => event.kind !== "cache").map((event) => event.kind), made.sent.length]).toEqual([["sent"], 1]);
+    expect([heard.filter((event) => event.kind !== "cache"), made.sent.length]).toEqual([[], 1]);
     // As it went, its run was told what it asked of the provider's cache: the setting's short lifetime, Anthropic's own five minutes for marks that name none.
     expect(heard.find((event) => event.kind === "cache")).toMatchObject({ kind: "cache", asked: "short", lifetime: 300_000 });
   });
@@ -400,7 +399,7 @@ describe("a call its connection can't make", () => {
     const heard: LayerEvent[] = [];
     const options: SimpleStreamOptions & LayerOptions = { heard: (event) => heard.push(event) };
     expect((await call(agent, ASK, options)).errorMessage).toBeUndefined();
-    expect(heard.filter((event) => event.kind !== "cache" && event.kind !== "sent")).toEqual([{ kind: "connection_stand_in", named: named.id, used: "Claude" }]);
+    expect(heard.filter((event) => event.kind !== "cache")).toEqual([{ kind: "connection_stand_in", named: named.id, used: "Claude" }]);
     expect(r.sent.map((sent) => [new URL(sent.url).host, bodyOf(sent).model])).toEqual([["api.anthropic.com", "claude-sonnet-4-5"]]);
   });
 

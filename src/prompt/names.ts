@@ -168,7 +168,7 @@ async function entries(prompt: TurnPrompt, ids: readonly string[], reader: Agent
   return (await activatedEntries(prompt, ids, reader)).map((entry) => {
     if (reading?.kept?.(entry.id) !== false) return { type: "entry" as const, entry };
     const note = reading.note?.(entry.id);
-    return { type: "entry" as const, entry, letGo: { tokens: tokensOf(entry.text.length, reading.sizes(reader)), ...(note !== undefined ? { note } : {}) } };
+    return { type: "entry" as const, entry, letGo: { tokens: tokensOf(entry.text.length, reading.sizes(reader, "prompt")), ...(note !== undefined ? { note } : {}) } };
   });
 }
 

@@ -3,10 +3,14 @@
 // the process. Every count the harness makes from characters is made at it (the door, a request
 // against its model's window, the sizes in a window's list, the sizes a session is told at); a
 // connection that has reported no call yet is counted at the user's `tokens.charsPerToken`. A call
-// is heard with the characters of what it was sent, as the estimate counts them, and the tokens its
-// provider reported it came to, what it read from its cache and wrote to it included; one that sent
-// a picture is not heard, since the estimate counts a picture as nothing. `tokens.ratioCalls` says
-// how many of a connection's last calls the ratio is taken from.
+// is heard with the characters of the request its agent's runner made, as the estimate counts them,
+// and the tokens its provider reported it came to, what it read from its cache and wrote to it
+// included; one that sent a picture is not heard, since the estimate counts a picture as nothing.
+// The runner's own characters are what is heard, not the transcript the model layer sends: the ratio
+// calibrates the runner's estimate, so whatever the layer adds on the way (tools written as text, a
+// line for an empty answer) is counted in it, and the next request's estimate comes out at the
+// provider's count. `tokens.ratioCalls` says how many of a connection's last calls the ratio is
+// taken from.
 
 /** One call as it is heard: what it sent, in characters, and the tokens its provider said that came to. */
 interface Heard {

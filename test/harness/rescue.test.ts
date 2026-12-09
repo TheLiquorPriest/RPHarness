@@ -76,30 +76,62 @@ test("refused again: a refusal that names no count turns one answer at a time, o
   expect(s.trace.of("compacted")).toEqual([]);
 });
 
-test("a durable thread holds an answer laid whole under a large window; its window then smaller than that answer, the next message goes through with the answer as its line, with no refusal played", async () => {
-  const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [file_read]\n---\nFixture keeper: you answer the user about the harbor.\n";
+test("a durable thread holds an answer laid whole under a large window, its window keeping nothing of it; its window then smaller than that answer, the next message goes through with the answer as its line, which names the file the read was kept in, with no refusal played and nothing kept anew", async () => {
+  const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [file_read, window]\n---\nFixture keeper: you answer the user about the harbor.\n";
   const THREAD: RunScope = { user: USER, chat: CHAT, session: "talk-small" };
   const s = (open = await stage({
     durable: true,
     files: { ".agents/keeper.md": KEEPER, [`${PLACE}ledger.md`]: LEDGER },
-    answers: [call("file_read", { path: LEDGER_PATH, whole: true }, "r-1"), { pieces: [{ text: "Twelve shelves." }] }, { pieces: [{ text: "Rope and tar on every shelf." }] }],
+    answers: [call("file_read", { path: LEDGER_PATH, whole: true }, "r-1"), call("file_read", { path: LEDGER_PATH, start: 1, end: 2 }, "r-2"), call("window", { let_go: [{ name: "call:r-2" }] }, "w-1"), { pieces: [{ text: "Twelve shelves." }] }, { pieces: [{ text: "Rope and tar on every shelf." }] }],
   }));
   const first = new WatchedSink();
   await s.harness.talk!(THREAD, "keeper", "Fixture: read the ledger.", first);
   expect(answered(s.model.requests[1]!.messages, "r-1")).toBe(LEDGER);
+  // An answer that stands in the work as it came is the work's: the window, kept again for what it let go, keeps no entry of it.
+  const kept = await Array.fromAsync(new Bun.Glob("**/cache/window/*.json").scan({ cwd: s.dir, absolute: true }));
+  const texts = await Promise.all(kept.map((path) => Bun.file(path).text()));
+  expect(texts.some((text) => text.includes(`"call:r-2"`))).toBe(true);
+  for (const text of texts) expect(text).not.toContain(`"call:r-1"`);
 
   // Its room is now some 6,000 tokens: less than the ledger alone.
   await Bun.write(`${s.dir}/files/config.yml`, "compaction:\n  reserveTokens: 58000\n");
   const next = new WatchedSink();
   await s.harness.talk!(THREAD, "keeper", "Fixture: what is on the shelves?", next);
   expect(next.text).toBe("Rope and tar on every shelf.");
-  const again = s.model.requests[2]!;
+  const again = s.model.requests[4]!;
   const line = answered(again.messages, "r-1");
   expect(line).toStartWith(`[file_read answered ${Math.ceil(LEDGER.length / 3.2)} tokens (${LEDGER.length} characters)`);
-  // Turned at a later message, by a run of its own: the line names the read as it was saved whole when it was made, and keeps nothing new.
-  expect(keptAt(line)).toContain("/queries/");
+  // Turned at a later message, by a run of its own: the line names the read as the session keeps it, saved whole when it was made, and keeps nothing new.
+  expect(keptAt(line)).toMatch(/\/queries\/[^/]*r-1\.file_read\.md$/);
+  const whole = await s.host.files.read(THREAD, keptAt(line));
+  expect(whole.status === "read" ? whole.text : "").toBe(LEDGER);
+  expect(await Array.fromAsync(new Bun.Glob("**/*.rescued*").scan({ cwd: s.dir }))).toEqual([]);
   expect(all(again)).not.toContain("Fixture ledger shelf 3, line 7");
   expect(s.trace.of("compacted")).toEqual([]);
+});
+
+test("an answer cut to fit at one message, turned into its line at a later one: the line names the file its cut kept it whole in, with the whole's size, and keeps nothing new", async () => {
+  const HUGE = Array.from({ length: 20 }, (_, n) => shelf(n + 1)).join("\n\n").repeat(5);
+  const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [survey]\n---\nFixture keeper: you answer the user about the harbor.\n";
+  const THREAD: RunScope = { user: USER, chat: CHAT, session: "talk-cut" };
+  const s = (open = await stage({
+    durable: true,
+    config: "results:\n  clipChars: 30000\n",
+    files: { ".agents/keeper.md": KEEPER },
+    tools: { survey: { tier: "external", reading: true, description: "Fixture survey of the harbor.", run: async () => ({ content: [{ type: "text", text: HUGE }] }) } },
+    answers: [call("survey", { whole: true }, "x-1"), { pieces: [{ text: "Twelve shelves." }] }, { pieces: [{ text: "Rope and tar." }] }],
+  }));
+  await s.harness.talk!(THREAD, "keeper", "Fixture: survey the harbor.", new WatchedSink());
+  const cut = answered(s.model.requests[1]!.messages, "x-1");
+  expect(cut).toMatch(/\[30000 of \d+ characters shown; \d+ left out\. The whole answer is in (\S+)\.\]$/);
+  const path = /The whole answer is in (\S+)\.\]$/.exec(cut)?.[1];
+
+  await Bun.write(`${s.dir}/files/config.yml`, "results:\n  clipChars: 30000\ncompaction:\n  reserveTokens: 58000\n");
+  await s.harness.talk!(THREAD, "keeper", "Fixture: what is on the shelves?", new WatchedSink());
+  const line = answered(s.model.requests[2]!.messages, "x-1");
+  expect(line).toStartWith(`[survey answered ${Math.ceil(HUGE.length / 3.2)} tokens (${HUGE.length} characters)`);
+  expect(keptAt(line)).toBe(path!);
+  expect(await Array.fromAsync(new Bun.Glob("**/*.rescued*").scan({ cwd: s.dir }))).toEqual([]);
 });
 
 test("the rescue never writes over a whole: an answer cut to fit, then turned into its line, names the file that holds it whole and gives the whole's size, and that file still holds it whole", async () => {
@@ -161,6 +193,34 @@ test("after a restart the request holds the rescued answer's line byte for byte,
   const again = await s.restart(true);
   await again.talk!(THREAD, "keeper", "Fixture: and now?", new WatchedSink());
   expect(answered(s.model.requests[4]!.messages, "r-1")).toBe(line);
+});
+
+// Invented words in the shape of a provider's; no wait between tries and no plain try again of a refusal, so one refusal fails the job.
+const REFUSED: Answer = { pieces: [{ thinking: "Fixture thought." }], end: { error: "This request was blocked as it seems to violate the provider's Terms of Service. Fixture words.", stop: "refusal" } };
+
+test("a job gone on with after it failed holds the rescued answer's line byte for byte: on a seat, and on a session file that keeps the answer whole", async () => {
+  const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [file_read]\n---\nFixture keeper: you answer the user about the harbor.\n";
+  for (const durable of [true, false]) {
+    const s = (open = await stage({
+      durable,
+      config: "calls:\n  retryWaitSeconds: 0\n  refusalRetries: 0\n",
+      files: { ".agents/keeper.md": KEEPER, [`${PLACE}ledger.md`]: LEDGER },
+      answers: [call("file_read", { path: LEDGER_PATH, whole: true }, "r-1"), TOO_LONG(70_000), REFUSED, { pieces: [{ text: "Fixture: rope and tar." }] }],
+    }));
+    const ended = (state: string) => s.trace.seen(() => s.trace.of("job").some((record) => record.event.job.state === state));
+    const job = await s.harness.jobs.start(request("t1").scope, { agent: "keeper", brief: "Fixture brief: read the ledger." });
+    if ("refused" in job) throw new Error(`The job was refused: ${job.refused}`);
+    await ended("failed");
+    const line = answered(s.model.requests[2]!.messages, "r-1");
+    expect(line).toStartWith("[file_read answered ");
+
+    const resumed = await s.harness.jobs.resume(USER, job.id, {});
+    if ("refused" in resumed) throw new Error(`The job was not gone on with: ${resumed.refused}`);
+    await ended("done");
+    expect(answered(s.model.requests[3]!.messages, "r-1")).toBe(line);
+    await s.close();
+    open = undefined;
+  }
 });
 
 const READER_LEAD = (name: string, extra = "") => `---\nname: ${name}\ndescription: Fixture ${name}.\nmodel: default\ntools: [file_read]\n${extra}---\nFixture ${name}: you read the harbor's ledger.\n`;

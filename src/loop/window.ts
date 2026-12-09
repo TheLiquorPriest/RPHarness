@@ -51,7 +51,7 @@ import type { SharedWindows, WindowAnswer, WindowChange, WindowLife } from "../w
 import { laidOut, roleIn, whoOf } from "../windows/kept";
 import { madeAs, madeOf } from "./runner";
 import type { RunTrace } from "./trace";
-import type { Described, PartSize, PendingRequest, RequestPoint, RequestSpan, WholeAnswer } from "./types";
+import type { Described, PartSize, PendingRequest, RequestPoint, RequestSpan } from "./types";
 
 /** What a thing of a window is. */
 export type ThingKind = "prompt" | "lore" | "briefing" | "given" | "carry" | "call" | "work" | "window";
@@ -108,6 +108,8 @@ export interface KeptWindow {
   opened?: { name: string; seen: number }[];
   /** For each item whose copies add (`PlacedThing.adds`), by its name: the number the next copy to stop being the newest takes (`earlier:<n>:<name>`). Absent: none has. */
   earlier?: Record<string, number>;
+  /** The characters to a token what its builder placed was first laid at (its brief's things, at hand or past the door): laid again, an unchanged thing is laid at it, the same bytes. Absent in what a build before kept: the ratio as it stands. */
+  laidAt?: number;
 }
 
 export interface KeptThing {
@@ -138,8 +140,8 @@ export interface KeptThing {
   textHash?: string;
   /** Its copies add (`PlacedThing.adds`). */
   adds?: true;
-  /** A call's answer as its gate laid it: where its whole stands and its size (`Thing.whole`), which a rescue's line names. */
-  whole?: WholeAnswer;
+  /** The door's line it stands as, let go by the rescue (`Thing.door`): after a restart its place is laid that line again, whether the work comes back holding the line or the answer whole. */
+  door?: string;
 }
 
 export interface WindowDeps {
@@ -147,6 +149,8 @@ export interface WindowDeps {
   trace: RunTrace;
   /** The characters to a token every size the window gives is counted at: its agent's connection's ratio (`model/ratio.ts`), else `tokens.charsPerToken`. */
   ratio(): number;
+  /** The characters to a token what its builder placed is laid at where nothing was kept of it before (`KeptWindow.laidAt`): what its maker laid the things it handed at. None: the ratio as it stands. */
+  laidAt?: number;
   /** `limits.cachedWeight` and `limits.cacheWriteWeight`, as they stand. */
   weights(): { cached: number; write: number };
   words(): Promise<WindowWords>;
@@ -158,14 +162,13 @@ export interface WindowDeps {
   shared?: Pick<SharedWindows, "read" | "since">;
   /**
    * The rescue (release 3.2.2's means, section 2.3): the line a call's answer is turned into when a
-   * request would not fit its model, or was refused as too long (the door's, naming where its whole
-   * stands, `whole`, as `whole` told it when the answer came), and what the agent is told of the
-   * answers so turned. None: a request that would not fit is left to the run's own point.
+   * request would not fit its model, or was refused as too long (the door's, naming the file its
+   * whole stands in), with that file; and what the agent is told of the answers so turned, each by
+   * its name and its file. None: a request that would not fit is left to the run's own point.
    */
   rescue?: {
-    line(call: { callId: string; tool: string; args: JsonValue }, text: string, scale: number, whole: WholeAnswer | undefined): Promise<string | undefined>;
-    told(names: readonly string[]): string | undefined;
-    whole(callId: string): WholeAnswer | undefined;
+    line(call: { callId: string; tool: string; args: JsonValue }, text: string, scale: number): Promise<{ text: string; path: string } | undefined>;
+    told(items: readonly { name: string; path: string }[]): Promise<string | undefined>;
   };
 }
 
@@ -289,8 +292,6 @@ interface Thing {
   atHand?: { changed?: true };
   /** The door's line that stands for it while it is let go, in place of the window's own: one given at hand past the door (`PlacedThing.line`), or a call's answer the rescue turned into its line. */
   door?: string;
-  /** A call's answer as its gate laid it: where its whole stands and its size, which its rescue's line names (`ToolGate.whole`). */
-  whole?: WholeAnswer;
   /** An item handed to a standing session's stretch, by the hash of its text (`PlacedThing.hash`). */
   hash?: string;
   /** Its text was kept and could not be read back (`KeptThing.unreadable`): its `text` is what stands for it, and it is not brought back. */
@@ -535,16 +536,18 @@ export class Window {
   #replacing: Thing[] = [];
   /** Whether it was made from what was kept and has not kept itself since: its first request keeps it, so a later stretch goes on from it whatever this one changes. */
   #unkept = false;
+  /** The characters to a token what its builder placed is laid at (`KeptWindow.laidAt`). */
+  readonly #laidAt: number;
   /** The words its lines are made of, once read: what says where a thing's line stands in a message, for what is kept. */
   #words: WindowWords | undefined;
 
   constructor(deps: WindowDeps, homes: readonly PlacedHome[], things: readonly PlacedThing[], kept?: KeptWindow) {
     this.#d = deps;
+    this.#laidAt = kept?.laidAt ?? deps.laidAt ?? deps.ratio();
     this.#placeAll(homes, things, 0, false);
-    if (kept !== undefined) {
-      this.#unkept = true;
-      this.#restore(kept);
-    }
+    // Its first request keeps it: a later stretch goes on from it whatever this one changes, and a later run that makes it again lays what it placed at the same ratio.
+    this.#unkept = true;
+    if (kept !== undefined) this.#restore(kept);
   }
 
   /**
@@ -619,7 +622,7 @@ export class Window {
         .flatMap((place) => place.ranges.map(([start, end]) => textOf(place.home.placed).slice(start, end)))
         .join("\n\n");
       // One given at hand is let go from the first, its line the at-hand line, or the door's where it came past the door.
-      const thing: Thing = { name: declared.name, kind: declared.kind, what: declared.what ?? {}, since, text, tokens: tokensOf(text, this.#d.ratio()), state: declared.atHand !== undefined ? "let_go" : "carried", places, ...(declared.piece !== undefined ? { piece: declared.piece } : {}), ...(declared.atHand !== undefined ? { atHand: declared.atHand } : {}), ...(declared.atHand !== undefined && declared.line !== undefined ? { door: declared.line } : {}), ...(declared.hash !== undefined ? { hash: declared.hash } : {}), ...(declared.adds === true ? { adds: true as const } : {}) };
+      const thing: Thing = { name: declared.name, kind: declared.kind, what: declared.what ?? {}, since, text, tokens: tokensOf(text, later ? this.#d.ratio() : this.#laidAt), state: declared.atHand !== undefined ? "let_go" : "carried", places, ...(declared.piece !== undefined ? { piece: declared.piece } : {}), ...(declared.atHand !== undefined ? { atHand: declared.atHand } : {}), ...(declared.atHand !== undefined && declared.line !== undefined ? { door: declared.line } : {}), ...(declared.hash !== undefined ? { hash: declared.hash } : {}), ...(declared.adds === true ? { adds: true as const } : {}) };
       this.#things.set(thing.name, thing);
       for (const place of places) place.home.things.push(thing);
     }
@@ -802,15 +805,16 @@ export class Window {
     const answers = [...this.#things.values()].filter((thing) => thing.call !== undefined && thing.state === "carried" && !within.has(thing) && resultAt(scene.work, thing.call.id) >= 0).sort((a, b) => b.tokens - a.tokens || b.since - a.since);
     const words = await this.#d.words();
     const items: WindowItem[] = [];
+    const files: { name: string; path: string }[] = [];
     let spared = 0;
     for (const thing of answers) {
       // Refused, at least one goes; with no window known, one at each refusal.
       if (room === undefined ? items.length > 0 : Math.ceil(tokens * scale) <= room && !(refused && items.length === 0)) break;
       const call = thing.call!;
-      const line = await rescue.line({ callId: call.id, tool: call.tool, args: argumentsOf(scene.work, call.id) }, thing.text, scale, thing.whole);
-      // An answer within its door has no line of its own, and one whose line spares nothing stays as it is.
-      if (line === undefined || tokensOf(line, ratio) >= thing.tokens) continue;
-      thing.door = line;
+      const line = await rescue.line({ callId: call.id, tool: call.tool, args: argumentsOf(scene.work, call.id) }, thing.text, scale);
+      // An answer no line would be true of stays as it is, and so does one whose line spares nothing.
+      if (line === undefined || tokensOf(line.text, ratio) >= thing.tokens) continue;
+      thing.door = line.text;
       const put = this.#put({ op: "let_go", name: thing.name, quiet: true }, scene, words, request.call - 1)[0];
       if (put === undefined) {
         delete thing.door;
@@ -819,9 +823,10 @@ export class Window {
       tokens -= put.spared;
       spared += put.spared;
       items.push({ id: thing.name, tokens: thing.tokens });
+      files.push({ name: thing.name, path: line.path });
     }
     if (items.length === 0) return undefined;
-    const told = rescue.told(items.map((item) => item.id));
+    const told = await rescue.told(files);
     if (told !== undefined && told.trim() !== "") {
       scene.work.push(madeAs({ role: "user", content: told, timestamp: this.#d.trace.clock.now() } as AgentMessage, "reminder"));
       tokens += tokensOf(told, ratio);
@@ -897,14 +902,11 @@ export class Window {
       // The work holds the line it stood as when it was let go: let go there, whole again from what was kept.
       if (saved !== undefined && (saved.unreadable === true || (kept !== undefined && kept !== text))) {
         const result = kept === undefined ? message : ({ ...message, content: [{ type: "text", text: kept }] } as AgentMessage);
-        this.#things.set(name, { name, kind: "call", what: saved.what, since: saved.since, text: kept ?? text, tokens: saved.tokens, state: "let_go", ...(saved.note !== undefined ? { note: saved.note } : {}), ...(saved.whole !== undefined ? { whole: saved.whole } : {}), ...unreadableOf(saved), call: { id: message.toolCallId, tool: message.toolName, result, line: message } });
+        this.#things.set(name, { name, kind: "call", what: saved.what, since: saved.since, text: kept ?? text, tokens: saved.tokens, state: "let_go", ...(saved.note !== undefined ? { note: saved.note } : {}), ...(saved.door !== undefined ? { door: saved.door } : {}), ...unreadableOf(saved), call: { id: message.toolCallId, tool: message.toolName, result, line: message } });
         continue;
       }
-      // As its gate laid it: where its whole stands, which a rescue's line names; kept from before a restart where its gate is gone.
-      const whole = saved?.whole ?? this.#d.rescue?.whole(message.toolCallId);
-      this.#things.set(name, { name, kind: "call", what: { tool: message.toolName }, since: request.call - 1, text, tokens: tokensOf(text, this.#d.ratio()), state: "carried", ...(whole !== undefined ? { whole } : {}), call: { id: message.toolCallId, tool: message.toolName, result: message } });
-      // Where its whole stands is kept at this request, so a later run's rescue names that file.
-      if (whole?.path !== undefined && saved === undefined) this.#unkept = true;
+      // One let go by the rescue that the work holds whole again (a session's file keeps each answer as it was first read): the let-go asked again lays its door's line.
+      this.#things.set(name, { name, kind: "call", what: { tool: message.toolName }, since: request.call - 1, text, tokens: tokensOf(text, this.#d.ratio()), state: "carried", ...(saved?.door !== undefined ? { door: saved.door } : {}), call: { id: message.toolCallId, tool: message.toolName, result: message } });
     }
   }
 
@@ -1903,11 +1905,7 @@ export class Window {
       // A thing brought back after the work, by where its message stands, so a later window finds that message rather than laying another.
       const back = home?.made === "back" && thing.state !== "gone" ? home : undefined;
       const at = handed !== undefined ? this.#sentAt(thing, handed) : line !== undefined ? { message: hashOf(textOf(line)), start: 0, end: textOf(line).length, hash: hashOf(textOf(line)) } : back !== undefined ? this.#sentAt(thing, back) : undefined;
-      if (thing.state === "carried" && at === undefined && (home?.made === undefined || home.made === "open")) {
-        // A call's answer that stands in the work as it came keeps only where its whole stands, so a rescue after a restart names that whole; its text is the work's.
-        if (thing.call !== undefined && thing.whole !== undefined) things.push({ name: thing.name, kind: thing.kind, what: thing.what, tokens: thing.tokens, since: thing.since, state: thing.state, whole: thing.whole });
-        continue;
-      }
+      if (thing.state === "carried" && at === undefined && (home?.made === undefined || home.made === "open")) continue;
       things.push({
         name: thing.name,
         kind: thing.kind,
@@ -1925,11 +1923,11 @@ export class Window {
         ...(handed !== undefined && thing.atHand !== undefined ? { atHand: thing.atHand } : {}),
         ...(handed !== undefined && thing.piece !== undefined ? { piece: thing.piece } : {}),
         ...(thing.adds === true ? { adds: true as const } : {}),
-        // Where its whole stands: a rescue after a restart names the same whole. Its door's line is the work's own, which holds it as it was laid.
-        ...(thing.whole !== undefined ? { whole: thing.whole } : {}),
+        // The door's line the rescue let it go as: laid again after a restart, whatever the work comes back holding.
+        ...(thing.door !== undefined && thing.state === "let_go" && thing.call !== undefined ? { door: thing.door } : {}),
       });
     }
-    return { things, ...(this.#handedAfter !== undefined ? { handoff: this.#handedAfter } : {}), ...(this.#opened.size > 0 ? { opened: [...this.#opened].map(([name, open]) => ({ name, seen: open.seen })) } : {}), ...(this.#earlierNext.size > 0 ? { earlier: Object.fromEntries(this.#earlierNext) } : {}) };
+    return { things, laidAt: this.#laidAt, ...(this.#handedAfter !== undefined ? { handoff: this.#handedAfter } : {}), ...(this.#opened.size > 0 ? { opened: [...this.#opened].map(([name, open]) => ({ name, seen: open.seen })) } : {}), ...(this.#earlierNext.size > 0 ? { earlier: Object.fromEntries(this.#earlierNext) } : {}) };
   }
 
   /**
@@ -1960,8 +1958,6 @@ export class Window {
       }
       if (saved.back !== undefined) this.#queued.push({ op: "bring_back", name: saved.name, quiet: true, ...(saved.back.after !== undefined ? { after: saved.back.after } : {}) });
       if (saved.state === "let_go" && (saved.kind === "call" || saved.kind === "work") && (saved.text !== undefined || saved.unreadable === true)) this.#restored.set(saved.name, saved);
-      // A call's answer the work holds as it came: where its whole stands, found with it at the first request.
-      if (saved.state === "carried" && saved.kind === "call" && saved.whole !== undefined) this.#restored.set(saved.name, saved);
       if (saved.state === "let_go") this.#queued.push({ op: "let_go", name: saved.name, ...(saved.note !== undefined ? { note: saved.note } : {}), quiet: true });
     }
   }

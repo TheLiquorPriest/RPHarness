@@ -274,7 +274,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
     plays.push(working);
     const gateFor = (agent: AgentRef, parent: ParentCall | undefined, tools: readonly HeldTool[]): TurnGate => {
       const held = new Map(tools.map((tool) => [tool.name, tool]));
-      return new TurnGate({ scope, agent, ...(parent !== undefined ? { parent } : {}), trace: run, clock, files: env.files, log: env.log, ...(env.approvals !== undefined ? { approvals: env.approvals } : {}), places, rules, words, tools: held, clipChars: 12_000, ratio: () => settings.tokens.charsPerToken, reaches: (name) => held.has(name), takes: (name, argument) => (held.get(name)?.added ?? []).includes(argument) });
+      return new TurnGate({ scope, agent, ...(parent !== undefined ? { parent } : {}), trace: run, clock, files: env.files, log: env.log, ...(env.approvals !== undefined ? { approvals: env.approvals } : {}), places, rules, words, tools: held, clipChars: 12_000, ratio: () => settings.tokens.charsPerToken, reaches: (name) => held.has(name), takes: async (name, argument) => (held.get(name)?.added ?? []).includes(argument), reader: false });
     };
     let registry: Registry | undefined;
     // The lead's runner, made after the team: a fork of the lead starts from it.

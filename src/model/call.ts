@@ -72,7 +72,7 @@ import type { Refusals } from "./refusals";
 import type { AgentChoice, CacheSetting, LayerEvent, LayerOptions, ModelEffort, UserChoice } from "./source";
 import type { Hold, Throttle, Throttles } from "./throttle";
 import { askedWait, type FailureFacts, failureOf, retried, retriesOf, retryTermsOf, retryWait } from "./failure";
-import { promptChars, promptTokens } from "./tokens";
+import { promptTokens } from "./tokens";
 import type { ModelTexts } from "./texts";
 import { asText, refusesTools, withWrittenCalls } from "./tools-text";
 import { levelBelow, refusesEffort } from "./effort";
@@ -772,9 +772,6 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     /** One go at the call: `out` ended, or the failure of a go that received nothing, which may be made again. */
     const attempt = async (): Promise<AssistantMessage | undefined> => {
       watching.sent();
-      // What the provider is sent, in characters, as the estimate counts them: the transcript as the layer changed it, which the run's ratio is taken from.
-      const going = promptChars(messages);
-      ask.heard?.({ kind: "sent", chars: going.chars, pictures: going.pictures });
       const events = deps.pi.streamSimple(sentTo, { messages }, options);
       const iterator = events[Symbol.asyncIterator]();
       /** The answer as far as it came. */

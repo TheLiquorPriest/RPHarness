@@ -249,7 +249,8 @@ export async function play(b: Bench, options: { answers: Answer[]; fixed: string
     clipChars: DEFAULT_SETTINGS.clipChars,
     ratio: () => DEFAULT_SETTINGS.tokens.charsPerToken,
     reaches: (name) => own.some((tool) => tool.name === name) || hosted.some((tool) => tool.name === name),
-    takes: () => false,
+    takes: async () => false,
+    reader: false,
   });
   const held = registry.hold(options.fixed).tools;
   const { runner, scripted } = rigAgent(AUTHOR, options.answers, { tools: held, gate: carrierGate(gate), clock, recorder, trace });

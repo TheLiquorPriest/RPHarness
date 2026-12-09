@@ -440,6 +440,8 @@ export class SessionLog {
   /** For a standing session: the stretch each entry of a stretch's work belongs to, and each stretch's last entry. */
   readonly #stretchOf = new Map<string, string>();
   readonly #stretchTips = new Map<string, string>();
+  /** What came back to each call, by its id, the newest where an id was answered twice. */
+  readonly #results = new Map<string, ResultEntry>();
 
   constructor(entries: readonly SessionEntry[] = []) {
     for (const entry of entries) this.add(entry);
@@ -451,6 +453,7 @@ export class SessionLog {
     this.entries.push(entry);
     this.#byId.set(entry.id, entry);
     this.#work(entry);
+    if (entry.type === "result") this.#results.set(entry.callId, entry);
     const stretch = entry.type === "stretch" ? entry.stretch : entry.parent === null ? undefined : this.#stretchOf.get(entry.parent);
     if (stretch !== undefined) {
       this.#stretchOf.set(entry.id, stretch);
@@ -523,6 +526,11 @@ export class SessionLog {
         return;
       }
     }
+  }
+
+  /** What came back to a call, by its id, as the file keeps it: its text as the model first read it, and the file that holds it whole where one does (`ResultEntry.file`). */
+  result(callId: string): ResultEntry | undefined {
+    return this.#results.get(callId);
   }
 
   get(id: string): SessionEntry | undefined {

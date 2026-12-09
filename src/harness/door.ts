@@ -14,7 +14,10 @@
 import type { AgentRef, JsonObject, JsonValue } from "../contract";
 import type { LoopTool, ToolGate } from "../loop/types";
 import type { WindowDeps } from "../loop/window";
+import type { Guidance } from "../files/api";
 import type { Words } from "../tools/kit";
+import type { PullSizes } from "../tools/pull";
+import type { Settings } from "./settings";
 
 /** One line of a thing's outline: the line of the text it stands at, where it has one; what it says; and what it counts, where it counts something. */
 export interface OutlineItem {
@@ -111,32 +114,60 @@ export function pastDoor(chars: number, tokens: number, ratio: number): boolean 
   return Math.ceil(chars / ratio) > tokens;
 }
 
-/** The rescue a window of an agent's is opened with (`WindowDeps.rescue`): the door's line its gate makes for an answer of the agent's, naming where its whole stands, what its gate says of the answers so turned, and where its gate laid each answer's whole. */
-export function rescueOf(gate: ToolGate, agent: AgentRef): NonNullable<WindowDeps["rescue"]> {
-  return { line: async (call, text, scale, whole) => gate.door?.({ agent, ...call }, text, scale, whole), told: (names) => gate.rescued?.(names), whole: (callId) => gate.whole?.(callId) };
+/** A tool's door in tokens: its own where one is set or shipped (`results.door.<tool>`; none: laid whole), else the door for every tool (`results.doorTokens`); undefined: its answers are laid whole. */
+export function doorOf(settings: Pick<Settings, "doorTokens" | "doors">, tool: string): number | undefined {
+  const set = Object.hasOwn(settings.doors, tool) ? settings.doors[tool] : undefined;
+  if (set === undefined || !Object.hasOwn(set, "tokens")) return settings.doorTokens ?? undefined;
+  return set.tokens ?? undefined;
 }
 
-/** What an agent's gate goes by of that agent (`GateDeps`): the ratio it is counted at, the tools it holds or reaches, and the arguments its own schema of each takes. */
+/** The sizes a reading tool tells an agent at (`SizesOf`): a part held to `tools.partTokens` and to its tool's door, at `ratio`. */
+export function pullSizes(settings: Pick<Settings, "partTokens" | "doorTokens" | "doors">, tool: string, ratio: number): PullSizes {
+  return { partTokens: Math.min(settings.partTokens, doorOf(settings, tool) ?? Number.POSITIVE_INFINITY), charsPerToken: ratio };
+}
+
+/** The rescue a window of an agent's is opened with (`WindowDeps.rescue`): the door's line its gate makes for an answer of the agent's, with the file it names, and what its gate says of the answers so turned. */
+export function rescueOf(gate: ToolGate, agent: AgentRef): NonNullable<WindowDeps["rescue"]> {
+  return { line: async (call, text, scale) => gate.door?.({ agent, ...call }, text, scale), told: async (items) => gate.rescued?.(items) };
+}
+
+/** What an agent's gate goes by of that agent (`GateDeps`): the ratio it is counted at, the tools it holds or reaches, and whether its own schema of a tool has an argument. */
 export interface GateOwn {
   ratio(): number;
   reaches(tool: string): boolean;
-  takes(tool: string, argument: string): boolean;
+  takes(tool: string, argument: string): Promise<boolean>;
+}
+
+/** Whether a schema names an argument among its properties. */
+function hasArgument(tool: Pick<LoopTool, "parameters">, argument: string): boolean {
+  const properties = tool.parameters["properties"];
+  return typeof properties === "object" && properties !== null && !Array.isArray(properties) && Object.hasOwn(properties, argument);
 }
 
 /**
- * An agent's own, as its gate goes by it: `ratio`; its tools as its definition words them (`tools`,
- * each arguments its tool file leaves out gone from its schema); and each it reaches through
- * `tool_use` (`reachable`), as the run holds it (`find`).
+ * An agent's own, as its gate goes by it: `ratio`; its tools as they were declared to it (`tools`:
+ * as its definition words them, each argument its tool file leaves out gone from its schema; a
+ * session opened before, as it opened); and each it reaches through `tool_use` (`reachable`), as the
+ * run holds it (`find`) less the arguments its own file of that tool leaves out (`leaves`), as
+ * `tool_search` hands it. Whether it takes an argument is whether that schema has it.
  */
-export function ownOf(ratio: () => number, tools: readonly LoopTool[], reachable: (tool: string) => boolean, find: (tool: string) => LoopTool | undefined): GateOwn {
-  const of = (tool: string): LoopTool | undefined => tools.find((one) => one.name === tool) ?? (reachable(tool) ? find(tool) : undefined);
+export function ownOf(ratio: () => number, tools: readonly LoopTool[], reachable: (tool: string) => boolean, find: (tool: string) => LoopTool | undefined, leaves: (tool: string) => Promise<readonly string[]>): GateOwn {
+  const declared = (tool: string): LoopTool | undefined => tools.find((one) => one.name === tool);
   return {
     ratio,
-    reaches: (tool) => of(tool) !== undefined,
-    takes: (tool, argument) => {
-      const held = of(tool);
-      return held !== undefined && (held.added ?? []).includes(argument) && !(held.leftOut ?? []).includes(argument);
+    reaches: (tool) => declared(tool) !== undefined || reachable(tool),
+    takes: async (tool, argument) => {
+      const held = declared(tool);
+      if (held !== undefined) return hasArgument(held, argument);
+      const found = reachable(tool) ? find(tool) : undefined;
+      return found !== undefined && hasArgument(found, argument) && !(await leaves(tool)).includes(argument);
     },
   };
+}
+
+/** The arguments an agent's own file of a tool leaves out of what it is handed (`leaves_out:`), as `guidance` reads as that agent's definition. */
+export async function leavesOf(guidance: Pick<Guidance, "tool">, tool: string): Promise<readonly string[]> {
+  const file = await guidance.tool(tool);
+  return file?.format === "template" ? (file.leavesOut?.names ?? []) : [];
 }
 

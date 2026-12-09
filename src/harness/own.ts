@@ -11,6 +11,7 @@ import { BASE_TOOLS, baseTools } from "../tools/base";
 import type { BaseToolsDeps } from "../tools/base/deps";
 import { SEARCH_TOOLS, searchTools, type ToolReach } from "../tools/search";
 import type { PullSizes } from "../tools/pull";
+import { pullSizes } from "./door";
 import type { GuidesGiven } from "../tools/search/tools";
 import { WINDOW, windowTool, type WindowToolDeps } from "../tools/window";
 import { WINDOW_WRITE, windowWriteTool } from "../tools/window-write";
@@ -98,7 +99,7 @@ export interface OwnToolsDeps {
 export function ownTools(d: OwnToolsDeps): OwnTool[] {
   const { env, guidance, texts, settings } = d;
   // How much a part of a text holds, and the ratio the reading tools tell a size at: the calling agent's own.
-  const sizes = (agent: AgentRef): PullSizes => ({ partTokens: settings.partTokens, charsPerToken: d.ratioOf?.(agent) ?? settings.tokens.charsPerToken });
+  const sizes = (agent: AgentRef, tool: string): PullSizes => pullSizes(settings, tool, d.ratioOf?.(agent) ?? settings.tokens.charsPerToken);
   // How the prompt tools read a name: the lore as the lead keeps it, each size at the reader's ratio.
   const reading = { sizes, ...(d.loreKept !== undefined ? { kept: d.loreKept } : {}) };
   const fileDeps: FileToolsDeps = { files: env.files, words: d.words, texts, most: settings.perCall, sizes, written: d.written };

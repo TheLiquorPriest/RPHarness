@@ -2,6 +2,7 @@
 // writer, so records are numbered from 1 with no gap across all of them, and each carries the agent
 // and the run it belongs to.
 import type { AgentRef, RunScope, TraceEvent, TracePort, TraceRecord } from "../contract";
+import { type ConnectionRatios, ratioOn } from "../model/ratio";
 import type { LoopClock, RunHold } from "./types";
 
 /** The agent, run and tool call that started or continued a sub-agent's work. */
@@ -9,6 +10,12 @@ export type ParentCall = NonNullable<TraceRecord["parent"]>;
 
 /** A record of an agent's work: every record a run's writer makes names its agent. */
 export type AgentRecord = TraceRecord & { agent: AgentRef };
+
+/** How an agent of a run is counted, as its runner keeps it: its terms, and the connection its calls go on now, by its name. It holds nothing of the runner, so keeping it keeps no agent's work alive. */
+export interface Counting {
+  terms: { charsPerToken: number; ratios?: ConnectionRatios };
+  connection: string;
+}
 
 export class RunTrace {
   readonly port: TracePort;
@@ -21,8 +28,8 @@ export class RunTrace {
   readonly #thinkers: ((agent: AgentRef, call: number, thinking: string) => void)[] = [];
   readonly #writers: ((agent: AgentRef, call: number, text: string) => void)[] = [];
   #seq = 0;
-  /** Each agent of the run's ratio, by its handle, as its runner counts it (`AgentRunner`). */
-  readonly #ratios = new Map<string, () => number>();
+  /** How each agent of the run is counted, by its handle, as its runner keeps it (`AgentRunner`). */
+  readonly #counts = new Map<string, Counting>();
 
   constructor(port: TracePort, scope: RunScope, run: string, clock: LoopClock, hold?: RunHold) {
     this.port = port;
@@ -32,14 +39,15 @@ export class RunTrace {
     this.hold = hold;
   }
 
-  /** An agent of the run is counted at `ratio`: the characters to a token of its connection's reports, else the user's setting (its runner's own count). */
-  counts(agent: string, ratio: () => number): void {
-    this.#ratios.set(agent, ratio);
+  /** An agent of the run is counted as `counting` says, which its runner keeps up to date. */
+  counts(agent: string, counting: Counting): void {
+    this.#counts.set(agent, counting);
   }
 
-  /** The characters to a token an agent of the run is counted at, so that what its tools tell it is told at its own; undefined for a handle no runner of the run counts. */
+  /** The characters to a token an agent of the run is counted at, as its runner counts it now (the connection it goes on, its reports' ratio), so that what its tools, its gate and its window tell it is told at its own; undefined for a handle no runner of the run counts. */
   ratioOf(agent: string): number | undefined {
-    return this.#ratios.get(agent)?.();
+    const counting = this.#counts.get(agent);
+    return counting === undefined ? undefined : ratioOn(counting.terms, counting.connection);
   }
 
   /** Also gives every record to `watcher`, after the port: the progress clock follows what agents do. */

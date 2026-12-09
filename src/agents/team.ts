@@ -46,7 +46,7 @@ import { PlaceLine } from "../loop/line";
 import { type CompactFacts, Compactor, saveBeforeCompaction } from "../sessions/compact";
 import { messageText, promptTokens, tokensOf } from "../model/tokens";
 import { ratioOn } from "../model/ratio";
-import { type GateOwn, ownOf, rescueOf } from "../harness/door";
+import { type GateOwn, leavesOf, ownOf, rescueOf } from "../harness/door";
 import type { AgentModel, ModelSource, UserChoice } from "../model/source";
 import { answer, type Held, type HeldTool, type Words } from "../tools";
 import { worded } from "../tools/registry";
@@ -505,11 +505,11 @@ function handedText(block: GivenBlock, stretch: { hash: string; changed: boolean
  * hand, where it holds a window (`holds`), so that it comes back whole by its name; else in its
  * place. One given at hand is a line already; one within the door goes whole.
  */
-async function doored(gate: ToolGate, items: readonly HandedText[], holds: boolean): Promise<HandedText[]> {
+async function doored(gate: ToolGate, items: readonly HandedText[], holds: boolean, laidAt?: number): Promise<HandedText[]> {
   return Promise.all(
     items.map(async (item) => {
       if (item.atHand !== undefined) return item;
-      const line = await gate.attached?.(item.thing ?? `given:${marksOff(item.name)}`, item.text, holds);
+      const line = await gate.attached?.(item.thing ?? `given:${marksOff(item.name)}`, item.text, holds, laidAt);
       if (line === undefined) return item;
       return holds ? { ...item, atHand: {}, line } : { ...item, text: line };
     }),
@@ -1061,10 +1061,11 @@ export class Team implements TeamWork {
     if (held.missing.length > 0) d.unregistered(definition.name, held.missing);
     // Every count of its own is made at the ratio its connection's own reports show (`model/ratio.ts`), else the user's `tokens.charsPerToken`.
     const terms = d.terms(definition.name);
-    const ratio = (): number => ratioOn(terms, connection.label);
+    // Once its runner counts it, at the connection its calls go on now (`RunTrace.ratioOf`).
+    const ratio = (): number => d.trace.ratioOf(ref.id) ?? ratioOn(terms, connection.label);
     // A tool it does not hold, but reaches through `tool_use`, is answered so when it calls it by name; the door's lines name only a tool it holds or reaches.
     const reachable = reachableName(tools, definition.outOfReach, (name) => d.hold([name]).tools[0]);
-    const gate = d.gate(ref, origin.parent, tools, ownOf(ratio, tools, reachable, (name) => d.hold([name]).tools[0]));
+    const gate = d.gate(ref, origin.parent, tools, ownOf(ratio, tools, reachable, (name) => d.hold([name]).tools[0], (name) => leavesOf(d.guidance.as(definition.name), name)));
     // Its opening block, made as every agent's is (§5.2), by the one builder, naming its own folder where its host gives it one.
     const ownFolder = await ownFolderOf(d.env.files, d.trace.scope, ref, tools);
     // What its definition's `opening:` names, found for it now, as its `given:` is, and laid in its opening block: every agent's, whether it stands or not (a stretch's at each stretch). A fork holds them already, in the block its caller's window holds.
@@ -1093,12 +1094,14 @@ export class Team implements TeamWork {
     const fresh = holding === undefined ? undefined : hashed.filter(({ block, thing, hash }) => holding[thing] !== hash && stand?.held?.[block.name] !== hash);
     const handedTexts = (fresh ?? hashed).map(({ block, thing, hash }): HandedText => handedText(block, holding === undefined ? undefined : { hash, changed: holding[thing] !== undefined }));
     // A thing given whole past the door (release 3.2.2's means, section 2.1) is laid as its line and its outline (`doored`).
-    const blocks = await doored(gate, handedTexts, holds);
+    // Laid at the ratio its window laid them at before, where it goes on in a session that kept one: an unchanged thing is the same bytes, and the provider's cache holds.
+    const laidAt = (stand !== undefined ? stand.window.kept?.laidAt : origin.session !== undefined ? await d.windows?.laidAt({ session: origin.session, again: true }) : undefined) ?? ratio();
+    const blocks = await doored(gate, handedTexts, holds, laidAt);
     // After them, the texts a tool hands a reader (series 1.2's plan, its section 7.4): one past the door is laid as its line, its outline and its size, its whole where the reader reads its parts (release 3.2.2's means, section 2.1).
-    const sources = await Promise.all((call.sources ?? []).map(async ({ name, text }) => ({ name, text: (await gate.attached?.(name, text, false)) ?? text })));
+    const sources = await Promise.all((call.sources ?? []).map(async ({ name, text }) => ({ name, text: (await gate.attached?.(name, text, false, laidAt)) ?? text })));
     const attachments: HandedText[] = [...blocks, ...sources];
     // Each as it is laid, which is what it is measured by: one given at hand, its line.
-    const laidText = await this.#laidTexts(blocks, ratio());
+    const laidText = await this.#laidTexts(blocks, laidAt);
     const asLaid = attachments.map((item) => ({ name: item.name, text: laidText.get(item.name) ?? item.text }));
     // What its requests' parts find in them by name: what it is handed now, and what it is given again as it is continued.
     const found: NamedText[] = [...attachments];
@@ -1124,7 +1127,7 @@ export class Team implements TeamWork {
     const placedBrief = inBrief ? briefPlaced(briefMessage, found) : { homes: [], things: [] };
     // Its window counts at its connection's ratio; where a request would not fit its model, or its provider refused it as too long, its largest answers are turned into their door's lines first (release 3.2.2's means, section 2.3).
     const rescue = rescueOf(gate, ref);
-    const agentWindow = stand !== undefined && d.stretchWindows !== undefined ? await d.stretchWindows.open(ref, { session, placed: placedBrief, ratio, rescue, ...(stand.window.kept !== undefined ? { kept: stand.window.kept } : {}), keep: stand.window.keep }) : await d.windows?.open(ref, { session, placed: placedBrief, ratio, rescue, again: origin.session !== undefined });
+    const agentWindow = stand !== undefined && d.stretchWindows !== undefined ? await d.stretchWindows.open(ref, { session, placed: placedBrief, ratio, rescue, ...(stand.window.kept !== undefined ? { kept: stand.window.kept } : {}), keep: stand.window.keep }) : await d.windows?.open(ref, { session, placed: placedBrief, ratio, laidAt, rescue, again: origin.session !== undefined });
     // Its brief as it is laid: each item given at hand a line in it.
     const briefLaid = inBrief && agentWindow !== undefined ? await agentWindow.lay(briefMessage) : briefMessage;
     // A writer's stretch: the prompt as sent first, converted for the model it runs on, then its opening block, as a writer is laid them (§10.2); the prefilled start after its work; none of it kept in its work.
@@ -1344,9 +1347,9 @@ export class Team implements TeamWork {
     const fields = this.#fields(ref);
     // It holds everything its caller held, and is counted at its caller's connection's ratio, as every agent at its own: its gate is made as every agent's is, for the tools it holds.
     const tools = source.options.tools ?? [];
-    const ratio = (): number => ratioOn(source.options.terms, source.options.connection);
+    const ratio = (): number => d.trace.ratioOf(ref.id) ?? ratioOn(source.options.terms, source.options.connection);
     const reachable = source.options.reachable?.bind(source.options) ?? (() => false);
-    const gate = d.gate(ref, parent, d.hold(tools.map((tool) => tool.name)).tools, ownOf(ratio, tools, reachable, (name) => d.hold([name]).tools[0]));
+    const gate = d.gate(ref, parent, d.hold(tools.map((tool) => tool.name)).tools, ownOf(ratio, tools, reachable, (name) => d.hold([name]).tools[0], (name) => leavesOf(d.guidance.as(ctx.agent.definition), name)));
     // What the piece attaches is handed beside its brief, through its door as any agent's is: at hand where it holds a window.
     const wanted: Wanted[] = start.attach.map((name) => ({ ref: name, from: "delegate" as const }));
     const slice = d.slice?.bind(d);

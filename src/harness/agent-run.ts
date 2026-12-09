@@ -12,7 +12,7 @@ import type { HeldTool } from "../tools/registry";
 import type { SharedWindows } from "../windows/api";
 import type { Words } from "../tools/kit";
 import { FailingWrites } from "./failing";
-import type { GateOwn } from "./door";
+import { doorOf, type GateOwn } from "./door";
 import { TurnGate } from "./gate";
 import { type PointedFile, pointerForm, refusedForm, refusedPath, requestPath, sentMessages } from "./requests";
 import type { Settings } from "./settings";
@@ -29,8 +29,8 @@ export interface AgentRunDeps {
   places: Places;
   /** The guidance of the run: where each of RPH's own tools' descriptions comes from. */
   guidance: Pick<Guidance, "tool">;
-  /** The run's settings: which requests are kept (`trace.requests`), whether a refused one is kept whole (`trace.keepRefused`), the bound on one call (`results.clipChars`), and the door (`results.doorTokens`, `results.door.<tool>`, `results.doorOutlineLines`, `results.doorOutlineLineChars`). */
-  settings(): Pick<Settings, "requests" | "keepRefused" | "clipChars" | "doorTokens" | "doors" | "doorOutlineLines" | "doorOutlineLineChars">;
+  /** The run's settings: which requests are kept (`trace.requests`), whether a refused one is kept whole (`trace.keepRefused`), the bound on one call (`results.clipChars`), the door (`results.doorTokens`, `results.door.<tool>`, `results.doorOutlineLines`, `results.doorOutlineLineChars`), and the reader (`tools.reader`). */
+  settings(): Pick<Settings, "requests" | "keepRefused" | "clipChars" | "doorTokens" | "doors" | "doorOutlineLines" | "doorOutlineLineChars" | "reader">;
   rules(): RuleRun;
   words: Words;
   /** Every tool an agent of the run may reach, so a tool found by `tool_use` is gated by its own tier and lane. */
@@ -47,6 +47,8 @@ export interface AgentRunDeps {
   hooks?: Hooks;
   /** The run's shared windows, which a reading tool's answer may go into (`into`); none: there are none here. */
   shared?(): SharedWindows | undefined;
+  /** What an agent's session keeps of a call's answer, for an agent whose session is not one of the run's own (the turn's lead's, in the turn's file); none: only those. */
+  recorded?(agent: AgentRef, callId: string): Promise<{ file?: string } | undefined>;
 }
 
 /** What every agent of one run is made with: its gate, its kept requests, its transcript, its session. */
@@ -121,11 +123,7 @@ export class AgentRuns {
       ...(d.hooks !== undefined ? { hooks: d.hooks } : {}),
       // A tool's own door where one is set or shipped (none: laid whole), else the door for every tool.
       door: {
-        tokens: (tool) => {
-          const set = Object.hasOwn(settings.doors, tool) ? settings.doors[tool] : undefined;
-          if (set === undefined || !Object.hasOwn(set, "tokens")) return settings.doorTokens;
-          return set.tokens ?? undefined;
-        },
+        tokens: (tool) => doorOf(settings, tool),
         every: settings.doorTokens,
         outlineLines: settings.doorOutlineLines ?? null,
         outlineLineChars: settings.doorOutlineLineChars ?? null,
@@ -133,6 +131,10 @@ export class AgentRuns {
       ratio: () => own.ratio(),
       reaches: (tool: string) => own.reaches(tool),
       takes: (tool: string, argument: string) => own.takes(tool, argument),
+      // A question has a reader to answer it where one is set and this agent is not that reader.
+      reader: settings.reader !== null && settings.reader !== undefined && settings.reader !== agent.definition,
+      // Where its session keeps each answer whole: its own session's file, else the turn's.
+      recorded: async (callId: string) => (await this.#sessions?.result(agent, callId)) ?? (await d.recorded?.(agent, callId)),
       ...(shared !== undefined ? { shared } : {}),
     });
     const ran = d.ran;
@@ -145,10 +147,9 @@ export class AgentRuns {
         return gate.after(call, result, signal, added, room);
       },
       bound: (call, answer, added, room) => gate.bound(call, answer, added, room),
-      door: (call, text, scale, whole) => gate.door(call, text, scale, whole),
-      whole: (callId) => gate.whole(callId),
-      rescued: (names) => gate.rescued(names),
-      attached: (name, text, atHand) => gate.attached(name, text, atHand),
+      door: (call, text, scale) => gate.door(call, text, scale),
+      rescued: (items) => gate.rescued(items),
+      attached: (name, text, atHand, ratio) => gate.attached(name, text, atHand, ratio),
       permissionOf: (call) => gate.permissionOf(call),
       writes: () => this.#writes,
     };

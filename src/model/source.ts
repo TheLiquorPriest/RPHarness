@@ -67,9 +67,7 @@ export interface AgentModel {
  * it was no call: the run gives back the call it counted as it began. As each request goes out, what
  * it asked of its provider's cache (`cache`): the lifetime asked, the marks it placed, and how long
  * the provider keeps what it was asked to keep, in milliseconds, where the layer knows it
- * (`lifetime`), which the run judges a lapse of the cache by; and what it sent, in characters as the
- * estimate counts them (`sent`: the transcript as the layer changed it), which the connection's
- * ratio is taken from. And, between an agent's calls, a warm
+ * (`lifetime`), which the run judges a lapse of the cache by. And, between an agent's calls, a warm
  * read of its last request (`warm`: what it used and how long it took, or the words it failed with),
  * or, once a session, that none can be made because its request cannot be replayed (`warm_unmade`).
  */
@@ -77,7 +75,6 @@ export type LayerEvent =
   | Extract<TraceEvent, { kind: "connection_wait" | "connection_stand_in" | "effort_lowered" | "limit" }>
   | { kind: "call_facts"; facts: FailureFacts }
   | { kind: "call_unmade" }
-  | { kind: "sent"; chars: number; pictures: boolean }
   | { kind: "cache"; asked: CacheLifetime; marks: CacheMark[]; lifetime?: number }
   | { kind: "warm"; model: string; usage: { input: number; cacheRead: number; cacheWrite: number; output: number }; ms: number; after: number; error?: string }
   | { kind: "warm_unmade"; why: "unreplayable" };

@@ -253,7 +253,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
   const handlers: Record<string, ToolHandler> = {};
   const manifest = Object.entries(options.tools ?? {}).map(([name, tool]) => {
     handlers[name] = tool.run;
-    return { name, family: tool.family ?? "fixture", tier: tool.tier, ...(tool.lane !== undefined ? { lane: tool.lane } : {}), description: tool.description, parameters: { type: "object", properties: {}, ...(tool.parameters ?? {}) } };
+    return { name, family: tool.family ?? "fixture", tier: tool.tier, ...(tool.lane !== undefined ? { lane: tool.lane } : {}), ...(tool.reading === true ? { reading: true } : {}), description: tool.description, parameters: { type: "object", properties: {}, ...(tool.parameters ?? {}) } };
   });
   await writeFile(join(dir, "host", "tools.json"), JSON.stringify({ tools: manifest }));
 
@@ -286,14 +286,13 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
   };
   const events = recorded(options.events !== undefined ? options.events(host.events) : host.events);
   const trace = new WatchedTrace();
-  // The folder host's manifest says nothing of switches, nor whether a tool reads: the stage gives each tool what it calls out to, and whether its answer is something it read, as a host would.
+  // The folder host's manifest says nothing of switches: the stage gives each tool what it calls out to, as a host whose tools call out would.
   const calls = new Map(Object.entries(options.tools ?? {}).flatMap(([name, tool]) => (tool.switchable !== undefined ? [[name, tool.switchable] as const] : [])));
-  const reads = new Set(Object.entries(options.tools ?? {}).flatMap(([name, tool]) => (tool.reading === true ? [name] : [])));
   const tools: ToolsPort = {
     all: async (scope) =>
       (await host.tools.all(scope)).map((tool) => {
         const switchable = calls.get(tool.name);
-        return { ...tool, ...(switchable !== undefined ? { switchable } : {}), ...(reads.has(tool.name) ? { reading: true as const } : {}) };
+        return switchable === undefined ? tool : { ...tool, switchable };
       }),
   };
   const env: Environment = {

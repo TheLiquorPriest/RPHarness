@@ -7,7 +7,7 @@
 import { posix } from "node:path";
 import type { FileHit, FileOp, FileQuery, FileRead, FilesPort, FindStopped, Found, Places, Refused, RunScope, Scope, ToolCtx, Written } from "../contract";
 import { answer, argumentsOf, fieldsOf, type OwnTool, text, type ToolText, whole, type Words } from "./kit";
-import { firstLine, gistLine, partLine, partOf, PULL_PROPERTIES, pullOf, type SizesOf, QUESTION_PROPERTY, questionOf, readerAnswer, tokensOf } from "./pull";
+import { firstLine, gistLine, partLine, type PartOf, partWithLine, PULL_PROPERTIES, pullOf, type SizesOf, QUESTION_PROPERTY, questionOf, readerAnswer, tokensOf } from "./pull";
 
 /** What the file tools are made with. */
 export interface FileToolsDeps {
@@ -114,14 +114,18 @@ export function fileRead(deps: FileToolsDeps): OwnTool {
         const first = firstLine(read.text);
         if (first.lines > 1) {
           shown = first.text;
-          note = gistLine(deps.words, "file_read", false, read.lines, chars, deps.sizes(ctx.agent));
+          note = gistLine(deps.words, "file_read", false, read.lines, chars, deps.sizes(ctx.agent, "file_read"));
         }
       } else if (how === "part") {
-        // With an end named the port gave the lines; with none, as many of the lines read as a part holds.
-        const cut = end !== undefined ? undefined : partOf(read.text, {}, deps.sizes(ctx.agent));
-        const part = cut === undefined ? { text: read.text, from: read.start, to: read.end, lines: read.lines } : { text: cut.text, from: read.start, to: read.start + cut.to - 1, lines: read.lines };
-        note = partLine(deps.words, "file_read", part, chars, deps.sizes(ctx.agent));
-        if (note !== undefined && cut !== undefined) shown = cut.text;
+        // With an end named the port gave the lines; with none, as many of the lines read as a part holds with its line.
+        const sizes = deps.sizes(ctx.agent, "file_read");
+        const as = (cut: PartOf): PartOf => ({ text: cut.text, from: read.start, to: read.start + cut.to - 1, lines: read.lines });
+        if (end !== undefined) note = partLine(deps.words, "file_read", { text: read.text, from: read.start, to: read.end, lines: read.lines }, chars, sizes);
+        else {
+          const fitted = partWithLine(read.text, {}, sizes, (cut) => partLine(deps.words, "file_read", as(cut), chars, sizes));
+          note = fitted.note;
+          if (note !== undefined) shown = fitted.part.text;
+        }
       }
       return { content: [{ type: "text", text: note === undefined ? shown : `${shown.endsWith("\n") ? shown : `${shown}\n`}${note}` }] };
     },
@@ -188,7 +192,7 @@ export function fileFind(deps: FileToolsDeps): OwnTool {
         found = { ...found, hits };
       }
       const hitLines = found.hits.flatMap((hit) => {
-        const size = hit.bytes === undefined ? {} : { bytes: hit.bytes, tokens: tokensOf(hit.bytes, deps.sizes(ctx.agent)) };
+        const size = hit.bytes === undefined ? {} : { bytes: hit.bytes, tokens: tokensOf(hit.bytes, deps.sizes(ctx.agent, "file_find")) };
         const line = hit.line !== undefined ? deps.words("hit_line", { path: hit.path, line: hit.line, text: hit.text ?? "" }) : deps.words(hit.type === "folder" ? "hit_folder" : "hit_file", { path: hit.path, ...size });
         return line === undefined ? [] : [line];
       });

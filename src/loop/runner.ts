@@ -42,7 +42,7 @@ import { PlaceLine } from "./line";
 import type { ChannelMarks, TextChannel } from "./channel";
 import type { Fired, Judged, Judgment, QuestionRules, RunEndRules, StreamFired, StreamRules } from "./rules";
 import { fit, type Misfit } from "./fit";
-import type { ParentCall, RunTrace } from "./trace";
+import type { Counting, ParentCall, RunTrace } from "./trace";
 import type { AgentLimits, AgentLoop, AgentOutcome, Bounded, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, Joins, KeepRequest, LoopClock, LoopMaker, LoopTool, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, ToolGate } from "./types";
 import { isCutOff } from "./types";
 
@@ -300,8 +300,6 @@ interface Stint {
   callStartedAt: number;
   /** What the call under way was sent: the request a provider's count of it is a count of. */
   callSent: readonly Message[];
-  /** What the model layer says it sent of that request, in characters as the estimate counts them: the transcript as the layer changed it. None where no layer stood between (the rig's models). */
-  callChars?: { chars: number; pictures: boolean };
   /** The limit on one call's time, while the call is under way. */
   callTimer?: unknown;
   /** Tokens of what the model reads of this batch's calls, not yet in the transcript, by call id. */
@@ -436,14 +434,16 @@ export class AgentRunner {
   #on: RunsOn;
   /** It moved to the connection for refusals, or was told none could be had: never again in its life. */
   #fellBack = false;
+  /** How this agent is counted: its terms, and the connection its calls go on now, by its name; the run reads it for what its tools tell this agent (`RunTrace.ratioOf`), and it holds nothing of the runner. */
+  readonly #count: Counting;
 
   constructor(options: RunnerOptions) {
     this.agent = options.agent;
     this.#o = options;
     this.#on = { model: options.model, streamFn: options.streamFn, connection: options.connection, ...(options.thinkingLevel !== undefined ? { thinkingLevel: options.thinkingLevel } : {}), ...(options.effortSet !== undefined ? { effortSet: options.effortSet } : {}) };
     this.#clock = options.trace.clock;
-    // The run counts what its tools tell this agent at the ratio this agent is counted at (`RunTrace.ratioOf`).
-    options.trace.counts(options.agent.id, () => this.#ratio());
+    this.#count = { terms: options.terms, connection: options.connection };
+    options.trace.counts(options.agent.id, this.#count);
     this.#budget = this.#ownBudget();
     const atOnce = options.limits?.toolsAtOnce ?? options.terms.toolsAtOnce;
     this.#line = atOnce !== undefined ? new PlaceLine(atOnce) : undefined;
@@ -814,9 +814,14 @@ export class AgentRunner {
     return [...(this.#opening !== undefined ? [this.#opening] : []), ...this.#context, ...this.#pi.state.messages];
   }
 
-  /** The characters to a token every count of this agent's is made at: its connection's own reports' ratio, else the user's `tokens.charsPerToken`. */
+  /** The characters to a token every count of this agent's is made at: the ratio of the connection its calls go on now (`#counting`), else the user's `tokens.charsPerToken`. */
   #ratio(): number {
-    return ratioOn(this.#o.terms, this.#on.connection);
+    return ratioOn(this.#o.terms, this.#counting());
+  }
+
+  /** The connection this agent's calls go on now, by its name: the one a connection for refusals moved it to (`#fallBack`), or the one the model layer stood in for a gone one; else the one it was made with. */
+  #counting(): string {
+    return this.#count.connection;
   }
 
   /** The request with the prefilled start after it, while the stretch under way holds no answer of the model's: what the model's first answer of the stretch goes on from. */
@@ -985,6 +990,7 @@ export class AgentRunner {
       return false;
     }
     this.#on = found;
+    this.#count.connection = found.connection;
     this.#emit(stint, { kind: "call_fallback", call: this.#calls, failure: failure.kind, from, to: { connection: found.connection, model: found.model.id } });
     return true;
   }
@@ -1064,7 +1070,6 @@ export class AgentRunner {
     stint.callThinking = "";
     stint.callStartedAt = now();
     stint.callSent = context.messages;
-    stint.callChars = undefined;
     stint.facts = undefined;
     stint.shownAt = this.#o.channel?.shown.length ?? 0;
     stint.unmade = false;
@@ -1105,9 +1110,11 @@ export class AgentRunner {
         heard: (event) => {
           if (event.kind === "call_facts") stint.facts = event.facts;
           else if (event.kind === "call_unmade") stint.unmade = true;
-          // What the model layer sent of this request, as it changed it: what the connection's ratio hears.
-          else if (event.kind === "sent") stint.callChars = { chars: event.chars, pictures: event.pictures };
-          else if (event.kind === "limit") this.#halt(stint, { status: "limit", hit: event.hit });
+          // A connection stood in for one that is gone: its calls are heard, and this agent counted, under the name of the one that carries them.
+          else if (event.kind === "connection_stand_in") {
+            this.#count.connection = event.used;
+            this.#emit(stint, event);
+          } else if (event.kind === "limit") this.#halt(stint, { status: "limit", hit: event.hit });
           // What its request asked of the provider's cache, as it went out: its call's end says it.
           else if (event.kind === "cache") stint.callCache = { asked: event.asked, marks: event.marks, ...(event.lifetime !== undefined ? { lifetime: event.lifetime } : {}), at: now() };
           else if (event.kind === "warm") this.#warmed(stint, event);
@@ -1234,9 +1241,9 @@ export class AgentRunner {
           this.#counted = { messages: stint.callSent, tokens: used.input };
           this.#cachedLast = message.usage.cacheRead + message.usage.cacheWrite;
           if (message.usage.input + message.usage.cacheRead + message.usage.cacheWrite > 0) {
-            // What the layer says it sent; a model of no layer (the rig's) is sent the request as it stands.
-            const sent = stint.callChars ?? promptChars(stint.callSent);
-            if (!sent.pictures) this.#o.terms.ratios?.heard(this.#on.connection, sent.chars, used.input);
+            // The request as this agent's runner made it, against what its provider counted: so whatever the model layer adds on its way is in the ratio, and the next estimate comes out at the provider's count.
+            const sent = promptChars(stint.callSent);
+            if (!sent.pictures) this.#o.terms.ratios?.heard(this.#counting(), sent.chars, used.input);
           }
         }
         // What it asked of the provider's cache and what came of it, against the request this agent sent before it; then it is the last one sent.

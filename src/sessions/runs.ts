@@ -151,6 +151,18 @@ export class RunSessions {
     });
   }
 
+  /**
+   * What an agent's session file keeps of a call's answer (`ResultEntry`), its earlier runs' with
+   * this one's: the file that holds it whole, where one does. Undefined for an agent that is no
+   * session of its own here, or a call its file keeps nothing of.
+   */
+  async result(agent: AgentRef, callId: string): Promise<{ file?: string } | undefined> {
+    const opened = this.#opened.get(agent.id);
+    if (opened === undefined) return undefined;
+    const entry = (await opened.held).file.log.result(callId);
+    return entry === undefined ? undefined : entry.file !== undefined ? { file: entry.file } : {};
+  }
+
   /** A summary of such an agent's own older calls (§11), kept in its file as its run's compaction; it stands for those entries, which the file keeps. */
   compacted(agent: AgentRef, summary: string, facts: CompactFacts): void {
     const opened = this.#opened.get(agent.id);

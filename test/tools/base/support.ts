@@ -100,6 +100,7 @@ export async function turnGate(b: Bench, options: { clipChars?: number; approval
     clipChars: options.clipChars ?? DEFAULT_SETTINGS.clipChars,
     ratio: () => DEFAULT_SETTINGS.tokens.charsPerToken,
     reaches: (name) => (options.tools ?? []).some((tool) => tool.name === name),
-    takes: () => false,
+    takes: async () => false,
+    reader: false,
   });
 }

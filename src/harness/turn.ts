@@ -31,7 +31,7 @@ import type { Window } from "../loop/window";
 import { promptTokens, tokensOf } from "../model/tokens";
 import { durationWords } from "../model/words";
 import { ratioOn, type Ratios } from "../model/ratio";
-import { ownOf, rescueOf } from "./door";
+import { leavesOf, ownOf, pullSizes, rescueOf } from "./door";
 import type { AgentModel, ModelSource } from "../model/source";
 import { heldSentences, KeepAlive, MessageReply, outsideTags, ReplyDesk, TagReply, ThinkingFeed } from "../reply";
 import { SILENCE_MOST_MS } from "../reply/progress";
@@ -672,6 +672,12 @@ export class Turn {
       tell: (written) => void this.#tell(written),
       book: this.#c.book,
       hooks,
+      // The lead's session is the turn's own file: what it keeps of each answer of the lead's.
+      recorded: async (agent, callId) => {
+        if (agent.id !== this.#lead.id) return undefined;
+        const entry = this.#file?.log.result(callId);
+        return entry === undefined ? undefined : entry.file !== undefined ? { file: entry.file } : {};
+      },
     });
     // The turn's first entry in the session file: after the session's latest turn when the request names no parent, after no turn when it names none (null), and a swipe after the entry before the turn it replaces (§11).
     // A continue is the same turn, extended (§10.10): a turn the file holds already is not begun again, and its work goes on from the turn's newest entry.
@@ -915,7 +921,8 @@ export class Turn {
     const declared = held.tools;
     // Every count of the lead's is made at the ratio its connection's own reports show, else the user's `tokens.charsPerToken`: its tool list's size the first.
     const leadTerms = callTerms(settings, this.#lead.definition, { ratios: this.#c.ratios, user: this.scope.user });
-    const leadRatio = (): number => ratioOn(leadTerms, leadOn.label);
+    // Once its runner counts it, at the connection its calls go on now (`RunTrace.ratioOf`).
+    const leadRatio = (): number => this.#trace.ratioOf(this.#lead.id) ?? ratioOn(leadTerms, leadOn.label);
     this.#leadRatio = leadRatio;
     const listSize = { tokens: tokensOf(JSON.stringify(declared.map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters }))), leadRatio()), most: settings.fixedTokens };
 
@@ -945,7 +952,7 @@ export class Turn {
     // Its gate lays a large answer as its door's line, naming only the tools it holds or reaches.
     const ratio = leadRatio();
     const leadReachable = reachableName(declared, opening.outOfReach, (name) => this.#registry?.hold([name]).tools[0]);
-    const leadGate = this.#agentRuns().gate(this.#lead, undefined, ownOf(leadRatio, declared, leadReachable, (name) => this.#registry?.hold([name]).tools[0]));
+    const leadGate = this.#agentRuns().gate(this.#lead, undefined, ownOf(leadRatio, declared, leadReachable, (name) => this.#registry?.hold([name]).tools[0], (name) => leavesOf(guidance.as(this.#lead.definition), name)));
     const messages: AgentMessage[] = [];
     // What the run is handed, by name, as its start record names it: only what its requests hold; and each with its size and who chose it, its opening block's items first.
     const handed: string[] = [];
@@ -1603,7 +1610,7 @@ export class Turn {
 
   /** How a `prompt:` name is read for an agent of this turn: the lore as the lead keeps it, with its note on what it let go, each size at the reader's own ratio. */
   #reading(): Reading {
-    return { kept: (id) => this.#loreKept(id), note: (id) => this.#loreNote(id), sizes: (agent) => ({ partTokens: this.#settings.partTokens, charsPerToken: this.#trace.ratioOf(agent.id) ?? this.#settings.tokens.charsPerToken }) };
+    return { kept: (id) => this.#loreKept(id), note: (id) => this.#loreNote(id), sizes: (agent, tool) => pullSizes(this.#settings, tool, this.#trace.ratioOf(agent.id) ?? this.#settings.tokens.charsPerToken) };
   }
 
   /** How much a part of a text holds, and the ratio a size is told at (`tools.partTokens`; the lead's ratio, which the briefing's sizes are told at). */
@@ -2270,10 +2277,10 @@ export class Turn {
     const sent: SentItem[] = [];
     // The preset's sampling comes by its settings; a writer has none of its own. Its counts are made at its connection's own reports' ratio.
     const terms = callTerms(this.#settings, undefined, { ratios: this.#c.ratios, user: this.scope.user });
-    const counted = (): number => ratioOn(terms, connection.label);
+    const counted = (): number => this.#trace.ratioOf(ref.id) ?? ratioOn(terms, connection.label);
     const ratio = counted();
     const reachable = reachableName(tools, definition.outOfReach, (tool) => this.#registry?.hold([tool]).tools[0]);
-    const gate = this.#agentRuns().gate(ref, parent, ownOf(counted, tools, reachable, (tool) => this.#registry?.hold([tool]).tools[0]));
+    const gate = this.#agentRuns().gate(ref, parent, ownOf(counted, tools, reachable, (tool) => this.#registry?.hold([tool]).tools[0], (tool) => leavesOf(guidance.as(name), tool)));
     // The prompt's messages by their places in it, for each request's parts.
     const promptAt = new Map<AgentMessage, number>();
     const givesPrompt = definition.given.some((item) => item.startsWith("prompt:*"));

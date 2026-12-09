@@ -43,7 +43,7 @@ async function mapFor(deps: PromptToolsDeps, prompt: TurnPrompt, words: Words, n
     const kept = deps.reading.kept?.(entry.id);
     return { entry, ...(kept !== undefined ? { kept } : {}) };
   });
-  return listing(prompt, words, notices, deps.reading.sizes(reader), lore);
+  return listing(prompt, words, notices, deps.reading.sizes(reader, "prompt"), lore);
 }
 
 export function promptTool(deps: PromptToolsDeps): OwnTool {

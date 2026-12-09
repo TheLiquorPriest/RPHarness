@@ -293,7 +293,7 @@ export class Windows {
    * too. `keep`: a standing session's stretch, whose window its session's record keeps (`kept`, as
    * its start kept it, and each change after into `keep`), and no file of the run's.
    */
-  async open(agent: AgentRef, made: { session: string; placed: Placed; ratio(): number; again?: boolean; upTo?: number; point?: () => number; kept?: KeptWindow; keep?(kept: KeptWindow): void; rescue?: WindowDeps["rescue"] }): Promise<Window> {
+  async open(agent: AgentRef, made: { session: string; placed: Placed; ratio(): number; laidAt?: number; again?: boolean; upTo?: number; point?: () => number; kept?: KeptWindow; keep?(kept: KeptWindow): void; rescue?: WindowDeps["rescue"] }): Promise<Window> {
     const path = made.keep !== undefined ? undefined : await this.#path(made.session);
     let kept: KeptFile | undefined = made.kept;
     if (made.again === true && path !== undefined) {
@@ -313,6 +313,7 @@ export class Windows {
         agent,
         trace: this.#d.trace,
         ratio: () => made.ratio(),
+        ...(made.laidAt !== undefined ? { laidAt: made.laidAt } : {}),
         ...(made.rescue !== undefined ? { rescue: made.rescue } : {}),
         weights: () => this.#d.weights(),
         words: async () => (await this.words()).window,
@@ -329,6 +330,19 @@ export class Windows {
     );
     this.#all.set(agent.id, window);
     return window;
+  }
+
+  /**
+   * The characters to a token an agent's window laid what its builder placed at, where a window of
+   * its session was kept before (`KeptWindow.laidAt`; read as `open` reads it: `kept`, else its
+   * session's file where the run goes on in it, `again`): what its maker lays the things it hands at
+   * again, so that an unchanged thing is the same bytes. Undefined where none was kept.
+   */
+  async laidAt(made: { session: string; again?: boolean; kept?: KeptWindow }): Promise<number | undefined> {
+    if (made.kept !== undefined) return made.kept.laidAt;
+    if (made.again !== true) return undefined;
+    const path = await this.#path(made.session);
+    return path === undefined ? undefined : (await this.#read(path))?.laidAt;
   }
 
   /** A kept file read back, where it is there and is one. */

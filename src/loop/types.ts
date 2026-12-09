@@ -144,12 +144,6 @@ export interface GateAfter {
   remind: Fired[];
 }
 
-/** An answer as its gate laid it: the file that holds it whole, where one does (its own tool's, the read as saved, a cut's or the door's keeping), and its characters whole. */
-export interface WholeAnswer {
-  path?: string;
-  chars: number;
-}
-
 /**
  * What is asked around every tool call besides the tool (§13.3), from pi's own hooks: before it
  * (`beforeToolCall`), the host's switches, the user's permissions and the rules on its arguments;
@@ -176,17 +170,20 @@ export interface ToolGate {
   writes?(): number;
   /**
    * The line an answer of this call is turned into where the rescue lets it go (release 3.2.2's
-   * means, section 2.3): the door's line and outline, which names where the whole already stands and
-   * gives the whole's size (`whole`, as `whole()` told it when the answer was laid); an answer nothing
-   * holds whole is kept, under a name no whole is kept under. Absent, or undefined: the window's own line for it.
+   * means, section 2.3): the door's line and outline, naming the file its whole stands in, with the
+   * size and outline of what that file holds; and that file. Absent, or undefined: no line would be
+   * true of it, and it stays as it is.
    */
-  door?(call: GateCall, text: string, scale?: number, whole?: WholeAnswer): Promise<string | undefined>;
-  /** Where the whole of a call's answer stands, as the gate laid it, and its characters: what its rescue's line names. Absent, or undefined: unknown. */
-  whole?(callId: string): WholeAnswer | undefined;
-  /** What the agent is told when the rescue turned answers into their lines, each by its name. Absent, or undefined: nothing is told. */
-  rescued?(names: readonly string[]): string | undefined;
-  /** The line a thing handed to this agent by name stands as where it is past the door for every tool (its outline under it, its whole kept where the agent may read it); `atHand`: it stands at hand in the agent's window. Absent, or undefined: it is given whole. */
-  attached?(name: string, text: string, atHand: boolean): Promise<string | undefined>;
+  door?(call: GateCall, text: string, scale?: number): Promise<{ text: string; path: string } | undefined>;
+  /** What the agent is told when the rescue turned answers into their lines, each by its name and the file its line names. Absent, or undefined: nothing is told. */
+  rescued?(items: readonly { name: string; path: string }[]): Promise<string | undefined>;
+  /**
+   * The line a thing handed to this agent by name stands as where it is past the door for every tool
+   * (its outline under it, its whole kept where the agent may read it); `atHand`: it stands at hand in
+   * the agent's window; `ratio`: the characters to a token its fixed context is laid at, so that what
+   * is laid again of a thing that has not changed is the same bytes. Absent, or undefined: it is given whole.
+   */
+  attached?(name: string, text: string, atHand: boolean, ratio?: number): Promise<string | undefined>;
 }
 
 /** What one model call is sent with besides its messages, decided in pi's request hook before that request alone. */

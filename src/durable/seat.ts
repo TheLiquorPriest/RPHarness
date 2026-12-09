@@ -60,6 +60,13 @@ interface SeatRunOptions {
    */
   ended?(conversation: ConversationId, owner: string | undefined, earlier: boolean): void;
   /**
+   * Told of each run the open ended because RPH stopping cut it off `restartLimit` times in a row
+   * (`durable.restartLimit`), counted at each open that finds it cut and begun again from naught once it
+   * takes an answer: a turn's, a piece's or a talk's (a job's ends by pi durable's own count). What it
+   * is, and how many times. What it was part of goes on from its record, as after any run the open ends.
+   */
+  cutOff?(conversation: ConversationId, about: RunAbout, times: number): void;
+  /**
    * Told the runs of the seat at work or waiting, each time that list changes, for the record a host's
    * read of what waits finds after the seat has closed (`RunEntry`); settles once that list is kept. A
    * run is listed, and its list kept, before it is submitted, and let go once the database holds it
@@ -141,6 +148,16 @@ const SIDES = defineDocFamily<JsonObject, JsonObject>({
   scope: "session",
   family: true,
   initial: () => ({ side: true }),
+  checkpointWhen: () => true,
+});
+
+/** How many opens in a row found a conversation's run cut off by RPH stopping (`SeatOptions.cutOff`), of which run: begun again once it takes an answer. */
+const CUTS = defineDocFamily<JsonObject, JsonObject>({
+  kind: "rph.cuts",
+  version: 1,
+  scope: "session",
+  family: true,
+  initial: (cuts) => ({ ...cuts }),
   checkpointWhen: () => true,
 });
 
@@ -246,6 +263,10 @@ export class Seat {
   /** Settles once the open has ended what nothing can take up. */
   #recovered: Promise<void> = Promise.resolve();
   readonly #runs: ((entries: RunEntry[]) => Promise<void>) | undefined;
+  /** How many times in a row RPH stopping may cut a run off before the open ends it (`durable.restartLimit`). */
+  #restartLimit = Number.POSITIVE_INFINITY;
+  /** The conversations whose run an open found cut off and counted, until it takes an answer. */
+  readonly #cut = new Set<ConversationId>();
 
   private constructor(harness: Harness, registry: Registry, report: (report: Report) => void, db: BunSqliteDatabase | undefined, own: { context: Context; cancel: () => void }, runs: ((entries: RunEntry[]) => Promise<void>) | undefined) {
     this.harness = harness;
@@ -318,11 +339,12 @@ export class Seat {
       own.context,
     );
     const seat = new Seat(harness, registry, options.report, db, own, options.runs);
+    seat.#restartLimit = options.restartLimit;
     holder.loops = () => seat.#loops.values();
     holder.stream = (model, streamOptions) => seat.#stream(model, streamOptions);
     seat.#install();
     if (!readOnly) {
-      seat.#recovered = seat.#recover(storage, options.ended);
+      seat.#recovered = seat.#recover(storage, options.ended, options.cutOff);
       await seat.#recovered;
     }
     return seat;
@@ -334,9 +356,10 @@ export class Seat {
    * each other is left as pi durable keeps it, and listed as waiting to be taken up. The scheduler is
    * then started, so each cut call is answered, and each run left reaches its gate and parks there.
    */
-  async #recover(storage: Storage, ended: SeatOptions["ended"]): Promise<void> {
+  async #recover(storage: Storage, ended: SeatOptions["ended"], cutOff: SeatOptions["cutOff"]): Promise<void> {
     const context = this.own;
-    const generations = (await this.harness.inspect(context)).tasks.filter((task) => task.record.kind === "pi.generation");
+    const tasks = (await this.harness.inspect(context)).tasks;
+    const generations = tasks.filter((task) => task.record.kind === "pi.generation");
     if (generations.length === 0) {
       if (this.kept) await this.#changed();
       return;
@@ -362,7 +385,16 @@ export class Seat {
       const takeable = !earlier && (owner !== undefined ? kind === "rph.job" : named.has(conversation) && (await this.harness.snapshot(SIDES, String(conversation), context)) === undefined);
       const about = takeable ? await this.harness.snapshot(ABOUT, String(conversation), context) : undefined;
       if (about !== undefined) {
-        this.#entries.set(conversation, { ...(about as unknown as RunAbout), conversation, since: now, wait: { on: "taken-up" } });
+        // Cut off by RPH stopping while it ran (pi durable counts that at its open, its model call or a tool call under way): counted with the run, and ended at the limit. A job's ends by pi durable's own count.
+        const cut = kind !== "rph.job" && tasks.some((task) => task.record.conversationId === conversation && task.record.restarts !== undefined);
+        const times = cut ? await this.#counted(conversation, generation.record.id, context) : 0;
+        if (times < this.#restartLimit) {
+          this.#entries.set(conversation, { ...(about as unknown as RunAbout), conversation, since: now, wait: { on: "taken-up" } });
+          continue;
+        }
+        await this.harness.abortTask(generation.record.id, context);
+        aborted.push(generation.record.id);
+        cutOff?.(conversation, about as unknown as RunAbout, times);
         continue;
       }
       await this.harness.abortTask(generation.record.id, context);
@@ -373,6 +405,18 @@ export class Seat {
     await Promise.all(aborted.map((id) => this.harness.waitForTask(id, context)));
     this.harness.resume();
     await this.#changed();
+  }
+
+  /** One more open found the conversation's run `task` cut off: how many in a row now, counted afresh for another run. */
+  async #counted(conversation: ConversationId, task: TaskId, context: Context): Promise<number> {
+    const kept = await this.harness.snapshot(CUTS, String(conversation), context);
+    const times = (kept !== undefined && kept["task"] === task && typeof kept["times"] === "number" ? kept["times"] : 0) + 1;
+    await this.harness.commit(async (tx) => {
+      const doc = await tx.doc(CUTS, String(conversation), { task, times });
+      Object.assign(doc, { task, times });
+    }, context);
+    this.#cut.add(conversation);
+    return times;
   }
 
   /** The conversations a key of RPH names. */
@@ -994,6 +1038,16 @@ export class Seat {
                 loop.fail(error);
                 return undefined;
               }
+            },
+            // A run an open found cut off that takes an answer is counted from naught again.
+            afterResponse: async (message, api) => {
+              const conversation = api.conversationId;
+              if (!this.#cut.has(conversation) || message.stopReason === "error" || message.stopReason === "aborted") return;
+              this.#cut.delete(conversation);
+              await this.harness.commit(async (tx) => {
+                const doc = await tx.doc(CUTS, String(conversation), { times: 0 });
+                Object.assign(doc, { times: 0 });
+              }, this.own);
             },
             afterTools: async (_assistant, _results, api) => {
               const loop = this.#loops.get(api.conversationId);

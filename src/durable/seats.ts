@@ -112,14 +112,24 @@ export class Seats {
   /** The pi-ai models of each user, which his seats' conversations find their models in (`SeatOptions.models`); none: each as its agent's loop holds it. */
   readonly #models: ((user: string) => Models) | undefined;
 
-  /** `port`: the host's place for each root session's database; none, and every seat is in memory. `models`: each user's pi-ai models (the model source's `models`). `records`: where what is at work or waits on each database is kept. */
-  constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options), models?: (user: string) => Models, records?: RunRecords) {
+  /** The settings a root session's database is opened with, as its owner's read now (`durable.*`); none: the holder's. */
+  readonly #settingsOf: ((owner: SeatOwner) => Promise<SeatSettings>) | undefined;
+
+  /**
+   * `port`: the host's place for each root session's database; none, and every seat is in memory.
+   * `models`: each user's pi-ai models (the model source's `models`). `records`: where what is at work
+   * or waits on each database is kept. `settings`: the settings each database is opened with, read
+   * for its owner at the open whoever holds it first, so a run cut off is counted against the limit
+   * its owner set (`durable.restartLimit`) whether a turn, a page or a read of what waits opens it.
+   */
+  constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options), means: { models?: (user: string) => Models; records?: RunRecords; settings?: (owner: SeatOwner) => Promise<SeatSettings> } = {}) {
     this.#port = port;
     this.#log = log;
     this.latest = settings;
     this.#open = open;
-    this.records = records;
-    this.#models = models;
+    this.records = means.records;
+    this.#models = means.models;
+    this.#settingsOf = means.settings;
   }
 
   /** The user's models, for a seat of his. */
@@ -223,6 +233,11 @@ export class Seats {
     this.#mine.add(file);
     // Checked again after each wait, and the seat made at once after the last check, so no copy or close begins between.
     while (OPEN.get(file) === undefined && CLOSING.has(file)) await CLOSING.get(file);
+    if (OPEN.get(file) === undefined && this.#settingsOf !== undefined) {
+      settings = await this.#settingsOf(owner);
+      this.latest = settings;
+      while (OPEN.get(file) === undefined && CLOSING.has(file)) await CLOSING.get(file);
+    }
     let open = OPEN.get(file);
     if (open === undefined) {
       const opening: Open = { seat: Promise.resolve(undefined as never), holds: 0, timer: undefined };
@@ -242,6 +257,7 @@ export class Seats {
           if (earlier) this.#log.warn("A run an earlier build left at work was ended as its database was opened; the turn, job, talk or standing session it was part of goes on from its record, where it can still be gone on with.", fields);
           else this.#log.info("A run a restart cut off was ended when its database was opened again: it ran beneath a call or apart from any, and nothing takes it up.", fields);
         },
+        cutOff: (conversation, about, times) => this.#log.warn("A run RPH stopping cut off as many times in a row as durable.restartLimit allows was ended as its database was opened; the turn, talk or standing session it was part of goes on from its record.", { file, conversation, what: about.what, run: about.run, times }),
         ...(this.records !== undefined ? { runs: (entries: RunEntry[]) => this.records?.keep(owner, entries) ?? Promise.resolve() } : {}),
         report: (report) => {
           const error = report.error instanceof Error ? report.error.message : String(report.error);

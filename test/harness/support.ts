@@ -212,15 +212,15 @@ export function request(turn: string, extra: Partial<TurnRequest> = {}): TurnReq
   return { scope: { user: USER, chat: CHAT, session: "s1", turn }, kind: "new", lead: "author", prompt: PROMPT, briefing: [], carry: "nothing", since: [], ...extra };
 }
 
-/** What Pi Durable's forget answered (a plan's too), on every seat opened from now until the test ends. */
-export function piForgetAnswers(): Awaited<ReturnType<Seat["harness"]["forget"]>>[] {
+/** What Pi Durable's forget answered (a plan's too), on every seat opened from now until the test ends; with `standIn`, what stands in for each answer, which the harness is given and which is recorded. */
+export function piForgetAnswers(standIn?: (answer: Awaited<ReturnType<Seat["harness"]["forget"]>>) => Awaited<ReturnType<Seat["harness"]["forget"]>>): Awaited<ReturnType<Seat["harness"]["forget"]>>[] {
   const answers: Awaited<ReturnType<Seat["harness"]["forget"]>>[] = [];
   const open = Seat.open;
   Seat.open = async (options) => {
     const seat = await open.call(Seat, options);
     const forget = seat.harness.forget.bind(seat.harness);
     seat.harness.forget = (async (...args: Parameters<typeof forget>) => {
-      const answer = await forget(...args);
+      const answer = standIn !== undefined ? standIn(await forget(...args)) : await forget(...args);
       answers.push(answer);
       return answer;
     }) as typeof forget;

@@ -87,6 +87,9 @@ async function stayingConversations(seat: Seat, taken: readonly ConversationId[]
 /** The log's line for a forget whose rewrite and fold could not be made now. */
 export const FORGET_UNFOLDED = "A forgotten session is out of its chat's database, but the database could not be rewritten and its log folded now, so the log may still hold what was taken. It is tried again when the chat's database closes, at the next forget or press of the chat, and at its next open.";
 
+/** The log's line for a forget of which Pi kept conversations through an entry, because a conversation that stays forks from them: their words, and their own documents, are still in the chat's database. */
+export const FORGET_KEPT = "A session was forgotten, and conversations of it that a fork stands on were kept, so their words are still in the chat's database.";
+
 /** A forget under way, by its session: its step, and what it takes out. */
 const FORGETTING = defineDocFamily<JsonObject, null>({
   kind: "rph.forgetting",
@@ -338,6 +341,7 @@ async function finish(seat: Seat, session: string, note: Note, hooks: ForgetHook
       for (const id of note.conversations) if ((await seat.harness.conversation(id as ConversationId, seat.own)) !== undefined) conversations.push(id as ConversationId);
       const taken = await seat.harness.forget(conversations, { documents: note.documents }, seat.own);
       if (taken.status !== "forgotten") throw new Error(`pi durable did not take the session's records out: ${taken.status}.`);
+      if (taken.kept.length > 0) hooks.log.error(FORGET_KEPT, { session, conversations: taken.kept.length });
     }
     await seat.harness.commit(async (tx) => {
       (await tx.doc(FORGETTING, session, null))["step"] = "folding";

@@ -10,6 +10,7 @@ import { copyFileSync, existsSync, rmSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { FORGET_KEPT } from "../../src/durable/forget";
 import { CHARACTER, CHAT, piForgetAnswers, request, type Stage, stage, stageAt, USER } from "../harness/support";
 
 const CHAT_DATABASE = join("files", "chats", CHARACTER, CHAT, "rph.sqlite");
@@ -61,6 +62,15 @@ test("a plan takes nothing; a forget takes the session's conversations and nothi
   expect(back.keys.filter((key) => key === "s1" || key.endsWith(":s1"))).toEqual([]);
   expect(back.keys).toContain("session:s2");
   expect(back.free).toBe(0);
+});
+
+test("where Pi keeps conversations of a forgotten session because a fork stands on them, the forget says so once in the log at error, and answers as it does", async () => {
+  // Pi's answer stood in: its first conversation kept through an entry, as for one a conversation that stays forks from.
+  piForgetAnswers((answer) => (answer.status === "forgotten" && answer.conversations.length > 0 ? { ...answer, kept: [{ id: answer.conversations[0]!, keepThrough: 1 as never }] } : answer));
+  const s = (open = await stage({ durable: true, answers: [reply("Fixture: the tide is out.")] }));
+  expect((await s.turn(request("t1", { lead: "lead", scope: at("s1", "t1") }))).outcome.status).toBe("released");
+  expect(await s.harness.sessions.forget(at("s1", "t1"))).toMatchObject({ session: "s1", done: true, rewrite: { ms: expect.any(Number), before: expect.any(Number), after: expect.any(Number) } });
+  expect(s.logged.filter((line) => line.message === FORGET_KEPT)).toEqual([{ level: "error", message: FORGET_KEPT, fields: { session: "s1", conversations: 1 } }]);
 });
 
 test("nothing is forgotten or compacted while anything of the chat is at work: the answer names the chat's sessions at work, and nothing is taken", async () => {

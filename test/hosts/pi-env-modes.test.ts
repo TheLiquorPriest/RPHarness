@@ -2,14 +2,15 @@
 // 4.103): `withFileMutationQueue` exported from `@earendil-works/pi-durable/tools`, so that a host's own writes of a file take
 // the same turns as Pi's `write` and `edit` do; a mode for a file `writeFile` makes and for each directory `createDir`
 // makes, so that a secret is never on the disk readable by others (a file or a directory that exists keeps its own mode,
-// and with no mode both are as before); and a file's identity on its disk in `FileInfo` (`dev`, `ino`), so that a host
-// tells one folder from another by what it is and not by how its path is spelled. Tested on `NodeExecutionEnv` as Pi
+// and with no mode both are as before); a file's identity on its disk in `FileInfo` (`dev`, `ino`), so that a host
+// tells one folder from another by what it is and not by how its path is spelled; and `setMode`, so that a directory that
+// already exists (a secrets folder made by another hand) is made only its owner's. Tested on `NodeExecutionEnv` as Pi
 // tests its environment, each case in a fresh folder, so that a move of the pin that loses a hunk fails here. The
 // permission cases run on POSIX only; the case of two spellings runs only where the test's disk folds case, and a disk
 // that folds case on Linux (a folder with `chattr +F`, ciopfs) is not one this case can make, so it holds the identity on
 // the system's own `stat` and on two names of one file.
 import { describe, expect, test } from "bun:test";
-import { link, lstat, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
@@ -81,6 +82,26 @@ describe.if(posix)("a mode for what is made", () => {
         expect(await modeOf(join(dir, "plain"))).toBe(0o755);
         getOrThrow(await env.createDir("plain", { recursive: true, mode: 0o700 }, context));
         expect(await modeOf(join(dir, "plain"))).toBe(0o755);
+      } finally {
+        process.umask(old);
+      }
+    }));
+
+  test("setMode sets the mode of a directory or a file that exists, as given whatever the umask, and fails as not found where nothing is", () =>
+    inFolder(async (env, dir) => {
+      const old = process.umask(0o077);
+      try {
+        await mkdir(join(dir, "keys"), { mode: 0o755 });
+        await writeFile(join(dir, "keys", "secret.json"), "{}", { mode: 0o644 });
+        await chmod(join(dir, "keys"), 0o755);
+        await chmod(join(dir, "keys", "secret.json"), 0o644);
+        getOrThrow(await env.setMode("keys", 0o700, context));
+        getOrThrow(await env.setMode("keys/secret.json", 0o600, context));
+        expect([await modeOf(join(dir, "keys")), await modeOf(join(dir, "keys", "secret.json"))]).toEqual([0o700, 0o600]);
+        getOrThrow(await env.setMode("keys", 0o755, context));
+        expect(await modeOf(join(dir, "keys"))).toBe(0o755);
+        const gone = await env.setMode("none", 0o700, context);
+        expect(gone.ok ? undefined : gone.error.code).toBe("not_found");
       } finally {
         process.umask(old);
       }

@@ -145,4 +145,26 @@ describe("classify", () => {
     expect(JSON.stringify({ spans, metrics: telemetry.getMetrics() })).not.toContain(TEST_PROMPT);
     await r.done();
   });
+
+  test("a classifier newer than pi's catalogue, named with its API, is sent where its provider's catalogue classifiers of that API are, on every kind that classifies on it, as one call", async () => {
+    const kinds: [provider: string, api: string, settings?: Record<string, string>][] = [
+      ["typesafe", "typesafe-system-one"],
+      ["opencode", "typesafe-system-one"],
+      ["opencode-go", "typesafe-system-one"],
+      ["vercel-ai-gateway", "typesafe-system-one"],
+      ["openrouter", "typesafe-system-one"],
+      ["radius", "pi-decision"],
+      ["cloudflare-workers-ai", "cloudflare-workers-ai-system-one", { CLOUDFLARE_ACCOUNT_ID: "fixture-account" }],
+    ];
+    for (const [provider, api, settings] of kinds) {
+      const r = rig({ script: () => answered(0.6), global: `${GLOBAL}  retries: 0\n  refusalRetries: 0\n` });
+      const view = await r.layer.api.save(USER, { name: "Newer", provider, auth: "key", model: "", ...(settings !== undefined ? { settings } : {}) } as never, KEY);
+      const listed = (await r.layer.api.models(USER, view.id, "classifier"))[0]!.id;
+      const asked = (model: string) => r.layer.classify!({ ...ASK, connection: "Newer", model, api }, { scope: { user: USER } });
+      await asked(listed);
+      const newer = await asked("fixture-newer-1");
+      expect({ provider, tries: newer.tries, calls: newer.usage?.calls, sent: r.sent.length, url: r.sent[1]?.url }).toEqual({ provider, tries: 1, calls: 1, sent: 2, url: r.sent[0]!.url });
+      await r.done();
+    }
+  });
 });

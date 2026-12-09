@@ -173,8 +173,8 @@ export function classifiesOn(deps: CallDeps, connection: Connection, kind: Provi
     const own = deps.pi.getProvider(kind.id);
     const classify = own?.classify;
     if (own === undefined || classify === undefined) return fail({ code: "classifies_none", connection: connection.name, provider: kind.id });
-    // An address its own auth gave stands over the connection's, as for a chat call; any other a model names is left aside. A kind that takes no address of a connection's goes to its provider's.
-    const providerAddress = deps.pi.getModelOfType("classifier", kind.id, model.id)?.baseUrl ?? own.baseUrl ?? "";
+    // An address its own auth gave stands over the connection's, as for a chat call; any other a model names is left aside. A kind that takes no address of a connection's goes to its provider's: the catalogue's for the model, or for one newer than it, where its classifiers of the model's API are.
+    const providerAddress = deps.pi.getModelOfType("classifier", kind.id, model.id)?.baseUrl ?? catalogueAddress(deps, kind, model.api) ?? "";
     const baseUrl = given.has(model.baseUrl) ? model.baseUrl : kind.takesAddress ? (connection.baseUrl ?? providerAddress) : providerAddress;
     const sent: ClassifierModel<ClassifierApi> = { ...model, provider: kind.id, baseUrl };
     const { [CLASSIFY_CALL]: _record, ...rest } = (options ?? {}) as ClassifierOptions & Record<string, unknown>;
@@ -279,15 +279,28 @@ async function classifierConnection(deps: CallDeps, named: string): Promise<{ co
   return { connection, kind };
 }
 
-/** The classifier model a connection answers with: pi's catalogue's, or, for one it does not list, one made on the API `rules.classifier.api` names among those its provider's classifier models speak. */
+/** Where a provider's catalogue classifiers of an API are sent, or else its own address; none where neither is known. */
+function catalogueAddress(deps: Pick<CallDeps, "pi">, kind: ProviderKind, api: string): string | undefined {
+  const listed = deps.pi.getModelsOfType("classifier", kind.id).find((m) => m.api === api && m.baseUrl !== "")?.baseUrl;
+  const own = deps.pi.getProvider(kind.id)?.baseUrl;
+  return listed ?? (own !== undefined && own !== "" ? own : undefined);
+}
+
+/**
+ * The classifier model a connection answers with: pi's catalogue's, or, for one it does not list, one made on the API
+ * `rules.classifier.api` names among those its provider's classifier models speak, sent where those of that API are.
+ * Where no address can be known for it, it is not asked at all.
+ */
 function classifierModel(deps: CallDeps, connection: Connection, kind: ProviderKind, id: string, api: string | undefined): ClassifierModel<ClassifierApi> | ClassifyFailure {
   const listed = deps.pi.getModelOfType("classifier", providerIdOf(connection.id), id);
   if (listed !== undefined) return listed;
   const apis = classifierApis(deps, kind);
-  if (api === undefined || !apis.includes(api)) return { code: "unknown_model", connection: connection.name, model: id, apis, ...(api !== undefined ? { api } : {}) };
+  const unknown: ClassifyFailure = { code: "unknown_model", connection: connection.name, model: id, apis, ...(api !== undefined ? { api } : {}) };
+  if (api === undefined || !apis.includes(api)) return unknown;
   // Nothing is known of it but its id and the way it is spoken to: no price (its provider's bill stands where it gives one), no window, and text alone.
-  const address = deps.pi.getProvider(kind.id)?.baseUrl ?? "";
-  return { type: "classifier", id, name: id, api, provider: providerIdOf(connection.id), baseUrl: kind.takesAddress ? (connection.baseUrl ?? address) : address, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 0 };
+  const address = (kind.takesAddress ? connection.baseUrl : undefined) ?? catalogueAddress(deps, kind, api);
+  if (address === undefined || address === "") return unknown;
+  return { type: "classifier", id, name: id, api, provider: providerIdOf(connection.id), baseUrl: address, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 0 };
 }
 
 /** Why a question cannot be put to the classifier a scope names, before any call: its connection and its model looked up as `classify` looks them up. None where it can be. */

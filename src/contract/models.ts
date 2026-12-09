@@ -303,7 +303,8 @@ export type Drawn =
  * `.prompts/classifier.md`, is missing or switched off. `classifies_none`: the connection's provider classifies
  * nothing in pi. `unknown_model`: pi's list holds no such classifier model of its provider, and `rules.classifier.api`
  * names none of `apis`, the classifier APIs its provider declares (it names none, or `api`, one its provider does not
- * speak). An `UnmadeCode`: the call could not be signed, or the connection is gone. `too_long`: the text judged is
+ * speak), or names one of them where no address is known to send it to; nothing is sent, and no call is counted. An
+ * `UnmadeCode`: the call could not be signed, or the connection is gone. `too_long`: the text judged is
  * past the classifier's window (`window`), by the one count (`tokens`). `too_big`: it is more than the connection's
  * whole minute takes. `failed`: the provider failed, as `kind` says, after `tries` tries, `said` its own words where
  * it gave any. `no_answer`: it answered with no answer to the question (a refusal among them), after `tries` tries.

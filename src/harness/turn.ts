@@ -63,7 +63,7 @@ import { agentJson, hookSettings, Hooks, scopeJson } from "../external/hooks";
 import type { LiveHub } from "./live";
 import { type Connection, lines, refusalFallback, type RunMeans, runMeans, runnerTextsOf, template } from "./means";
 import { type NamedText, partsOf, sentOf } from "./parts";
-import { assistantMessage, fitPrompt, promptMessages, promptText, type RoleMark, roleMark, systemMessage, userMessage } from "./prompt";
+import { assistantMessage, fitPrompt, type PictureFits, promptMessages, promptText, type RoleMark, roleMark, systemMessage, userMessage } from "./prompt";
 import { type PointedFile, placed, sentMessages } from "./requests";
 import { keepMemory, keptOpening, memoryAt, type Opening, type Sessions, unsaid } from "./sessions";
 import { callTerms, DEFAULT_SETTINGS, interruptFor, readSettings, type Settings } from "./settings";
@@ -653,6 +653,8 @@ export class Turn {
     }
     // Every sub-agent ends with the turn's work, once what of it is still going has ended: its session closes.
     await this.#team?.over();
+    // Nothing of the prompt's pictures is kept past the turn.
+    this.#fits.clear();
     // The pieces of work its words woke are runs of their own and go on: the turn ends without them. The writer that stands, kept warm between its stretches, has its session ended with the turn, or with its piece still at work.
     this.#coldStanding();
     signal.removeEventListener("abort", onAbort);
@@ -2124,8 +2126,11 @@ export class Turn {
   /** The prompt's messages with their pictures fitted to what `model` takes (`fitPrompt`), one that cannot be made ready standing as its line of `.prompts/notices.md`. */
   async #fitPictures(messages: readonly AgentMessage[], model: Model<Api>): Promise<AgentMessage[]> {
     const words = lines(await this.#guidance?.part("notices"));
-    return fitPrompt(messages, model, this.#c.pictures.images.fitting(this.#c.env.clock, () => this.#settings.model.pictureFit), (type) => words?.line("notice_picture_left_out", { type }));
+    return fitPrompt(messages, model, this.#c.pictures.images.fitting(this.#c.env.clock, () => this.#settings.model.pictureFit), (type) => words?.line("notice_picture_left_out", { type }), this.#fits);
   }
+
+  /** The fits of the prompt's pictures, kept for the turn's life: each agent handed the prompt gets the same bytes from one fit (`fitPrompt`). Let go as the turn ends. */
+  readonly #fits: PictureFits = new Map();
 
   #picturesLeft(agent: AgentRef, parent: ParentCall | undefined, pictures: readonly { message: number; count: number }[]): void {
     if (pictures.length > 0) this.#trace.event(agent, parent, { kind: "prompt_notices", notices: [], pictures: [...pictures] });

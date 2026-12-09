@@ -129,6 +129,36 @@ test("a picture whose fit does not end within calls.pictureFitSeconds is left ou
   }
 });
 
+test("a picture of the host's prompt is fitted once in a turn: every agent handed the prompt gets the same bytes from that one fit, and the next turn fits it again", async () => {
+  const real = Images.prototype.processor;
+  let fits = 0;
+  const counting = spyOn(Images.prototype, "processor").mockImplementation(async function (this: Images) {
+    const processor = await real.call(this);
+    return processor === undefined ? undefined : { prepare: (...args: Parameters<typeof processor.prepare>) => ((fits += 1), processor.prepare(...args)) };
+  });
+  try {
+    const CHIEF = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [write_reply, reply_release]\ngiven: [prompt:*]\nwriter: scribe\n---\nFixture chief: you run the turn.\n";
+    const SCRIBE = "---\nname: scribe\ndescription: Fixture writer.\nmodel: default\ntools: []\ngiven: [prompt:*, brief]\n---\nFixture scribe: you write the reply.\n";
+    const turn = [{ pieces: [{ call: "write_reply", args: { brief: "Fixture brief: the stair." }, id: "w-1" }] }, { pieces: [{ text: "Wren climbs the stair." }] }, { pieces: [{ call: "reply_release", args: {}, id: "r-1" }] }, { pieces: [{ text: "Done." }] }];
+    const s = await stage({ files: { ".agents/chief.md": CHIEF, ".agents/scribe.md": SCRIBE }, answers: [...turn, ...turn] });
+    try {
+      const prompt = [{ role: "user" as const, content: [{ type: "text" as const, text: "Fixture: the stair." }, picture(2100, 1)] }];
+      expect((await s.turn(request("t1", { lead: "chief", prompt }))).outcome.status).toBe("released");
+      const pictures = s.model.requests.flatMap((req) => req.messages.flatMap((message) => (message.role === "user" && Array.isArray(message.content) ? message.content.flatMap((part) => (part.type === "image" ? [part.data] : [])) : [])));
+      // The lead's three requests and the writer's one, each with the picture.
+      expect(pictures).toHaveLength(4);
+      expect(new Set(pictures).size).toBe(1);
+      expect(fits).toBe(1);
+      expect((await s.turn(request("t2", { lead: "chief", prompt, parent: "t1" }))).outcome.status).toBe("released");
+      expect(fits).toBe(2);
+    } finally {
+      await s.close();
+    }
+  } finally {
+    counting.mockRestore();
+  }
+});
+
 test("one picture fitted twice by two processors, and again by the first, gives the same bytes each time: past the limits one way, both ways, and within them", async () => {
   for (const [width, height] of [
     [3000, 2200],

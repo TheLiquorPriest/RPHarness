@@ -188,8 +188,11 @@ export interface RequestPart {
  * is RPH's own estimate scaled so that the parts add up to the provider's count, and never a count of
  * the provider's for a part. `tokens`: all it sent of the part; `cacheRead`, `cacheWrite`: of them,
  * those read from the cache and written to it; `cost`: the part's share of what the request cost (its
- * reads, writes and fresh tokens each at what the call's own cost of them was, reckoned or billed),
- * where the call was priced or billed, so the parts' costs add up to the request's.
+ * reads, writes and fresh tokens each at what the call's own cost of them was), where the call was
+ * priced or billed, so the parts' costs add up to the request's. On a billed call they are the bill's:
+ * the bill laid over what the call sent and wrote in the proportions pi-ai's prices give them (over
+ * every token alike where the model has none), so the parts' costs with the answer's share add up to
+ * the bill.
  */
 export interface PartSpend {
   part: RequestPartKind;

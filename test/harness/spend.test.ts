@@ -315,6 +315,11 @@ test("one call its provider billed and one reckoned on its price leave no count 
   const [billed, reckoned] = (s.trace.of("call_ended") as Of<"call_ended">[]).map((record) => record.event.usage);
   expect(billed?.cost?.totalFromProvider).toBe(true);
   expect(reckoned?.cost?.totalFromProvider).toBeUndefined();
+  // The billed call's parts are the bill's: with the answer's share, laid as pi-ai's prices lay it, they add up to what was billed.
+  const [first] = s.trace.of("call_ended") as Of<"call_ended">[];
+  const cost = billed!.cost!;
+  const answerShare = (cost.output * cost.total) / (cost.input + cost.output + cost.cacheRead + cost.cacheWrite);
+  expect((first!.event.parts ?? []).reduce((n, part) => n + (part.cost ?? 0), 0) + answerShare).toBeCloseTo(cost.total, 12);
   const run = await s.harness.usage.run(USER, s.trace.records[0]!.run);
   expect(run?.total.cost?.totalFromProvider).toBeUndefined();
   const { conversations } = await ledgers(s);

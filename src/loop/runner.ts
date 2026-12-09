@@ -2304,6 +2304,13 @@ function partsSpent(layout: Layout, used: Usage): PartSpend[] | undefined {
   const tokens = spread(layout, used.input);
   const fresh = used.input - used.cacheRead - used.cacheWrite;
   const cost = used.cost;
+  // What each kind of token sent cost the request: its own cost of it; on a billed call, the bill laid
+  // over the kinds in the proportions pi-ai's reckoning gives them (over every token alike where it
+  // gives none), so the parts' shares are the bill's.
+  const listed = cost === undefined ? 0 : cost.input + cost.output + cost.cacheRead + cost.cacheWrite;
+  const billed = cost?.totalFromProvider === true;
+  const scale = billed && listed > 0 ? cost.total / listed : 1;
+  const perToken = billed && listed === 0 && used.input + used.output > 0 ? cost.total / (used.input + used.output) : undefined;
   const sums = new Map<string, PartSpend>();
   let at = 0;
   layout.stretches.forEach((stretch, i) => {
@@ -2317,8 +2324,8 @@ function partsSpent(layout: Layout, used: Usage): PartSpend[] | undefined {
     sum.cacheRead += read;
     sum.cacheWrite += written;
     if (cost !== undefined) {
-      const share = (part: number, of: number, spent: number): number => (of > 0 ? (part * spent) / of : 0);
-      sum.cost = (sum.cost ?? 0) + share(read, used.cacheRead, cost.cacheRead) + share(written, used.cacheWrite, cost.cacheWrite) + share(own - read - written, fresh, cost.input);
+      const share = (part: number, of: number, spent: number): number => (of > 0 ? (part * spent * scale) / of : 0);
+      sum.cost = (sum.cost ?? 0) + (perToken !== undefined ? own * perToken : share(read, used.cacheRead, cost.cacheRead) + share(written, used.cacheWrite, cost.cacheWrite) + share(own - read - written, fresh, cost.input));
     }
     sums.set(key, sum);
   });

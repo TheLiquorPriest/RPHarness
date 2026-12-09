@@ -32,8 +32,10 @@ import { AGENTS } from "./agents";
 import { checkSettingValue, valueWords } from "./check";
 import { CALLS } from "./calls";
 import { leadAlone, logUnread, unreadKeys } from "./carried";
+import { CODEMODE } from "./codemode";
 import { COMPACTION } from "./compaction";
 import { DURABLE } from "./durable";
+import { FILES } from "./files";
 import { CONNECTION, DEFINITION, frozen, type Group, isNamed, KEY, keyParts, type ListedSetting, PROFILE, SELECTOR, type SettingEntry, TOOL } from "./entry";
 import { HOOKS } from "./hooks";
 import { JOBS } from "./jobs";
@@ -55,7 +57,7 @@ import { USAGE } from "./usage";
 export { isConnectionOwn, type RunConnection, type Sourced } from "./profiles";
 
 /** Every group of settings, in the order the list gives them: what a config file sets, and what an agent's own files now hold (each such entry's `file`), which the list shows where it lives. A new group is one line here, and in `GROUPS` where a config file sets it. */
-export const LISTED = [LIMITS, AGENTS, PROFILES, STANDING, USAGE, JOBS, MODELS, CALLS, REPLY, TOOLS, MCP, HOOKS, RULES, TRACE, PROMPT, COMPACTION, SESSIONS, RESUME, DURABLE, TALK] as const;
+export const LISTED = [LIMITS, AGENTS, PROFILES, STANDING, USAGE, JOBS, MODELS, CALLS, REPLY, TOOLS, CODEMODE, MCP, HOOKS, RULES, TRACE, PROMPT, COMPACTION, SESSIONS, RESUME, DURABLE, FILES, TALK] as const;
 
 /** A group less its entries an agent's own files now hold (`SettingDef.file`): what a config file still sets of it. */
 type Unfiled<G extends Group> = { readonly [N in keyof G as G[N] extends { readonly file: object } ? never : N]: G[N] };
@@ -71,7 +73,7 @@ function unfiled<const G extends Group>(group: G): Unfiled<G> {
  * agent runs on reads from its files (`runs-on.ts`). A config file that still sets one is told so
  * (`carried.ts`). The profile in force and each connection's effort stay settings.
  */
-export const GROUPS = [LIMITS, unfiled(AGENTS), unfiled(PROFILES), USAGE, JOBS, MODELS, unfiled(CALLS), REPLY, TOOLS, MCP, HOOKS, RULES, TRACE, PROMPT, COMPACTION, SESSIONS, RESUME, DURABLE, TALK] as const;
+export const GROUPS = [LIMITS, unfiled(AGENTS), unfiled(PROFILES), USAGE, JOBS, MODELS, unfiled(CALLS), REPLY, TOOLS, CODEMODE, MCP, HOOKS, RULES, TRACE, PROMPT, COMPACTION, SESSIONS, RESUME, DURABLE, FILES, TALK] as const;
 
 /** Keys the harness once read and reads no longer, each with what holds in its place. */
 const GONE: Readonly<Record<string, string>> = { ...TRACE_GONE };

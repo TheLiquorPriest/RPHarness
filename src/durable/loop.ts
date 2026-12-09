@@ -13,9 +13,9 @@
 import type { AgentEvent, AgentMessage, AgentToolResult, AgentTurnDecision, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { createAssistantMessageEventStream, normalizeContext, type Api, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type TextContent, type Tool, type ToolCall, type ToolResultMessage, type TranscriptContext, type Usage as PiUsage, type UserMessage } from "@earendil-works/pi-ai";
 import type { EstimateOptions } from "@earendil-works/pi-ai/utils/estimate";
-import { type AgentLoop, type FoundCall, type KeptDocs, type RepeatsKept, type CallBefore, type CallEnding, type CallPass, CUT_OFF, type Joins, type LoopCalls, type LoopHeldTool, type LoopOptions, type SpentAside } from "../loop/types";
+import { type AgentLoop, type FoundCall, type KeptDocs, type RepeatsKept, type CallBefore, type CallEnding, type CallPass, CUT_OFF, type Joins, type LoopCalls, type LoopHeldTool, type LoopOptions, type PiCall, type SpentAside } from "../loop/types";
 import type { ConversationId, JsonObject, TaskId, ToolExecutionResult, ToolPark } from "@earendil-works/pi-durable";
-import type { JsonValue } from "../contract";
+import type { JsonValue, ToolContent } from "../contract";
 import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
 import type { AgentSpan } from "../loop/telemetry";
 import type { Seat } from "./seat";
@@ -52,6 +52,8 @@ export class DurableLoop implements AgentLoop {
   /** How many pictures each call in flight gave, by its id, until its steps after it have run. */
   readonly #pictures = new Map<string, number>();
   readonly #begun = new Map<string, number | undefined>();
+  /** The calls scripts made that have begun and not ended, by id: each begins once, whatever wakes it. */
+  readonly #scriptBegun = new Set<string>();
   /** Settles once a run of its work has begun in this process: a call a restart left to run again waits for it. */
   readonly #running = Promise.withResolvers<void>();
   #messages: AgentMessage[];
@@ -283,6 +285,51 @@ export class DurableLoop implements AgentLoop {
     return { output: answer.content, isError: answer.isError, ...dataOf(result, answer.isError), details: { [FOUND_READ]: answer.content as unknown as JsonValue, [FOUND_FAILED]: answer.isError, ...(answer.details !== undefined ? { [FOUND_DETAILS]: answer.details } : {}) } };
   }
 
+  /**
+   * Before a call a script of the codemode call `codemode` made (Pi's `beforeTool` of a call nested
+   * under it, by a key other than a found tool's, as Pi's record of its parent says): it begins, once, traced as the script's (`via: "codemode"`), and the
+   * runner's steps before it decide whether it runs, under its own id, as for a call of the agent's own.
+   */
+  async beforeScript(callId: string, codemode: string, tool: string, args: JsonObject, pass: CallPass, signal: AbortSignal | undefined): Promise<Decided> {
+    this.#calls.script(callId, codemode);
+    if (!this.#scriptBegun.has(callId)) {
+      this.#scriptBegun.add(callId);
+      this.#emit({ type: "tool_execution_start", toolCallId: callId, toolName: tool, args });
+    }
+    return decidedOf(await this.#calls.before(callId, tool, args, signal, pass));
+  }
+
+  /** A call a script made (Pi's `execute` of the nested call): its tool, run by the runner as a call of the agent's own. */
+  async executeScript(callId: string, codemode: string, tool: string, args: JsonObject, signal: AbortSignal | undefined): Promise<ToolExecutionResult> {
+    await this.#running.promise;
+    this.#calls.script(callId, codemode);
+    const ran = await this.#calls.execute(callId, tool, args, signal);
+    return { output: ran.content, ...(ran.error === true ? { isError: true } : {}), ...(ran.data !== undefined ? { structuredOutput: ran.data } : {}), ...(ran.usage !== undefined ? { usage: ran.usage } : {}) };
+  }
+
+  /**
+   * After a call a script made (Pi's `afterTool` of the nested call), however it ended: the runner's
+   * steps after it, whose answer the script gets; it never joins the round, since the model reads no
+   * answer of a script's calls. One a restart or a stop cut off is answered in the runner's words for
+   * a call cut off, which the script gets as a failure.
+   */
+  async afterScript(callId: string, codemode: string, tool: string, args: JsonObject, result: ToolExecutionResult, code: string | undefined, signal: AbortSignal | undefined): Promise<ToolExecutionResult> {
+    this.#calls.script(callId, codemode);
+    let answer: { content: ToolContent[]; isError: boolean; details?: JsonValue };
+    if (code === "interrupted" || code === "restart_limit" || code === "aborted" || code === "abandoned") {
+      // A tool a restart cut off may have done its work: a write of it breaks the row of the same call.
+      if (code === "interrupted" || code === "restart_limit") await this.#calls.cut(callId, tool);
+      const text = this.#calls.unfinished(tool);
+      answer = { content: text !== undefined && text !== "" ? [{ type: "text", text }] : [], isError: true, details: { [CUT_OFF]: true } };
+    } else answer = await this.#calls.after(callId, tool, args, endingOf(result, code), signal);
+    this.#scriptBegun.delete(callId);
+    this.#emit({ type: "tool_execution_end", toolCallId: callId, toolName: tool, result: { content: [...answer.content], details: answer.details }, isError: answer.isError });
+    this.#calls.script(callId, undefined);
+    // A failure's words are what the script's call rejects with: Pi reads a tool that gives data by its diagnostics, never its text.
+    const said = answer.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
+    return { output: answer.content, isError: answer.isError, ...dataOf(result, answer.isError), ...(answer.details !== undefined ? { details: answer.details } : {}), ...(result.usage !== undefined ? { usage: result.usage } : {}), ...(answer.isError && said !== "" ? { diagnostics: [{ severity: "error" as const, code: SCRIPT_FAILED, message: said }] } : {}) };
+  }
+
   /** The runner's words for the arguments a call sent that its tool was handed without (`left_out`); none says nothing. */
   leftOut(tool: string, names: readonly string[]): string | undefined {
     return this.#calls.leftOut(tool, names);
@@ -392,6 +439,11 @@ export class DurableLoop implements AgentLoop {
   /** The request pi durable makes (the seat's `Models`): the runner's own model call, with what its request hook chose, its events heard as pi-agent-core's loop hears them. */
   spent(usage: PiUsage, aside: SpentAside): void {
     this.#seat.spent(this, usage, aside);
+  }
+
+  /** The Pi tool call being run here, on this loop's seat. */
+  piCall(): PiCall | undefined {
+    return this.#seat.current();
   }
 
   callTelemetry(): TelemetrySpan | undefined {
@@ -619,6 +671,8 @@ export const FOUND_READ = "rph.read";
 /** Whether a found tool's call failed as the steps after it answered it, kept beside its read: what its carrier gives the model. */
 export const FOUND_FAILED = "rph.failed";
 export const FOUND_DETAILS = "rph.details";
+/** The code of the diagnostic a script's call that failed carries its answer's words under, which the script's call rejects with (`afterScript`). */
+export const SCRIPT_FAILED = "rph.scriptFailed";
 
 /** The code of the diagnostic Pi's `fit-images` says a result's pictures were fitted with: its words are Pi's, and the runner says it in its own (`pictures_fitted`). */
 export const FITTED = "image";

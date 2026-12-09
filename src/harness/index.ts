@@ -22,7 +22,8 @@ import { Ratios } from "../model/ratio";
 import { charsTokens, tokensOf } from "../model/tokens";
 import { keptPrompt, promptMapApi, promptSlice, type TurnPrompt } from "../prompt";
 import { Jobs } from "../jobs";
-import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
+import { machineEnv } from "../hosts/disk";
+import { Watches } from "./watches";
 import { External } from "../external";
 import { closingOf, type SessionChange, sessionsApi, viewOf } from "../sessions/api";
 import { SessionListing } from "../sessions/listing";
@@ -50,6 +51,9 @@ import { haltedRun, resumableOf, tooOld } from "./resume";
 import { Talks } from "./talk";
 import { Registry } from "../tools";
 import { leavingOutProblems, namedToolsProblems, worded } from "../tools/registry";
+import { CODEMODE, codemodeAllowed, codemodeState } from "../tools/codemode";
+import { codemodeNotOn } from "../files/folder";
+import { problemAt } from "../files/header";
 import { UsageBook } from "./usage";
 import { StandingRecords, standingSession } from "../durable/standing";
 import { Standing, standingAgentsOf, standingKeysOf } from "../standing/standing";
@@ -59,6 +63,7 @@ import { type JobCore, prepareJob } from "../jobs/run";
 import { pathTurns } from "../sessions/carry";
 import type { PictureMeans } from "../tools/picture";
 import { Images, type PicturePlaces } from "./images";
+import { type ScriptPlaces, Scripts } from "./scripts";
 
 export { SHIPPED_GUIDANCE } from "./shipped";
 export { DEFAULT_SETTINGS, type Settings } from "./settings";
@@ -83,6 +88,13 @@ export interface CreateHarnessOptions extends HarnessOptions {
    * no worker can start, pictures are fitted on the harness's own thread, which the log says once.
    */
   pictures?: PicturePlaces;
+  /**
+   * Where code mode's two files lie (4.96), for a host that ships the harness inside one built file:
+   * `module`, `quickjs-wasi`'s `quickjs.wasm`; `worker`, the file the host built from
+   * `@earendil-works/pi-codemode/worker`. Each a path, or one relative to the built file. Where none is
+   * given, each is where the installed packages resolve it.
+   */
+  codemode?: ScriptPlaces;
 }
 
 function turnKey(scope: Scope): string {
@@ -115,7 +127,18 @@ export function createTestHarness(env: Environment, options: TestHarnessOptions 
   return harnessOf(env, options);
 }
 
-function harnessOf(env: Environment, options: TestHarnessOptions): Harness {
+function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
+  // The watches on the files guidance is loaded from, where the host gives a watch: what an agent's work reads of them before each request is read again only where a file changed. Every write through the files port is told to them as it answers (`Watches.writes`).
+  const watches = new Watches(given.files, given.log);
+  const files = watches.writes(given.files);
+  const env: Environment = new Proxy(given, {
+    get: (target, key) => {
+      if (key === "files") return files;
+      // The host's own members, on the host's own object, as a host of a class needs them.
+      const value: unknown = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
   const ids = options.ids ?? (() => crypto.randomUUID());
   // The ratio of characters to tokens each connection's own reports show (`model/ratio.ts`): every count of the harness's is made at it.
   const ratios = options.ratios ?? new Ratios();
@@ -147,6 +170,8 @@ function harnessOf(env: Environment, options: TestHarnessOptions): Harness {
   const listing = new SessionListing(env.store, env.log);
   // The one picture processor of the harness, found and compiled at its first use: what `picture_draw` works with, and what fits every picture an agent's model reads.
   const images = new Images(env.log, options.pictures);
+  // The one sandbox agents' scripts run in, made at the first script, where the owner has switched code mode on (4.96).
+  const scripts = new Scripts(options.codemode);
   // Every agent runs on pi durable, on a seat for each chat at work (task 4.112): over the chat's database where the host gives each a place (its `durable` port), the sessions' lines kept there, and each earlier build's database of the chat's root sessions carried into it at its open; in memory where it gives none, which keeps nothing.
   const seats = new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable, undefined, (user) => (options.models ?? layer).models?.(user) ?? layer.models(user), env.approvals, telemetry, (user) => images.fitting(env.clock, async () => (await readModelSettings(env.files, { user }, env.log)).pictureFit));
   // A chat's earlier databases: those the host's port finds where they lie, and those its store names, each once.
@@ -202,7 +227,7 @@ function harnessOf(env: Environment, options: TestHarnessOptions): Harness {
     ...(env.durable !== undefined ? { database: sessionDatabase(seats, env.durable, env.store, () => seats.latest) } : {}),
   });
   // The environment of this machine (Pi Durable's), made once: his commands, hooks and rules' commands run through it, in the folder the harness runs in.
-  const machine = new NodeExecutionEnv({ cwd: process.cwd() });
+  const machine = machineEnv();
   const external = new External({ files: env.files, switches: env.switches, secret: (user, name) => layer.toolSecret(user, name), log: env.log, shell: machine, kept: (user) => layer.serverSignIns(user) });
   // The harness's picture processor and the model layer's draw: what `picture_draw` works with in every run.
   const pictures: PictureMeans = { draw: (ask, call, signal) => layer.draw(ask, call, signal), images };
@@ -287,11 +312,11 @@ function harnessOf(env: Environment, options: TestHarnessOptions): Harness {
     holds: hub.holds,
     ended: (user, session) => (options.models ?? layer).ended?.(user, session),
   });
-  const jobs = new Jobs({ env, ids, models: options.models ?? layer, pictures, connections: layer.api, hub, usage, book, external, fields, seats, standing, sharedWindows: windowsAt, ratios });
-  const jobCore: JobCore = { env, ids, models: options.models ?? layer, pictures, connections: layer.api, hub, usage, book, external, fields, seats, standing, sharedWindows: windowsAt, jobs, ratios };
-  const core: TurnCore = { env, ids, models: options.models ?? layer, pictures, connections: layer.api, hub, usage, sessions: new Sessions(), book, jobs, external, fields, seats, standing, windows: inProcess, ratios };
+  const jobs = new Jobs({ env, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, book, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios });
+  const jobCore: JobCore = { env, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, book, external, fields, seats, watches, standing, sharedWindows: windowsAt, jobs, ratios };
+  const core: TurnCore = { env, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, sessions: new Sessions(), book, jobs, external, fields, seats, watches, standing, windows: inProcess, ratios };
   // A talk with an agent keeps its thread in a database of its own, so there is one only where the host gives each root session a place for one.
-  const talks = env.durable !== undefined ? new Talks({ core: { env, ids, models: options.models ?? layer, pictures, connections: layer.api, hub, usage, book, jobs, external, fields, seats, standing, sharedWindows: windowsAt, ratios }, seats, starting: (user) => layer.turnStarting(user) }) : undefined;
+  const talks = env.durable !== undefined ? new Talks({ core: { env, ids, models: options.models ?? layer, pictures, scripts, connections: layer.api, hub, usage, book, jobs, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios }, seats, starting: (user) => layer.turnStarting(user) }) : undefined;
   const turns = new Map<string, Turn>();
   // The owner's hand on the chat's standing sessions and its shared windows: those of its turn at work, else those at its head.
   hub.connect({
@@ -321,7 +346,9 @@ function harnessOf(env: Environment, options: TestHarnessOptions): Harness {
   const registryOf = async (scope: Scope | UserScope) => {
     const guidance = loadGuidance(env.files, scope);
     const [settings, texts] = await Promise.all([readSettings(guidance, env, scope), ownTexts(guidance)]);
-    const [ownTools, hostTools] = [listedTools(env, guidance, texts, settings, jobs), "chat" in scope ? await env.tools.all(scope) : []];
+    // Code mode is listed where the owner has switched it on for the user, as his runs are given it.
+    const listedScripts = (await codemodeAllowed(env.switches, scope.user)) ? scripts : undefined;
+    const [ownTools, hostTools] = [listedTools(env, guidance, texts, settings, jobs, listedScripts), "chat" in scope ? await env.tools.all(scope) : []];
     return { guidance, settings, registry: new Registry(ownTools, hostTools, await external.tools(guidance, settings, () => undefined, [...ownTools, ...hostTools].map((tool) => tool.name))) };
   };
   // An agent's opening block as the one builder makes it for a run starting now, for the pages: its stack, for a lead (the agent given
@@ -335,8 +362,9 @@ function harnessOf(env: Environment, options: TestHarnessOptions): Harness {
     const tools = definition === undefined ? [] : await worded(registry.hold(definition.tools).tools, guidance.as(agent));
     // Its own folder as its host gives an agent of the definition that plays no one.
     const own = await ownFolderOf(env.files, scope, { id: agent, definition: agent }, tools);
-    const block = await openingOf({ guidance, agent, definition, tools, isTool: (name) => registry.has(name), skills: definition?.skills, ...(lead !== undefined && form !== undefined ? { contract: { part: lead, form } } : {}), ...(own !== undefined ? { own } : {}) });
-    return { block, tools, settings, registry, ratio: await ratioFor(scope, agent, guidance, settings) };
+    const ratio = await ratioFor(scope, agent, guidance, settings);
+    const block = await openingOf({ guidance, agent, definition, tools, ratio, isTool: (name) => registry.has(name), skills: definition?.skills, ...(lead !== undefined && form !== undefined ? { contract: { part: lead, form } } : {}), ...(own !== undefined ? { own } : {}) });
+    return { block, tools, settings, registry, ratio };
   };
   // The characters to a token an agent of the definition is counted at, as its runs count it: its connection's own reports' ratio, else `tokens.charsPerToken`.
   const ratioFor = async (scope: Scope, agent: string, guidance: RunsOnDeps["guidance"], settings: RunsOnDeps["settings"] & Pick<Settings, "tokens">): Promise<number> => {
@@ -598,7 +626,7 @@ function harnessOf(env: Environment, options: TestHarnessOptions): Harness {
         const made = new Map<string, Opening>();
         for (const lead of leads) {
           const definition = await guidance.definition(lead);
-          const opened = definition === undefined ? undefined : await leadOpening({ env, scope, lead: { id: ids(), definition: lead }, guidance, definition, registry, settings, connection: await connectionOf({ connections: layer.api, scope, log: env.log, guidance, settings }, lead, {}), contract, slice });
+          const opened = definition === undefined ? undefined : await leadOpening({ env, scope, lead: { id: ids(), definition: lead }, guidance, definition, registry, settings, ratio: await ratioFor(scope, lead, guidance, settings), connection: await connectionOf({ connections: layer.api, scope, log: env.log, guidance, settings }, lead, {}), contract, slice });
           if (opened === undefined || opened === "no-tags") env.log.warn("Apply now could not make a lead's opening block afresh; its next run makes it.", { agent: lead, why: opened === undefined ? "no-definition" : opened });
           else made.set(lead, opened);
         }
@@ -675,11 +703,15 @@ function harnessOf(env: Environment, options: TestHarnessOptions): Harness {
     async problems(scope) {
       const guidance = loadGuidance(env.files, scope);
       // A per-agent key a config file sets where it is no longer read, which the host did not carry, is a problem of that file.
-      const [found, leaving, named, unread] = await Promise.all([guidance.problems(), guidance.leavingOut(), guidance.toolsNamed(), unreadProblems(guidance, env, scope)]);
+      const [found, leaving, named, unread] = await Promise.all([guidance.problems(), guidance.leavingOut(), guidance.toolsNamed(new Set([CODEMODE])), unreadProblems(guidance, env, scope)]);
       if (leaving.length === 0 && named.length === 0) return [...found, ...unread];
       // A tool file that leaves arguments out is judged against its tool as this scope's runs are given it, and a tool or a family an agent's folder names against those tools.
       const tools = (await registryOf(scope)).registry.all();
-      return [...found, ...unread, ...leavingOutProblems(leaving, tools), ...namedToolsProblems(named, tools)];
+      // Code mode named where the owner has not switched it on is a problem of its own: the tool is there, and waits for him.
+      const scriptsState = named.some((one) => one.what === "tool" && one.name === CODEMODE) ? await codemodeState(env.switches, scope.user) : "on";
+      const stands = scriptsState === "on" ? undefined : scriptsState;
+      const waits = stands === undefined ? [] : named.filter((one) => one.what === "tool" && one.name === CODEMODE);
+      return [...found, ...unread, ...leavingOutProblems(leaving, tools), ...namedToolsProblems(named.filter((one) => !waits.includes(one)), tools), ...(stands === undefined ? [] : waits.map((one) => problemAt({ path: one.path, level: one.level }, one.line, codemodeNotOn(one.mapping, one.name, stands))))];
     },
 
     async close() {
@@ -694,10 +726,13 @@ function harnessOf(env: Environment, options: TestHarnessOptions): Harness {
       // What the turns and jobs rendered is still on its way to the store: a closed harness writes nothing more.
       await fields.settled();
       await external.close();
+      await watches.close();
       await usage.settled();
       await book.settled();
       // Every root session's database, once its work has ended and what the turns wrote of it is kept.
       await seats.close();
+      // Every script still running in the sandbox is ended: the seats' close ended each one's call, so none is left but one no call holds.
+      await scripts.close();
       // The chats' indexes of their sessions are written after their files: a process that ends lists them as they stand next time.
       await listing.settled();
       await env.trace.flush();

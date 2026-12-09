@@ -12,8 +12,18 @@
 // the user (`UserScope`): its view is the two levels every chat shares, shipped then global, under
 // their mounts, and nothing of a character's or a chat's; it writes nowhere.
 
+import type { FileChange, FileWatcher, WatchTarget } from "@earendil-works/pi-durable/env";
 import type { AgentRef, RunScope, Scope, UserScope } from "./common";
 import type { JsonValue } from "./json";
+
+/**
+ * Pi's watch (Pi Durable's `FileSystem.watch`), its shapes as Pi has them, every path a path of the
+ * view (`FilesPort.watch`): a target, a change (`paths` changed at or below each path, perhaps
+ * spuriously; `overflow`, coverage was uncertain for a while, so everything watched may have
+ * changed; `failed`, the watch stopped and nothing follows) and the watcher (`mode`: `native`,
+ * changes reported within about two seconds, or `polling`, the files looked at again and again).
+ */
+export type { FileChange, FileWatcher, WatchTarget } from "@earendil-works/pi-durable/env";
 
 /** A level of the tree, farthest first: shipped < global < character < chat (§5.2). The nearer level wins a conflict. */
 export type LayerLevel = "shipped" | "global" | "character" | "chat";
@@ -399,4 +409,14 @@ export interface FilesPort {
    * `writable` empty. `Written.bytes` and `hash` are of the file's bytes, whatever wrote them.
    */
   write(scope: Scope | UserScope, path: string, op: FileOp, by: Writer | OwnerWrite): Promise<Written | Refused | Unapplied>;
+  /**
+   * Watches files of the view, as Pi's environment watches (`WatchTarget`, `FileChange`,
+   * `FileWatcher`), every path a path of the view: a target that leaves the view, passes through a
+   * link or is not a path is refused, nothing watched; a change is reported by the view paths it
+   * touched, only at or below a target and never of what the view does not hold; a link below a
+   * target is not followed. A target may be missing, its making a change. Coverage is established
+   * when the watcher is given: a change made after it is not missed while the watch stands. Without
+   * it, nothing is watched and every file is found as it stands at its next read.
+   */
+  watch?(scope: Scope | UserScope, targets: readonly WatchTarget[], onChange: (change: FileChange) => void): Promise<FileWatcher | Refused>;
 }

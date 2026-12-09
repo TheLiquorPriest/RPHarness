@@ -104,13 +104,13 @@ describe("permissions", () => {
 
 describe("switches", () => {
   const TOWER = { kind: "mcp-server", name: "dice-tower", target: "dice-tower --stdio" } as const;
-  /** The host's registry, each user's own: the dice tower switched on for `on` alone. */
+  /** The host's registry, each user's own: the dice tower switched on for `on` alone. `asked` is whom the tower's switch was asked for (a turn asks of code mode's too, as it starts). */
   const switchedOnFor = (on: string): SwitchesPort & { asked: string[] } => {
     const asked: string[] = [];
     return {
       asked,
       state: async (user, thing) => {
-        asked.push(user);
+        if (thing.name === TOWER.name) asked.push(user);
         return user === on && thing.name === TOWER.name && thing.target === TOWER.target ? "on" : "waiting";
       },
     };

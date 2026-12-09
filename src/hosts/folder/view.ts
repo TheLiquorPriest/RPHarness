@@ -3,10 +3,9 @@
 // (§5.1). Every path is normalized here before anything acts on it; a path that leaves the view or
 // passes through a link is refused.
 
-import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import type { AgentRef, FileKind, Layer, LayerLevel, Places, RefusalReason, RunScope, Writer } from "../../contract/index";
-import { codeOf } from "./disk";
+import type { FileInfo, HostDisk, Looked } from "../disk";
 
 /** Where each mounted level appears in the agents' view. A chat folder's own entry of one of these names is not reachable. */
 export const MOUNTS = { shipped: "@shipped/", global: "@global/", character: "@character/" } as const;
@@ -44,7 +43,8 @@ const TURN_FOLDERS = ["queries", "scratch", "output", "cache"] as const;
 /**
  * The global level's folders that are not part of it in the view: other chats, and the shipped
  * level, mounted on its own. They are hidden by what they are on disk, not by how a path spells
- * them: on a file system that ignores case, `CHATS` and `chatſ` are `chats`.
+ * them (their identity on the disk, `HostDisk.folderIdentity`): on a file system that ignores case,
+ * `CHATS` and `chatſ` are `chats`.
  */
 const GLOBAL_HIDDEN = ["chats", "defaults", "jobs"] as const;
 /** Where a user's jobs of no chat keep their notes and sessions, under the tree's folder: `jobs/<user's hash>/`, its notes folder and `sessions/` all that is in view there. */
@@ -113,6 +113,11 @@ export interface Located {
   kind: FileKind;
   /** What is there now. */
   is: "file" | "folder" | "none";
+  /** A file's size and when it last changed, as it was found. */
+  size?: number;
+  modified?: number;
+  /** What the file found is on its disk (Pi's `FileInfo`), to know that what is read is that file (`sameFile`). */
+  info?: FileInfo;
 }
 
 export type Lookup = { ok: true; at: Located } | { ok: false; path: string; reason: RefusalReason };
@@ -131,19 +136,6 @@ export function viewPath(level: LayerLevel, rest: readonly string[]): string {
   return level === "chat" ? rest.join("/") : `${MOUNTS[level]}${rest.join("/")}`;
 }
 
-/** A folder's identity on disk (its device and inode), without following a link; undefined when nothing is there or it is no folder. */
-async function folderIdentity(path: string): Promise<string | undefined> {
-  let found;
-  try {
-    found = await lstat(path, { bigint: true });
-  } catch (error) {
-    const code = codeOf(error);
-    if (code === "ENOENT" || code === "ENOTDIR") return undefined;
-    throw error;
-  }
-  return found.isDirectory() ? `${found.dev}:${found.ino}` : undefined;
-}
-
 /** Whether an entry right under a level's own folder, by its name as given, is part of the view. */
 export type TopView = (name: string) => Promise<boolean>;
 
@@ -153,20 +145,20 @@ export type TopView = (name: string) => Promise<boolean>;
  * files and its guidance folders by their exact names, every other folder there being a chat;
  * everything at the others.
  */
-export async function topView(loc: TreeLocation, level: LayerLevel): Promise<TopView> {
+export async function topView(d: HostDisk, loc: TreeLocation, level: LayerLevel): Promise<TopView> {
   const folder = levelFolder(loc, level);
   if (level === "global") {
     const hidden = new Set<string>();
     for (const name of GLOBAL_HIDDEN) {
-      const at = await folderIdentity(join(loc.files, name));
+      const at = await d.folderIdentity(join(loc.files, name));
       if (at !== undefined) hidden.add(at);
     }
     return async (name) => {
-      const at = await folderIdentity(join(folder, name));
+      const at = await d.folderIdentity(join(folder, name));
       return at === undefined || !hidden.has(at);
     };
   }
-  if (level === "character") return async (name) => CHARACTER_FOLDER_NAMES[name] === true || (await folderIdentity(join(folder, name))) === undefined;
+  if (level === "character") return async (name) => CHARACTER_FOLDER_NAMES[name] === true || (await d.folderIdentity(join(folder, name))) === undefined;
   return async () => true;
 }
 
@@ -189,7 +181,7 @@ export function levelFolder(loc: TreeLocation, level: LayerLevel): string {
  * (above the root, into a part of a mounted level that is not in the view, or, with no chat in view,
  * at a character's or a chat's level, the root among them), `link` (any part of it on disk is a link).
  */
-export async function locate(loc: TreeLocation, path: string): Promise<Lookup> {
+export async function locate(d: HostDisk, loc: TreeLocation, path: string): Promise<Lookup> {
   if (path.includes("\0") || path.includes("\\")) return { ok: false, path, reason: "invalid" };
   const segments: string[] = [];
   for (const part of path.split("/")) {
@@ -208,30 +200,18 @@ export async function locate(loc: TreeLocation, path: string): Promise<Lookup> {
   const jobSession = "jobs" in loc && level === "chat" && (rest[0] === NOTES_FOLDER || rest[0] === SESSIONS_FOLDER);
   if (!("chat" in loc) && (level === "chat" || level === "character") && !jobSession) return { ok: false, path: normalized, reason: "outside" };
   const top = rest[0];
-  if (top !== undefined && !(await (await topView(loc, level))(top))) return { ok: false, path: normalized, reason: "outside" };
+  if (top !== undefined && !(await (await topView(d, loc, level))(top))) return { ok: false, path: normalized, reason: "outside" };
 
   // Links are not followed (§5.1): every part that exists, from the tree's folder down, is looked at itself.
   const parts = [...levelBase(loc, level), ...rest];
-  let is: Located["is"] = "folder";
-  for (let i = 1; i <= parts.length; i++) {
-    let found;
-    try {
-      found = await lstat(join(loc.files, ...parts.slice(0, i)));
-    } catch (error) {
-      const code = codeOf(error);
-      if (code === "ENOENT" || code === "ENOTDIR") {
-        is = "none";
-        break;
-      }
-      throw error;
-    }
-    if (found.isSymbolicLink()) return { ok: false, path: normalized, reason: "link" };
-    if (!found.isDirectory()) {
-      is = i === parts.length && found.isFile() ? "file" : "none";
-      break;
-    }
-  }
-  return { ok: true, at: { path: normalized, level, rest, disk: join(loc.files, ...parts), kind: kindOf(level, rest), is } };
+  const looked = await d.look(loc.files, parts);
+  if (looked.is === "link") return { ok: false, path: normalized, reason: "link" };
+  return { ok: true, at: { path: normalized, level, rest, disk: join(loc.files, ...parts), kind: kindOf(level, rest), is: looked.is, ...(looked.is === "file" ? { size: looked.info.size, modified: looked.info.mtimeMs, info: looked.info } : {}) } };
+}
+
+/** What a path below a level's folder is now, each part looked at itself (`HostDisk.look`): for a file read from a walk, the look after its read. */
+export function lookAgain(d: HostDisk, loc: TreeLocation, level: LayerLevel, rest: readonly string[]): Promise<Looked> {
+  return d.look(loc.files, [...levelBase(loc, level), ...rest]);
 }
 
 /**

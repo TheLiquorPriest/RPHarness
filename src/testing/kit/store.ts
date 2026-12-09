@@ -180,7 +180,7 @@ function everyKind(agent: AgentRef): { [K in TraceKind]: Extract<TraceEvent, { k
     warm_unmade: { kind: "warm_unmade", why: "unreplayable" },
     warm_judged: { kind: "warm_judged", made: false, tokens: 900, counted: "reported", warmCost: 0.000285, missCost: 0.003105, savings: 0.00282, least: 0.05 },
     warm_unjudged: { kind: "warm_unjudged", why: "unpriced" },
-    tool_started: { kind: "tool_started", callId: "kit-call-1", tool: "kit_tally", args: { numbers: [1, 2] } },
+    tool_started: { kind: "tool_started", callId: "kit-call-1", tool: "kit_tally", args: { numbers: [1, 2] }, via: "codemode" },
     tool_update: { kind: "tool_update", callId: "kit-call-1", tool: "kit_tally", partial: { content: [{ type: "text", text: "counting" }] } },
     tool_ended: { kind: "tool_ended", callId: "kit-call-1", tool: "kit_tally", result: { content: [{ type: "text", text: "3" }] }, clean: true, endedRun: true, ms: 2 },
     rule_fired: { kind: "rule_fired", firing: { rule: "kit-quiet", path: ".rules/kit-quiet.md", level: "global", moment: "run-end", agent, action: "follow-up" } },

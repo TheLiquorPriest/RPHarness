@@ -15,6 +15,8 @@
 // Blocks 2 to 4 are placed when the lead's definition is given them (`prompt:*`, `session:carry`,
 // `briefing`). Anything else it is given by name is found as a sub-agent's is, and placed after the
 // briefing, laid out by the given part.
+import type { Watches } from "./watches";
+import { layAgain, pinsAgain } from "./pins";
 import { type Context, withAbortSignal } from "@earendil-works/chord/context";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Api, AssistantMessage, Model, ThinkingContent } from "@earendil-works/pi-ai";
@@ -46,6 +48,8 @@ import { Compactor, type EarlierTurns, saveBeforeCompaction } from "../sessions/
 import { entryOf } from "../sessions/runs";
 import { answer, type EditCall, type OwnTool, Registry, type ReplyWork, type ToolText, toolTextOf, type Words, type WriteCall } from "../tools";
 import type { PictureMeans } from "../tools/picture";
+import { codemodeAllowed } from "../tools/codemode";
+import type { Scripts } from "./scripts";
 import { worded } from "../tools/registry";
 import { type PullSizes, tokensOf as tokensIn } from "../tools/pull";
 import { DELEGATION_PART, GIVEN_PART, guidanceChange, guidanceChangedLine, leadOpening, type OpeningBlock, openingOf, ownFolderOf, pinsOf } from "./opening";
@@ -257,6 +261,8 @@ export interface TurnCore {
   models: ModelSource;
   /** What `picture_draw` draws and reads pictures with: the model layer's draw and the harness's one picture processor. */
   pictures: PictureMeans;
+  /** The harness's sandbox for scripts in code mode, which an agent holds where the owner has switched code mode on; none: code mode is held by none. */
+  scripts?: Scripts;
   /** The connections, to find the one a definition names. */
   connections: ModelsApi;
   hub: LiveHub;
@@ -272,6 +278,8 @@ export interface TurnCore {
   fields: PartFields;
   /** The root sessions' seats (build 2): the turn's agents run on its session's, kept where the host gives it a place, else in memory. */
   seats: Seats;
+  /** The watches on the files guidance is loaded from: what is read before each request is read again only where they say a file changed. None: it is read every time. */
+  watches?: Watches;
   /** The chat's standing sessions: the turn's run is the cause of the stretches its words wake, and its lead is the session `<its definition>` while it works. */
   standing: Standing;
   /** The process's shared windows, which every run of the harness reaches its windows through. None: the turn's have their own. */
@@ -518,6 +526,8 @@ export class Turn {
   #leadOn: { connection: string; model: string; effort?: Effort } | undefined;
   /** The characters to a token the lead is counted at, once its connection is known: what the sizes of its briefing are told at. */
   #leadRatio: (() => number) | undefined;
+  /** The characters to a token the lead's opening block is counted at: its connection's own reports' ratio as the turn starts, else `tokens.charsPerToken`. */
+  #opensAt = 0;
   /** The channels the reply may be shown through this run: what of it the player was shown, for a mark that it ended unfinished. */
   readonly #channels: TextChannel[] = [];
   /** The turn's `task` batches on its seat, written as they end. */
@@ -951,8 +961,10 @@ export class Turn {
     this.#facts = facts;
     // The rules go on from what they remembered where this run starts in the session file, or at the turn it follows in the scene before, so a swipe starts where the attempt it replaces did, and a continue where its turn left off.
     const memory = await memoryAt(session, env, scope, file.log, from, req.parent);
+    const watches = this.#c.watches;
     const rules = await guidance.ruleRun({
       facts,
+      ...(watches !== undefined ? { fresh: (read) => watches.fresh(scope, read) } : {}),
       ...(settings.ruleWindow !== undefined ? { window: settings.ruleWindow } : {}),
       patternTime: settings.patternTime,
       // A rule's glob of tools matches a tool by a name it bore before that no tool of the run bears now, as the registry knows them.
@@ -1001,6 +1013,7 @@ export class Turn {
     const shared = { ...this.#teamShared, places: new PlaceLine(settings.subAgents.agentsAtOnce) };
     const teamDeps: TeamDeps = {
       env: this.#env,
+      ...(this.#c.watches !== undefined ? { watches: this.#c.watches } : {}),
       // A dropped agent's pictures do not go with the reply; their files stay.
       dropped: (agent) => this.#unsend(agent.id),
       trace: this.#trace,
@@ -1059,7 +1072,9 @@ export class Turn {
     // The turn's run is the cause of every stretch its words wake, and tags every stretch that begins on words said under it: its trace, its stop, and what it lays in the writer that stands. Each stretch is a run of its own.
     this.#cause = standing.cause({ ids: { run: this.run, turn: scope.turn }, scope, trace: this.#trace, signal: this.#halt.signal, tags: true, lay: (key, input) => this.#lay(key, input) });
     // His servers' tools are named clear of the names RPH's own and the host's hold; a name one of his tools bore before that no tool bears now finds that tool.
-    const [ownTools, hostTools] = [this.#ownTools(texts, team, guidance), await env.tools.all(scope)];
+    // Code mode runs code: held only where the owner has switched it on for this user, as the turn starts.
+    const scripts = this.#c.scripts !== undefined && (await codemodeAllowed(env.switches, scope.user)) ? this.#c.scripts : undefined;
+    const [ownTools, hostTools] = [this.#ownTools(texts, team, guidance, scripts), await env.tools.all(scope)];
     const registry = new Registry(ownTools, hostTools, await this.#c.external.tools(guidance, settings, this.#words, [...ownTools, ...hostTools].map((tool) => tool.name)));
     this.#registry = registry;
     if (registry.shadowed.length > 0) this.#unheld("shadowed", req.lead, registry.shadowed, "Host tools that take the name of one of RPH's own are left out.");
@@ -1091,9 +1106,10 @@ export class Turn {
     // The block the session opened with: as memory holds it, or, after a restart or once the session is open again after a close, as its file keeps it. Made afresh, it is kept in the file.
     let opening = session.openings.get(req.lead) ?? keptOpening(file.log, req.lead);
     // Where a file it was made from changed since (its definition, an instruction, the contract, a tool's guide or description, the skills' index), it is made afresh as well, its tools declared again, and the lead is told what changed.
+    this.#opensAt = ratioOn(callTerms(settings, undefined, { ratios: this.#c.ratios, user: this.scope.user }), connection.label);
     const change = opening === undefined ? undefined : guidanceChange(opening, await this.#leadBlock(guidance, definition, template(contract), opening));
     if (opening === undefined || change !== undefined) {
-      const opened = await leadOpening({ env: this.#env, scope, lead: this.#lead, guidance, definition, registry, settings, connection, contract: template(contract), slice });
+      const opened = await leadOpening({ env: this.#env, scope, lead: this.#lead, guidance, definition, registry, settings, connection, ratio: this.#opensAt, contract: template(contract), slice });
       if (typeof opened === "string") return this.#outcome({ status: "failed", error: { code: opened, agent: req.lead } });
       opening = opened;
       file.add({ type: "opening", parent: begun.id, lead: req.lead, opening: opening as unknown as JsonObject });
@@ -1372,7 +1388,21 @@ export class Turn {
     this.#thoughts = this.#seat?.seat.kept !== true && places.turn !== undefined ? `${places.turn}${THINKING_FILE}` : undefined;
     const channel = this.#thoughts === undefined ? made : endsWatched(made, (message) => (this.#thought = message.content.filter((part): part is ThinkingContent => part.type === "thinking")));
     this.#channels.push(channel);
+    // Each file pinned for the lead, handed again before its next request where it changed (4.103): read as it was at the start, laid by the given part after its work so far, in the place of the copy before it in its window.
+    const watching = this.#c.watches;
+    const handedAgain =
+      watching === undefined
+        ? undefined
+        : pinsAgain({
+            watches: watching,
+            scope,
+            handed: givenFound,
+            pins: wanted.filter((item) => item.from === "pin").map((item) => item.ref),
+            find: async (names) => await this.#given(guidance, this.#lead, names.map((ref) => ({ ref, from: "again" as const })), slice),
+            lay: async (again) => layAgain(again, template(await guidance.part(GIVEN_PART)), leadWindow, env.clock.now()),
+          });
     const leadOptions: Omit<RunnerOptions, "loop"> = {
+      ...(handedAgain !== undefined ? { again: handedAgain } : {}),
       agent: this.#lead,
       trace: this.#trace,
       model: model.model,
@@ -1543,6 +1573,7 @@ export class Turn {
       agent: this.#req.lead,
       definition,
       tools,
+      ratio: this.#opensAt,
       isTool: (name) => registry?.has(name) ?? false,
       ...(situations !== undefined ? { situations } : {}),
       skills: definition.skills,
@@ -1564,7 +1595,7 @@ export class Turn {
     wanted: readonly Wanted[],
     slice: (ref: string, reader: AgentRef) => Promise<string | undefined>,
     atHand?: { slices: (kind: string, reader: AgentRef) => Promise<KindSlice[]>; holds(thing: string): boolean },
-  ): Promise<{ text: string; handed: string[]; found: HandedText[] }> {
+  ): Promise<{ text: string; handed: string[]; found: HandedText[]; missing: string[] }> {
     const [layout, delegation] = await Promise.all([guidance.part(GIVEN_PART), guidance.part(DELEGATION_PART)]);
     const given = await attach({ env: this.#env, scope: this.scope, lines: lines(delegation), most: this.#settings.perCall, moment: { task: "" }, slice, ...(atHand !== undefined ? { slices: atHand.slices, atHand: true as const } : {}), ...this.#sharedText() }, reader, wanted);
     // A slice of a kind given at hand that the reader's window holds already is that thing: nothing is laid twice.
@@ -1572,8 +1603,8 @@ export class Turn {
     const handed = given.blocks.map((block) => block.name);
     const found = given.blocks.map((block): HandedText => ({ name: block.name, text: block.text, ...(block.thing !== undefined ? { thing: block.thing } : {}), ...(block.title !== undefined ? { title: block.title } : {}), ...(block.slice !== undefined ? { slice: block.slice } : {}), ...(block.atHand === true ? { atHand: {} } : {}) }));
     const part = template(layout);
-    if (part === undefined) return { text: joined(given.blocks.map((block) => block.text)), handed, found };
-    return { text: joined([part.render({ ...(given.blocks.length > 0 ? { attachments: headed(found) } : {}), ...(given.missing.length > 0 ? { missing: given.missing } : {}) }).text]), handed, found };
+    if (part === undefined) return { text: joined(given.blocks.map((block) => block.text)), handed, found, missing: given.missing };
+    return { text: joined([part.render({ ...(given.blocks.length > 0 ? { attachments: headed(found) } : {}), ...(given.missing.length > 0 ? { missing: given.missing } : {}) }).text]), handed, found, missing: given.missing };
   }
 
   /** What an agent of a definition runs on and is held to in `run` (the general run where none is named), by the one order over the turn's files (`runMeans`). */
@@ -1759,7 +1790,7 @@ export class Turn {
     return texts;
   }
 
-  #ownTools(texts: ReadonlyMap<string, ToolText>, team: TeamWork, guidance: Guidance): OwnTool[] {
+  #ownTools(texts: ReadonlyMap<string, ToolText>, team: TeamWork, guidance: Guidance, scripts?: Scripts): OwnTool[] {
     return ownTools({
       // The agents' tools read through the turn's files, so a view still being written is waited for.
       env: this.#env,
@@ -1769,6 +1800,8 @@ export class Turn {
       pictures: this.#c.pictures,
       // A job an agent starts is recorded as started in the session that agent belongs to.
       rootOf: (agent) => this.#agentRuns().rootOf(agent),
+      ...(scripts !== undefined ? { scripts } : {}),
+      ...(this.#c.models.classifyWhole !== undefined ? { classifyWhole: this.#c.models.classifyWhole } : {}),
       // What a tool tells an agent of the turn is counted at that agent's own ratio.
       ratioOf: (agent) => this.#trace.ratioOf(agent.id),
       keptSessions: (scope) => this.#c.book.seatedSessions(scope),
@@ -2529,7 +2562,7 @@ export class Turn {
     const own = await ownFolderOf(this.#env.files, this.scope, ref, tools);
     // The writer runs in the general run, with no sampling of its own: the preset's comes by its settings.
     const means = await this.#means(guidance, name);
-    const block = await openingOf({ guidance, agent: name, definition, tools, isTool: (tool) => this.#registry?.has(tool) ?? false, skills: means.skills, fields: fieldsOf(ref), log: env.log, ...(own !== undefined ? { own } : {}) });
+    const block = await openingOf({ guidance, agent: name, definition, tools, ratio: ratioOn(callTerms(this.#settings, undefined, { ratios: this.#c.ratios, user: this.scope.user }), means.connection.label), isTool: (tool) => this.#registry?.has(tool) ?? false, skills: means.skills, fields: fieldsOf(ref), log: env.log, ...(own !== undefined ? { own } : {}) });
     const { connection } = means;
     const model = await this.#c.models.agentModel(connection.choice);
     this.#c.usage.gauge(this.scope, this.run, ref.id, model.limits.contextWindow?.tokens ?? 0, model.limits.maxTokens?.tokens ?? 0);
@@ -2600,7 +2633,22 @@ export class Turn {
     const window = await this.#windows?.open(ref, { session, placed: start.things, ratio: counted, rescue: rescueOf(gate, ref) });
     const parts = partsOf({ prompt: { at: promptAt, turn: this.#prompt }, given: [...givenFound, ...start.attached] });
     const loop = await this.#own(ref);
+    // Each file pinned for the writer, handed again before its next request where it changed (4.103), as the lead's are.
+    const watching = this.#c.watches;
+    const writerSlice = promptSlice(async () => this.#prompt, guidance, this.#reading());
+    const handedAgain =
+      watching === undefined
+        ? undefined
+        : pinsAgain({
+            watches: watching,
+            scope: this.scope,
+            handed: givenFound,
+            pins: wanted.filter((item) => item.from === "pin").map((item) => item.ref),
+            find: async (names) => await this.#given(guidance, ref, names.map((item) => ({ ref: item, from: "again" as const })), writerSlice),
+            lay: async (again) => layAgain(again, template(await guidance.part(GIVEN_PART)), window, this.#c.env.clock.now()),
+          });
     const runner = new AgentRunner({
+      ...(handedAgain !== undefined ? { again: handedAgain } : {}),
       agent: ref,
       trace: this.#trace,
       model: model.model,

@@ -271,6 +271,11 @@ const WORDS = {
   unnamed: (mapping: string) => `\`${mapping}\` has an entry with no name. It is left out.`,
 };
 
+/** The sentence of a `tools` entry that names code mode where the owner has not switched it on (4.96), `state` where it stands. */
+export function codemodeNotOn(mapping: string, name: string, state: "waiting" | "off"): string {
+  return state === "waiting" ? `\`${mapping}\` names ${name}, which runs scripts the agent writes, and it is not switched on yet. It is left out until the owner of the server switches it on.` : `\`${mapping}\` names ${name}, which runs scripts the agent writes, and it is switched off. It is left out until the owner of the server switches it on.`;
+}
+
 /** The sentence of a `before:` that names no entry of its mapping. */
 export function beforeNothing(name: string, mapping: string): string {
   return `\`before: ${name}\` names no entry of \`${mapping}\`, so this entry is laid in its own place.`;

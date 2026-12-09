@@ -17,7 +17,7 @@ const WAIT_MS = 30_000;
 
 /** The address the host's config names for web searches, if it names one. */
 async function addressOf(site: Site): Promise<string | undefined> {
-  const raw: unknown = await readJson(join(site.host, "config.json")).catch(() => undefined);
+  const raw: unknown = await readJson(site.disk, join(site.host, "config.json")).catch(() => undefined);
   const web = isRecord(raw) && isRecord(raw.web) ? raw.web : undefined;
   return typeof web?.address === "string" && web.address.trim() !== "" ? web.address.trim() : undefined;
 }

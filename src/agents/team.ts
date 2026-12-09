@@ -52,6 +52,8 @@ import { answer, type Held, type HeldTool, type Words } from "../tools";
 import { worded } from "../tools/registry";
 import { keptReaches } from "../tools/files";
 import { reachableName, TOOL_USE } from "../tools/search";
+import type { Watches } from "../harness/watches";
+import { layAgain, pinsAgain } from "../harness/pins";
 import { changedText, guidanceChange, guidanceChangedLine, type OpeningBlock, type OpeningMark, openingOf, ownFolderOf, pinsOf } from "../harness/opening";
 import { lines, type RunMeans } from "../harness/means";
 import { attach, type Given, type GivenBlock, type Hands, joined, headed, type KindSlice, marksOff, thingOf, type Wanted } from "./attachments";
@@ -116,6 +118,8 @@ export interface Batches {
 /** What the turn gives its team. What the turn decides after making the team is asked for when it is needed. */
 export interface TeamDeps {
   env: Pick<Environment, "files" | "chat" | "lore" | "events" | "log">;
+  /** The watches on the files guidance is loaded from: an agent's check before each request of what of its opening block no longer stands reads again only where they say a file changed. None: it reads every time. */
+  watches?: Watches;
   /** The turn's trace. Every agent of the turn writes through it, so each is counted and shown under its own name; its scope is where they work. */
   trace: RunTrace;
   /** The turn's guidance: definitions, stacks, parts. */
@@ -1105,6 +1109,8 @@ export class Team implements TeamWork {
     const terms = d.terms(means.sampling);
     // Once its runner counts it, at the connection its calls go on now (`RunTrace.ratioOf`).
     const ratio = (): number => d.trace.ratioOf(ref.id) ?? ratioOn(terms, connection.label);
+    // What its opening block is counted at: the ratio as the block is made, which the block made again for a change is counted at too.
+    const opensAt = ratio();
     // A tool it does not hold, but reaches through `tool_use`, is answered so when it calls it by name; the door's lines name only a tool it holds or reaches.
     const reachable = reachableName(tools, definition.outOfReach, (name) => d.hold([name]).tools[0], definition.toolStates);
     const gate = d.gate(ref, origin.parent, tools, ownOf(ratio, tools, reachable, (name) => d.hold([name]).tools[0], (name) => leavesOf(d.guidance.as(definition.name), name)));
@@ -1112,7 +1118,7 @@ export class Team implements TeamWork {
     const ownFolder = await ownFolderOf(d.env.files, d.trace.scope, ref, tools);
     // What its definition's `opening:` names, found for it now, as its `given:` is, and laid in its opening block: every agent's, whether it stands or not (a stretch's at each stretch). A fork holds them already, in the block its caller's window holds.
     const opened = definition.opening.length === 0 ? undefined : await this.#opened(definition, ref, moment, own);
-    const block = await openingOf({ guidance: d.guidance, agent: definition.name, definition, tools, isTool: (name) => d.hold([name]).tools.length > 0, skills: means.skills, fields, log: d.env.log, ...(ownFolder !== undefined ? { own: ownFolder } : {}), ...(opened !== undefined ? { items: { given: opened, layout: own.given } } : {}) });
+    const block = await openingOf({ guidance: d.guidance, agent: definition.name, definition, tools, ratio: opensAt, isTool: (name) => d.hold([name]).tools.length > 0, skills: means.skills, fields, log: d.env.log, ...(ownFolder !== undefined ? { own: ownFolder } : {}), ...(opened !== undefined ? { items: { given: opened, layout: own.given } } : {}) });
     origin.opening?.(block);
     const instructions = block.text;
     // What its definition names for the purpose the call names, less what the call leaves out; what the call attaches; and each file pinned for it, read whole now (R-174).
@@ -1190,7 +1196,25 @@ export class Team implements TeamWork {
     const openingLaid = laid !== undefined && instructions !== "";
     const settings = fixed === undefined ? undefined : { ...(fixed.sampling !== undefined ? { sampling: fixed.sampling } : {}), ...(fixed.maxTokens !== undefined ? { maxTokens: fixed.maxTokens } : {}) };
     const parts = partsOf({ given: found, ...(laid !== undefined ? { prompt: { at: promptAt, turn: fixed?.prompt } } : {}) });
+    // Each file pinned for it, handed again before its next request where it changed (4.103): read as it was at its start, through its door, laid by its given part after its work so far, in the place of the copy before it in its window.
+    const watching = d.watches;
+    const where = d.trace.scope;
+    const handedAgain =
+      watching === undefined || where.chat === undefined
+        ? undefined
+        : pinsAgain({
+            watches: watching,
+            scope: { user: where.user, chat: where.chat, session: where.session, ...(where.turn !== undefined ? { turn: where.turn } : {}) },
+            handed: given.blocks,
+            pins: wanted.list.filter((item) => item.from === "pin").map((item) => item.ref),
+            find: async (names) => {
+              const now = await attach({ env: d.env, scope: where, lines: own.lines, most: d.perCall(), moment, ...(slice !== undefined ? { slice } : {}), ...this.#draft(), ...this.#sharedText() }, ref, names.map((name) => ({ ref: name, from: "again" as const })));
+              return { found: now.blocks.map((block) => handedText(block, undefined)), missing: now.missing };
+            },
+            lay: async (again) => layAgain({ ...again, items: await doored(gate, again.items, holds, laidAt) }, own.given, agentWindow, d.trace.clock.now()),
+          });
     const options: Omit<RunnerOptions, "loop"> = {
+      ...(handedAgain !== undefined ? { again: handedAgain } : {}),
       agent: ref,
       trace: d.trace,
       model: model.model,
@@ -1226,11 +1250,11 @@ export class Team implements TeamWork {
       ...(d.atRunEnd !== undefined ? { atRunEnd: () => d.atRunEnd?.(ref, origin.parent) ?? Promise.resolve(undefined) } : {}),
       // A run that goes on past an edit (a job's agent; one continued) is told what of its block no
       // longer stands, against its block made again from the files as they stand (R-128).
-      changed: async () => {
+      changed: this.#kept(async () => {
         const now = loadGuidance(d.env.files, d.trace.scope);
         const [current, forRun, notices] = await Promise.all([now.definition(definition.name), now.definition(definition.name, run), now.as(definition.name).part("notices")]);
-        return changedText(block, await openingOf({ guidance: now, agent: definition.name, definition: current, tools, isTool: (name) => d.hold([name]).tools.length > 0, skills: forRun?.skills, fields, ...(ownFolder !== undefined ? { own: ownFolder } : {}) }), notices);
-      },
+        return changedText(block, await openingOf({ guidance: now, agent: definition.name, definition: current, tools, ratio: opensAt, isTool: (name) => d.hold([name]).tools.length > 0, skills: forRun?.skills, fields, ...(ownFolder !== undefined ? { own: ownFolder } : {}) }), notices);
+      }),
       operation: origin.operation,
       ...(origin.purpose !== undefined ? { purpose: origin.purpose } : {}),
       reader: (ctx, question, read) => this.reader(question, read, ctx),
@@ -1690,6 +1714,13 @@ export class Team implements TeamWork {
     const left = wanted.left.map((ref) => words("preview_left", { ref }));
     const text = [head, ...rows, ...left].filter((line): line is string => line !== undefined && line !== "").join("\n");
     return said(text, { details: { preview: true, agent: definition.name, ...(call.for !== undefined ? { for: call.for } : {}), items, ...(wanted.left.length > 0 ? { left: wanted.left } : {}) } });
+  }
+
+  /** A read of the run's guidance kept by the watches (`Watches.fresh`): read again only where they say a file changed; read every time where there are none, or no chat. */
+  #kept(read: () => Promise<string>): () => Promise<string> {
+    const scope = this.#d.trace.scope;
+    const watches = this.#d.watches;
+    return watches !== undefined && scope.chat !== undefined ? watches.fresh({ user: scope.user, chat: scope.chat, session: scope.session }, read) : read;
   }
 
   /**

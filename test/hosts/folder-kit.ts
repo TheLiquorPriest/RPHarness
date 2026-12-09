@@ -114,6 +114,7 @@ export const folderKitFactory: KitFactory = async (seed, place) => folderKitHost
 
 /** What the folder host gives of the optional ports the kit asks for. */
 export const FOLDER_GIVES: KitGives = {
+  watch: true,
   standing: true,
   line: true,
   source: true,

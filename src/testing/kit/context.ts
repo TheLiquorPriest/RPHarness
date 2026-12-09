@@ -2,8 +2,8 @@
 // state, and a few measures the cases take (hashes, a picture of every file in the view).
 
 import { createHash } from "node:crypto";
-import { access, readdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { type HostDisk, hostDisk, machineEnv } from "../../hosts/disk";
 import type { Environment, FileHit, FilesPort, Found, Layer, LayerLevel, PromptMessage, Refused, Scope } from "../../contract/index";
 import type { KitGives } from "./play";
 import type { KitSeed } from "./seed";
@@ -118,19 +118,13 @@ export async function viewPicture(files: FilesPort, scope: Scope): Promise<Recor
   return picture;
 }
 
-/** Every path under a folder whose last part is `name`, at any depth, links passed over. */
-export async function pathsNamed(folder: string, name: string): Promise<string[]> {
-  let found;
-  try {
-    found = await readdir(folder, { withFileTypes: true });
-  } catch {
-    return [];
-  }
+/** Every path under a folder whose last part is `name`, at any depth, links passed over, looked at through `disk` (Pi's environment of this machine). */
+export async function pathsNamed(folder: string, name: string, disk: HostDisk = hostDisk(machineEnv(), { flushFolders: false })): Promise<string[]> {
   const out: string[] = [];
-  for (const d of found) {
+  for (const d of (await disk.list(folder).catch(() => undefined)) ?? []) {
     const at = join(folder, d.name);
     if (d.name === name) out.push(at);
-    if (d.isDirectory() && !d.isSymbolicLink()) out.push(...(await pathsNamed(at, name)));
+    if (d.kind === "directory") out.push(...(await pathsNamed(at, name, disk)));
   }
   return out;
 }
@@ -138,13 +132,16 @@ export async function pathsNamed(folder: string, name: string): Promise<string[]
 /**
  * Where a file named `name` landed that a host should never have written: anywhere under `place`,
  * where the host keeps everything, or right beside `place` or any folder above it, where a path
- * that climbed out of the view would put it.
+ * that climbed out of the view would put it. A look at the disk itself, past the host's ports, is
+ * what this case is about, since a host's ports see nothing outside its view: it is made through
+ * Pi's environment of this machine, where the kit's places are.
  */
 export async function landed(place: string, name: string): Promise<string[]> {
-  const out = await pathsNamed(place, name);
+  const disk = hostDisk(machineEnv(), { flushFolders: false });
+  const out = await pathsNamed(place, name, disk);
   for (let folder = dirname(place); ; folder = dirname(folder)) {
     const at = join(folder, name);
-    if (await access(at).then(() => true, () => false)) out.push(at);
+    if ((await disk.info(at).catch(() => undefined)) !== undefined) out.push(at);
     if (dirname(folder) === folder) break;
   }
   return out;

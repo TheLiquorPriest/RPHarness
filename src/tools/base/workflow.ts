@@ -53,6 +53,8 @@ export function workflowTool(deps: BaseToolsDeps, own: WorkflowDeps): OwnTool {
   const { guidance } = deps;
   return {
     name: WORKFLOW,
+    // The model's alone: its answer is the phase's instructions, and its document records them as given to the agent, which a script's call would record unread.
+    callers: ["model"],
     // It moves the agent's own workflow on: calls of one answer that move it take effect in the answer's order.
     touches: () => ["workflow"],
     family: WORKFLOW,

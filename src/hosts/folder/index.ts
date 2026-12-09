@@ -36,19 +36,21 @@
 //
 // It serves one user or several; a chat whose `chat.json` names its user is refused to anyone else.
 // Two users' chats are told apart by their ids: one chat id is one chat.
+//
+// Built on Pi: every port does its work on the disk through one environment of Pi's (`FolderHost.disk`,
+// this machine's `NodeExecutionEnv` unless another is given), and its tools run their commands in it.
 
-import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { join } from "node:path";
-import { existsSync } from "node:fs";
-import { readdir } from "node:fs/promises";
 import type { Clock, Environment, Harness, Log, Scope } from "../../contract/index";
 import { folderApprovals } from "./approvals";
 import packageJson from "../../../package.json";
 import { fileLog, machineClock } from "./basics";
 import { folderChat } from "./chat";
 import { folderNames, folderTurns } from "./turns";
-import { Appender, safeId, Serial, sha256, writeJson } from "./disk";
-import { folderEvents, putBack } from "./events";
+import { type ExecutionEnv, type HostDisk, hostDisk, machineEnv } from "../disk";
+import { Appender, safeId, sha256, writeJson } from "./disk";
+import { diskConfig } from "./config";
+import { backPlan, folderEvents, putBack } from "./events";
 import { JOBS_FOLDER, NOTES_FOLDER, SESSIONS_FOLDER } from "./view";
 import { folderFacts } from "./facts";
 import { folderFiles } from "./files";
@@ -84,11 +86,15 @@ export interface FolderHostOptions {
   log?: Log;
   /** Runs the harness's agents on pi durable (build 2), as it does unless this is `false`: each root session's database is `sessions/<session>/rph.sqlite` in its chat's folder, or in the user's jobs folder for a job of no chat. `"read"`: every database is opened to read alone, for a host that only looks. `false`: every agent runs on a seat in memory and every session is its `.jsonl` file, as before build 2. */
   durable?: boolean | "read";
+  /** The environment of Pi's every port of the host does its work on the disk through, and its tools run their commands in: this machine's (`machineEnv`, a watch as `host/config.json` sets it) when absent. */
+  env?: ExecutionEnv;
 }
 
 export interface FolderHost extends Environment {
   /** The directory. */
   readonly dir: string;
+  /** Where its ports do their work on the disk: Pi's environment (`disk.env`) and what is done there through it. */
+  readonly disk: HostDisk;
   /** Gives the host the prompt it received for a turn (`scope.turn`): what its prompt port lays out and its lore port says activated. `parent`: the turn the request follows, as `TurnRequest.parent` writes it; absent, the newest turn on the chat's line. The turn joins the line there (`chat.line`). */
   givePrompt(scope: Scope, prompt: GivenPrompt, parent?: string | null): Promise<void>;
   /** A turn left the path (a swipe, a delete): the notes agents wrote in it read as they stood before it, save one changed since. The host tells RPH too (`Harness.turnLeft`). */
@@ -99,14 +105,21 @@ export interface FolderHost extends Environment {
   close(): Promise<void>;
 }
 
+/** The disk of the folder host over `dir`: on `env`, this machine's when absent, made with a watch as `host/config.json` sets it; its keys of the disk read once, as it is made. */
+export async function folderDisk(dir: string, env?: ExecutionEnv): Promise<HostDisk> {
+  const config = await diskConfig(env ?? machineEnv(), join(dir, "host"));
+  return hostDisk(env ?? machineEnv({ watch: config.watch }), { flushFolders: config.flushFolders });
+}
+
 export async function createFolderHost(options: FolderHostOptions): Promise<FolderHost> {
-  const site = new Site(options.dir, options.user);
+  const disk = await folderDisk(options.dir, options.env);
+  const env = disk.env;
+  const site = new Site(options.dir, options.user, disk);
   const clock = options.clock ?? machineClock;
   // A line the log cannot write has nowhere else to go but the process's own error stream.
-  const appender = new Appender((path, error) => console.error(`The folder host could not write to ${path}:`, error));
+  const appender = new Appender(site.disk, (path, error) => console.error(`The folder host could not write to ${path}:`, error));
   const log = options.log ?? fileLog(join(site.host, "log.jsonl"), appender, clock);
-  const fileSerial = new Serial();
-  const files = folderFiles(site, fileSerial, log);
+  const files = folderFiles(site, log);
   const switches = folderSwitches(site);
   const turns = folderTurns(site, () => clock.now());
   const approvals = folderApprovals(site, log);
@@ -115,13 +128,14 @@ export async function createFolderHost(options: FolderHostOptions): Promise<Fold
     id: "folder",
     version: packageJson.version,
     dir: options.dir,
+    disk,
     files,
     chat: { ...folderChat(site), line: turns.line, source: turns.source },
     names: folderNames(site),
     lore: folderLore(site),
     prompt: folderPrompt(site, clock),
     stores: folderStores(site),
-    tools: folderTools(site, files, options.manifest ?? join(site.host, "tools.json"), options.tools ?? {}, log, switches, new NodeExecutionEnv({ cwd: process.cwd() })),
+    tools: folderTools(site, files, options.manifest ?? join(site.host, "tools.json"), options.tools ?? {}, log, switches, env),
     searchers: await folderSearchers(site),
     web: folderWeb(site),
     approvals,
@@ -131,7 +145,7 @@ export async function createFolderHost(options: FolderHostOptions): Promise<Fold
     models: folderModels(site),
     store: folderStore(site),
     trace: folderTrace(site, appender, log),
-    events: folderEvents(site, clock, fileSerial, appender),
+    events: folderEvents(site, clock, appender),
     clock,
     log,
     // Each chat's database in the chat's folder, beside its sessions, and each root session's of no chat in its own folder under the user's jobs; where an earlier build kept a root session's, in that session's folder. Unless the host is made to run its agents in memory.
@@ -150,27 +164,37 @@ export async function createFolderHost(options: FolderHostOptions): Promise<Fold
             },
             async earlierSessions(owner: { user: string; chat: string }) {
               const folder = join(await site.chatLevel(owner), SESSIONS_FOLDER);
-              const names = await readdir(folder).catch(() => [] as string[]);
-              return names.filter((name) => existsSync(join(folder, name, "rph.sqlite"))).sort();
+              const names = ((await disk.list(folder)) ?? []).map((entry) => entry.name);
+              const found = await Promise.all(names.map(async (name) => ((await disk.info(join(folder, name, "rph.sqlite"))) !== undefined ? [name] : [])));
+              return found.flat().sort();
             },
             ...(options.durable === "read" ? { readOnly: true as const } : {}),
           },
         }
       : {}),
 
-    async givePrompt(scope, prompt, parent) {
-      await site.chat(scope);
-      if (scope.turn === undefined) throw new Error("A prompt is given for a turn, and this scope names none.");
-      const path = promptPath(site, scope.chat, scope.turn);
-      await writeJson(path, givenPrompt(path, prompt));
-      await turns.asked({ ...scope, turn: scope.turn }, parent);
+    givePrompt(scope, prompt, parent) {
+      // The prompt's file and the line of turns take their turns in the place it was given in.
+      return site.disk.inOrder(async (place) => {
+        await site.chat(scope);
+        if (scope.turn === undefined) throw new Error("A prompt is given for a turn, and this scope names none.");
+        const path = promptPath(site, scope.chat, scope.turn);
+        const kept = givenPrompt(path, prompt);
+        const [given, line] = await place.turns([path, turns.path(scope.chat)]);
+        await given!.run(() => writeJson(site.disk, path, kept));
+        await turns.asked({ ...scope, turn: scope.turn }, parent, line);
+      });
     },
 
-    async turnLeft(scope) {
-      await site.chat(scope);
-      if (scope.turn === undefined) throw new Error("A turn leaves the path, and this scope names none.");
-      await turns.left({ ...scope, turn: scope.turn });
-      return putBack(site, fileSerial, scope, scope.turn, (line) => line.path.startsWith(`${NOTES_FOLDER}/`));
+    turnLeft(scope) {
+      return site.disk.inOrder(async (place) => {
+        await site.chat(scope);
+        if (scope.turn === undefined) throw new Error("A turn leaves the path, and this scope names none.");
+        const plan = await backPlan(site, scope, scope.turn, (line) => line.path.startsWith(`${NOTES_FOLDER}/`));
+        const [line, ...back] = await place.turns([turns.path(scope.chat), ...plan.back.map((b) => b.disk)]);
+        await turns.left({ ...scope, turn: scope.turn }, line);
+        return putBack(site, plan, back);
+      });
     },
 
     close: () => appender.flush(),

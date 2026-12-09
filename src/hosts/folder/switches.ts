@@ -38,19 +38,22 @@ function entries(value: unknown): SwitchEntry[] {
 
 /** The file as it stands; an empty one where there is none. */
 export async function readSwitches(site: Site): Promise<SwitchesFile> {
-  const raw: unknown = await readJson(switchesPath(site));
+  const raw: unknown = await readJson(site.disk, switchesPath(site));
   return { on: entries(isRecord(raw) ? raw.on : undefined), off: entries(isRecord(raw) ? raw.off : undefined) };
 }
 
 /** Switches a thing on for a user (its exact target), or off, and writes the file: the operator's own act, from the host's command line. */
 export async function setSwitch(site: Site, user: string, thing: Switchable, state: "on" | "off"): Promise<void> {
-  const file = await readSwitches(site);
-  const same = (e: SwitchEntry): boolean => e.kind === thing.kind && e.name === thing.name;
-  const on = file.on.filter((e) => !(same(e) && (e.user === undefined || e.user === user)));
-  const off = file.off.filter((e) => !same(e));
-  if (state === "on") on.push({ kind: thing.kind, name: thing.name, target: thing.target, user });
-  else off.push({ kind: thing.kind, name: thing.name });
-  await writeJson(switchesPath(site), { on, off });
+  const path = switchesPath(site);
+  await site.disk.one(path, async () => {
+    const file = await readSwitches(site);
+    const same = (e: SwitchEntry): boolean => e.kind === thing.kind && e.name === thing.name;
+    const on = file.on.filter((e) => !(same(e) && (e.user === undefined || e.user === user)));
+    const off = file.off.filter((e) => !same(e));
+    if (state === "on") on.push({ kind: thing.kind, name: thing.name, target: thing.target, user });
+    else off.push({ kind: thing.kind, name: thing.name });
+    await writeJson(site.disk, path, { on, off });
+  });
 }
 
 export function folderSwitches(site: Site): SwitchesPort {

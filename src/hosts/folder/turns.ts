@@ -3,11 +3,11 @@
 // across the chat's sessions, with the turns that left the path; and the characters its chat keeps,
 // which a `plays` is found among. It makes no branches.
 
-import { appendFile, mkdir } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import type { AgentRef, ChatPort, NamesPort, Scope } from "../../contract/index";
 import { isRecord } from "../../contract/json";
-import { readLines, Serial } from "./disk";
+import type { Turn } from "../disk";
+import { readLines } from "./disk";
 import type { Site } from "./site";
 
 /** A line of `turns.jsonl`: a turn met, after `parent` (null: after none); or a turn that left the path. */
@@ -20,27 +20,28 @@ interface Turns {
 }
 
 export interface FolderTurns {
-  /** A turn the host was given a prompt for, after the turn its request follows: `parent` as `TurnRequest.parent` writes it, absent for the newest turn on the path. A turn met before keeps its first record. */
-  asked(scope: Scope & { turn: string }, parent?: string | null): Promise<void>;
-  /** A turn that left the path. */
-  left(scope: Scope & { turn: string }): Promise<void>;
+  /** Where the chat's records of its turns are: the file `asked` and `left` change, for a door that takes their turn in its own place. */
+  path(chat: string): string;
+  /** A turn the host was given a prompt for, after the turn its request follows: `parent` as `TurnRequest.parent` writes it, absent for the newest turn on the path. A turn met before keeps its first record. In the records' turn taken now, or in `turn`, taken by its door. */
+  asked(scope: Scope & { turn: string }, parent?: string | null, turn?: Turn): Promise<void>;
+  /** A turn that left the path; in the records' turn taken now, or in `turn`. */
+  left(scope: Scope & { turn: string }, turn?: Turn): Promise<void>;
   line: NonNullable<ChatPort["line"]>;
   source: NonNullable<ChatPort["source"]>;
 }
 
 export function folderTurns(site: Site, now: () => number): FolderTurns {
   const path = (chat: string): string => join(site.chatRecords(chat), "turns.jsonl");
-  // One chat's records are read and written one change at a time, so a turn is met once.
-  const serial = new Serial();
+  // One chat's records are read and written one change at a time (the file's own turns, `HostDisk.one`), so a turn is met once.
+  const one = <T>(chat: string, change: () => Promise<T>, turn?: Turn): Promise<T> => (turn !== undefined ? turn.run(change) : site.disk.one(path(chat), change));
 
   async function write(chat: string, line: TurnLine): Promise<void> {
-    await mkdir(dirname(path(chat)), { recursive: true });
-    await appendFile(path(chat), `${JSON.stringify(line)}\n`, "utf8");
+    await site.disk.append(path(chat), `${JSON.stringify(line)}\n`);
   }
 
   async function read(chat: string): Promise<Turns> {
     const turns: Turns = { parents: new Map(), left: new Set() };
-    for (const raw of await readLines(path(chat))) {
+    for (const raw of await readLines(site.disk, path(chat))) {
       if (!isRecord(raw) || typeof raw.turn !== "string") continue;
       if (raw.left === true) turns.left.add(raw.turn);
       else if (!turns.parents.has(raw.turn) && (typeof raw.parent === "string" || raw.parent === null)) turns.parents.set(raw.turn, raw.parent);
@@ -74,20 +75,26 @@ export function folderTurns(site: Site, now: () => number): FolderTurns {
   }
 
   return {
-    asked(scope, parent) {
-      return serial.run(scope.chat, async () => {
-        const turns = await read(scope.chat);
-        if (!turns.parents.has(scope.turn)) await write(scope.chat, { turn: scope.turn, parent: parent === undefined ? head(turns) : parent, at: now() });
-      });
+    path,
+
+    asked(scope, parent, turn) {
+      return one(
+        scope.chat,
+        async () => {
+          const turns = await read(scope.chat);
+          if (!turns.parents.has(scope.turn)) await write(scope.chat, { turn: scope.turn, parent: parent === undefined ? head(turns) : parent, at: now() });
+        },
+        turn,
+      );
     },
 
-    left(scope) {
-      return serial.run(scope.chat, () => write(scope.chat, { turn: scope.turn, left: true, at: now() }));
+    left(scope, turn) {
+      return one(scope.chat, () => write(scope.chat, { turn: scope.turn, left: true, at: now() }), turn);
     },
 
     async line(scope, asked) {
       await site.chat(scope);
-      const turns = await serial.run(scope.chat, () => read(scope.chat));
+      const turns = await one(scope.chat, () => read(scope.chat));
       const line = lineOf(turns, scope.turn ?? head(turns));
       const place = new Map(line.map((turn, i) => [turn, i]));
       return asked.map((turn) => place.get(turn) ?? null);

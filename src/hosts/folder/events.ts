@@ -9,19 +9,19 @@
 // it was told or traced: their lines and their jobs' lines of `events.jsonl` and `trace.jsonl`, the
 // streamed text of each run those lines name (`deltas/<run>.jsonl`), and each session's folder of
 // its own records (`sessions/<session>/`, its list of tools). `events.jsonl` and `trace.jsonl` are
-// logs that only grow: each is written again whole without those lines, in the same order as the
-// lines appended to it, so no line is lost between, and moved over the old one. The job records are
+// logs that only grow: each is written again whole without those lines (`HostDisk.replace`), in the
+// file's turn among the lines appended to it (`HostDisk.one`), so no line is lost between. The job records are
 // the store's, which the forget takes out through it. Its own records of the turns they played go too
 // (the prompt it was given for each, and where the turn found it), whoever else's lines name the turn,
 // with the lines of their agents' writes there; and the folders and files of the tree the forget
 // names, exactly those.
 
 import { randomUUID } from "node:crypto";
-import { readFile, rm } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import type { Clock, RunScope, Scope, TurnEvents } from "../../contract/index";
-import type { Appender, Serial } from "./disk";
-import { readLines, safeId, sha256, writeWhole } from "./disk";
+import type { Turn } from "../disk";
+import type { Appender } from "./disk";
+import { readLines, safeId, sha256 } from "./disk";
 import { journalPath } from "./files";
 import type { JournalLine } from "./shape";
 import { journalLine } from "./shape";
@@ -48,9 +48,14 @@ function ofForgotten(value: unknown, sessions: ReadonlySet<string>, jobs: Readon
   return typeof id === "string" && jobs.has(id);
 }
 
-export function folderEvents(site: Site, clock: Clock, fileSerial: Serial, appender: Appender): TurnEvents {
-  async function keep(scope: RunScope, kind: string, fields: Record<string, unknown>): Promise<void> {
-    await appender.append(eventsPath(site, scope), { at: clock.now(), scope, kind, ...fields });
+export function folderEvents(site: Site, clock: Clock, appender: Appender): TurnEvents {
+  const disk = site.disk;
+  /** Removes a file in its turn; nothing there is no failure. */
+  const removeFile = (path: string): Promise<void> => disk.one(path, () => disk.remove(path, true));
+
+  /** Keeps an event in the order told: in the file's turn taken now, or in `turn`, taken by its door. */
+  async function keep(scope: RunScope, kind: string, fields: Record<string, unknown>, turn?: Turn): Promise<void> {
+    await appender.append(eventsPath(site, scope), { at: clock.now(), scope, kind, ...fields }, turn);
   }
 
   return {
@@ -66,10 +71,15 @@ export function folderEvents(site: Site, clock: Clock, fileSerial: Serial, appen
 
     gapCheck: (scope, check) => keep(scope, "gapCheck", { check }),
 
-    async dropStaged(scope, agent) {
-      site.check(scope);
-      const { restored, kept } = scope.turn === undefined ? { restored: [], kept: [] } : await putBack(site, fileSerial, scope, scope.turn, (line) => line.agent.id === agent.id);
-      await keep(scope, "dropStaged", { agent, restored, kept });
+    dropStaged(scope, agent) {
+      // Its files and its event take their turns in the place it was asked in.
+      return site.disk.inOrder(async (place) => {
+        site.check(scope);
+        const plan = scope.turn === undefined ? { back: [], paths: [] } : await backPlan(site, scope, scope.turn, (line) => line.agent.id === agent.id);
+        const [event, ...back] = await place.turns([eventsPath(site, scope), ...plan.back.map((b) => b.disk)]);
+        const { restored, kept } = await putBack(site, plan, back);
+        await keep(scope, "dropStaged", { agent, restored, kept }, event);
+      });
     },
 
     ruleFired: (scope, firing) => keep(scope, "ruleFired", { firing }),
@@ -100,8 +110,8 @@ export function folderEvents(site: Site, clock: Clock, fileSerial: Serial, appen
       const told = await appender.rewrite(eventsPath(site, at), (value) => !ofForgotten(value, sessions, jobs));
       const traced = await appender.rewrite(tracePath(site, at), (value) => !ofForgotten(value, sessions, jobs));
       const runs = new Set(traced.flatMap((value) => (typeof value === "object" && value !== null && typeof (value as { run?: unknown }).run === "string" ? [(value as { run: string }).run] : [])));
-      for (const run of runs) await rm(deltasPath(site, at, run), { force: true });
-      for (const session of sessions) await rm(join(records, "sessions", safeId("session", session)), { recursive: true, force: true });
+      for (const run of runs) await removeFile(deltasPath(site, at, run));
+      for (const session of sessions) await disk.removeFolder(join(records, "sessions", safeId("session", session)));
       // Its own records of their turns. A turn no line that stays names goes whole. A turn a taken session played (its `intent`, `released` or `ended` is a taken session's, and none that stays has one) has its own records go, whoever else's lines name it: the prompt it was given and where it found it. Of the journal of the agents' writes in a turn, what an agent of a session that stays wrote stays, known by that session's lines naming the turn; a taken session's agent's go.
       const turnOf = (value: unknown): string | undefined => {
         const turn = typeof value === "object" && value !== null ? (value as { scope?: { turn?: unknown } }).scope?.turn : undefined;
@@ -112,17 +122,17 @@ export function folderEvents(site: Site, clock: Clock, fileSerial: Serial, appen
         const id = typeof value === "object" && value !== null ? (value as { agent?: { id?: unknown } }).agent?.id : undefined;
         return typeof id === "string" ? id : undefined;
       };
-      const remaining = await readLines(eventsPath(site, at));
+      const remaining = await readLines(disk, eventsPath(site, at));
       for (const turn of new Set(told.flatMap((value) => turnOf(value) ?? []))) {
         const folder = site.turnRecords(scope.chat, turn);
         const staying = remaining.filter((value) => turnOf(value) === turn);
         if (staying.length === 0) {
-          await rm(folder, { recursive: true, force: true });
+          await disk.removeFolder(folder);
           continue;
         }
         const takenLines = told.filter((value) => turnOf(value) === turn);
         const own = takenLines.some(played) && !staying.some(played);
-        if (own) for (const name of TURN_OWN_FILES) await rm(join(folder, name), { force: true });
+        if (own) for (const name of TURN_OWN_FILES) await removeFile(join(folder, name));
         const kept = new Set(staying.flatMap((value) => agentOf(value) ?? []));
         const takenAgents = new Set(takenLines.flatMap((value) => agentOf(value) ?? []));
         await appender.rewrite(journalPath(site, scope.chat, turn), (value) => {
@@ -138,26 +148,31 @@ export function folderEvents(site: Site, clock: Clock, fileSerial: Serial, appen
       };
       for (const folder of taken.folders) {
         const full = inside(folder);
-        if (full !== undefined) await rm(full, { recursive: true, force: true });
+        if (full !== undefined) await disk.removeFolder(full);
       }
       for (const file of taken.files) {
         const full = inside(file);
-        if (full !== undefined) await rm(full, { force: true });
+        if (full !== undefined) await removeFile(full);
       }
     },
   };
 }
 
+/** What a put back puts back: each file found, with its text before the first write and its hash after the last; and every path the journal names, in its order (one found nowhere a write may go is kept). */
+export interface BackPlan {
+  back: { path: string; disk: string; is: "file" | "folder" | "none"; before: string | Uint8Array | null; after: string | null }[];
+  paths: string[];
+}
+
 /**
- * Puts back what the journal of a turn says agents wrote there, of the writes `which` picks: each
- * file as it was before the first of them, unless someone changed it after the last, when it is kept.
+ * What the journal of a turn says agents wrote there, of the writes `which` picks, each file found
+ * where it is now; nothing is changed. `putBack` puts it back in the files' turns.
  */
-export async function putBack(site: Site, fileSerial: Serial, scope: Scope, turn: string, which: (line: JournalLine) => boolean): Promise<{ restored: string[]; kept: string[] }> {
-  const restored: string[] = [];
-  const kept: string[] = [];
+export async function backPlan(site: Site, scope: Scope, turn: string, which: (line: JournalLine) => boolean): Promise<BackPlan> {
+  const plan: BackPlan = { back: [], paths: [] };
   const journal = journalPath(site, scope.chat, turn);
   const writes = new Map<string, { before: string | Uint8Array | null; after: string | null }>();
-  for (const [i, raw] of (await readLines(journal)).entries()) {
+  for (const [i, raw] of (await readLines(site.disk, journal)).entries()) {
     const line = journalLine(`${journal} line ${i + 1}`, raw);
     if (!which(line)) continue;
     const seen = writes.get(line.path);
@@ -167,20 +182,26 @@ export async function putBack(site: Site, fileSerial: Serial, scope: Scope, turn
   }
   const loc = await site.location(scope);
   for (const [path, w] of writes) {
-    const lookup = await locate(loc, path);
-    if (!lookup.ok) {
-      kept.push(path);
-      continue;
-    }
-    const at = lookup.at;
-    const done = await fileSerial.run(at.disk, async () => {
-      const now = at.is === "file" ? sha256(await readFile(at.disk)) : null;
+    plan.paths.push(path);
+    const lookup = await locate(site.disk, loc, path);
+    if (lookup.ok) plan.back.push({ path, disk: lookup.at.disk, is: lookup.at.is, before: w.before, after: w.after });
+  }
+  return plan;
+}
+
+/** Puts back each file of `plan` in its turn (`turns`, one for each of `plan.back`, in order) as it was before the first write, unless someone changed it after the last, when it is kept. */
+export async function putBack(site: Site, plan: BackPlan, turns: readonly Turn[]): Promise<{ restored: string[]; kept: string[] }> {
+  const done = new Set<string>();
+  for (const [i, w] of plan.back.entries()) {
+    const back = await turns[i]!.run(async () => {
+      const data = w.is === "file" ? await site.disk.bytes(w.disk) : undefined;
+      const now = data === undefined ? null : sha256(data);
       if (now !== w.after) return false;
-      if (w.before === null) await rm(at.disk, { force: true });
-      else await writeWhole(at.disk, w.before);
+      if (w.before === null) await site.disk.remove(w.disk, true);
+      else await site.disk.replace(w.disk, w.before);
       return true;
     });
-    (done ? restored : kept).push(path);
+    if (back) done.add(w.path);
   }
-  return { restored, kept };
+  return { restored: plan.paths.filter((path) => done.has(path)), kept: plan.paths.filter((path) => !done.has(path)) };
 }

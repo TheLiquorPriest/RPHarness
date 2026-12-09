@@ -203,6 +203,12 @@ export interface RunnerOptions {
    * briefing.
    */
   changed?(): Promise<string>;
+  /**
+   * What is handed to it again before a request, once it has made a call (a file pinned for it that
+   * changed since it was handed it, 4.103): a message that goes into its work after all its work so
+   * far, so that the start of its requests does not move; none where nothing is.
+   */
+  again?(): Promise<AgentMessage | undefined>;
   /** A judging model's run (§5.4): the question rule it answers and the agent whose message it judges, which its start record names. */
   judges?: { rule: string; agent: string };
   /** What its calls are for, which its start record names and its run's usage is split by (`agent_started.operation`); none in a runner made bare. */
@@ -388,6 +394,12 @@ interface Stint {
   readonly reworded: Map<string, { tool: string; made: AgentToolResult; ms: number }>;
   /** The rules on each call's arguments that remind, by call id: their texts come back with its answer. */
   readonly argued: Map<string, Fired[]>;
+  /**
+   * What the steps around a script's calls added for the model (the texts of the rules that remind on
+   * them), by the codemode call whose script made them: said after that call's own answer, the one
+   * place its model reads, since a script's calls' answers never reach it.
+   */
+  readonly scriptNotes: Map<string, string[]>;
   /** Each tool's own answer as it ran, by call id, until the hook after it takes it. */
   readonly ran: Map<string, LoopToolResult>;
   /** Each call's answer as it is kept, by call id: what the gate gave (the bound applied), for the trace. */
@@ -505,6 +517,8 @@ export class AgentRunner {
   readonly #tools = new Map<string, LoopHeldTool>();
   /** Its tools as the runner runs them, by name. */
   readonly #own = new Map<string, LoopTool>();
+  /** The calls a script of code mode is making now, each to the codemode call whose script made it, as Pi's record of the call says (`LoopCalls.script`). */
+  readonly #scripts = new Map<string, string>();
   /** The found tool each carrier's call is running as itself (`runAs`), by the carrier's call id: the tool, the arguments it was sent (with what the harness added), and those its agent was handed it without that the call sent anyway. */
   readonly #found = new Map<string, { tool: LoopTool; args: JsonObject; leftOut: readonly string[] }>();
   /** Its tools that carry a call of another tool (`LoopTool.carrier`). */
@@ -562,10 +576,17 @@ export class AgentRunner {
     this.#line = atOnce !== undefined ? new PlaceLine(atOnce) : undefined;
     this.#changes = toolChangesOf(options.model);
     this.#loads = this.#changes !== "none";
+    // The tools that come with one it holds (code mode's model calls) are its own to run and its loop's to hold, never declared to its model.
+    const alongside: LoopHeldTool[] = [];
     for (const tool of options.tools ?? []) {
       this.#own.set(tool.name, tool);
       this.#tools.set(tool.name, heldOf(tool, this.#loads));
       if (tool.carrier === true) this.#carriers.add(tool.name);
+      for (const more of tool.alongside ?? []) {
+        if (this.#own.has(more.name)) continue;
+        this.#own.set(more.name, more);
+        alongside.push(heldOf(more));
+      }
     }
     this.#opening = openingBlock(options.instructions, options.tools ?? []);
     this.#context = [...(options.context ?? [])];
@@ -589,6 +610,7 @@ export class AgentRunner {
     };
     const calls: LoopCalls = {
       before: (callId, tool, args, signal, pass) => this.#before(callId, tool, args, signal, pass),
+      script: (callId, codemode) => void (codemode === undefined ? this.#scripts.delete(callId) : this.#scripts.set(callId, codemode)),
       cut: (callId, tool) => this.#wrote(callId, tool),
       takenDown: () => (this.#stint?.halt?.status === "stopped" ? "stopped" : "ended"),
       execute: (callId, tool, args, signal) => this.#execute(callId, tool, args, signal),
@@ -596,7 +618,7 @@ export class AgentRunner {
       unfinished: (tool) => options.texts.unfinished?.({ tool }),
       leftOut: (tool, names) => options.texts.leftOut?.({ tool, arguments: names.join(", ") }),
     };
-    this.#pi = options.loop(made, [...this.#tools.values()], calls, (telemetry, conversation, work) => options.trace.agentSpan(telemetry, this.agent, options.operation, conversation, work));
+    this.#pi = options.loop(made, [...this.#tools.values(), ...alongside], calls, (telemetry, conversation, work) => options.trace.agentSpan(telemetry, this.agent, options.operation, conversation, work));
     this.#pi.subscribe((event) => this.#onEvent(event));
     // Its loop's conversation is configured to its model at the level its calls are sent at; its runs wait on it (a seat's).
     // A configuration that failed fails the run that waits on it, with its cause.
@@ -728,6 +750,7 @@ export class AgentRunner {
       refusals: new Map(),
       reworded: new Map(),
       argued: new Map(),
+      scriptNotes: new Map(),
       ran: new Map(),
       results: new Map(),
       read: new Map(),
@@ -1082,6 +1105,11 @@ export class AgentRunner {
       }
       const changed = this.#o.changed;
       if (stint !== undefined && changed !== undefined && stint.halt === undefined && this.#calls > 0) await this.#tellChanged(changed);
+      const again = this.#o.again;
+      if (stint !== undefined && again !== undefined && stint.halt === undefined && this.#calls > 0) {
+        const handed = await again();
+        if (handed !== undefined) this.#pi.state.messages = [...this.#pi.state.messages, handed];
+      }
       const point = this.#o.point;
       if (stint !== undefined && point !== undefined && stint.halt === undefined) await this.#atPoint(stint, point, undefined);
       // A start that goes on from earlier work, weighed as its first request is about to go, the point's work done: past its room it is not sent, and the work ends refused with its size.
@@ -1791,7 +1819,7 @@ export class AgentRunner {
         const args = event.args as JsonValue;
         // A carrier's call is traced as the tool it runs (`runAs`); one that runs none is traced as itself when it ends.
         if (this.#carriers.has(event.toolName)) stint.carried.set(event.toolCallId, { args });
-        else this.#emit(stint, { kind: "tool_started", callId: event.toolCallId, tool: event.toolName, args });
+        else this.#emit(stint, { kind: "tool_started", callId: event.toolCallId, tool: event.toolName, args, ...(this.#scripts.has(event.toolCallId) ? { via: "codemode" as const } : {}) });
         return;
       }
       case "tool_execution_end": {
@@ -1863,6 +1891,12 @@ export class AgentRunner {
     const line = this.#notRun(stint, callId, toolName, !this.#tools.has(toolName));
     const content: TextContent[] = line === undefined ? [] : [{ type: "text", text: line }];
     made.content.splice(0, made.content.length, ...content);
+  }
+
+  /** Whether a program the agent runs (a script) may call a tool of `name`: one it holds whose callers let a program call it. */
+  #scriptMay(name: string): boolean {
+    const tool = this.#own.get(name);
+    return tool !== undefined && (tool.callers === undefined || tool.callers.includes("tools"));
   }
 
   /** The runner's words for a call that never ran because the agent holds no tool of its name (`unavailable`), or because its arguments were cut short or did not fit. */
@@ -1976,6 +2010,11 @@ export class AgentRunner {
       return this.#blocked(stint, { agent: this.agent, callId: id, tool: name, args }, { content: line === undefined ? [] : [{ type: "text", text: line }] }, []);
     }
     if (this.#carriers.has(name)) return undefined;
+    // A script's call of a tool it may not call (one the model alone calls, or one its agent does not hold) is answered as a call of a tool nobody holds, and never runs.
+    if (this.#scripts.has(id) && !this.#scriptMay(name)) {
+      const line = this.#o.texts.notFound?.({ tool: name });
+      return this.#blocked(stint, { agent: this.agent, callId: id, tool: name, args }, { content: line === undefined ? [] : [{ type: "text", text: line }] }, []);
+    }
     const call: GateCall = { agent: this.agent, callId: id, tool: name, args, ...(pass !== undefined ? { pass } : {}) };
     const gate = this.#o.gate;
     if (gate === undefined) return undefined;
@@ -2000,12 +2039,15 @@ export class AgentRunner {
       return this.#blocked(stint, call, before.refuse, []);
     }
     if (before.hold !== undefined) {
-      // Answered with the rule's text in its tool's place, the texts of the rules that remind after it: never clean.
+      // Answered with the rule's text in its tool's place, the texts of the rules that remind after it: never clean. A script gets the rule's text; the reminders are said to the model after its codemode call's answer.
       stint.unclean.add(id);
       stint.refusals.set(id, { by: "hold", rule: before.hold.firing.rule });
       this.#ruled(stint, call, before.hold, "hold");
       for (const fired of before.remind) this.#ruled(stint, call, fired, "remind");
-      return this.#blocked(stint, call, { content: [{ type: "text", text: before.hold.text.trimEnd() }] }, before.remind.map((fired) => fired.text.trimEnd()));
+      const reminded = before.remind.map((fired) => fired.text.trimEnd());
+      const script = this.#scripts.get(id);
+      if (script !== undefined) this.#noted(stint, script, reminded);
+      return this.#blocked(stint, call, { content: [{ type: "text", text: before.hold.text.trimEnd() }] }, script !== undefined ? [] : reminded);
     }
     if (before.remind.length > 0) stint.argued.set(id, before.remind);
     // A hook's change of the arguments holds where they still fit the tool's own schema; else the call runs as the model wrote it.
@@ -2143,7 +2185,8 @@ export class AgentRunner {
     stint.results.set(call.callId, { ...kept, error: true });
     stint.read.set(call.callId, read);
     const text = read.map((part) => (part.type === "text" ? part.text : "")).join("");
-    stint.reading.set(call.callId, tokensOf(text, this.#ratio()));
+    // What a script gets is no part of the model's request.
+    if (!this.#scripts.has(call.callId)) stint.reading.set(call.callId, tokensOf(text, this.#ratio()));
     return { block: true };
   }
 
@@ -2190,6 +2233,8 @@ export class AgentRunner {
    * to the bound as a tool's own answer is.
    */
   async #after(id: string, name: string, given: JsonValue, ending: CallEnding, signal: AbortSignal | undefined): Promise<CallAnswer> {
+    const script = this.#scripts.get(id);
+    if (script !== undefined) return this.#scriptAfter(id, script, name, given, ending, signal);
     const stint = this.#stint;
     const args = this.#argsOf(id, name, given);
     // The call has ended (a found tool's, once its carrier's has): the later calls of its answer that name what it names go on.
@@ -2211,8 +2256,12 @@ export class AgentRunner {
     stint.ran.delete(id);
     // Pictures fitted to its model are said so after what the tool gave, where its engine's own note on them would stand.
     const fitted = ending.pictures === undefined ? undefined : this.#o.texts.picturesFitted?.({ tool: name, ...(ending.pictures.fitted > 0 ? { fitted: ending.pictures.fitted } : {}), ...(ending.pictures.left > 0 ? { left: ending.pictures.left } : {}) });
+    // What the steps around its script's calls added for the model, where it ran one: after what the tool gave.
+    const notes = stint.scriptNotes.get(id) ?? [];
+    stint.scriptNotes.delete(id);
+    const added: ToolContent[] = [...(fitted === undefined || fitted === "" ? [] : [{ type: "text" as const, text: fitted }]), ...notes.map((text) => ({ type: "text" as const, text }))];
     // What the tool gave, as it reaches the steps after it (with the line for what it was handed without).
-    const ran: LoopToolResult = { ...(own as LoopToolResult), content: fitted === undefined || fitted === "" ? ending.ran : [...ending.ran, { type: "text", text: fitted }] };
+    const ran: LoopToolResult = { ...(own as LoopToolResult), content: added.length === 0 ? ending.ran : [...ending.ran, ...added] };
     const carrier = this.#carriers.has(name);
     const found = !carrier && stint.carried.has(id);
     let taken: { kept: LoopToolResult; read: ToolContent[] } | undefined;
@@ -2233,6 +2282,60 @@ export class AgentRunner {
     // A found tool's answer goes back through its carrier's call, which decides whether the work ends.
     if (found) return answer;
     return { ...answer, terminate: this.#ending(stint, id, ran) };
+  }
+
+  /**
+   * The steps after a call a script of code mode made (`LoopCalls.script`): the rules on its result and his
+   * hooks after it, as after a call of the agent's own, each firing traced under the call's own id.
+   * What the script gets is the tool's answer whole as the gate kept it: the door does not cut it, and
+   * no part of it is the model's request. The texts of the rules that remind on it are said after the
+   * codemode call's answer (`Stint.scriptNotes`). It never ends the work: the tools that do are the
+   * model's alone. One that never ran gets the runner's words for that, as the model would.
+   */
+  async #scriptAfter(id: string, script: string, name: string, given: JsonValue, ending: CallEnding, signal: AbortSignal | undefined): Promise<CallAnswer> {
+    const stint = this.#stint;
+    const own = "ran" in ending ? stint?.ran.get(id) : undefined;
+    if (stint === undefined || stint.halt !== undefined || ("ran" in ending && own === undefined)) return { content: "ran" in ending ? ending.ran : [], isError: "ran" in ending ? ending.isError : true, terminate: false };
+    const call: GateCall = { agent: this.agent, callId: id, tool: name, args: given };
+    if (!("ran" in ending)) {
+      const read = ending.not === "blocked" ? stint.read.get(id) : undefined;
+      if (read !== undefined) return { content: read, isError: true, terminate: false };
+      const line = ending.not === "failed" ? this.#o.texts.failed?.({ tool: name }) : this.#notRun(stint, id, name, ending.not === "unavailable");
+      const content: ToolContent[] = line === undefined ? [] : [{ type: "text", text: line }];
+      stint.results.set(id, { content, error: true });
+      stint.read.set(id, content);
+      return { content, isError: true, terminate: false };
+    }
+    stint.ran.delete(id);
+    const ran: LoopToolResult = { ...own, content: ending.ran };
+    const argued = stint.argued.get(id) ?? [];
+    stint.argued.delete(id);
+    let after: GateAfter | undefined;
+    try {
+      after = this.#o.gate === undefined ? { result: ran, remind: [] } : await untilAborted(this.#o.gate.after(call, ran, signal ?? new AbortController().signal, [], undefined), signal);
+    } catch {
+      if (stint.halt !== undefined) return { content: ran.content, isError: ran.error === true, terminate: false };
+      // Failing whole, the tool's answer goes as it gave it; the gate logs what it could not do.
+      after = { result: ran, remind: [] };
+      stint.unclean.add(id);
+    }
+    if (ran.error !== true) await this.#wrote(id, name);
+    if (after === undefined || stint.halt !== undefined) return { content: ran.content, isError: ran.error === true, terminate: false };
+    if (!isClean(ran)) stint.unclean.add(id);
+    const reminders = [...argued, ...after.remind];
+    if (reminders.length > 0) stint.unclean.add(id);
+    for (const fired of reminders) this.#ruled(stint, call, fired, "remind");
+    this.#noted(stint, script, reminders.map((fired) => fired.text.trimEnd()));
+    stint.results.set(id, after.result);
+    stint.read.set(id, after.result.content);
+    return { content: after.result.content, ...(after.result.details !== undefined ? { details: after.result.details } : {}), isError: after.result.error === true, terminate: false };
+  }
+
+  /** Texts the steps around a script's calls added for the model, kept for its codemode call's answer. */
+  #noted(stint: Stint, script: string, texts: readonly string[]): void {
+    const kept = texts.filter((text) => text !== "");
+    if (kept.length === 0) return;
+    stint.scriptNotes.set(script, [...(stint.scriptNotes.get(script) ?? []), ...kept]);
   }
 
   /**
@@ -2419,9 +2522,13 @@ export class AgentRunner {
     if (stint === undefined || tool === undefined) return { content: [] };
     let answered = false;
     const telemetry = this.#pi.callTelemetry?.();
+    const pi = this.#pi.piCall?.();
     const ctx: LoopToolCtx = {
       ...(telemetry !== undefined ? { telemetry } : {}),
+      ...(pi !== undefined ? { pi } : {}),
       pictured: (usage, model) => this.#pi.spent?.(usage, { of: "picture", model }),
+      classified: (usage, model) => this.#pi.spent?.(usage, { of: "classify", model }),
+      scriptMay: (held) => this.#scriptMay(held),
       scope: this.#o.trace.scope,
       agent: this.agent,
       run: this.#o.trace.run,
@@ -2458,8 +2565,8 @@ export class AgentRunner {
     // Calls of its answer that name what it names take effect in the answer's order: it waits for the earlier ones to end. A carrier waits in its found tool's place, which names what the carrier does.
     if (!this.#carriers.has(tool.name)) await this.#inTurn(stint, callId, signal);
     if (stint.halt !== undefined) return { content: [] };
-    // One past the agent's tool calls at once waits for a place, in line; a found tool runs in its carrier's place.
-    const free = own ? await this.#place(stint, callId, tool.name, signal) : () => {};
+    // One past the agent's tool calls at once waits for a place, in line; a found tool runs in its carrier's place; a tool whose call only waits on the calls it makes (code mode) takes none, and each call it makes takes one.
+    const free = own && tool.takesNoPlace !== true ? await this.#place(stint, callId, tool.name, signal) : () => {};
     if (free === undefined) return { content: [] };
     try {
       // The engine waits on a tool until it settles; a stop does not.
@@ -2977,6 +3084,8 @@ function heldOf(tool: LoopTool, loads = false): LoopHeldTool {
     general: tool.general ?? { description: tool.description, parameters: tool.parameters },
     ...(tool.sequential === true ? { sequential: true as const } : {}),
     ...(tool.replay !== undefined ? { replay: tool.replay } : {}),
+    ...(tool.callers !== undefined ? { callers: tool.callers } : {}),
+    ...(tool.constrainedSampling !== undefined ? { constrainedSampling: tool.constrainedSampling } : {}),
     ...(tool.dataSchema !== undefined ? { dataSchema: tool.dataSchema } : {}),
     ...(tool.leftOut !== undefined && tool.leftOut.length > 0 ? { leftOut: tool.leftOut } : {}),
     ...(tool.added !== undefined && tool.added.length > 0 ? { added: tool.added } : {}),

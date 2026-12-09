@@ -6,12 +6,15 @@
 // play the harness over a whole host (`standing`, `say`, `windows`, `approvals`, `start`) run with the areas, or one at a
 // time with `runKitPlay`, each case on a host of its own over the play seed; the host declares what
 // it gives of the optional ports they need (`KitGives`), and a case that needs one it does not give
-// is not asked, and says so.
+// is not asked, and says so. `runKitEnv` holds the environment of Pi's a host's files stand on to
+// Pi Durable's own conformance suite for an environment.
 
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import type { ExecutionEnv } from "@earendil-works/pi-durable/env";
+import { registerEnvConformance } from "@earendil-works/pi-durable/testing";
 import type { Environment } from "../../contract/index";
 import { approvalCases } from "./approvals";
 import { chatCases, loreCases } from "./chat";
@@ -141,4 +144,27 @@ export function runKitPlay(name: string, part: KitPlayPart, make: KitFactory, gi
     describe("what the host gives", () => gaveCases(make, gives));
     describe(part, () => PLAY_CASES[part](make, gives));
   });
+}
+
+/**
+ * Registers Pi Durable's conformance cases for an environment (`registerEnvConformance`), under
+ * `name`, on the environment a host's files stand on (the folder host's: `machineEnv`): `make` gives
+ * one whose commands run, and whose relative paths resolve, in `cwd`, a fresh empty folder for each
+ * case, removed after. `listFiles`: the environment has Pi's optional `listFiles`, which the suite
+ * then checks too; `NodeExecutionEnv` has none.
+ */
+export function runKitEnv(name: string, make: (cwd: string) => ExecutionEnv | Promise<ExecutionEnv>, options: { listFiles?: boolean } = {}): void {
+  registerEnvConformance(
+    { describe, expect, it },
+    `contract kit: ${name}: Pi's environment its files stand on`,
+    async (use) => {
+      const cwd = await mkdtemp(join(tmpdir(), "rph-kit-env-"));
+      try {
+        await use(await make(cwd));
+      } finally {
+        await rm(cwd, { recursive: true, force: true });
+      }
+    },
+    options,
+  );
 }

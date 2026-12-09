@@ -151,6 +151,10 @@ class TreeGuidance implements Guidance {
     return new TreeGuidance(this.#files, this.scope, this.#options, { tree: this.#tree, problems: this.#problems, memo: this.#memo }, definition);
   }
 
+  get asDefinition(): string | undefined {
+    return this.#as;
+  }
+
   /**
    * A prompt part or a tool's text as this read's definition has it, by the one rule (`worded.ts`):
    * its own file of the name where one is in force at any level (the nearest of its own), else the
@@ -554,7 +558,7 @@ class TreeGuidance implements Guidance {
     });
   }
 
-  async toolsNamed(): Promise<{ name: string; what: "tool" | "family"; mapping: string; path: string; level: LayerLevel; line?: number }[]> {
+  async toolsNamed(whole?: ReadonlySet<string>): Promise<{ name: string; what: "tool" | "family"; mapping: string; path: string; level: LayerLevel; line?: number }[]> {
     const folders = await this.#tree.folders();
     const out: { name: string; what: "tool" | "family"; mapping: string; path: string; level: LayerLevel; line?: number }[] = [];
     const agents = await this.#agents();
@@ -563,6 +567,18 @@ class TreeGuidance implements Guidance {
       for (const ref of files.get("tools.yml") ?? []) {
         const read = await this.#folderFile(ref, "tools", isShared(folder));
         for (const one of read?.tools ?? []) out.push({ name: one.name, what: one.what, mapping: one.mapping, path: read?.path ?? ref.path, level: ref.level, ...(one.line !== undefined ? { line: one.line } : {}) });
+      }
+    }
+    if (whole === undefined || whole.size === 0) return out;
+    // An agent of the earlier form, one file: each of those tools its header's `tools:` names, on the line it is written on. One with a `tools.yml` of its own is told at that file, above.
+    for (const [agent, files] of agents) {
+      if (files.whole === undefined || files.own.has("tools.yml")) continue;
+      const found = await this.#whole(agent);
+      if (found?.item === undefined || found.file === undefined) continue;
+      const written = new WrittenItems(normalized(found.file.text).split("\n"), "tools", 1);
+      for (const name of found.item.tools.filter((tool) => whole.has(tool))) {
+        const line = written.find(name) ?? written.field;
+        out.push({ name, what: "tool", mapping: "tools", path: found.file.path, level: found.file.level, ...(line !== undefined ? { line } : {}) });
       }
     }
     return out;
@@ -1082,10 +1098,10 @@ class TreeGuidance implements Guidance {
   }
 
   async ruleRun(options: RuleRunOptions): Promise<RuleRun> {
-    const { facts, memory, memoryOf, window, patternTime, ranOut, stops, command, commandFailed, commandWaiting, instance, toolFormerly } = options;
+    const { facts, memory, memoryOf, window, patternTime, ranOut, stops, command, commandFailed, commandWaiting, instance, toolFormerly, fresh } = options;
     const terms = { facts, patternTime, ...(memory !== undefined ? { memory } : {}), ...(memoryOf !== undefined ? { memoryOf } : {}), ...(window !== undefined ? { window } : {}), ...(ranOut !== undefined ? { ranOut } : {}), ...(stops !== undefined ? { stops } : {}), ...(command !== undefined ? { command } : {}), ...(commandFailed !== undefined ? { commandFailed } : {}), ...(commandWaiting !== undefined ? { commandWaiting } : {}), ...(instance !== undefined ? { instance } : {}), ...(toolFormerly !== undefined ? { toolFormerly } : {}) };
     const scope = this.scope;
-    if ("chat" in scope) return createRuleRun({ scope, rules: await this.#triggered(), read: this.#reader(scope), ...terms });
+    if ("chat" in scope) return createRuleRun({ scope, rules: await this.#triggered(), read: fresh?.(this.#reader(scope)) ?? this.#reader(scope), ...terms });
     // A scope of no chat has no rules to run (a job of no chat, C-23): its run is given none and reads none at any moment, whatever rule files its levels hold.
     if (!("session" in scope) || typeof scope.session !== "string") throw new Error("A rule run is a run's: a guidance read that names only the user, and no run's session, has none to hold rules for.");
     return createRuleRun({ scope: { user: scope.user, session: scope.session }, rules: [], read: () => Promise.resolve([]), ...terms });

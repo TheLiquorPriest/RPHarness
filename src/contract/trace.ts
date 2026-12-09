@@ -446,8 +446,11 @@ export type TraceEvent =
   | { kind: "warm_judged"; made: boolean; tokens: number; counted: "reported" | "estimated"; warmCost: number; missCost: number; savings: number; least: number }
   /** Under `calls.cacheWarmWhen: pays`, a warm read could not be reckoned (`unpriced`: nobody knows its model's price), so it is made as it always is. Told once for an agent's session. */
   | { kind: "warm_unjudged"; why: "unpriced" }
-  /** A tool call began; `via` when it was reached through `tool_use`. */
-  | { kind: "tool_started"; callId: string; tool: string; args: JsonValue; via?: "tool_use" }
+  /**
+   * A tool call began; `via` when it was reached through `tool_use`, or made by a script the agent ran
+   * in code mode (`codemode`, 4.96: its `callId` is `<the codemode call's id>/c<n>`).
+   */
+  | { kind: "tool_started"; callId: string; tool: string; args: JsonValue; via?: "tool_use" | "codemode" }
   /** Part of a tool's answer, while it runs. */
   | { kind: "tool_update"; callId: string; tool: string; partial: ToolResult }
   /**

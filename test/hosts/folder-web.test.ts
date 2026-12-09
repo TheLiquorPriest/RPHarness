@@ -8,6 +8,7 @@ import { join } from "node:path";
 import type { Server } from "bun";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { RunScope, WebSearchPort } from "../../src/contract/index";
+import { hostDisk, machineEnv } from "../../src/hosts/disk";
 import { Site } from "../../src/hosts/folder/site";
 import { folderWeb } from "../../src/hosts/folder/web";
 
@@ -42,7 +43,7 @@ afterAll(async () => {
 /** The searcher, its config naming `address`, and the wait it holds a search to. */
 async function searcher(address: string, waitMs?: number): Promise<WebSearchPort> {
   await writeFile(join(place, "host", "config.json"), JSON.stringify({ web: { address } }), "utf8");
-  return folderWeb(new Site(place, "reader"), waitMs);
+  return folderWeb(new Site(place, "reader", hostDisk(machineEnv(), { flushFolders: true })), waitMs);
 }
 
 /** What a search rejects with. */

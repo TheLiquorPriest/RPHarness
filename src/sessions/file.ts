@@ -113,14 +113,14 @@ export interface MessageEntry extends EntryBase {
   cutToFit?: true;
 }
 
-/** A tool call of the lead, as it ran: by `tool_use` when `via` says so. */
+/** A tool call of the lead, as it ran: by `tool_use`, or by a script it ran in code mode, when `via` says so. */
 export interface CallEntry extends EntryBase {
   type: "call";
   turn: string;
   callId: string;
   tool: string;
   args: JsonValue;
-  via?: "tool_use";
+  via?: "tool_use" | "codemode";
 }
 
 /** What came back to a call, as the lead read it: its text, the reports after it, whether it failed, and the file that holds it whole where one does (`ToolResult.kept`). Pictures are not kept. */

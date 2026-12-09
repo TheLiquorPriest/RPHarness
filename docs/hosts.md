@@ -8,9 +8,15 @@ beside this page.
 
 A host imports only `rp-harness` (`createHarness` and the contract's types), `rp-harness/contract`,
 `rp-harness/helpers` (the settings list and its check, the owner-only list, `placeOf`, `runPattern`,
-`renderTemplate`, `templateOf`, `SHIPPED_GUIDANCE`, `keptLoreFile`, `firstOff`, `FIRST_MARK`, `marksOff` and `AT_HAND_MARK`, and
-the rule of a definition's own wording: `ownName`, `wordingOf`, `mergedLineSet`),
+`renderTemplate`, `templateOf`, `SHIPPED_GUIDANCE`, `keptLoreFile`, `firstOff`, `FIRST_MARK`, `marksOff` and `AT_HAND_MARK`,
+the rule of a definition's own wording: `ownName`, `wordingOf`, `mergedLineSet`, and the disk a host's
+files stand on: `machineEnv`, `hostDisk`, `sameFile` and Pi's file types, [below](#a-hosts-files-on-pis-environment)),
 `rp-harness/hosts/folder`, `rp-harness/testing/rig` and `rp-harness/testing/kit`.
+
+RPH runs on Pi's packages as this repository patches them (`patchedDependencies` in its
+`package.json`, the files in `patches/`). A patch reaches only the project whose `package.json` names
+it, so a host that installs RPH carries the same entries and the same patch files, Pi's code mode
+(`@earendil-works/pi-codemode`) among them, at the versions RPH pins.
 
 A host that reads guidance parts of its own (the answers of its tools, the layouts of its views) for
 an agent words them as RPH words the agent's own ([files.md](files.md), a definition's own
@@ -42,7 +48,7 @@ the user and its session.
 
 | Port | Members | What it must do |
 |---|---|---|
-| `files` (`FilesPort`) | `layers`, `places`, `read`, `find`, `write` | The agents' file tree (§5): the levels farthest first (shipped, global, character, chat), each with its mount and its folders of each kind and its config file; the chat's places (notes, session, turn folders), and the folders an agent of the scope may write in (`writable`): the notes and the turn's own folders, and for a scope that names no turn (a job's run) its session's `scratch/` where the host gives it, which is where the pieces of a job's task share their notes (a host that gives no such place leaves them to work each alone; the kit takes either). Asked for an agent (`places(scope, agent)`), a host may give that agent a folder of its own that lasts (`own`, listed in `writable` too, which the agent's writes there must be taken in; the folder host gives `workspace/agents/<definition>/`), which the agent's opening names where it holds a file tool (`.prompts/own-folder.md`), and may name the only folders of the chat's level that agent's file tools reach (`reads`): RPH's file tools then read, list, glob, search and write nothing else at the chat's level, while the other levels stay in reach. It may instead, or as well, name folders of the chat's level the agent's file tools do not reach (`unreached`, each ending in "/"): a folder another agent keeps private (RPE keeps a character's own folder from every agent but that character's), which no read, find, grep or write of the agent's reaches, and which a listing above it shows only as there, with nothing of what it holds; the rest of the chat's level, its root files among it, stays in reach. A refusal of one says the path is outside what the agent can see, and nothing of what is in it. A host still refuses a write there by its own rule (`writable`); `unreached` is what the agent's file tools do not try. A file RPH keeps for an agent in the turn's folder (a clipped answer's whole, a task's answers) is named to it only where its reach takes the file in; where it does not, the clipped line says how much was shown and left out and names nowhere, a task's receipts hold each piece's whole answer, and the file is kept either way. A host that gives none of them works as before. Reads by line range with a hash; finds by list, glob or pattern, saying where it stopped; writes held to where each writer may write, every agent's write in a turn recorded against the turn so a swipe or delete puts it back. A scope that names only the user sees the shipped and global levels, and writes nothing but the global config by the owner's own press. `SHIPPED_GUIDANCE` is the shipped level. |
+| `files` (`FilesPort`) | `layers`, `places`, `read`, `find`, `write`, `watch` (optional) | The agents' file tree (§5): the levels farthest first (shipped, global, character, chat), each with its mount and its folders of each kind and its config file; the chat's places (notes, session, turn folders), and the folders an agent of the scope may write in (`writable`): the notes and the turn's own folders, and for a scope that names no turn (a job's run) its session's `scratch/` where the host gives it, which is where the pieces of a job's task share their notes (a host that gives no such place leaves them to work each alone; the kit takes either). Asked for an agent (`places(scope, agent)`), a host may give that agent a folder of its own that lasts (`own`, listed in `writable` too, which the agent's writes there must be taken in; the folder host gives `workspace/agents/<definition>/`), which the agent's opening names where it holds a file tool (`.prompts/own-folder.md`), and may name the only folders of the chat's level that agent's file tools reach (`reads`): RPH's file tools then read, list, glob, search and write nothing else at the chat's level, while the other levels stay in reach. It may instead, or as well, name folders of the chat's level the agent's file tools do not reach (`unreached`, each ending in "/"): a folder another agent keeps private (RPE keeps a character's own folder from every agent but that character's), which no read, find, grep or write of the agent's reaches, and which a listing above it shows only as there, with nothing of what it holds; the rest of the chat's level, its root files among it, stays in reach. A refusal of one says the path is outside what the agent can see, and nothing of what is in it. A host still refuses a write there by its own rule (`writable`); `unreached` is what the agent's file tools do not try. A file RPH keeps for an agent in the turn's folder (a clipped answer's whole, a task's answers) is named to it only where its reach takes the file in; where it does not, the clipped line says how much was shown and left out and names nowhere, a task's receipts hold each piece's whole answer, and the file is kept either way. A host that gives none of them works as before. Reads by line range with a hash; finds by list, glob or pattern, saying where it stopped; writes held to where each writer may write, every agent's write in a turn recorded against the turn so a swipe or delete puts it back. A scope that names only the user sees the shipped and global levels, and writes nothing but the global config by the owner's own press. `SHIPPED_GUIDANCE` is the shipped level. `watch` watches files of the view as Pi's environment watches them (`WatchTarget`, `FileChange`, `FileWatcher`, every path a path of the view), [below](#watching-the-files). |
 | `chat` (`ChatPort`) | `info`, `read`, `position`, `search`, `line` and `source` (optional) | The chat's active path: read by position, hidden messages marked and their text withheld unless the chat lets agents read them, summarized ones marked, and, where the host keeps a choice of whose messages are the story, those it leaves out marked `story: false` (messages and hits alike); searched by words. The line of turns and the chat a branch came from ([Standing sessions and shared windows](#standing-sessions-and-shared-windows)). |
 | `names` (`NamesPort`, optional) | `agent`, `played` (optional), `near` (optional) | The fields that name an agent in the lines a person reads, progress lines among them, as the host names it in its own pages; what an agent's `plays` names, by the host's id and name, and the names nearest to one it finds nobody for ([below](#standing-sessions-and-shared-windows)). |
 | `lore` (`LorePort`) | `read`, `search`, `activated` | Entries of every source the chat is bound to, as the reading agent may know them; what activated for the turn's prompt. An entry may carry its `gist`, the line the host's own index keeps for it: `lore_read` gives it when an agent asks for an entry's gist, and says there is none where the host keeps none, and a lore entry's line in an agent's window names it. At each turn's start RPH reads the entries that activated as the lead reads them and keeps each one's text in the session's cache, in the file `keptLoreFile(id, text)` names; an entry whose text stands is not written again. An activated entry may say its text as the prompt carries it (`carried`), where the chat application's rendering differs from what an agent reads (a macro resolved, a secret worded otherwise): the lead's window finds the entry in the prompt by it, else by its text as read, and an entry found by neither is no thing of the window, so it cannot be let go. RPH never lets an entry go by itself: a turn starts with an entry let go only where the host names it in `TurnRequest.letGo`. |
@@ -57,9 +63,84 @@ the user and its session.
 | `trace` (`TracePort`) | `event`, `delta`, `flush` | Everything RPH does, as records in order; streamed text as deltas; `flush` waits for them to be written. Each agent's start says what its calls are for (`operation`: a lead's turn, a sub-agent, a piece of a task, the writer, a job, a compaction and the save before it, a judge, a tag check, a reader, a warm read), the purpose it was started for (`for`), each item it was handed with its size and who chose it (`sent`), its model's API (`api`), and, where the host gives the `durable` port, whether its work went on after RPH started again (`resumed`); each call's start, its request by part (`parts`, which add up to the whole request: the opening block, the tools, the frame, the chat's prompt by the host's own kinds, what the session carries, the briefing by the host's blocks, each item given by name, the brief, and the agent's own work: what it said and thought, its calls and their results by tool, rules' texts, reminders, a compaction's summary) and how long since the agent's last request ended (`sinceLast`); each call's end, what it asked of the provider's cache and whether it read nothing of a front the agent had sent before, and why (`cache`); a `window` record, what an agent did to its own window; a `reply_part` record, each part of the turn's reply draft written, written again or mended, by whom, under which call and in which file of the turn's folder (a release of the draft names its parts, `Release.parts`); and a `workflow` record, each workflow an agent chose with the `workflow` tool and each phase of it the agent marked as it entered it (`by: "chosen"`, a phase with the skills it gave whole), and each workflow the lead's briefing was handed for the turn's situations (`by: "situation"`, with those that hold it). A run that went on after RPH started again has a `resumed` record (`after: "restart"`) naming the agents whose work went on. A warm read of an agent's request comes as work of its own under the handle `<agent>-warm`, its parent that agent: a start with the operation `warm`, one call with what the read used, and its end; `warm_unmade` says once a session that an agent's requests cannot be read so. A host keeps every member as it keeps the rest; one that reads none of them works as before. |
 | `events` (`TurnEvents`) | `intent`, `attachments`, `consent`, `gapCheck`, `dropStaged`, `ruleFired`, `suggestion`, `released`, `ended`, `job`, `forgotten` (optional) | What RPH tells the host as a turn runs: the lead's intent record, what a sub-agent is given (the host gives its own views' text; the moment names the purpose it was started for, marks a preview, whose list the host gives text for and keeps no record of, and, where the agent whose call named items plays a character, names that character in `handedBy`: the host then gives the call's names, those `from: "delegate"`, only where they are that character's own to hold), a consent grant, a gap check's results, an agent's writes to drop, a rule that fired, a suggestion to file, the reply released, the lead's run over, a job's change; and that a forget took sessions and jobs of a chat (`forgotten`, with their ids and the `folders` and `files` of the tree it names): the host takes out of its own keeping every record of them it was told or traced and the records of the turns they played (not a turn's records a session that stays wrote), and removes exactly those folders and files. It is told again where a forget a kill cut off is finished, so what is already gone is passed over. Without it the host keeps what it was told. |
 | `approvals` (`ApprovalsPort`, optional) | `permission`, `ask` | The user's Auto, Confirm or Never per lane, and his answer to a Confirm. Without it every lane is Auto. A Confirm holds every call of the same model message until it is answered. |
-| `switches` (`SwitchesPort`, optional) | `state` | Whether each thing that runs a command or calls out (a hook, a rule's command, a command or HTTP tool, an MCP server, a connection whose key was given for another place) is `on`, `off` or `waiting` for the user, asked by kind, name and exactly what it runs. Only the server's operator switches; a thing just written or changed waits. Without it, all are off. |
+| `switches` (`SwitchesPort`, optional) | `state` | Whether each thing that runs a command or calls out (a hook, a rule's command, a command or HTTP tool, an MCP server, a connection whose key was given for another place, code mode) is `on`, `off` or `waiting` for the user, asked by kind, name and exactly what it runs. Only the server's operator switches; a thing just written or changed waits. Without it, all are off. Code mode is one thing for each user, `{ kind: "code-mode", name: "codemode", target: "scripts" }` (`CODEMODE_SWITCH`), whatever agent asks for it: until it is `on`, no agent is given the tool, no sandbox is made, and a file that names it has a problem that says whether it waits or was switched off. Switched off in the middle of a turn, the next call of it is refused at the gate, and the next turn is told it was switched off. |
 | `durable` (`DurablePort`, optional) | `file`, `earlier`, `earlierSessions`, `readOnly` (optional) | `file({user, chat})`: the absolute path of a chat's one database, in a folder of the chat's own, the same every time it is asked; `file({user, session})` that of a job or a talk of no chat. With it, RPH runs its agents on pi durable, each run stored as it goes and going on after RPH starts again; a chat's database holds every conversation of the chat (its scenes' sessions, its standing sessions, every agent's run, its talks and its jobs), its sessions' lines included. `earlier({user, chat?, session})`: where an earlier build kept the database of that root session (the path `file` answered for it then), and `earlierSessions({user, chat})`: the root sessions of the chat that have such a database where it lies. At the chat's first open RPH carries each earlier database into the chat's database through a copy it makes and removes; the earlier files are only read, never changed or removed, and `harness.sessions.earlier` says what became of each. A session an earlier build kept in its `.jsonl` file is read from that file; the file is never written again, and stays as it was. `readOnly: true`, for a host that only looks: every database is opened to read alone, nothing is made or written, and one not carried yet is said so (`seat_carry_pending`). `harness.sessions` marks a session `live` while something works on its chat's database, which a prune must leave. Without the port, every agent runs in memory and every session is its file, as before. |
 | `clock`, `log` | | Time and timers (a test gives the rig's clock), and the host's log. |
+
+## A host's files on Pi's environment
+
+Every file a host's ports read or write is a call of Pi's environment (Pi Durable's `ExecutionEnv`),
+so that the host moves to another machine with the environment it is given and nothing else. The
+folder host's ports are built this way, and any host may build its own on the same means from
+`rp-harness/helpers`:
+
+- `machineEnv({ cwd?, watch? })`: the environment of this machine, Pi's `NodeExecutionEnv`, its
+  commands run in `cwd` and its watch bounded by `watch` (Pi's own bounds where it is left out).
+- `hostDisk(env, { flushFolders })`: what a file port does on the disk through `env`, each step a
+  call of Pi's. Every path is absolute; a failure throws Pi's `FileError` with the system's own words
+  and its error as `cause`.
+  - `look(root, parts)` walks a path below `root` with no link followed, each part looked at itself:
+    a file (with Pi's `FileInfo` of it), a folder, nothing, or a link at one of its parts.
+    `folderIdentity(path)` is a folder's identity on its disk (`FileInfo.dev` and `ino`), which
+    tells a folder from another whatever spelling of its path names it.
+  - `info`, `bytes`, `text` and `list` read; `opened(path)` reads a file through the file it opened
+    and gives that file's `FileInfo` with the bytes, `other` where a link or a folder stands at the
+    path. Compare it with what a look found (`sameFile`) to know the bytes are of that file: a link
+    swapped in between the look and the read is then refused, not read through.
+  - `replace(path, data, mode?)` writes a file whole (beside it, flushed, renamed over it, its folder
+    flushed where `flushFolders` is on), so a reader meets the old file or the new one and never half
+    of either. It is made with the mode asked, `0o644` where none is, less the process's mask.
+    `append` adds to a file's end, `remove` removes one, `removeFolder` removes a folder and
+    everything in it (Pi's `remove`, recursive; in no file's turn), `folder(path, mode?)` makes a
+    folder and those above it (`mode` for each it makes) and `mode(path, mode)` sets the mode of what
+    exists (a secrets folder made before by another hand is made its owner's alone so).
+  - `one(path, change)` and `inOrder(work)` keep the order of a host's changes ([below](#the-order-of-a-hosts-writes)).
+  - `watch(targets, onChange)` is Pi's watch over these targets.
+
+`runKitEnv(name, make)` ([the kit](#checking-a-host-the-kit)) runs Pi's own conformance cases on the
+environment a host's files stand on; the folder host runs them on `machineEnv`.
+
+### The order of a host's writes
+
+What a host is asked to change in one file is done in the order it was asked, whichever of its
+ports was asked and whatever spelling of the path each names. Pi's own queue of a file's changes
+(`withFileMutationQueue`, the one its `write` and `edit` tools take turns in) runs the calls on one
+file in the order their paths resolve on the disk, not the order they were made, and a port that
+finds its file first (a user's folder, a chat's, a path through the view) takes its own time before
+it gets there; either lets a change asked later run first. `hostDisk` keeps the order:
+
+- `one(path, change)` takes the change's place as it is called, and runs it in its file's turn: after
+  every change of that file asked before it, and before every change asked after it. A change of one
+  file never waits for a change of another; it waits only for the places asked before it to take
+  their turns, which they do as soon as they know their files.
+- `inOrder(work)` is for a port that finds its files before it changes them. It takes the place as
+  it is called; `work(place)` finds the files and then takes their turns with `place.one(path,
+  change)`, or with `place.turns(paths)` for a change of several files, each turn run once with
+  `turn.run(change)`. The place is left, and any turn it took and did not run given up, when the work
+  ends. The work awaits nothing that is itself a change asked after it (a write through `one` of
+  another file, say): that change waits for this place, and the two would wait on each other.
+- `replace`, `append` and `remove` are made inside a turn, never on their own.
+
+A host built on `HostDisk` therefore calls `one` or `inOrder` at the very start of each member of a
+port that changes a file, before its first `await`, and makes every change of the file inside the
+turn it is given. A member that awaits anything first (a lookup of its user's folder, a check of the
+path) and only then calls `one` loses the order the caller asked in.
+
+### Watching the files
+
+A host that gives `FilesPort.watch` lets RPH watch the files guidance is loaded from, so that an
+agent's check before each request reads them again only where a file changed (`files.watch`,
+[settings.md](settings.md)). RPH keeps one watch for each user over the levels every chat shares and
+one for each chat over its own, over the levels' guidance folders and the files pinned for its
+agents; a watch is dropped after `files.watchIdleSeconds` with no run of its chat. A watch is whole
+from the moment the host gives it until it reports lost events (`overflow`) or stops (`failed`);
+from then RPH reads every file again before each request, as it does where the host gives no watch,
+until a watch stands again. A watch that can only poll is stopped unless `files.watchPolling` is on.
+
+Every write through the files port is known to RPH as it answers, so another agent's next request
+has it without waiting on the watch. A change made by another program is known when the watch
+reports it, after the time Pi's watch gives itself to settle (about 50 ms), so a request made in
+that time takes the file as it was.
 
 ## What a host calls
 
@@ -145,7 +226,7 @@ the user and its session.
   it before them and the workflows' phases that give it, for the Agents page's grid; `workflows(scope)`,
   each workflow in force; `handed(scope, agent)`, what an agent is handed before it does anything, part
   by part with each part's characters and tokens, its tools against `tools.fixedTokens`, and for a lead
-  whose session is open what its kept block comes to), `models`, `promptMap`, `external` (everything that waits to be switched on),
+  whose session is open what its kept block comes to), `models`, `promptMap`, `external` (everything that waits to be switched on; code mode once for each file that names it, as `code-mode codemode scripts`),
   `parts`, `problems` (every problem RPH finds in the files it reads, a
   hooks file that does not parse among them), `rebuildRequest` (a kept call's messages, each naming
   the file of the turn's folder it points into). The members on `OWNER_ONLY` (from
@@ -349,6 +430,12 @@ either the name or your id to reach it.
 The kit does not check that a branched chat's sessions begin as its source's stood: that needs a host
 that makes a branch, and no host the kit plays makes one. Its `source` case asks only that a chat made
 new has none.
+
+`runKitEnv(name, make, { listFiles? })` holds the environment of Pi's your files stand on to Pi's own
+conformance cases (`registerEnvConformance`): `make(cwd)` gives one whose commands run, and whose
+relative paths resolve, in `cwd`, a fresh empty folder for each case. `listFiles`: your environment
+has Pi's optional `listFiles`, which the cases then check too. The folder host runs it with
+`machineEnv({ cwd })`. Pi gives no environment in memory, so it runs on the disk.
 
 Tell it what you give of the optional ports (`KitGives`): `standing` (your `durable` port), `line`
 (`chat.line`, with your factory's `plays`), `source`, `played` and `windows` (`Places.windows`). A

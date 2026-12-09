@@ -658,7 +658,7 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..935610c56c0593176d2cfcdcc73881c3
  }
  /**
 diff --git a/dist/harness/types.d.ts b/dist/harness/types.d.ts
-index b122613225b7b4238ecc80497f726d8efaf5f44d..f9334bde85c7a5cd78ed9d70d4f4be51138290fd 100644
+index b122613225b7b4238ecc80497f726d8efaf5f44d..c3e491732b446a2b7329e032c857a4f8e226c872 100644
 --- a/dist/harness/types.d.ts
 +++ b/dist/harness/types.d.ts
 @@ -6,7 +6,7 @@ import type { Static } from "@earendil-works/pi-schema";
@@ -685,7 +685,16 @@ index b122613225b7b4238ecc80497f726d8efaf5f44d..f9334bde85c7a5cd78ed9d70d4f4be51
  } | {
      readonly type: "write";
      readonly entry: EntryDraft;
-@@ -942,6 +950,20 @@ export interface Harness extends Session {
+@@ -227,6 +235,8 @@ export interface ToolExecutionApi<TDetails extends JsonValue = JsonValue, C exte
+     readonly taskId: TaskId;
+     readonly conversationId: ConversationId;
+     readonly callId: string;
++    /** For a nested call, the call it was made under and its key; undefined for a model-issued call. */
++    readonly parent?: NestedCallParent;
+     /** Why this run started after a park; undefined on a fresh call, and in `cancel`. */
+     readonly wake: WakeReason | undefined;
+     /** What the call last parked with; undefined on a fresh call or after a park without one. */
+@@ -942,6 +952,20 @@ export interface Harness extends Session {
      inspect(context: Context): Promise<HarnessInspection>;
      /** Reacquire a submission, for example after reopen. */
      submission(id: SubmissionId, context: Context): Promise<Submission | undefined>;
@@ -706,7 +715,7 @@ index b122613225b7b4238ecc80497f726d8efaf5f44d..f9334bde85c7a5cd78ed9d70d4f4be51
      /** `not_found` for an unknown submission or one of another conversation than `conversationId`. */
      abortSubmission(id: SubmissionId, context: Context, conversationId?: ConversationId): Promise<"aborted" | "already_placed" | "settled" | "not_found">;
      /**
-@@ -1002,8 +1024,82 @@ export interface HookApi extends DocumentReader {
+@@ -1002,8 +1026,82 @@ export interface HookApi extends DocumentReader {
      entries(query: Omit<EntryQuery, "conversationId">, limit: number, cursor: Cursor | undefined, context: Context): Promise<Page<EntryRecord, Cursor>>;
  }
  export type HookResult<T> = T | undefined | Promise<T | undefined>;
@@ -789,7 +798,7 @@ index b122613225b7b4238ecc80497f726d8efaf5f44d..f9334bde85c7a5cd78ed9d70d4f4be51
      /** Before every request attempt, including recovery; the result is used for that request only. */
      beforeRequest(request: {
          readonly messages: readonly Message[];
-@@ -1023,6 +1119,12 @@ export interface GenerationHooks {
+@@ -1023,6 +1121,12 @@ export interface GenerationHooks {
      }>;
      /** Every terminal provider message, before classification. */
      afterResponse(message: AssistantMessage, api: HookApi, context: Context): void | Promise<void>;
@@ -802,7 +811,25 @@ index b122613225b7b4238ecc80497f726d8efaf5f44d..f9334bde85c7a5cd78ed9d70d4f4be51
      /**
       * A final answer; the first result wins. Kind `continue` appends a user message and continues the run. `tasks` decide
       * whether the answer stands (spec suspendable §6): the answer is appended, the run's inputs stay open
-@@ -1140,6 +1242,13 @@ export interface CompactionHooks {
+@@ -1085,10 +1189,13 @@ export type AfterToolsDecision = {
+ };
+ /** A call as tool hooks see it; `parent` is set for a nested call, one a running tool made through `executeTool()`. */
+ export type ToolHookCall = ToolCall & {
+-    readonly parent?: {
+-        readonly taskId: TaskId;
+-        readonly callId: string;
+-    };
++    readonly parent?: NestedCallParent;
++};
++/** The call a nested call was made under, and the key it was made with (`ExecuteToolOptions.key`). */
++export type NestedCallParent = {
++    readonly taskId: TaskId;
++    readonly callId: string;
++    readonly key: string;
+ };
+ /** What a `beforeTool` hook sleeps for: a deadline, signals, or both. */
+ export type GateSleep = {
+@@ -1140,6 +1247,13 @@ export interface CompactionHooks {
      } | {
          readonly kind: "summary";
          readonly summary: string;
@@ -2502,7 +2529,7 @@ index 82f975a763f2069281a68ab9a6039778215b5c7d..97141cbc8e07e9b03c92925932dcf7dd
  export { createReadTool } from "./read.js";
  export { createWriteTool } from "./write.js";
 diff --git a/dist/codemode/codemode.d.ts b/dist/codemode/codemode.d.ts
-index 05ee22665d03a4edf7f3d8aeed314cb0928f95c9..5268bd674a34d604ef8b01c0b3dad3f88112ea85 100644
+index 05ee22665d03a4edf7f3d8aeed314cb0928f95c9..0cdce04ca62dd0dfc6c1e68f7cf0a3cc593b3f19 100644
 --- a/dist/codemode/codemode.d.ts
 +++ b/dist/codemode/codemode.d.ts
 @@ -36,7 +36,9 @@
@@ -2529,7 +2556,7 @@ index 05ee22665d03a4edf7f3d8aeed314cb0928f95c9..5268bd674a34d604ef8b01c0b3dad3f8
      store: Record<string, JsonValue>;
  };
  type RunState = {
-@@ -154,15 +158,71 @@ declare const codemodeSchema: import("@earendil-works/pi-schema").Schema<{
+@@ -154,15 +158,73 @@ declare const codemodeSchema: import("@earendil-works/pi-schema").Schema<{
      code: string;
  }>;
  export type CodemodeToolInput = Static<typeof codemodeSchema>;
@@ -2575,9 +2602,9 @@ index 05ee22665d03a4edf7f3d8aeed314cb0928f95c9..5268bd674a34d604ef8b01c0b3dad3f8
 +    readonly models?: boolean | CodemodeModels;
      /** @internal Host functions scripts call as globals. */
      readonly globals?: readonly CodemodeGlobal[];
-+    /** The deadline of a script whose options line sets none, in ms. Default: none. */
++    /** The most time one script may run, in ms: a script's options line may set less, and one that asks more is held to it. Default: none, the line's alone. */
 +    readonly timeoutMs?: number;
-+    /** The output budget of a script whose options line sets none, in tokens; `null`: none. Default 10,000. */
++    /** The most of a script's output that comes back, in tokens: a script's options line may set less, and one that asks more is held to it; `null`: none, the line's alone. Default: 10,000 for a script whose line sets none, the line's where it sets one. */
 +    readonly maxOutputTokens?: number | null;
 +    /** `models.classify()` and `models.generateImages()` calls one script may have in flight. Default 4. */
 +    readonly maxConcurrentModelCalls?: number;
@@ -2589,6 +2616,8 @@ index 05ee22665d03a4edf7f3d8aeed314cb0928f95c9..5268bd674a34d604ef8b01c0b3dad3f8
 +    readonly memoryLimitBytes?: number | null;
 +    /** A script's limits on output and store, in place of the sandbox's. */
 +    readonly limits?: CodemodeLimits;
++    /** A failed script's answer says what ended it and the calls it made before its output, not after. Default false. */
++    readonly failureFirst?: boolean;
 +    /** The tool's own output limits, and the bound of its result. Default 4 MiB and 100,000 lines. */
 +    readonly outputLimits?: {
 +        readonly maxBytes: number;
@@ -2604,7 +2633,7 @@ index 05ee22665d03a4edf7f3d8aeed314cb0928f95c9..5268bd674a34d604ef8b01c0b3dad3f8
  /** The code mode tool. Scripts call the conversation's callable tools as `tools.<name>(args)`. */
  export declare function createCodemodeTool(options: CodemodeToolOptions): ToolRegistration<typeof codemodeSchema>;
 diff --git a/dist/codemode/codemode.js b/dist/codemode/codemode.js
-index 6fafd93d0c6a167a61768777812d714e6bf07dd5..92c13fd1473ce8fffb6115392f725e6053cf7cc0 100644
+index 6fafd93d0c6a167a61768777812d714e6bf07dd5..92bb9efab3d2a7aa06bb73391fbad4fa86c863de 100644
 --- a/dist/codemode/codemode.js
 +++ b/dist/codemode/codemode.js
 @@ -1,6 +1,6 @@
@@ -2642,7 +2671,17 @@ index 6fafd93d0c6a167a61768777812d714e6bf07dd5..92c13fd1473ce8fffb6115392f725e60
          sections: [
              section("codemode", (input) => codemodeSection(
              // Deferred tools are found with `searchTools()`, as the coding agent leaves them out too.
-@@ -94,7 +94,7 @@ export function createCodemodeExtension(options) {
+@@ -88,13 +88,17 @@ export function createCodemodeExtension(options) {
+         ],
+     });
+ }
++/** A script's own value held to the host's most: the smaller of the two, else whichever is given. */
++function atMost(own, most) {
++    return own === undefined ? most : most === undefined ? own : Math.min(own, most);
++}
+ /**
+  * What a script gets for a nested call, as in the coding agent. A tool with a schema resolves with its value, also on
+  * an error result that carries one (`bash`'s `{ output, exitCode }` for a nonzero exit); a schema-less tool
   * resolves with its text output, images left out, as its declaration says. Any other error rejects, with its text: a
   * schema-less tool's output, else its error diagnostics.
   */
@@ -2651,7 +2690,7 @@ index 6fafd93d0c6a167a61768777812d714e6bf07dd5..92c13fd1473ce8fffb6115392f725e60
      const value = structured ? result.structuredOutput : textOf(result.structuredOutput);
      if (!result.isError || (structured && value !== undefined))
          return { ok: true, value };
-@@ -105,7 +105,7 @@ function outcomeOf(name, structured, result) {
+@@ -105,7 +109,7 @@ function outcomeOf(name, structured, result) {
          .join("\n");
      return {
          ok: false,
@@ -2660,7 +2699,7 @@ index 6fafd93d0c6a167a61768777812d714e6bf07dd5..92c13fd1473ce8fffb6115392f725e60
          ...(value === undefined ? {} : { properties: { structuredOutput: value } }),
      };
  }
-@@ -123,9 +123,45 @@ function isText(item) {
+@@ -123,9 +127,45 @@ function isText(item) {
  function errorResult(message) {
      return { output: [{ type: "text", text: message }], isError: true };
  }
@@ -2706,7 +2745,7 @@ index 6fafd93d0c6a167a61768777812d714e6bf07dd5..92c13fd1473ce8fffb6115392f725e60
      api;
      context;
      controller = new AbortController();
-@@ -186,13 +222,14 @@ class CodemodeCall {
+@@ -186,13 +226,14 @@ class CodemodeCall {
          });
      }
      async execute(source) {
@@ -2723,29 +2762,29 @@ index 6fafd93d0c6a167a61768777812d714e6bf07dd5..92c13fd1473ce8fffb6115392f725e60
              ...(tool.structuredOutputSchema === undefined ? {} : { structured: true }),
              ...(tool.name.startsWith(CODEMODE_INTERNAL_PREFIX) ? { hidden: true } : {}),
          }));
-@@ -221,7 +258,8 @@ class CodemodeCall {
+@@ -221,7 +262,8 @@ class CodemodeCall {
              const rerun = run.start !== undefined;
              if (run.start === undefined) {
                  const store = await tx.doc(CodemodeStoreDoc, api.conversationId);
 -                const timeout = sourceOptions.timeoutMs;
-+                // The script's own line first, else the host's default; with neither, none.
-+                const timeout = sourceOptions.timeoutMs ?? this.options.timeoutMs;
++                // The host's value is the most: the script's own line may set less; with neither, none.
++                const timeout = atMost(sourceOptions.timeoutMs, this.options.timeoutMs);
                  run.start = {
                      version: CODEMODE_MODULE_VERSION,
                      startedAt: now,
-@@ -230,7 +268,10 @@ class CodemodeCall {
+@@ -230,7 +272,10 @@ class CodemodeCall {
                      tools,
                      namespaces,
                      globals,
 -                    maxOutputTokens: sourceOptions.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
 +                    // `null`: no budget, where the host gives none and the script asks for none.
-+                    maxOutputTokens: sourceOptions.maxOutputTokens ?? (this.options.maxOutputTokens === undefined ? DEFAULT_MAX_OUTPUT_TOKENS : this.options.maxOutputTokens),
++                    maxOutputTokens: this.options.maxOutputTokens === undefined ? (sourceOptions.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS) : (atMost(sourceOptions.maxOutputTokens, this.options.maxOutputTokens ?? undefined) ?? null),
 +                    // The values the script runs under, kept so that a rerun after a restart runs under them too.
 +                    limits: runLimitsOf(this.options),
                      store: copyJson(store.values),
                  };
              }
-@@ -255,11 +296,11 @@ class CodemodeCall {
+@@ -255,11 +300,11 @@ class CodemodeCall {
          // A loop, not spread arguments: a journal can hold more entries than a call takes arguments.
          this.durableIssued = found.journal.reduce((max, entry) => Math.max(max, entry.issuedAfter ?? 0), found.firstIssued ?? 0);
          if (this.start.version !== CODEMODE_MODULE_VERSION) {
@@ -2759,7 +2798,7 @@ index 6fafd93d0c6a167a61768777812d714e6bf07dd5..92c13fd1473ce8fffb6115392f725e60
          }
          const onAbort = () => this.controller.abort(context.abortSignal?.reason);
          context.abortSignal?.addEventListener("abort", onAbort, { once: true });
-@@ -274,6 +315,8 @@ class CodemodeCall {
+@@ -274,6 +319,8 @@ class CodemodeCall {
                  store: this.start.store,
                  signal: this.controller.signal,
                  ...(remaining === undefined ? {} : { timeoutMs: remaining }),
@@ -2768,7 +2807,7 @@ index 6fafd93d0c6a167a61768777812d714e6bf07dd5..92c13fd1473ce8fffb6115392f725e60
                  onStarted: (fingerprint) => void this.checkFingerprint(fingerprint),
                  onCall: (call) => this.onCall(call),
                  onIdle: (seq, issued) => this.onIdle(seq, issued),
-@@ -295,7 +338,7 @@ class CodemodeCall {
+@@ -295,7 +342,7 @@ class CodemodeCall {
                          context.abortSignal.addEventListener("abort", () => resolve(), { once: true });
                  });
                  context.abortSignal?.throwIfAborted();
@@ -2777,7 +2816,7 @@ index 6fafd93d0c6a167a61768777812d714e6bf07dd5..92c13fd1473ce8fffb6115392f725e60
              }
              // A replay that ends where the live run went on is a divergence (design §4.3).
              const during = result.during;
-@@ -308,7 +351,7 @@ class CodemodeCall {
+@@ -308,7 +355,7 @@ class CodemodeCall {
                      : this.replayed[during.seq - 1]?.issuedAfter !== undefined) ||
                      this.replayed.slice(during.seq).some((entry) => entry.id > during.issued);
                  if (continued) {
@@ -2786,7 +2825,7 @@ index 6fafd93d0c6a167a61768777812d714e6bf07dd5..92c13fd1473ce8fffb6115392f725e60
                  }
              }
              return this.complete(result);
-@@ -317,6 +360,10 @@ class CodemodeCall {
+@@ -317,6 +364,10 @@ class CodemodeCall {
              context.abortSignal?.removeEventListener("abort", onAbort);
          }
      }
@@ -2797,7 +2836,7 @@ index 6fafd93d0c6a167a61768777812d714e6bf07dd5..92c13fd1473ce8fffb6115392f725e60
      /** Store an outcome the call decided, and end the VM if it runs; returns the outcome. */
      async decide(decided) {
          const result = { ...decided, details: this.details() };
-@@ -330,7 +377,7 @@ class CodemodeCall {
+@@ -330,7 +381,7 @@ class CodemodeCall {
      diverge(message) {
          if (this.ended !== undefined || this.failure !== undefined)
              return;
@@ -2806,7 +2845,7 @@ index 6fafd93d0c6a167a61768777812d714e6bf07dd5..92c13fd1473ce8fffb6115392f725e60
          this.ended = result;
          this.decide(result).then(() => this.controller.abort(new Error(message)), (error) => this.fail(error));
      }
-@@ -357,14 +404,16 @@ class CodemodeCall {
+@@ -357,15 +408,18 @@ class CodemodeCall {
              diagnostics.push({
                  severity: "warn",
                  code: "nested_output_truncated",
@@ -2823,9 +2862,11 @@ index 6fafd93d0c6a167a61768777812d714e6bf07dd5..92c13fd1473ce8fffb6115392f725e60
 +            charsPerToken: this.start.limits?.charsPerToken ?? this.options.charsPerToken,
 +            say: this.say,
              write: this.outputFiles(),
++            ...(this.options.failureFirst === true ? { failureFirst: true } : {}),
          });
          const tool = {
-@@ -428,7 +477,7 @@ class CodemodeCall {
+             output: formatted.content,
+@@ -428,7 +482,7 @@ class CodemodeCall {
          const recorded = this.start.fingerprint;
          if (recorded !== undefined) {
              if (recorded !== fingerprint) {
@@ -2834,7 +2875,7 @@ index 6fafd93d0c6a167a61768777812d714e6bf07dd5..92c13fd1473ce8fffb6115392f725e60
                  await this.decide(this.ended).catch((error) => this.fail(error));
                  this.controller.abort(new Error("Sandbox fingerprint changed"));
                  return;
-@@ -475,7 +524,7 @@ class CodemodeCall {
+@@ -475,7 +529,7 @@ class CodemodeCall {
          const entry = this.replayed[index];
          if (entry.global !== undefined) {
              if (call.target !== "global" || call.name !== entry.global.name || !sameJson(call.args, entry.global.args)) {
@@ -2843,7 +2884,7 @@ index 6fafd93d0c6a167a61768777812d714e6bf07dd5..92c13fd1473ce8fffb6115392f725e60
                  return;
              }
              this.ready.set(call.id, entry.global.outcome);
-@@ -483,7 +532,7 @@ class CodemodeCall {
+@@ -483,7 +537,7 @@ class CodemodeCall {
              return;
          }
          if (call.target !== "tool") {
@@ -2852,7 +2893,7 @@ index 6fafd93d0c6a167a61768777812d714e6bf07dd5..92c13fd1473ce8fffb6115392f725e60
              return;
          }
          void this.gate
-@@ -498,7 +547,7 @@ class CodemodeCall {
+@@ -498,7 +552,7 @@ class CodemodeCall {
                  this.fail(error);
              // The key names another tool or other arguments.
              else
@@ -2861,7 +2902,7 @@ index 6fafd93d0c6a167a61768777812d714e6bf07dd5..92c13fd1473ce8fffb6115392f725e60
          });
      }
      /** Replay: deliver journaled results in journal order, each once the VM has issued its call. */
-@@ -521,8 +570,8 @@ class CodemodeCall {
+@@ -521,8 +575,8 @@ class CodemodeCall {
              const recorded = seq === 0 ? this.firstIssued : this.replayed[seq - 1].issuedAfter;
              if (recorded !== undefined && recorded !== issued) {
                  this.diverge(seq === 0
@@ -2872,7 +2913,7 @@ index 6fafd93d0c6a167a61768777812d714e6bf07dd5..92c13fd1473ce8fffb6115392f725e60
                  return;
              }
          }
-@@ -544,7 +593,7 @@ class CodemodeCall {
+@@ -544,7 +598,7 @@ class CodemodeCall {
          const next = this.replayed[seq];
          if (next !== undefined) {
              if (next.id > issued)
@@ -2881,7 +2922,7 @@ index 6fafd93d0c6a167a61768777812d714e6bf07dd5..92c13fd1473ce8fffb6115392f725e60
              return;
          }
          // The last replayed result is acknowledged: continue live, admitting the calls the journal did not have once their
-@@ -578,7 +627,7 @@ class CodemodeCall {
+@@ -578,7 +632,7 @@ class CodemodeCall {
                  if (this.stopped)
                      return;
                  if (other !== undefined) {
@@ -2890,7 +2931,7 @@ index 6fafd93d0c6a167a61768777812d714e6bf07dd5..92c13fd1473ce8fffb6115392f725e60
                      return;
                  }
              }
-@@ -640,7 +689,7 @@ class CodemodeCall {
+@@ -640,7 +694,7 @@ class CodemodeCall {
                  this.fail(error);
              // A key an earlier attempt admitted with another tool or other arguments: this attempt took another path.
              else
@@ -2899,7 +2940,7 @@ index 6fafd93d0c6a167a61768777812d714e6bf07dd5..92c13fd1473ce8fffb6115392f725e60
          });
      }
      async callTool(call) {
-@@ -669,7 +718,7 @@ class CodemodeCall {
+@@ -669,7 +723,7 @@ class CodemodeCall {
          // A structured tool's preview may be cut even though its value for scripts is complete.
          if (!structured && result.diagnostics.length > 0 && !this.stopped)
              this.noteTruncation(call, result.diagnostics);
@@ -2908,7 +2949,7 @@ index 6fafd93d0c6a167a61768777812d714e6bf07dd5..92c13fd1473ce8fffb6115392f725e60
          this.finishRow(call.id, outcome, result);
          return outcome;
      }
-@@ -709,7 +758,7 @@ class CodemodeCall {
+@@ -709,7 +763,7 @@ class CodemodeCall {
              this.truncations.pop();
          }
          const spill = diagnostics.find((note) => note.code === "full_output");
@@ -2917,7 +2958,7 @@ index 6fafd93d0c6a167a61768777812d714e6bf07dd5..92c13fd1473ce8fffb6115392f725e60
          if (spill !== undefined)
              message += `\n${cut(spill.message, MAX_TRUNCATION_MESSAGE_CHARS)}`;
          this.truncations.push({ id: call.id, message });
-@@ -727,13 +776,13 @@ class CodemodeCall {
+@@ -727,13 +781,13 @@ class CodemodeCall {
          const catalog = CATALOG_GLOBALS.includes(call.name);
          const global = discovery || catalog ? undefined : this.options.globals?.find((candidate) => candidate.name === call.name);
          if (!discovery && !catalog && global === undefined)
@@ -2933,7 +2974,7 @@ index 6fafd93d0c6a167a61768777812d714e6bf07dd5..92c13fd1473ce8fffb6115392f725e60
                      : await global.execute(call.args, this.api, this.context);
              return { ok: true, value };
          }
-@@ -744,7 +793,7 @@ class CodemodeCall {
+@@ -744,7 +798,7 @@ class CodemodeCall {
          }
      }
      async modelSlot() {
@@ -2942,7 +2983,7 @@ index 6fafd93d0c6a167a61768777812d714e6bf07dd5..92c13fd1473ce8fffb6115392f725e60
              await new Promise((resolve) => this.modelWaiters.push(resolve));
          }
          this.modelCalls++;
-@@ -763,13 +812,13 @@ class CodemodeCall {
+@@ -763,13 +817,13 @@ class CodemodeCall {
          if (call.name === "describeTool") {
              const [name] = args;
              if (typeof name !== "string")
@@ -2958,7 +2999,7 @@ index 6fafd93d0c6a167a61768777812d714e6bf07dd5..92c13fd1473ce8fffb6115392f725e60
              const namespace = namespaces.find((candidate) => matchesNamespace(candidate, name));
              if (namespace === undefined)
                  return undefined;
-@@ -782,14 +831,14 @@ class CodemodeCall {
+@@ -782,14 +836,14 @@ class CodemodeCall {
          }
          const [query, options] = args;
          if (typeof query !== "string")
@@ -3325,7 +3366,7 @@ index 65fca86484dda7e40d9992a9f8c2ec0b72c8489b..e45ea104e54894386966fe0d2ce84b22
      });
      return [classify, generateImages];
 diff --git a/dist/codemode/output.d.ts b/dist/codemode/output.d.ts
-index 10c9021c55431dfa5d62f90a3d25d1b1c1b643e2..41c2b5acbf5bc108090b5395097263ccda7d788c 100644
+index 10c9021c55431dfa5d62f90a3d25d1b1c1b643e2..fc2b9ac33f31eb4b77aaef8510007bf4fa845132 100644
 --- a/dist/codemode/output.d.ts
 +++ b/dist/codemode/output.d.ts
 @@ -6,6 +6,7 @@
@@ -3336,7 +3377,7 @@ index 10c9021c55431dfa5d62f90a3d25d1b1c1b643e2..41c2b5acbf5bc108090b5395097263cc
  import type { CodemodeResult } from "@earendil-works/pi-codemode/portable";
  type Item = TextContent | ImageContent;
  /** Writes a file of the result under a fixed name; its path, or why it could not be written. */
-@@ -28,12 +29,17 @@ export declare function formatResult(result: CodemodeResult, options: {
+@@ -28,13 +29,20 @@ export declare function formatResult(result: CodemodeResult, options: {
      /** Images `models.generateImages()` returned; when the script showed none, the result says so. */
      readonly generatedImages: number;
      readonly wallMs: number;
@@ -3353,10 +3394,13 @@ index 10c9021c55431dfa5d62f90a3d25d1b1c1b643e2..41c2b5acbf5bc108090b5395097263cc
 +    /** The words of every line of the result, else its English. */
 +    readonly say?: CodemodeSay;
      readonly write: OutputFile;
++    /** A failed script's error and the calls it made before its output, so a cut that keeps the start keeps them. Default: after it. */
++    readonly failureFirst?: boolean;
  }): Promise<{
      content: Item[];
+     fullOutputPath?: string;
 diff --git a/dist/codemode/output.js b/dist/codemode/output.js
-index 4475c78ffb300f47783000bcdf93df26259eaf14..78bf57e1ddd487258d851adbdc47916ea15d738d 100644
+index 4475c78ffb300f47783000bcdf93df26259eaf14..0f2b01670d2f32d5312038784cd375da4a1dfe5f 100644
 --- a/dist/codemode/output.js
 +++ b/dist/codemode/output.js
 @@ -3,8 +3,10 @@ import { fromBase64 } from "../tools/image-processor.js";
@@ -3453,7 +3497,7 @@ index 4475c78ffb300f47783000bcdf93df26259eaf14..78bf57e1ddd487258d851adbdc47916e
      };
      const result = await Promise.all(items.map(async (item) => {
          if (item.type !== "image")
-@@ -123,43 +131,50 @@ async function saveImages(items, write) {
+@@ -123,43 +131,54 @@ async function saveImages(items, write) {
              pending = label(item, labels.size + 1);
              labels.set(item.data, pending);
          }
@@ -3497,7 +3541,11 @@ index 4475c78ffb300f47783000bcdf93df26259eaf14..78bf57e1ddd487258d851adbdc47916e
 +    const items = formatItems(output, say);
 +    if (!result.ok) {
 +        const error = formatError(result, options.calls, say);
-+        items.push({ type: "text", text: say("script_error", { error }, `Script error:\n${error}`) });
++        const failure = { type: "text", text: say("script_error", { error }, `Script error:\n${error}`) };
++        if (options.failureFirst === true)
++            items.unshift(failure);
++        else
++            items.push(failure);
 +    }
      const generated = options.generatedImages;
      if (generated > 0 && !items.some((item) => item.type === "image")) {
@@ -3518,3 +3566,24 @@ index 4475c78ffb300f47783000bcdf93df26259eaf14..78bf57e1ddd487258d851adbdc47916e
      return {
          content: [{ type: "text", text: header }, ...content],
          ...(truncated.fullOutputPath === undefined ? {} : { fullOutputPath: truncated.fullOutputPath }),
+diff --git a/dist/harness/tool.js b/dist/harness/tool.js
+index 83571ac4fc60e7675e73267a30a2c77ea23c9e91..1ba865d1414aa1199d23e2a1d1b3414deda63d32 100644
+--- a/dist/harness/tool.js
++++ b/dist/harness/tool.js
+@@ -333,7 +333,7 @@ async function readCall(runtime, input, context) {
+             "tool.name": input.call.name,
+             "tool.call_id": input.call.id,
+         });
+-        return { ...input.call, parent: { taskId: input.parent, callId: input.parentCallId } };
++        return { ...input.call, parent: { taskId: input.parent, callId: input.parentCallId, key: input.key } };
+     }
+     const entry = await runtime.entry(AssistantEntry, input.assistant, context);
+     const message = entry?.model?.[0];
+@@ -466,6 +466,7 @@ async function startAttempt(runtime, input, call, tool, resumed, context) {
+         taskId: runtime.taskId,
+         conversationId: runtime.conversationId,
+         callId: call.id,
++        ...(input.kind === "nested" ? { parent: { taskId: input.parent, callId: input.parentCallId, key: input.key } } : {}),
+         wake: resumed.wake,
+         checkpoint: resumed.checkpoint,
+         registry: runtime.registry,

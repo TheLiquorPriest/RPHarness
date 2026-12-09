@@ -7,11 +7,10 @@
 // name is among them. The folder host keeps no secret parts inside an entry's text (§9.6), so
 // it has none to leave out.
 
-import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { AgentRef, LoreEntry, LoreHit, LorePort, Scope } from "../../contract/index";
 import { hostLimits } from "./config";
-import { codeOf, readJson, writeWhole } from "./disk";
+import { readJson } from "./disk";
 import { readGiven } from "./prompt";
 import { loreEntry } from "./shape";
 import type { Site } from "./site";
@@ -36,18 +35,14 @@ export function folderLore(site: Site): LorePort {
   /** Every entry the chat is bound to (its `chat.json`'s `lore`, every source where it names none), in the order of their files' names. Two files with one id is an error that names both. */
   async function entries(scope: Scope): Promise<LoreEntry[]> {
     const bound = (await site.chat(scope)).lore;
-    let names: string[];
-    try {
-      names = (await readdir(folder)).filter((n) => n.endsWith(".json")).sort();
-    } catch (error) {
-      if (codeOf(error) === "ENOENT") return [];
-      throw error;
-    }
+    const listed = await site.disk.list(folder);
+    if (listed === undefined) return [];
+    const names = listed.map((d) => d.name).filter((n) => n.endsWith(".json")).sort();
     const seen = new Map<string, string>();
     const out: LoreEntry[] = [];
     for (const name of names) {
       const path = join(folder, name);
-      const entry = loreEntry(path, await readJson(path));
+      const entry = loreEntry(path, await readJson(site.disk, path));
       const other = seen.get(entry.id);
       if (other !== undefined) throw new Error(`Two lore entries have the id ${JSON.stringify(entry.id)}: ${other} and ${path}.`);
       seen.set(entry.id, path);
@@ -64,9 +59,13 @@ export function folderLore(site: Site): LorePort {
    */
   async function keepIndex(scope: Scope, all: readonly LoreEntry[]): Promise<void> {
     const lines = ["# Lore index", "", ...all.map((e) => `- ${e.id}: ${e.title} (${e.source})${e.keys.length > 0 ? ` keys: ${e.keys.join(", ")}` : ""}`), ""].join("\n");
-    const path = join(await site.chatFolder(scope), "LORE-INDEX.md");
-    const now = await readFile(path, "utf8").catch(() => undefined);
-    if (now !== lines) await writeWhole(path, lines);
+    await site.disk.inOrder(async (place) => {
+      const path = join(await site.chatFolder(scope), "LORE-INDEX.md");
+      await place.one(path, async () => {
+        const now = await site.disk.text(path).catch(() => undefined);
+        if (now !== lines) await site.disk.replace(path, lines);
+      });
+    });
   }
 
   return {

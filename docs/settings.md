@@ -278,6 +278,22 @@ profile in force, field by field (see `profile` and `profiles`).
 | `tools.httpTimeoutSeconds` | whole ≥ 1 | 30 | all | **Time an HTTP tool may take.** Seconds one of your HTTP tools may wait for its address's answer when its manifest names no timeout; past them the call is given up and the agent is told. |
 | `tools.maxAnswerBytes` | whole ≥ 1 | 1048576 | all | **The most read of a tool's answer.** Bytes read of what a command tool, an HTTP tool or an MCP server answers; past them the answer is cut and the agent is told. |
 
+## `codemode`
+
+Code mode: an agent that holds `codemode` writes a script that calls its tools, and is given back what the script printed. Nothing of it runs until the owner of the server switches it on (`code-mode codemode scripts` among the things that run, [hosts](hosts.md)). These bound one script, and a script that began under them keeps them when it is taken up after a restart.
+
+| Key | Takes | Default | Levels | What it is |
+|---|---|---|---|---|
+| `codemode.modelCallsAtOnce` | whole ≥ 1 | 4 | all | **Model calls a script makes at once.** Drawings and classifier questions one script may have under way at the same time; more wait their turn. Each connection's own bound on calls at once holds as well. |
+| `codemode.scriptSeconds` | whole ≥ 1, or `~` | no deadline | all | **Longest a script runs.** Seconds one script may run, its tool calls and its waits on you included. A script's own first line may set less, never more. None: no bound but the script's own; stopping the turn or the job ends a script at once. |
+| `codemode.heapBytes` | whole ≥ 1, or `~` | 268435456 | all | **Memory a script may use.** Bytes of memory one script may use; a script that asks for more fails. None: no bound, and a script that keeps taking memory can bring the whole application down. Below 8388608: With so little, most scripts that handle a tool's answer fail. |
+| `codemode.outputChars` | whole ≥ 1 | 16777216 | all | **Most a script prints.** Characters one script may print, pictures counted as their base64 text; a script that prints more fails. |
+| `codemode.outputItems` | whole ≥ 1 | 100000 | all | **Most prints of a script.** Calls of text(), image() and console one script may make; a script that makes more fails. |
+| `codemode.outputTokens` | whole ≥ 1, or `~` | no budget | all | **Output of a script its agent reads.** Tokens of a script's output that come back to its agent; a longer output keeps its start and its end, and its middle is left out. A script's own first line may set less, never more. None: no bound but the script's own, and a long output is kept and laid as any long answer of a tool is. |
+| `codemode.listedTokens` | whole ≥ 0, or `~` | every one listed | all | **Declarations an agent is told for its scripts.** Tokens of declarations, of the tools that give a script data, told to an agent that holds code mode; past it the rest are named in one line with how each is read. None: every one is told. |
+| `codemode.storeValueChars` | whole ≥ 1 | 262144 | all | **Largest value a script keeps.** Characters of JSON one value kept with store() may be; store() refuses a larger one in the script, which may catch it and go on. |
+| `codemode.storeChars` | whole ≥ 1 | 1048576 | all | **All that scripts keep.** Characters of JSON, keys included, that the scripts of one conversation may keep with store(); store() refuses a value that would pass it, in the script, which may catch it and go on. |
+
 ## `mcp`
 
 | Key | Takes | Default | Levels | What it is |
@@ -373,6 +389,19 @@ Going on with a turn whose run ended unfinished (`harness.resumable`, `TurnReque
 | `resume.turns` | yes or no | yes | all | **Turns can be gone on with.** A turn's run that ended without finishing (its model call failed after its tries, it was stopped, it reached one of the turn's limits, or a restart cut it off) is kept so that it can be gone on with from where it stood, on your press: nothing it finished is done again. Off: such a turn can only be played again. |
 | `resume.keepHours` | whole ≥ 1, or `~` | none | all | **Keep a turn to go on with for.** Hours a turn's run that ended unfinished can still be gone on with. Without it, until the session's next run, or until the turn is swiped away or deleted. Letting it go deletes nothing. `~`: until the session's next run, or the turn leaves the path. |
 | `resume.fromRebuilt` | yes or no | yes | all | **Go on without the thinking.** Where no session database holds a run's work, it can still be gone on with from the session file: its calls, their answers and its text as they were, its thinking lost. Off: such a run can only be played again. |
+
+## `files`
+
+Whether RPH watches the files guidance is loaded from, through the host's watch (`FilesPort.watch`),
+so that an agent's check before each request reads nothing where nothing changed. Where the host
+gives no watch, or the watch is off, the files are read again before each request. One watch serves
+every chat of a user, so only the shipped and global levels set these.
+
+| Key | Takes | Default | Levels | What it is |
+|---|---|---|---|---|
+| `files.watch` | yes or no | yes | shipped, global | **Watch the guidance files.** Whether RPH watches the files guidance is loaded from, so that a change is noticed as it is made. Off, they are read again before each of an agent's requests. |
+| `files.watchIdleSeconds` | whole ≥ 0, or `~` | 600 | shipped, global | **A chat's watch kept after its last run.** Seconds a chat's watch on its files is kept after its last run ends, so that its next run sets none again. None keeps it while RPH runs. |
+| `files.watchPolling` | yes or no | no | shipped, global | **Watch where the disk can only be looked at.** Whether a watch is kept where it can only look at the files again and again, as on a network disk or on Windows, which costs a look at every file it covers each time. Off, such files are read again before each of an agent's requests. |
 
 ## `talk`
 

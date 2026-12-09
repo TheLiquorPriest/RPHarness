@@ -1182,6 +1182,14 @@ export class Seat {
     return rest;
   }
 
+  /** A script's call's answer as Pi is to judge it: the data of a tool Pi is given no schema for is left out, so the script gets the tool's words, as from a tool that gives no data. */
+  #scriptData(tool: string, result: ToolExecutionResult): ToolExecutionResult {
+    const schema = this.#dataSchemas.get(tool);
+    if (result.structuredOutput === undefined || (schema !== undefined && unreadSchema(schema) === undefined)) return result;
+    const { structuredOutput: _dropped, ...rest } = result;
+    return rest;
+  }
+
   /** Where the data of a call of `tool` that ran (no `code`) does not fit the tool's schema, or is missing from an answer not marked an error; none for a tool that gives no data. */
   #misfitOf(tool: string, result: ToolExecutionResult, code: string | undefined): DataMisfit | undefined {
     const schema = this.#dataSchemas.get(tool);
@@ -1279,7 +1287,7 @@ export class Seat {
   /** Keeps each of `tools` in `TOOLS` under `conversation`, as it is declared now, where this process has not kept it so there: one commit for those that changed. */
   async #keepOffered(conversation: ConversationId, tools: readonly LoopHeldTool[]): Promise<void> {
     const changed = tools.flatMap((tool) => {
-      const declared: JsonObject = { general: tool.general as unknown as JsonObject, ...(tool.sequential === true ? { sequential: true } : {}), ...(tool.replay !== undefined ? { replay: tool.replay } : {}), ...(tool.dataSchema !== undefined ? { dataSchema: tool.dataSchema } : {}) };
+      const declared: JsonObject = { general: tool.general as unknown as JsonObject, ...(tool.sequential === true ? { sequential: true } : {}), ...(tool.replay !== undefined ? { replay: tool.replay } : {}), ...(tool.callers !== undefined ? { callers: [...tool.callers] } : {}), ...(tool.constrainedSampling !== undefined ? { constrainedSampling: tool.constrainedSampling as unknown as JsonObject } : {}), ...(tool.dataSchema !== undefined ? { dataSchema: tool.dataSchema } : {}) };
       const text = JSON.stringify(declared);
       const at = `${conversation}\u0000${tool.name}`;
       return this.#offered.get(at) === text ? [] : [{ at, name: tool.name, declared, text }];
@@ -1376,8 +1384,8 @@ export class Seat {
               // A call woken after a restart waits for its agent's loop to be made, as long as its task does.
               const loop = await this.#loopFor(api.conversationId, hookContext);
               const pass = this.#pass(api, hookContext);
-              // A found tool's call, nested under its carrier's, is asked about as itself, under the carrier's call.
-              const decided = call.parent !== undefined ? await loop.beforeFound(call.parent.callId, call.name, argumentsOf(call.arguments), pass, hookContext.abortSignal) : await loop.before(call.id, call.name, argumentsOf(call.arguments), pass, hookContext.abortSignal);
+              // A found tool's call, nested under its carrier's, is asked about as itself, under the carrier's call; a call a script of code mode made, under its own id.
+              const decided = call.parent === undefined ? await loop.before(call.id, call.name, argumentsOf(call.arguments), pass, hookContext.abortSignal) : call.parent.key !== FOUND ? await loop.beforeScript(call.id, call.parent.callId, call.name, argumentsOf(call.arguments), pass, hookContext.abortSignal) : await loop.beforeFound(call.parent.callId, call.name, argumentsOf(call.arguments), pass, hookContext.abortSignal);
               if (decided === undefined) return undefined;
               if (decided.sleep !== undefined) return { sleep: { signals: decided.sleep.map((key) => APPROVAL.key(key)) } };
               return decided.block !== undefined ? { block: decided.block } : decided.arguments !== undefined ? { arguments: decided.arguments } : undefined;
@@ -1393,13 +1401,13 @@ export class Seat {
               if (call.parent !== undefined) {
                 // A found tool's call, carried for the model's, is a model's call: data that does not fit is left out and told as a held call's is, and its carrier reads past Pi's failure of the nested call (`FOUND_FAILED`). A program's own call keeps its data for Pi to judge, unless its schema is none, which Pi is not given.
                 const misfit = this.#misfitOf(call.name, result, code);
-                const carried = call.id.endsWith(`/${FOUND}`);
+                const carried = call.parent.key === FOUND;
                 if (misfit !== undefined && (carried || misfit.kind === "schema")) {
                   this.#misfit?.(call.name, misfit);
                   const { structuredOutput: _dropped, ...rest } = result;
-                  return loop.afterFound(call.parent.callId, call.name, argumentsOf(call.arguments), rest, code, hookContext.abortSignal);
+                  return !carried ? loop.afterScript(call.id, call.parent.callId, call.name, argumentsOf(call.arguments), rest, code, hookContext.abortSignal) : loop.afterFound(call.parent.callId, call.name, argumentsOf(call.arguments), rest, code, hookContext.abortSignal);
                 }
-                return loop.afterFound(call.parent.callId, call.name, argumentsOf(call.arguments), result, code, hookContext.abortSignal);
+                return !carried ? loop.afterScript(call.id, call.parent.callId, call.name, argumentsOf(call.arguments), this.#scriptData(call.name, result), code, hookContext.abortSignal) : loop.afterFound(call.parent.callId, call.name, argumentsOf(call.arguments), result, code, hookContext.abortSignal);
               }
               return loop.after(call.id, call.name, argumentsOf(call.arguments), this.#fitted(api.taskId, call.name, result, code), code, hookContext.abortSignal);
             },
@@ -1428,15 +1436,19 @@ export class Seat {
       parameters: held.general.parameters,
       deferred: true,
       replay: held.replay ?? "unsafe",
+      // A program's alone (code mode's model calls) is kept from the model by Pi. One the model alone calls is kept from a script by the harness (`LoopToolCtx.scriptMay`, the runner's steps), not by Pi, whose nested calls also carry a tool the model reaches through `tool_use`.
+      ...(held.callers !== undefined && !held.callers.includes("model") ? { callers: held.callers } : {}),
+      // Its input's form held at the provider, where the tool says one (code mode's grammar), as Pi's own tool says it.
+      ...(held.constrainedSampling !== undefined ? { constrainedSampling: held.constrainedSampling } : {}),
       // A schema no data can be checked by is not given Pi, whose own check of it would fault the call: its data is left out of every answer (`#misfitOf`).
       ...(held.dataSchema !== undefined && unreadSchema(held.dataSchema) === undefined ? { structuredOutputSchema: held.dataSchema } : {}),
       ...(held.sequential === true ? { executionMode: "sequential" as const } : {}),
       outputLimits: { maxBytes: Number.POSITIVE_INFINITY, maxLines: Number.POSITIVE_INFINITY },
       execute: async (args, api, callContext): Promise<ToolExecutionResult | ToolPark> => {
         const loop = await this.#loopFor(api.conversationId, callContext);
-        // A found tool's call nested under its carrier's runs in the carrier's place.
-        const parent = api.callId.endsWith(`/${FOUND}`) ? api.callId.slice(0, -FOUND.length - 1) : undefined;
-        return this.inCall(api, loop, callContext, () => (parent !== undefined ? loop.executeFound(parent, held.name, argumentsOf(args), callContext.abortSignal) : loop.execute(api.callId, held.name, argumentsOf(args), callContext.abortSignal)));
+        // By Pi's record of the call's parent and key, never its id's look: a found tool's call nested under its carrier's runs in the carrier's place; a call a script of code mode made runs as itself.
+        const parent = api.parent;
+        return this.inCall(api, loop, callContext, () => (parent?.key === FOUND ? loop.executeFound(parent.callId, held.name, argumentsOf(args), callContext.abortSignal) : parent !== undefined ? loop.executeScript(api.callId, parent.callId, held.name, argumentsOf(args), callContext.abortSignal).then((result) => this.#scriptData(held.name, result)) : loop.execute(api.callId, held.name, argumentsOf(args), callContext.abortSignal)));
       },
     });
   }
@@ -1587,5 +1599,7 @@ async function liveOffered(harness: Harness, keys: readonly string[], readOnly: 
 function heldFrom(name: string, kept: JsonObject): LoopHeldTool {
   const general = kept["general"] as unknown as LoopHeldTool["general"];
   const dataSchema = kept["dataSchema"];
-  return { name, ...general, general, ...(kept["sequential"] === true ? { sequential: true } : {}), ...(kept["replay"] === "safe" ? { replay: "safe" as const } : {}), ...(typeof dataSchema === "object" && dataSchema !== null && !Array.isArray(dataSchema) ? { dataSchema } : {}) };
+  const callers = Array.isArray(kept["callers"]) ? kept["callers"].filter((one): one is "model" | "tools" => one === "model" || one === "tools") : undefined;
+  const sampling = kept["constrainedSampling"];
+  return { name, ...general, general, ...(kept["sequential"] === true ? { sequential: true } : {}), ...(kept["replay"] === "safe" ? { replay: "safe" as const } : {}), ...(callers !== undefined ? { callers } : {}), ...(typeof sampling === "object" && sampling !== null && !Array.isArray(sampling) ? { constrainedSampling: sampling as unknown as LoopHeldTool["constrainedSampling"] } : {}), ...(typeof dataSchema === "object" && dataSchema !== null && !Array.isArray(dataSchema) ? { dataSchema } : {}) };
 }

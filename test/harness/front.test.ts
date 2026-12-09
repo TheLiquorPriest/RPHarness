@@ -129,6 +129,8 @@ test("an agent whose work spans an edit of a file it reads is told the file's ne
   const keeper = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [file_read]\nreads: [ALL-AGENTS]\n---\nFixture keeper: keep the books.\n";
   let s: Stage | undefined;
   s = open = await stage({
+    // Read before each request, as with no watch: a watch tells of a change made just before a request one request later (`test/harness/watches.test.ts`).
+    config: "files:\n  watch: false\n",
     files: { ".agents/lead.md": lead("you run the turn.", "delegate"), ".agents/keeper.md": keeper, "ALL-AGENTS.md": "Fixture rule for all: keep to the log.\n" },
     answers: [
       { pieces: [{ call: "delegate", args: { agent: "keeper", brief: "Keep the books." } }] },

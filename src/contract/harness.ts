@@ -763,9 +763,10 @@ export interface UsageApi {
    * What the user's agents spent over the last 24 hours, turns and jobs alike: what the daily cap of
    * every agent counts (§10.11). Asked for `"jobs"`, his jobs' agents' alone: what the jobs' daily
    * cap (`jobs.tokensPerDay`) counts. Asked for `"embeddings"`, his requests for vectors (a search by
-   * meaning's), which no cap counts: each a call, its provider's count of its tokens (else the
-   * estimate it was sent under), and its cost at the price he entered for the embedding model (else
-   * none: unpriced).
+   * meaning's), which no cap counts: each request that went out a call, a try that failed and one
+   * refused for its length among them, with its provider's count of its tokens where its answer gave
+   * one (else, for vectors that came, the estimate it was sent under, and for a failure nothing), and
+   * its cost at the price he entered for the embedding model (else none: unpriced).
    */
   day(user: string, of?: "jobs" | "embeddings"): Promise<Usage>;
   /** An agent's gauge, by its handle, while its run lasts. */

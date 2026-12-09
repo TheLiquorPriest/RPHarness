@@ -408,6 +408,36 @@ test("a search by meaning's spend is kept in the day apart, priced at the price 
   expect((await s.harness.usage.day(USER)).calls).toBe(0);
 });
 
+test("each request of a search by meaning is a call in the day: a try that failed and one refused for its length and split, each with what its answer said it spent", async () => {
+  let n = 0;
+  const fetch = Object.assign(
+    async (_url: unknown, init?: RequestInit) => {
+      n += 1;
+      const input = (JSON.parse(String(init?.body)) as { input: string[] }).input;
+      // The first try: the server is busy, and says nothing of what it spent.
+      if (n === 1) return new Response(JSON.stringify({ error: { message: "busy" } }), { status: 503, headers: { "content-type": "application/json" } });
+      // Two texts at once are refused for their length, and say what reading them cost.
+      if (input.length > 1) return new Response(JSON.stringify({ error: { message: "input is too long" }, usage: { prompt_tokens: 7, total_tokens: 7 } }), { status: 413, headers: { "content-type": "application/json" } });
+      return new Response(JSON.stringify({ data: input.map((text, index) => ({ index, embedding: [text.length, index] })), usage: { prompt_tokens: 20, total_tokens: 20 } }), { status: 200, headers: { "content-type": "application/json" } });
+    },
+    { preconnect: (): void => undefined },
+  );
+  const s = (open = await stage({ fetch, answers: [], config: "calls:\n  retryWaitSeconds: 0\nembedding:\n  connection: Shelf\n  model: fixture-embed\n" }));
+  await s.harness.models.save(USER, { name: "Shelf", provider: "openai-compatible", auth: "key", baseUrl: "http://127.0.0.1:8080/v1", model: "fixture-chat" }, KEY);
+  // The busy try, the try again, then the two texts refused together and sent one by one.
+  // The wait before the try again is on the harness's clock: moved on until the search is answered.
+  let answered = false;
+  const searching = s.harness.models.embed(USER, ["the gulls"]).finally(() => (answered = true));
+  while (!answered) {
+    await Bun.sleep(1);
+    s.clock.advance(0);
+  }
+  expect((await searching).status).toBe("embedded");
+  expect((await s.harness.models.embed(USER, ["the harbour log", "the tide table"])).status).toBe("embedded");
+  expect(n).toBe(5);
+  expect(await s.harness.usage.day(USER, "embeddings")).toMatchObject({ calls: 5, input: 0 + 20 + 7 + 20 + 20 });
+});
+
 test("a day's book of the published build is read on: what it held counts with what this build adds, its calls unpriced and never free", async () => {
   const s = await staged((_who, n) => streamed(anthropicStream(anthropicTurn(n === 1 ? { tool: TODO, usage: { input: 1_000, output: 200 } } : { text: "<reply>Seven gulls.</reply>", usage: { input: 1_200, output: 20 } }))));
   // The published build's hour of spend: two calls, kept before costs were.

@@ -302,8 +302,9 @@ function harnessOf(env: Environment, options: TestHarnessOptions): Harness {
     const tools = definition === undefined ? [] : await worded(registry.hold(definition.tools).tools, guidance.as(agent));
     // Its own folder as its host gives an agent of the definition that plays no one.
     const own = await ownFolderOf(env.files, scope, { id: agent, definition: agent }, tools);
-    const block = await openingOf({ guidance, agent, definition, tools, isTool: (name) => registry.has(name), skills: definition?.skills, ...(lead !== undefined && form !== undefined ? { contract: { part: lead, form } } : {}), ...(own !== undefined ? { own } : {}) });
-    return { block, tools, settings, registry, ratio: await ratioFor(scope, agent, guidance, settings) };
+    const ratio = await ratioFor(scope, agent, guidance, settings);
+    const block = await openingOf({ guidance, agent, definition, tools, ratio, isTool: (name) => registry.has(name), skills: definition?.skills, ...(lead !== undefined && form !== undefined ? { contract: { part: lead, form } } : {}), ...(own !== undefined ? { own } : {}) });
+    return { block, tools, settings, registry, ratio };
   };
   // The characters to a token an agent of the definition is counted at, as its runs count it: its connection's own reports' ratio, else `tokens.charsPerToken`.
   const ratioFor = async (scope: Scope, agent: string, guidance: RunsOnDeps["guidance"], settings: RunsOnDeps["settings"] & Pick<Settings, "tokens">): Promise<number> => {
@@ -513,7 +514,7 @@ function harnessOf(env: Environment, options: TestHarnessOptions): Harness {
         const made = new Map<string, Opening>();
         for (const lead of leads) {
           const definition = await guidance.definition(lead);
-          const opened = definition === undefined ? undefined : await leadOpening({ env, scope, lead: { id: ids(), definition: lead }, guidance, definition, registry, settings, connection: await connectionOf({ connections: layer.api, scope, log: env.log, guidance, settings }, lead, {}), contract, slice });
+          const opened = definition === undefined ? undefined : await leadOpening({ env, scope, lead: { id: ids(), definition: lead }, guidance, definition, registry, settings, ratio: await ratioFor(scope, lead, guidance, settings), connection: await connectionOf({ connections: layer.api, scope, log: env.log, guidance, settings }, lead, {}), contract, slice });
           if (opened === undefined || opened === "no-tags") env.log.warn("Apply now could not make a lead's opening block afresh; its next run makes it.", { agent: lead, why: opened === undefined ? "no-definition" : opened });
           else made.set(lead, opened);
         }

@@ -2962,6 +2962,7 @@ function heldOf(tool: LoopTool, loads = false): LoopHeldTool {
     ...(tool.sequential === true ? { sequential: true as const } : {}),
     ...(tool.replay !== undefined ? { replay: tool.replay } : {}),
     ...(tool.callers !== undefined ? { callers: tool.callers } : {}),
+    ...(tool.constrainedSampling !== undefined ? { constrainedSampling: tool.constrainedSampling } : {}),
     ...(tool.dataSchema !== undefined ? { dataSchema: tool.dataSchema } : {}),
     ...(tool.leftOut !== undefined && tool.leftOut.length > 0 ? { leftOut: tool.leftOut } : {}),
     ...(tool.added !== undefined && tool.added.length > 0 ? { added: tool.added } : {}),

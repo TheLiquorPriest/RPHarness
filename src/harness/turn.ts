@@ -520,6 +520,8 @@ export class Turn {
   #leadOn: { connection: string; model: string; effort?: Effort } | undefined;
   /** The characters to a token the lead is counted at, once its connection is known: what the sizes of its briefing are told at. */
   #leadRatio: (() => number) | undefined;
+  /** The characters to a token the lead's opening block is counted at: its connection's own reports' ratio as the turn starts, else `tokens.charsPerToken`. */
+  #opensAt = 0;
   /** The channels the reply may be shown through this run: what of it the player was shown, for a mark that it ended unfinished. */
   readonly #channels: TextChannel[] = [];
   /** The turn's `task` batches on its seat, written as they end. */
@@ -1073,9 +1075,10 @@ export class Turn {
     // The block the session opened with: as memory holds it, or, after a restart or once the session is open again after a close, as its file keeps it. Made afresh, it is kept in the file.
     let opening = session.openings.get(req.lead) ?? keptOpening(file.log, req.lead);
     // Where a file it was made from changed since (its definition, an instruction, the contract, a tool's guide or description, the skills' index), it is made afresh as well, its tools declared again, and the lead is told what changed.
+    this.#opensAt = ratioOn(callTerms(settings, undefined, { ratios: this.#c.ratios, user: this.scope.user }), connection.label);
     const change = opening === undefined ? undefined : guidanceChange(opening, await this.#leadBlock(guidance, definition, template(contract), opening));
     if (opening === undefined || change !== undefined) {
-      const opened = await leadOpening({ env: this.#env, scope, lead: this.#lead, guidance, definition, registry, settings, connection, contract: template(contract), slice });
+      const opened = await leadOpening({ env: this.#env, scope, lead: this.#lead, guidance, definition, registry, settings, connection, ratio: this.#opensAt, contract: template(contract), slice });
       if (typeof opened === "string") return this.#outcome({ status: "failed", error: { code: opened, agent: req.lead } });
       opening = opened;
       file.add({ type: "opening", parent: begun.id, lead: req.lead, opening: opening as unknown as JsonObject });
@@ -1525,6 +1528,7 @@ export class Turn {
       agent: this.#req.lead,
       definition,
       tools,
+      ratio: this.#opensAt,
       isTool: (name) => registry?.has(name) ?? false,
       ...(situations !== undefined ? { situations } : {}),
       skills: definition.skills,
@@ -2510,7 +2514,7 @@ export class Turn {
     const own = await ownFolderOf(this.#env.files, this.scope, ref, tools);
     // The writer runs in the general run, with no sampling of its own: the preset's comes by its settings.
     const means = await this.#means(guidance, name);
-    const block = await openingOf({ guidance, agent: name, definition, tools, isTool: (tool) => this.#registry?.has(tool) ?? false, skills: means.skills, fields: fieldsOf(ref), log: env.log, ...(own !== undefined ? { own } : {}) });
+    const block = await openingOf({ guidance, agent: name, definition, tools, ratio: ratioOn(callTerms(this.#settings, undefined, { ratios: this.#c.ratios, user: this.scope.user }), means.connection.label), isTool: (tool) => this.#registry?.has(tool) ?? false, skills: means.skills, fields: fieldsOf(ref), log: env.log, ...(own !== undefined ? { own } : {}) });
     const { connection } = means;
     const model = await this.#c.models.agentModel(connection.choice);
     this.#c.usage.gauge(this.scope, this.run, ref.id, model.limits.contextWindow?.tokens ?? 0, model.limits.maxTokens?.tokens ?? 0);

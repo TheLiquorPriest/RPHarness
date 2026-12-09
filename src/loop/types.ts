@@ -115,6 +115,8 @@ export interface LoopHeldTool extends Declaration {
   replay?: "safe";
   /** Who may call it (`LoopTool.callers`). */
   callers?: LoopTool["callers"];
+  /** How a provider that takes it is held to its input's form (`LoopTool.constrainedSampling`). */
+  constrainedSampling?: LoopTool["constrainedSampling"];
   /** The schema of the data its answers give a program that calls it (`LoopTool.dataSchema`). */
   dataSchema?: JsonSchema;
   /** The arguments its schema leaves out of what the agent is handed, dropped from a call that sends them anyway (`LoopTool.leftOut`). */
@@ -314,6 +316,8 @@ export interface LoopTool {
    * alone, so that a script starts no script.
    */
   callers?: readonly ("model" | "tools")[];
+  /** How a provider that takes it is held to its input's form (pi-ai's `constrainedSampling`): code mode's grammar, so a model that takes raw input writes its script as text. */
+  constrainedSampling?: Tool["constrainedSampling"];
   /** The schema of the data every answer of it not marked an error gives a program that calls it (`ToolResult.data`): Pi's `structuredOutputSchema`. */
   dataSchema?: JsonSchema;
   /**

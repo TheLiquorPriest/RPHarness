@@ -65,6 +65,8 @@ export interface OpeningOf {
   definition: AgentDefinition | undefined;
   /** The tools it holds, as the registry holds them for its definition's list. */
   tools: readonly HeldTool[];
+  /** The characters to a token its own counts are made at, on the connection it opens on: what the declarations its scripts can call are counted at. */
+  ratio: number;
   /** Whether a name is a tool's: a family of that name has no guide of its own. */
   isTool(name: string): boolean;
   /** How skills stand before it in its run, as its files say for that run (`RunMeans.skills`; in the general run, its definition's `skills`); none where they say nothing, and every skill is listed. */
@@ -200,7 +202,7 @@ export async function openingOf(o: OpeningOf): Promise<OpeningBlock> {
   const scripted = o.tools.find((tool) => tool.name === CODEMODE && tool.from === "rph");
   const scriptsPart = scripted === undefined ? undefined : template(await guidance.part(CODEMODE_INDEX));
   if (scripted !== undefined && scriptsPart !== undefined) {
-    const index = scriptsIndex(scriptsPart, o.tools, scripted.listing);
+    const index = scriptsIndex(scriptsPart, o.tools, scripted.listing, o.ratio);
     if (index.trim() !== "") fronted(filePart("guide", `prompts/${CODEMODE_INDEX}`, scriptsPart.source, index));
   }
   const skills = await skillsIndex(guidance, canLoadSkills(o.tools, definition?.outOfReach ?? [], definition?.toolStates), (skill) => skillStanding(skill, o.skills).mode);
@@ -325,6 +327,8 @@ export interface LeadOpeningOf {
   contract: TemplatePart | undefined;
   /** A slice of the prompt by its name as written, for what `opening:` names of it. */
   slice: (ref: string, reader: AgentRef) => Promise<string | undefined>;
+  /** The characters to a token the lead's own counts are made at, on `connection`. */
+  ratio: number;
 }
 
 /**
@@ -350,7 +354,7 @@ export async function leadOpening(o: LeadOpeningOf): Promise<Opening | "no-tags"
   if (items.missing.length > 0) env.log.warn("What the lead's definition gives as its session opens could not be found.", { agent: definition.name, missing: items.missing });
   // The skills and the workflows in the block stand as the session opened it, and the briefing says when either list no longer does. Its own folder is named where its host gives it one.
   const own = await ownFolderOf(env.files, o.scope, o.lead, held);
-  const block = await openingOf({ guidance, agent: definition.name, definition, tools: held, isTool: (name) => registry.has(name), skills: definition.skills, ...(contract !== undefined ? { contract: { part: contract, form } } : {}), items: { given: items, layout: template(layout) }, log: env.log, ...(own !== undefined ? { own } : {}) });
+  const block = await openingOf({ guidance, agent: definition.name, definition, tools: held, ratio: o.ratio, isTool: (name) => registry.has(name), skills: definition.skills, ...(contract !== undefined ? { contract: { part: contract, form } } : {}), items: { given: items, layout: template(layout) }, log: env.log, ...(own !== undefined ? { own } : {}) });
   // What `opening:` named that was found, as the block holds it: what the lead is handed of it.
   const opened = block.parts.flatMap((part) => (part.kind === "given" && part.where === "opening" && part.text !== undefined ? [{ name: part.part, chars: part.text.length }] : []));
   return {

@@ -171,7 +171,7 @@ export function ownTools(d: OwnToolsDeps): OwnTool[] {
         ]
       : []),
     // Held only where the owner has switched code mode on: it runs code.
-    ...(d.scripts !== undefined ? [codemodeTool({ scripts: d.scripts, guidance, text: texts.get(CODEMODE), terms: settings.codemode, searchHits: settings.searchHits, charsPerToken: settings.tokens.charsPerToken, ratioOf: (agent) => d.ratioOf?.(agent) ?? settings.tokens.charsPerToken })] : []),
+    ...(d.scripts !== undefined ? [codemodeTool({ scripts: d.scripts, guidance, text: texts.get(CODEMODE), terms: settings.codemode, searchHits: settings.searchHits, ratioOf: (agent) => d.ratioOf?.(agent) ?? settings.tokens.charsPerToken })] : []),
   ];
 }
 

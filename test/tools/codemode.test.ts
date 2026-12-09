@@ -72,3 +72,23 @@ for (const state of ["off", "waiting", undefined] as const) {
     expect(lastResult(second?.messages ?? [])).not.toContain("never");
   }, 30_000);
 }
+
+test("a switch turned off between two turns takes the tool and its index out of the agent's opening, told as switched off", async () => {
+  let state: "on" | "off" = "on";
+  const s = (open = await stage({
+    // The lead is briefed, where a change of its opening is told.
+    files: { ".agents/lead.md": LEAD.replace("given: [prompt:*]", "given: [briefing, prompt:*]") },
+    switches: { state: async (user, thing) => (thing.kind === CODEMODE_SWITCH.kind ? state : switches("waiting").state(user, thing)) },
+    tools: { tide_read: { tier: "read", description: "Fixture: the tide table.", dataSchema: { type: "object", properties: { high: { type: "string" } }, required: ["high"] }, run: async () => said("high water at six") }, world_query: { tier: "read", description: "Fixture: reads the world.", run: async () => said("the boat is late") } },
+    answers: [{ pieces: [{ text: "<reply>Fixture one.</reply>" }] }, { pieces: [{ text: "<reply>Fixture two.</reply>" }] }],
+  }));
+  expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
+  state = "off";
+  expect((await s.turn(request("t2", { lead: "lead" }))).outcome.status).toBe("released");
+  const [first, second] = s.model.requests;
+  expect(first?.tools.map((tool) => tool.name)).toContain("codemode");
+  expect(second?.tools.map((tool) => tool.name)).not.toContain("codemode");
+  const told = JSON.stringify(second?.messages);
+  expect(told).not.toContain("### `tide_read`");
+  expect(told).toMatch(/Switched off: [^"]*\.tools\/codemode\.md[^"]*\.prompts\/codemode\.md|Switched off: [^"]*\.prompts\/codemode\.md[^"]*\.tools\/codemode\.md/);
+}, 30_000);

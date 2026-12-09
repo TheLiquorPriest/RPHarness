@@ -1212,7 +1212,7 @@ export class Seat {
   /** Keeps each of `tools` in `TOOLS` as it is declared now, where this process has not kept it so: one commit for those that changed. */
   async #keepOffered(tools: readonly LoopHeldTool[]): Promise<void> {
     const changed = tools.flatMap((tool) => {
-      const declared: JsonObject = { general: tool.general as unknown as JsonObject, ...(tool.sequential === true ? { sequential: true } : {}), ...(tool.replay !== undefined ? { replay: tool.replay } : {}), ...(tool.callers !== undefined ? { callers: [...tool.callers] } : {}), ...(tool.dataSchema !== undefined ? { dataSchema: tool.dataSchema } : {}) };
+      const declared: JsonObject = { general: tool.general as unknown as JsonObject, ...(tool.sequential === true ? { sequential: true } : {}), ...(tool.replay !== undefined ? { replay: tool.replay } : {}), ...(tool.callers !== undefined ? { callers: [...tool.callers] } : {}), ...(tool.constrainedSampling !== undefined ? { constrainedSampling: tool.constrainedSampling as unknown as JsonObject } : {}), ...(tool.dataSchema !== undefined ? { dataSchema: tool.dataSchema } : {}) };
       const text = JSON.stringify(declared);
       return this.#offered.get(tool.name) === text ? [] : [{ name: tool.name, declared, text }];
     });
@@ -1362,6 +1362,8 @@ export class Seat {
       replay: held.replay ?? "unsafe",
       // Who may call it, said tool by tool (code mode the model's alone, so a script starts no script); every other, the model and a script alike.
       ...(held.callers !== undefined ? { callers: held.callers } : {}),
+      // Its input's form held at the provider, where the tool says one (code mode's grammar), as Pi's own tool says it.
+      ...(held.constrainedSampling !== undefined ? { constrainedSampling: held.constrainedSampling } : {}),
       // A schema no data can be checked by is not given Pi, whose own check of it would fault the call: its data is left out of every answer (`#misfitOf`).
       ...(held.dataSchema !== undefined && unreadSchema(held.dataSchema) === undefined ? { structuredOutputSchema: held.dataSchema } : {}),
       ...(held.sequential === true ? { executionMode: "sequential" as const } : {}),
@@ -1512,5 +1514,6 @@ function heldFrom(name: string, kept: JsonObject): LoopHeldTool {
   const general = kept["general"] as unknown as LoopHeldTool["general"];
   const dataSchema = kept["dataSchema"];
   const callers = Array.isArray(kept["callers"]) ? kept["callers"].filter((one): one is "model" | "tools" => one === "model" || one === "tools") : undefined;
-  return { name, ...general, general, ...(kept["sequential"] === true ? { sequential: true } : {}), ...(kept["replay"] === "safe" ? { replay: "safe" as const } : {}), ...(callers !== undefined ? { callers } : {}), ...(typeof dataSchema === "object" && dataSchema !== null && !Array.isArray(dataSchema) ? { dataSchema } : {}) };
+  const sampling = kept["constrainedSampling"];
+  return { name, ...general, general, ...(kept["sequential"] === true ? { sequential: true } : {}), ...(kept["replay"] === "safe" ? { replay: "safe" as const } : {}), ...(callers !== undefined ? { callers } : {}), ...(typeof sampling === "object" && sampling !== null && !Array.isArray(sampling) ? { constrainedSampling: sampling as unknown as LoopHeldTool["constrainedSampling"] } : {}), ...(typeof dataSchema === "object" && dataSchema !== null && !Array.isArray(dataSchema) ? { dataSchema } : {}) };
 }

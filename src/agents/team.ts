@@ -1105,6 +1105,8 @@ export class Team implements TeamWork {
     const terms = d.terms(means.sampling);
     // Once its runner counts it, at the connection its calls go on now (`RunTrace.ratioOf`).
     const ratio = (): number => d.trace.ratioOf(ref.id) ?? ratioOn(terms, connection.label);
+    // What its opening block is counted at: the ratio as the block is made, which the block made again for a change is counted at too.
+    const opensAt = ratio();
     // A tool it does not hold, but reaches through `tool_use`, is answered so when it calls it by name; the door's lines name only a tool it holds or reaches.
     const reachable = reachableName(tools, definition.outOfReach, (name) => d.hold([name]).tools[0], definition.toolStates);
     const gate = d.gate(ref, origin.parent, tools, ownOf(ratio, tools, reachable, (name) => d.hold([name]).tools[0], (name) => leavesOf(d.guidance.as(definition.name), name)));
@@ -1112,7 +1114,7 @@ export class Team implements TeamWork {
     const ownFolder = await ownFolderOf(d.env.files, d.trace.scope, ref, tools);
     // What its definition's `opening:` names, found for it now, as its `given:` is, and laid in its opening block: every agent's, whether it stands or not (a stretch's at each stretch). A fork holds them already, in the block its caller's window holds.
     const opened = definition.opening.length === 0 ? undefined : await this.#opened(definition, ref, moment, own);
-    const block = await openingOf({ guidance: d.guidance, agent: definition.name, definition, tools, isTool: (name) => d.hold([name]).tools.length > 0, skills: means.skills, fields, log: d.env.log, ...(ownFolder !== undefined ? { own: ownFolder } : {}), ...(opened !== undefined ? { items: { given: opened, layout: own.given } } : {}) });
+    const block = await openingOf({ guidance: d.guidance, agent: definition.name, definition, tools, ratio: opensAt, isTool: (name) => d.hold([name]).tools.length > 0, skills: means.skills, fields, log: d.env.log, ...(ownFolder !== undefined ? { own: ownFolder } : {}), ...(opened !== undefined ? { items: { given: opened, layout: own.given } } : {}) });
     origin.opening?.(block);
     const instructions = block.text;
     // What its definition names for the purpose the call names, less what the call leaves out; what the call attaches; and each file pinned for it, read whole now (R-174).
@@ -1229,7 +1231,7 @@ export class Team implements TeamWork {
       changed: async () => {
         const now = loadGuidance(d.env.files, d.trace.scope);
         const [current, forRun, notices] = await Promise.all([now.definition(definition.name), now.definition(definition.name, run), now.as(definition.name).part("notices")]);
-        return changedText(block, await openingOf({ guidance: now, agent: definition.name, definition: current, tools, isTool: (name) => d.hold([name]).tools.length > 0, skills: forRun?.skills, fields, ...(ownFolder !== undefined ? { own: ownFolder } : {}) }), notices);
+        return changedText(block, await openingOf({ guidance: now, agent: definition.name, definition: current, tools, ratio: opensAt, isTool: (name) => d.hold([name]).tools.length > 0, skills: forRun?.skills, fields, ...(ownFolder !== undefined ? { own: ownFolder } : {}) }), notices);
       },
       operation: origin.operation,
       ...(origin.purpose !== undefined ? { purpose: origin.purpose } : {}),

@@ -729,7 +729,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
           }),
         ]
       : []),
-    ...(scripts !== undefined ? [codemodeTool({ scripts, guidance, text: own.get(CODEMODE), terms: settings.codemode, searchHits: settings.searchHits, charsPerToken: settings.tokens.charsPerToken, ratioOf: (agent) => trace.ratioOf(agent.id) ?? settings.tokens.charsPerToken })] : []),
+    ...(scripts !== undefined ? [codemodeTool({ scripts, guidance, text: own.get(CODEMODE), terms: settings.codemode, searchHits: settings.searchHits, ratioOf: (agent) => trace.ratioOf(agent.id) ?? settings.tokens.charsPerToken })] : []),
   ];
   // His own tools from the manifests are the registry's third source, after RPH's own and the host's. A run with no shared windows (a job of no chat) offers its reading tools no `into`.
   // His servers' tools are named clear of the names RPH's own and the host's hold; a name one of his tools bore before that no tool bears now finds that tool.

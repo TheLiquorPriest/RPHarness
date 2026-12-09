@@ -21,6 +21,7 @@
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import { CodemodeSourceError, type CodemodeHostWords, type CodemodeScriptWord, type CodemodeSourceWords, type CodemodeWords } from "@earendil-works/pi-codemode";
 import { createCodemodeTool, CODEMODE_TOOL_NAME, type CodemodeToolOptions } from "@earendil-works/pi-durable/codemode";
+import { CODEMODE_SOURCE_GRAMMAR } from "@earendil-works/pi-codemode/source";
 import type { AgentRef, JsonObject, JsonSchema, Switchable, SwitchesPort, ToolContent } from "../contract";
 import { renderToolSignature, toCodemodeIdentifier } from "@earendil-works/pi-codemode/declarations";
 import type { Fields, Guidance, LinesPart, TemplatePart } from "../files/api";
@@ -34,8 +35,8 @@ export const CODEMODE = CODEMODE_TOOL_NAME;
 /** The part every word of its answers is a line of. */
 export const CODEMODE_ANSWERS = "codemode-answers";
 
-/** What the owner switches on, once for each user: code mode itself, its target the engine's stable name, which an update leaves as it is. */
-export const CODEMODE_SWITCH: Switchable = { kind: "code-mode", name: CODEMODE, target: "pi-codemode" };
+/** What the owner switches on, once for each user: code mode itself, its target what it runs as a page names it to him, which an update leaves as it is. */
+export const CODEMODE_SWITCH: Switchable = { kind: "code-mode", name: CODEMODE, target: "scripts" };
 
 /** Whether the owner has switched code mode on for `user`: without the host's switches, nothing that runs code is on. */
 export async function codemodeAllowed(switches: SwitchesPort | undefined, user: string): Promise<boolean> {
@@ -66,8 +67,6 @@ export interface CodemodeDeps {
   searchHits: number;
   /** The characters to a token of the calling agent, for what the answer says of a budget. */
   ratioOf(agent: AgentRef): number;
-  /** The characters to a token the declarations an opening lists are counted at: the user's. */
-  charsPerToken: number;
 }
 
 /**
@@ -128,7 +127,9 @@ export function codemodeTool(deps: CodemodeDeps): OwnTool {
     // Pi's: a script survives a restart, its finished calls never made again.
     replay: "safe",
     callers: ["model"],
-    listing: { ...(deps.terms.listedTokens !== undefined ? { tokens: deps.terms.listedTokens } : {}), charsPerToken: deps.charsPerToken },
+    // Pi's: a model that takes a tool's input as raw text writes the script so, not as a JSON-escaped string.
+    constrainedSampling: { type: "grammar", variants: { openai_lark: CODEMODE_SOURCE_GRAMMAR } },
+    listing: deps.terms.listedTokens !== undefined ? { tokens: deps.terms.listedTokens } : {},
     async run(args, ctx): Promise<LoopToolResult> {
       const pi = ctx.pi;
       const sandbox = deps.scripts.sandbox();
@@ -182,11 +183,11 @@ interface Callable {
 /**
  * What a holder of code mode is told of the tools its scripts can call, in `.prompts/codemode.md`: each
  * tool that gives data by its declaration (Pi's, `renderToolSignature`), as many as `listing.tokens`
- * holds, in the order held, and the rest by name (`unlisted`); each tool that gives text whose name in
- * a script is not its own, by both (`renamed`). The fields: `listed` ({id, name, differs, declaration}),
- * `unlisted` (the ids, joined), `renamed` ({id, name}).
+ * holds at the holder's own `ratio`, in the order held, and the rest by name (`unlisted`); each tool
+ * that gives text whose name in a script is not its own, by both (`renamed`). The fields: `listed`
+ * ({id, name, differs, declaration}), `unlisted` (the ids, joined), `renamed` ({id, name}).
  */
-export function scriptsIndex(part: TemplatePart, tools: readonly Callable[], listing: OwnTool["listing"]): string {
+export function scriptsIndex(part: TemplatePart, tools: readonly Callable[], listing: OwnTool["listing"], ratio: number): string {
   const callable = tools.filter((tool) => tool.name !== CODEMODE && (tool.callers === undefined || tool.callers.includes("tools")));
   let left = listing?.tokens;
   const listed: JsonObject[] = [];
@@ -195,7 +196,7 @@ export function scriptsIndex(part: TemplatePart, tools: readonly Callable[], lis
     if (tool.dataSchema === undefined) continue;
     const id = toCodemodeIdentifier(tool.name);
     const declaration = `declare const tools: { ${renderToolSignature({ name: id, inputSchema: tool.parameters, outputSchema: tool.dataSchema })} };`;
-    const cost = Math.ceil(declaration.length / (listing?.charsPerToken ?? 1));
+    const cost = Math.ceil(declaration.length / ratio);
     if (left !== undefined && cost > left) {
       unlisted.push(id);
       continue;

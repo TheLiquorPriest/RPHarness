@@ -14,8 +14,8 @@ export interface OwnTool extends LoopTool {
   lane?: string;
   /** For one of RPH's own that runs code (code mode): what the host's switches must have on for its call to run. */
   switchable?: Switchable;
-  /** Code mode's: the most tokens of the declarations of its holder's tools that give data its opening lists (none: all of them), at the characters to a token they are counted at. */
-  listing?: { readonly tokens?: number; readonly charsPerToken: number };
+  /** Code mode's: the most tokens of the declarations of its holder's tools that give data its opening lists (none: all of them), counted at the holder's own ratio. */
+  listing?: { readonly tokens?: number };
 }
 
 /**

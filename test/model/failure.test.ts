@@ -27,19 +27,53 @@ describe("what broke a call", () => {
     expect(failureOf("Overloaded", { status: 529, asked: 20_000 })).toEqual({ kind: "overloaded", status: 529, asked: 20_000 });
   });
 
-  test("a plan's, a subscription's or a workspace's limit, as Pi's own list words one, is credit whatever its status, and is never made again", () => {
-    for (const [words, status] of [
-      ["429: Monthly usage limit reached. Enable usage of your available balance to continue.", 429],
-      ['429: {"error":{"code":"1308","message":"Usage limit reached for the plan."}}', 429],
-      ["subscription_sharing_usage_limit_exceeded: the shared usage limit resets later.", undefined],
-      ["503: GoUsageLimitError: the plan's limit was reached.", 503],
-    ] as const) {
-      const failure = failureOf(words, status !== undefined ? { status } : {});
-      expect([words, failure.kind]).toEqual([words, "credit"]);
-      expect(retried({ retries: 2, wait: 0, growth: 2, most: 0, asked: true, kinds: RETRIED_KINDS, refusals: 1 }, failure, 0)).toBe(false);
-    }
-    // A busy provider is still busy.
-    expect(failureOf("429: Rate limit reached for requests.").kind).toBe("overloaded");
+  describe("a limit", () => {
+    /** The user's terms as shipped: a provider's asked wait kept to, up to a minute. */
+    const TERMS: RetryTerms = { retries: 2, wait: 1000, growth: 2, most: 60_000, asked: true, kinds: RETRIED_KINDS, refusals: 1 };
+    /** Google's per-minute quota, in its own words. */
+    const GOOGLE_MINUTE = "Quota exceeded for quota metric 'Generate Content API requests per minute' and limit 'GenerateContent request limit per minute for a region' of service 'generativelanguage.googleapis.com'";
+    /** Google's free tier's quota, which asks its wait. */
+    const GOOGLE_FREE = "You exceeded your current quota, please check your plan and billing details. ... Please retry in 23.4s.";
+    // Each as the layer hands it on, its status leading its words; the texts of 9a to 9i are invented in the shape of each provider's.
+    const CASES: readonly [string, number, string, string, number | undefined][] = [
+      ["1 Google per-minute quota", 429, GOOGLE_MINUTE, "overloaded", undefined],
+      ["1b the same, as Google's body brings it", 429, JSON.stringify({ error: { code: 429, message: GOOGLE_MINUTE, status: "RESOURCE_EXHAUSTED", details: [{ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "23s" }] } }), "overloaded", 23_000],
+      ["2 Google exhausted", 429, "Resource has been exhausted (e.g. check quota).", "overloaded", undefined],
+      ["3 Google free tier, a wait asked", 429, GOOGLE_FREE, "overloaded", 23_400],
+      ["4 OpenAI insufficient_quota", 429, "You exceeded your current quota, please check your plan and billing details. (insufficient_quota)", "credit", undefined],
+      ["5 OpenAI tokens per minute", 429, "Rate limit reached for gpt-5 in organization org-x on tokens per min (TPM): Limit 30000, Used 29000, Requested 2000. Please try again in 2s.", "overloaded", 2_000],
+      ["6 Anthropic per minute", 429, "This request would exceed your organization's rate limit of 400,000 input tokens per minute", "overloaded", undefined],
+      ["7 OpenRouter per day", 429, "Rate limit exceeded: free-models-per-day", "overloaded", undefined],
+      ["8 OpenRouter credits", 402, "This request requires more credits, or fewer max_tokens.", "credit", undefined],
+      ["9a z.ai 1308", 429, '{"error":{"code":"1308","message":"Usage limit reached for 5 hour."}}', "credit", undefined],
+      ["9b OpenCode GoUsageLimitError", 429, '{"type":"error","error":{"type":"GoUsageLimitError","message":"Rolling usage limit reached."}}', "credit", undefined],
+      ["9c OpenCode FreeUsageLimitError", 429, '{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached."}}', "credit", undefined],
+      ["9d a monthly limit", 429, "Monthly usage limit reached. Enable usage of your available balance to continue.", "credit", undefined],
+      ["9e the available balance", 403, "Your available balance is too low.", "credit", undefined],
+      ["9f out of budget", 429, "The key is out of budget.", "credit", undefined],
+      ["9g ChatGPT's shared limit, its reset past the longest wait", 429, '{"error":{"type":"usage_limit_reached","code":"subscription_sharing_usage_limit_exceeded","resets_in_seconds":7200}}', "credit", 7_200_000],
+      ["9h ChatGPT Business's limit", 429, '{"error":{"code":"subscription_sharing_workplace_individual_usage_limit_exceeded"}}', "credit", undefined],
+      ["9i billing named by a server's fault", 500, "The billing service is unavailable.", "server", undefined],
+    ];
+
+    test("is credit only where it names a limit and asks no wait within the longest kept; a quota that ends within a minute is a busy provider", () => {
+      for (const [name, status, text, kind, asked] of CASES) {
+        const failure = failureOf(`${status}: ${text}`, { status }, TERMS);
+        expect([name, failure.kind, failure.asked]).toEqual([name, kind, asked]);
+        expect([name, retried(TERMS, failure, 0)]).toEqual([name, kind === "overloaded" || kind === "server"]);
+      }
+    });
+
+    test("asking a wait longer than the longest kept, or under settings that keep to no asked wait, is credit", () => {
+      const named = '429: {"error":{"code":"1308","message":"Usage limit reached. Please retry after 30 seconds."}}';
+      expect(failureOf(named, { status: 429 }, TERMS).kind).toBe("overloaded");
+      for (const terms of [{ ...TERMS, most: 10_000 }, { ...TERMS, asked: false }, undefined]) {
+        expect(failureOf(`429: ${GOOGLE_FREE}`, { status: 429 }, terms).kind).toBe("credit");
+        expect(failureOf(named, { status: 429 }, terms).kind).toBe("credit");
+      }
+      // A provider's own header is a wait asked as its words are.
+      expect(failureOf("429: Monthly usage limit reached.", { status: 429, asked: 5_000 }, TERMS).kind).toBe("overloaded");
+    });
   });
 
   // Invented words in the shape of a provider's.

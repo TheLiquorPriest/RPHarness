@@ -153,9 +153,15 @@ const REFUSING_STOPS: Readonly<Record<string, true>> = { refusal: true, sensitiv
 const REFUSED = /request was blocked|violat\w* (?:\S+ ){0,4}?(?:terms of service|usage polic|acceptable use)|refused to complete the request|content filtering policy|Provider stopped with: (?:sensitive|SAFETY|PROHIBITED_CONTENT|BLOCKLIST|SPII|IMAGE_SAFETY|IMAGE_PROHIBITED_CONTENT)\b|Provider finish_reason: content_filter|prompt blocked:/i;
 /** A wait a provider asks for in its words: "Please try again in 6.124s", "retry after 20 seconds". */
 const ASKED = /(?:try again|retry)(?: (?:in|after))? (\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?)\b/i;
+/** Google's own way of saying the wait in its error's body: the `retryDelay` of its `RetryInfo`, a duration in seconds ("23s", "0.5s"). */
+const RETRY_DELAY = /"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/;
+/** ChatGPT's own way of saying when a usage limit ends: `resets_in_seconds` in its error's body. */
+const RESETS_IN = /"resets_in_seconds"\s*:\s*(\d+(?:\.\d+)?)/;
 
-/** The wait a provider's words ask for, in milliseconds. */
+/** The wait a provider's words ask for, in milliseconds: said in a sentence, or in the fields of its error's body that Google and ChatGPT say it in. */
 function askedIn(words: string): number | undefined {
+  const delay = RETRY_DELAY.exec(words)?.[1] ?? RESETS_IN.exec(words)?.[1];
+  if (delay !== undefined) return Math.ceil(Number(delay) * 1000);
   const found = ASKED.exec(words);
   if (found?.[1] === undefined || found[2] === undefined) return undefined;
   const n = Number(found[1]);
@@ -163,6 +169,16 @@ function askedIn(words: string): number | undefined {
   const ms = unit.startsWith("ms") || unit.startsWith("milli") ? n : unit.startsWith("m") ? n * 60_000 : n * 1000;
   return Math.ceil(ms);
 }
+
+/**
+ * The two phrases of pi-ai's list of limits no try helps that name no limit of their own, taken out of
+ * a provider's words before pi-ai is asked. Google says its per-minute quota, which ends within a
+ * minute, as "Quota exceeded for quota metric '… requests per minute'", and a quota that asks a short
+ * wait speaks of the plan's "billing details": either alone would sort a busy provider as one out of
+ * credit, which no try helps. The named limits of the list (a plan's, a subscription's, a
+ * workspace's, `insufficient_quota`, z.ai's code 1308) are read as they are.
+ */
+const GENERIC_LIMIT_WORDS = /quota exceeded|billing/gi;
 
 /** The wait a failed request's response asks for before the next try, in milliseconds: `retry-after-ms`, else `retry-after` in seconds or as a date. */
 export function askedWait(headers: Headers, now: number): number | undefined {
@@ -176,13 +192,13 @@ export function askedWait(headers: Headers, now: number): number | undefined {
   return Number.isNaN(at) ? undefined : Math.max(0, at - now);
 }
 
-/** What a status says broke the call, given its words. */
-function byStatus(status: number, words: string): CallFailureKind {
+/** What a status says broke the call, given its words; a limit asked to be waited out within the longest wait kept (`within`) is a busy provider. */
+function byStatus(status: number, words: string, within: boolean): CallFailureKind {
   if (status === 401 || status === 403) return "key";
   if (status === 402) return "credit";
   if (status === 408 || status === 504) return "timeout";
   if (status === 413) return "too-long";
-  if (status === 429) return CREDIT.test(words) ? "credit" : "overloaded";
+  if (status === 429) return CREDIT.test(words) && !within ? "credit" : "overloaded";
   if (status === 503 || status === 529) return "overloaded";
   if (status >= 500) return "server";
   return "invalid";
@@ -193,23 +209,30 @@ function byStatus(status: number, words: string): CallFailureKind {
  * provider's stop reason first; by its words only where its server answered no status, or 400. A
  * request too long for its model is known by Pi's verdict on its answer (`FailureFacts.overflow`),
  * whatever its status: the one judge of it, which the run goes by when it makes room and sends it
- * again. A usage, quota, plan or billing limit, as pi-ai's own list of them words it
- * (`isProviderLimitError`, by this repository's patch of pi-ai), is `credit` whatever its status: a
- * limit that resets after hours or needs the account changed, which no try helps.
+ * again. A usage, quota, plan or billing limit is `credit`, which no try helps: one pi-ai's own list
+ * names (`isProviderLimitError`, by this repository's patch of pi-ai; its generic phrases taken out,
+ * `GENERIC_LIMIT_WORDS`), on any status but a server's fault, or one the product's own words name on
+ * a 429. Where the provider asks a wait within the longest the user's settings keep to (`terms`:
+ * `calls.maxRetryWaitSeconds` where `calls.retryWaitAsAsked` is on), such a limit on a 429 or with no
+ * status is a busy provider, waited for and tried again. Without `terms`, no wait is kept to.
  */
-export function failureOf(words: string, facts: FailureFacts = {}): CallFailure {
+export function failureOf(words: string, facts: FailureFacts = {}, terms?: Pick<RetryTerms, "asked" | "most">): CallFailure {
   const said = Number(STATUS.exec(words.trim())?.[1]);
   const status = facts.status !== undefined && facts.status >= 400 ? facts.status : said >= 400 && said <= 599 ? said : undefined;
   const asked = facts.asked ?? askedIn(words);
   const refused = (facts.stop !== undefined && Object.hasOwn(REFUSING_STOPS, facts.stop)) || ((status === undefined || status === 400) && REFUSED.test(words));
+  const within = asked !== undefined && terms?.asked === true && asked <= terms.most;
+  const named = (status === undefined || status < 500) && isProviderLimitError(words.replace(GENERIC_LIMIT_WORDS, ""));
   const kind: CallFailureKind = refused
     ? "refused"
     : facts.overflow === true
       ? "too-long"
-      : isProviderLimitError(words)
-        ? "credit"
+      : named
+        ? within && (status === undefined || status === 429)
+          ? "overloaded"
+          : "credit"
         : status !== undefined
-          ? byStatus(status, words)
+          ? byStatus(status, words, within)
           : facts.unmade === true
             ? "unmade"
             : facts.silent === true

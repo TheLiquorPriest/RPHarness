@@ -249,7 +249,7 @@ export async function embed(deps: CallDeps, texts: readonly string[], signal?: A
             ...(signal !== undefined ? { signal } : {}),
             decide: ({ error }, tried) => {
               if (!(error instanceof Again)) return undefined;
-              const failure = failureOf(error.sent.failed, error.sent.again);
+              const failure = failureOf(error.sent.failed, error.sent.again, terms);
               return retried(terms, failure, tried, retriesOf(terms, failure, connection.retries)) ? retryWait(terms, tried, failure.asked) : undefined;
             },
             sleep: async (ms, stop) => {

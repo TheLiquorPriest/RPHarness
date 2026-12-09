@@ -265,11 +265,20 @@ describe("a request passed through", () => {
     r = made;
     expect((await pass(made, BODY, "id9")).error).toEqual({ code: "no-connection", detail: "This call's connection is no longer there: pick another on the Connections page." });
     await made.layer.api.save(USER, { name: "Writer", provider: "openai-compatible", auth: "none", baseUrl: "http://127.0.0.1:8080/v1", model: "served-model" });
-    expect((await pass(made, BODY, null)).error?.code).toBe("provider");
+    expect((await pass(made, BODY, null)).error).toEqual({ code: "provider", detail: "Stream ended without finish_reason", failure: "connection" });
     const stop = new AbortController();
     stop.abort(new Error("The request was stopped."));
     expect((await pass(made, BODY, null, stop.signal)).error).toEqual({ code: "stopped", detail: "The request was stopped." });
     expect(made.sent.length).toBe(1);
+  });
+
+  test("an answer its provider cut to fit, only thinking written, ends in the provider's error of the kind too long, with no words and no finish", async () => {
+    const window = 8_000;
+    const made = rig({ script: () => eventStream(chatStream([chunk({ role: "assistant", reasoning_content: "Weighing the mill's gossip" }), { ...chunk({}, "length"), usage: { prompt_tokens: window, completion_tokens: 0, total_tokens: window } }])) });
+    r = made;
+    await made.layer.api.save(USER, { name: "Writer", provider: "openai-compatible", auth: "none", baseUrl: "http://127.0.0.1:8080/v1", model: "served-model", limits: { "served-model": { contextWindow: window, maxTokens: window } } });
+    const heard = await pass(made, BODY, null);
+    expect([heard.error, heard.result, made.sent.length]).toEqual([{ code: "provider", failure: "too-long" }, undefined, 1]);
   });
 
   test("says each try that failed in the log with its facts, and none for the try that answered", async () => {

@@ -2505,25 +2505,27 @@ index b93f63ee6d0f7c02c3248b31dd2ba40e1e0baebd..c0006e5daf09b8d3e42c884e8c1d3bac
          recursive?: boolean;
          force?: boolean;
 diff --git a/dist/tools/index.d.ts b/dist/tools/index.d.ts
-index 4f1294e2b296c824441264407edd77f8e4889c01..0d9791fd93ec038c12f1e36b7258e781cbc15dae 100644
+index 4f1294e2b296c824441264407edd77f8e4889c01..fd2875d3dc3a45a370802066ff37f0c96d961b2f 100644
 --- a/dist/tools/index.d.ts
 +++ b/dist/tools/index.d.ts
-@@ -1,6 +1,7 @@
+@@ -1,6 +1,8 @@
  import { type ReadToolOptions } from "./read.ts";
  export { type BashExecution, type BashPrepare, type BashToolInput, type BashToolOptions, createBashTool, createPowerShellTool, type PowerShellToolInput, type PowerShellToolOptions, } from "./bash.ts";
  export { createEditTool, type EditToolDetails, type EditToolInput } from "./edit.ts";
++export { EditMatchError, type EditMatchErrorCode } from "./edit-diff.ts";
 +export { withFileMutationQueue } from "./file-mutation-queue.ts";
  export { DEFAULT_IMAGE_LIMITS, type ImageLimits, type ImageProcessor, imageLimits, type PreparedImage, } from "./image-processor.ts";
  export { createReadTool, type ReadToolDetails, type ReadToolInput, type ReadToolOptions } from "./read.ts";
  export { createWriteTool, type WriteToolInput } from "./write.ts";
 diff --git a/dist/tools/index.js b/dist/tools/index.js
-index 82f975a763f2069281a68ab9a6039778215b5c7d..97141cbc8e07e9b03c92925932dcf7dd48cbb9c4 100644
+index 82f975a763f2069281a68ab9a6039778215b5c7d..160bc082accb770efbaf0fe8f5f9482733427508 100644
 --- a/dist/tools/index.js
 +++ b/dist/tools/index.js
-@@ -5,6 +5,7 @@ import { createReadTool } from "./read.js";
+@@ -5,6 +5,8 @@ import { createReadTool } from "./read.js";
  import { createWriteTool } from "./write.js";
  export { createBashTool, createPowerShellTool, } from "./bash.js";
  export { createEditTool } from "./edit.js";
++export { EditMatchError } from "./edit-diff.js";
 +export { withFileMutationQueue } from "./file-mutation-queue.js";
  export { DEFAULT_IMAGE_LIMITS, imageLimits, } from "./image-processor.js";
  export { createReadTool } from "./read.js";
@@ -3697,3 +3699,101 @@ index b87c2692791ca0aaf0966a08cde718aa0b8877f7..90a6b8c5f4a6c86f5b0a98d2673b8539
          diagnostics.push({
              severity: "info",
              code: "truncated",
+diff --git a/dist/tools/edit-diff.d.ts b/dist/tools/edit-diff.d.ts
+index cc63eec031d9d7c0b3f5ded3250f0ba6f155fe35..9bb7e8b894ceaa50f474a00e3b05ea833afc1e32 100644
+--- a/dist/tools/edit-diff.d.ts
++++ b/dist/tools/edit-diff.d.ts
+@@ -65,6 +65,24 @@ export declare function stripBom(content: string): {
+     bom: string;
+     text: string;
+ };
++/** What kept edits from applying: an empty old text, one not found, one found more than once, two that overlap, or no change. */
++export type EditMatchErrorCode = "empty_old_text" | "not_found" | "duplicate" | "overlap" | "no_change";
++/**
++ * Why edits could not be applied, for programs: `code`, and the edit it is about (`editIndex`, 0-based as `edits[]`
++ * numbers them), the two that overlap (`overlapping`), or how often an old text was found (`occurrences`). The message
++ * is the one the model reads.
++ */
++export declare class EditMatchError extends Error {
++    readonly code: EditMatchErrorCode;
++    readonly editIndex?: number;
++    readonly overlapping?: readonly [number, number];
++    readonly occurrences?: number;
++    constructor(code: EditMatchErrorCode, message: string, facts?: {
++        editIndex?: number;
++        overlapping?: readonly [number, number];
++        occurrences?: number;
++    });
++}
+ /**
+  * Apply one or more exact-text replacements to LF-normalized content.
+  *
+diff --git a/dist/tools/edit-diff.js b/dist/tools/edit-diff.js
+index b072c1c19ef4750b9e6a0048f0eae68fd8bc67b9..dcc7d042a1beb91ccbb25640c80be37d4937d3c9 100644
+--- a/dist/tools/edit-diff.js
++++ b/dist/tools/edit-diff.js
+@@ -179,29 +179,47 @@ function countOccurrences(content, oldText) {
+     const fuzzyOldText = normalizeForFuzzyMatch(oldText);
+     return fuzzyContent.split(fuzzyOldText).length - 1;
+ }
++/**
++ * Why edits could not be applied, for programs: `code`, and the edit it is about (`editIndex`, 0-based as `edits[]`
++ * numbers them), the two that overlap (`overlapping`), or how often an old text was found (`occurrences`). The message
++ * is the one the model reads.
++ */
++export class EditMatchError extends Error {
++    constructor(code, message, facts = {}) {
++        super(message);
++        this.name = "EditMatchError";
++        this.code = code;
++        if (facts.editIndex !== undefined)
++            this.editIndex = facts.editIndex;
++        if (facts.overlapping !== undefined)
++            this.overlapping = facts.overlapping;
++        if (facts.occurrences !== undefined)
++            this.occurrences = facts.occurrences;
++    }
++}
+ function getNotFoundError(path, editIndex, totalEdits) {
+     if (totalEdits === 1) {
+-        return new Error(`Could not find the exact text in ${path}. The old text must match exactly including all whitespace and newlines.`);
++        return new EditMatchError("not_found", `Could not find the exact text in ${path}. The old text must match exactly including all whitespace and newlines.`, { editIndex });
+     }
+-    return new Error(`Could not find edits[${editIndex}] in ${path}. The oldText must match exactly including all whitespace and newlines.`);
++    return new EditMatchError("not_found", `Could not find edits[${editIndex}] in ${path}. The oldText must match exactly including all whitespace and newlines.`, { editIndex });
+ }
+ function getDuplicateError(path, editIndex, totalEdits, occurrences) {
+     if (totalEdits === 1) {
+-        return new Error(`Found ${occurrences} occurrences of the text in ${path}. The text must be unique. Please provide more context to make it unique.`);
++        return new EditMatchError("duplicate", `Found ${occurrences} occurrences of the text in ${path}. The text must be unique. Please provide more context to make it unique.`, { editIndex, occurrences });
+     }
+-    return new Error(`Found ${occurrences} occurrences of edits[${editIndex}] in ${path}. Each oldText must be unique. Please provide more context to make it unique.`);
++    return new EditMatchError("duplicate", `Found ${occurrences} occurrences of edits[${editIndex}] in ${path}. Each oldText must be unique. Please provide more context to make it unique.`, { editIndex, occurrences });
+ }
+ function getEmptyOldTextError(path, editIndex, totalEdits) {
+     if (totalEdits === 1) {
+-        return new Error(`oldText must not be empty in ${path}.`);
++        return new EditMatchError("empty_old_text", `oldText must not be empty in ${path}.`, { editIndex });
+     }
+-    return new Error(`edits[${editIndex}].oldText must not be empty in ${path}.`);
++    return new EditMatchError("empty_old_text", `edits[${editIndex}].oldText must not be empty in ${path}.`, { editIndex });
+ }
+ function getNoChangeError(path, totalEdits) {
+     if (totalEdits === 1) {
+-        return new Error(`No changes made to ${path}. The replacement produced identical content. This might indicate an issue with special characters or the text not existing as expected.`);
++        return new EditMatchError("no_change", `No changes made to ${path}. The replacement produced identical content. This might indicate an issue with special characters or the text not existing as expected.`);
+     }
+-    return new Error(`No changes made to ${path}. The replacements produced identical content.`);
++    return new EditMatchError("no_change", `No changes made to ${path}. The replacements produced identical content.`);
+ }
+ /**
+  * Apply one or more exact-text replacements to LF-normalized content.
+@@ -248,7 +266,7 @@ export function applyEditsToNormalizedContent(normalizedContent, edits, path) {
+         const previous = matchedEdits[i - 1];
+         const current = matchedEdits[i];
+         if (previous.matchIndex + previous.matchLength > current.matchIndex) {
+-            throw new Error(`edits[${previous.editIndex}] and edits[${current.editIndex}] overlap in ${path}. Merge them into one edit or target disjoint regions.`);
++            throw new EditMatchError("overlap", `edits[${previous.editIndex}] and edits[${current.editIndex}] overlap in ${path}. Merge them into one edit or target disjoint regions.`, { overlapping: [previous.editIndex, current.editIndex] });
+         }
+     }
+     const baseContent = normalizedContent;

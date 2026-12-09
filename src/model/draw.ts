@@ -232,7 +232,11 @@ export function drawsOn(deps: CallDeps, connection: Connection, kind: ProviderKi
         // What the model wrote is cleaned as a provider's failed body is: no secret of the connection goes on in it.
         const clean = (text: string): string => redact(text, secrets, settings);
         // A picture that came back whole was drawn and paid for: it is given back, whatever stopped after. Nothing more is sent after a stop.
-        if (answer.stopReason === "stop" && answer.output.some((part) => part.type === "image")) return { ...answer, output: answer.output.map((part) => (part.type === "text" ? { ...part, text: clean(part.text) } : part)) };
+        // Its words are joined first and cleaned as one, so that a secret split across two of its parts does not pass.
+        if (answer.stopReason === "stop" && answer.output.some((part) => part.type === "image")) {
+          const said = clean(answer.output.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n"));
+          return { ...answer, output: [...answer.output.filter((part) => part.type !== "text"), ...(said !== "" ? [{ type: "text" as const, text: said }] : [])] };
+        }
         if (signal?.aborted === true) return fail({ code: "stopped" }, "aborted");
         if (answer.stopReason === "stop") {
           const said = clean(answer.output.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n")).trim();

@@ -247,6 +247,6 @@ export interface TurnEvents {
    * events and `Harness.jobs`.
    */
   job?(scope: RunScope, job: JobView): Promise<void>;
-  /** A picture was drawn and kept (4.106). Told once it is kept, before the agent is answered. A host without it has the trace's `picture_drawn`. */
+  /** A picture was drawn and kept (4.106). Told once it is kept, before the agent is answered. A host without it has the trace: `picture_kept` for where a picture is, `picture_drawn` for what it cost. */
   picture?(scope: RunScope, picture: PictureKept): Promise<void>;
 }

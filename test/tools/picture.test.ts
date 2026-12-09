@@ -10,7 +10,7 @@ import { readFileSync } from "node:fs";
 import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
-import type { Drawn, FilesPort, Log, PictureKept, Release, TraceEvent, TraceRecord, Usage } from "../../src/contract";
+import type { DrawAsk, Drawn, FilesPort, Log, PictureKept, Release, TraceEvent, TraceRecord, Usage } from "../../src/contract";
 import type { AgentDefinition, PromptPart } from "../../src/files/api";
 import { parsePart } from "../../src/files/parts";
 import { Images } from "../../src/harness/images";
@@ -360,23 +360,35 @@ function shippedPart(path: string, name: string): PromptPart {
   return part;
 }
 
-/** The tool for a painter with the right `reply`, its draw and its files' write as given: what it recorded, what it counted, and its run. */
-function alone(draw: PictureToolDeps["means"]["draw"], more: Partial<PictureToolDeps> & { write?: FilesPort["write"] } = {}): { run(args: Record<string, unknown>): Promise<LoopToolResult>; records: TraceEvent[]; counted: Usage[] } {
+/** The tool for a painter with the right `reply`, its draw and its files' write as given, and its pictures to draw from as `stored` holds them: what it recorded, what it counted, what it drew from, and its run. */
+function alone(
+  draw: PictureToolDeps["means"]["draw"],
+  more: Partial<PictureToolDeps> & { write?: FilesPort["write"]; stored?: Record<string, Uint8Array> } = {},
+): { run(args: Record<string, unknown>): Promise<LoopToolResult>; records: TraceEvent[]; counted: Usage[]; asked: DrawAsk[] } {
   const records: TraceEvent[] = [];
   const counted: Usage[] = [];
+  const asked: DrawAsk[] = [];
   const answers = shippedPart(".prompts/picture-answers.md", "picture-answers");
-  const { write, ...deps } = more;
+  const { write, stored = {}, ...deps } = more;
   const places: FilesPort["places"] = async () => ({ notes: "persistent-workspace/", session: "sessions/s1/", turn: "turns/t1/", writable: [] });
   const written: FilesPort["write"] = async (_scope, path, op) => ({ status: "written", path, kind: "generated", op: op.op, bytes: 0, hash: null, before: null });
-  // The tool asks nothing else of the files here: no picture to draw from is given.
-  const files = { places, write: write ?? written } as Pick<FilesPort, "places" | "write"> as FilesPort;
+  const readBytes: FilesPort["readBytes"] = async (_scope, path) => {
+    const data = stored[path];
+    return data === undefined ? { status: "missing", path } : { status: "bytes", path, level: "chat", kind: "notes", data, size: data.byteLength, hash: "", modified: 0 };
+  };
+  // The tool asks nothing else of the files here.
+  const files = { places, write: write ?? written, readBytes } as Pick<FilesPort, "places" | "write" | "readBytes"> as FilesPort;
+  const drawing: PictureToolDeps["means"]["draw"] = (ask, call, signal) => {
+    asked.push(ask);
+    return draw(ask, call, signal);
+  };
   const tool = pictureDraw({
     files,
     guidance: { part: async (name) => (name === "picture-answers" ? answers : undefined), definition: async () => ({ draw: "reply" }) as AgentDefinition },
     text: undefined,
     notices: () => undefined,
     pictures: { folder: "pictures", seen: false },
-    means: { draw, images: new Images(QUIET) },
+    means: { draw: drawing, images: new Images(QUIET) },
     log: QUIET,
     now: () => 0,
     ...deps,
@@ -391,8 +403,53 @@ function alone(draw: PictureToolDeps["means"]["draw"], more: Partial<PictureTool
     record: (event) => records.push(event),
     spend: { reached: () => [], begin: () => (spent) => counted.push(spent) },
   };
-  return { run: (args) => tool.run(args as never, ctx), records, counted };
+  return { run: (args) => tool.run(args as never, ctx), records, counted, asked };
 }
+
+/** A picture of a size that the base64 of one byte less is no shorter than its own: a bound a byte under it, counted in base64, would let it pass. */
+const UNEVEN = [png(64, 48), png(64, 49), png(65, 48), png(66, 48)].find((picture) => (picture.byteLength - 1) % 3 !== 0) ?? PICTURE;
+
+test("a picture to draw from a byte past pictures.fromMaxBytes is made smaller, and what is sent is never over it", async () => {
+  const most = UNEVEN.byteLength - 1;
+  const t = alone(async () => DRAWN, { stored: { "persistent-workspace/likeness.png": UNEVEN }, pictures: { folder: "pictures", seen: false, fromMaxBytes: most } });
+  const result = await t.run({ prompt: "the same harbour", from: ["persistent-workspace/likeness.png"] });
+  const sent = t.asked[0]?.from?.[0]?.data;
+  expect(sent === undefined ? -1 : sent.byteLength).toBeLessThanOrEqual(most);
+  expect(JSON.stringify(result.content)).toContain("persistent-workspace/likeness.png was sent to the image model smaller than its file");
+}, 30_000);
+
+/** An invented picture: a GIF of one pixel. */
+const GIF = new Uint8Array(Buffer.from("47494638396101000100800000000000ffffff21f90401000000002c00000000010001000002024401003b", "hex"));
+
+test("a picture to draw from within the settings is sent as it is stored, under the type its bytes are, whatever its ending says", async () => {
+  const t = alone(async () => DRAWN, { stored: { "persistent-workspace/likeness.png": GIF }, pictures: { folder: "pictures", seen: false } });
+  const result = await t.run({ prompt: "the same harbour", from: ["persistent-workspace/likeness.png"] });
+  expect(t.asked[0]?.from?.map((one) => [[...one.data], one.mimeType])).toEqual([[[...GIF], "image/gif"]]);
+  expect(JSON.stringify(result.content)).not.toContain("smaller than its file");
+}, 30_000);
+
+test("with no picture processor nothing is drawn from a picture, and nothing is sent or counted", async () => {
+  const none = { processor: async () => undefined, check: async () => undefined, size: async () => undefined, prepare: async () => undefined } as Pick<Images, "processor" | "check" | "size" | "prepare"> as Images;
+  const t = alone(async () => DRAWN, { stored: { "persistent-workspace/likeness.png": PICTURE } });
+  const drawNever: PictureToolDeps["means"]["draw"] = async () => {
+    throw new Error("Fixture: nothing should be drawn.");
+  };
+  const unread = alone(drawNever, { stored: { "persistent-workspace/likeness.png": PICTURE }, means: { draw: drawNever, images: none } });
+  const result = await unread.run({ prompt: "the same harbour", from: ["persistent-workspace/likeness.png"] });
+  expect(result.content).toEqual([{ type: "text", text: "Nothing was drawn: pictures to draw from cannot be read, since this installation's picture processor was not found. Call again without from to draw from the words alone." }]);
+  expect([unread.records, unread.counted]).toEqual([[], []]);
+  // The same call with the processor draws.
+  await t.run({ prompt: "the same harbour", from: ["persistent-workspace/likeness.png"] });
+  expect(t.asked).toHaveLength(1);
+}, 30_000);
+
+test("a reply that goes out while the pictures to draw from are read is gone, and nothing is sent", async () => {
+  let asks = 0;
+  const t = alone(async () => DRAWN, { stored: { "persistent-workspace/likeness.png": PICTURE }, replyOpen: () => (asks += 1) === 1, withReply: () => false });
+  const result = await t.run({ prompt: "the harbour at dusk", from: ["persistent-workspace/likeness.png"], reply: true });
+  expect(result.content).toEqual([{ type: "text", text: "Nothing was drawn: the reply has already gone out, so no picture can go with it. Call again without reply for a picture that is only kept." }]);
+  expect([t.asked, t.records, t.counted]).toEqual([[], [], []]);
+}, 30_000);
 
 test("a picture whose reply went out while it was being drawn is kept, and the agent is told it does not go", async () => {
   const t = alone(async () => DRAWN, { replyOpen: () => true, withReply: () => false });

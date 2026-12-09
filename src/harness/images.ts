@@ -20,6 +20,20 @@ import type { Log } from "../contract";
 /** pi-images' WebAssembly, as its package exports it. */
 const WASM = "@earendil-works/pi-images/pi-images.wasm";
 
+/**
+ * The type a picture's bytes are, by their first bytes, of the five pi-images decodes (PNG, JPEG, GIF,
+ * WebP, BMP); none for any other. Pi reads it the same way and does not export how.
+ */
+function typeOf(bytes: Uint8Array): string | undefined {
+  const starts = (...head: number[]): boolean => head.every((byte, at) => bytes[at] === byte);
+  if (starts(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)) return "image/png";
+  if (starts(0xff, 0xd8, 0xff)) return "image/jpeg";
+  if (starts(0x47, 0x49, 0x46, 0x38) && (bytes[4] === 0x37 || bytes[4] === 0x39) && bytes[5] === 0x61) return "image/gif";
+  if (starts(0x52, 0x49, 0x46, 0x46) && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return "image/webp";
+  if (starts(0x42, 0x4d)) return "image/bmp";
+  return undefined;
+}
+
 /** The picture processor, loaded at its first use. */
 export class Images {
   readonly #log: Log;
@@ -60,6 +74,14 @@ export class Images {
     if (module === undefined) return undefined;
     this.#processor ??= createPiImages(module);
     return this.#processor;
+  }
+
+  /** A picture's size in pixels and the type its bytes are, read by decoding it; none where it does not decode, is of no type it decodes, or the processor was not found. */
+  async check(bytes: Uint8Array): Promise<{ width: number; height: number; mimeType: string } | undefined> {
+    const mimeType = typeOf(bytes);
+    if (mimeType === undefined) return undefined;
+    const size = await this.size(bytes);
+    return size === undefined ? undefined : { ...size, mimeType };
   }
 
   /** A picture's size in pixels, as stored, read by decoding it; none where it does not decode or the processor was not found. */

@@ -34,9 +34,6 @@ const NAME_MOST = 200;
 /** The ending of a picture's file by the type it was drawn as; one of no other is its subtype's first word. */
 const ENDINGS: Readonly<Record<string, string>> = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif" };
 
-/** The type a picture given in `from` is taken as by its path's ending, where the processor is not had to read its bytes. */
-const BY_ENDING: Readonly<Record<string, string>> = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", gif: "image/gif" };
-
 /** What a run draws and reads pictures with: the model layer's draw, and the harness's one picture processor. */
 export interface PictureMeans {
   draw(ask: DrawAsk, call: DrawCall, signal?: AbortSignal): Promise<Drawn>;
@@ -101,9 +98,9 @@ function joinedAnswer(lines: readonly (string | undefined)[]): LoopToolResult {
   return { content: said.length > 0 ? [{ type: "text", text: said.join("\n") }] : [] };
 }
 
-/** The base64 of `bytes` bytes, as long as Pi's processor counts a picture's size in it. */
-function base64Of(bytes: number): number {
-  return 4 * Math.ceil(bytes / 3);
+/** The most base64 Pi's processor may make of a picture that may be at most `bytes` bytes: the base64 of every whole three bytes, so that what it gives back is never over them. */
+function base64Within(bytes: number): number {
+  return 4 * Math.floor(bytes / 3);
 }
 
 export function pictureDraw(deps: PictureToolDeps): OwnTool {
@@ -139,45 +136,49 @@ export function pictureDraw(deps: PictureToolDeps): OwnTool {
       const words: Words = (name, fields) => answers?.line(name, fields);
       // A picture that cannot go with a reply is not drawn for one: the caller may not send one, the reply is already out, or the run has none. Nothing is sent or counted.
       if (askedReply && right !== "reply") return answer(words("not_with_reply"), true);
-      if (askedReply) {
+      const noReply = (): LoopToolResult | undefined => {
+        if (!askedReply) return undefined;
         const open = deps.replyOpen?.();
         if (open === false) return answer(words("reply_gone"), true);
         if (open === undefined) return answer(words("no_reply"), true);
-      }
+        return undefined;
+      };
+      const noReplyFirst = noReply();
+      if (noReplyFirst !== undefined) return noReplyFirst;
       // A limit on calls or tokens already spent: nothing is drawn, as no call of the agent's would be made.
       if ((ctx.spend?.reached() ?? []).length > 0) return answer(deps.notices("not_started", { tool: DRAW_TOOL }), true);
+      // Pictures to draw from are read by the processor alone: where it was not found, nothing is drawn from them.
+      if (fromPaths.length > 0 && (await deps.means.images.processor()) === undefined) return answer(words("from_unread"), true);
 
-      // The pictures to draw from, each read as bytes where the agent's files reach it, taken only as a picture, and made smaller as the player's settings say; each sent smaller is said.
+      // The pictures to draw from, each read as bytes where the agent's files reach it, taken only as a picture of a type its bytes are, sent as it is stored where it is within the player's settings, and else made smaller, which is said.
       const from: { data: Uint8Array; mimeType: string }[] = [];
       const fitted: { path: string; to_width: number; to_height: number }[] = [];
       if (fromPaths.length > 0) {
         const reach = await reachOf(deps.files, ctx);
+        const { fromMaxSide: side, fromMaxBytes: most } = deps.pictures;
         for (const path of fromPaths) {
           if (reach !== undefined && !reach.reaches(path)) return refusal(deps.notices, reach.refused(path));
           const read = await deps.files.readBytes(ctx.scope, path);
           if (read.status === "refused") return refusal(deps.notices, read);
           if (read.status === "missing") return answer(deps.notices(read.folder === true ? "folder" : "missing", { path: read.path }), true);
-          const byEnding = BY_ENDING[read.path.split(".").at(-1)?.toLowerCase() ?? ""];
-          const size = await deps.means.images.size(read.data);
-          if (size === undefined) {
-            // With no processor its bytes cannot be read: a path that ends as a picture is sent as that, unread.
-            if ((await deps.means.images.processor()) === undefined && byEnding !== undefined) {
-              from.push({ data: read.data, mimeType: byEnding });
-              continue;
-            }
-            return answer(words("from_not_picture", { path: read.path }), true);
+          const picture = await deps.means.images.check(read.data);
+          if (picture === undefined) return answer(words("from_not_picture", { path: read.path }), true);
+          const own = Math.max(picture.width, picture.height);
+          // Past a bound: its longer side past the side, or its own bytes past the bytes. A setting at none bounds nothing.
+          if ((side === undefined || own <= side) && (most === undefined || read.data.byteLength <= most)) {
+            from.push({ data: read.data, mimeType: picture.mimeType });
+            continue;
           }
-          // A setting at none holds nothing: its side the picture's own, its bytes past any.
-          const { fromMaxSide: side, fromMaxBytes: most } = deps.pictures;
-          const own = Math.max(size.width, size.height);
-          const prepared = await deps.means.images.prepare(read.data, byEnding ?? "image/png", { maxWidth: side ?? own, maxHeight: side ?? own, maxBytes: most !== undefined ? base64Of(most) : Number.MAX_SAFE_INTEGER });
+          const prepared = await deps.means.images.prepare(read.data, picture.mimeType, { maxWidth: side ?? own, maxHeight: side ?? own, maxBytes: most !== undefined ? base64Within(most) : Number.MAX_SAFE_INTEGER });
           if (prepared === undefined) return answer(words("from_not_picture", { path: read.path }), true);
-          const data = Buffer.from(prepared.data, "base64");
-          from.push({ data, mimeType: prepared.mimeType });
-          if (prepared.resized !== undefined) fitted.push({ path: read.path, to_width: prepared.resized.to.width, to_height: prepared.resized.to.height });
-          else if (data.byteLength < read.data.byteLength) fitted.push({ path: read.path, to_width: size.width, to_height: size.height });
+          from.push({ data: Buffer.from(prepared.data, "base64"), mimeType: prepared.mimeType });
+          const to = prepared.resized?.to ?? picture;
+          fitted.push({ path: read.path, to_width: to.width, to_height: to.height });
         }
       }
+      // The reply is asked again just before the draw: one that went out while the pictures were read is gone, and nothing is sent.
+      const noReplyNow = noReply();
+      if (noReplyNow !== undefined) return noReplyNow;
 
       // The agent's words laid into the user's request, or alone where he has none.
       const request = await deps.guidance.part(PICTURE_REQUEST);

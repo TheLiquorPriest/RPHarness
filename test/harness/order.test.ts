@@ -327,8 +327,11 @@ test("a message to a helper and a drop of it in one answer take effect in the an
   expect(s.trace.of("tool_ended").map((record) => record.event.callId)).not.toContain("x-1");
   held.open();
   expect((await turn).outcome.status).toBe("released");
-  const ended = s.trace.of("tool_ended").map((record) => record.event.callId);
-  expect(ended.indexOf("m-1")).toBeLessThan(ended.indexOf("x-1"));
+  // The drop ran once the message had its answer: it ended after the helper answered the message. The two calls' steps after their tools (the rules on each answer) then end in either order.
+  const records = s.trace.records;
+  const answered = records.findLastIndex((record) => record.event.kind === "call_ended" && record.agent?.definition === "helper");
+  expect(s.trace.of("tool_ended").map((record) => record.event.callId)).toEqual(expect.arrayContaining(["m-1", "x-1"]));
+  expect(records.findIndex((record) => record.event.kind === "tool_ended" && record.event.callId === "x-1")).toBeGreaterThan(answered);
   await s.close();
 });
 

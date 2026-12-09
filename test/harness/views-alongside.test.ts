@@ -31,6 +31,7 @@ test("the views' writes are held while the lead's first call starts; a delegate 
   let helper: RecordedRequest | undefined;
   const filesPort = (inner: FilesPort): FilesPort => ({
     layers: (scope) => inner.layers(scope),
+    readBytes: (scope, path, span) => inner.readBytes(scope, path, span),
     places: (scope) => inner.places(scope),
     find: (scope, query) => inner.find(scope, query),
     read: async (scope, path, range) => {

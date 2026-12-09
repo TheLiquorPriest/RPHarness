@@ -74,9 +74,9 @@ export async function unlessRefused<T>(call: Promise<T>): Promise<T | undefined>
   }
 }
 
-/** SHA-256 of a text's UTF-8, lower-case hex. */
-export function sha256(text: string): string {
-  return createHash("sha256").update(text, "utf8").digest("hex");
+/** SHA-256 of a text's UTF-8, or of bytes as they are, lower-case hex. */
+export function sha256(data: string | Uint8Array): string {
+  return typeof data === "string" ? createHash("sha256").update(data, "utf8").digest("hex") : createHash("sha256").update(data).digest("hex");
 }
 
 /** The layout's hash of a text: the first 32 hex digits of its SHA-256. */

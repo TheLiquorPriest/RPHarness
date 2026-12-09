@@ -73,12 +73,13 @@ export async function putBack(site: Site, fileSerial: Serial, scope: Scope, turn
   const restored: string[] = [];
   const kept: string[] = [];
   const journal = journalPath(site, scope.chat, turn);
-  const writes = new Map<string, { before: string | null; after: string | null }>();
+  const writes = new Map<string, { before: string | Uint8Array | null; after: string | null }>();
   for (const [i, raw] of (await readLines(journal)).entries()) {
     const line = journalLine(`${journal} line ${i + 1}`, raw);
     if (!which(line)) continue;
     const seen = writes.get(line.path);
-    if (seen === undefined) writes.set(line.path, { before: line.before, after: line.after });
+    // Bytes that were no text are kept in base64, and put back as the bytes they were.
+    if (seen === undefined) writes.set(line.path, { before: line.base64 === true && line.before !== null ? Buffer.from(line.before, "base64") : line.before, after: line.after });
     else seen.after = line.after;
   }
   const loc = await site.location(scope);

@@ -422,6 +422,7 @@ test("a piece at work across a continue of its turn: what it spends before the c
   const at = { armed: false, reached: gate(), go: gate() };
   const filesPort = (inner: FilesPort): FilesPort => ({
     layers: (scope) => inner.layers(scope),
+    readBytes: (scope, path, span) => inner.readBytes(scope, path, span),
     places: (scope, agent) => inner.places(scope, agent),
     find: async (scope, query) => {
       if (at.armed && query.path?.endsWith("output/draft/") === true) {
@@ -687,6 +688,7 @@ test("while the turn's run is open, a piece tagged with it that reads a view of 
   const order: string[] = [];
   const filesPort = (inner: FilesPort): FilesPort => ({
     layers: (scope) => inner.layers(scope),
+    readBytes: (scope, path, span) => inner.readBytes(scope, path, span),
     places: (scope, agent) => inner.places(scope, agent),
     find: (scope, query) => inner.find(scope, query),
     read: (scope, path, range) => {
@@ -807,6 +809,7 @@ test("while the turn's run is open, a lore entry a piece tagged with it reads wh
   const s = await stage({
     filesPort: (inner) => ({
       layers: (scope) => inner.layers(scope),
+      readBytes: (scope, path, span) => inner.readBytes(scope, path, span),
       places: (scope, agent) => inner.places(scope, agent),
       find: (scope, query) => inner.find(scope, query),
       read: (scope, path, range) => inner.read(scope, path, range),
@@ -842,6 +845,7 @@ test("while the turn's run is open, the map of the prompt a piece tagged with it
   const s = await stage({
     filesPort: (inner) => ({
       layers: (scope) => inner.layers(scope),
+      readBytes: (scope, path, span) => inner.readBytes(scope, path, span),
       places: (scope, agent) => inner.places(scope, agent),
       find: (scope, query) => inner.find(scope, query),
       read: (scope, path, range) => inner.read(scope, path, range),

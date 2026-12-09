@@ -567,6 +567,10 @@ export class Turn {
           await this.#views?.written(path);
           return files.read(scope, path, range);
         },
+        readBytes: async (scope, path, span) => {
+          await this.#views?.written(path);
+          return files.readBytes(scope, path, span);
+        },
       },
     };
   }

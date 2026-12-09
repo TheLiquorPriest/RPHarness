@@ -19,6 +19,7 @@ test("appends refused from the one holding the compacted entry to the end of tha
   let healed = false;
   const filesPort = (inner: FilesPort): FilesPort => ({
     layers: (scope) => inner.layers(scope),
+    readBytes: (scope, path, span) => inner.readBytes(scope, path, span),
     places: (scope) => inner.places(scope),
     find: (scope, query) => inner.find(scope, query),
     read: (scope, path, range) => inner.read(scope, path, range),

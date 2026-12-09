@@ -37,6 +37,7 @@ async function settingsOf(configs: { global?: JsonObject; chat?: JsonObject }): 
       if (text === undefined) return { status: "missing", path };
       return { status: "read", path, level: path === CHAT_FILE ? "chat" : "global", kind: "yours", text, start: 1, end: 1, lines: 1, bytes: text.length, hash: "", modified: 0 };
     },
+    readBytes: elsewhere,
     places: elsewhere,
     find: elsewhere,
     write: elsewhere,

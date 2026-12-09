@@ -220,8 +220,8 @@ function stoppedLines(words: Words, by: "list" | "glob" | "grep", stopped: FindS
   return lines.filter((line): line is string => line !== undefined);
 }
 
-/** What each change is answered with when it went through. */
-const DONE: Record<FileOp["op"], string> = { write: "wrote", append: "appended", edit: "edited", delete: "deleted" };
+/** What each change is answered with when it went through: a write of bytes, which no agent asks of this tool, as the whole write it is. */
+const DONE: Record<FileOp["op"], string> = { write: "wrote", bytes: "wrote", append: "appended", edit: "edited", delete: "deleted" };
 /** What each reason a change could not apply is answered with. */
 const UNAPPLIED = { missing: "no_file", folder: "not_file", "no-match": "no_match", several: "several" } as const;
 

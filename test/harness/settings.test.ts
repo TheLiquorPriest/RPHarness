@@ -49,6 +49,7 @@ function configFiles(texts: Readonly<Record<string, string>>): FilesPort {
       const lines = text.split("\n").length;
       return { status: "read", path, level: path === CHAT_FILE ? "chat" : "global", kind: "yours", text, start: 1, end: lines, lines, bytes, hash: new Bun.CryptoHasher("sha256").update(text).digest("hex"), modified: 0 };
     },
+    readBytes: elsewhere,
     places: elsewhere,
     find: elsewhere,
     write: elsewhere,

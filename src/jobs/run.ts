@@ -237,6 +237,10 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
               await turn()?.written(path);
               return core.env.files.read(at, path, range);
             },
+            readBytes: async (at, path, span) => {
+              await turn()?.written(path);
+              return core.env.files.readBytes(at, path, span);
+            },
           },
         };
   // Each part rendered for the job's agents keeps the values it was rendered with, for the Prompts page's preview (C17).

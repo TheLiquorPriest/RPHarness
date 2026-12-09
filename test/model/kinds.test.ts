@@ -1,0 +1,64 @@
+// The kinds of connection the Connections page is offered, read from pi-ai as pinned: every chat
+// provider pi-ai has, under its own name and in its order, then the two compatible servers; how
+// each may sign its calls, and what a key of it needs beside it, read from the provider's own key
+// setup, which asks nobody and sends nothing here. A setting a later pin of pi-ai adds fails this
+// file until the layer has words for it.
+
+import { afterEach, expect, test } from "bun:test";
+import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
+import { SETTING_WORDS, kinds, offerOf } from "../../src/model/kinds";
+import type { Rig } from "./support";
+import { rig, USER } from "./support";
+
+let r: Rig | undefined;
+afterEach(async () => {
+  await r?.done();
+  r = undefined;
+});
+
+test("the providers offered are pi-ai's chat providers in pi-ai's order, then the two compatible servers, each as pi-ai says it signs and what it needs", async () => {
+  r = rig();
+  const offers = (await r.layer.api.list(USER)).providers;
+  const chat = builtinProviders().filter((p) => p.getModels().length > 0 || p.refreshModels !== undefined);
+  expect(offers.map((o) => o.id)).toEqual([...chat.map((p) => p.id), "openai-compatible", "anthropic-compatible"]);
+  expect(offers.map((o) => o.name)).toEqual([...chat.map((p) => p.name), "OpenAI-compatible", "Anthropic-compatible"]);
+  // A provider of classifiers alone is no kind of connection.
+  expect(offers.some((o) => o.id === "typesafe")).toBe(false);
+  const of = (id: string) => offers.find((o) => o.id === id);
+  // Codex is signed in to and takes no key; Bedrock and Vertex take a key alone, their other ways being the machine's credentials.
+  expect(of("openai-codex")).toMatchObject({ auth: ["signin"], settings: [] });
+  expect(of("amazon-bedrock")).toMatchObject({ auth: ["key"], settings: [], needsBaseUrl: false });
+  expect(of("google-vertex")).toMatchObject({ auth: ["key"], settings: [] });
+  expect(of("anthropic")).toMatchObject({ auth: ["key", "signin"], settings: [] });
+  expect(of("xai")).toMatchObject({ auth: ["key", "signin"] });
+  expect(of("azure")).toMatchObject({ auth: ["key"], needsBaseUrl: true, settings: [] });
+  expect(of("cloudflare-ai-gateway")?.settings).toEqual([
+    { name: "CLOUDFLARE_ACCOUNT_ID", label: "Cloudflare account ID", about: "The ID of your Cloudflare account, as its dashboard shows it. It becomes part of the address your requests go to." },
+    { name: "CLOUDFLARE_GATEWAY_ID", label: "AI Gateway ID", about: "The name of your gateway, as Cloudflare's AI Gateway page lists it. It becomes part of the address your requests go to." },
+  ]);
+  expect(of("cloudflare-workers-ai")?.settings.map((s) => s.name)).toEqual(["CLOUDFLARE_ACCOUNT_ID"]);
+  expect(of("openai-compatible")).toMatchObject({ auth: ["key", "none"], needsBaseUrl: true, settings: [] });
+});
+
+test("reading what every provider's key setup asks sends no request", async () => {
+  const real = globalThis.fetch;
+  const sent: string[] = [];
+  globalThis.fetch = Object.assign(
+    async (input: Parameters<typeof globalThis.fetch>[0]): Promise<Response> => {
+      sent.push(input instanceof Request ? input.url : String(input));
+      throw new Error("A key setup made a request.");
+    },
+    { preconnect: real.preconnect },
+  );
+  try {
+    await Promise.all(kinds().map(offerOf));
+  } finally {
+    globalThis.fetch = real;
+  }
+  expect(sent).toEqual([]);
+});
+
+test("every setting a provider of the pin asks beside its key has the layer's words", async () => {
+  const asked = (await Promise.all(kinds().map(offerOf))).flatMap((o) => o.settings.map((s) => s.name));
+  expect(asked.filter((name) => !Object.hasOwn(SETTING_WORDS, name))).toEqual([]);
+});

@@ -13,7 +13,7 @@
 // fetched through `refreshModels` as pi-ai refreshes a dynamic provider. Its auth is pi-ai's
 // `ApiKeyAuth`, resolved at each call from the user's documents (book.ts); a call it cannot sign
 // carries what it found to its stream (unmade.ts).
-import type { Api, AssistantMessageEventStream, AuthResult, Model, Provider, RefreshModelsContext, SimpleStreamOptions, TranscriptContext } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessageEventStream, AuthContext, AuthResult, Model, Provider, RefreshModelsContext, SimpleStreamOptions, TranscriptContext } from "@earendil-works/pi-ai";
 import { ModelsError, createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import type { ModelLimitsEntry } from "../contract";
 import type { BareConnection, Connection, Signing } from "./book";
@@ -39,6 +39,9 @@ export interface ConnectionProvider extends Provider {
 
 /** How a connection's server is asked for its models: its own list, with the key and headers its auth resolved. */
 export type ListModels = (connection: Connection, auth: AuthResult, signal: AbortSignal) => Promise<Listed[]>;
+
+/** pi-ai reads credentials from nowhere but the book: no environment variable, no file of another program's, ever signs a call. */
+export const NOWHERE: AuthContext = { env: async () => undefined, fileExists: async () => false };
 
 /** What a connection's auth answers for a call: its key (none where it signs with none, a sign-in's token where it signs in) and its headers' values, or what it found that keeps the call from being signed. */
 async function authOf(deps: Pick<CallDeps, "pi" | "book">, set: Connection, kind: ProviderKind, signal: AbortSignal | undefined): Promise<AuthResult> {
@@ -68,7 +71,12 @@ async function authOf(deps: Pick<CallDeps, "pi" | "book">, set: Connection, kind
   if (signin !== undefined) return { ...signin, auth: { ...signin.auth, ...(signing.headers !== undefined ? { headers: { ...signin.auth.headers, ...signing.headers } } : {}) } };
   if (connection.auth === "none") return { auth: { apiKey: NO_KEY, ...(signing.headers !== undefined ? { headers: signing.headers } : {}) } };
   if (signing.key === undefined) return unmadeAuth({ code: "no_key", data: { connection: connection.name }, words: `The connection "${connection.name}" has no key: add one on the Connections page.` });
-  return { auth: { apiKey: signing.key, ...(signing.headers !== undefined ? { headers: signing.headers } : {}) } };
+  // The key, and what the connection gives beside it, go into a request as its provider's own auth says (Cloudflare's gateway sends the key in a header of its own, with its account in the address): its resolve is given them as the credential pi-ai would keep, and reads nothing of the machine's (`NOWHERE`).
+  const resolve = deps.pi.getProvider(kind.id)?.auth.apiKey?.resolve;
+  const resolved = resolve === undefined ? undefined : await resolve({ ctx: NOWHERE, credential: { type: "api_key", key: signing.key, ...(connection.settings !== undefined ? { env: { ...connection.settings } } : {}) }, signal: signal ?? new AbortController().signal });
+  if (resolved === undefined) return unmadeAuth({ code: "no_key", data: { connection: connection.name }, words: `The connection "${connection.name}" has no key: add one on the Connections page.` });
+  const headers = resolved.auth.headers !== undefined || signing.headers !== undefined ? { headers: { ...resolved.auth.headers, ...signing.headers } } : {};
+  return { auth: { ...resolved.auth, ...headers }, ...(resolved.env !== undefined ? { env: resolved.env } : {}) };
 }
 
 /** What pi-ai's `Models` handed a connection's stream beside the call: the resolved key and headers, the `env` without the finding, and the finding (unmade.ts). */

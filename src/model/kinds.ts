@@ -17,13 +17,13 @@
 //   layer's own fetch (call.ts), so a provider whose API's client takes no fetch of its caller's
 //   (`NO_FETCH`: Bedrock's, on the AWS SDK's own handler) goes to its catalogue's addresses alone.
 
-import type { Api, Model, Provider } from "@earendil-works/pi-ai";
+import type { Api, ApiKeyCredential, AuthPrompt, Model, Provider } from "@earendil-works/pi-ai";
 import { anthropicMessagesApi } from "@earendil-works/pi-ai/api/anthropic-messages.lazy";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
 import { createProvider } from "@earendil-works/pi-ai/models";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
-import type { ConnectionAuth, SignInProvider } from "../contract";
+import type { ConnectionAuth, ProviderOffer, SignInProvider } from "../contract";
 
 export function isSignInProvider(value: unknown): value is SignInProvider {
   return value === "anthropic" || value === "openai";
@@ -63,6 +63,8 @@ export interface ProviderKind {
   compatible?: { borrows: string };
   /** How its embeddings are asked for, where it offers them; absent: it offers none. */
   embeddings?: EmbeddingWire;
+  /** Its catalogue's address where it names values a connection's settings fill (`{CLOUDFLARE_ACCOUNT_ID}`), cut after the last of them (`settingsAddress`). */
+  addressTemplate?: string;
 }
 
 export const SAMPLING_NAMES: readonly SamplingName[] = ["temperature", "top_p", "top_k", "min_p", "frequency_penalty", "presence_penalty", "repetition_penalty", "seed", "stop"];
@@ -113,6 +115,21 @@ const EMBEDDINGS: Readonly<Record<string, EmbeddingWire>> = {
 /** The APIs whose client takes no fetch of its caller's: the AWS SDK's own handler sends Bedrock's calls. */
 const NO_FETCH: Readonly<Record<string, true>> = { "bedrock-converse-stream": true };
 
+/** The APIs with a switch for one tool call per answer (call.ts sets it): Anthropic's, OpenAI's three shapes and Mistral's. Google's, Bedrock's and Radius's have none. */
+const SERIAL_SWITCH: Readonly<Record<string, true>> = { "anthropic-messages": true, "openai-completions": true, "openai-responses": true, "azure-openai-responses": true, "openai-codex-responses": true, "mistral-conversations": true };
+
+/** Whether a connection of `kind` can be held to one tool call per answer: the API of its own model, where its provider's catalogue lists it, else the one it names, else its kind's first, has a switch for it. */
+export function holdsSerial(kind: ProviderKind, api: string | undefined, model: string | undefined): boolean {
+  const listed = model === undefined || kind.compatible !== undefined ? undefined : table().providers.find((p) => p.id === kind.id)?.getModels().find((m) => m.id === model)?.api;
+  const spoken = listed ?? api ?? kind.apis[0];
+  return spoken !== undefined && Object.hasOwn(SERIAL_SWITCH, spoken);
+}
+
+/** Whether `api` is OpenAI's Responses API, as OpenAI, Azure or Codex serves it: its reasoning models take no temperature or top_p. */
+export function speaksResponses(api: string): boolean {
+  return api === "openai-responses" || api === "azure-openai-responses" || api === "openai-codex-responses";
+}
+
 /** A compatible server's key, as the connection gives it; one that asks for none is still configured, so the call goes out keyless. */
 function compatibleAuth(name: string): Provider["auth"] {
   return { apiKey: { name, resolve: async ({ credential }) => ({ auth: credential?.key ? { apiKey: credential.key } : {} }) } };
@@ -155,6 +172,9 @@ function kindOfProvider(provider: Provider): ProviderKind | undefined {
   const apis = apisOf(models);
   const auth: ConnectionAuth[] = [...(provider.auth.apiKey?.login !== undefined ? ["key" as const] : []), ...(provider.auth.oauth !== undefined ? ["signin" as const] : [])];
   if (auth.length === 0) return undefined;
+  // An address of its catalogue's that names values a connection fills (Cloudflare's account and gateway), cut after the last of them.
+  const named = models.find((m) => m.baseUrl.includes("{"))?.baseUrl;
+  const template = named === undefined ? undefined : named.slice(0, named.lastIndexOf("}") + 1);
   const embeddings = Object.hasOwn(EMBEDDINGS, provider.id) ? EMBEDDINGS[provider.id] : undefined;
   return {
     id: provider.id,
@@ -164,6 +184,7 @@ function kindOfProvider(provider: Provider): ProviderKind | undefined {
     needsBaseUrl: provider.baseUrl === undefined && models.length > 0 && models.every((m) => m.baseUrl === ""),
     takesAddress: !apis.some((api) => Object.hasOwn(NO_FETCH, api)),
     ...(embeddings !== undefined ? { embeddings } : {}),
+    ...(template !== undefined ? { addressTemplate: template } : {}),
   };
 }
 
@@ -185,6 +206,139 @@ export function kinds(): readonly ProviderKind[] {
 
 export function kindOf(id: string): ProviderKind | undefined {
   return table().kinds.find((k) => k.id === id);
+}
+
+/**
+ * The address a connection of `provider` goes to where its catalogue's address names values the
+ * connection's settings fill: that address with them filled. Undefined where it names none, or one
+ * the settings leave unfilled. A key's place is this address (book.ts), so a key given for one
+ * account's gateway goes to no other's until the owner's switch is on there.
+ */
+export function settingsAddress(provider: string, settings: Readonly<Record<string, string>> | undefined): string | undefined {
+  const template = kindOf(provider)?.addressTemplate;
+  if (template === undefined || settings === undefined) return undefined;
+  let unfilled = false;
+  const filled = template.replace(/\{([^}]+)\}/g, (_, name: string) => {
+    const value = Object.hasOwn(settings, name) ? settings[name] : undefined;
+    if (value === undefined || value === "") unfilled = true;
+    return encodeURIComponent(value ?? "");
+  });
+  return unfilled ? undefined : filled;
+}
+
+/** A value a kind asks beside its key, by the name pi-ai keeps it under. */
+export interface KindSetting {
+  name: string;
+}
+
+/** How a connection of a kind signs with a key: what its provider's own key setup asks beside the key. */
+export interface KeyWay {
+  settings: readonly KindSetting[];
+}
+
+/** The layer's words for each value a provider asks beside its key, by the name pi-ai keeps it under (`ProviderSetting`). */
+export const SETTING_WORDS: Readonly<Record<string, { label: string; about: string }>> = {
+  CLOUDFLARE_ACCOUNT_ID: { label: "Cloudflare account ID", about: "The ID of your Cloudflare account, as its dashboard shows it. It becomes part of the address your requests go to." },
+  CLOUDFLARE_GATEWAY_ID: { label: "AI Gateway ID", about: "The name of your gateway, as Cloudflare's AI Gateway page lists it. It becomes part of the address your requests go to." },
+};
+
+/** A value's words, its name where the layer has none. */
+export function settingWordsOf(name: string): { label: string; about?: string } {
+  return Object.hasOwn(SETTING_WORDS, name) ? (SETTING_WORDS[name] ?? { label: name }) : { label: name };
+}
+
+/** What the reading of a key setup gives each prompt: a mark that says which prompt it was. */
+const MARK = "\u0000rph-setup-";
+
+/** Ends a reading at a choice, so that each of its ways is read on its own. */
+class Branch extends Error {
+  constructor(readonly ways: readonly string[]) {
+    super("a choice");
+  }
+}
+
+/**
+ * Reads what a provider's own key setup (`auth.apiKey.login`, pi-ai's only statement of what a key
+ * of it needs) asks, without asking anybody and without storing anything: each prompt is answered
+ * with a mark, a choice is read once for each of its ways, and the credential each way returns says
+ * by its marks which prompt gave the key and which gave which value of its `env`. A way that ends
+ * with a key, one secret asked and every other answer one of its values, is a way a connection may
+ * sign; one that ends with none leaves the call to credentials of the machine's and is not offered,
+ * nor is one that asks a second secret. Every such setup of pi-ai's makes no request (held by a test).
+ */
+async function readKeyWays(login: NonNullable<NonNullable<Provider["auth"]["apiKey"]>["login"]>): Promise<KeyWay[]> {
+  const ways: KeyWay[] = [];
+  const read = async (chosen: readonly string[]): Promise<void> => {
+    const asked: { secret: boolean; mark: string }[] = [];
+    let choices = 0;
+    const interaction = {
+      signal: new AbortController().signal,
+      async prompt(p: AuthPrompt): Promise<string> {
+        if (p.type === "select") {
+          const at = choices;
+          choices += 1;
+          const way = chosen[at];
+          if (way !== undefined) return way;
+          throw new Branch(p.options.map((o) => o.id));
+        }
+        const mark = `${MARK}${asked.length}`;
+        asked.push({ secret: p.type === "secret", mark });
+        return mark;
+      },
+      notify(): void {},
+    };
+    let credential: ApiKeyCredential;
+    try {
+      credential = await login(interaction);
+    } catch (error) {
+      if (error instanceof Branch) for (const way of error.ways) await read([...chosen, way]);
+      return;
+    }
+    const secrets = asked.filter((a) => a.secret);
+    if (secrets.length !== 1 || credential.key !== secrets[0]?.mark) return;
+    const env = credential.env ?? {};
+    const settings: KindSetting[] = [];
+    for (const a of asked) {
+      if (a.secret) continue;
+      const name = Object.keys(env).find((key) => env[key] === a.mark);
+      if (name === undefined) return;
+      settings.push({ name });
+    }
+    ways.push({ settings });
+  };
+  await read([]);
+  return ways;
+}
+
+const keyWays = new Map<string, Promise<KeyWay | undefined>>();
+
+/**
+ * How a connection of `kind` signs with a key, read from its provider's own key setup once for the
+ * process; undefined where it has no way that ends with a key. A compatible server's key is given
+ * as it is, with nothing beside it.
+ */
+export function keyWayOf(kind: ProviderKind): Promise<KeyWay | undefined> {
+  if (kind.compatible !== undefined) return Promise.resolve({ settings: [] });
+  const known = keyWays.get(kind.id);
+  if (known !== undefined) return known;
+  const login = table().providers.find((p) => p.id === kind.id)?.auth.apiKey?.login;
+  const way = login === undefined ? Promise.resolve(undefined) : readKeyWays(login).then((ways) => ways[0]);
+  keyWays.set(kind.id, way);
+  return way;
+}
+
+/** What the Connections page is told of a kind (`ProviderOffer`): a key offered only where its setup has a way that ends with one, and what that way asks beside it. */
+export async function offerOf(kind: ProviderKind): Promise<ProviderOffer> {
+  const way = kind.auth.includes("key") ? await keyWayOf(kind) : undefined;
+  return {
+    id: kind.id,
+    name: kind.name,
+    auth: kind.auth.filter((a) => a !== "key" || way !== undefined),
+    apis: [...kind.apis],
+    needsBaseUrl: kind.needsBaseUrl,
+    embeds: kind.embeddings !== undefined,
+    settings: (way?.settings ?? []).map((s) => ({ name: s.name, ...settingWordsOf(s.name) })),
+  };
 }
 
 /**

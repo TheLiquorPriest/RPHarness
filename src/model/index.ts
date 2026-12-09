@@ -30,6 +30,7 @@ import type { Api, AuthResult, Model, Models, Provider } from "@earendil-works/p
 import { cleanupSessionResources, getPromptCacheTtlMs, normalizeContext } from "@earendil-works/pi-ai";
 import { registerLazyOAuthFlows } from "@earendil-works/pi-ai/lazy-oauth";
 import { createModels } from "@earendil-works/pi-ai/models";
+import { setProviderEnvFallback } from "@earendil-works/pi-ai/utils/provider-env";
 import type { ConnectionView, Effort, JsonValue, ModelsApi, ModelsPort, Scope, SignInApi, Switchable, SwitchesPort, UserScope } from "../contract";
 import type { ModelSettings } from "../harness/settings";
 import { MODELS } from "../harness/settings/models";
@@ -38,11 +39,11 @@ import type { Connection } from "./book";
 import { Book, providerIdOf, withoutValues } from "./book";
 import type { CallDeps } from "./call";
 import { agentShapeOf, onConnection, sessionKey, shapeOf, streamFunction, termsOf } from "./call";
-import { type ConnectionProvider, type Listed, connectionProvider } from "./provider";
+import { type ConnectionProvider, type Listed, NOWHERE, connectionProvider } from "./provider";
 import { unmadeIn } from "./unmade";
 import { embed } from "./embed";
 import { isRecord } from "../contract/json";
-import { builtInProviders, kindOf, kinds } from "./kinds";
+import { builtInProviders, kindOf, kinds, offerOf } from "./kinds";
 import { reportedOf } from "./limits";
 import { Warmer } from "./warm";
 import { passRequest } from "./pass";
@@ -126,19 +127,18 @@ export interface ModelLayer extends ModelSource {
 /** Mebibytes, as `calls.maxModelListMiB` counts them, in bytes. */
 const MEGABYTE = 1024 * 1024;
 
-/** pi-ai reads credentials from nowhere but the book: no environment variable, no file of another program's, ever signs a call. */
-const NOWHERE = { env: async (): Promise<string | undefined> => undefined, fileExists: async (): Promise<boolean> => false };
-
 /**
- * What the SDKs under pi-ai, and pi-ai itself, read in the environment for themselves, past pi-ai's
- * own lookup (`NOWHERE`): each could sign a call, send it or a sign-in somewhere else, add to what a
- * call carries, or write what it sent to the log. Only the user's connections may decide those, so
- * they are taken out of the environment before anything reads them. Some are read today only where
- * pi-ai passes no value of its own (a key, an address): they go too, so that a pi-ai that stops
- * passing one lets none in.
+ * What the SDKs under pi-ai read in the environment for themselves: each could sign a call, send it
+ * or a sign-in somewhere else, add to what a call carries, or write what it sent to the log. Only the
+ * user's connections may decide those, so they are taken out of the environment before anything
+ * reads them. Some are read today only where pi-ai passes no value of its own (a key, an address):
+ * they go too, so that a pi-ai that stops passing one lets none in. pi-ai's own reads of the
+ * environment (an Azure address, a Cloudflare account, a sign-in's callback host, Kimi's sign-in
+ * host, a cache kept longer) are switched off as the layer is made (`setProviderEnvFallback`): they
+ * read only what a call's own `env` gives.
  */
 const STEERING: readonly string[] = [
-  // Anthropic's SDK: headers added to every call after its key (an `x-api-key` line replaces the key), its own key, token and address, its log of requests with their headers, and its profiles and workload federation (pi-ai reads the federation's too).
+  // Anthropic's SDK: headers added to every call after its key (an `x-api-key` line replaces the key), its own key, token and address, its log of requests with their headers, and its profiles and workload federation.
   "ANTHROPIC_CUSTOM_HEADERS",
   "ANTHROPIC_API_KEY",
   "ANTHROPIC_AUTH_TOKEN",
@@ -153,7 +153,7 @@ const STEERING: readonly string[] = [
   "ANTHROPIC_IDENTITY_TOKEN",
   "ANTHROPIC_IDENTITY_TOKEN_FILE",
   "ANTHROPIC_SCOPE",
-  // OpenAI's SDK, which calls OpenRouter, DeepSeek, Groq, xAI and the compatible servers too: headers added to every call, the organization and project sent with each, its keys and address, its log of requests.
+  // OpenAI's SDK, which calls every provider of OpenAI's shapes: headers added to every call, the organization and project sent with each, its keys and address, its log of requests; and its Azure client's key, address and API version.
   "OPENAI_CUSTOM_HEADERS",
   "OPENAI_ORG_ID",
   "OPENAI_PROJECT_ID",
@@ -161,17 +161,25 @@ const STEERING: readonly string[] = [
   "OPENAI_ADMIN_KEY",
   "OPENAI_BASE_URL",
   "OPENAI_LOG",
-  // Google's SDK: Vertex AI in place of the Gemini API, another address, its keys.
+  "AZURE_OPENAI_API_KEY",
+  "AZURE_OPENAI_ENDPOINT",
+  "OPENAI_API_VERSION",
+  // Google's SDK (Gemini's API and Vertex AI's): Vertex AI in place of the Gemini API, another address or API version, its keys, its project and location.
   "GOOGLE_GENAI_USE_VERTEXAI",
   "GOOGLE_GENAI_USE_ENTERPRISE",
   "GOOGLE_GEMINI_BASE_URL",
   "GOOGLE_VERTEX_BASE_URL",
+  "GOOGLE_GENAI_API_VERSION",
   "GOOGLE_API_KEY",
   "GEMINI_API_KEY",
-  // pi-ai: the address a sign-in's callback listens on, and a prompt cache kept longer than a call asks.
-  "PI_OAUTH_CALLBACK_HOST",
-  "PI_CACHE_RETENTION",
+  "GOOGLE_CLOUD_PROJECT",
+  "GOOGLE_CLOUD_LOCATION",
+  // Google's auth library, which Google's SDK signs through where it has no key: the machine's credentials.
+  "GOOGLE_APPLICATION_CREDENTIALS",
 ];
+
+/** What the AWS SDK under Bedrock's calls reads in the environment for itself, each setting of it under this prefix: its region, profile, keys, tokens, endpoints (`AWS_ENDPOINT_URL_<SERVICE>` among them), config files and credential services. */
+const STEERING_PREFIXES: readonly string[] = ["AWS_"];
 
 /** A response's body as text, or null when it runs past `max` bytes: no more of it than that is read. */
 async function cappedText(response: Response, max: number): Promise<string | null> {
@@ -201,10 +209,12 @@ interface Desk {
 
 export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
   const env = deps.env ?? process.env;
-  const steering = STEERING.filter((name) => env[name] !== undefined);
+  const steering = [...STEERING.filter((name) => env[name] !== undefined), ...Object.keys(env).filter((name) => env[name] !== undefined && STEERING_PREFIXES.some((prefix) => name.startsWith(prefix))).sort()];
   for (const name of steering) delete env[name];
   // Their names alone: a value may be a credential.
   if (steering.length > 0) deps.log(`took out of the environment what would sign or steer model calls and sign-ins: ${steering.join(", ")}`);
+  // pi-ai's own reads of the environment give only what a call's own `env` holds, for every desk (see `STEERING`).
+  setProviderEnvFallback(false);
   // pi-ai loads its sign-in flows by a path a single-file bundle can't follow; these load them from the bundle. pi-ai registers all its flows at once (its other providers' too): it has no way to register two alone.
   registerLazyOAuthFlows();
 
@@ -329,7 +339,7 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
       const { book } = deskOf(user);
       const chosen = await book.defaultId();
       const views = await Promise.all((await book.connections()).map((c) => viewOf(book, c, chosen)));
-      return { connections: views, default: chosen, providers: kinds().map((k) => ({ id: k.id, name: k.name, auth: [...k.auth], apis: [...k.apis], needsBaseUrl: k.needsBaseUrl, embeds: k.embeddings !== undefined })) };
+      return { connections: views, default: chosen, providers: await Promise.all(kinds().map(offerOf)) };
     },
     async save(user, input, key, id) {
       const { book } = deskOf(user);

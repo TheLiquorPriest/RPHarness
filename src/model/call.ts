@@ -75,7 +75,7 @@ import { isRecord } from "../contract/json";
 import { isTokenCount, own } from "./json";
 import { cacheAsked, fitMarks, type MarkFit } from "./cache";
 import type { ProviderKind, Sampling, SamplingName } from "./kinds";
-import { SAMPLING_NAMES, addressFor, kindOf, samplingTaken, unlistedModel } from "./kinds";
+import { SAMPLING_NAMES, addressFor, kindOf, samplingTaken, speaksResponses, unlistedModel } from "./kinds";
 import { carriedModel } from "./carried";
 import { limitsOf } from "./limits";
 import type { Refusals } from "./refusals";
@@ -355,19 +355,18 @@ function changePayload(api: string, payload: unknown, changes: PayloadChanges): 
         if (payload.system.length === 0) delete payload.system;
       }
       break;
+    case "openai-codex-responses":
+      // Codex's API takes no sampling parameters but a temperature from pi-ai's options: its top_p is set here.
+      setAll(payload, sampling, { top_p: "top_p" });
+      changeOpenAI(payload, uncapped, serial && hasTools, prefix);
+      break;
     case "openai-completions":
     case "openai-responses":
-      if (uncapped) for (const cap of ["max_tokens", "max_completion_tokens", "max_output_tokens"]) delete payload[cap];
-      if (serial && hasTools) payload.parallel_tool_calls = false;
-      if (prefix && Array.isArray(payload.messages)) {
-        const last: unknown = payload.messages.at(-1);
-        if (isRecord(last) && last.role === "assistant") {
-          last.prefix = true;
-          if (last.reasoning_content === "") delete last.reasoning_content;
-        }
-      }
+    case "azure-openai-responses":
+      changeOpenAI(payload, uncapped, serial && hasTools, prefix);
       break;
-    case "google-generative-ai": {
+    case "google-generative-ai":
+    case "google-vertex": {
       const config = isRecord(payload.config) ? payload.config : {};
       setAll(config, sampling, { top_p: "topP", top_k: "topK", seed: "seed", stop: "stopSequences" });
       if (providerDefault) delete config.thinkingConfig;
@@ -380,8 +379,33 @@ function changePayload(api: string, payload: unknown, changes: PayloadChanges): 
       setAll(payload, sampling, { top_p: "topP", seed: "randomSeed", stop: "stop", frequency_penalty: "frequencyPenalty", presence_penalty: "presencePenalty" });
       if (serial && hasTools) payload.parallelToolCalls = false;
       break;
+    case "bedrock-converse-stream": {
+      // Bedrock's inference settings; its API has no switch for one tool call per answer, which a save refuses (book.ts).
+      const inference = isRecord(payload.inferenceConfig) ? payload.inferenceConfig : {};
+      setAll(inference, sampling, { top_p: "topP", stop: "stopSequences" });
+      if (uncapped) delete inference.maxTokens;
+      payload.inferenceConfig = inference;
+      break;
+    }
+    case "pi-messages":
+      // Radius's API carries pi-ai's own options, a temperature its one sampling parameter.
+      if (uncapped && isRecord(payload.options)) delete payload.options.maxTokens;
+      break;
   }
   return payload;
+}
+
+/** What a call does to a request on one of OpenAI's shapes (chat completions, and the Responses API as OpenAI, Azure and Codex serve it): the cap pi-ai filled in taken out, one tool call per answer, DeepSeek's prefix mark. */
+function changeOpenAI(payload: Record<string, unknown>, uncapped: boolean, serial: boolean, prefix: boolean): void {
+  if (uncapped) for (const cap of ["max_tokens", "max_completion_tokens", "max_output_tokens"]) delete payload[cap];
+  if (serial) payload.parallel_tool_calls = false;
+  if (prefix && Array.isArray(payload.messages)) {
+    const last: unknown = payload.messages.at(-1);
+    if (isRecord(last) && last.role === "assistant") {
+      last.prefix = true;
+      if (last.reasoning_content === "") delete last.reasoning_content;
+    }
+  }
 }
 
 /** What a failed call says, in plain words. */
@@ -463,6 +487,20 @@ interface Wire {
   asked?: number;
   /** The category an Anthropic answer gave its refusal, from the `stop_details` of its `message_delta` event, which pi-ai's answer does not carry. */
   category?: string;
+}
+
+/**
+ * The status a call's latest response answered with: as `onResponse` handed it over, else as pi-ai
+ * put it on the answer's diagnostics where a client tells no hook of a failed response (Bedrock's,
+ * whose SDK throws before its response reaches the hook: `bedrock_response_failure`).
+ */
+function statusOf(wire: Wire, ending: AssistantMessage | undefined): number | undefined {
+  if (wire.status !== undefined) return wire.status;
+  for (const diagnostic of ending?.diagnostics ?? []) {
+    const status = diagnostic.details?.status;
+    if (typeof status === "number") return status;
+  }
+  return undefined;
 }
 
 /**
@@ -588,7 +626,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     const stop = ending?.rawStopReason;
     const category = stop === "refusal" ? wire.category : undefined;
     return {
-      ...(wire.status !== undefined ? { status: wire.status } : {}),
+      ...(statusOf(wire, ending) !== undefined ? { status: statusOf(wire, ending) } : {}),
       ...(wire.unreached === true ? { unreached: true } : {}),
       ...(quiet.signal.aborted ? { silent: true } : {}),
       ...(!sending || wire.redirected === true ? { unmade: true } : {}),
@@ -622,7 +660,8 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     while (level !== undefined && level !== "off" && deps.refusals.stands(refusedAt(level), deps.now(), settings.effortRefusalMinutes * MINUTE_MS)) level = levelBelow(model, level);
     let reasoning = level === undefined || level === "off" ? undefined : level;
     const leftToProvider = ask.reasoning === undefined && shape.providerDefault;
-    const openAI = model.api === "openai-completions" || model.api === "openai-responses";
+    // The APIs whose adapters take sampling parameters as pi-ai's `samplingParams`.
+    const openAI = model.api === "openai-completions" || model.api === "openai-responses" || model.api === "azure-openai-responses";
     // The numbers of thinking tokens the user set, the connection's own over the general ones: given to pi-ai only where he set one.
     const set = budgetsOf(settings, connection);
     // An Anthropic model that thinks to a budget gets the budget on top of the room it was asked for; the budget is taken out of the room instead, so the call writes no more than it was allowed.
@@ -648,7 +687,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     // The sampling parameters its provider takes; the rest are left out. OpenAI's reasoning models refuse a temperature or a top_p.
     const taken: Partial<Record<SamplingName, unknown>> = {};
     for (const name of samplingTaken(kind, model.api)) if (ask.sampling[name] !== undefined) taken[name] = ask.sampling[name];
-    if (model.api === "openai-responses" && model.reasoning) {
+    if (speaksResponses(model.api) && model.reasoning) {
       delete taken.temperature;
       delete taken.top_p;
     }
@@ -711,6 +750,8 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       ...(signed.identity !== undefined ? { identity: signed.identity } : {}),
       // pi-ai's clients wait ten minutes for a response's headers unless told otherwise; a call here waits on its own watch for silence, and its caller's signal.
       timeoutMs: ask.carried.timeoutMs ?? LONGEST_TIMER,
+      // Codex's API prefers a websocket, which goes past the layer's own fetch: its calls go as a stream of events over it, so that a redirect is refused and its life is read by its bytes as every call's is.
+      ...(model.api === "openai-codex-responses" ? { transport: "sse" as const } : {}),
       ...(ask.toolChoice !== undefined && !toolsAsText ? { toolChoice: ask.toolChoice } : {}),
       cacheRetention: ask.cacheRetention,
       ...(ask.sessionId !== undefined ? { sessionId: sessionKey(deps.user, ask.sessionId) } : {}),

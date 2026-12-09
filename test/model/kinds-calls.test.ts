@@ -1,0 +1,101 @@
+// Connections of kinds the layer did not wire before pi-ai's providers became its kinds, each making
+// a call on a scripted server: a Cloudflare AI Gateway connection, whose key goes in the gateway's
+// own header and whose account and gateway are part of its address (and of its key's place); an
+// Azure connection, whose address is its own; a Together connection, as plain as a key kind is. And
+// what a save refuses of them, in the layer's words. Keys, accounts and gateways are invented.
+
+import { afterEach, describe, expect, test } from "bun:test";
+import type { Message } from "@earendil-works/pi-ai";
+import type { ConnectionsDoc, SecretsDoc } from "../../src/contract";
+import type { Rig } from "./support";
+import { Switches, anthropicStream, anthropicTurn, bodyOf, call, chatStream, chunk, eventStream, rig, textOf, USER } from "./support";
+import { placeOf } from "../../src/model/place";
+
+const KEY = "cf-invented-0123456789abcdefghij";
+const ASK: Message[] = [{ role: "user", content: "Who keeps the lighthouse?", timestamp: 0 }];
+const GATEWAY = { CLOUDFLARE_ACCOUNT_ID: "acct-harbour-0001", CLOUDFLARE_GATEWAY_ID: "quay-gateway" };
+
+let r: Rig | undefined;
+afterEach(async () => {
+  await r?.done();
+  r = undefined;
+});
+
+/** OpenAI's Responses API streaming one short answer, as its server (Azure's among them) sends it. */
+function responsesAnswer(text: string): Response {
+  const events = [
+    { type: "response.created", response: { id: "resp_1", object: "response", status: "in_progress", output: [] } },
+    { type: "response.output_item.added", output_index: 0, item: { type: "message", id: "msg_1", role: "assistant", status: "in_progress", content: [] } },
+    { type: "response.output_text.delta", output_index: 0, content_index: 0, item_id: "msg_1", delta: text },
+    { type: "response.output_item.done", output_index: 0, item: { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text }] } },
+    { type: "response.completed", response: { id: "resp_1", object: "response", status: "completed", output: [], usage: { input_tokens: 10, output_tokens: 3, total_tokens: 13 } } },
+  ];
+  return eventStream(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+}
+
+describe("a kind not wired before makes its call", () => {
+  test("a Cloudflare AI Gateway connection: to its account's gateway, its key in the gateway's own header and nowhere else, its answer read", async () => {
+    r = rig({ script: () => eventStream(anthropicStream(anthropicTurn({ text: "Old Bram keeps it." }))) });
+    const saved = await r.layer.api.save(USER, { name: "Gateway", provider: "cloudflare-ai-gateway", auth: "key", model: "claude-fable-5", settings: GATEWAY }, KEY);
+    expect(saved.settings).toEqual(GATEWAY);
+    const answer = await call(await r.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" }), ASK);
+    expect([answer.stopReason, textOf(answer.content)]).toEqual(["stop", "Old Bram keeps it."]);
+    const sent = r.sent[0];
+    expect(sent?.url).toBe("https://gateway.ai.cloudflare.com/v1/acct-harbour-0001/quay-gateway/anthropic/v1/messages?beta=true");
+    expect(sent?.headers["cf-aig-authorization"]).toBe(`Bearer ${KEY}`);
+    expect(sent?.headers.authorization).toBeUndefined();
+    expect(sent?.headers["x-api-key"]).toBeUndefined();
+    // Its key's place is the gateway's address with its account and gateway.
+    expect((r.store.secretsDoc as SecretsDoc).places).toEqual({ [saved.id]: placeOf("cloudflare-ai-gateway", "https://gateway.ai.cloudflare.com/v1/acct-harbour-0001/quay-gateway") });
+  });
+
+  test("an Azure connection: to its own address, its key with it, its answer read", async () => {
+    r = rig({ script: () => responsesAnswer("Old Bram.") });
+    const saved = await r.layer.api.save(USER, { name: "Azure", provider: "azure", auth: "key", baseUrl: "https://harbour-tales.openai.azure.com", model: "chat-latest" }, KEY);
+    const answer = await call(await r.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" }), ASK);
+    expect([answer.stopReason, textOf(answer.content)]).toEqual(["stop", "Old Bram."]);
+    const sent = r.sent[0];
+    expect(new URL(sent?.url ?? "").origin).toBe("https://harbour-tales.openai.azure.com");
+    expect(sent?.headers["api-key"]).toBe(KEY);
+  });
+
+  test("a Together connection: to Together's own address, its answer read", async () => {
+    r = rig({ script: () => eventStream(chatStream([chunk({ role: "assistant", content: "Old Bram." }), chunk({}, "stop")])) });
+    const saved = await r.layer.api.save(USER, { name: "Together", provider: "together", auth: "key", model: "deepseek-ai/DeepSeek-V4.1-Flash" }, KEY);
+    const answer = await call(await r.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" }), ASK);
+    expect([answer.stopReason, textOf(answer.content)]).toEqual(["stop", "Old Bram."]);
+    expect([r.sent[0]?.url, r.sent[0]?.headers.authorization, bodyOf(r.sent[0]).model]).toEqual(["https://api.together.ai/v1/chat/completions", `Bearer ${KEY}`, "deepseek-ai/DeepSeek-V4.1-Flash"]);
+  });
+});
+
+describe("a key held to its place", () => {
+  test("a gateway's account changed by hand: the key waits for the switch at the new account's gateway, then goes there and that place is recorded", async () => {
+    const switches = new Switches();
+    r = rig({ switches, script: () => eventStream(anthropicStream(anthropicTurn({ text: "Yes." }))) });
+    const saved = await r.layer.api.save(USER, { name: "Gateway", provider: "cloudflare-ai-gateway", auth: "key", model: "claude-fable-5", settings: GATEWAY }, KEY);
+    const doc = r.store.connectionsDoc as ConnectionsDoc;
+    r.store.connectionsDoc = { ...doc, connections: doc.connections.map((c) => ({ ...c, settings: { ...GATEWAY, CLOUDFLARE_ACCOUNT_ID: "acct-elsewhere-0002" } })) };
+    await r.layer.turnStarting(USER);
+    const agent = await r.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" });
+    const waited = await call(agent, ASK);
+    expect(waited.diagnostics?.map((d) => d.type)).toEqual(["connection_waits"]);
+    expect(r.sent).toEqual([]);
+    const there = { kind: "connection" as const, name: "Gateway", target: placeOf("cloudflare-ai-gateway", "https://gateway.ai.cloudflare.com/v1/acct-elsewhere-0002/quay-gateway") };
+    expect(switches.asked).toContainEqual(there);
+    switches.switchOn(USER, there);
+    expect((await call(agent, ASK)).stopReason).toBe("stop");
+    expect(r.sent[0]?.url).toBe("https://gateway.ai.cloudflare.com/v1/acct-elsewhere-0002/quay-gateway/anthropic/v1/messages?beta=true");
+    expect((r.store.secretsDoc as SecretsDoc).places).toEqual({ [saved.id]: there.target });
+  });
+});
+
+describe("what a save refuses", () => {
+  test("a setting the provider needs and lacks, one it takes none of, no address where it has none of its own, and one tool call per answer where its API has no switch", async () => {
+    r = rig();
+    await expect(r.layer.api.save(USER, { name: "Gateway", provider: "cloudflare-ai-gateway", auth: "key", model: "claude-fable-5", settings: { CLOUDFLARE_ACCOUNT_ID: "acct-harbour-0001" } }, KEY)).rejects.toThrow("Give the AI Gateway ID: Cloudflare AI Gateway connections need it.");
+    await expect(r.layer.api.save(USER, { name: "Together", provider: "together", auth: "key", model: "deepseek-ai/DeepSeek-V4.1-Flash", settings: { CLOUDFLARE_ACCOUNT_ID: "acct-harbour-0001" } }, KEY)).rejects.toThrow('Together connections take no "CLOUDFLARE_ACCOUNT_ID".');
+    await expect(r.layer.api.save(USER, { name: "Azure", provider: "azure", auth: "key", model: "chat-latest" }, KEY)).rejects.toThrow("Give the address your Azure requests go to: Azure has no address of its own.");
+    await expect(r.layer.api.save(USER, { name: "Bedrock", provider: "amazon-bedrock", auth: "key", model: "amazon.nova-2-lite-v1:0", serialTools: true }, KEY)).rejects.toThrow("Amazon Bedrock has no switch for one tool call per answer: leave it off for this connection.");
+    expect(r.store.writes).toEqual([]);
+  });
+});

@@ -12,7 +12,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, Message, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { Context } from "@earendil-works/chord/context";
 import type { Conversation, EntryRecord } from "@earendil-works/pi-durable";
-import type { Joins } from "../loop/types";
+import { isEmptyAnswer, type Joins } from "../loop/types";
 
 /** What a start or a message of the runner's wrote: the messages, as model context. */
 export const INPUT = "rph.input";
@@ -190,6 +190,6 @@ export function rebuilt(entries: readonly EntryRecord[]): AgentMessage[] {
       if (message !== undefined) work.push(message);
     }
   }
-  for (const { message } of natural(entries.slice(from + 1))) work.push(message);
-  return work;
+  // A record written before the runner settled its work may name an answer stopped before anything of it came: never part of the work.
+  return [...work.filter((message) => !isEmptyAnswer(message)), ...natural(entries.slice(from + 1)).map(({ message }) => message)];
 }

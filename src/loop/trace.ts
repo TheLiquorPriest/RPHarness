@@ -1,7 +1,9 @@
 // One run's trace (a turn's, a job's or a talk's): every agent of the run writes through the same
 // writer, so records are numbered from 1 with no gap across all of them, and each carries the agent
 // and the run it belongs to.
-import type { AgentRef, RunScope, TraceEvent, TracePort, TraceRecord } from "../contract";
+import type { TelemetryContext, TelemetrySpan } from "@earendil-works/pi-telemetry";
+import type { AgentOperation, AgentRef, RunScope, TraceEvent, TracePort, TraceRecord } from "../contract";
+import { rphSpans } from "./telemetry";
 import { type ConnectionRatios, ratioOn } from "../model/ratio";
 import type { LoopClock, RunHold } from "./types";
 
@@ -30,6 +32,12 @@ export class RunTrace {
   #seq = 0;
   /** How each agent of the run is counted, by its handle, as its runner keeps it (`AgentRunner`). */
   readonly #counts = new Map<string, Counting>();
+  /** What the run is, from its start record: its span's kind. */
+  #kind: string | undefined;
+  /** The run's span (`rph.run`), on the telemetry of the seat its first agent's work ran on, held open until the run ends. */
+  #span: { on: TelemetryContext; span: Promise<TelemetrySpan>; end(status: string): void } | undefined;
+  /** The run has ended: work after it (a sub-agent kept past its turn) is spanned on its own. */
+  #ended = false;
 
   constructor(port: TracePort, scope: RunScope, run: string, clock: LoopClock, hold?: RunHold) {
     this.port = port;
@@ -66,10 +74,53 @@ export class RunTrace {
   }
 
   event(agent: AgentRef, parent: ParentCall | undefined, event: TraceEvent): void {
+    if (event.kind === "run_started") this.#kind ??= event.run;
+    else if (event.kind === "run_ended") {
+      this.#ended = true;
+      this.#span?.end(event.outcome.status);
+    }
     this.#seq += 1;
     const record: AgentRecord = { seq: this.#seq, run: this.run, scope: this.scope, at: this.clock.now(), agent, ...(parent ? { parent } : {}), event };
     this.port.event(record);
     for (const watcher of this.#watchers) watcher(record);
+  }
+
+  /**
+   * A run of an agent's work in its span (`rph.agent`), on `telemetry`, the context its seat opened Pi
+   * with: under the run's span, opened on that context by the run's first such work and ended with
+   * the run; on its own where the run has ended or its span is on another seat's.
+   */
+  async agentSpan<T>(telemetry: TelemetryContext, agent: AgentRef, operation: AgentOperation | undefined, conversation: number, work: (span: TelemetrySpan) => Promise<T>): Promise<T> {
+    const parent = (await this.#runSpan(telemetry)) ?? telemetry;
+    const attributes = { "agent.id": agent.id, "conversation.id": conversation, ...(operation !== undefined ? { operation } : {}) };
+    return rphSpans(parent)("rph.agent", attributes, (span) => work(span));
+  }
+
+  /** The run's span on `telemetry`, opened the first time; none once the run has ended, or where it is open on another context. */
+  #runSpan(telemetry: TelemetryContext): Promise<TelemetrySpan> | undefined {
+    if (this.#ended) return undefined;
+    if (this.#span !== undefined) return this.#span.on === telemetry ? this.#span.span : undefined;
+    const opened = Promise.withResolvers<TelemetrySpan>();
+    const ended = Promise.withResolvers<void>();
+    const turn = this.scope.turn;
+    const attributes = { "run.id": this.run, ...(this.#kind !== undefined ? { "run.kind": this.#kind as "turn" } : {}), ...(turn !== undefined ? { "turn.id": turn } : {}) };
+    // chord's span ends with its callback: the callback waits on the run's end.
+    void rphSpans(telemetry)("rph.run", attributes, (span) => {
+      opened.resolve(span);
+      return ended.promise;
+    }).catch(() => undefined);
+    this.#span = {
+      on: telemetry,
+      span: opened.promise,
+      end: (status) => {
+        void opened.promise.then((made) => {
+          made.setAttributes({ "run.status": status });
+          if (status === "failed") made.setStatus({ status: "error" });
+          ended.resolve();
+        });
+      },
+    };
+    return opened.promise;
   }
 
   /** A record of the host's word in the run, with no agent (the owner's words said to a standing session or into a window): numbered with the run's records; no watcher is given it. */

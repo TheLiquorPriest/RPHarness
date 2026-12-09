@@ -25,6 +25,8 @@ export interface SqliteOptions {
   checkpointPages?: number;
   /** Opened to read alone: nothing is made, written or locked against a writer. */
   readOnly?: boolean;
+  /** Read by other processes while it is written (the telemetry beside a database, which a host that only looks reads): never held alone. */
+  shared?: boolean;
 }
 
 /**
@@ -273,6 +275,20 @@ export function copyDatabase(path: string, to: string): void {
 }
 
 /**
+ * A copy of a database opened shared (`SqliteOptions.shared`), written whole to `to` (`VACUUM INTO`)
+ * beside its writer, as its last commit left it; nothing where there is none at `path`.
+ */
+export function copyShared(path: string, to: string): void {
+  if (!existsSync(path)) return;
+  const db = new Database(path, { readwrite: true, create: false });
+  try {
+    db.run("VACUUM INTO ?", [to]);
+  } finally {
+    db.close();
+  }
+}
+
+/**
  * Opens (and makes, with its folder) the database at `path`, as pi durable's storage takes one; one
  * made now has pages of `pageBytes`, where given. It is held alone for as long as it is open
  * (`locking_mode = EXCLUSIVE`, taken at once): a second process's open is refused with `SeatHeld`.
@@ -293,10 +309,12 @@ export function openBunSqlite(path: string, options: SqliteOptions): BunSqliteDa
   // Held alone from the first statement that takes the lock until it closes; asked once, at once, so a second process is told now.
   db.exec("PRAGMA busy_timeout = 0");
   try {
-    db.exec("PRAGMA locking_mode = EXCLUSIVE");
+    if (options.shared !== true) db.exec("PRAGMA locking_mode = EXCLUSIVE");
     if (!readOnly) db.exec("PRAGMA journal_mode = WAL");
-    db.exec("BEGIN EXCLUSIVE");
-    db.exec("COMMIT");
+    if (options.shared !== true) {
+      db.exec("BEGIN EXCLUSIVE");
+      db.exec("COMMIT");
+    }
   } catch (error) {
     db.close();
     throw isBusy(error) ? new SeatHeld(path) : error;

@@ -3,6 +3,7 @@
 // rig's clock for every wait. Nothing reaches the network. Every call names the user it acts for:
 // the rig's own (`USER`), unless a test puts another beside him.
 
+import type { TelemetryContext } from "@earendil-works/pi-telemetry";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, Message, Provider, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { normalizeContext } from "@earendil-works/pi-ai";
@@ -285,6 +286,8 @@ export interface RigOptions {
   markNote?: (text: string) => string;
   /** The host's switches: none when not given, so a key that waits is sent nowhere. */
   switches?: SwitchesPort;
+  /** The host's own telemetry: none when not given. */
+  telemetry?: TelemetryContext;
 }
 
 export interface Rig {
@@ -352,6 +355,7 @@ export function rig(options: RigOptions = {}): Rig {
     texts: async () => ({ ...texts }),
     ...(options.providers ? { providers: options.providers } : {}),
     ...(options.switches ? { switches: options.switches } : {}),
+    ...(options.telemetry ? { telemetry: options.telemetry } : {}),
   });
   return { layer, store, sent, clock, logs, logFields, warnings, configs, settingsLog, texts, done: () => layer.close() };
 }

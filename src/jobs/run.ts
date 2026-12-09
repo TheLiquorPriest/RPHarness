@@ -874,8 +874,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
         }
         const { event } = record;
         if (event.kind !== "call_ended") return;
-        // What a call that broke off wrote is no text of the job's: the call is made again, or the job ends failed on it.
-        if (record.agent?.id === ref.id && event.stop !== "error" && event.text.trim() !== "") hearing.text(event.text);
+        // What a call that broke off, or was stopped, wrote is no text of the job's: the call is made again, or the job ends on it.
+        if (record.agent?.id === ref.id && event.stop !== "error" && event.stop !== "aborted" && event.text.trim() !== "") hearing.text(event.text);
       });
       trace.event(ref, ask.parent, { kind: "run_started", run: ask.talk !== undefined ? "talk" : "job", lead: ref.definition });
       // A session's database that could not be opened is told, not hidden: the job runs with nothing of it kept there.
@@ -1083,7 +1083,7 @@ function ruleTeller(tell: (firing: RuleFiring) => void): (record: AgentRecord) =
   return ({ agent: { id: agent }, event }) => {
     if (event.kind === "call_started") calls.set(agent, event.call);
     else if (event.kind === "rule_fired") firings.push({ firing: event.firing, call: calls.get(agent) ?? 0 });
-    else if (event.kind === "call_ended" && event.stop !== "cut" && event.stop !== "error") {
+    else if (event.kind === "call_ended" && event.stop !== "cut" && event.stop !== "error" && event.stop !== "aborted") {
       const did: RuleThen | undefined = event.toolCalls.length > 0 ? { did: "called", tools: event.toolCalls.map((call) => call.name) } : event.text !== "" ? { did: "wrote" } : undefined;
       if (did !== undefined) then(agent, (call) => event.call > call, did);
     } else if (event.kind === "released") then(agent, (call) => (calls.get(agent) ?? 0) > call, { did: "released" });

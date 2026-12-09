@@ -78,7 +78,8 @@ test("a database pi durable 1.7.0 wrote is kept beside itself as it stood, then 
     // The copy is the database as the earlier build left it, every row; the database is at this pi durable's schema.
     expect(contents(join(folder, "rph.schema-2.sqlite"))).toEqual(before);
     expect(contents(file).version).toBe(CURRENT_SQLITE_SCHEMA_VERSION);
-    expect((await readdir(folder)).filter((name) => name.startsWith("rph.")).sort()).toEqual(["rph.schema-2.sqlite", "rph.sqlite"]);
+    // Beside them, the telemetry of the session's work on this build; the copy has none.
+    expect((await readdir(folder)).filter((name) => name.startsWith("rph.")).sort()).toEqual(["rph.schema-2.sqlite", "rph.sqlite", "rph.sqlite.telemetry"]);
 
     // The session's conversation is the one the earlier build made: its first turn and this one are in it.
     const seat = await open(file);
@@ -96,7 +97,8 @@ test("a database pi durable 1.7.0 wrote is kept beside itself as it stood, then 
     }
     // The scene's conversation went on on the real model; every other, at rest, names the model it ran on. Nothing the earlier build wrote is rewritten but the scene's run state, which its run moves on.
     expect((await modelsNamed(file)).sort()).toEqual([...named.slice(1), `rig/${s.model.model.id}`].sort());
-    expect(rewritten(rested, rowsOf(file))).toEqual({ conversations: [], entries: [], documents: [], document_revisions: ["pi.live"], tasks: [], submissions: [] });
+    // The ledger keeps its latest state alone: the next run's spend, its call marked unpriced, moves its row; nothing of what was there goes.
+    expect(rewritten(rested, rowsOf(file))).toEqual({ conversations: [], entries: [], documents: [], document_revisions: ["pi.usage", "pi.live"], tasks: [], submissions: [] });
   } finally {
     await s.close();
   }

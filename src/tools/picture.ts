@@ -23,7 +23,6 @@ import { sessionKey } from "../model/call";
 import { durationWords } from "../model/words";
 import { reachOf, refusal } from "./files";
 import { answer, argumentsOf, fieldsOf, type OwnTool, text, type ToolText, type Words } from "./kit";
-import type { ReplyWork } from "./reply";
 
 /** The part the agent's words are laid into, and the part of the tool's answers. */
 export const PICTURE_REQUEST = "picture-request";
@@ -58,8 +57,8 @@ export interface PictureToolDeps {
   /** `pictures.folder` and `pictures.seen`. */
   pictures: { folder: string; seen: boolean };
   means: PictureMeans;
-  /** The reply a picture may go with; none where the run has none. */
-  reply?: Pick<ReplyWork, "picture">;
+  /** A picture to go with the reply, by its path: true, it goes; false, the reply had already gone out; none (or no such means), the run has no reply. */
+  withReply?(path: string): boolean | undefined;
   /** The host's `TurnEvents.picture`. */
   kept?(scope: RunScope, picture: PictureKept): Promise<void>;
   log: Log;
@@ -120,6 +119,9 @@ export function pictureDraw(deps: PictureToolDeps): OwnTool {
       const fromPaths = Array.isArray(given["from"]) ? given["from"].filter((path): path is string => typeof path === "string") : [];
       const look = typeof given["look"] === "boolean" ? given["look"] : deps.pictures.seen;
       const askedReply = given["reply"] === true;
+      // The right is asked at the call, of the caller's definition as its run reads it, before anything is sent or counted: a caller without it holds no such tool, whatever its session declared or its search reached.
+      const right = (await deps.guidance.definition(ctx.agent.definition))?.draw;
+      if (right === undefined) return answer(deps.notices("not_held", { tool: DRAW_TOOL }), true);
       // A limit on calls or tokens already spent: nothing is drawn, as no call of the agent's would be made.
       if ((ctx.spend?.reached() ?? []).length > 0) return answer(deps.notices("not_started", { tool: DRAW_TOOL }), true);
       const answers: LinesPart | undefined = await deps.guidance.part(PICTURE_ANSWERS).then((part) => (part?.format === "lines" ? part : undefined));
@@ -254,14 +256,16 @@ export function pictureDraw(deps: PictureToolDeps): OwnTool {
       }
 
       // Each told to the host, said to the agent, and where it may see it and its model takes pictures, handed to it made ready for that model.
-      const right = (await deps.guidance.definition(ctx.agent.definition))?.draw;
       const takes = ctx.model?.input.includes("image") === true;
       const said: Record<string, JsonValue>[] = [];
       const shown: ToolContent[] = [];
-      const refusedReply: string[] = [];
+      // The pictures asked to go with the reply that do not: the caller may not send one, or the reply had already gone out.
+      const unsent: { line: "not_with_reply" | "reply_out"; path: string }[] = [];
       for (const [at, picture] of kept.entries()) {
-        const withReply = askedReply && right === "reply" && deps.reply?.picture?.(picture.path) === true;
-        if (askedReply && right !== "reply") refusedReply.push(picture.path);
+        const goes = askedReply && right === "reply" ? deps.withReply?.(picture.path) : undefined;
+        const withReply = goes === true;
+        if (askedReply && right !== "reply") unsent.push({ line: "not_with_reply", path: picture.path });
+        else if (goes === false) unsent.push({ line: "reply_out", path: picture.path });
         const event: PictureKept = {
           by: ctx.agent,
           callId: ctx.callId,
@@ -292,7 +296,7 @@ export function pictureDraw(deps: PictureToolDeps): OwnTool {
         said.push(fields);
       }
       const cost = drawn.usage.cost?.total;
-      const lines = [words("drawn", { pictures: said, ...(drawn.said !== undefined ? { said: drawn.said } : {}), ...(cost !== undefined ? { cost } : {}) }), ...refusedReply.map((path) => words("not_with_reply", { path }))].filter((line): line is string => line !== undefined && line !== "");
+      const lines = [words("drawn", { pictures: said, ...(drawn.said !== undefined ? { said: drawn.said } : {}), ...(cost !== undefined ? { cost } : {}) }), ...unsent.map(({ line, path }) => words(line, { path }))].filter((line): line is string => line !== undefined && line !== "");
       return spent({ content: [...(lines.length > 0 ? [{ type: "text" as const, text: lines.join("\n") }] : []), ...shown] });
     },
   };

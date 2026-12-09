@@ -157,7 +157,7 @@ export function ownTools(d: OwnToolsDeps): OwnTool[] {
             notices: d.words,
             pictures: settings.model.pictures,
             means: d.pictures,
-            reply: d.reply,
+            withReply: (path) => d.reply.picture?.(path),
             ...(env.events.picture !== undefined ? { kept: (scope, picture) => env.events.picture?.(scope, picture) ?? Promise.resolve() } : {}),
             log: env.log,
             now: () => env.clock.now(),

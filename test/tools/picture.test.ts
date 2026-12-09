@@ -66,19 +66,39 @@ function png(width: number, height: number): Uint8Array {
 const PICTURE = png(64, 48);
 const B64 = Buffer.from(PICTURE).toString("base64");
 
-/** The painter, a folder definition: it holds `picture_draw`, and `permissions.yml` gives it `right` where one is given. */
-function painter(right?: "no" | "yes" | "reply"): Record<string, string> {
+/** A folder definition, `name`, holding `tools`, whose `permissions.yml` gives it `right` where one is given. */
+function agent(name: string, right: "no" | "yes" | "reply" | undefined, tools: readonly string[]): Record<string, string> {
   return {
-    ".agents/painter/agent.yml": 'description: "Fixture painter."\n',
-    ".agents/painter/config.yml": 'connection: "default"\n',
-    ".agents/painter/tools.yml": 'tools:\n  picture_draw: "held"\n',
-    ...(right !== undefined ? { ".agents/painter/permissions.yml": `draw: "${right}"\n` } : {}),
-    ".agents/painter/system-prompt.md": "Fixture painter: you draw what you are asked to.\n",
+    [`.agents/${name}/agent.yml`]: `description: "Fixture ${name}."\n`,
+    [`.agents/${name}/config.yml`]: 'connection: "default"\n',
+    [`.agents/${name}/tools.yml`]: `tools:\n${tools.map((tool) => `  ${tool}: "held"\n`).join("")}`,
+    ...(right !== undefined ? { [`.agents/${name}/permissions.yml`]: `draw: "${right}"\n` } : {}),
+    [`.agents/${name}/system-prompt.md`]: `Fixture ${name}: you do what you are asked to.\n`,
   };
 }
 
+/** The painter holds `picture_draw` in its own list. */
+function painter(right?: "no" | "yes" | "reply"): Record<string, string> {
+  return agent("painter", right, ["picture_draw"]);
+}
+
+/** The seeker holds tool search alone, and reaches the rest through it. */
+function seeker(right?: "no" | "yes" | "reply"): Record<string, string> {
+  return agent("seeker", right, ["tool_search", "tool_use"]);
+}
+
+/** Whether a request to Anthropic already carries a tool's result: its agent's call after a tool ran. */
+function answered(body: Record<string, unknown>): boolean {
+  return JSON.stringify(body["messages"] ?? []).includes('"tool_result"');
+}
+
+/** Whether a request is the seeker's. */
+function seekers(body: Record<string, unknown>): boolean {
+  return JSON.stringify(body["system"] ?? "").includes("Fixture seeker");
+}
+
 /** Both providers behind one fetch: OpenRouter's images endpoint draws `PICTURE` at a billed cost; Anthropic's answers each request with `chat`'s events. */
-function server(chat: (n: number) => Record<string, unknown>[]): { fetch: typeof globalThis.fetch; chats: Record<string, unknown>[]; images: Record<string, unknown>[] } {
+function server(chat: (n: number, body: Record<string, unknown>) => Record<string, unknown>[]): { fetch: typeof globalThis.fetch; chats: Record<string, unknown>[]; images: Record<string, unknown>[] } {
   const chats: Record<string, unknown>[] = [];
   const images: Record<string, unknown>[] = [];
   const fetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
@@ -89,7 +109,7 @@ function server(chat: (n: number) => Record<string, unknown>[]): { fetch: typeof
       return new Response(JSON.stringify({ data: [{ b64_json: B64, media_type: "image/png" }], usage: { prompt_tokens: 12, completion_tokens: 1024, completion_tokens_details: { image_tokens: 1024 }, cost: 0.03 } }), { status: 200, headers: { "content-type": "application/json" } });
     }
     chats.push(body);
-    return new Response(anthropicStream(chat(chats.length)), { status: 200, headers: { "content-type": "text/event-stream" } });
+    return new Response(anthropicStream(chat(chats.length, body)), { status: 200, headers: { "content-type": "text/event-stream" } });
   };
   return { fetch: Object.assign(fetch, { preconnect: (): void => undefined }), chats, images };
 }
@@ -156,26 +176,60 @@ test("a scripted provider's picture is kept as a file with its exact bytes, show
   expect(day.cost?.total).toBeCloseTo(chatCost + 0.03, 12);
 }, 30_000);
 
-test("the tool is declared only where a connection and a model are named for pictures and the agent's definition gives the right to draw", async () => {
-  const { fetch, chats } = server(() => anthropicTurn({ text: "<reply>Fixture.</reply>" }));
-  const s = await staged(fetch, { files: painter() });
+test("the tool is declared, and found by tool_search, only where a connection and a model are named for pictures and the agent's definition gives the right to draw", async () => {
+  // The seeker searches for it at its first call; every other call replies.
+  const { fetch, chats } = server((_n, body) => (seekers(body) && !answered(body) ? anthropicTurn({ tool: { id: "toolu_s", name: "tool_search", input: { words: "draw a picture" } } }) : anthropicTurn({ text: "<reply>Fixture.</reply>" })));
+  const s = await staged(fetch, { files: { ...painter(), ...seeker() } });
   const config = join(s.dir, "files", "config.yml");
-  const rights = join(s.dir, "files", ".agents", "painter", "permissions.yml");
-  /** What a fresh session of the painter is declared, under `settings` and `right`. */
-  const declaredUnder = async (session: string, settings: string, right: "no" | "yes" | undefined): Promise<string[]> => {
+  /** What a fresh session of the painter is declared, and whether a fresh session of the seeker finds the tool, under `settings` and `right` for both. */
+  const under = async (session: string, settings: string, right: "no" | "yes" | undefined): Promise<{ declared: string[]; found: boolean }> => {
     await writeFile(config, settings, "utf8");
-    if (right === undefined) await rm(rights, { force: true });
-    else await writeFile(rights, `draw: "${right}"\n`, "utf8");
+    for (const name of ["painter", "seeker"]) {
+      const rights = join(s.dir, "files", ".agents", name, "permissions.yml");
+      if (right === undefined) await rm(rights, { force: true });
+      else await writeFile(rights, `draw: "${right}"\n`, "utf8");
+    }
     const before = chats.length;
-    const { outcome } = await s.turn(request("t1", { lead: "painter", scope: { user: USER, chat: request("t1").scope.chat, session, turn: "t1" } }));
-    expect(outcome.status).toBe("released");
-    return declared(chats[before]);
+    const painted = await s.turn(request("t1", { lead: "painter", scope: { user: USER, chat: request("t1").scope.chat, session: `${session}-painter`, turn: "t1" } }));
+    expect(painted.outcome.status).toBe("released");
+    const sought = await s.turn(request("t1", { lead: "seeker", scope: { user: USER, chat: request("t1").scope.chat, session: `${session}-seeker`, turn: "t1" } }));
+    expect(sought.outcome.status).toBe("released");
+    const search = (s.trace.of("tool_ended") as Of<"tool_ended">[]).filter((record) => record.event.tool === "tool_search").at(-1);
+    if (search === undefined) throw new Error("The seeker searched.");
+    return { declared: declared(chats[before]), found: JSON.stringify(search.event.result.content).includes("picture_draw") };
   };
-  expect(await declaredUnder("s1", "", "yes")).not.toContain("picture_draw");
-  expect(await declaredUnder("s2", "pictures:\n  connection: Easel\n", "yes")).not.toContain("picture_draw");
-  expect(await declaredUnder("s3", NAMED, undefined)).not.toContain("picture_draw");
-  expect(await declaredUnder("s4", NAMED, "no")).not.toContain("picture_draw");
-  expect(await declaredUnder("s5", NAMED, "yes")).toContain("picture_draw");
+  expect(await under("s1", "", "yes")).toEqual({ declared: expect.not.arrayContaining(["picture_draw"]), found: false });
+  expect(await under("s2", "pictures:\n  connection: Easel\n", "yes")).toEqual({ declared: expect.not.arrayContaining(["picture_draw"]), found: false });
+  expect(await under("s3", NAMED, undefined)).toEqual({ declared: expect.not.arrayContaining(["picture_draw"]), found: false });
+  expect(await under("s4", NAMED, "no")).toEqual({ declared: expect.not.arrayContaining(["picture_draw"]), found: false });
+  expect(await under("s5", NAMED, "yes")).toEqual({ declared: expect.arrayContaining(["picture_draw"]), found: true });
+}, 30_000);
+
+test("the right is asked at the call: a session that opened with the right reaches the tool by tool_use once it is taken away, and is answered as one that holds no such tool, with nothing sent", async () => {
+  const { fetch, images } = server((n) => (n === 2 ? anthropicTurn({ tool: { id: "toolu_u", name: "tool_use", input: { name: "picture_draw", args: { prompt: "the harbour at dusk" } } } }) : anthropicTurn({ text: "<reply>Fixture.</reply>" })));
+  const s = await staged(fetch, { config: NAMED, files: seeker("yes") });
+  expect((await s.turn(request("t1", { lead: "seeker" }))).outcome.status).toBe("released");
+  await rm(join(s.dir, "files", ".agents", "seeker", "permissions.yml"));
+  expect((await s.turn(request("t2", { lead: "seeker" }))).outcome.status).toBe("released");
+  expect(images).toHaveLength(0);
+  const used = (s.trace.of("tool_ended") as Of<"tool_ended">[]).find((record) => record.event.callId === "toolu_u");
+  expect(used?.event.result.content).toEqual([{ type: "text", text: "You hold no tool named picture_draw." }]);
+  expect(s.trace.of("picture_drawn")).toHaveLength(0);
+  expect(s.trace.of("picture_failed")).toHaveLength(0);
+}, 30_000);
+
+test("a picture asked to go with a reply that had already gone out is kept and said not to go", async () => {
+  const { fetch, chats, images } = server((n) =>
+    n === 1 ? [...anthropicTurn({ text: "<reply>The harbour.</reply>", tool: { id: "toolu_1", name: "picture_draw", input: { prompt: "the harbour at dusk", reply: true } } })] : anthropicTurn({ text: "Fixture: drawn after the reply." }),
+  );
+  const s = await staged(fetch, { config: NAMED, files: painter("reply") });
+  const { outcome } = await s.turn(request("t1", { lead: "painter" }));
+  expect(outcome.status).toBe("released");
+  expect(images).toHaveLength(1);
+  const path = (s.trace.of("picture_drawn") as Of<"picture_drawn">[])[0]?.event.kept[0]?.path ?? "";
+  expect(JSON.stringify(chats[1])).toContain(`${path} is kept, and does not go with the reply: the reply had already gone out.`);
+  expect((s.told.find((one) => one.kind === "released")?.payload as Release | undefined)?.pictures).toBeUndefined();
+  expect((s.told.find((one) => one.kind === "picture")?.payload as PictureKept | undefined)?.reply).toBe(false);
 }, 30_000);
 
 test("a picture asked for once a limit on calls is spent is not drawn, and the agent is told so", async () => {

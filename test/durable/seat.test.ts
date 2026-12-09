@@ -191,7 +191,8 @@ if (process.env.SEAT_CHILD !== undefined) {
     expect(await rig.runner.start({ messages: [user("Light it again.")] }).done).toMatchObject({ status: "done", text: "The lamp is lit." });
   });
 
-  test("a restart between a cut to fit and its resend: the run gone on with on the database opened again sends the request again", async () => {
+  /** A run cut to fit, the process stopped before its request goes again, and the run gone on with (`input`) on the database opened again: its outcome and what it sent. */
+  async function goneOnAfterCut(input: { resume: true } | { messages: [] }) {
     dir = await mkdtemp(join(tmpdir(), "rph-seat-"));
     const file = join(dir, "sessions", "s1", "rph.sqlite");
     seat = await open(file);
@@ -208,9 +209,21 @@ if (process.env.SEAT_CHILD !== undefined) {
     seat = await open(file);
     const again = scriptedModel([{ pieces: [{ text: "Fixture: forty crates." }] }], { contextWindow: 64_000, id: "lead-model" });
     const going = rigAgent({ id: "lead-1", definition: "lead" }, [], { model: again.model, streamFn: again.streamFn, point: { window: 64_000, reserve: 0, resend: 1, check: () => undefined }, loop: await seat.loop(await seat.conversation("lead-1"), { fresh: false }) });
-    expect(await going.runner.start({ resume: true }).done).toMatchObject({ status: "done", text: "Fixture: forty crates." });
-    expect(again.requests).toHaveLength(1);
-    expect(again.requests[0]!.messages.map((message) => message.role)).toEqual(["user"]);
+    return { outcome: await going.runner.start(input).done, requests: again.requests };
+  }
+
+  test("a restart between a cut to fit and its resend: the run gone on with on the database opened again sends the request again", async () => {
+    const { outcome, requests } = await goneOnAfterCut({ resume: true });
+    expect(outcome).toMatchObject({ status: "done", text: "Fixture: forty crates." });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.messages.map((message) => message.role)).toEqual(["user"]);
+  });
+
+  test("a restart between a cut to fit and its resend: a run gone on with an empty list of messages (a turn whose notice for going on is empty) sends the request again", async () => {
+    const { outcome, requests } = await goneOnAfterCut({ messages: [] });
+    expect(outcome).toMatchObject({ status: "done", text: "Fixture: forty crates." });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.messages.map((message) => message.role)).toEqual(["user"]);
   });
 
   test("a stop ends a run on a seat whose model never answers and does not heed the stop, and the seat closes", async () => {

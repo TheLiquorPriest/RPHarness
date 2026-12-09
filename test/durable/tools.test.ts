@@ -1,10 +1,13 @@
 // The tools a conversation of the seat holds are Pi's own (4.84): each declared to Pi Durable with
 // the description and the schema the agent holds, so that what Pi keeps of a conversation (its
 // system entries, from which a request rebuilt from the database is made) says what each tool is
-// and takes; and two agents on one seat that hold a tool of one name differently are each offered
-// it as their own, and their requests declare it so. Every text is invented.
+// and takes; two agents on one seat that hold a tool of one name differently are each offered it
+// as their own, and their requests declare it so; and what the seat registers a tool as is its
+// declaration to every agent of the run, whichever agent holds it first, so that a conversation
+// without its agent's wraps is never handed another agent's words. Every text is invented.
 import { expect, test } from "bun:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { ToolRegistration } from "@earendil-works/pi-durable";
 import type { Cursor } from "@earendil-works/pi-durable";
 import { Seat } from "../../src/durable/seat";
 import { entriesOf } from "../../src/durable/view";
@@ -57,7 +60,7 @@ test("two agents on one seat that hold a tool of one name differently are each o
   const rig = await memorySeat();
   try {
     const plain = tool("tide_table", async () => said("High water at noon."));
-    const worded = { ...plain, description: "Fixture: the harbour master's own tide table.", parameters: { type: "object", properties: { day: { type: "integer" } }, required: ["day"] } };
+    const worded = { ...plain, description: "Fixture: the harbour master's own tide table.", parameters: { type: "object", properties: { day: { type: "integer" } }, required: ["day"] }, general: { description: plain.description, parameters: plain.parameters } };
     const first = await rigAgent({ id: "keeper-1", definition: "keeper" }, [{ pieces: [{ text: "Noted." }] }], { tools: [plain], loop: await rig.loop("keeper-1") });
     const second = await rigAgent({ id: "master-1", definition: "master" }, [{ pieces: [{ text: "Noted." }] }], { tools: [worded], loop: await rig.loop("master-1") });
     await first.clock.settle(first.runner.start({ messages: [user("The tide?")] }).done);
@@ -68,4 +71,29 @@ test("two agents on one seat that hold a tool of one name differently are each o
   } finally {
     await rig.close();
   }
+});
+
+test("what a seat registers a tool as is its declaration to every agent, whichever agent holds it first; a conversation without its agent's wraps is handed that, never another agent's words", async () => {
+  const general = { description: "Fixture: the tide table, as every agent is told it.", parameters: { type: "object", properties: { day: { type: "integer" } } } };
+  const keeper = tool("tide_table", async () => said("High water at noon."), { description: "Fixture: the keeper's own tide table.", general });
+  const master = tool("tide_table", async () => said("High water at noon."), { description: "Fixture: the harbour master's own tide table.", parameters: { type: "object", properties: { day: { type: "integer" }, port: { type: "string" } } }, general });
+  const bases: unknown[] = [];
+  for (const order of [[keeper, master], [master, keeper]]) {
+    const rig = await memorySeat();
+    try {
+      for (const [at, held] of order.entries()) {
+        const agent = await rigAgent({ id: `agent-${at}`, definition: `agent-${at}` }, [{ pieces: [{ text: "Noted." }] }], { tools: [held], loop: await rig.loop(`agent-${at}`) });
+        await agent.clock.settle(agent.runner.start({ messages: [user("The tide?")] }).done);
+      }
+      // A conversation that selects no agent's wraps: what it is handed of the tool is what the seat registered.
+      const bare = await rig.seat.harness.createConversation({ ownership: { kind: "ownerless" } }, BACKGROUND_CONTEXT);
+      const named = [{ name: "tide_table" }] as unknown as ToolRegistration[];
+      await bare.configure({ tools: named, modelTools: named }, BACKGROUND_CONTEXT);
+      const [offered] = (await bare.agent(BACKGROUND_CONTEXT)).tools;
+      bases.push({ description: offered?.description, parameters: offered?.parameters });
+    } finally {
+      await rig.close();
+    }
+  }
+  expect(bases).toEqual([general, general]);
 });

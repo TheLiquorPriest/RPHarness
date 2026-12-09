@@ -8,7 +8,8 @@
 // requests the seat hands to the loop of the conversation that makes them.
 //
 // Each tool is Pi's own, declared as it is: the base registration of a name in `rph` carries the
-// description and schema of the first agent on the seat that holds it, and every conversation
+// description and schema it is declared with to every agent of the run (its general declaration,
+// whichever agent holds it first), and every conversation
 // selects, besides `rph`, one extension of wraps (`rph.as.<digest>`) that makes each tool it holds
 // what its agent holds: its definition's wording, the arguments its file leaves out taken out, those
 // the harness adds put in. A conversation is offered exactly its agent's tools, in its definition's
@@ -25,7 +26,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { awaitWithContext, BACKGROUND_CONTEXT, type Context, withCancel } from "@earendil-works/chord/context";
-import type { AgentMessage, AgentOptions, AgentTool } from "@earendil-works/pi-agent-core";
+import type { AgentMessage, AgentOptions } from "@earendil-works/pi-agent-core";
 import type { Api, AssistantMessage, AssistantMessageEventStream, Message, Model, SimpleStreamOptions, Tool } from "@earendil-works/pi-ai";
 import { MemoryStorage, type Cursor, type Storage, type TaskId } from "@earendil-works/pi-durable";
 import { createAssistantMessageEventStream, toToolDeclaration } from "@earendil-works/pi-ai";
@@ -33,7 +34,7 @@ import { createModels, createProvider } from "@earendil-works/pi-ai/models";
 import { configure, createRegistry, defineDocFamily, defineExtension, defineTask, defineTool, GenerationTask, Harness, hook, hookTask, LiveDoc, ProviderDoc, ToolTask, wrapTool, type AfterToolsDecision, type AgentChange, type AnyTask, type Conversation, type ConversationId, type EntryRecord, type Extension, type JsonObject, type Registry, type Report, type ToolExecutionApi, type ToolExecutionResult, type ToolRegistration } from "@earendil-works/pi-durable";
 import { CURRENT_SQLITE_SCHEMA_VERSION, SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import type { TeamLoops } from "../agents/team";
-import type { LoopMaker } from "../loop/types";
+import type { LoopHeldTool, LoopMaker } from "../loop/types";
 import { DurableLoop } from "./loop";
 import { type BunSqliteDatabase, openBunSqlite, SeatMigrationRefused } from "./sqlite";
 import { keepBeforeMigration } from "./schema";
@@ -170,7 +171,7 @@ export class Seat {
   readonly #items = new WeakMap<object, { e: number; i: number }>();
   /** Each loop's messages written as its input, and its answers that ended whole, in order, not yet found among the entries. */
   readonly #unfound = new WeakMap<DurableLoop, { inputs: AgentMessage[]; answers: AgentMessage[]; results: Map<string, AgentMessage> }>();
-  /** Each tool by its name, registered in `rph` as the first agent on the seat to hold it holds it. */
+  /** Each tool by its name, registered in `rph` as it is declared to every agent of the run (`LoopTool.general`). */
   readonly #tools = new Map<string, ToolRegistration>();
   /** The extensions of wraps installed, by name (`rph.as.<digest>`): one for each set of tools as agents hold them. */
   readonly #wraps = new Set<string>();
@@ -368,7 +369,7 @@ export class Seat {
       record = { at: 0, base: [], scanned: 0, placed: [] };
     } else ({ view, record, queued } = await this.#rebuild(conversation, context));
     const initial = [...view];
-    return (options: AgentOptions, tools: readonly AgentTool<any>[], unfinished: (tool: string) => string | undefined) => {
+    return (options: AgentOptions, tools: readonly LoopHeldTool[], unfinished: (tool: string) => string | undefined) => {
       // A call pi durable ended itself as cut off (a crash, a stop, a run ended at an open) is answered in the runner's words for that, never in pi durable's.
       for (const message of view) {
         if (message.role !== "toolResult" || !CUT_RESULTS.has(message)) continue;
@@ -718,7 +719,9 @@ export class Seat {
     const context = this.own;
     let added = false;
     for (const tool of loop.tools) {
-      if (this.#tools.has(tool.name)) continue;
+      // Registered as it is declared to every agent of the run, so what the seat registers never turns on which agent held it first; a declaration that changed since (a host's tool reworded) replaces the one before.
+      const registered = this.#tools.get(tool.name);
+      if (registered !== undefined && registered.description === tool.general.description && JSON.stringify(registered.parameters) === JSON.stringify(tool.general.parameters)) continue;
       this.#tools.set(tool.name, this.#tool(tool));
       added = true;
     }
@@ -739,7 +742,7 @@ export class Seat {
    * schema), installed the first time an agent holds that set: one for each set, named by its digest,
    * so that two agents that hold their tools alike share one.
    */
-  #wrapsOf(tools: readonly AgentTool<any>[]): Extension {
+  #wrapsOf(tools: readonly LoopHeldTool[]): Extension {
     const held = tools.map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters as JsonObject }));
     const name = `${RPH}.as.${createHash("sha256").update(JSON.stringify(held)).digest("hex").slice(0, 16)}`;
     const extension = defineExtension({
@@ -823,18 +826,18 @@ export class Seat {
   }
 
   /**
-   * The tool of one name, declared as the agent that first held it on the seat holds it (each
-   * conversation's wraps make it what its own agent holds), offered only where a conversation's
+   * The tool of one name, declared as it is to every agent of the run (each conversation's wraps
+   * make it what its own agent holds), offered only where a conversation's
    * `modelTools` names it (`deferred`), and run in the loop of the conversation that made the call.
    * pi durable bounds no output of it: what the model reads of a result is RPH's to bound
    * (`results.clipChars`). What the call itself spent (a picture drawn) is its result's `usage`,
    * which pi durable keeps on the result and in the conversation's ledger (`pi.usage.tools`).
    */
-  #tool(held: AgentTool<any>): ToolRegistration {
+  #tool(held: LoopHeldTool): ToolRegistration {
     return defineTool({
       name: held.name,
-      description: held.description,
-      parameters: held.parameters as JsonObject,
+      description: held.general.description,
+      parameters: held.general.parameters,
       deferred: true,
       replay: "unsafe",
       ...(held.executionMode === "sequential" ? { executionMode: "sequential" as const } : {}),

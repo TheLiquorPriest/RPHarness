@@ -46,7 +46,10 @@ export interface AgentLoop {
  * it finished (its file's `unfinished`; none leaves the answer empty), which a seat's loop needs for
  * a call a crash cut off.
  */
-export type LoopMaker = (options: AgentOptions, tools: readonly AgentTool<any>[], unfinished: (tool: string) => string | undefined) => AgentLoop;
+export type LoopMaker = (options: AgentOptions, tools: readonly LoopHeldTool[], unfinished: (tool: string) => string | undefined) => AgentLoop;
+
+/** A tool as a loop is handed it: as its agent holds it, and as it is declared to every agent of the run (`LoopTool.general`). */
+export type LoopHeldTool = AgentTool<any> & { general: Declaration };
 
 /**
  * What a loop marks the end of a call with (`tool_execution_end`'s `result.details`) when the call
@@ -111,6 +114,19 @@ export interface LoopTool {
   reading?: true;
   /** The arguments the harness added to its schema (`whole`, `into`): taken out of a call before the tool runs, its own arguments alone reaching it. */
   added?: readonly string[];
+  /**
+   * The tool as the registry declares it to every agent of the run: its general file's description or
+   * its host's, and its own schema, before any agent's wording, what a file leaves out and the
+   * arguments the harness adds. What a seat registers it as (`rph`), whichever agent holds it first.
+   * None: the tool as it is here is its general declaration.
+   */
+  general?: Declaration;
+}
+
+/** A tool's description and schema, as a request declares them. */
+export interface Declaration {
+  description: string;
+  parameters: JsonSchema;
 }
 
 /** A tool's answer, with what only RPH's own tools may add. */

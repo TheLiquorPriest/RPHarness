@@ -11,7 +11,7 @@
 // stores is the record it is rebuilt from after the storage is opened again (`view.ts`).
 import { runToolCall, type AgentEvent, type AgentMessage, type AgentOptions, type AgentTool, type AgentToolResult, type AgentTurnDecision, type ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { createAssistantMessageEventStream, normalizeContext, type Api, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type TextContent, type Tool, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
-import { type AgentLoop, CUT_OFF, type Joins } from "../loop/types";
+import { type AgentLoop, CUT_OFF, type Joins, type LoopHeldTool } from "../loop/types";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import type { Seat } from "./seat";
 
@@ -34,7 +34,7 @@ export class DurableLoop implements AgentLoop {
   provider: string | undefined;
   readonly #seat: Seat;
   readonly #o: AgentOptions;
-  readonly #tools: AgentTool<any>[];
+  readonly #tools: LoopHeldTool[];
   readonly #listeners = new Set<(event: AgentEvent) => void>();
   readonly #steering: AgentMessage[] = [];
   readonly #followUps: AgentMessage[] = [];
@@ -62,7 +62,7 @@ export class DurableLoop implements AgentLoop {
   /** The answer its last call ended in, where it ended whole: what pi durable's context ends in until something is written after it. */
   #answer: AssistantMessage | undefined;
 
-  constructor(seat: Seat, conversation: ConversationId, options: AgentOptions, tools: readonly AgentTool<any>[], view: AgentMessage[], unfinished: (tool: string) => string | undefined, queued: readonly AgentMessage[] = []) {
+  constructor(seat: Seat, conversation: ConversationId, options: AgentOptions, tools: readonly LoopHeldTool[], view: AgentMessage[], unfinished: (tool: string) => string | undefined, queued: readonly AgentMessage[] = []) {
     this.#seat = seat;
     this.conversation = conversation;
     this.#o = options;
@@ -111,7 +111,7 @@ export class DurableLoop implements AgentLoop {
   }
 
   /** The tools it holds, as its agent holds them, in its definition's order. */
-  get tools(): readonly AgentTool<any>[] {
+  get tools(): readonly LoopHeldTool[] {
     return this.#tools;
   }
 

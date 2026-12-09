@@ -44,7 +44,7 @@ import { check, type Misfit } from "./check";
 import type { ChannelMarks, TextChannel } from "./channel";
 import type { Fired, Judged, Judgment, QuestionRules, RunEndRules, StreamFired, StreamRules } from "./rules";
 import type { Counting, ParentCall, RunTrace } from "./trace";
-import type { AgentLimits, AgentLoop, AgentOutcome, Bounded, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, Joins, KeepRequest, LoopClock, LoopMaker, LoopTool, LoopToolCtx, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, ToolGate } from "./types";
+import type { AgentLimits, AgentLoop, AgentOutcome, Bounded, Declaration, LoopHeldTool, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, Joins, KeepRequest, LoopClock, LoopMaker, LoopTool, LoopToolCtx, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, ToolGate } from "./types";
 import { isCutOff } from "./types";
 
 /** The limits a model call a tool makes is held to, as the agent's own calls are: on calls, and on tokens sent, written, and both. */
@@ -412,7 +412,7 @@ export class AgentRunner {
   /** The last tool call it made and how many times in a row, with the run's writes when it was made: the loop's count (`limits.repeats`). */
   #last: { key: string; writes: number; count: number } | undefined;
   /** Its tools by name, as the model was told them. */
-  readonly #tools = new Map<string, AgentTool<JsonSchema, JsonValue | undefined>>();
+  readonly #tools = new Map<string, LoopHeldTool>();
   /** Its tools that carry a call of another tool (`LoopTool.carrier`). */
   readonly #carriers = new Set<string>();
   /** The opening block every request carries first: its instructions, and its tools as the model is told them (none when it has neither), as the engine under its loop resolves them from its first request on (`AgentLoop.declared`). The run's point never touches it (R-119). */
@@ -1850,12 +1850,13 @@ export class AgentRunner {
   }
 
   /** A tool as pi's loop runs it, with its own arguments: `own` for one of the agent's own list, which waits for a place among its tool calls at once; a found tool runs in its carrier's place (§6.8). */
-  #piTool(tool: LoopTool, own: boolean): AgentTool<JsonSchema, JsonValue | undefined> {
+  #piTool(tool: LoopTool, own: boolean): LoopHeldTool {
     return {
       name: tool.name,
       label: tool.name,
       description: tool.description,
       parameters: tool.parameters,
+      general: tool.general ?? { description: tool.description, parameters: tool.parameters },
       ...(tool.sequential === true ? { executionMode: "sequential" as const } : {}),
       execute: async (callId, params, signal) => {
         const stint = this.#stint;

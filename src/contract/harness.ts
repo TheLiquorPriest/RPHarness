@@ -794,12 +794,18 @@ export interface RunView {
   held: boolean;
   /** The standing sessions at work in this run now, each once: a piece's run lists its own session, a job's run the session its agent stands for; a turn's run lists none. Empty where none. */
   sessions: SessionAtWork[];
-  /** What it waits on now: the carry of its chat's earlier databases, as far as it is, and since when it waits. Absent where it waits on none. */
-  waiting?: CarryWait;
+  /** What it waits on now: the carry of its chat's earlier databases, as far as it is, or a process that reads its chat's database alone (`HeldWait`), and since when it waits. Absent where it waits on none. */
+  waiting?: RunWait;
 }
 
 /** A run that waits on the carry of its chat's earlier databases (`CarryProgress`), since `since` (milliseconds since 1970): shaped as one more thing a run waits on. */
 export type CarryWait = { on: "carry"; since: number } & CarryProgress;
+
+/** WORDS: A run whose open of its chat's database waits for another process that reads it alone to let it go, since `since` (milliseconds since 1970), for up to `durable.readerWaitMs`; then it is refused as held (`seat_held`). */
+export type HeldWait = { on: "held"; since: number };
+
+/** What a run waits on now. */
+export type RunWait = CarryWait | HeldWait;
 
 /** Which runs to follow: a user's, one chat's, or one run. */
 export interface LiveFilter {

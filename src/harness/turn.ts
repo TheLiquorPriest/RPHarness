@@ -764,15 +764,17 @@ export class Turn {
   async #play(): Promise<RunOutcome> {
     const { env } = this.#c;
     const scope = this.scope;
-    // While the open of the chat's database carries its earlier databases (the turn's first read of its session's lines opens it), the turn says how far it is, on its trace (before its first record, which waits for the database) and in the live view; until it holds its seat.
+    // While the open of the chat's database carries its earlier databases (the turn's first read of its session's lines opens it), the turn says how far it is, on its trace (before its first record, which waits for the database) and in the live view; and while it waits on another process that reads the database alone, it says so in the live view; until it holds its seat.
     if (scope.chat !== undefined) {
       const waitedFrom = env.clock.now();
       const unwatch = this.#c.seats.watch(scope.user, scope.chat, (progress: CarryProgress) => {
         this.#trace.event(this.#lead, undefined, { kind: "carry", ...progress });
         this.#c.hub.waits(this.run, progress.done < progress.of ? { on: "carry", since: waitedFrom, ...progress } : undefined);
       });
+      const unwatchHeld = this.#c.seats.watchHeld(scope.user, scope.chat, (since) => this.#c.hub.waits(this.run, since !== undefined ? { on: "held", since: env.clock.now() } : undefined));
       this.#unwatch = () => {
         unwatch();
+        unwatchHeld();
         this.#c.hub.waits(this.run, undefined);
       };
     }

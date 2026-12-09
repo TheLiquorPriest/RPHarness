@@ -29,7 +29,7 @@ import { createSqliteTelemetry } from "@earendil-works/chord/telemetry-sqlite";
 import { openTelemetryStore } from "@earendil-works/chord/telemetry-sqlite/node";
 import { InMemoryTelemetryContext, type TelemetryContext, type TelemetryStore } from "@earendil-works/pi-telemetry";
 import { FileSink, guardedFile, guardedLive } from "../loop/telemetry-guard";
-import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { Models } from "@earendil-works/pi-ai";
 import type { ApprovalSettled, ApprovalsPort, CarryProgress, CompactView, DurablePort, EarlierStore, ForgetView, Log, RunScope, SeatUnkept, StoreCopy } from "../contract";
@@ -40,6 +40,10 @@ import { copyDatabase, copyEarlier, copyShared, openBunSqlite, SeatHeld } from "
 import { causeWords, errorWords } from "../model/words";
 
 const DAY = 24 * 60 * 60 * 1000;
+/** Beside a database, the mark of a writer waiting for a reader to let it go. */
+const WRITER_WAITING = ".writer-waiting";
+/** How often a writer waiting on a reader tries the database again. */
+const HELD_RETRY_MS = 20;
 
 /** The file of Pi's telemetry the harness keeps beside a database: in its folder, named for it, so it goes where the database goes. */
 export function telemetryFile(database: string): string {
@@ -66,6 +70,8 @@ export interface SeatSettings {
   synchronous: "normal" | "full";
   /** How long a statement waits on a lock; absent: no limit. */
   busyTimeout?: number;
+  /** How long a writer's open waits on a process that reads the database alone before it is refused as held (`durable.readerWaitMs`); absent: none. */
+  heldWaitMs?: number;
   /** The WAL's pages before SQLite folds it into the file; absent: only at close. */
   checkpointPages?: number;
   /** Pi's telemetry kept beside each database where the host keeps none (`telemetry.*`): days kept (0: none, and no file), and finished records that may wait to be stored. Absent: none kept. */
@@ -191,6 +197,8 @@ export class Seats {
   readonly #tried = new Set<string>();
   /** Each chat's carry under way, or watched, by its user and chat. */
   readonly #carries = new Map<string, Carrying>();
+  /** The opens of a chat's database that wait on a reader now, since when, and who is told. */
+  readonly #heldWaits = new Map<string, { since?: number; watchers: Set<(since: number | undefined) => void> }>();
   /** What the last open of each chat's database in this process could not carry, by its user and chat, then its root. */
   readonly #uncarried = new Map<string, Map<string, SeatUnkept>>();
 
@@ -360,6 +368,78 @@ export class Seats {
       carrying.watchers.delete(watcher);
       if (carrying.watchers.size === 0 && carrying.progress === undefined) this.#carries.delete(JSON.stringify([user, chat]));
     };
+  }
+
+  /**
+   * Tells `watcher` when the open of the chat's database waits on a process that reads it alone,
+   * and since when (`undefined`: it waits no more), from now until the answer is called: what a
+   * turn that waits on the chat's database says it waits on.
+   */
+  watchHeld(user: string, chat: string, watcher: (since: number | undefined) => void): () => void {
+    const key = JSON.stringify([user, chat]);
+    let waiting = this.#heldWaits.get(key);
+    if (waiting === undefined) this.#heldWaits.set(key, (waiting = { watchers: new Set() }));
+    if (waiting.since !== undefined) watcher(waiting.since);
+    waiting.watchers.add(watcher);
+    const one = waiting;
+    return () => {
+      one.watchers.delete(watcher);
+      if (one.watchers.size === 0 && one.since === undefined && this.#heldWaits.get(key) === one) this.#heldWaits.delete(key);
+    };
+  }
+
+  #heldWait(owner: SeatOwner, since: number | undefined): void {
+    if (owner.chat === undefined) return;
+    const key = JSON.stringify([owner.user, owner.chat]);
+    let waiting = this.#heldWaits.get(key);
+    if (waiting === undefined) {
+      if (since === undefined) return;
+      this.#heldWaits.set(key, (waiting = { watchers: new Set() }));
+    }
+    waiting.since = since;
+    for (const watcher of waiting.watchers) watcher(since);
+    if (since === undefined && waiting.watchers.size === 0) this.#heldWaits.delete(key);
+  }
+
+  /**
+   * Opens the database with `open`. A writer that finds it held by a process that reads it alone
+   * waits for that one to let it go, trying again until `heldWaitMs` has passed, told on the
+   * chat's runs as waiting on it, and while it waits leaves a mark beside the database that a
+   * reader's open takes for the writer itself: so readers looking back to back never cost the
+   * writer its turn. Only then is it refused as held. A reader that finds the database held, or the
+   * mark of a writer waiting not older than such a wait, is refused as held at once.
+   */
+  async #pastReaders<T>(file: string, owner: SeatOwner, readOnly: boolean, settings: SeatSettings, open: () => Promise<T>): Promise<T> {
+    const mark = `${file}${WRITER_WAITING}`;
+    const wait = settings.heldWaitMs ?? 0;
+    if (readOnly) {
+      const marked = statSync(mark, { throwIfNoEntry: false });
+      if (marked !== undefined && Date.now() - marked.mtimeMs <= wait + HELD_RETRY_MS) throw new SeatHeld(file);
+      return await open();
+    }
+    const since = Date.now();
+    let marked = false;
+    try {
+      for (;;) {
+        try {
+          return await open();
+        } catch (error) {
+          if (!(error instanceof SeatHeld) || Date.now() - since >= wait) throw error;
+        }
+        if (!marked) {
+          marked = true;
+          this.#heldWait(owner, since);
+        }
+        // Its time renewed at each try, so a mark a killed process left is past a reader's notice once a wait would be over.
+        writeFileSync(mark, "");
+        await Bun.sleep(HELD_RETRY_MS);
+      }
+    } finally {
+      if (marked) {
+        rmSync(mark, { force: true });
+        this.#heldWait(owner, undefined);
+      }
+    }
   }
 
   #uncarriedOf(user: string, chat: string): Map<string, SeatUnkept> {
@@ -649,7 +729,7 @@ export class Seats {
       const pageBytes = owner.chat !== undefined ? settings.pageBytes : settings.ownPageBytes;
       // A branched chat's database, the first time it is opened, begins as a copy of its nearest ancestor's, where it has no earlier build's of its own to carry.
       const begun = owner.chat !== undefined && !readOnly && !isFile(file) ? this.#branch(port, file, { ...owner, chat: owner.chat }) : Promise.resolve();
-      opening.seat = begun.then(() => this.#open({
+      opening.seat = begun.then(() => this.#pastReaders(file, owner, readOnly, settings, () => this.#open({
         file,
         ...(owner.chat !== undefined ? { chat: owner.chat } : {}),
         telemetry: this.#telemetryOf(settings, file, readOnly),
@@ -682,7 +762,7 @@ export class Seats {
             this.#drop(file, opening);
           }
         },
-      })).then(async (seat) => {
+      }))).then(async (seat) => {
         // Before anything runs on it, every earlier root of the chat not carried yet is carried; one that cannot be stays a record of why, and the chat plays on.
         const chat = owner.chat;
         if (chat === undefined || readOnly) return seat;
@@ -752,6 +832,11 @@ export class Seats {
         if (held.holds > 0 || OPEN.get(file) !== held) return;
         // Nothing works on it now: the loops of the work that ended are let go, and the seat is closed once it has stayed idle.
         seat.forget();
+        // One opened to be read alone holds the whole database while it is open: it is let go as soon as the read is done, so it keeps a writer waiting no longer than its read.
+        if (!held.writes) {
+          this.#drop(file, held);
+          return;
+        }
         if (settings.idle === undefined) return;
         held.timer = setTimeout(() => {
           if (held.holds > 0 || OPEN.get(file) !== held) return;

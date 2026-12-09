@@ -26,6 +26,24 @@ if (process.env.LOCK_RACE !== undefined) {
   } catch (error) {
     process.stdout.write(`${(error as { code?: string }).code ?? String(error)}\n`);
   }
+} else if (process.env.LOCK_READ_LOOP !== undefined) {
+  // A host that reads alone, looking at the chat back to back for the time it is given: each look opens the chat's database, and lets it go once done.
+  const settings: SeatSettings = { progressMs: 100, persistWithinMs: 1000, resumeJobs: true, synchronous: "normal", idle: 600_000 };
+  const port: DurablePort = { file: async () => process.env.LOCK_READ_LOOP!, earlierSessions: async () => [], earlier: async (owner) => join(process.env.LOCK_READ_LOOP!, "..", "sessions", owner.session, "rph.sqlite"), readOnly: true };
+  const seats = new Seats(port, { debug: () => undefined, info: () => undefined, warn: () => undefined, error: () => undefined }, settings);
+  const until = Date.now() + Number(process.env.LOCK_READ_FOR);
+  let looks = 0;
+  process.stdout.write("looking\n");
+  while (Date.now() < until) {
+    try {
+      (await seats.hold({ user: USER, chat: CHAT, session: "s1" }, settings)).release();
+      looks += 1;
+    } catch {
+      await Bun.sleep(1);
+    }
+  }
+  await seats.close();
+  process.stdout.write(`${looks}\n`);
 } else if (process.env.LOCK_CHILD !== undefined) {
   // The other process: it opens the database, says so, and keeps it open until it is killed (held by the global object: a seat nothing holds is collected, and its database closed with it).
   (globalThis as { kept?: Seat }).kept = await Seat.open({ file: process.env.LOCK_CHILD, ...OPTIONS });
@@ -124,6 +142,39 @@ if (process.env.LOCK_RACE !== undefined) {
       await child.exited;
     }
   });
+
+  test("a writer's open beside a host that reads alone, looking back to back, waits for a look to end and opens, said while it waits; it is not refused as held", async () => {
+    dir = await mkdtemp(join(tmpdir(), "rph-lock-"));
+    const file = join(dir, "rph.sqlite");
+    const log: Log = { debug: () => undefined, info: () => undefined, warn: () => undefined, error: () => undefined };
+    const settings: SeatSettings = { progressMs: 100, persistWithinMs: 1000, resumeJobs: true, synchronous: "normal", heldWaitMs: 2000 };
+    const port: DurablePort = { file: async () => file, earlierSessions: async () => [], earlier: async (owner) => join(dir!, "sessions", owner.session, "rph.sqlite") };
+    const owner = { user: USER, chat: CHAT, session: "s1" };
+    const made = new Seats(port, log, settings);
+    (await made.hold(owner, settings)).release();
+    await made.close();
+    const child = Bun.spawn([process.execPath, import.meta.path], { env: { ...process.env, LOCK_READ_LOOP: file, LOCK_READ_FOR: "4000" }, stdout: "pipe", stderr: "inherit" });
+    const out = new Response(child.stdout).text();
+    await Bun.sleep(500);
+    try {
+      for (let round = 0; round < 8; round += 1) {
+        const seats = new Seats(port, log, settings);
+        const told: (number | undefined)[] = [];
+        const unwatch = seats.watchHeld(USER, CHAT, (since) => told.push(since));
+        const held = await seats.hold(owner, settings);
+        held.release();
+        unwatch();
+        await seats.close();
+        // Where it waited, it was said, and then said to be over.
+        if (told.length > 0) expect(told).toEqual([expect.any(Number), undefined]);
+        await Bun.sleep(50);
+      }
+    } finally {
+      await child.exited;
+    }
+    // The reader looked all the while.
+    expect(Number((await out).trim().split("\n").at(-1))).toBeGreaterThan(100);
+  }, 30_000);
 
   test("two harnesses of one process asking for the same database, its path written two ways, are given one seat", async () => {
     dir = await mkdtemp(join(tmpdir(), "rph-lock-"));

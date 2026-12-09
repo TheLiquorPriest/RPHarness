@@ -136,9 +136,9 @@ for (const [how, ends] of [
     const before = s.trace.records.length;
     const again = await s.turn(request("t1", { lead: "chief", resume: {} }));
     expect(again.outcome.status).toBe("released");
-    // The earlier run's list holds an open step: the reminder is given after the message of the run gone on with.
+    // The earlier run's list holds an open step: the reminder is given after the message of the run gone on with. A run the close left parked is taken up whole (task 4.89): the round its cut call was in ends in the run gone on with, and is followed by the reminder as any round is.
     const firedAgain = s.trace.records.slice(before).filter((record) => record.event.kind === "rule_fired" && (record.event.firing as RuleFiring).rule === "chief-steps");
-    expect(firedAgain.length).toBe(1);
+    expect(firedAgain.length).toBe(ends === "restart" ? 2 : 1);
     // Its workflow is followed, and the skill its phase gave stands before the lead.
     expect(answerTo(s, "r-1")).toMatchObject({ error: false, text: expect.stringContaining("Close the ledger.") });
     expect(answerTo(s, "k-1").text).not.toContain(TIDES_BODY);

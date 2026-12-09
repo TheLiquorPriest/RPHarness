@@ -179,18 +179,19 @@ for (const [label, second] of [
   test(`a job's loaded tool across two restarts, ${label}, a call waiting on the owner's word across each: it stays the keeper's own, declared as it stands, and runs on his yes`, async () => {
     const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [tool_search]\n---\nFixture keeper: you keep the books.\n";
     const told: ApprovalAsk[] = [];
-    const waits: { count: number; resolve: () => void }[] = [];
-    const toldAt = (count: number): Promise<void> => {
-      if (told.length >= count) return Promise.resolve();
+    const waits: { call: string; from: number; resolve: () => void }[] = [];
+    /** Settles once the question of `call` is told at `from` or after in the order of tellings: a question waiting at a restart is told again by the same id after it, so a count of tellings names no call. */
+    const toldOf = (call: string, from = 0): Promise<void> => {
+      if (told.slice(from).some((ask) => ask.callId === call)) return Promise.resolve();
       const { promise, resolve } = Promise.withResolvers<void>();
-      waits.push({ count, resolve });
+      waits.push({ call, from, resolve });
       return promise;
     };
     const approvals: ApprovalsPort = {
       permission: async (_scope, lane) => (lane === "engine" ? "confirm" : "auto"),
       asked: async (_scope, ask) => {
         told.push(ask);
-        for (const wait of waits) if (told.length >= wait.count) wait.resolve();
+        for (const wait of waits) if (told.slice(wait.from).some((one) => one.callId === wait.call)) wait.resolve();
         return undefined;
       },
       settled: async () => undefined,
@@ -228,15 +229,16 @@ for (const [label, second] of [
       return harness;
     };
     await s.harness.jobs.start(request("t1").scope, { agent: "keeper", brief: "Fixture: open the ledger." });
-    await toldAt(1);
+    await toldOf("own-1");
     await setTo("book");
     await restart();
     // own-1 does not fit the changed tool: its next call is own-2, which waits on the owner's word.
-    await toldAt(2);
+    await toldOf("own-2");
     await setTo(second);
+    const since = told.length;
     const harness = await restart();
-    // own-2 fits the tool as it stands now, and waits again; or it does not, and own-3, which does, waits.
-    await toldAt(3);
+    // own-2 fits the tool as it stands now, and waits again, told again after the restart; or it does not, and own-3, which does, waits.
+    await toldOf(second === "shelf" ? "own-3" : "own-2", since);
     await harness.approvals.answer(USER, told.at(-1)!.id, { go: true });
     while (!["done", "failed", "cancelled"].includes((await harness.jobs.list({ user: USER })).jobs[0]?.state ?? "")) await s.clock.idle();
 

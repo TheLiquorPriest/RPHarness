@@ -585,6 +585,11 @@ export interface RuleRunOptions {
   command?(agent: AgentRef, rule: { rule: string; command: string }, input: JsonValue): Promise<RuleCommandAnswer>;
   /** Told of a rule whose command failed or ran out of time: it did not fire, and it is shown as unable to work, never as a "no". */
   commandFailed?(agent: AgentRef, rule: { rule: string; path: string }, why: string): void;
+  /**
+   * The names a tool bore before that no tool of the run bears now (`Registry.formerly`): a rule's glob
+   * of tools matches a tool by its own name or by one of them. Without it, by its own name alone.
+   */
+  toolFormerly?(tool: string): readonly string[];
   /** Told of a rule whose moment came and whose condition held, but whose command did not run: it waits to be switched on, or is off (`state`). Once in the run for each rule. */
   commandWaiting?(agent: AgentRef, rule: { rule: string; path: string; command: string }, state: "waiting" | "off"): void;
   /**

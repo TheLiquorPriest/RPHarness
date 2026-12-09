@@ -15,7 +15,7 @@ import { ALL_FOLDER, FOLDER_FILES, type FolderFile, type FolderFileKind, isShare
 import { normalized, problemAt, splitHeader, WrittenItems } from "./header";
 import { HOOKS_FILE, parseHooks } from "./hooks";
 import { parseManifest } from "./manifest";
-import { type McpRead, parseMcp } from "./mcp";
+import { type McpRead, namespaceOf, parseMcp, sameNamespace } from "./mcp";
 import type { Moves } from "./moved";
 import { type Chain, Keys, type Place } from "./order";
 import { type ProfileFolder, readProfiles } from "./profiles";
@@ -964,7 +964,15 @@ class TreeGuidance implements Guidance {
         if (file === undefined) continue;
         const read = parseMcp(file);
         this.#problems.push(...read.problems);
-        for (const server of read.servers) servers.set(server.name, server);
+        for (const server of read.servers) {
+          // A farther level's server whose name differs from this one's only in `-` and `_` would bear the same tools' names: the nearer is read, the farther said.
+          for (const farther of [...servers.values()]) {
+            if (farther.path === server.path || farther.name === server.name || namespaceOf(farther.name) !== namespaceOf(server.name)) continue;
+            servers.delete(farther.name);
+            this.#problems.push({ path: farther.path, level: farther.level, message: `Server ${farther.name}: ${sameNamespace(server.name)}` });
+          }
+          servers.set(server.name, server);
+        }
       }
       return [...servers.values()];
     });
@@ -1074,8 +1082,8 @@ class TreeGuidance implements Guidance {
   }
 
   async ruleRun(options: RuleRunOptions): Promise<RuleRun> {
-    const { facts, memory, memoryOf, window, patternTime, ranOut, stops, command, commandFailed, commandWaiting, instance } = options;
-    const terms = { facts, patternTime, ...(memory !== undefined ? { memory } : {}), ...(memoryOf !== undefined ? { memoryOf } : {}), ...(window !== undefined ? { window } : {}), ...(ranOut !== undefined ? { ranOut } : {}), ...(stops !== undefined ? { stops } : {}), ...(command !== undefined ? { command } : {}), ...(commandFailed !== undefined ? { commandFailed } : {}), ...(commandWaiting !== undefined ? { commandWaiting } : {}), ...(instance !== undefined ? { instance } : {}) };
+    const { facts, memory, memoryOf, window, patternTime, ranOut, stops, command, commandFailed, commandWaiting, instance, toolFormerly } = options;
+    const terms = { facts, patternTime, ...(memory !== undefined ? { memory } : {}), ...(memoryOf !== undefined ? { memoryOf } : {}), ...(window !== undefined ? { window } : {}), ...(ranOut !== undefined ? { ranOut } : {}), ...(stops !== undefined ? { stops } : {}), ...(command !== undefined ? { command } : {}), ...(commandFailed !== undefined ? { commandFailed } : {}), ...(commandWaiting !== undefined ? { commandWaiting } : {}), ...(instance !== undefined ? { instance } : {}), ...(toolFormerly !== undefined ? { toolFormerly } : {}) };
     const scope = this.scope;
     if ("chat" in scope) return createRuleRun({ scope, rules: await this.#triggered(), read: this.#reader(scope), ...terms });
     // A scope of no chat has no rules to run (a job of no chat, C-23): its run is given none and reads none at any moment, whatever rule files its levels hold.

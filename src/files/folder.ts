@@ -121,6 +121,7 @@ const KEYS: Readonly<Record<FolderFileKind, Readonly<Record<string, Takes>>>> = 
   },
   config: CONFIG,
   tools: {
+    // A tool's name is kept as written: only where a run's tools are known is a name no tool has read as an old one (`Registry`).
     tools: { type: "entries", states: ["held", "reach", "off"], every: ["reach", "off"] },
     // `families` takes no `"*"`: a tool stands by its own entry, then its family's, then `tools."*"`.
     families: { type: "entries", states: ["reach", "out"], every: [], names: "family" },

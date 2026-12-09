@@ -37,6 +37,7 @@
 // It serves one user or several; a chat whose `chat.json` names its user is refused to anyone else.
 // Two users' chats are told apart by their ids: one chat id is one chat.
 
+import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { join } from "node:path";
 import type { Clock, Environment, Log, Scope } from "../../contract/index";
 import { folderApprovals } from "./approvals";
@@ -115,7 +116,7 @@ export async function createFolderHost(options: FolderHostOptions): Promise<Fold
     lore: folderLore(site),
     prompt: folderPrompt(site, clock),
     stores: folderStores(site),
-    tools: folderTools(site, files, options.manifest ?? join(site.host, "tools.json"), options.tools ?? {}, log, switches),
+    tools: folderTools(site, files, options.manifest ?? join(site.host, "tools.json"), options.tools ?? {}, log, switches, new NodeExecutionEnv({ cwd: process.cwd() })),
     searchers: await folderSearchers(site),
     web: folderWeb(site),
     approvals: folderApprovals(site),

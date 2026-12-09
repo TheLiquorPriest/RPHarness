@@ -11,8 +11,10 @@ import type { LayerLevel } from "./files";
  * The kinds of thing that run a command or call out. A `connection` is one whose key or headers'
  * values were given for another place than it now goes to, or kept with no place (READINGS R-53):
  * its `name` is the connection's, its `target` its place as the model layer writes it (`placeOf`).
+ * An `mcp-sign-in` is an origin the sign-in to an MCP server reached at an address calls besides the
+ * server's own: its `name` is the server's, its `target` the origin (`URL.origin`).
  */
-export type SwitchableKind = "hook" | "rule-command" | "command-tool" | "mcp-server" | "http-tool" | "connection";
+export type SwitchableKind = "hook" | "rule-command" | "command-tool" | "mcp-server" | "http-tool" | "mcp-sign-in" | "connection";
 
 /** A thing that runs a command or calls out, as its file or the UI names it. */
 export interface Switchable {
@@ -42,14 +44,14 @@ export interface SwitchesPort {
 
 /**
  * One thing a scope's files name that runs a command or calls out (C3, §16): a hook, a rule's
- * command, a command tool, an HTTP tool's address or an MCP server, as the pages and the server's
- * own command line list what waits for a switch (R-46).
+ * command, a command tool, an HTTP tool's address, an MCP server, or an origin the sign-in to one
+ * calls, as the pages and the server's own command line list what waits for a switch (R-46).
  */
 export interface ExternalEntry {
   kind: Exclude<SwitchableKind, "connection">;
   /** Its name as the switches know it: the rule's, the tool's, the hook's or the server's. */
   name: string;
-  /** Exactly what it runs or calls, as written: the command line, or the address; empty where its file gives neither. */
+  /** Exactly what it runs or calls, as written: the command line, or the address; for an `mcp-sign-in`, the origin; empty where its file gives neither. */
   runs: string;
   /** The file it is written in, as a path in the agents' view, and that file's level. */
   path: string;
@@ -58,10 +60,62 @@ export interface ExternalEntry {
   state: SwitchState;
   /** What keeps it from working as written, in words: a file that does not read, a field it lacks. */
   problem?: string;
+  /** For an `mcp-server` reached at an address that asks for a sign-in: where its sign-in stands. */
+  signIn?: ServerSignInState;
+}
+
+/** Where signing in to one of his servers stands (an MCP server reached at an address that asks for it). */
+export interface ServerSignInState {
+  /** It asked for a sign-in and holds no tokens that work. */
+  needed: boolean;
+  signedIn: boolean;
+  /** Until when its access holds (the harness renews it when a call needs it); null when not signed in. */
+  until: number | null;
+  /** The flow open for it, if one is. */
+  flow: string | null;
+  /** Why its last flow ended without signing in, for a while after; null otherwise. */
+  ended: string | null;
+  /** Every origin its sign-in has been found to call besides the server's own, with where its switch stands. */
+  calls: { origin: string; state: SwitchState }[];
+}
+
+/** What starting a sign-in came to. */
+export type ServerSignInStart =
+  /** Signed in at once: the tokens kept were renewed. */
+  | { signedIn: true }
+  /** It waits for these origins to be switched on (kind `mcp-sign-in`); nothing was sent to them. Start it again once they are on. */
+  | { waits: string[] }
+  /** The address he opens, and the address the answer comes back to. */
+  | { flow: string; url: string; redirect: string };
+
+/**
+ * What the page a browser comes back to on the harness's listener is written from: a code arrived (the
+ * browser's part is done; the harness has yet to finish the sign-in), or none did, with what the
+ * authorization server said of why where it said anything, cleaned of secrets.
+ */
+export type SignInPage = { arrived: true } | { arrived: false; details?: string };
+
+export interface ServerSignInApi {
+  /**
+   * Starts, or goes on with, signing in to a server of his that asks for it, once its own switch is on (refused,
+   * named, while it is not). `redirect`: the host's own https route that hands the answer to `finish`. `listen`:
+   * the harness listens on this machine for the answer; only where the host asks. Without either, the answer is
+   * the address his browser ended at, pasted to `finish`. `listen` takes `page`, the host's HTML for the page
+   * the browser comes back to: one listen without it is refused before anything listens or is sent.
+   */
+  start(server: string, options?: { redirect?: string } | { listen: true; page: (page: SignInPage) => string }): Promise<ServerSignInStart>;
+  /** Finishes a flow with the address his browser ended at, pasted, or with what the host's route received. */
+  finish(flow: string, answer: { url: string } | { code: string; state: string; iss?: string }): Promise<ServerSignInState>;
+  cancel(flow: string): Promise<void>;
+  /** Forgets the server's tokens and its registered client. */
+  out(server: string): Promise<void>;
+  state(server: string): Promise<ServerSignInState>;
 }
 
 /** `Harness.external` (C3): everything a scope's files name that runs a command or calls out. */
 export interface ExternalApi {
   /** Each such thing, its state asked of the host's switches as it is listed, so a new one is listed waiting. */
   list(scope: Scope): Promise<ExternalEntry[]>;
+  /** His servers' sign-ins: the owner's own presses. */
+  signIn(user: string): ServerSignInApi;
 }

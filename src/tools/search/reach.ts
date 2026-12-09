@@ -39,9 +39,14 @@ export interface AgentReach {
  * section, the more particular first, its own entry, else its family's, else `tools."*"`; nothing
  * set, within reach.
  */
-export function toolState(states: ToolStates, tool: { name: string; family: string }): "held" | "reach" | "off" {
+export function toolState(states: ToolStates, tool: { name: string; family: string; formerly?: readonly string[] }): "held" | "reach" | "off" {
+  // Its own entry is under its name, else under a name it bore before that no tool bears now (`HeldTool.formerly`).
+  const entry = (tools: ToolStates["sections"][number]["tools"]): "held" | "reach" | "off" | undefined => {
+    for (const name of [tool.name, ...(tool.formerly ?? [])]) if (Object.hasOwn(tools, name)) return tools[name];
+    return undefined;
+  };
   for (const section of states.sections) {
-    const own = Object.hasOwn(section.tools, tool.name) ? section.tools[tool.name] : undefined;
+    const own = entry(section.tools);
     if (own !== undefined) return own;
     const family = Object.hasOwn(section.families, tool.family) ? section.families[tool.family] : undefined;
     if (family !== undefined) return family === "out" ? "off" : "reach";
@@ -51,7 +56,7 @@ export function toolState(states: ToolStates, tool: { name: string; family: stri
 }
 
 /** Whether a tool not in an agent's list is out of its reach: by its definition's states where it has them, else by the families it keeps out. */
-function unreached(tool: { name: string; family: string }, outOfReach: ReadonlySet<string>, states: ToolStates | undefined): boolean {
+function unreached(tool: { name: string; family: string; formerly?: readonly string[] }, outOfReach: ReadonlySet<string>, states: ToolStates | undefined): boolean {
   return states !== undefined ? toolState(states, tool) === "off" : outOfReach.has(tool.family);
 }
 

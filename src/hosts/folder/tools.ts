@@ -7,6 +7,7 @@
 // The list holds for a session (§6.8): the first listing in a session is kept with the session's
 // records, and every later one, by this host or by a new one over the same folder, gives it back.
 
+import type { Shell } from "@earendil-works/pi-durable/env";
 import { join } from "node:path";
 import type { FilesPort, HostTool, JsonObject, JsonValue, Log, RunScope, SwitchesPort, ToolCtx, ToolResult, ToolsPort, ToolTier } from "../../contract/index";
 import { isRecord } from "../../contract/json";
@@ -33,13 +34,13 @@ interface KeptTool {
   reading?: true;
 }
 
-export function folderTools(site: Site, files: FilesPort, manifestPath: string, handlers: Readonly<Record<string, ToolHandler>>, log: Log, switches: SwitchesPort): ToolsPort {
+export function folderTools(site: Site, files: FilesPort, manifestPath: string, handlers: Readonly<Record<string, ToolHandler>>, log: Log, switches: SwitchesPort, shell: Shell): ToolsPort {
   const keptPath = (scope: RunScope): string => join(site.recordsOf(scope), "sessions", safeId("session", scope.session), "tools.json");
 
   /** A command tool's call: run once switched on; its JSON answer is the result, anything else is said in the error the call fails with. */
   async function commanded(t: KeptTool & { command: string }, args: JsonValue, ctx: ToolCtx): Promise<ToolResult> {
     const limits = await hostLimits(site);
-    const ran = await runCommand({ command: t.command, kind: "command-tool", name: t.name, user: ctx.scope.user, input: args, timeoutMs: limits.commandTimeout * 1000, readMost: limits.answerMax, signal: ctx.signal }, switches);
+    const ran = await runCommand({ command: t.command, kind: "command-tool", name: t.name, user: ctx.scope.user, input: args, timeoutMs: limits.commandTimeout * 1000, readMost: limits.answerMax, signal: ctx.signal }, { switches, shell });
     if (ran.status === "failed") throw new Error(`${t.name}'s command could not be started: ${ran.why}`);
     if (ran.status !== "ran") throw new Error(`${t.name} is not switched on (${ran.status}).`);
     if (ran.timedOut) throw new Error(`${t.name} did not answer within ${limits.commandTimeout} seconds.`);

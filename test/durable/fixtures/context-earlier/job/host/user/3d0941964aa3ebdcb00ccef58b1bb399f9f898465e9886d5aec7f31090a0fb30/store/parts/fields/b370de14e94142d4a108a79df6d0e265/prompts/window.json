@@ -1,0 +1,21 @@
+{
+  "line": {
+    "name": "call:j-1",
+    "tokens": 473,
+    "tool": "file_read",
+    "call": true
+  },
+  "let_go": {
+    "name": "call:j-1",
+    "tokens": 473,
+    "line": 36
+  },
+  "spared": {
+    "following": 36,
+    "cost": 45,
+    "write_weight": 1.25,
+    "spared": 437,
+    "saved": 44,
+    "cached_weight": 0.1
+  }
+}

@@ -13,7 +13,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { openrouterProvider } from "@earendil-works/pi-ai/providers/openrouter";
 import { AgentDoc, type Cursor, UsageDoc, type UsageState } from "@earendil-works/pi-durable";
-import type { CallCache, ConnectionInput, JsonValue, RequestPartKind, StorePort, TraceEvent, TraceRecord, Usage, UsageCost } from "../../src/contract";
+import type { ConnectionInput, JsonValue, StorePort, TraceEvent, TraceRecord, Usage, UsageCost } from "../../src/contract";
 import { Seat } from "../../src/durable/seat";
 import { UsageBook } from "../../src/harness/usage";
 import { addUsage, Budget, emptyUsage, usageSince } from "../../src/loop/budget";
@@ -442,17 +442,15 @@ test("a session file's mark of a turn as the published build wrote it is read on
   expect(later.usage.cost?.unpriced).toBeUndefined();
 });
 
-// By part and by miss (4.87's fourth commit): the provider's own counts laid over the request's parts in the order it reads them.
-type PartSpend = { part: RequestPartKind; name?: string; tokens: number; cacheRead: number; cacheWrite: number; cost?: number };
-type Missed = CallCache & { expected?: number; missed?: number; missCost?: number; differs?: { part: RequestPartKind; name?: string } };
+// By part and by miss: the provider's own counts laid over the request's parts in the order it reads them.
 
-test.failing("each call's request is given by part as its provider counted it: the parts add up to what it was sent, read and wrote, and their costs to what its request cost (fails today: no call says what each part cost; turns plain at 4.87's fourth commit)", async () => {
+test("each call's request is given by part as its provider counted it: the parts add up to what it was sent, read and wrote, and their costs to what its request cost", async () => {
   const s = await helped();
   for (const record of s.trace.of("call_ended") as Of<"call_ended">[]) {
     const { usage } = record.event;
-    const parts = (record.event as Record<string, unknown>)["parts"] as PartSpend[] | undefined;
+    const { parts } = record.event;
     expect(parts?.length).toBeGreaterThan(0);
-    const sum = (pick: (part: PartSpend) => number): number => (parts ?? []).reduce((n, part) => n + pick(part), 0);
+    const sum = (pick: (part: NonNullable<typeof parts>[number]) => number): number => (parts ?? []).reduce((n, part) => n + pick(part), 0);
     expect([sum((part) => part.tokens), sum((part) => part.cacheRead), sum((part) => part.cacheWrite)]).toEqual([usage.input, usage.cacheRead, usage.cacheWrite]);
     expect(sum((part) => part.cost ?? 0)).toBeCloseTo((usage.cost?.input ?? 0) + (usage.cost?.cacheRead ?? 0) + (usage.cost?.cacheWrite ?? 0), 12);
     // The cache is a prefix: the opening is the first part read.
@@ -460,7 +458,7 @@ test.failing("each call's request is given by part as its provider counted it: t
   }
 });
 
-test.failing("a call that read less of its agent's front than the provider held after the last says how much it missed, what that cost, and that nothing it sent had changed (fails today: only a miss in whole is told, with no size and no cost; turns plain at 4.87's fourth commit)", async () => {
+test("a call that read less of its agent's front than the provider held after the last says how much it missed, what that cost, and that nothing it sent had changed", async () => {
   const rate = anthropicProvider().getModels().find((m) => m.id === "claude-sonnet-4-6")!.cost;
   const s = await staged((_who, n) =>
     // The first call writes 5,000 tokens to the cache; the second reads 3,000 of them.
@@ -468,7 +466,7 @@ test.failing("a call that read less of its agent's front than the provider held 
   );
   await connect(s);
   expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
-  const cache = (s.trace.of("call_ended") as Of<"call_ended">[])[1]!.event.cache as Missed | undefined;
+  const cache = (s.trace.of("call_ended") as Of<"call_ended">[])[1]!.event.cache;
   expect(cache?.cold).toBeUndefined();
   expect(cache?.expected).toBe(5_000);
   expect(cache?.missed).toBe(2_000);

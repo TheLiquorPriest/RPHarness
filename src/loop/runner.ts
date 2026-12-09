@@ -32,8 +32,9 @@
 // files. A text the file does not have leaves the answer empty.
 import { runToolCall, type AfterToolCallContext, type AfterToolCallResult, type AgentEvent, type AgentMessage, type AgentOptions, type AgentRequestUpdate, type AgentTool, type AgentToolResult, type AgentTurnContext, type AgentTurnDecision, type BeforeToolCallContext, type BeforeToolCallResult, type StreamFn, type ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { calculateCost } from "@earendil-works/pi-ai/models";
+import { evaluateCacheWarming } from "@earendil-works/pi-ai";
 import { contentText, createAssistantMessageEventStream, createInitialSystemMessage, getCurrentTools, isContextOverflow, toToolDeclaration, type Api, type AssistantMessage, type AssistantMessageEventStream, type Message, type Model, type ModelThinkingLevel, type SimpleStreamOptions, type SystemMessage, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
-import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, LimitName, ReaderSource, RequestPart, RuleAction, SentItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
+import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, LimitName, PartSpend, ReaderSource, RequestPart, RequestPartKind, RuleAction, SentItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
 import { askedWaitOf, failureOf, retried, retriesOf, retryWait, type CallFailure, type FailureFacts } from "../model/failure";
 import type { CacheShape, LayerEvent, LayerOptions, NextModel } from "../model/source";
 import { estimateOf, promptChars, promptTokens, type ProviderCount, requestTokens, tokensOf } from "../model/tokens";
@@ -312,6 +313,8 @@ interface Stint {
   /** The front the call under way sends (its model, and the run's fixed context as it stands), and whether a request of this agent sent it before, a lifetime asked of the cache. */
   callFront: string;
   callFrontSent: boolean;
+  /** The request of the call under way by part, in the order its provider reads it (`layoutOf`): what its provider's counts are laid over at its end. */
+  callLayout: Layout | undefined;
   /** What the call under way asked of its provider's cache, as the model layer told it, and when its request went out, by the host's clock. */
   callCache?: { asked: CacheLifetime; marks: CacheMark[]; lifetime?: number; at: number };
   /**
@@ -443,6 +446,8 @@ export class AgentRunner {
   readonly #fronts = new Set<string>();
   /** Its last request that went out: when, by the host's clock, and how long its provider keeps what it asked to keep, where the model layer knew it. */
   #lastSent: { at: number; lifetime?: number } | undefined;
+  /** What the provider's cache held of this agent's last request whose counts its provider gave, by part (`Held`): what the next call's front is weighed against. */
+  #cacheHeld: Held | undefined;
   /** When its last request ended, by the host's clock. */
   #lastEnded: number | undefined;
   /** What its calls go on: what it was made with, until a refused call moved it to the connection for refusals (`#fallBack`). */
@@ -586,6 +591,7 @@ export class AgentRunner {
       callFrom: 0,
       callFront: "",
       callFrontSent: false,
+      callLayout: undefined,
       calling: false,
       writing: new Map(),
       permissions: new Map(),
@@ -1196,6 +1202,7 @@ export class AgentRunner {
     stint.price = undefined;
     stint.estimated = false;
     stint.callCache = undefined;
+    stint.callLayout = undefined;
     // The front this request sends: its model, and the run's fixed context as it stands (its opening block and its tools never change).
     stint.callFront = `${model.id}\n${this.#fixed}`;
     stint.callFrontSent = this.#fronts.has(stint.callFront);
@@ -1210,6 +1217,7 @@ export class AgentRunner {
       const request = this.#o.keep?.(this.#calls, context.messages, this.#opening, [...this.#tools.keys()]);
       const tools = getCurrentTools(context.messages);
       const declared = JSON.stringify(tools);
+      stint.callLayout = this.#layoutOf(model, context.messages, tools.length > 0 ? declared : "");
       this.#emit(stint, {
         kind: "call_started",
         call: this.#calls,
@@ -1289,6 +1297,28 @@ export class AgentRunner {
     return [...sums.values()].map((sum) => ({ ...sum, tokens: Math.ceil(sum.chars / ratio) }));
   }
 
+  /**
+   * A request by part in the order its provider reads it, each stretch with its characters (`Layout`): its
+   * front (its opening block and its tools as declared: the tools first where the connection's API
+   * lays them first, as Anthropic's does), then each message by part (`#sizes`) in turn.
+   */
+  #layoutOf(model: Model<Api>, messages: readonly Message[], declared: string): Layout {
+    const opening = this.#opening !== undefined && messages[0] === this.#opening ? contentText(this.#opening.content) : "";
+    const front: { part: "opening" | "tools"; text: string }[] = [
+      { part: "opening", text: opening },
+      { part: "tools", text: declared },
+    ];
+    if (TOOLS_FIRST.has(model.api)) front.reverse();
+    const stretches: PartSize[] = front.filter(({ text }) => text.length > 0).map(({ part, text }) => ({ part, chars: text.length }));
+    const own = messages.filter((message) => message !== this.#opening);
+    const starts: number[] = [];
+    for (const message of own) {
+      starts.push(stretches.length);
+      for (const size of this.#sizes(message)) if (size.chars > 0) stretches.push(size);
+    }
+    return { stretches, starts, front: front.map(({ text }) => text), messages: own };
+  }
+
   /** A message's characters by part (`sizesOf`), measured the first time a request carries it and kept for it. */
   #sizes(message: Message): readonly PartSize[] {
     let sizes = this.#sized.get(message);
@@ -1305,27 +1335,52 @@ export class AgentRunner {
    * the cache, and a request of this agent had sent the same front before with a lifetime asked; the
    * cause lapsed where more time passed between the agent's last request going out and this one than
    * the lifetime that request asked (this one's, where the layer did not know that one's), else
-   * changed.
+   * changed. Where its provider counted what the cache held of the agent's last request: that
+   * (`expected`); of it, what this call did not read (`missed`), and what that cost beyond a read of
+   * the same tokens, by pi-ai's own reckoning of a lost cache entry, where the model is priced
+   * (`missCost`); and the first part of this request that differs from the last one before the point
+   * the cache held (`differs`).
    */
-  #cacheOf(stint: Stint, message: AssistantMessage): CallCache | undefined {
+  #cacheOf(stint: Stint, model: Model<Api>, message: AssistantMessage): CallCache | undefined {
     const asked = stint.callCache;
     if (asked === undefined) return undefined;
     const cache: CallCache = { asked: asked.asked, ...(asked.marks.length > 0 ? { marks: asked.marks } : {}) };
     const { usage } = message;
-    const counted = usage.input + usage.output + usage.cacheRead + usage.cacheWrite > 0;
+    // Only its provider's own counts say what the cache did.
+    const counted = !stint.estimated && usage.input + usage.output + usage.cacheRead + usage.cacheWrite > 0;
+    if (stint.unmade || asked.asked === "none" || !counted) return cache;
+    const held = this.#cacheHeld;
+    if (held !== undefined && held.model === model.id && held.tokens > 0) {
+      cache.expected = held.tokens;
+      const missed = held.tokens - usage.cacheRead;
+      if (missed > 0) {
+        cache.missed = missed;
+        if (stint.price !== undefined) {
+          const reckoned = evaluateCacheWarming({ ...model, cost: stint.price }, missed, "idle");
+          if (reckoned.economicsAvailable) cache.missCost = reckoned.missCost;
+        }
+        const differs = departure(held, stint.callLayout);
+        if (differs !== undefined) cache.differs = differs;
+      }
+    }
     const last = this.#lastSent;
-    if (stint.unmade || asked.asked === "none" || !stint.callFrontSent || !counted || usage.cacheRead > 0 || last === undefined) return cache;
+    if (!stint.callFrontSent || usage.cacheRead > 0 || last === undefined) return cache;
     const lifetime = last.lifetime ?? asked.lifetime;
     return { ...cache, cold: true, cause: lifetime !== undefined && asked.at - last.at > lifetime ? "lapsed" : "changed" };
   }
 
-  /** A call ended: unless its request never went out, it is the agent's last request sent, and its front, sent with a lifetime asked of the cache, one the cache may hold. */
-  #wentOut(stint: Stint): void {
+  /**
+   * A call ended: unless its request never went out, it is the agent's last request sent, and its front, sent with a lifetime asked of the cache, one the cache may hold;
+   * and where its provider counted it, what the cache holds of it after it, by part (`heldOf`), or nothing where it asked the cache to keep nothing.
+   */
+  #wentOut(stint: Stint, model: Model<Api>, used: Usage): void {
     if (stint.unmade) return;
     const asked = stint.callCache;
     if (asked !== undefined && asked.asked !== "none") this.#fronts.add(stint.callFront);
     this.#lastSent = { at: asked?.at ?? stint.callStartedAt, ...(asked?.lifetime !== undefined ? { lifetime: asked.lifetime } : {}) };
     this.#lastEnded = this.#clock.now();
+    if (asked?.asked === "none") this.#cacheHeld = undefined;
+    else if (!stint.estimated && stint.callLayout !== undefined && used.input > 0) this.#cacheHeld = heldOf(stint.callLayout, model.id, used);
   }
 
   #onEvent(event: AgentEvent): void {
@@ -1391,8 +1446,10 @@ export class AgentRunner {
         // A stand-in's name holds for the call it carried and for nothing of the next: from here the agent is counted, and its next call sized and checked, at the connection it is on.
         this.#count.connection = this.#on.connection;
         // What it asked of the provider's cache and what came of it, against the request this agent sent before it; then it is the last one sent.
-        const cache = this.#cacheOf(stint, message);
-        this.#wentOut(stint);
+        const cache = this.#cacheOf(stint, model, message);
+        // What each part of its request was, as its provider counted the whole.
+        const parts = !stint.estimated && stint.callLayout !== undefined ? partsSpent(stint.callLayout, used) : undefined;
+        this.#wentOut(stint, model, used);
         // A call the run stopped (a stop, a limit, the time) was sent, and what it spent is on its record as on Pi's: it is traced, and nothing else of the work follows from it.
         if (stint.halt === undefined && stint.cut === undefined) {
           stint.last = message;
@@ -1425,6 +1482,7 @@ export class AgentRunner {
           ms: this.#clock.now() - stint.callStartedAt,
           ...(message.errorMessage !== undefined ? { error: message.errorMessage } : {}),
           ...(cache !== undefined ? { cache } : {}),
+          ...(parts !== undefined ? { parts } : {}),
           // Its provider read the request past the model's window and answered: the answer stands, and the trace says so.
           ...(overflow && message.stopReason === "stop" ? { pastWindow: true as const } : {}),
           ...(cutToFit ? { cutToFit: true as const } : {}),
@@ -2173,6 +2231,117 @@ function ownSizes(message: Message, as: MadePart | undefined): PartSize[] {
     case "user":
       return [{ part: as ?? "brief", chars: contentText(message.content).length }];
   }
+}
+
+/** The APIs whose requests lay the tools declared before the system text, as their providers read them (Anthropic's Messages, and Claude's on Bedrock). */
+const TOOLS_FIRST: ReadonlySet<string> = new Set(["anthropic-messages", "bedrock-converse-stream"]);
+
+/**
+ * A request by part, in the order its provider reads it: each stretch with its characters, the
+ * stretch each of its messages (the opening block aside) begins at, its front's texts in that order
+ * (the opening block and the tools as declared), and its messages, for the next request to be
+ * weighed against.
+ */
+interface Layout {
+  stretches: PartSize[];
+  starts: number[];
+  front: string[];
+  messages: readonly Message[];
+}
+
+/** What the provider's cache held of a request after it (its `cacheRead` and `cacheWrite`), with the request by part and where each stretch ended in its tokens. */
+interface Held {
+  layout: Layout;
+  model: string;
+  tokens: number;
+  ends: number[];
+}
+
+/** The tokens of each stretch of `layout`, the estimate of each scaled so that together they are `total`, whole, the remainders given to the largest parts of a token. */
+function spread(layout: Layout, total: number): number[] {
+  const chars = layout.stretches.reduce((sum, stretch) => sum + stretch.chars, 0);
+  if (chars === 0) return layout.stretches.map(() => 0);
+  const exact = layout.stretches.map((stretch) => (stretch.chars * total) / chars);
+  const whole = exact.map(Math.floor);
+  let left = total - whole.reduce((sum, n) => sum + n, 0);
+  const order = exact.map((value, at) => ({ at, rest: value - Math.floor(value) })).sort((a, b) => b.rest - a.rest);
+  for (const { at } of order) {
+    if (left <= 0) break;
+    whole[at] = (whole[at] ?? 0) + 1;
+    left -= 1;
+  }
+  return whole;
+}
+
+/**
+ * Each part of a request as its provider counted it (`call_ended.parts`): its counts of what was
+ * sent, read and written laid over the parts in the order it reads them, the cache being a prefix
+ * (what it read first, then what it wrote, then what it was sent fresh); each part's share of what
+ * the request cost, where the call was priced or billed. Summed by part and name, in the order each
+ * first comes. None where nothing was counted.
+ */
+function partsSpent(layout: Layout, used: Usage): PartSpend[] | undefined {
+  if (used.input <= 0 || layout.stretches.length === 0) return undefined;
+  const tokens = spread(layout, used.input);
+  const fresh = used.input - used.cacheRead - used.cacheWrite;
+  const cost = used.cost;
+  const sums = new Map<string, PartSpend>();
+  let at = 0;
+  layout.stretches.forEach((stretch, i) => {
+    const own = tokens[i] ?? 0;
+    const read = Math.max(0, Math.min(own, used.cacheRead - at));
+    const written = Math.max(0, Math.min(own - read, used.cacheRead + used.cacheWrite - at - read));
+    at += own;
+    const key = JSON.stringify([stretch.part, stretch.name ?? null]);
+    const sum = sums.get(key) ?? { part: stretch.part, ...(stretch.name !== undefined ? { name: stretch.name } : {}), tokens: 0, cacheRead: 0, cacheWrite: 0, ...(cost !== undefined ? { cost: 0 } : {}) };
+    sum.tokens += own;
+    sum.cacheRead += read;
+    sum.cacheWrite += written;
+    if (cost !== undefined) {
+      const share = (part: number, of: number, spent: number): number => (of > 0 ? (part * spent) / of : 0);
+      sum.cost = (sum.cost ?? 0) + share(read, used.cacheRead, cost.cacheRead) + share(written, used.cacheWrite, cost.cacheWrite) + share(own - read - written, fresh, cost.input);
+    }
+    sums.set(key, sum);
+  });
+  return [...sums.values()];
+}
+
+/** What the provider's cache holds of a request after it, by part. */
+function heldOf(layout: Layout, model: string, used: Usage): Held {
+  const ends: number[] = [];
+  let at = 0;
+  for (const tokens of spread(layout, used.input)) ends.push((at += tokens));
+  return { layout, model, tokens: used.cacheRead + used.cacheWrite, ends };
+}
+
+/** Whether a request carries the same message in this place: the same one, or one written the same. */
+function sameMessage(a: Message | undefined, b: Message | undefined): boolean {
+  return a === b || (a !== undefined && b !== undefined && JSON.stringify(a) === JSON.stringify(b));
+}
+
+/** The first part of `now` that differs from the request `held` was of, before the point the cache held of it; none where none does. */
+function departure(held: Held, now: Layout | undefined): { part: RequestPartKind; name?: string } | undefined {
+  if (now === undefined) return undefined;
+  const { layout } = held;
+  // The stretch of the held request where `now` first departs from it.
+  let stretch: number | undefined;
+  let front = 0;
+  for (const [at, text] of layout.front.entries()) {
+    if (text !== now.front[at]) {
+      stretch = front;
+      break;
+    }
+    if (text.length > 0) front += 1;
+  }
+  if (stretch === undefined) {
+    const at = layout.messages.findIndex((message, i) => !sameMessage(message, now.messages[i]));
+    if (at >= 0) stretch = layout.starts[at];
+  }
+  if (stretch === undefined || stretch >= layout.stretches.length) return undefined;
+  const begins = stretch === 0 ? 0 : (held.ends[stretch - 1] ?? 0);
+  if (begins >= held.tokens) return undefined;
+  const part = layout.stretches[stretch]!;
+  return { part: part.part, ...(part.name !== undefined ? { name: part.name } : {}) };
 }
 
 /** The call's settings in pi-ai's terms: temperature by name, the other sampling parameters as given, the longest answer as `maxTokens`. */

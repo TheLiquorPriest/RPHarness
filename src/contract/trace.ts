@@ -180,6 +180,26 @@ export interface RequestPart {
   tokens: number;
 }
 
+/**
+ * One part of a model call's request as its provider counted it (`call_ended.parts`), keyed as
+ * `call_started.parts` keys it: the provider's own counts of what the request sent, read from its
+ * cache and wrote to it, laid over the request's parts in the order the provider reads them (its
+ * cache a prefix: what it read first, then what it wrote, then what was sent fresh). Each part's size
+ * is RPH's own estimate scaled so that the parts add up to the provider's count, and never a count of
+ * the provider's for a part. `tokens`: all it sent of the part; `cacheRead`, `cacheWrite`: of them,
+ * those read from the cache and written to it; `cost`: the part's share of what the request cost (its
+ * reads, writes and fresh tokens each at what the call's own cost of them was, reckoned or billed),
+ * where the call was priced or billed, so the parts' costs add up to the request's.
+ */
+export interface PartSpend {
+  part: RequestPartKind;
+  name?: string;
+  tokens: number;
+  cacheRead: number;
+  cacheWrite: number;
+  cost?: number;
+}
+
 /** The lifetime a request asked its provider to keep it in the cache for: none, the short one, the long one. */
 export type CacheLifetime = "none" | "short" | "long";
 
@@ -200,13 +220,23 @@ export interface CacheMark {
  * cache though this agent had sent this front before (its opening block, its tools and the run's
  * fixed context, to the same model, a lifetime asked); `cause`, why: more time passed since its last
  * request went out than the lifetime that request asked (`lapsed`), or not, so something the
- * provider keys its cache on changed (`changed`).
+ * provider keys its cache on changed (`changed`). Where its provider counted what its cache held of
+ * this agent's last request (that request's `cacheRead` and `cacheWrite`): that (`expected`); of it,
+ * what this call did not read, a miss in whole (`cold`) or in part (`missed`); what that miss cost
+ * beyond a read of the same tokens, by pi-ai's reckoning of a lost cache entry, absent where the model
+ * has no price (an unpriced miss, never a free one) (`missCost`); and the first part of this request
+ * that differs from the last one before the point the cache held (`differs`; absent with a miss:
+ * nothing RPH sent there changed, and with `cause: "changed"` the provider let it go).
  */
 export interface CallCache {
   asked: CacheLifetime;
   marks?: CacheMark[];
   cold?: true;
   cause?: "lapsed" | "changed";
+  expected?: number;
+  missed?: number;
+  missCost?: number;
+  differs?: { part: RequestPartKind; name?: string };
 }
 
 /** One thing of an agent's window a change touched: its id in the window's ledger, and its size in tokens. */
@@ -304,9 +334,11 @@ export type TraceEvent =
    * window): the answer stands, and nothing is sent again. `cutToFit`: its provider cut the request
    * to fit the model's window and stopped at its length with nothing written (the same judge): no
    * part of the work, never given back as an answer; the request is sent again smaller while its
-   * tries last.
+   * tries last. `parts`: the request by part as its provider counted it (`PartSpend`), where it
+   * counted the request. A call the run stopped (a stop, a limit, the time) ends `aborted`, with what
+   * it spent.
    */
-  | { kind: "call_ended"; call: number; model: string; text: string; thinking?: string; toolCalls: ToolCallView[]; stop: string; usage: Usage; ms: number; error?: string; cache?: CallCache; pastWindow?: true; cutToFit?: true }
+  | { kind: "call_ended"; call: number; model: string; text: string; thinking?: string; toolCalls: ToolCallView[]; stop: string; usage: Usage; ms: number; error?: string; cache?: CallCache; parts?: PartSpend[]; pastWindow?: true; cutToFit?: true }
   /**
    * A model call failed (§13.2), told just after its end: what broke it (`failure`), the provider's
    * or the layer's words, where in the call it broke (`at`), and the HTTP status where there was one.

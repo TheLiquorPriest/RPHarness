@@ -122,6 +122,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   const durablePort = env.durable;
   seats.roots = async (user, chat) => [...new Set([...(await earlierRoots(env.store, user, chat)), ...(durablePort !== undefined ? await durablePort.earlierSessions({ user, chat }) : [])])].sort();
   seats.now = () => env.clock.now();
+  seats.named = (user, chat) => earlierRoots(env.store, user, chat);
   // What a forget took is taken out of the host's keeping too: its store's records of it, and what the host was told of it.
   const keeping = { env, listing };
   seats.outside = (user, chat, taken) => takeOutside(keeping, user, chat, { sessions: new Set(taken.sessions), jobs: new Set(taken.jobs) });

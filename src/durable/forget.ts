@@ -324,6 +324,12 @@ export async function forgetSession(seat: Seat, options: ForgetOptions): Promise
   const { session } = options;
   const taken = options.taken.sessions;
   const paths = [...options.earlier.values()];
+  // Another earlier database of a root it takes, left as it lies as a duplicate, holds its records too: named with the rest.
+  for (const one of await seat.keysOf(CARRIED.definition.kind)) {
+    const record = await seat.harness.snapshot(CARRIED, one, seat.own);
+    const path = record?.["path"];
+    if (typeof record?.["duplicate"] === "string" && taken.has(record["duplicate"]) && typeof path === "string" && !paths.includes(path) && statSync(path, { throwIfNoEntry: false })?.isFile() === true) paths.push(path);
+  }
   const extra = options.uncarried !== undefined ? { uncarried: options.uncarried } : {};
   // A forget a kill cut or whose fold could not be made is finished first.
   if (!options.plan) await finishForgets(seat, options);

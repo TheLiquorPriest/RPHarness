@@ -169,6 +169,8 @@ export class Seats {
    * carried.
    */
   roots: ((user: string, chat: string) => Promise<string[]>) | undefined;
+  /** The chat's roots the host's store names, each whose lines a build kept: a database in another's place that holds one of theirs is a duplicate (`carry.ts`). None: the store names none. */
+  named: ((user: string, chat: string) => Promise<string[]>) | undefined;
   /**
    * Takes out of the host's keeping what the harness kept for sessions and jobs a forget of the
    * chat took (`ForgetHooks.outside`), run with the forget's last step and again wherever a forget
@@ -209,6 +211,7 @@ export class Seats {
     this.latest = settings;
     this.#open = open;
     this.roots = undefined;
+    this.named = undefined;
     this.outside = undefined;
     this.ancestors = undefined;
     this.carrying = undefined;
@@ -439,7 +442,7 @@ export class Seats {
       return out;
     }
     for (const [session, record] of records) {
-      const state = record.forgotten !== undefined ? { forgotten: record.forgotten } : record.carried !== undefined ? { carried: record.at, ...(record.inPart !== undefined ? { inPart: record.inPart } : {}) } : record.uncarried !== undefined ? { uncarried: record.uncarried } : undefined;
+      const state = record.forgotten !== undefined ? { forgotten: record.forgotten } : record.carried !== undefined ? { carried: record.at, ...(record.inPart !== undefined ? { inPart: record.inPart } : {}) } : record.duplicate !== undefined ? { duplicate: { of: record.duplicate } } : record.uncarried !== undefined ? { uncarried: record.uncarried } : undefined;
       if (state === undefined) continue;
       out.push({ session, sessions: Object.keys(record.carried?.sessions ?? {}), keys: record.carried?.keys ?? [], path: record.path, bytes: record.bytes, state });
     }
@@ -696,7 +699,7 @@ export class Seats {
           const causeOf = (error: unknown): string => opening.storageCause ?? errorWords(error);
           const all = await roots(owner.user, chat);
           try {
-            opening.uncarried = await carryEarlier(seat, { port, user: owner.user, chat, roots: all, folder: dirname(file), log: this.#log, now: this.now, progressMs: settings.progressMs, persistWithinMs: settings.persistWithinMs, commitBytes: settings.carryCommitBytes ?? 1048576, progress, tried: this.#tried, causeOf });
+            opening.uncarried = await carryEarlier(seat, { port, user: owner.user, chat, roots: all, named: (await this.named?.(owner.user, chat)) ?? [], folder: dirname(file), log: this.#log, now: this.now, progressMs: settings.progressMs, persistWithinMs: settings.persistWithinMs, commitBytes: settings.carryCommitBytes ?? 1048576, progress, tried: this.#tried, causeOf });
           } catch (error) {
             // The carry itself broke: each earlier root not carried is told as uncarried, with the cause whole.
             const cause = causeOf(error);

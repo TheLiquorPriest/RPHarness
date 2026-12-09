@@ -58,7 +58,7 @@ import { JOBS, jobTask } from "./jobs";
 import { schemaVersion } from "./schema";
 import { KEYS, Seat } from "./seat";
 import { copyEarlier, BunSqliteDatabase } from "./sqlite";
-import { INDEX, ITEM, STRETCH, TEXT, WINDOW } from "./standing";
+import { INDEX, ITEM, STRETCH, TEXT, WINDOW, standingSession } from "./standing";
 import { PICTURES, TURNS, turnKey } from "./turns";
 import { cutPlaces, INPUT, messageOf, natural, placedOf, QUEUED, VIEW, type Item } from "./view";
 
@@ -89,6 +89,8 @@ export interface CarriedRecord {
   inPart?: SeatUnkept;
   /** The session was forgotten (when, in milliseconds since 1970): its earlier database is never carried again. */
   forgotten?: number;
+  /** Another database of the root named here (a copy of its folder left beside it), which is carried in its place: this one is left as it lies, never carried. */
+  duplicate?: string;
 }
 
 /** An earlier build's database of a root session not carried yet, read by a host that opens databases to read alone, which carries nothing (`seat_carry_pending`). */
@@ -124,6 +126,8 @@ export interface CarryOptions {
   commitBytes: number;
   /** Told at each root carried, from the carry's start to its end. */
   progress?: (progress: CarryProgress) => void;
+  /** The roots the host's store names, each whose lines a build kept: a database in another's place that holds one of theirs is a duplicate. */
+  named: readonly string[];
   /** The earlier files this process has tried and could not carry: one is tried again here only where it changed since. */
   tried: Set<string>;
   /** The cause of a failure, whole: where the chat's own storage failed, what it failed on. */
@@ -172,11 +176,18 @@ export async function carryEarlier(seat: Seat, options: CarryOptions): Promise<U
     // A session forgotten is never carried back.
     if (known?.forgotten !== undefined) continue;
     if (known?.carried !== undefined && sameMark(known, mark)) continue;
+    if (known?.duplicate !== undefined && sameMark(known, mark)) continue;
     if (known?.uncarried !== undefined && sameMark(known, mark) && options.tried.has(path)) continue;
     roots.push({ root, path, mark, known });
   }
+  // Two earlier databases of one root (a copy of a session's folder left beside it): the one in the place the store names for the root is carried, and where the store names neither, the one last written; the other is left as it lies and recorded a duplicate, never carried.
+  const duplicates = await duplicatesOf(seat, options, roots);
+  for (const [root, of] of duplicates) {
+    const one = roots.find((candidate) => candidate.root === root);
+    if (one !== undefined) await write(seat, root, { path: one.path, ...one.mark, at: options.now(), duplicate: of });
+  }
   let done = 0;
-  for (const { root, path, mark, known } of roots) {
+  for (const { root, path, mark, known } of roots.filter((candidate) => !duplicates.has(candidate.root))) {
     options.progress?.({ root, of: roots.length, done, bytes: mark.bytes });
     options.tried.add(path);
     try {
@@ -199,6 +210,54 @@ export async function carryEarlier(seat: Seat, options: CarryOptions): Promise<U
   }
   const last = roots.at(-1);
   if (last !== undefined) options.progress?.({ root: last.root, of: roots.length, done, bytes: last.mark.bytes });
+  return out;
+}
+
+/** The root an earlier database holds the records of, by what it holds: the scene session whose lines it keeps, or the standing session whose work it keeps; none where it says neither. */
+function rootNamedBy(keys: Map<string, string[]>): string | undefined {
+  const conversations = keys.get(KEYS.definition.kind) ?? [];
+  const lines = conversations.find((key) => key.startsWith("session:"));
+  if (lines !== undefined) return lines.slice("session:".length);
+  const standing = conversations.find((key) => key.startsWith("standing:"));
+  return standing !== undefined ? standingSession(standing.slice("standing:".length)) : undefined;
+}
+
+/** The time a database was last written: its file's, or its log's where that is later. */
+function writtenAt(mark: Mark): number {
+  return Math.max(mark.mtime, mark.wal?.mtime ?? 0);
+}
+
+/**
+ * Of the roots to look at, those whose database is another of a root that has one in its own place,
+ * by the root each is the duplicate of. Only a root the host's store does not name is looked into,
+ * from a copy of its database, never the database itself: the store names every root whose lines a
+ * build kept. Of two the store names neither of, the one written last is kept.
+ */
+async function duplicatesOf(seat: Seat, options: CarryOptions, roots: readonly { root: string; path: string; mark: Mark; known: CarriedRecord | undefined }[]): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  const named = new Set(options.named);
+  for (const { root, path, mark } of roots) {
+    if (named.has(root)) continue;
+    const copy = join(options.folder, `rph.carry-${root.replace(/[^A-Za-z0-9_-]/g, "-")}.sqlite`);
+    removeCopy(copy);
+    let of: string | undefined;
+    try {
+      copyEarlier(path, copy);
+      of = rootNamedBy(documentKeys(copy));
+    } catch {
+      // One that cannot be read is told as the carry tells it.
+      continue;
+    } finally {
+      removeCopy(copy);
+    }
+    if (of === undefined || of === root) continue;
+    const other = await options.port.earlier({ user: options.user, chat: options.chat, session: of });
+    if (other === path || statSync(other, { throwIfNoEntry: false })?.isFile() !== true) continue;
+    const otherKnown = recordOf(await seat.harness.snapshot(CARRIED, of, seat.own));
+    // The store's root stays, and so does one carried already; else the one written last.
+    if (named.has(of) || otherKnown?.carried !== undefined || writtenAt(markOf(other)) >= writtenAt(mark)) out.set(root, of);
+    else out.set(of, root);
+  }
   return out;
 }
 

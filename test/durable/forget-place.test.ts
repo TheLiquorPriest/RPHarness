@@ -9,6 +9,8 @@
 // B: s1 forked at t1 (s3) and at t2 (s4), each fork played on, then s1 forgotten.
 // C: a standing session (st-gm) woken by s1's turn, thinking, writing into s1's window, a payload
 //    in its inbox; st-gm forgotten, s1 kept.
+// Shapes D to I each try one more place: a window, a helper's answers, a picture, a turn another
+// session's lines name.
 // Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
@@ -295,4 +297,31 @@ test("H: s1 forgotten, whose saved read holds a picture and whose talk holds a m
   const kept = ["prompt-t1", "reply-t1", "talkmsg", "talkanswer"].map((kind) => mark("two", kind));
   await forgottenWhole(s, scope("s1", "t1"), ["prompt-t1", "args", "result", "talkmsg", "talkanswer", "talkrefused", "reply-t1"].map((kind) => mark("one", kind)), kept);
   expect(pictures()).toEqual([]);
+}, 120_000);
+
+test("I: s1 forgotten, whose turn woke a standing session that started a job there: the turn's own records go with s1, the standing session's and its job's stay, and nothing of s1 is left anywhere", async () => {
+  const route = (asked: RecordedRequest) => {
+    const system = JSON.stringify(asked.messages[0]);
+    const all = JSON.stringify(asked.messages);
+    if (system.includes("Fixture keeper")) return { pieces: [{ text: mark("gm", "jobanswer") }] };
+    if (system.includes("Fixture GM")) return all.includes("id-") || all.includes("job") && all.includes(mark("gm", "jobbrief")) ? { pieces: [{ text: mark("gm", "answer") }] } : { pieces: [{ call: "job_start", args: { agent: "keeper", brief: mark("gm", "jobbrief") } }] };
+    if (!all.includes(mark("gm", "answer"))) return { pieces: [{ call: "say", args: { to: "@gm", text: mark("one", "say"), wait: true } }] };
+    return { pieces: [{ text: `<reply>${mark("one", "reply-t1")}</reply>` }] };
+  };
+  const s = (open = await stage({
+    durable: true,
+    answers: Array.from({ length: 20 }, () => route),
+    files: {
+      ".agents/chief.md": def("chief", "say"),
+      ".agents/gm.md": "---\nname: gm\ndescription: Fixture GM.\nmodel: default\nstanding: true\ntools: [job_start]\n---\nFixture GM: rule on what you are asked.\n",
+      // Given no prompt: what the job keeps of its own holds nothing of s1's.
+      ".agents/keeper.md": "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: []\n---\nFixture keeper: you do the work you are given.\n",
+    },
+  }));
+  expect((await s.turn(request("t1", { lead: "chief", scope: scope("s1", "t1"), prompt: [{ role: "user", content: mark("one", "prompt-t1") }] }))).outcome.status).toBe("released");
+  await jobsDone(s, 1);
+  // A line of the standing session's names s1's turn.
+  const events = walk(s.dir).filter((path) => path.endsWith("events.jsonl")).flatMap((path) => readFileSync(path, "utf8").split("\n").filter((line) => line !== "").map((line) => JSON.parse(line) as { scope?: { session?: string; turn?: string } }));
+  expect(events.some((line) => line.scope?.session !== "s1" && line.scope?.turn === "t1")).toBe(true);
+  await forgottenWhole(s, scope("s1", "t1"), [mark("one", "prompt-t1"), mark("one", "reply-t1")], [mark("gm", "jobbrief"), mark("gm", "jobanswer")]);
 }, 120_000);

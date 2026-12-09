@@ -11,8 +11,10 @@
 // its own records (`sessions/<session>/`, its list of tools). `events.jsonl` and `trace.jsonl` are
 // logs that only grow: each is written again whole without those lines, in the same order as the
 // lines appended to it, so no line is lost between, and moved over the old one. The job records are
-// the store's, which the forget takes out through it. Its own records of their turns go too, and the
-// folders and files of the tree the forget names, exactly those.
+// the store's, which the forget takes out through it. Its own records of the turns they played go too
+// (the prompt it was given for each, and where the turn found it), whoever else's lines name the turn,
+// with the lines of their agents' writes there; and the folders and files of the tree the forget
+// names, exactly those.
 
 import { randomUUID } from "node:crypto";
 import { readFile, rm } from "node:fs/promises";
@@ -31,6 +33,11 @@ import { locate } from "./view";
 export function eventsPath(site: Site, scope: RunScope): string {
   return join(site.recordsOf(scope), "events.jsonl");
 }
+
+/** The kinds of line only a turn tells, of its own session: the session that played the turn. */
+const TURN_OWN = new Set(["intent", "released", "ended"]);
+/** A turn's own records, which are its session's: the prompt the host was given for it, and where the turn found it in that prompt. */
+const TURN_OWN_FILES = ["prompt.json", "located.json"];
 
 /** Whether a line of the host's events or trace is of the forgotten sessions or jobs: by the session its scope names, or by the job it tells of. */
 function ofForgotten(value: unknown, sessions: ReadonlySet<string>, jobs: ReadonlySet<string>): boolean {
@@ -95,13 +102,34 @@ export function folderEvents(site: Site, clock: Clock, fileSerial: Serial, appen
       const runs = new Set(traced.flatMap((value) => (typeof value === "object" && value !== null && typeof (value as { run?: unknown }).run === "string" ? [(value as { run: string }).run] : [])));
       for (const run of runs) await rm(deltasPath(site, at, run), { force: true });
       for (const session of sessions) await rm(join(records, "sessions", safeId("session", session)), { recursive: true, force: true });
-      // Its own records of their turns (the prompt it was given for each, where it found it): a turn id another session also played, whose lines stay, keeps its record, which is that session's.
-      const turnOf = (value: unknown): string[] => {
+      // Its own records of their turns. A turn no line that stays names goes whole. A turn a taken session played (its `intent`, `released` or `ended` is a taken session's, and none that stays has one) has its own records go, whoever else's lines name it: the prompt it was given and where it found it. Of the journal of the agents' writes in a turn, what an agent of a session that stays wrote stays, known by that session's lines naming the turn; a taken session's agent's go.
+      const turnOf = (value: unknown): string | undefined => {
         const turn = typeof value === "object" && value !== null ? (value as { scope?: { turn?: unknown } }).scope?.turn : undefined;
-        return typeof turn === "string" ? [turn] : [];
+        return typeof turn === "string" ? turn : undefined;
       };
-      const stays = new Set((await readLines(eventsPath(site, at))).flatMap(turnOf));
-      for (const turn of new Set(told.flatMap(turnOf))) if (!stays.has(turn)) await rm(site.turnRecords(scope.chat, turn), { recursive: true, force: true });
+      const played = (value: unknown): boolean => TURN_OWN.has(String((value as { kind?: unknown }).kind));
+      const agentOf = (value: unknown): string | undefined => {
+        const id = typeof value === "object" && value !== null ? (value as { agent?: { id?: unknown } }).agent?.id : undefined;
+        return typeof id === "string" ? id : undefined;
+      };
+      const remaining = await readLines(eventsPath(site, at));
+      for (const turn of new Set(told.flatMap((value) => turnOf(value) ?? []))) {
+        const folder = site.turnRecords(scope.chat, turn);
+        const staying = remaining.filter((value) => turnOf(value) === turn);
+        if (staying.length === 0) {
+          await rm(folder, { recursive: true, force: true });
+          continue;
+        }
+        const takenLines = told.filter((value) => turnOf(value) === turn);
+        const own = takenLines.some(played) && !staying.some(played);
+        if (own) for (const name of TURN_OWN_FILES) await rm(join(folder, name), { force: true });
+        const kept = new Set(staying.flatMap((value) => agentOf(value) ?? []));
+        const takenAgents = new Set(takenLines.flatMap((value) => agentOf(value) ?? []));
+        await appender.rewrite(journalPath(site, scope.chat, turn), (value) => {
+          const id = agentOf(value);
+          return id !== undefined && kept.has(id) ? true : own ? false : id === undefined || !takenAgents.has(id);
+        });
+      }
       // The tree: exactly the folders and files the forget named, each inside the chat's folder.
       const base = await site.chatFolder(at);
       const inside = (path: string): string | undefined => {

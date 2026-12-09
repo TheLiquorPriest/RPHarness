@@ -227,6 +227,7 @@ test("what a definition's opening names is handed once, in its opening block, to
   const drawn = "Fixture drawn layer: three rooms and a stair.";
   const def = (name: string, header: string) => `---\nname: ${name}\ndescription: Fixture ${name}.\nmodel: default\n${header}opening: [map:drawn]\n---\nFixture ${name}: do as you are asked.\n`;
   const s = (open = await stage({
+    durable: true,
     files: { ...TREE, ".agents/chief.md": def("chief", "tools: [delegate, say]\ngiven: [prompt:*]\n"), ".agents/scout.md": def("scout", "tools: []\n"), ".agents/warden.md": def("warden", "standing: true\ntools: []\n") },
     events: (inner) => ({
       ...inner,

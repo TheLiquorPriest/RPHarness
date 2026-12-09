@@ -56,7 +56,7 @@ test("a job that woke a standing piece: its usage carries its own agents' cost, 
       return scoutCalls === 1 ? anthropicTurn({ tool: { id: "toolu_s1", name: "say", input: { to: "@keeper", text: "Fixture words: trim the lamp." } }, usage: { input: 1_000, output: 100 } }) : anthropicTurn({ text: "Fixture scout: word is sent.", usage: { input: 1_200, output: 50 } });
     }),
     PRICED,
-    { files: { ".agents/scout.md": SCOUT, ".agents/keeper.md": KEEPER } },
+    { durable: true, files: { ".agents/scout.md": SCOUT, ".agents/keeper.md": KEEPER } },
   );
   const started = await s.harness.jobs!.start(request("t1").scope, { agent: "scout", brief: "Fixture brief: send word to the keeper." });
   if ("refused" in started) throw new Error(started.refused);

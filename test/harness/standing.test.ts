@@ -32,6 +32,7 @@ const MAKE = { make: { name: "table", life: "scene", members: [{ who: "@gm", as:
 
 test("a lead says to a standing session and waits; the session's stretch writes into a shared window a third agent reads; after a restart the session, its inbox and the window are found", async () => {
   const s = (open = await stage({
+    durable: true,
     files: FILES,
     answers: [
       { pieces: [{ call: "window", args: MAKE, id: "w-1" }] },
@@ -89,6 +90,7 @@ test("a lead says to a standing session and waits; the session's stretch writes 
 
 test("a stretch runs its definition's run-start and run-end rules, as every run of an agent does", async () => {
   const s = (open = await stage({
+    durable: true,
     files: { ...FILES, ".rules/tide-start.md": TIDE_START, ".rules/tide-end.md": TIDE_END },
     answers: [
       { pieces: [{ call: "say", args: { to: "@gm", text: "Fixture words: rule on the causeway.", wait: true }, id: "s-1" }] },
@@ -114,7 +116,7 @@ test("a stretch runs its definition's run-start and run-end rules, as every run 
 });
 
 test("a job whose agent's definition stands is that session's stretch, caused by the job and counted to it, and its report is the stretch's last words", async () => {
-  const s = (open = await stage({ files: FILES, answers: [{ pieces: [{ text: "Three boats came in." }] }] }));
+  const s = (open = await stage({ durable: true, files: FILES, answers: [{ pieces: [{ text: "Three boats came in." }] }] }));
 
   const started = await s.harness.jobs.start(request("t1").scope, { agent: "gm", brief: "Fixture brief: count the boats." });
   if ("refused" in started) throw new Error(`The job was refused: ${started.refused}`);
@@ -135,6 +137,7 @@ test("what a stretch that plays a character by the host's id starts, a piece of 
   const CHARACTER = "---\nname: character\ndescription: Fixture character.\nmodel: default\nstanding: true\ntools: [task, lore_read]\n---\nFixture character: you are {{plays}}.\n";
   const READER = "---\nname: reader\ndescription: Fixture reader.\nmodel: default\ntools: []\n---\nFixture reader: you read for {{plays}}.\n";
   const s = (open = await stage({
+    durable: true,
     files: { ".agents/chief.md": LEAD, ".agents/character.md": CHARACTER, ".agents/reader.md": READER },
     names: {
       agent: () => ({}),
@@ -191,6 +194,7 @@ test("what a stretch is handed is part of its session's work: the next stretch h
     { pieces: [{ text: `<reply>Fixture reply ${n}.</reply>` }] },
   ];
   const s = (open = await stage({
+    durable: true,
     files: { ".agents/chief.md": LEAD, ".agents/warden.md": WARDEN, [`${PLACE}notes.md`]: `${NOTES}\n`, [`${PLACE}scene.md`]: `${SCENE_ONE}\n` },
     answers: ["1", "2", "3", "1b", "4", "5"].flatMap(turnOf),
   }));
@@ -259,6 +263,7 @@ function times(request: { messages: readonly Parameters<typeof textOf>[0][] }, w
 async function heldAtModel(answers: Parameters<typeof stage>[0]["answers"]) {
   const hold = { on: false, asked: gate(), release: gate() };
   const s = (open = await stage({
+    durable: true,
     files: FILES,
     modelAsked: async () => {
       if (!hold.on || hold.asked.isOpen) return;
@@ -339,6 +344,7 @@ test("what a stretch was handed is laid again, though its text is unchanged, onc
   const LEAD = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [say]\n---\nFixture chief: you run the turn.\n";
   const WARDEN = '---\nname: warden\ndescription: Fixture warden.\nmodel: default\nstanding: true\ntools: [window]\ngiven: ["file:persistent-workspace/notes.md"]\n---\nFixture warden: keep the door.\n';
   const s = (open = await stage({
+    durable: true,
     files: { ".agents/chief.md": LEAD, ".agents/warden.md": WARDEN, [`${PLACE}notes.md`]: `${NOTES}\n` },
     answers: [
       { pieces: [{ call: "say", args: { to: "@warden", text: "Fixture words 1.", wait: true }, id: "s-1" }] },
@@ -372,6 +378,7 @@ test("a stretch that plays a character by the host's id, refused a piece that pl
   const LEAD = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [say]\n---\nFixture chief: you run the turn.\n";
   const CHARACTER = "---\nname: character\ndescription: Fixture character.\nmodel: default\nstanding: true\ntools: [task]\n---\nFixture character: you are {{plays}}.\n";
   const s = (open = await stage({
+    durable: true,
     files: { ".agents/chief.md": LEAD, ".agents/character.md": CHARACTER },
     names: { agent: () => ({}), played: async (_scope, plays) => (plays === name || plays === id ? { id, name } : undefined) },
     answers: [
@@ -410,6 +417,7 @@ test("a stretch whose request hook throws on its seat ends failed with the cause
       },
     });
   const s = (open = await stage({
+    durable: true,
     files: { ...FILES, ".agents/gm.md": GM_TIDES },
     tools: {
       tide_table: {
@@ -480,6 +488,7 @@ const NO_MODEL = "gm was not started: there is no model for it to run on.";
 async function failingModel(fails: number, answers: Parameters<typeof stage>[0]["answers"]) {
   const failed = { n: 0, armed: false, skip: 0 };
   const s = (open = await stage({
+    durable: true,
     files: FILES,
     modelAsked: () => {
       if (!failed.armed || failed.n >= fails) return;
@@ -533,6 +542,7 @@ test("a stretch the owner stopped that then fails before its input was laid is n
   const gm = { asks: 0, asked: gate(), release: gate() };
   let armed = false;
   const s = (open = await stage({
+    durable: true,
     files: FILES,
     // The lead's model is found; the GM's is held while it is being made, then not found.
     modelAsked: async (count) => {

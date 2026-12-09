@@ -276,6 +276,14 @@ describe("a call that failed before any piece of its answer came", () => {
     expect([made.sent.length, made.clock.pending]).toEqual([1, 0]);
   });
 
+  test("a 5xx or a 429 whose words Pi calls an overflow is a request too long for its model: never made again here", async () => {
+    for (const status of [500, 429]) {
+      await anthropicFailure(() => failed(status, { type: "error", error: { type: "api_error", message: "prompt is too long: 210000 tokens > 200000 maximum" } }));
+      expect([status, r?.sent.length]).toEqual([status, 1]);
+      await r?.done();
+    }
+  });
+
   test("a provider's asked wait (Retry-After) is waited for, up to the longest wait, where the settings keep to it; a run that makes its calls again itself has the call made once, and is told what broke it", async () => {
     const asked = (): Response => new Response(JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "Rate limited" } }), { status: 429, headers: { "content-type": "application/json", "retry-after": "7" } });
     const at: number[] = [];

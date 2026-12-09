@@ -1,13 +1,14 @@
 // The ratio an agent is counted at (release 3.2.2's means, section 2.2): one for each agent, the one
 // its runner counts its calls at now. A call made on a connection that stood in for one gone is heard
-// under the name of the one that carried it, and the agent is counted there; after its work went on
-// the connection for refusals, its calls are heard, and it is counted, there. Every text is invented.
+// under the name of the one that carried it, and the agent is counted there, for that call alone: the
+// next starts from its own connection. After its work went on the connection for refusals, its calls
+// are heard, and it is counted, there. Every text is invented.
 import { expect, test } from "bun:test";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { LayerOptions } from "../../src/model/source";
 import type { ConnectionRatios } from "../../src/model/ratio";
 import { promptChars } from "../../src/model/tokens";
-import { FakeClock, type Reply, rigAgent, scriptedModel, terms, user } from "./support";
+import { FakeClock, type Reply, rigAgent, said, scriptedModel, terms, tool, user } from "./support";
 
 const author = { id: "author", definition: "author" };
 
@@ -52,4 +53,20 @@ test("after its work went on the connection for refusals, its calls are heard th
   expect(outcome.status).toBe("done");
   expect(heard.calls.map((one) => one.connection)).toEqual(["connection-b"]);
   expect(trace.ratioOf(author.id)).toBe(heard.of("connection-b")!);
+});
+
+test("a stand-in's name holds for the call it carried: a later call the agent's own connection carries is heard under its own name", async () => {
+  const heard = new Heard();
+  const lookup = tool("lookup", async () => said("The hall is north."));
+  const scripted = scriptedModel([(req) => ({ ...halved("")(req), pieces: [{ call: "lookup", args: { note: "hall" } }] }), halved("Fixture: north.")], { id: "model-a" });
+  let calls = 0;
+  const standInOnce: StreamFn = (model, context, options) => {
+    if ((calls += 1) === 1) (options as LayerOptions | undefined)?.heard?.({ kind: "connection_stand_in", named: "connection-a", used: "connection-s" });
+    return scripted.streamFn(model, context, options);
+  };
+  const { runner, trace, clock } = rigAgent(author, [], { model: scripted.model, streamFn: standInOnce, tools: [lookup], terms: { ...terms, ratios: heard } });
+  const outcome = await clock.settle(runner.start({ messages: [user("Where is the hall?")] }).done);
+  expect(outcome.status).toBe("done");
+  expect(heard.calls.map((one) => one.connection)).toEqual(["connection-s", "connection-a"]);
+  expect(trace.ratioOf(author.id)).toBe(heard.of("connection-a")!);
 });

@@ -28,6 +28,12 @@ export interface SessionHeader {
   agent?: string;
   /** For a standing session (`kind: "standing"`): its key (`character:c-12`). */
   key?: string;
+  /**
+   * The characters to a token what its agent was handed at its start was laid at, where that laying
+   * held a size (an item at hand, one past the door): laid again as the session goes on, an unchanged
+   * thing is the same bytes, and its provider's cache holds. Absent where it held none.
+   */
+  laidAt?: number;
 }
 
 interface EntryBase {
@@ -122,6 +128,19 @@ export interface ResultEntry extends EntryBase {
   error?: true;
   /** The path, as agents see the files, of the file that holds the whole answer. */
   file?: string;
+  /** The answer was cut to fit and its whole kept nowhere (`ToolResult.notKept`): the text is all there is. */
+  notKept?: true;
+}
+
+/** What a session keeps of a call's answer for a rescue in a later run (`GateDeps.recorded`): the file that holds it whole, where one does, or that it was cut and its whole kept nowhere. */
+export interface RecordedAnswer {
+  file?: string;
+  notKept?: true;
+}
+
+/** What a result entry says of its answer's whole (`RecordedAnswer`). */
+export function recordedOf(entry: ResultEntry): RecordedAnswer {
+  return { ...(entry.file !== undefined ? { file: entry.file } : {}), ...(entry.notKept === true ? { notKept: true as const } : {}) };
 }
 
 /**

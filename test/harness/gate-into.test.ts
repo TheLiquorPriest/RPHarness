@@ -1,7 +1,7 @@
 // `into` where the windows refuse a write the gate could not foresee (release 3.2.2's means, section
 // 2.4): a window made by another between the gate's read and its make is a name that is taken; one
 // gone between its read and its write is gone. Each is said as its cause alone, and the answer
-// follows. The words are the cause's fields as the gate gives them. Every text is invented.
+// follows; a window not made, its places not read, failed. The words are the cause's fields as the gate gives them. Every text is invented.
 import { expect, test } from "bun:test";
 import type { AgentRef, FilesPort, Log, RunScope } from "../../src/contract";
 import type { RuleRun } from "../../src/files/api";
@@ -50,4 +50,8 @@ test("a window made by another between the read and the make: the name is taken,
 
 test("a window gone between the read and the write: it is gone, and the answer follows", async () => {
   expect(await laid(gate({ read: { ok: VIEW } as unknown as WindowAnswer, write: { refused: "no_window", window: "notes" } }))).toEqual([`into_not ${JSON.stringify({ tool: "survey", window: "notes", gone: true })}`, "Fixture: twelve shelves."]);
+});
+
+test("a window that could not be made, its places not read: it failed, and the answer follows", async () => {
+  expect(await laid(gate({ read: { refused: "no_window", window: "notes" }, make: { refused: "no_window", window: "notes" } }))).toEqual([`into_not ${JSON.stringify({ tool: "survey", window: "notes", failed: true })}`, "Fixture: twelve shelves."]);
 });

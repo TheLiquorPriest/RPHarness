@@ -7,7 +7,9 @@
 // The door and the rescue hold for every kind of agent: a job's, a fork, a standing session's piece.
 // Every text is invented.
 import { afterEach, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import type { RunScope } from "../../src/contract";
+import { Ratios } from "../../src/model/ratio";
 import { promptTokens } from "../../src/model/tokens";
 import type { Answer, Reply } from "../../src/testing/rig";
 import { all, answered, call, keptAt, lead, LEDGER, LEDGER_PATH, PLACE, REPLY, shelf, TOO_LONG, TOO_LONG_BARE } from "./door-support";
@@ -85,6 +87,80 @@ test("a refusal as too long in words pi-ai knows and the harness's own words did
     await s.close();
     open = undefined;
   }
+});
+
+test("a 429 and a 503 in words Pi calls an overflow are sent again smaller, and named too long when its tries are spent", async () => {
+  const s = await chief([call("file_read", { path: LEDGER_PATH, whole: true }, "r-1"), call("file_read", { path: "persistent-workspace/half.md", whole: true }, "r-2"), { pieces: [], end: { error: "429: Prompt too long" } }, { pieces: [], end: { error: "503: Prompt too long" } }]);
+  const { outcome } = await s.turn(request("t1", { lead: "chief" }));
+  expect(answered(s.model.requests[3]!.messages, "r-1")).toStartWith("[file_read answered ");
+  expect(outcome).toMatchObject({ status: "failed", error: { code: "provider", broke: { failure: "too-long" } } });
+});
+
+test("an overflow whose provider asked for a wait is sent again smaller after that wait, the run told of it", async () => {
+  const s = await chief([call("file_read", { path: LEDGER_PATH, whole: true }, "r-1"), call("file_read", { path: "persistent-workspace/half.md", whole: true }, "r-2"), { pieces: [], end: { error: "prompt is too long. Please try again in 6s." } }, REPLY]);
+  const turned = s.turn(request("t1", { lead: "chief" }));
+  // Told of the wait, or sent again at once.
+  await s.trace.seen(() => s.trace.of("call_failed").length > 0 || s.model.requests.length > 3);
+  await s.clock.idle();
+  expect(s.trace.of("call_failed")).toHaveLength(1);
+  // It waits: nothing more is asked of the model until the clock has moved the six seconds.
+  expect(s.model.requests).toHaveLength(3);
+  s.clock.advance(6_000);
+  const { outcome } = await turned;
+  expect(outcome.status).toBe("released");
+  expect(s.trace.of("call_failed").map((record) => record.event)).toEqual([expect.objectContaining({ failure: "too-long", retried: true, wait: 6_000, asked: 6_000, tries: 1, retries: 1 })]);
+  const [refused, again] = [s.model.requests[2]!, s.model.requests[3]!];
+  expect(again.at - refused.at).toBeGreaterThanOrEqual(6_000);
+  expect(answered(again.messages, "r-1")).toStartWith("[file_read answered ");
+});
+
+/** Ratios that keep each call heard, by its characters and tokens. */
+class Heard extends Ratios {
+  readonly calls: { connection: string; chars: number; tokens: number }[] = [];
+  override heard(user: string, connection: string, chars: number, tokens: number, keep: number): void {
+    this.calls.push({ connection, chars, tokens });
+    super.heard(user, connection, chars, tokens, keep);
+  }
+}
+
+test("a provider that cut the request to its model's window and stopped at length with nothing written: its largest answer becomes its line and it goes again, on a seat and off one; that call's count is not heard", async () => {
+  for (const durable of [true, false]) {
+    const heard = new Heard();
+    const s = (open = await stage({ durable, ratios: heard, files: { ".agents/chief.md": lead(["file_read"]), [`${PLACE}ledger.md`]: LEDGER }, answers: [call("file_read", { path: LEDGER_PATH, whole: true }, "r-1"), { pieces: [], end: "length", usage: { input: 64_000, output: 0 } }, REPLY] }));
+    expect([durable, (await s.turn(request("t1", { lead: "chief" }))).outcome]).toMatchObject([durable, { status: "released", reply: "The crates are counted." }]);
+    expect(answered(s.model.requests[1]!.messages, "r-1")).toBe(LEDGER);
+    expect(answered(s.model.requests[2]!.messages, "r-1")).toStartWith("[file_read answered ");
+    expect(heard.calls.map((one) => one.tokens)).not.toContain(64_000);
+    // Counted by its own estimate, not from the cut call's count, the request then fits: nothing is summarized.
+    expect(s.trace.of("compacted")).toEqual([]);
+    await s.close();
+    open = undefined;
+  }
+});
+
+test("a provider that read the request past the model's window and answered: the answer stands, nothing is sent again, and the call's end says so", async () => {
+  const s = (open = await stage({ files: { ".agents/chief.md": lead(["file_read"]) }, answers: [{ ...REPLY, usage: { input: 70_000, output: 20 } }] }));
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome).toMatchObject({ status: "released", reply: "The crates are counted." });
+  expect(s.model.requests).toHaveLength(1);
+  expect(s.trace.of("call_ended").map((record) => record.event.pastWindow)).toEqual([true]);
+});
+
+test("an answer cut to fit whose whole could not be kept is kept in the session as such, for a rescue in a later turn to leave as it is", async () => {
+  const HUGE = Array.from({ length: 20 }, (_, n) => shelf(n + 1)).join("\n\n").repeat(5);
+  const s = (open = await stage({
+    durable: false,
+    config: "results:\n  clipChars: 30000\n",
+    files: { ".agents/chief.md": lead(["survey"]) },
+    // Nothing can be written where a cut answer's whole is kept.
+    filesPort: (inner) => ({ ...inner, write: async (scope, path, op, by) => (path.includes("cache/results/") ? { status: "refused" as const, path, reason: "mounted" as const, writable: [] } : inner.write(scope, path, op, by)) }),
+    tools: { survey: { tier: "external", reading: true, description: "Fixture survey of the harbor.", run: async () => ({ content: [{ type: "text", text: HUGE }] }) } },
+    answers: [call("survey", { whole: true }, "x-1"), REPLY],
+  }));
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  const [file] = (await Array.fromAsync(new Bun.Glob("**/*.jsonl").scan({ cwd: s.dir, absolute: true }))).filter((path) => readFileSync(path, "utf8").includes(`"callId":"x-1"`));
+  const entry = readFileSync(file!, "utf8").split("\n").filter((line) => line.includes(`"type":"result"`)).map((line) => JSON.parse(line) as { callId: string; notKept?: true; file?: string }).find((one) => one.callId === "x-1");
+  expect(entry).toMatchObject({ notKept: true });
+  expect(entry?.file).toBeUndefined();
 });
 
 test("back by name: after a rescue, window brings the answer back by its name, and the next request holds it whole again", async () => {

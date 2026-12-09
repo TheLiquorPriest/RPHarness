@@ -13,7 +13,6 @@
 // past the longest they allow; a provider that asks for a wait (a `Retry-After` header, or "try
 // again in 6s" in its words) is waited for where the settings keep to it.
 
-import { type AssistantMessage, isContextOverflow } from "@earendil-works/pi-ai";
 import type { CallFailureKind } from "../contract";
 
 /** The kinds of failure making a call again can help, each with its own switch. */
@@ -37,6 +36,8 @@ export interface FailureFacts {
   stop?: string;
   /** The category the provider gave a refusal, where its answer named one. */
   category?: string;
+  /** Pi's verdict on the answer the call ended with (`isContextOverflow`, given the model's window): a request too long for its model. */
+  overflow?: boolean;
 }
 
 /** What broke a call: its kind, the HTTP status where there was one, the wait its provider asked for where it asked one, in milliseconds, and the category a provider gave its refusal. */
@@ -56,18 +57,25 @@ const CONNECTION = /closed or reset|connection was refused|was refused|could not
 const TIMEOUT = /timed out|timeout|went silent|gave no answer/i;
 const SERVER = /internal server error|server error|bad gateway|service unavailable|\bapi_error\b/i;
 
-/** A number in a provider's words, its thousands marked or not. */
-const N = String.raw`(\d[\d,]*)`;
+/** What marks the groups of three of a number in a provider's words: a comma, a point, a space (plain, no-break or narrow no-break), an apostrophe, an underscore. */
+const MARK = String.raw`[,.'\u2019_ \u00A0\u202F]`;
+/**
+ * A number in a provider's words (`n`): its digits whole, or written in groups of three, every group
+ * marked by the same mark (`m`). Digits that run on, or go on after a mark in groups that are not of
+ * three ("131.07", "200 00"), are no such number, and nothing is read of them.
+ */
+const N = String.raw`(?<!\d|\d${MARK})(?<n>\d{1,3}(?:(?<m>${MARK})\d{3})(?:\k<m>\d{3})*|\d+)(?!\d|${MARK}\d)`;
 /**
  * The tokens a refusal says the request came to, by the provider's words as pi-ai's own list of
- * them gives them (`utils/overflow.js`): Anthropic's, OpenAI's (its messages alone where it parts
- * them from the answer's room), OpenRouter's, Google's, xAI's, Mistral's, the OpenAI-compatible
+ * them gives them (`utils/overflow.js`): Anthropic's, OpenAI's and OpenRouter's (the messages alone,
+ * wherever the sentence names them, where it parts them from the answer's room), Google's, xAI's, Mistral's, the OpenAI-compatible
  * servers', Poolside's, Together AI's, GitHub Copilot's, Kimi's and DS4's.
  */
 const COUNTS = [
   String.raw`${N}\s*tokens?\s*>\s*\d`,
   String.raw`resulted in ${N} tokens`,
-  String.raw`\(${N} in the messages`,
+  String.raw`${N} in the messages`,
+  String.raw`${N} of text input`,
   String.raw`requested (?:about )?${N} tokens`,
   String.raw`input token count \(${N}\)`,
   String.raw`(?:prompt|request) contains ${N} tokens`,
@@ -97,8 +105,8 @@ const PAST = new RegExp(String.raw`exceeded (?:max )?context length by ${N} toke
 /** The first number one of `patterns` finds in `words`. */
 function numberIn(words: string, patterns: readonly RegExp[]): number | undefined {
   for (const pattern of patterns) {
-    const found = pattern.exec(words)?.[1];
-    const tokens = found === undefined ? Number.NaN : Number(found.replaceAll(",", ""));
+    const found = pattern.exec(words)?.groups?.["n"];
+    const tokens = found === undefined ? Number.NaN : Number(found.replace(/\D/g, ""));
     if (Number.isFinite(tokens) && tokens > 0) return tokens;
   }
   return undefined;
@@ -114,16 +122,6 @@ export function refusedTokens(words: string): { count?: number; maximum?: number
   const maximum = numberIn(words, MAXIMA);
   const past = numberIn(words, [PAST]);
   return { ...(count !== undefined ? { count } : {}), ...(maximum !== undefined ? { maximum } : {}), ...(past !== undefined ? { past } : {}) };
-}
-
-/** An answer that ended in `words`, as pi-ai's judge of an overflow reads one. */
-function failedWith(words: string, provider: string): AssistantMessage {
-  return { role: "assistant", content: [], api: "openai-completions", provider, model: "", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "error", errorMessage: words, timestamp: 0 };
-}
-
-/** Whether a failure is a request too long for its model, as pi-ai judges it (`isContextOverflow`): the same judge the run's resend goes by. */
-function overflows(words: string, provider: string | undefined): boolean {
-  return isContextOverflow(failedWith(words, provider ?? ""));
 }
 
 /**
@@ -159,8 +157,8 @@ export function askedWait(headers: Headers, now: number): number | undefined {
   return Number.isNaN(at) ? undefined : Math.max(0, at - now);
 }
 
-/** What a status says broke the call, given its words and the provider its model is of: a request too long for its model as pi-ai knows one (`isContextOverflow`) where the status says no other kind. */
-function byStatus(status: number, words: string, provider: string | undefined): CallFailureKind {
+/** What a status says broke the call, given its words. */
+function byStatus(status: number, words: string): CallFailureKind {
   if (status === 401 || status === 403) return "key";
   if (status === 402) return "credit";
   if (status === 408 || status === 504) return "timeout";
@@ -168,31 +166,31 @@ function byStatus(status: number, words: string, provider: string | undefined): 
   if (status === 429) return CREDIT.test(words) ? "credit" : "overloaded";
   if (status === 503 || status === 529) return "overloaded";
   if (status >= 500) return "server";
-  return overflows(words, provider) ? "too-long" : "invalid";
+  return "invalid";
 }
 
 /**
  * What broke a call, by what the layer knew of it and else by its words. A refusal is known by the
  * provider's stop reason first; by its words only where its server answered no status, or 400. A
- * request too long for its model is known as pi-ai knows it (`isContextOverflow`, with `provider`,
- * the one the model is of), where no status says another kind: the one judge of it, which the run
- * goes by when it makes room and sends it again.
+ * request too long for its model is known by Pi's verdict on its answer (`FailureFacts.overflow`),
+ * whatever its status: the one judge of it, which the run goes by when it makes room and sends it
+ * again.
  */
-export function failureOf(words: string, facts: FailureFacts = {}, provider?: string): CallFailure {
+export function failureOf(words: string, facts: FailureFacts = {}): CallFailure {
   const said = Number(STATUS.exec(words.trim())?.[1]);
   const status = facts.status !== undefined && facts.status >= 400 ? facts.status : said >= 400 && said <= 599 ? said : undefined;
   const asked = facts.asked ?? askedIn(words);
   const refused = (facts.stop !== undefined && Object.hasOwn(REFUSING_STOPS, facts.stop)) || ((status === undefined || status === 400) && REFUSED.test(words));
   const kind: CallFailureKind = refused
     ? "refused"
-    : status !== undefined
-      ? byStatus(status, words, provider)
-      : facts.unmade === true
-        ? "unmade"
-        : facts.silent === true
-          ? "timeout"
-          : overflows(words, provider)
-            ? "too-long"
+    : facts.overflow === true
+      ? "too-long"
+      : status !== undefined
+        ? byStatus(status, words)
+        : facts.unmade === true
+          ? "unmade"
+          : facts.silent === true
+            ? "timeout"
             : CREDIT.test(words)
               ? "credit"
               : KEY.test(words)
@@ -256,6 +254,11 @@ export function retriesOf(terms: RetryTerms, failure: CallFailure, own?: number)
 export function retried(terms: RetryTerms, failure: CallFailure, tried: number, retries = retriesOf(terms, failure)): boolean {
   if (tried >= retries) return false;
   return failure.kind === "refused" || ((RETRIED_KINDS as readonly CallFailureKind[]).includes(failure.kind) && terms.kinds.includes(failure.kind));
+}
+
+/** The wait its provider asked for, as a try waits it (`calls.retryWaitAsAsked`, never past `calls.maxRetryWaitSeconds`); undefined where it asked none or the settings keep to none. */
+export function askedWaitOf(terms: RetryTerms, asked: number | undefined): number | undefined {
+  return terms.asked && asked !== undefined ? Math.min(terms.most, asked) : undefined;
 }
 
 /** The wait before a try, in milliseconds: `tried` tries made again before it, the wait grown that many times, the provider's asked wait where it is kept to, never past the longest. */

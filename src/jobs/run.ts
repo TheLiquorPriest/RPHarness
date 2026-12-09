@@ -387,7 +387,8 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
     slice: promptSlice(prompt, guidance),
     slices: promptSlices(prompt, guidance),
     // Each agent the team makes is a session of its own; a standing session's stretch writes its own root's file.
-    session: (agent, kind, by) => runs.session(agent, kind, by),
+    session: (agent, kind, by, laidAt) => runs.session(agent, kind, by, laidAt),
+    laidAt: (session, standing) => runs.laidAt(session, standing),
     compacted: (agent, summary, facts) => runs.compacted(agent, summary, facts),
     atRunEnd: (agent, parent) => hooks.atRunEnd(scope, { agent, ...(parent !== undefined ? { parent } : {}) }),
     hooks,

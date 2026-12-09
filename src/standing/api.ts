@@ -148,7 +148,7 @@ export interface SessionRecords {
 
 /** Opens a stretch's own window, restored from what its start kept. */
 export interface StretchWindows {
-  open(agent: AgentRef, made: { session: string; placed: Placed; ratio(): number; kept?: KeptWindow; keep(kept: KeptWindow): void; rescue?: WindowDeps["rescue"] }): Promise<Window>;
+  open(agent: AgentRef, made: { session: string; placed: Placed; ratio(): number; laidAt?: number; kept?: KeptWindow; keep(kept: KeptWindow): void; rescue?: WindowDeps["rescue"] }): Promise<Window>;
 }
 
 /** What a stretch's agent is made from (`StretchTeam.make`). */

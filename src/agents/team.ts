@@ -172,7 +172,9 @@ export interface TeamDeps {
   /** The run's compaction settings (§11): each agent the team makes is compacted at any call that would not fit, as the lead is. None: its requests go out as set. */
   compaction?(): { reserveTokens: number; overflowTries: number; keepRecentTokens: number; saveCalls: number };
   /** An agent the team made is a session of its own (§13.4): a sub-agent (`agent`), a job's first agent (`job`), the agent the user talks with (`talk`), or a standing session's stretch (`standing`); `by` the call that started it, none for a job the owner started or a talk. None: no file is kept. */
-  session?(agent: AgentRef, kind: "agent" | "job" | "talk" | "standing", by: ParentCall | undefined): void;
+  session?(agent: AgentRef, kind: "agent" | "job" | "talk" | "standing", by: ParentCall | undefined, laidAt?: number): void;
+  /** The characters to a token a session's start was laid at, as its opening names it (`SessionHeader.laidAt`); `standing` for a standing session's. Undefined where it names none. */
+  laidAt?(session: string, standing: boolean): Promise<number | undefined>;
   /** A `delegate` call started a sub-agent: the call, its handle and its session, which a run that goes on with the turn makes it again from (`Team.goOn`). */
   delegated?(parent: ParentCall, started: { call: DelegateCall; id: string; session: string }): void;
   /** A summary of such an agent's own older calls (§11), kept in its session's file as its run's compaction. */
@@ -307,6 +309,8 @@ interface Made {
   /** Its gate and the ratio it is counted at (`Member.door`). */
   door?: { gate: ToolGate; ratio(): number };
   session: string;
+  /** The characters to a token what it was handed was laid at, where that laying held a size (an item at hand, one past the door): what its session's opening names (`SessionHeader.laidAt`). */
+  laidAt?: number;
   /** The model it runs on, which its kept work is read back for (a job that goes on). */
   model: AgentModel["model"];
   /** What its first work starts from, where it is not its brief alone: a fork's, its caller's work and its brief. */
@@ -934,7 +938,7 @@ export class Team implements TeamWork {
     const d = this.#d;
     const member: Member = { ref: made.ref, runner: made.runner, level, parent, messages: 0, waiting: false, kept, ending: false, over: false, away: 0, owed: false, task, ...(purpose !== undefined ? { for: purpose } : {}), again: made.again, ...(made.texts !== undefined ? { texts: made.texts } : {}), ...(made.holds !== undefined ? { holds: made.holds } : {}), ...(made.door !== undefined ? { door: made.door } : {}), found: made.found, session: made.session, ...(made.most !== undefined ? { most: made.most } : {}), ...(made.anchor !== undefined ? { anchor: made.anchor } : {}) };
     this.#members.set(member.ref.id, member);
-    d.session?.(member.ref, "agent", parent);
+    d.session?.(member.ref, "agent", parent, made.laidAt);
     d.gauge?.(member.ref, made.limits);
     d.progress?.("delegate", {}, member.ref);
     return member;
@@ -993,7 +997,7 @@ export class Team implements TeamWork {
     const made = await this.#make(call, { ...(by !== undefined ? { agent: by.id } : {}), ...(parent !== undefined ? { parent } : {}), session, operation: "job", purpose: call.for ?? call.agent, ...(hands !== undefined ? { hands } : {}), ...(loop !== undefined ? { loop } : {}), ...(on !== undefined ? { on } : {}) }, await this.#load());
     if (!("runner" in made)) return made;
     this.#d.gauge?.(made.ref, made.limits);
-    this.#d.session?.(made.ref, "job", parent);
+    this.#d.session?.(made.ref, "job", parent, made.laidAt);
     return { ref: made.ref, runner: made.runner, given: made.given, missing: made.missing, sent: made.sent, model: made.model };
   }
 
@@ -1014,7 +1018,7 @@ export class Team implements TeamWork {
     const made = await this.#make({ agent, brief: "", attach: [] }, { session, operation: "lead", talk: true, loop, opening }, await this.#load());
     if (!("runner" in made)) return made;
     this.#d.gauge?.(made.ref, made.limits);
-    this.#d.session?.(made.ref, "talk", undefined);
+    this.#d.session?.(made.ref, "talk", undefined, made.laidAt);
     let told: AgentMessage | undefined;
     const { block } = seen;
     if (opened !== undefined && block !== undefined) {
@@ -1094,12 +1098,14 @@ export class Team implements TeamWork {
     const fresh = holding === undefined ? undefined : hashed.filter(({ block, thing, hash }) => holding[thing] !== hash && stand?.held?.[block.name] !== hash);
     const handedTexts = (fresh ?? hashed).map(({ block, thing, hash }): HandedText => handedText(block, holding === undefined ? undefined : { hash, changed: holding[thing] !== undefined }));
     // A thing given whole past the door (release 3.2.2's means, section 2.1) is laid as its line and its outline (`doored`).
-    // Laid at the ratio its window laid them at before, where it goes on in a session that kept one: an unchanged thing is the same bytes, and the provider's cache holds.
-    const laidAt = (stand !== undefined ? stand.window.kept?.laidAt : origin.session !== undefined ? await d.windows?.laidAt({ session: origin.session, again: true }) : undefined) ?? ratio();
+    // Laid at the ratio its session's start was laid at, where it goes on in a session whose opening names one: an unchanged thing is the same bytes, and the provider's cache holds.
+    const laidAt = (origin.session !== undefined ? await d.laidAt?.(origin.session, stand !== undefined) : undefined) ?? ratio();
     const blocks = await doored(gate, handedTexts, holds, laidAt);
     // After them, the texts a tool hands a reader (series 1.2's plan, its section 7.4): one past the door is laid as its line, its outline and its size, its whole where the reader reads its parts (release 3.2.2's means, section 2.1).
     const sources = await Promise.all((call.sources ?? []).map(async ({ name, text }) => ({ name, text: (await gate.attached?.(name, text, false, laidAt)) ?? text })));
     const attachments: HandedText[] = [...blocks, ...sources];
+    // A laying that holds a size (an item at hand, one laid as its door's line) names its ratio in its session's opening.
+    const sized = blocks.some((block, at) => block.atHand !== undefined || block !== handedTexts[at]) || sources.some((source, at) => source.text !== call.sources?.[at]?.text);
     // Each as it is laid, which is what it is measured by: one given at hand, its line.
     const laidText = await this.#laidTexts(blocks, laidAt);
     const asLaid = attachments.map((item) => ({ name: item.name, text: laidText.get(item.name) ?? item.text }));
@@ -1127,7 +1133,7 @@ export class Team implements TeamWork {
     const placedBrief = inBrief ? briefPlaced(briefMessage, found) : { homes: [], things: [] };
     // Its window counts at its connection's ratio; where a request would not fit its model, or its provider refused it as too long, its largest answers are turned into their door's lines first (release 3.2.2's means, section 2.3).
     const rescue = rescueOf(gate, ref);
-    const agentWindow = stand !== undefined && d.stretchWindows !== undefined ? await d.stretchWindows.open(ref, { session, placed: placedBrief, ratio, rescue, ...(stand.window.kept !== undefined ? { kept: stand.window.kept } : {}), keep: stand.window.keep }) : await d.windows?.open(ref, { session, placed: placedBrief, ratio, laidAt, rescue, again: origin.session !== undefined });
+    const agentWindow = stand !== undefined && d.stretchWindows !== undefined ? await d.stretchWindows.open(ref, { session, placed: placedBrief, ratio, laidAt, rescue, ...(stand.window.kept !== undefined ? { kept: stand.window.kept } : {}), keep: stand.window.keep }) : await d.windows?.open(ref, { session, placed: placedBrief, ratio, laidAt, rescue, again: origin.session !== undefined });
     // Its brief as it is laid: each item given at hand a line in it.
     const briefLaid = inBrief && agentWindow !== undefined ? await agentWindow.lay(briefMessage) : briefMessage;
     // A writer's stretch: the prompt as sent first, converted for the model it runs on, then its opening block, as a writer is laid them (§10.2); the prefilled start after its work; none of it kept in its work.
@@ -1231,7 +1237,7 @@ export class Team implements TeamWork {
       agentWindow.place(homes, givenThings(message, blocks, homes, "brief"));
       return await agentWindow.lay(message);
     };
-    return { ref, runner, given: [...promptSent.map((item) => item.name), ...attachments.map((block) => block.name)], missing: given.missing, reports, sent: [...openedSent, ...promptSent, ...sentOf(asLaid, chosen, ratio())], found, limits: model.limits, again, texts: new Map(given.blocks.map((block) => [block.name, block.text])), holds: holds && agentWindow !== undefined, door: { gate, ratio }, session, model: model.model, ...(limits?.messages !== undefined ? { most: limits.messages } : {}), ...(anchor !== undefined ? { anchor } : {}), ...handed, ...(stand !== undefined ? { input } : {}) };
+    return { ref, runner, given: [...promptSent.map((item) => item.name), ...attachments.map((block) => block.name)], missing: given.missing, reports, sent: [...openedSent, ...promptSent, ...sentOf(asLaid, chosen, ratio())], found, limits: model.limits, again, texts: new Map(given.blocks.map((block) => [block.name, block.text])), holds: holds && agentWindow !== undefined, door: { gate, ratio }, session, ...(sized ? { laidAt } : {}), model: model.model, ...(limits?.messages !== undefined ? { most: limits.messages } : {}), ...(anchor !== undefined ? { anchor } : {}), ...handed, ...(stand !== undefined ? { input } : {}) };
   }
 
   /**
@@ -1648,7 +1654,7 @@ export class Team implements TeamWork {
       handles.set(input.key, taken);
     }
     d.gauge?.(made.ref, made.limits);
-    d.session?.(made.ref, "standing", input.parent);
+    d.session?.(made.ref, "standing", input.parent, made.laidAt);
     return { ref: made.ref, runner: made.runner, given: made.given, missing: made.missing, sent: made.sent, handed: made.handed?.text ?? "", items: made.handed?.items ?? {}, ...(made.input !== undefined ? { input: made.input } : {}), ...(input.warmBetween !== undefined ? { warmAfter: true } : {}) };
   }
 

@@ -30,11 +30,10 @@ class Heard extends Ratios {
 /** An answer that reports `input` tokens sent. */
 const reported = (reply: Reply, input = 1_000): Reply => ({ ...reply, usage: { input, output: 10 } });
 
-/** Each call heard is of a request the model received, by its characters as the estimate counts them; and as many were heard as the agents' own requests. */
-function heardAsSent(heard: Heard, requests: readonly RecordedRequest[], agents: number): void {
-  const sent = new Set(requests.map((req) => promptChars(req.messages).chars));
-  expect(heard.calls.length).toBeGreaterThanOrEqual(agents);
-  for (const one of heard.calls) expect(sent.has(one.chars)).toBe(true);
+/** Every request whose answer reported a count was heard, once, by its characters as the estimate counts them, and nothing else was: a kind of agent whose calls go unheard, or are heard twice, fails it. */
+function heardOnce(heard: Heard, reported: readonly RecordedRequest[]): void {
+  const order = (chars: readonly number[]): number[] => [...chars].sort((a, b) => a - b);
+  expect(order(heard.calls.map((one) => one.chars))).toEqual(order(reported.map((req) => promptChars(req.messages).chars)));
 }
 
 test("a report is heard with what was read from the cache and written to it; a call that sent a picture is not heard", async () => {
@@ -51,7 +50,7 @@ test("a report is heard with what was read from the cache and written to it; a c
   expect(heard.calls).toEqual([{ connection: heard.calls[0]!.connection, chars: promptChars(s.model.requests[0]!.messages).chars, tokens: 2_400 }]);
 });
 
-test("a lead, a sub-agent and a fork, on a seat and with none: each call heard is of the request its model received", async () => {
+test("a lead, a sub-agent and a fork, on a seat and with none: every call its provider reported is heard, once, by the characters its model received", async () => {
   const HELPER = "---\nname: helper\ndescription: Fixture helper.\nmodel: default\ntools: [file_read]\n---\nFixture helper: you read what you are asked.\n";
   for (const durable of [true, false]) {
     const heard = new Heard();
@@ -69,13 +68,13 @@ test("a lead, a sub-agent and a fork, on a seat and with none: each call heard i
       ],
     }));
     expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
-    heardAsSent(heard, s.model.requests, 6);
+    heardOnce(heard, s.model.requests);
     await s.close();
     open = undefined;
   }
 });
 
-test("a standing session's piece: each call heard is of the request its model received", async () => {
+test("a standing session's piece: every call its provider reported is heard, once, by the characters its model received", async () => {
   const heard = new Heard();
   let chief = 0;
   let watch = 0;
@@ -94,10 +93,10 @@ test("a standing session's piece: each call heard is of the request its model re
   await s.turn(request("t1", { lead: "chief" }));
   await s.trace.seen(() => s.trace.of("agent_ended").some((record) => record.agent?.key === "watch"));
   expect(watch).toBe(1);
-  heardAsSent(heard, s.model.requests, 3);
+  heardOnce(heard, s.model.requests);
 });
 
-test("a thread after a restart, and the request after a summary: each call heard is of the request its model received", async () => {
+test("a thread after a restart, and the request after a summary: every call its provider reported is heard, once, by the characters its model received", async () => {
   const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [file_read]\n---\nFixture keeper: you answer the user about the harbor.\n";
   const THREAD: RunScope = { user: USER, chat: CHAT, session: "talk-count" };
   const heard = new Heard();
@@ -110,7 +109,7 @@ test("a thread after a restart, and the request after a summary: each call heard
   await s.harness.talk!(THREAD, "keeper", "Fixture: how many shelves?", new WatchedSink());
   const again = await s.restart(true);
   await again.talk!(THREAD, "keeper", "Fixture: and on them?", new WatchedSink());
-  heardAsSent(heard, s.model.requests, 2);
+  heardOnce(heard, s.model.requests);
   await s.close();
 
   // Answers within the door, read whole, the room so small that the older ones are summarized before the last request; the summary is the call that holds no tools.
@@ -130,7 +129,8 @@ test("a thread after a restart, and the request after a summary: each call heard
   }));
   expect((await t.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
   expect(t.trace.of("compacted").length).toBeGreaterThan(0);
-  heardAsSent(summed, t.model.requests, 5);
+  // The summary calls report nothing, and are not heard.
+  heardOnce(summed, t.model.requests.filter((req) => req.tools.length > 0));
 });
 
 test("a part a reading tool gives, with its line, is held to tools.partTokens and to its tool's door, at the calling agent's own ratio: set at the door or past it, a part read on a connection that counts a token a character comes whole, not as the door's line", async () => {

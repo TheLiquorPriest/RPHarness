@@ -31,9 +31,9 @@
 // the call is answered with the runner's texts or the gate's instead, which the harness reads from
 // files. A text the file does not have leaves the answer empty.
 import { Agent, runToolCall, type AfterToolCallContext, type AfterToolCallResult, type AgentEvent, type AgentMessage, type AgentOptions, type AgentRequestUpdate, type AgentTool, type AgentToolResult, type AgentTurnContext, type AgentTurnDecision, type BeforeToolCallContext, type BeforeToolCallResult, type StreamFn, type ThinkingLevel } from "@earendil-works/pi-agent-core";
-import { contentText, createAssistantMessageEventStream, createInitialSystemMessage, getCurrentTools, toToolDeclaration, type Api, type AssistantMessage, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type SystemMessage, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
+import { contentText, createAssistantMessageEventStream, createInitialSystemMessage, getCurrentTools, isContextOverflow, toToolDeclaration, type Api, type AssistantMessage, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type SystemMessage, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
 import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, ReaderSource, RequestPart, RuleAction, SentItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
-import { failureOf, retried, retriesOf, retryWait, type CallFailure, type FailureFacts } from "../model/failure";
+import { askedWaitOf, failureOf, retried, retriesOf, retryWait, type CallFailure, type FailureFacts } from "../model/failure";
 import type { CacheShape, LayerEvent, LayerOptions } from "../model/source";
 import { estimateOf, promptChars, promptTokens, type ProviderCount, requestTokens, tokensOf } from "../model/tokens";
 import { ratioOn } from "../model/ratio";
@@ -367,6 +367,12 @@ interface Stint {
   retried: number;
   /** What the model layer knew of the call under way's failure (`call_facts`), until the run sorts it. */
   facts?: FailureFacts;
+  /**
+   * Pi's verdict on the answer the last call ended with (`isContextOverflow`, given its model's
+   * window): a request too long for its model, whether its provider refused it, cut it to fit and
+   * stopped at length with nothing written, or read it past the window and answered.
+   */
+  overflow?: boolean;
   /** How much of the reply had been shown when the call under way began. */
   shownAt: number;
   /** What broke the call the work ended on, failed, and how many times that call was made, on every connection it was made on. */
@@ -675,9 +681,9 @@ export class AgentRunner {
       if (cut === undefined) {
         try {
           if (failure === undefined && stint.halt === undefined) {
-            // What broke the call, judged once: a request too long for its model is the run's point's to make room for; any other failure, and one too long that is not sent again, is made again as the settings say or ends the work under its kind.
+            // What broke the call, judged once: a request too long for its model is the run's point's to make room for; any other failure, and one too long that is not sent again, is made again as the settings say or ends the work under its kind. An answer cut to fit that is not sent again ends the work as its provider answered.
             const broke = this.#broke(stint);
-            next = broke === undefined ? undefined : ((broke.failure.kind === "too-long" ? await this.#resend(stint) : undefined) ?? (await this.#retry(stint, broke.failure, broke.retries)));
+            next = broke === undefined ? undefined : ((broke.failure.kind === "too-long" ? await this.#resend(stint, broke.failure) : undefined) ?? (stint.last?.stopReason === "error" ? await this.#retry(stint, broke.failure, broke.retries) : undefined));
           }
         } catch (error) {
           failure = error instanceof Error ? error.message : String(error);
@@ -904,14 +910,21 @@ export class AgentRunner {
     this.#pi.state.messages = work;
   }
 
-  /** What broke the stint's last call, where it ended in a failure (`failureOf`, with what the model layer knew of it and the provider its model is of), and its connection's own count of retries: judged once, for its resend or its retry. */
+  /**
+   * What broke the stint's last call, judged once for its resend or its retry, and its connection's
+   * own count of retries: a failure, by `failureOf` with what the model layer knew of it and Pi's
+   * verdict on the answer (`Stint.overflow`); an answer its provider cut to fit and stopped at length
+   * with nothing written, a request too long whose refusal names no number. Undefined for any other
+   * answer.
+   */
   #broke(stint: Stint): { failure: CallFailure; retries: number | undefined } | undefined {
     const last = stint.last;
     const facts = stint.facts ?? {};
     stint.facts = undefined;
+    if (last?.stopReason === "length" && stint.overflow === true) return { failure: { kind: "too-long" }, retries: undefined };
     if (last?.stopReason !== "error") return undefined;
     // The provider's stop reason, where the answer kept it: a seat's loop keeps the answer as the model layer gave it.
-    return { failure: failureOf(last.errorMessage ?? "", last.rawStopReason !== undefined ? { ...facts, stop: last.rawStopReason } : facts, last.provider), retries: facts.retries };
+    return { failure: failureOf(last.errorMessage ?? "", { ...facts, ...(last.rawStopReason !== undefined ? { stop: last.rawStopReason } : {}), ...(stint.overflow === true ? { overflow: true } : {}) }), retries: facts.retries };
   }
 
   /**
@@ -1023,17 +1036,26 @@ export class AgentRunner {
   }
 
   /**
-   * After the provider refused a call as too long (§11, `failureOf`'s `too-long`): the refused answer leaves the transcript,
-   * and the run's point is asked about the request again, with the provider's words. Where it puts
-   * something in place, the call goes out again on it, as many times in a row as the run's setting
-   * says; else the work ends on the provider's refusal. Gives the work that sends it again.
+   * After the provider refused a call as too long (§11, `failureOf`'s `too-long`), or cut its request
+   * to fit and wrote nothing: the answer leaves the transcript, and the run's point is asked about the
+   * request again, with the provider's words (none for a cut). Where it puts something in place, the
+   * call goes out again on it, as many times in a row as the run's setting says; else the work ends
+   * on the provider's answer. Where the provider asked for a wait (`CallFailure.asked`), it is waited
+   * first as a retry waits it, and the run is told (`call_failed`, made again after `wait`). Gives the
+   * work that sends it again.
    */
-  async #resend(stint: Stint): Promise<(() => Promise<void>) | undefined> {
+  async #resend(stint: Stint, failure: CallFailure): Promise<(() => Promise<void>) | undefined> {
     const point = this.#o.point;
     const last = stint.last;
     if (point === undefined || last === undefined || stint.resent >= point.resend) return undefined;
     stint.resent += 1;
     this.#pi.state.messages = this.#pi.state.messages.slice(0, stint.callFrom);
+    const terms = this.#o.terms.retry;
+    const wait = terms !== undefined ? askedWaitOf(terms, failure.asked) : undefined;
+    if (wait !== undefined) {
+      this.#emit(stint, { kind: "call_failed", call: this.#calls, failure: failure.kind, words: last.errorMessage ?? "", at: this.#brokeAt(stint, last), ...(failure.status !== undefined ? { status: failure.status } : {}), tries: stint.resent, retries: point.resend, retried: true, wait, ...(failure.asked !== undefined ? { asked: failure.asked } : {}) });
+      if (!(await this.#pause(stint, wait))) return undefined;
+    }
     if (!(await this.#atPoint(stint, point, last.errorMessage ?? ""))) return undefined;
     // A first call has nothing of the agent's own to go on from.
     return this.#pi.state.messages.length === 0 ? () => this.#pi.prompt([]) : () => this.#pi.continue();
@@ -1070,6 +1092,8 @@ export class AgentRunner {
       return out;
     }
     this.#calls += 1;
+    // Each call starts from the connection the agent is on: a stand-in's name holds for the call it carried alone.
+    this.#count.connection = this.#on.connection;
     const counted: Usage = { ...emptyUsage(), calls: 1 };
     addUsage(stint.usage, counted);
     this.#budget.count(counted);
@@ -1245,8 +1269,13 @@ export class AgentRunner {
         this.#budget.count(used);
         // An answer that calls tools is a tool round, the agent's and every budget's above it.
         if (stint.halt === undefined && stint.cut === undefined && message.stopReason !== "error" && message.stopReason !== "aborted" && message.content.some((part) => part.type === "toolCall")) this.#budget.round();
-        // A provider's count of the request: the next estimate starts from it, and its connection's ratio hears it. An answer with none leaves the last count standing.
-        if (message.usage.input + message.usage.output + message.usage.cacheRead + message.usage.cacheWrite > 0) {
+        // Pi's judge of the answer, with its model's window: a request too long, whether refused, cut to fit (a length stop with nothing written), or read past the window and answered.
+        const model = this.#settings.model ?? this.#on.model;
+        const overflow = !stint.unmade && isContextOverflow(message, model.contextWindow > 0 ? model.contextWindow : undefined);
+        // Cut to fit: an answer to a request its provider did not read whole, like a refusal with no words.
+        const cutToFit = overflow && message.stopReason === "length";
+        // A provider's count of the request: the next estimate starts from it, and its connection's ratio hears it. An answer with none leaves the last count standing, and so does one cut to fit: its count is of a request the provider cut.
+        if (!cutToFit && message.usage.input + message.usage.output + message.usage.cacheRead + message.usage.cacheWrite > 0) {
           this.#counted = { messages: stint.callSent, tokens: used.input };
           this.#cachedLast = message.usage.cacheRead + message.usage.cacheWrite;
           if (message.usage.input + message.usage.cacheRead + message.usage.cacheWrite > 0) {
@@ -1261,15 +1290,16 @@ export class AgentRunner {
         if (stint.halt !== undefined) return;
         if (stint.cut === undefined) {
           stint.last = message;
+          stint.overflow = overflow;
           // Only refusals one after another are counted against the run's setting, and only failures one after another against the retries: an answer ends the row.
-          if (message.stopReason !== "error") {
+          if (message.stopReason !== "error" && !cutToFit) {
             stint.resent = 0;
             stint.retried = 0;
             stint.before = 0;
           }
           // A message the provider failed in the middle of did not end whole: what of it was held back
-          // is dropped, as at a cut, and no reply is released on it (§10.7).
-          if (message.stopReason === "error" || message.stopReason === "aborted") this.#o.channel?.cut();
+          // is dropped, as at a cut, and no reply is released on it (§10.7). One cut to fit wrote nothing.
+          if (message.stopReason === "error" || message.stopReason === "aborted" || cutToFit) this.#o.channel?.cut();
           else this.#o.channel?.end(message);
         }
         const thinking = thinkingOf(message);
@@ -1289,8 +1319,10 @@ export class AgentRunner {
           ms: this.#clock.now() - stint.callStartedAt,
           ...(message.errorMessage !== undefined ? { error: message.errorMessage } : {}),
           ...(cache !== undefined ? { cache } : {}),
+          // Its provider read the request past the model's window and answered: the answer stands, and the trace says so.
+          ...(overflow && message.stopReason === "stop" ? { pastWindow: true as const } : {}),
         });
-        if (stint.cut === undefined && message.stopReason !== "error" && message.stopReason !== "aborted") this.#judge(stint, message);
+        if (stint.cut === undefined && message.stopReason !== "error" && message.stopReason !== "aborted" && !cutToFit) this.#judge(stint, message);
         return;
       }
       case "tool_execution_start": {

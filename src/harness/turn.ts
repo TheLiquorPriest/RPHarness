@@ -71,7 +71,7 @@ import type { HeldSeat, Seats } from "../durable/seats";
 import { SeatHeld } from "../durable/sqlite";
 import type { Seat } from "../durable/seat";
 import type { ConversationId } from "@earendil-works/pi-durable";
-import type { SessionLog } from "../sessions/file";
+import { recordedOf, type SessionLog } from "../sessions/file";
 import { folderBatches, type TurnBatches, turnBatches } from "../durable/turns";
 import { connectionNamed } from "../model/runs-on";
 import { keptWork, workPoints } from "../sessions/work";
@@ -676,7 +676,7 @@ export class Turn {
       recorded: async (agent, callId) => {
         if (agent.id !== this.#lead.id) return undefined;
         const entry = this.#file?.log.result(callId);
-        return entry === undefined ? undefined : entry.file !== undefined ? { file: entry.file } : {};
+        return entry === undefined ? undefined : recordedOf(entry);
       },
     });
     // The turn's first entry in the session file: after the session's latest turn when the request names no parent, after no turn when it names none (null), and a swipe after the entry before the turn it replaces (§11).
@@ -826,7 +826,8 @@ export class Turn {
       progress: (name, fields, about) => this.#say(name, about === undefined ? fields : { ...fields, ...this.#named(about) }),
       keep: (agent, kind) => this.#keeper(agent, kind).keep,
       // Each agent the team makes is a session of its own; a standing session's stretch writes its own root's file.
-      session: (agent, kind, by) => this.#agentRuns().session(agent, kind, by),
+      session: (agent, kind, by, laidAt) => this.#agentRuns().session(agent, kind, by, laidAt),
+      laidAt: (session, standing) => this.#agentRuns().laidAt(session, standing),
       // Each sub-agent the lead starts by `delegate`, kept in the turn's folder by the call that started it: a run that goes on with the turn makes one a stop cut off again.
       delegated: (parent, started) => {
         if (parent.agent === this.#lead.id && places.turn !== undefined) this.#tell(env.files.write(scope, `${places.turn}${DELEGATED_FILE}`, { op: "append", text: `${JSON.stringify({ callId: parent.call, ...started })}\n` }, "harness"));
@@ -2600,8 +2601,8 @@ export class Turn {
       case "call_failed":
         // The failed try's thinking is over; a try made again thinks under its own heading.
         this.#thinking?.ended(record.agent, event.call);
-        // A call made again: said in the progress file's words, with what broke it, the wait and the try it goes on to.
-        if (event.retried) this.#say("retrying", { failure: event.failure, is: { [event.failure]: true }, ...((event.wait ?? 0) > 0 ? { wait: durationWords(event.wait ?? 0) } : {}), next: event.tries + 1, most: event.retries + 1 });
+        // A call made again: said in the progress file's words, with what broke it, the wait and the try it goes on to. One sent again smaller after a wait its provider asked for has no words there yet, and is said as it was: not at all.
+        if (event.retried && event.failure !== "too-long") this.#say("retrying", { failure: event.failure, is: { [event.failure]: true }, ...((event.wait ?? 0) > 0 ? { wait: durationWords(event.wait ?? 0) } : {}), next: event.tries + 1, most: event.retries + 1 });
         // A refused call whose tries are spent, with no connection for refusals left to go on: said now. Where one is left, its `call_fallback` says it.
         else if (event.failure === "refused" && ((this.#settings.model.refusalFallback ?? "").trim() === "" || this.#fellBack.has(agent))) this.#say("refused", this.#named(record.agent));
         return;

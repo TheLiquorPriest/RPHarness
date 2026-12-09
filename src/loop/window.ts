@@ -108,8 +108,6 @@ export interface KeptWindow {
   opened?: { name: string; seen: number }[];
   /** For each item whose copies add (`PlacedThing.adds`), by its name: the number the next copy to stop being the newest takes (`earlier:<n>:<name>`). Absent: none has. */
   earlier?: Record<string, number>;
-  /** The characters to a token what its builder placed was first laid at (its brief's things, at hand or past the door): laid again, an unchanged thing is laid at it, the same bytes. Absent in what a build before kept: the ratio as it stands. */
-  laidAt?: number;
 }
 
 export interface KeptThing {
@@ -149,7 +147,7 @@ export interface WindowDeps {
   trace: RunTrace;
   /** The characters to a token every size the window gives is counted at: its agent's connection's ratio (`model/ratio.ts`), else `tokens.charsPerToken`. */
   ratio(): number;
-  /** The characters to a token what its builder placed is laid at where nothing was kept of it before (`KeptWindow.laidAt`): what its maker laid the things it handed at. None: the ratio as it stands. */
+  /** The characters to a token what its builder placed is laid at: what its maker laid the things it handed at (`SessionHeader.laidAt`, as a session goes on). None: the ratio as it stands. */
   laidAt?: number;
   /** `limits.cachedWeight` and `limits.cacheWriteWeight`, as they stand. */
   weights(): { cached: number; write: number };
@@ -536,18 +534,19 @@ export class Window {
   #replacing: Thing[] = [];
   /** Whether it was made from what was kept and has not kept itself since: its first request keeps it, so a later stretch goes on from it whatever this one changes. */
   #unkept = false;
-  /** The characters to a token what its builder placed is laid at (`KeptWindow.laidAt`). */
+  /** The characters to a token what its builder placed is laid at (`WindowDeps.laidAt`). */
   readonly #laidAt: number;
   /** The words its lines are made of, once read: what says where a thing's line stands in a message, for what is kept. */
   #words: WindowWords | undefined;
 
   constructor(deps: WindowDeps, homes: readonly PlacedHome[], things: readonly PlacedThing[], kept?: KeptWindow) {
     this.#d = deps;
-    this.#laidAt = kept?.laidAt ?? deps.laidAt ?? deps.ratio();
+    this.#laidAt = deps.laidAt ?? deps.ratio();
     this.#placeAll(homes, things, 0, false);
-    // Its first request keeps it: a later stretch goes on from it whatever this one changes, and a later run that makes it again lays what it placed at the same ratio.
-    this.#unkept = true;
-    if (kept !== undefined) this.#restore(kept);
+    if (kept !== undefined) {
+      this.#unkept = true;
+      this.#restore(kept);
+    }
   }
 
   /**
@@ -1931,7 +1930,7 @@ export class Window {
         ...(thing.door !== undefined && thing.state === "let_go" && thing.call !== undefined ? { door: thing.door } : {}),
       });
     }
-    return { things, laidAt: this.#laidAt, ...(this.#handedAfter !== undefined ? { handoff: this.#handedAfter } : {}), ...(this.#opened.size > 0 ? { opened: [...this.#opened].map(([name, open]) => ({ name, seen: open.seen })) } : {}), ...(this.#earlierNext.size > 0 ? { earlier: Object.fromEntries(this.#earlierNext) } : {}) };
+    return { things, ...(this.#handedAfter !== undefined ? { handoff: this.#handedAfter } : {}), ...(this.#opened.size > 0 ? { opened: [...this.#opened].map(([name, open]) => ({ name, seen: open.seen })) } : {}), ...(this.#earlierNext.size > 0 ? { earlier: Object.fromEntries(this.#earlierNext) } : {}) };
   }
 
   /**

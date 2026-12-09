@@ -332,19 +332,6 @@ export class Windows {
     return window;
   }
 
-  /**
-   * The characters to a token an agent's window laid what its builder placed at, where a window of
-   * its session was kept before (`KeptWindow.laidAt`; read as `open` reads it: `kept`, else its
-   * session's file where the run goes on in it, `again`): what its maker lays the things it hands at
-   * again, so that an unchanged thing is the same bytes. Undefined where none was kept.
-   */
-  async laidAt(made: { session: string; again?: boolean; kept?: KeptWindow }): Promise<number | undefined> {
-    if (made.kept !== undefined) return made.kept.laidAt;
-    if (made.again !== true) return undefined;
-    const path = await this.#path(made.session);
-    return path === undefined ? undefined : (await this.#read(path))?.laidAt;
-  }
-
   /** A kept file read back, where it is there and is one. */
   async #read(path: string): Promise<KeptFile | undefined> {
     const read = await this.#d.files.read(this.#d.scope, path).catch(() => undefined);

@@ -20,6 +20,7 @@ import { Transcripts } from "./transcripts";
 import { RunSessions } from "../sessions/runs";
 import type { SessionBook } from "../sessions/book";
 import type { CompactFacts } from "../sessions/compact";
+import type { RecordedAnswer } from "../sessions/file";
 import type { Hooks } from "../external/hooks";
 
 export interface AgentRunDeps {
@@ -48,7 +49,7 @@ export interface AgentRunDeps {
   /** The run's shared windows, which a reading tool's answer may go into (`into`); none: there are none here. */
   shared?(): SharedWindows | undefined;
   /** What an agent's session keeps of a call's answer, for an agent whose session is not one of the run's own (the turn's lead's, in the turn's file); none: only those. */
-  recorded?(agent: AgentRef, callId: string): Promise<{ file?: string } | undefined>;
+  recorded?(agent: AgentRef, callId: string): Promise<RecordedAnswer | undefined>;
 }
 
 /** What every agent of one run is made with: its gate, its kept requests, its transcript, its session. */
@@ -73,8 +74,13 @@ export class AgentRuns {
   }
 
   /** An agent's run is a session of its own: a sub-agent's (`agent`), a job's first agent (`job`), the agent the user talks with (`talk`), or a standing session's stretch (`standing`, whose lines go to its own root's file); `by` the call that started it, none for a job the owner started or a talk. */
-  session(agent: AgentRef, kind: "agent" | "job" | "talk" | "standing", by: ParentCall | undefined): void {
-    this.#sessions?.open(agent, kind, by);
+  session(agent: AgentRef, kind: "agent" | "job" | "talk" | "standing", by: ParentCall | undefined, laidAt?: number): void {
+    this.#sessions?.open(agent, kind, by, laidAt);
+  }
+
+  /** The characters to a token a session's start was laid at, as its opening names it (`RunSessions.laidAt`). */
+  laidAt(session: string, standing: boolean): Promise<number | undefined> {
+    return this.#sessions?.laidAt(session, standing) ?? Promise.resolve(undefined);
   }
 
   /** A summary of such an agent's own older calls (§11), kept in its session's file. */

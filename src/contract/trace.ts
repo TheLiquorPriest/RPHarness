@@ -272,9 +272,11 @@ export type TraceEvent =
   /**
    * A model call's answer, whole: its text, its thinking where the provider gave it, its tool calls,
    * why it stopped, its tokens, its time; or its failure. `cache`: what it asked of its provider's
-   * cache and what came of it, where the model layer said what it asked.
+   * cache and what came of it, where the model layer said what it asked. `pastWindow`: its provider
+   * read the request past the model's window and answered (pi-ai's `isContextOverflow`, given the
+   * window): the answer stands, and nothing is sent again.
    */
-  | { kind: "call_ended"; call: number; model: string; text: string; thinking?: string; toolCalls: ToolCallView[]; stop: string; usage: Usage; ms: number; error?: string; cache?: CallCache }
+  | { kind: "call_ended"; call: number; model: string; text: string; thinking?: string; toolCalls: ToolCallView[]; stop: string; usage: Usage; ms: number; error?: string; cache?: CallCache; pastWindow?: true }
   /**
    * A model call failed (§13.2), told just after its end: what broke it (`failure`), the provider's
    * or the layer's words, where in the call it broke (`at`), and the HTTP status where there was one.

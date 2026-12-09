@@ -510,8 +510,8 @@ export class Seat {
       }
     }
     const last = loop.state.messages.at(-1);
-    // pi durable answers a context that ends in a user message or results; an agent whose whole input is its fixed context has none of its own yet, and one that begins from what it was given has none in its context.
-    if (last === undefined || last.role === "assistant" || (given && written.length === 0)) await handle.submit({ type: "write", entry: { kind: START, model: [{ role: "user", content: [], timestamp: Date.now() }] } }, context);
+    // pi durable answers a context that ends in a user message or results; an agent whose whole input is its fixed context has none of its own yet, and one that begins from what it was given has none in its context. A run that goes on after the runner took its last answer out (to send its request again) has a context that still ends in it.
+    if (last === undefined || last.role === "assistant" || (given && written.length === 0) || (messages === undefined && loop.answerTakenOut)) await handle.submit({ type: "write", entry: { kind: START, model: [{ role: "user", content: [], timestamp: Date.now() }] } }, context);
     const submitted = await handle.submit({ type: "continue" }, context);
     await submitted.wait(context);
     await handle.waitForIdle(context);

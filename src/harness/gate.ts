@@ -26,6 +26,7 @@ import type { RuleRun } from "../files/api";
 import type { Fired } from "../loop/rules";
 import type { ParentCall, RunTrace } from "../loop/trace";
 import type { Bounded, GateAfter, GateBefore, GateCall, LoopToolResult, ToolGate } from "../loop/types";
+import type { RecordedAnswer } from "../sessions/file";
 import type { HeldTool } from "../tools/registry";
 import { answer, type Words } from "../tools/kit";
 import { keptReaches } from "../tools/files";
@@ -86,7 +87,7 @@ export interface GateDeps {
   /** Whether a question asked of a reading tool has a reader to answer it (`tools.reader` names one, and the caller is not a reader). */
   reader: boolean;
   /** What the caller's session keeps of a call's answer (`ResultEntry`): the file that holds it whole, where one does; undefined where the session keeps nothing of it. */
-  recorded?(callId: string): Promise<{ file?: string } | undefined>;
+  recorded?(callId: string): Promise<RecordedAnswer | undefined>;
   /** The run's shared windows, which a reading tool's answer may go into (`into`); none: there are none here. */
   shared?: SharedWindows;
 }
@@ -127,8 +128,8 @@ export class TurnGate implements ToolGate {
   /** What a hook before a call added, by its id: it comes back with the call's result. */
   readonly #added = new Map<string, string[]>();
   readonly #failing: FailingWrites;
-  /** Each answer as this gate laid it, by its call: the file that holds it whole, where one does (its `kept`); one with none was laid whole. */
-  readonly #laid = new Map<string, { path?: string }>();
+  /** Each answer as this gate laid it, by its call: the file that holds it whole, where one does (its `kept`), or that it was cut and its whole kept nowhere (`notKept`); one with neither was laid whole. */
+  readonly #laid = new Map<string, RecordedAnswer>();
 
   constructor(deps: GateDeps) {
     this.#d = deps;
@@ -223,7 +224,7 @@ export class TurnGate implements ToolGate {
       const put = await this.#into(call, read, into);
       if (put !== undefined && "line" in put) {
         const kept = read.kept ?? saved;
-        this.#laid.set(call.callId, kept !== undefined ? { path: kept } : {});
+        this.#laid.set(call.callId, kept !== undefined ? { file: kept } : {});
         const lines = (shown: readonly string[]): ToolContent[] => shown.map((text) => ({ type: "text", text }));
         return { result: { content: lines([put.line, ...beside]), ...(read.details !== undefined ? { details: read.details } : {}), ...(kept !== undefined ? { kept } : {}) }, read: lines([put.line, ...texts, ...beside]), remind };
       }
@@ -235,7 +236,7 @@ export class TurnGate implements ToolGate {
     // Where the answer stands whole, kept with it: the file its own tool named or the one a cut kept (both on the answer already), else the read as saved.
     const final = bounded.result.kept !== undefined || saved === undefined ? bounded : { ...bounded, result: { ...bounded.result, kept: saved } };
     const path = final.result.kept;
-    this.#laid.set(call.callId, path !== undefined ? { path } : {});
+    this.#laid.set(call.callId, path !== undefined ? { file: path } : final.result.notKept === true ? { notKept: true } : {});
     if (ahead.length === 0) return { ...final, remind };
     return { result: { ...final.result, content: [...ahead, ...final.result.content] }, read: [...ahead, ...(final.read ?? final.result.content)], remind };
   }
@@ -293,7 +294,9 @@ export class TurnGate implements ToolGate {
       if (into.life === "turn" && !turn) return not({ no_turn: true });
       const life = into.life ?? (turn ? "turn" : "scene");
       const made = await shared.make(d.agent, into.name, { life, parts: [{ name: part, text }] });
-      return "ok" in made ? written({ made: true, [life]: true }) : refused(made);
+      if ("ok" in made) return written({ made: true, [life]: true });
+      // A life whose place the run has is checked above, so a window not made for want of its place is one whose places could not be read (`SharedWindows.make`'s `no_window`).
+      return made.refused === "no_window" ? not({ failed: true }) : refused(made);
     }
     if (shared.role(d.agent, into.name) !== "owner") return not({ not_yours: true });
     const replaced = read.ok.parts.some((one) => one.name === part);
@@ -331,8 +334,8 @@ export class TurnGate implements ToolGate {
    * answer). It names the file its whole stands in, as this gate laid it or as the agent's session
    * keeps that answer (`recorded`), and gives the size and the outline of what that file holds. Only
    * an answer that names no such file is kept, under its call's name and `.rescued`: such an answer was
-   * laid whole, and `text` is its whole. Where nothing is known of it, or its file cannot be read,
-   * there is no line that would be true of it. `scale`: how far the provider's own count of the
+   * laid whole, and `text` is its whole. Where nothing is known of it, its file cannot be read, or it
+   * was cut and its whole kept nowhere (`notKept`), there is no line that would be true of it. `scale`: how far the provider's own count of the
    * refused request is past the harness's, which its size is counted with. Undefined for an answer
    * within that door.
    */
@@ -341,8 +344,9 @@ export class TurnGate implements ToolGate {
     const at = d.door?.tokens(call.tool) ?? d.door?.every ?? 0;
     const ratio = this.#ratio() / Math.max(1, scale);
     const laid = this.#laid.get(call.callId) ?? (await d.recorded?.(call.callId));
-    if (laid === undefined) return undefined;
-    const stands = "path" in laid ? laid.path : "file" in laid ? laid.file : undefined;
+    // Nothing known of it, or a cut whose whole is kept nowhere: no line would be true of it.
+    if (laid === undefined || laid.notKept === true) return undefined;
+    const stands = laid.file;
     if (stands !== undefined) {
       const read = await d.files.read(d.scope, stands).catch(() => undefined);
       if (read?.status !== "read" || !pastDoor(read.text.length, at, ratio)) return undefined;
@@ -495,7 +499,7 @@ export class TurnGate implements ToolGate {
     const said = [line, notKept, ...beside].filter((text): text is string => text !== undefined);
     const read = [...content, ...lines([...shownReports, ...shownAdded, ...said])];
     // The answer as it is kept names the file that holds it whole.
-    const kept = path === undefined ? {} : { kept: path };
+    const kept = path === undefined ? { notKept: true as const } : { kept: path };
     if (reports.length > 0) return { result: { ...result, ...kept, content, reports: [...shownReports, ...said] }, read };
     return { result: { ...result, ...kept, content: [...content, ...lines(said)] }, read };
   }

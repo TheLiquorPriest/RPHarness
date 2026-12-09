@@ -55,7 +55,7 @@ import { createHash } from "node:crypto";
 
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { AnthropicMessagesCompat, Api, AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, CacheRetention, Message, Model, ModelThinkingLevel, MutableModels, OpenAICompletionsCompat, OpenAIResponsesCompat, SimpleStreamOptions, ThinkingBudgets, ThinkingLevel, ToolChoice, TranscriptContext } from "@earendil-works/pi-ai";
-import { createAssistantMessageEventStream, getCurrentTools } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, getCurrentTools, isContextOverflow } from "@earendil-works/pi-ai";
 import { DEFAULT_THINKING_BUDGETS, MIN_ANSWER_TOKENS, clampReasoning } from "@earendil-works/pi-ai/api/simple-options";
 import { clampThinkingLevel } from "@earendil-works/pi-ai/models";
 import type { JsonObject, JsonValue, ModelLimits, Scope, ToolsAs, UserScope } from "../contract";
@@ -858,8 +858,10 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
         tried -= 1;
         continue;
       }
+      // Pi's verdict on the answer the try ended with, given the model's window: a request too long for its model, whatever its status.
+      const overflow = isContextOverflow(failed, model.contextWindow > 0 ? model.contextWindow : undefined);
       // Google's client goes out through no fetch of the layer's: its status is the one its words lead with.
-      const broke = failureOf(failureWords(failed.errorMessage ?? ""), factsOf(failed), failed.provider);
+      const broke = failureOf(failureWords(failed.errorMessage ?? ""), { ...factsOf(failed), ...(overflow ? { overflow: true } : {}) });
       // A refusal is made again here as `calls.refusalRetries` says, any other as its connection's count says, else `calls.retries`; a run that makes it again itself said 0.
       if (ended.aborted || !retried(again, broke, tried, ask.retries ?? retriesOf(again, broke, connection.retries))) {
         const ending = await failure(failed);

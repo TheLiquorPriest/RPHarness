@@ -39,6 +39,11 @@ export interface ToolResult {
    * What a session carries of the answer into later turns names it too. Never sent to the model.
    */
   kept?: string;
+  /**
+   * RPH cut this answer to fit and could not keep its whole anywhere (it says so beside it): what is
+   * carried of it is the cut, and no file holds it whole. Never sent to the model.
+   */
+  notKept?: true;
 }
 
 /** A text a reader is handed, by the name it is told it under (an entry's id, a stretch of the chat, a file's path, a record's name). */

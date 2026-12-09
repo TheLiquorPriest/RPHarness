@@ -1,7 +1,7 @@
 // The folder host's file port (§5, §5.1): reads and finds over the agents' view, and writes held to
-// where each writer may write. An agent's write in a turn goes in the turn's journal, so the lead
-// can drop that agent's writes (§13.4). A scope that names only the user sees the shipped and global
-// levels alone, and writes nowhere.
+// where each writer may write. An agent's write in a turn, save one in its own folder, which lasts
+// from turn to turn, goes in the turn's journal, so the lead can drop that agent's writes (§13.4). A
+// scope that names only the user sees the shipped and global levels alone, and writes nowhere.
 
 import { createHash, type Hash } from "node:crypto";
 import { appendFile, mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
@@ -329,16 +329,17 @@ export function folderFiles(site: Site, serial: Serial): FilesPort {
       // With no chat in view, what is found is a level every chat shares, no one's to write through the port; save a job's own notes and session folder.
       const run = runOf(scope);
       if (run === undefined || (run.chat === undefined && lookup.at.level !== "chat")) return refusal(scope, lookup.at.path, "mounted", by);
-      const reason = refusalFor(lookup.at, writableFor(folderPlaces(run, by === "harness" ? undefined : by), by));
+      const places = folderPlaces(run, by === "harness" ? undefined : by);
+      const reason = refusalFor(lookup.at, writableFor(places, by));
       if (reason !== undefined) return refusal(scope, lookup.at.path, reason, by);
       return serial.run(lookup.at.disk, async () => {
         // Found again in this file's turn, so a write that waited sees what the one before it left.
         const again = await locate(loc, path);
         if (!again.ok) return refusal(scope, again.path, again.reason, by);
-        // An agent's write in a turn keeps the file's old text in the turn's journal; any other append runs on the file's running hash.
-        const journaled = by !== "harness" && run.turn !== undefined;
+        // An agent's write in a turn keeps the file's old text in the turn's journal; any other append runs on the file's running hash. A write in its own folder is not the turn's: that folder lasts from turn to turn.
+        const journaled = by !== "harness" && run.turn !== undefined && !(places.own !== undefined && again.at.path.startsWith(places.own));
         const { result, old } = await apply(again.at, op, running, journaled);
-        if (result.status === "written" && by !== "harness" && run.turn !== undefined) {
+        if (result.status === "written" && journaled && typeof by === "object" && run.turn !== undefined) {
           const line: JournalLine = { agent: by, path: result.path, before: old, after: result.hash };
           const journal = journalPath(site, run.chat, run.turn);
           await mkdir(dirname(journal), { recursive: true });

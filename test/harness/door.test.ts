@@ -240,6 +240,9 @@ test("a caller whose file tools do not reach the kept whole: its line names no f
   expect(path).toStartWith(`${places.own}cache/given/`);
   const whole = await own.host.files.read(request("t1").scope, path!);
   expect(whole.status === "read" ? whole.text : "").toBe(LEDGER);
+  // Kept as the harness keeps its own: in no journal of the turn's writes under the agent's name, so dropping its writes leaves it.
+  const journals = await Promise.all((await Array.fromAsync(new Bun.Glob("**/writes.jsonl").scan({ cwd: own.dir, absolute: true }))).map((file) => readFileSync(file, "utf8")));
+  expect(journals.join("")).not.toContain("cache/given/");
 });
 
 test("a lead's session opened before its tools took whole and into: its gate goes by the schema it was declared, acts on neither, and its line names neither", async () => {
@@ -459,4 +462,40 @@ test("a talk's next message lays what it was handed the same, byte for byte, tho
   expect(all(first!)).toMatch(/\[At hand: given:file:persistent-workspace\/note\.md, \d+ tokens/);
   expect(next!.messages.slice(0, fixed)).toEqual(first!.messages.slice(0, fixed));
   expect(next!.tools).toEqual(first!.tools);
+});
+
+test("a turn with a lead and a helper that let nothing go writes no window of either, on a seat and off one; the helper's session names in its opening the ratio its item at hand was laid at", async () => {
+  const GIVEN = "---\nname: helper\ndescription: Fixture helper.\nmodel: default\ntools: [file_read, window]\ngiven: [at-hand:file:persistent-workspace/note.md]\n---\nFixture helper: you read what you are asked.\n";
+  const NOTE = Array.from({ length: 40 }, (_, n) => `Fixture note ${n}: the tide turned at the pier.`).join("\n");
+  for (const durable of [true, false]) {
+    const s = (open = await stage({
+      durable,
+      files: { ".agents/chief.md": lead(["delegate"]), ".agents/helper.md": GIVEN, [`${PLACE}note.md`]: NOTE },
+      answers: [call("delegate", { agent: "helper", brief: "Fixture: read the note." }, "d-1"), { pieces: [{ text: "Fixture: read." }] }, REPLY],
+    }));
+    expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+    expect(all(s.model.requests[1]!)).toMatch(/\[At hand: given:file:persistent-workspace\/note\.md, \d+ tokens/);
+    expect([durable, await Array.fromAsync(new Bun.Glob("**/cache/window/**").scan({ cwd: s.dir }))]).toEqual([durable, []]);
+    if (!durable) {
+      const opening = (await Array.fromAsync(new Bun.Glob("**/*.jsonl").scan({ cwd: s.dir, absolute: true }))).map((path) => JSON.parse(readFileSync(path, "utf8").split("\n")[0]!) as { type: string; agent?: string; laidAt?: number }).find((header) => header.type === "session" && header.agent === "helper");
+      expect(opening?.laidAt).toBe(3.2);
+    }
+    await s.close();
+    open = undefined;
+  }
+});
+
+test("a reading tool reached through tool_use whose own file leaves whole out: the door's line names whole of neither, as tool_search handed each", async () => {
+  // file_read, reached through tool_use too, has its own file leave whole out as well: else its line would offer the whole for both.
+  const shipped = readFileSync(new URL("../../guidance/.tools/file_read.md", import.meta.url), "utf8");
+  const s = (open = await stage({
+    files: { ".agents/chief.md": lead(["tool_search", "tool_use"]), ".tools/survey.md": "---\nleaves_out: [whole]\n---\nFixture survey of the harbor.\n", ".tools/file_read.md": shipped.replace("---\n", "---\nleaves_out: [whole]\n") },
+    tools: { survey: survey(LEDGER) },
+    answers: [call("tool_use", { name: "survey", args: {} }, "u-1"), REPLY],
+  }));
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  const line = answered(s.model.requests[1]!.messages, "u-1");
+  expect(line).toStartWith("[survey answered ");
+  expect(line).toContain("file_read with that path reads a part of it (by lines)");
+  expect(line).not.toContain("whole true");
 });

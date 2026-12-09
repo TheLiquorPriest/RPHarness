@@ -223,10 +223,15 @@ export class Compactor {
     return { ...(window !== undefined && window > 0 ? { window } : {}), reserve: this.#d.settings.reserveTokens, resend: this.#d.settings.overflowTries, check: (request) => this.check(request) };
   }
 
+  /** The characters to a token its agent is counted at: as its runner counts it now (`RunTrace.ratioOf`), after a fallback or under a stand-in too; before its first call, its connection's. */
+  #ratio(): number {
+    return this.#d.trace.ratioOf(this.#d.agent.id) ?? ratioOn(this.#d.terms, this.#d.connection);
+  }
+
   /** What to put in place before `request` goes out: nothing, or the spans the compaction gives. */
   async check(request: PendingRequest): Promise<readonly RequestSpan[] | undefined> {
     const d = this.#d;
-    const ratio = ratioOn(d.terms, d.connection);
+    const ratio = this.#ratio();
     const window = request.window ?? 0;
     const fits = window > 0 ? window - request.reserve : Number.POSITIVE_INFINITY;
     const refused = request.refused !== undefined;
@@ -305,7 +310,7 @@ export class Compactor {
    */
   async #summarize(parts: { compaction: TemplatePart | undefined; carried: TemplatePart | undefined }, layout: MaterialFields, summary: string | undefined, turns: readonly JsonObject[], fits: number): Promise<string | undefined> {
     const d = this.#d;
-    const ratio = ratioOn(d.terms, d.connection);
+    const ratio = this.#ratio();
     const instructions = parts.compaction?.render().text.trim() ?? "";
     if (instructions === "" || turns.length === 0) {
       d.log.warn("Nothing can be summarized: the compaction part, or what it would summarize, is empty. The run goes on as it is.", { agent: d.agent.id });

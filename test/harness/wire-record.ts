@@ -12,7 +12,26 @@ import { join } from "node:path";
 export const RECORD = process.env.RPH_WIRE_RECORD === "1";
 
 /** Pi Durable's own words for a compaction (its summarizer's instructions and transcript, its framing of a summary, its failures), none of which any request may carry (4.86). */
-export const PI_WORDS: readonly string[] = ["You are a context summarization assistant", "Create a structured context checkpoint summary", "The conversation history before this point was compacted", "Additional focus:", "[Tool result]:", "Summarization failed", "Summarization hit the token limit", "Compaction failed", "Compaction was interrupted", "Context overflow"];
+export const PI_WORDS: readonly string[] = [
+  "You are a context summarization assistant",
+  "Create a structured context checkpoint summary",
+  "The conversation history before this point was compacted",
+  "<summary>",
+  "<conversation>",
+  "Additional focus:",
+  "[User]:",
+  "[Assistant]:",
+  "[Assistant tool calls]:",
+  "[Tool result]:",
+  "more characters truncated",
+  "Summarization failed",
+  "Summarization hit the token limit",
+  "Summarization attempted to call a tool",
+  "Summarization produced no text",
+  "Compaction failed",
+  "Compaction was interrupted",
+  "Context overflow",
+];
 
 /** That no request carries any of Pi's own words for a compaction. */
 export function holdsNoPiWords(requests: readonly Wired[]): void {

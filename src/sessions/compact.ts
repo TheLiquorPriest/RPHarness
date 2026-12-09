@@ -206,12 +206,6 @@ export function olderWork(messages: readonly AgentMessage[], start: number, keep
 /** What a summarizer makes its calls with: the agent's own model, connection and terms, each call in a session of its own; and his hooks, asked before each summary. */
 export type SummarizerDeps = Pick<CompactorDeps, "agent" | "trace" | "model" | "connection" | "terms" | "texts" | "budget" | "ids" | "log" | "ended" | "keep" | "loop" | "track" | "stopped" | "hooks">;
 
-/** Where a summary made in pieces has got to: the summary written so far, and how many of its turns are still to be summarized. A summarizer given one goes on from it. */
-export interface SummaryMemo {
-  written: string | undefined;
-  left: number;
-}
-
 /** One summary to make: why, the parts as they stand, its material laid out by `layout` (`summary` the one it follows, `turns` what it stands for), and the room a call of it has. */
 export interface SummaryAsk {
   reason: CompactReason;
@@ -223,10 +217,6 @@ export interface SummaryAsk {
   fits: number;
   /** The request the summary is made for: its stop ends the summary's calls. */
   signal?: AbortSignal;
-  /** Where a summary begun before has got to: its pieces done are not summarized again. */
-  memo?: SummaryMemo;
-  /** Told after each piece is written, where the summary has got to. */
-  kept?(memo: SummaryMemo): void;
 }
 
 /** The run's own work as a summary's material, laid out by the carried part's `run`: its calls and results as `workItems` lays them, after `prior`, a summary of its own written before, which it follows. What the run was started with is not in `work`: it is laid again as it is. */
@@ -282,15 +272,14 @@ export class Summarizer {
       const fields = ask.layout(before, piece);
       return fields === undefined ? "" : (ask.parts.carried?.render(fields).text.trim() ?? "");
     };
-    let written = ask.memo !== undefined ? ask.memo.written : ask.summary;
-    let left: readonly JsonObject[] = ask.memo !== undefined ? ask.turns.slice(ask.turns.length - ask.memo.left) : ask.turns;
+    let written = ask.summary;
+    let left: readonly JsonObject[] = ask.turns;
     while (left.length > 0) {
       const { piece, rest } = nextPiece(left, ask.fits, (some) => tokensOf(instructions, ratio) + tokensOf(laid(written, some), ratio));
       const next = await this.#call(instructions, laid(written, piece), ask.signal);
       if (next === undefined) return undefined;
       written = next;
       left = rest;
-      ask.kept?.({ written, left: left.length });
     }
     return written;
   }

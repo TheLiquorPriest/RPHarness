@@ -52,6 +52,8 @@ export function promptTool(deps: PromptToolsDeps): OwnTool {
     name: "prompt",
     family: "prompt",
     tier: "read",
+    // It reads the turn's prompt: run again after a crash cut it off, it does so again and changes nothing anyone keeps.
+    replay: "safe",
     reading: true,
     description: own?.description ?? "",
     parameters: argumentsOf({ names: { type: "array", items: { type: "string" } } }, [], own),

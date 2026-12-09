@@ -20,6 +20,8 @@ export function jobTools(work: JobsWork, texts: ReadonlyMap<string, ToolText>, m
       name: JOB_LIST,
       family: "jobs",
       tier: "read",
+      // It lists the jobs: run again after a crash cut it off, it does so again and changes nothing anyone keeps.
+      replay: "safe",
       description: texts.get(JOB_LIST)?.description ?? "",
       parameters: argumentsOf({}, [], texts.get(JOB_LIST)),
       run: (_args, ctx) => work.listFor(ctx, most),
@@ -28,6 +30,8 @@ export function jobTools(work: JobsWork, texts: ReadonlyMap<string, ToolText>, m
       name: JOB_READ,
       family: "jobs",
       tier: "read",
+      // It reads a job: run again after a crash cut it off, it does so again and changes nothing anyone keeps.
+      replay: "safe",
       reading: true,
       description: texts.get(JOB_READ)?.description ?? "",
       parameters: argumentsOf({ job: { type: "string" } }, ["job"], texts.get(JOB_READ)),

@@ -8,9 +8,13 @@
 // does not fit is the harness's own line, laid out from data (each argument, whether it was left out,
 // the choices its schema names). So the check is compiled here with pi-ai's very options, and its
 // errors are read as pi-schema gives them; no text of pi's is read back.
+//
+// And what of a call's arguments reaches its tool: none its agent was handed the tool without
+// (`handedOnly`), whichever engine runs the call.
 import { compile, type CoercingValidator, type JsonSchema } from "@earendil-works/pi-schema";
 import { formats } from "@earendil-works/pi-schema/formats";
-import type { JsonValue } from "../contract";
+import type { JsonObject, JsonValue } from "../contract";
+import type { LoopHeldTool } from "./types";
 
 /** One argument that did not fit its tool: where (a dotted path), and whether the call left it out. A plain shape, so it goes into a file's fields as it is. */
 export type Misfit = { argument: string; missing: boolean };
@@ -50,4 +54,18 @@ export function check(schema: JsonSchema, args: JsonValue): Checked {
     misfits.push({ argument, missing: error.keyword === "required" });
   }
   return { misfits };
+}
+
+/**
+ * A call's arguments without those its agent was handed its tool without: the ones its file leaves
+ * out (`leftOut`), which the call sent anyway and which its answer then says were dropped, and the
+ * ones the harness added (`added`: \`whole\`, \`into\`), which are the gate's and reach no tool.
+ */
+export function handedOnly(tool: Pick<LoopHeldTool, "leftOut" | "added">, args: JsonObject): { args: JsonObject; leftOut: string[] } {
+  const leftOut = (tool.leftOut ?? []).filter((name) => Object.hasOwn(args, name));
+  const added = (tool.added ?? []).filter((name) => Object.hasOwn(args, name));
+  if (leftOut.length === 0 && added.length === 0) return { args, leftOut };
+  const kept: JsonObject = {};
+  for (const [name, value] of Object.entries(args)) if (!leftOut.includes(name) && !added.includes(name)) kept[name] = value;
+  return { args: kept, leftOut };
 }

@@ -147,6 +147,8 @@ export function toolSearch(deps: ToolSearchDeps): OwnTool {
     name: TOOL_SEARCH,
     family: FAMILY,
     tier: "read",
+    // It searches the tools within the agent's reach: run again after a crash cut it off, it does so again and changes nothing anyone keeps.
+    replay: "safe",
     description: own?.description ?? "",
     parameters: argumentsOf({ words: { type: "string" }, limit: { type: "integer", minimum: 1 }, guide: { type: "string" } }, [], own),
     async run(args, ctx) {

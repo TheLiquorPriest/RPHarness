@@ -7,12 +7,13 @@
 // which alone is pi's transcript; and the call's model, effort, sampling and longest answer, decided
 // for that request alone. Also per request: the user's limits, and the agent's session, which pi
 // hands every request so the provider's cache knows it. Per tool call, at the moments pi
-// offers for them (§13.3): in `beforeToolCall`, the run's limits (no tool starts once one is
-// reached, and the work ends at it) and the gate (the host's switches, the user's permission and
-// word, the rules on the arguments), whose refusal or hold pi gives as the call's answer in the
-// tool's place; in `afterToolCall`, the rules on the result, the bound on what the model reads of the
-// call, and whether a question ends the work. A tool found through `tool_use` goes through the
-// same two hooks under its own name (`runAs`, by pi's `runToolCall`). A stop waits neither on a tool
+// offers for them (§13.3; on a seat, Pi's tool task: `LoopCalls`): before the call, the run's limits
+// (no tool starts once one is reached, and the work ends at it) and the gate (the host's switches,
+// the user's permission and word, the rules on the arguments), whose refusal or hold is the call's
+// answer in the tool's place; after it, the rules on the result, the bound on what the model reads
+// of the call, and whether a question ends the work; and the runner's words for a call the engine
+// answered itself. A tool found through `tool_use` goes through the same steps under its own name
+// (`runAs`): its arguments checked against its own schema, then before and after it. A stop waits neither on a tool
 // nor on the gate. Per message: the text to the reply as it streams, rules on what is written (stop
 // the call, drop what was not shown, go on), the moment each tool call began to be written, and at
 // the moment the work would end, the rules due then as follow-ups. A message that makes no tool call
@@ -30,7 +31,7 @@
 // arguments cut short by the length limit, a call its hook blocked, a tool or the gate that threw),
 // the call is answered with the runner's texts or the gate's instead, which the harness reads from
 // files. A text the file does not have leaves the answer empty.
-import { runToolCall, type AfterToolCallContext, type AfterToolCallResult, type AgentEvent, type AgentMessage, type AgentOptions, type AgentRequestUpdate, type AgentTool, type AgentToolResult, type AgentTurnContext, type AgentTurnDecision, type BeforeToolCallContext, type BeforeToolCallResult, type StreamFn, type ThinkingLevel } from "@earendil-works/pi-agent-core";
+import type { AgentEvent, AgentMessage, AgentOptions, AgentRequestUpdate, AgentToolResult, AgentTurnContext, AgentTurnDecision, StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { calculateCost } from "@earendil-works/pi-ai/models";
 import { contentText, createAssistantMessageEventStream, createInitialSystemMessage, getCurrentTools, isContextOverflow, toToolDeclaration, type Api, type AssistantMessage, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type SystemMessage, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
 import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, LimitName, ReaderSource, RequestPart, RuleAction, SentItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage, UsageCost } from "../contract";
@@ -40,11 +41,11 @@ import { estimateOf, promptChars, promptTokens, type ProviderCount, requestToken
 import { ratioOn } from "../model/ratio";
 import { addUsage, Budget, countLimit, emptyUsage, type Left, type Room, usageOf } from "./budget";
 import { PlaceLine } from "./line";
-import { check, type Misfit } from "./check";
+import { check, handedOnly, type Misfit } from "./check";
 import type { ChannelMarks, TextChannel } from "./channel";
 import type { Fired, Judged, Judgment, QuestionRules, RunEndRules, StreamFired, StreamRules } from "./rules";
 import type { Counting, ParentCall, RunTrace } from "./trace";
-import type { AgentLimits, AgentLoop, AgentOutcome, Bounded, Declaration, LoopHeldTool, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, Joins, KeepRequest, LoopClock, LoopMaker, LoopTool, LoopToolCtx, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, ToolGate } from "./types";
+import type { AgentLimits, AgentLoop, AgentOutcome, Bounded, CallAnswer, CallBefore, CallEnding, LoopCalls, LoopHeldTool, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, Joins, KeepRequest, LoopClock, LoopMaker, LoopTool, LoopToolCtx, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, ToolGate } from "./types";
 import { isCutOff } from "./types";
 
 /** The limits a model call a tool makes is held to, as the agent's own calls are: on calls, and on tokens sent, written, and both. */
@@ -342,8 +343,13 @@ interface Stint {
    * left out.
    */
   readonly unclean: Set<string>;
-  /** The calls of the answer under way so far, its found tools left out: the count `limits.toolsPerAnswer` holds. */
-  answerCalls: number;
+  /**
+   * What the counts said of each call of the answer under way, by call id, taken for the whole answer
+   * in its order the first time any of its calls is asked about (its calls are asked about at once):
+   * the loop's count of the same call (`limits.repeats`), and the place of a call past the count of
+   * calls in one answer (`limits.toolsPerAnswer`). Its found tools are not counted again.
+   */
+  readonly counts: Map<string, { repeats?: LimitHit; past?: number }>;
   /** Calls whose result ended the agent's work: a question. */
   readonly ended: Set<string>;
   /** Calls that finished before any stop. */
@@ -352,8 +358,6 @@ interface Stint {
   readonly reminders: StreamFired[];
   /** A carrier's calls (`tool_use`) as they began, by call id: its own arguments, traced only if it carries no tool. */
   readonly carried: Map<string, { args: JsonValue }>;
-  /** A call's arguments as a hook before it changed them (§5.4 "Hooks"), by call id: the tool runs with them where they still fit its schema. */
-  readonly changed: Map<string, JsonValue>;
   /** The tool each carrier's call ran as itself (`runAs`), by the carrier's call id. */
   readonly ranAs: Map<string, string>;
   /** Questions put to the judging model about its messages, still unanswered. */
@@ -412,7 +416,12 @@ export class AgentRunner {
   /** The last tool call it made and how many times in a row, with the run's writes when it was made: the loop's count (`limits.repeats`). */
   #last: { key: string; writes: number; count: number } | undefined;
   /** Its tools by name, as the model was told them. */
+  /** Its tools as its loop is handed them, by name, in its definition's order. */
   readonly #tools = new Map<string, LoopHeldTool>();
+  /** Its tools as the runner runs them, by name. */
+  readonly #own = new Map<string, LoopTool>();
+  /** The found tool each carrier's call is running as itself (`runAs`), by the carrier's call id. */
+  readonly #found = new Map<string, LoopTool>();
   /** Its tools that carry a call of another tool (`LoopTool.carrier`). */
   readonly #carriers = new Set<string>();
   /** The opening block every request carries first: its instructions, and its tools as the model is told them (none when it has neither), as the engine under its loop resolves them from its first request on (`AgentLoop.declared`). The run's point never touches it (R-119). */
@@ -463,7 +472,17 @@ export class AgentRunner {
     const atOnce = options.limits?.toolsAtOnce ?? options.terms.toolsAtOnce;
     this.#line = atOnce !== undefined ? new PlaceLine(atOnce) : undefined;
     for (const tool of options.tools ?? []) {
-      this.#tools.set(tool.name, this.#piTool(tool, true));
+      this.#own.set(tool.name, tool);
+      this.#tools.set(tool.name, {
+        name: tool.name,
+        description: tool.description,
+        parameters: tool.parameters,
+        general: tool.general ?? { description: tool.description, parameters: tool.parameters },
+        ...(tool.sequential === true ? { sequential: true as const } : {}),
+        ...(tool.replay !== undefined ? { replay: tool.replay } : {}),
+        ...(tool.leftOut !== undefined && tool.leftOut.length > 0 ? { leftOut: tool.leftOut } : {}),
+        ...(tool.added !== undefined && tool.added.length > 0 ? { added: tool.added } : {}),
+      });
       if (tool.carrier === true) this.#carriers.add(tool.name);
     }
     this.#opening = createInitialSystemMessage(options.instructions, [...this.#tools.values()].map(toToolDeclaration));
@@ -480,13 +499,18 @@ export class AgentRunner {
       streamFn: (model, context, streamOptions) => this.#call(model, context, streamOptions),
       // The session goes with every request, so the provider's cache knows it (§13.3): a fork's, its caller's.
       sessionId: options.cacheSession ?? options.session,
-      beforeToolCall: (context, signal) => this.#beforeTool(context, signal),
-      afterToolCall: (context, signal) => this.#afterTool(context, signal),
       finishTurn: (turn) => this.#finishTurn(turn),
       // pi's loop names itself to providers by default (OpenRouter's attribution headers); RPH's calls go out as the user's own.
       identity: { attribution: null },
     };
-    this.#pi = options.loop(made, [...this.#tools.values()], (tool) => options.texts.unfinished?.({ tool }));
+    const calls: LoopCalls = {
+      before: (callId, tool, args, signal, again) => this.#before(callId, tool, args, signal, again),
+      execute: (callId, tool, args, signal) => this.#execute(callId, tool, args, signal),
+      after: (callId, tool, args, ending, signal) => this.#after(callId, tool, args, ending, signal),
+      unfinished: (tool) => options.texts.unfinished?.({ tool }),
+      leftOut: (tool, names) => options.texts.leftOut?.({ tool, arguments: names.join(", ") }),
+    };
+    this.#pi = options.loop(made, [...this.#tools.values()], calls);
     this.#pi.subscribe((event) => this.#onEvent(event));
   }
 
@@ -594,12 +618,11 @@ export class AgentRunner {
       results: new Map(),
       read: new Map(),
       unclean: new Set(),
-      answerCalls: 0,
+      counts: new Map(),
       ended: new Set(),
       finished: new Set(),
       reminders: [],
       carried: new Map(),
-      changed: new Map(),
       ranAs: new Map(),
       judging: new Set(),
       judged: [],
@@ -809,7 +832,7 @@ export class AgentRunner {
       await this.#o.stream?.fresh?.();
       const settings = this.#o.settings?.({ agent: this.agent, call: this.#calls + 1, model: this.#on.model.id }) ?? {};
       this.#settings = settings;
-      return { context: { messages: this.#prefilled(stint, this.#request()), tools: [...this.#tools.values()] }, model: settings.model ?? this.#on.model, thinkingLevel: settings.effort ?? this.#on.thinkingLevel ?? "off" };
+      return { context: { messages: this.#prefilled(stint, this.#request()) }, model: settings.model ?? this.#on.model, thinkingLevel: settings.effort ?? this.#on.thinkingLevel ?? "off" };
     } catch (error) {
       if (stint !== undefined) stint.failure = error instanceof Error ? error.message : String(error);
       throw error;
@@ -1298,7 +1321,7 @@ export class AgentRunner {
         }
         if (message.role !== "assistant" || !stint.calling) return;
         stint.calling = false;
-        stint.answerCalls = 0;
+        stint.counts.clear();
         if (stint.callTimer !== undefined) {
           this.#clock.clearTimeout(stint.callTimer);
           stint.callTimer = undefined;
@@ -1443,27 +1466,30 @@ export class AgentRunner {
   }
 
   /**
-   * A call pi answered itself, before its hook ran: a tool the agent does not hold, arguments cut
-   * short by the length limit, or arguments that do not fit (or are not JSON). Its answer is given
-   * the runner's text for it in place of pi's words. The answer's content is the very list pi turns
-   * into the call's result message right after this event, so changing it here is what the model reads.
+   * A call the engine answered itself, before the steps before it ran: a tool the agent does not
+   * hold, arguments cut short by the length limit, or arguments that do not fit (or are not JSON).
+   * Its answer is given the runner's text for it in place of the engine's words. The answer's content
+   * is the very list the call's result message is made of right after this event, so changing it
+   * here is what the model reads.
    */
   #reword(stint: Stint, callId: string, toolName: string, made: AgentToolResult): void {
-    const texts = this.#o.texts;
-    const tool = this.#tools.get(toolName);
-    let line: string | undefined;
-    if (tool === undefined) line = this.#o.reachable?.(toolName) === true ? (texts.notHeldReachable?.({ tool: toolName }) ?? texts.notFound?.({ tool: toolName })) : texts.notFound?.({ tool: toolName });
-    else if (stint.last?.stopReason === "length") line = texts.cutShort?.({ tool: toolName });
-    else {
-      const content = stint.last?.content ?? [];
-      const at = content.findIndex((piece) => piece.type === "toolCall" && piece.id === callId);
-      const part = content[at];
-      const call = part?.type === "toolCall" ? part : undefined;
-      // Arguments that are not JSON were read from nothing but the text the model wrote: that text is what was sent.
-      line = this.#invalid(tool, (call?.arguments ?? {}) as JsonValue, call?.argumentsError === undefined ? undefined : (stint.sent.get(at) ?? ""));
-    }
+    const line = this.#notRun(stint, callId, toolName, !this.#tools.has(toolName));
     const content: TextContent[] = line === undefined ? [] : [{ type: "text", text: line }];
     made.content.splice(0, made.content.length, ...content);
+  }
+
+  /** The runner's words for a call that never ran because the agent holds no tool of its name (`unavailable`), or because its arguments were cut short or did not fit. */
+  #notRun(stint: Stint, callId: string, toolName: string, unavailable: boolean): string | undefined {
+    const texts = this.#o.texts;
+    const tool = this.#tools.get(toolName);
+    if (unavailable || tool === undefined) return this.#o.reachable?.(toolName) === true ? (texts.notHeldReachable?.({ tool: toolName }) ?? texts.notFound?.({ tool: toolName })) : texts.notFound?.({ tool: toolName });
+    if (stint.last?.stopReason === "length") return texts.cutShort?.({ tool: toolName });
+    const content = stint.last?.content ?? [];
+    const at = content.findIndex((piece) => piece.type === "toolCall" && piece.id === callId);
+    const part = content[at];
+    const call = part?.type === "toolCall" ? part : undefined;
+    // Arguments that are not JSON were read from nothing but the text the model wrote: that text is what was sent.
+    return this.#invalid(tool, (call?.arguments ?? {}) as JsonValue, call?.argumentsError === undefined ? undefined : (stint.sent.get(at) ?? ""));
   }
 
   /**
@@ -1526,13 +1552,14 @@ export class AgentRunner {
    * back here as itself. A stop does not wait on the gate (a permission still asked, say): the call
    * never runs.
    */
-  async #beforeTool(context: BeforeToolCallContext, signal?: AbortSignal): Promise<BeforeToolCallResult | undefined> {
+  async #before(id: string, name: string, args: JsonValue, signal: AbortSignal | undefined, again = false): Promise<CallBefore> {
     const stint = this.#stint;
     if (stint === undefined || stint.halt !== undefined || stint.cut !== undefined) return { block: true };
-    const { id, name } = context.toolCall;
     // A limit the work has spent past (tokens), here or above it, holds the tool and is named. A count of calls or of tool rounds is reached by the very call that asked for it, which was within the limit: it holds the next call (`#call`), not this call's tools (R-194).
     // The same call again, nothing written since, as many times in a row as `limits.repeats` says, ends the work at the loop's count, as a limit spent does.
-    const hit = this.#budget.reached(this.agent).find((reached) => !countLimit(reached)) ?? this.#looped(name, context.args as JsonValue);
+    // A call asked about again (a wake) was counted at its first pass, which let it on.
+    const counted = again ? {} : this.#countsOf(stint, id);
+    const hit = this.#budget.reached(this.agent).find((reached) => !countLimit(reached)) ?? counted.repeats;
     if (hit !== undefined) {
       this.#halt(stint, { status: "limit", hit });
       // A found tool is recorded as itself, whether its carrier had begun or not.
@@ -1543,22 +1570,20 @@ export class AgentRunner {
       const refused: CallRefusal = { by: "limit", hit };
       stint.refusals.set(id, refused);
       // A write so stopped still names its lane and the permission it would have run under.
-      const args = named?.args ?? (context.args as JsonValue);
-      const permission = await this.#o.gate?.permissionOf?.({ agent: this.agent, callId: id, tool, args });
+      const permission = await this.#o.gate?.permissionOf?.({ agent: this.agent, callId: id, tool, args: named?.args ?? args });
       // It never started: answered with a line of its own, the one the transcript keeps for it (`#settle`); the `limit` record before it says which.
       const line = this.#o.texts.notStarted?.({ tool });
       this.#emit(stint, { kind: "tool_ended", callId: id, tool, result: { content: line === undefined ? [] : [{ type: "text", text: line }], error: true }, clean: false, endedRun: false, ms: 0, ...(permission !== undefined ? { permission } : {}), refused });
       return { block: true };
     }
     // A call of the answer past its count of tool calls (`limits.toolsPerAnswer`) is answered, not run: a carrier's call counts, the tool it carries does not count again.
-    const most = this.#o.limits?.toolsPerAnswer;
-    if (most !== undefined && (this.#carriers.has(name) || !stint.carried.has(id)) && ++stint.answerCalls > most) {
-      stint.refusals.set(id, { by: "answer", max: most });
-      const line = this.#o.texts.pastAnswerCount?.({ tool: name, max: most });
-      return this.#blocked(stint, { agent: this.agent, callId: id, tool: name, args: context.args as JsonValue }, { content: line === undefined ? [] : [{ type: "text", text: line }] }, []);
+    if (counted.past !== undefined) {
+      stint.refusals.set(id, { by: "answer", max: counted.past });
+      const line = this.#o.texts.pastAnswerCount?.({ tool: name, max: counted.past });
+      return this.#blocked(stint, { agent: this.agent, callId: id, tool: name, args }, { content: line === undefined ? [] : [{ type: "text", text: line }] }, []);
     }
     if (this.#carriers.has(name)) return undefined;
-    const call: GateCall = { agent: this.agent, callId: id, tool: name, args: context.args as JsonValue };
+    const call: GateCall = { agent: this.agent, callId: id, tool: name, args };
     const gate = this.#o.gate;
     if (gate === undefined) return undefined;
     let before: GateBefore | undefined;
@@ -1585,8 +1610,28 @@ export class AgentRunner {
       return this.#blocked(stint, call, { content: [{ type: "text", text: before.hold.text.trimEnd() }] }, before.remind.map((fired) => fired.text.trimEnd()));
     }
     if (before.remind.length > 0) stint.argued.set(id, before.remind);
-    if (before.args !== undefined) stint.changed.set(id, before.args);
-    return undefined;
+    // A hook's change of the arguments holds where they still fit the tool's own schema; else the call runs as the model wrote it.
+    const tool = this.#own.get(name);
+    const fitted = before.args === undefined || tool === undefined ? undefined : check(tool.parameters, before.args);
+    return fitted !== undefined && "args" in fitted && typeof fitted.args === "object" && fitted.args !== null && !Array.isArray(fitted.args) ? { args: fitted.args } : undefined;
+  }
+
+  /**
+   * What the counts say of a call of the answer under way (`Stint.counts`), taken for the whole answer
+   * in its order at the first call of it asked about, since its calls are asked about at once: each
+   * call of the answer counts once, in its place, whenever and however often it is asked about. A
+   * found tool (carried) is counted as its carrier was.
+   */
+  #countsOf(stint: Stint, id: string): { repeats?: LimitHit; past?: number } {
+    const known = stint.counts.get(id);
+    if (known !== undefined) return known;
+    const most = this.#o.limits?.toolsPerAnswer;
+    const calls = (stint.last?.content ?? []).filter((part): part is ToolCall => part.type === "toolCall");
+    calls.forEach((call, at) => {
+      const repeats = this.#looped(call.name, call.arguments as JsonValue);
+      stint.counts.set(call.id, { ...(repeats !== undefined ? { repeats } : {}), ...(most !== undefined && at >= most ? { past: most } : {}) });
+    });
+    return stint.counts.get(id) ?? {};
   }
 
   /**
@@ -1606,18 +1651,18 @@ export class AgentRunner {
   }
 
   /**
-   * A call answered in its tool's place (pi blocks it): its answer and the texts after it held to the
-   * bound, kept as pi keeps a blocked call's answer (failed), and given to pi as the reason; what the
-   * model reads of it replaces pi's words for it when the call ends.
+   * A call answered in its tool's place (the engine blocks it): its answer and the texts after it held
+   * to the bound, kept as a blocked call's answer is (failed); what the model reads of it is given
+   * after it (`#after`), in place of the engine's words for a blocked call.
    */
-  async #blocked(stint: Stint, call: GateCall, answer: LoopToolResult, added: string[]): Promise<BeforeToolCallResult> {
+  async #blocked(stint: Stint, call: GateCall, answer: LoopToolResult, added: string[]): Promise<CallBefore> {
     const { kept, read } = await this.#bounded(stint, call, answer, added);
     if (stint.halt !== undefined) return { block: true };
     stint.results.set(call.callId, { ...kept, error: true });
     stint.read.set(call.callId, read);
     const text = read.map((part) => (part.type === "text" ? part.text : "")).join("");
     stint.reading.set(call.callId, tokensOf(text, this.#ratio()));
-    return { block: true, reason: text };
+    return { block: true };
   }
 
   /** What the model reads of a call, held to the gate's bound and to the room left of its prompt per call; where the bound itself fails, the runner's failure line, as it is. */
@@ -1654,37 +1699,51 @@ export class AgentRunner {
   }
 
   /**
-   * pi's hook after a tool ran (§13.3): the rules on its result, and what the model reads of the call
-   * held to the bound with the texts of every rule on it; then whether the call ends the work. A
-   * carrier's call that ran a found tool already holds that tool's answer as the model reads it; one
-   * that ran none is held to the bound as it is.
+   * The steps after a call (§13.3), however it ended. One whose tool ran: the rules on its result,
+   * and what the model reads of the call held to the bound with the texts of every rule on it; then
+   * whether the call ends the work. A carrier's call that ran a found tool already holds that tool's
+   * answer as the model reads it; one that ran none is held to the bound as it is. One the engine
+   * answered itself (a tool the agent does not hold, arguments that do not fit, a call the steps
+   * before it blocked, a tool that failed in the engine's hands): the runner's words for it, held
+   * to the bound as a tool's own answer is.
    */
-  async #afterTool(context: AfterToolCallContext, signal?: AbortSignal): Promise<AfterToolCallResult | undefined> {
+  async #after(id: string, name: string, args: JsonValue, ending: CallEnding, signal: AbortSignal | undefined): Promise<CallAnswer> {
     const stint = this.#stint;
-    if (stint === undefined || stint.halt !== undefined) return undefined;
-    const { id, name } = context.toolCall;
-    const ran = stint.ran.get(id);
+    const own = "ran" in ending ? stint?.ran.get(id) : undefined;
     // A tool that answered after the work stopped: nothing more goes around its late answer.
-    if (ran === undefined) return undefined;
+    if (stint === undefined || stint.halt !== undefined || ("ran" in ending && own === undefined)) return { content: "ran" in ending ? ending.ran : [], isError: "ran" in ending ? ending.isError : true, terminate: false };
+    const call: GateCall = { agent: this.agent, callId: id, tool: name, args };
+    if (!("ran" in ending)) {
+      const read = ending.not === "blocked" ? stint.read.get(id) : undefined;
+      if (read !== undefined) return { content: read, isError: true, terminate: false };
+      const line = ending.not === "failed" ? this.#o.texts.failed?.({ tool: name }) : this.#notRun(stint, id, name, ending.not === "unavailable");
+      const taken = await this.#bounded(stint, { ...call, args: {} }, { content: line === undefined ? [] : [{ type: "text", text: line }], error: true }, []);
+      if (stint.halt !== undefined) return { content: [], isError: true, terminate: false };
+      stint.results.set(id, taken.kept);
+      stint.read.set(id, taken.read);
+      return { content: taken.read, isError: true, terminate: false };
+    }
     stint.ran.delete(id);
+    // What the tool gave, as it reaches the steps after it (with the line for what it was handed without).
+    const ran: LoopToolResult = { ...(own as LoopToolResult), content: ending.ran };
     const carrier = this.#carriers.has(name);
     const found = !carrier && stint.carried.has(id);
-    const call: GateCall = { agent: this.agent, callId: id, tool: name, args: context.args as JsonValue };
     let taken: { kept: LoopToolResult; read: ToolContent[] } | undefined;
     if (carrier && stint.ranAs.has(id)) taken = { kept: stint.results.get(id) ?? ran, read: ran.content };
     else if (carrier) taken = await this.#bounded(stint, call, ran, []);
     else {
       const argued = stint.argued.get(id) ?? [];
       stint.argued.delete(id);
-      taken = await this.#after(stint, call, ran, argued, signal);
+      taken = await this.#gateAfter(stint, call, ran, argued, signal);
     }
-    if (taken === undefined || stint.halt !== undefined) return undefined;
+    if (taken === undefined || stint.halt !== undefined) return { content: ran.content, isError: ran.error === true, terminate: false };
     stint.results.set(id, taken.kept);
+    stint.read.set(id, taken.read);
     stint.reading.set(id, tokensOf(taken.read.map((part) => (part.type === "text" ? part.text : "")).join(""), this.#ratio()));
-    const answer: AfterToolCallResult = { content: taken.read, ...(taken.kept.details !== undefined ? { details: taken.kept.details } : {}), isError: taken.kept.error === true };
+    const answer: CallAnswer = { content: taken.read, ...(taken.kept.details !== undefined ? { details: taken.kept.details } : {}), isError: taken.kept.error === true, terminate: false };
     // A found tool's answer goes back through its carrier's call, which decides whether the work ends.
     if (found) return answer;
-    return { ...answer, ...this.#ending(stint, id, ran) };
+    return { ...answer, terminate: this.#ending(stint, id, ran) };
   }
 
   /**
@@ -1693,7 +1752,7 @@ export class AgentRunner {
    * tool's own answer stands (§6.1): a write that went through is never told as failed. Undefined once
    * the work stopped.
    */
-  async #after(stint: Stint, call: GateCall, ran: LoopToolResult, argued: Fired[], signal: AbortSignal | undefined): Promise<{ kept: LoopToolResult; read: ToolContent[] } | undefined> {
+  async #gateAfter(stint: Stint, call: GateCall, ran: LoopToolResult, argued: Fired[], signal: AbortSignal | undefined): Promise<{ kept: LoopToolResult; read: ToolContent[] } | undefined> {
     const gate = this.#o.gate;
     const texts = argued.map((fired) => fired.text.trimEnd());
     let after: GateAfter | undefined;
@@ -1720,11 +1779,11 @@ export class AgentRunner {
    * A message that makes no tool call ends the work too, which pi's loop does by itself; what is due
    * at the run's end is asked then (`#finishTurn`).
    */
-  #ending(stint: Stint, id: string, ran: LoopToolResult): AfterToolCallResult {
-    if (ran.ask === undefined) return {};
+  #ending(stint: Stint, id: string, ran: LoopToolResult): boolean {
+    if (ran.ask === undefined) return false;
     stint.asked ??= { call: id, question: ran.ask };
     stint.ended.add(id);
-    return { terminate: true };
+    return true;
   }
 
   async #finishTurn(turn: AgentTurnContext): Promise<AgentTurnDecision | undefined> {
@@ -1849,69 +1908,59 @@ export class AgentRunner {
     this.#pi.state.messages = this.#pi.state.messages.map((message) => (message.role === "toolResult" && message.toolCallId === call ? { ...message, content: [{ type: "text", text }], timestamp: at } : message));
   }
 
-  /** A tool as pi's loop runs it, with its own arguments: `own` for one of the agent's own list, which waits for a place among its tool calls at once; a found tool runs in its carrier's place (§6.8). */
-  #piTool(tool: LoopTool, own: boolean): LoopHeldTool {
-    return {
-      name: tool.name,
-      label: tool.name,
-      description: tool.description,
-      parameters: tool.parameters,
-      general: tool.general ?? { description: tool.description, parameters: tool.parameters },
-      ...(tool.sequential === true ? { executionMode: "sequential" as const } : {}),
-      execute: async (callId, params, signal) => {
-        const stint = this.#stint;
-        // Only a call of the work in flight runs; pi makes no other.
-        if (stint === undefined) return { content: [], details: undefined };
-        let answered = false;
-        const ctx: LoopToolCtx = {
-          scope: this.#o.trace.scope,
-          agent: this.agent,
-          run: this.#o.trace.run,
-          callId,
-          signal: signal ?? new AbortController().signal,
-          onUpdate: (partial) => {
-            if (answered || stint.halt !== undefined) return;
-            this.#emit(stint, { kind: "tool_update", callId, tool: tool.name, partial });
-          },
-          // A model call the tool makes (a picture) is held to the limits on calls and tokens as the agent's own calls are, and counted where they are: in its budgets and in what its run spent.
-          spend: {
-            reached: () => this.#budget.reached(this.agent).filter((hit) => SPENT_LIMITS.includes(hit.limit)),
-            begin: () => {
-              const budget = this.#budget;
-              const begun = budget.begin();
-              return (spent) => {
-                addUsage(stint.usage, spent);
-                budget.end(spent, begun);
-                budget.callEnded(begun);
-              };
-            },
-          },
-          record: (event) => this.#emit(stint, event),
-          model: this.#settings.model ?? this.#on.model,
-        };
-        // A question a tool is asked with is a reader's to answer; a reader's own calls hand none on.
-        const reader = this.#o.operation === "reader" ? undefined : this.#o.reader;
-        if (reader !== undefined) ctx.reader = (question, sources) => reader(ctx, question, sources);
-        // One past the agent's tool calls at once waits for a place, in line; a found tool runs in its carrier's place.
-        const free = own ? await this.#place(stint, callId, tool.name, signal) : () => {};
-        if (free === undefined) return { content: [], details: undefined };
-        try {
-          // pi waits on a tool until it settles; a stop does not.
-          // A hook's change of the arguments holds where they still fit the tool's own schema; else the call runs as the model wrote it.
-          const asked = params as JsonValue;
-          const changed = stint.changed.get(callId);
-          const fitted = changed === undefined ? undefined : check(tool.parameters, changed);
-          const ran = await untilAborted(this.#run(tool, fitted !== undefined && "args" in fitted ? fitted.args : asked, ctx), signal);
-          answered = true;
-          if (ran === undefined) return { content: [], details: undefined };
-          stint.ran.set(callId, ran);
-          // What the call itself spent on a model goes to pi as the result's usage, for its ledger of the conversation's tools.
-          return { content: ran.content, details: ran.details, ...(ran.error === true ? { isError: true } : {}), ...(ran.usage !== undefined ? { usage: ran.usage } : {}) };
-        } finally {
-          free();
-        }
+  /**
+   * A call's tool, with its arguments as they stand after the steps before it: a tool of the agent's
+   * own list (`own`) waits for a place among its tool calls at once; a found tool runs in its
+   * carrier's place (§6.8). Its answer is kept for the steps after it (`Stint.ran`).
+   */
+  async #execute(callId: string, name: string, args: JsonValue, signal: AbortSignal | undefined, own = true): Promise<LoopToolResult> {
+    const stint = this.#stint;
+    const tool = own ? this.#own.get(name) : this.#found.get(callId);
+    // Only a call of the work in flight runs; the engine makes no other.
+    if (stint === undefined || tool === undefined) return { content: [] };
+    let answered = false;
+    const ctx: LoopToolCtx = {
+      scope: this.#o.trace.scope,
+      agent: this.agent,
+      run: this.#o.trace.run,
+      callId,
+      signal: signal ?? new AbortController().signal,
+      onUpdate: (partial) => {
+        if (answered || stint.halt !== undefined) return;
+        this.#emit(stint, { kind: "tool_update", callId, tool: tool.name, partial });
       },
+      // A model call the tool makes (a picture) is held to the limits on calls and tokens as the agent's own calls are, and counted where they are: in its budgets and in what its run spent.
+      spend: {
+        reached: () => this.#budget.reached(this.agent).filter((hit) => SPENT_LIMITS.includes(hit.limit)),
+        begin: () => {
+          const budget = this.#budget;
+          const begun = budget.begin();
+          return (spent) => {
+            addUsage(stint.usage, spent);
+            budget.end(spent, begun);
+            budget.callEnded(begun);
+          };
+        },
+      },
+      record: (event) => this.#emit(stint, event),
+      model: this.#settings.model ?? this.#on.model,
     };
+    // A question a tool is asked with is a reader's to answer; a reader's own calls hand none on.
+    const reader = this.#o.operation === "reader" ? undefined : this.#o.reader;
+    if (reader !== undefined) ctx.reader = (question, sources) => reader(ctx, question, sources);
+    // One past the agent's tool calls at once waits for a place, in line; a found tool runs in its carrier's place.
+    const free = own ? await this.#place(stint, callId, tool.name, signal) : () => {};
+    if (free === undefined) return { content: [] };
+    try {
+      // The engine waits on a tool until it settles; a stop does not.
+      const ran = await untilAborted(this.#run(tool, args, ctx), signal);
+      answered = true;
+      if (ran === undefined) return { content: [] };
+      stint.ran.set(callId, ran);
+      return ran;
+    } finally {
+      free();
+    }
   }
 
   /** A place for one of an answer's tool calls (`limits.toolsAtOnce`): at once, or after a wait the trace is told of as it begins and ends; undefined where a stop took it out of the line. */
@@ -1929,68 +1978,55 @@ export class AgentRunner {
   }
 
   /**
-   * Runs the tool a carrier's call names (`tool_use`, §6.8) as itself, from inside that call, by pi's
-   * own steps for a tool call (`runToolCall`: its arguments checked against its own schema, then the
-   * same two hooks as a call of the agent's own list), under its own name and the carrier's call id.
-   * It gives what the model reads of the call. Outside a carrier's call of the work in flight it runs
-   * nothing.
+   * Runs the tool a carrier's call names (`tool_use`, §6.8) as itself, from inside that call, by the
+   * steps of a call of its own: its arguments checked against its own schema, then the steps before
+   * it, the tool without what it was handed without (`handedOnly`), and the steps after it, under its
+   * own name and the carrier's call id. It gives what the model reads of the call. Outside a
+   * carrier's call of the work in flight it runs nothing.
    */
   async runAs(tool: LoopTool, args: JsonValue, ctx: LoopToolCtx): Promise<LoopToolResult> {
     const stint = this.#stint;
     const callId = ctx.callId;
     const carried = stint?.carried.get(callId);
-    const message = stint?.last;
-    if (stint === undefined || carried === undefined || message === undefined || stint.halt !== undefined) return { content: [] };
+    if (stint === undefined || carried === undefined || stint.last === undefined || stint.halt !== undefined) return { content: [] };
     stint.ranAs.set(callId, tool.name);
     this.#emit(stint, { kind: "tool_started", callId, tool: tool.name, args, via: "tool_use" });
-    const outcome = await runToolCall(
-      { type: "toolCall", id: callId, name: tool.name, arguments: typeof args === "object" && args !== null && !Array.isArray(args) ? args : {} },
-      {
-        tools: [this.#piTool(tool, false)],
-        assistantMessage: message,
-        context: { messages: this.#request(), tools: [...this.#tools.values()] },
-        signal: ctx.signal,
-        beforeToolCall: (context, signal) => this.#beforeTool(context, signal),
-        afterToolCall: (context, signal) => this.#afterTool(context, signal),
-      },
-    );
-    if (stint.halt !== undefined) return { content: [] };
-    const kept = stint.results.get(callId);
-    if (kept === undefined) {
-      // pi answered it without asking the hooks: its arguments did not pass pi's own check. The answer is the runner's text, never pi's words.
+    const checked = check(tool.parameters, args);
+    if ("misfits" in checked) {
+      // Arguments that do not fit the found tool are answered in the runner's words, never the engine's.
       const line = this.#invalid(tool, args, undefined);
       const answer: LoopToolResult = { content: line === undefined ? [] : [{ type: "text", text: line }], error: true };
       stint.results.set(callId, answer);
       return answer;
     }
-    const read = stint.read.get(callId);
-    stint.read.delete(callId);
+    const sent = typeof checked.args === "object" && checked.args !== null && !Array.isArray(checked.args) ? checked.args : {};
+    const before = await this.#before(callId, tool.name, sent, ctx.signal);
+    if (stint.halt !== undefined) return { content: [] };
+    let ending: CallEnding;
+    if (before !== undefined && "block" in before) ending = { not: "blocked" };
+    else {
+      const handed = handedOnly(tool, before?.args ?? sent);
+      this.#found.set(callId, tool);
+      const ran = await this.#execute(callId, tool.name, handed.args, ctx.signal, false);
+      this.#found.delete(callId);
+      const line = handed.leftOut.length === 0 ? undefined : this.#o.texts.leftOut?.({ tool: tool.name, arguments: handed.leftOut.join(", ") });
+      ending = { ran: line === undefined || line === "" ? ran.content : [...ran.content, { type: "text", text: line }], isError: ran.error === true };
+    }
+    const answer = await this.#after(callId, tool.name, args, ending, ctx.signal);
+    if (stint.halt !== undefined) return { content: [] };
+    const kept = stint.results.get(callId);
     return {
-      content: read ?? outcome.result.content,
-      ...(outcome.isError ? { error: true as const } : {}),
+      content: answer.content,
+      ...(answer.isError ? { error: true as const } : {}),
       ...(kept?.details !== undefined ? { details: kept.details } : {}),
       ...(kept?.ask !== undefined ? { ask: kept.ask } : {}),
     };
   }
 
-  /**
-   * Runs the tool, without the arguments it was handed without (`LoopTool.leftOut`): one the call
-   * sent anyway is dropped first, and the answer ends with the runner's text for it. The arguments the
-   * harness added to its schema (`LoopTool.added`: `whole`, `into`) are taken out before it runs, and
-   * said nothing of: they are the gate's. One that throws is answered with the runner's text for it;
-   * the error's own words are kept in the call's details, for the trace alone.
-   */
+  /** Runs the tool; one that throws is answered with the runner's text for it, the error's own words kept in the call's details, for the trace alone. */
   async #run(tool: LoopTool, args: JsonValue, ctx: LoopToolCtx): Promise<LoopToolResult> {
-    const named = typeof args !== "object" || args === null || Array.isArray(args) ? undefined : args;
-    const sent = tool.leftOut === undefined || named === undefined ? [] : tool.leftOut.filter((name) => Object.hasOwn(named, name));
-    const added = tool.added === undefined || named === undefined ? [] : tool.added.filter((name) => Object.hasOwn(named, name));
     try {
-      if (sent.length === 0 && added.length === 0) return await tool.run(args, ctx);
-      const kept: JsonObject = {};
-      for (const [name, value] of Object.entries(named as JsonObject)) if (!sent.includes(name) && !added.includes(name)) kept[name] = value;
-      const ran = await tool.run(kept, ctx);
-      const line = sent.length === 0 ? undefined : this.#o.texts.leftOut?.({ tool: tool.name, arguments: sent.join(", ") });
-      return line === undefined || line === "" ? ran : { ...ran, content: [...ran.content, { type: "text", text: line }] };
+      return await tool.run(args, ctx);
     } catch (error) {
       return this.#failed(tool.name, error);
     }

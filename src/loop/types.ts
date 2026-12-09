@@ -1,7 +1,7 @@
 // What the agent runner takes and gives, beyond the contract's own types.
-import type { AgentEvent, AgentMessage, AgentOptions, AgentTool, StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
+import type { AgentEvent, AgentMessage, AgentOptions, StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, Message, Model, Tool, Usage as PiUsage } from "@earendil-works/pi-ai";
-import type { AgentRef, AgentStatus, CallFailureKind, CallPermission, CallRefusal, Clock, Effort, JsonSchema, JsonValue, LimitHit, RequestPartKind, RunScope, Sampling, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
+import type { AgentRef, AgentStatus, CallFailureKind, CallPermission, CallRefusal, Clock, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, RequestPartKind, RunScope, Sampling, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
 import type { RetryTerms } from "../model/failure";
 import type { ConnectionRatios } from "../model/ratio";
 import type { Fired } from "./rules";
@@ -42,14 +42,67 @@ export interface AgentLoop {
 
 /**
  * Makes the loop an agent runs on, from the options the runner makes for its work (pi-agent-core's
- * `AgentOptions`), the tools it holds, and the words it answers a call with that was cut off before
- * it finished (its file's `unfinished`; none leaves the answer empty), which a seat's loop needs for
- * a call a crash cut off.
+ * `AgentOptions`: its request hook, its stream, its end of a round), the tools it holds, and the
+ * runner's steps around each call (`LoopCalls`), which the loop's engine runs each call through.
  */
-export type LoopMaker = (options: AgentOptions, tools: readonly LoopHeldTool[], unfinished: (tool: string) => string | undefined) => AgentLoop;
+export type LoopMaker = (options: AgentOptions, tools: readonly LoopHeldTool[], calls: LoopCalls) => AgentLoop;
 
-/** A tool as a loop is handed it: as its agent holds it, and as it is declared to every agent of the run (`LoopTool.general`). */
-export type LoopHeldTool = AgentTool<any> & { general: Declaration };
+/**
+ * A tool as a loop is handed it: as its agent holds it (its description and schema, the arguments
+ * its file leaves out and those the harness added), and as it is declared to every agent of the run
+ * (`general`). How a call of it runs is the runner's (`LoopCalls`).
+ */
+export interface LoopHeldTool extends Declaration {
+  name: string;
+  general: Declaration;
+  /** Runs alone: a message that calls it runs its calls one after another. */
+  sequential?: true;
+  /** A call a crash cut off may simply run again (`LoopTool.replay`). */
+  replay?: "safe";
+  /** The arguments its schema leaves out of what the agent is handed, dropped from a call that sends them anyway (`LoopTool.leftOut`). */
+  leftOut?: readonly string[];
+  /** The arguments the harness added to its schema (`whole`, `into`), taken out of a call before its tool runs (`LoopTool.added`). */
+  added?: readonly string[];
+}
+
+/** What the steps before a call decided: it does not run (`block`: its answer is the runner's, given after), it runs with these arguments (a hook's change that fits its tool), or it runs as it was sent. */
+export type CallBefore = { block: true } | { args: JsonObject } | undefined;
+
+/**
+ * How a call ended before the steps after it, as the loop's engine ended it: its tool ran and gave
+ * `output` (what the model would read of it, before the gate after it); or it never ran, because the
+ * agent holds no tool of its name (`unavailable`), its arguments did not fit (`invalid`), the steps
+ * before it blocked it (`blocked`), or its tool failed in a way the engine answered itself (`failed`).
+ */
+export type CallEnding = { ran: ToolContent[]; isError: boolean } | { not: "unavailable" | "invalid" | "blocked" | "failed" };
+
+/** What the model reads of a call, whether it failed, what the tool gave beside it, and whether the call ends the agent's work (a question, `ask_author`). */
+export interface CallAnswer {
+  content: ToolContent[];
+  isError: boolean;
+  details?: JsonValue;
+  terminate: boolean;
+}
+
+/**
+ * The runner's steps around a call, as a loop's engine runs them (a seat's: Pi's tool task, its
+ * `beforeTool` and `afterTool` hooks and the tool's `execute`). `callId` is the model's id of the call.
+ */
+export interface LoopCalls {
+  /**
+   * The limits, then the gate before the call. `again`: the call was asked about at an earlier pass
+   * (the engine asks again at each wake of a call that waited), so it is not counted again.
+   */
+  before(callId: string, tool: string, args: JsonValue, signal: AbortSignal | undefined, again: boolean): Promise<CallBefore>;
+  /** The call's tool, with `args` as they stand after the steps before it and without what its agent was handed without (`LoopHeldTool.leftOut`, `added`). */
+  execute(callId: string, tool: string, args: JsonObject, signal: AbortSignal | undefined): Promise<LoopToolResult>;
+  /** The gate after the call, or the runner's words for a call that never ran, held to the bound. */
+  after(callId: string, tool: string, args: JsonValue, ending: CallEnding, signal: AbortSignal | undefined): Promise<CallAnswer>;
+  /** The runner's words for a call cut off before it finished (its file's `unfinished`; none leaves the answer empty). */
+  unfinished(tool: string): string | undefined;
+  /** The runner's words after an answer for the arguments a call sent that its tool was handed without (`left_out`; none says nothing). */
+  leftOut(tool: string, names: readonly string[]): string | undefined;
+}
 
 /**
  * What a loop marks the end of a call with (`tool_execution_end`'s `result.details`) when the call
@@ -99,6 +152,12 @@ export interface LoopTool {
   run(args: JsonValue, ctx: LoopToolCtx): Promise<LoopToolResult>;
   /** Runs alone: a message that calls it runs its calls one after another. */
   sequential?: boolean;
+  /**
+   * A call of it a crash cut off may simply run again (Pi's `replay: "safe"`): it only reads, and a
+   * second run of it changes nothing anyone keeps. Declared by the tool's maker, never derived. None:
+   * such a call is answered as cut off, and never runs again.
+   */
+  replay?: "safe";
   /**
    * Carries a call of another tool (`tool_use`): the tool it carries runs through
    * `AgentRunner.runAs`, gated, ruled on and traced as itself, so the carrier itself is never gated
@@ -198,9 +257,9 @@ export interface GateAfter {
 }
 
 /**
- * What is asked around every tool call besides the tool (§13.3), from pi's own hooks: before it
- * (`beforeToolCall`), the host's switches, the user's permissions and the rules on its arguments;
- * after it (`afterToolCall`), the rules on its result and the bound on what the model reads of it.
+ * What is asked around every tool call besides the tool (§13.3), from the runner's steps around it
+ * (`LoopCalls`, on a seat Pi's own hooks): before it, the host's switches, the user's permissions
+ * and the rules on its arguments; after it, the rules on its result and the bound on what the model reads of it.
  * A tool found through `tool_use` is asked about as itself. The gate says what is so; the runner
  * traces the firings, and puts their texts and the answer in front of the agent.
  */

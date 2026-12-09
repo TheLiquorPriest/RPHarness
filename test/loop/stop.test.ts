@@ -50,7 +50,7 @@ describe("stop", () => {
     expect(consistent(scripted.requests[1]!.messages)).toBe(true);
   });
 
-  test.failing("in the middle of a tool: the stop does not wait on it, its late answer and updates go nowhere, and the step stays with every call answered, the call that had finished with its own answer (fails today: a stopped batch is answered whole as unfinished; turned plain by 4.84, each call Pi's own task with its own result)", async () => {
+  test("in the middle of a tool: the stop does not wait on it, its late answer and updates go nowhere, and the step stays with every call answered, the call that had finished with its own answer", async () => {
     const slowDone = gate();
     let slowSignal: AbortSignal | undefined;
     let lateUpdate: (() => void) | undefined;

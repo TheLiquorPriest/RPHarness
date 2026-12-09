@@ -1,10 +1,10 @@
-// What is checked before a tool runs is carried by pi's own hook for it (`beforeToolCall`, §13.3):
-// the player's Never and Confirm, a rule that holds the call, a tool switched off on the server, and
-// the turn's limits, for a tool of the agent's own list and for one found through `tool_use` alike.
-// pi settles every call of a message there before any of them runs, so a call it refuses ends before
-// the next call of the same message begins, nothing of the message runs while the player is asked,
-// the refusal is the call's answer in the file's words, and the tool's own `run` is never called.
-// Everything here is invented.
+// What is checked before a tool runs is carried by Pi's own hook for it (`beforeTool`, §13.3): the
+// player's Never and Confirm, a rule that holds the call, a tool switched off on the server, and the
+// turn's limits, for a tool of the agent's own list and for one found through `tool_use` alike. Pi
+// asks about each call of a message at once, each in its own task: a call waiting on the player
+// holds back no other call of its message, and every question of a message is put to him without
+// waiting on his answer to another. The refusal is the call's answer in the file's words, and the
+// tool's own `run` is never called. Everything here is invented.
 import { afterEach, describe, expect, test } from "bun:test";
 import type { ApprovalAnswer, ApprovalsPort, LanePermission, SwitchesPort, TraceRecord } from "../../src/contract";
 import { loadGuidance } from "../../src/files";
@@ -89,8 +89,14 @@ function player(lanes: Readonly<Record<string, LanePermission>>, answer: Approva
 
 const REPLY = { pieces: [{ text: "<reply>The tide turns at six.</reply>" }] };
 
-describe("before a tool runs, in pi's beforeToolCall", () => {
-  test("a write to a lane the player set to Never: refused in the file's words, ended before the next call of its message begins, with the permission it was refused under; its tool never runs", async () => {
+/** Whether each call of the trace began before it ended. */
+function eachBeganFirst(s: Stage): boolean {
+  const order = toolOrder(s);
+  return order.every((entry) => !entry.startsWith("ended:") || order.indexOf(`started:${entry.slice("ended:".length)}`) < order.indexOf(entry));
+}
+
+describe("before a tool runs, in Pi's beforeTool", () => {
+  test("a write to a lane the player set to Never: refused in the file's words, with the permission it was refused under; its tool never runs, and the other call of its message runs", async () => {
     const ran: string[] = [];
     const s = (open = await stage({
       files: { ".agents/lead.md": LEAD },
@@ -104,12 +110,13 @@ describe("before a tool runs, in pi's beforeToolCall", () => {
     const lines = await notices(s);
     expect(ran).toEqual(['tide_table {"day":3}']);
     expect(answerTo(s, "w-1")).toBe(lines.line("never", { tool: "ledger_open", lane: "engine" }) ?? "");
-    expect(toolOrder(s)).toEqual(["started:w-1", "ended:w-1", "started:r-1", "ended:r-1"]);
+    expect(toolOrder(s).toSorted()).toEqual(["ended:r-1", "ended:w-1", "started:r-1", "started:w-1"]);
+    expect(eachBeganFirst(s)).toBe(true);
     expect([executed(s, "w-1"), executed(s, "r-1")]).toEqual([false, true]);
     expect(ended(s, "w-1")).toMatchObject({ tool: "ledger_open", clean: false, permission: { lane: "engine", setting: "never" } });
   });
 
-  test("Confirm: the player is asked about a tool of the lead's own list and about the same tool found through tool_use, each under its own name; nothing else of the message starts while he is asked, and on his no the tool never runs", async () => {
+  test("Confirm: the player is asked about a tool of the lead's own list and about the same tool found through tool_use, each under its own name, both before he answers either; on his no neither tool runs", async () => {
     const answered = gate();
     const port = player({ engine: "confirm" }, { go: false, reason: "Not tonight." }, answered.opened);
     const ran: string[] = [];
@@ -121,29 +128,29 @@ describe("before a tool runs, in pi's beforeToolCall", () => {
     }));
 
     const turn = s.turn(request("t1", { lead: "lead" }));
-    await s.trace.seen((record) => record.event.kind === "approval_asked");
-    // Everything that can happen while he is asked has happened: the found call has not begun, and nobody else was asked.
-    await s.clock.idle();
-    expect(port.asked).toEqual(["ledger_open:w-1"]);
-    expect(toolOrder(s)).toEqual(["started:w-1"]);
+    // He is asked about both, the found call as itself, while his answer to the first is still to come; neither has ended.
+    await s.trace.seen((record) => record.event.kind === "approval_asked" && record.event.callId === "w-1");
+    await s.trace.seen((record) => record.event.kind === "approval_asked" && record.event.callId === "u-1");
+    expect(port.asked.toSorted()).toEqual(["ledger_open:u-1", "ledger_open:w-1"]);
+    expect(toolOrder(s).toSorted()).toEqual(["started:u-1", "started:w-1"]);
     answered.open();
     expect((await turn).outcome.status).toBe("released");
 
     const lines = await notices(s);
     const declined = lines.line("declined", { tool: "ledger_open", reason: "Not tonight." }) ?? "";
-    expect(port.asked).toEqual(["ledger_open:w-1", "ledger_open:u-1"]);
+    expect(port.asked.toSorted()).toEqual(["ledger_open:u-1", "ledger_open:w-1"]);
     expect(ran).toEqual([]);
     expect([answerTo(s, "w-1"), answerTo(s, "u-1")]).toEqual([declined, declined]);
-    expect(s.trace.of("tool_started").map((record) => [record.event.callId, record.event.tool, record.event.via])).toEqual([
-      ["w-1", "ledger_open", undefined],
+    expect(s.trace.of("tool_started").map((record) => [record.event.callId, record.event.tool, record.event.via]).toSorted()).toEqual([
       ["u-1", "ledger_open", "tool_use"],
+      ["w-1", "ledger_open", undefined],
     ]);
-    expect(toolOrder(s)).toEqual(["started:w-1", "ended:w-1", "started:u-1", "ended:u-1"]);
-    // The question was asked in the hook before the tool, which blocked it: pi never executed the call. (The found call's carrier, tool_use, is executed in either case; inside it, pi's runToolCall takes the found tool through the same hook.)
+    expect(eachBeganFirst(s)).toBe(true);
+    // The question was asked in the hook before the tool, which blocked it: Pi never executed the call. (The found call's carrier, tool_use, is executed in either case; inside it, the found tool goes through the same steps before it.)
     expect(executed(s, "w-1")).toBe(false);
   });
 
-  test("a rule that holds the call's arguments: its text is the call's answer, ended before the next call of its message begins; the tool never runs", async () => {
+  test("a rule that holds the call's arguments: its text is the call's answer; the tool never runs, and the other call of its message runs", async () => {
     const ran: string[] = [];
     const s = (open = await stage({
       files: { ".agents/lead.md": LEAD, ".rules/fixture-hold.md": HOLD },
@@ -155,12 +162,12 @@ describe("before a tool runs, in pi's beforeToolCall", () => {
 
     expect(ran).toEqual(['tide_table {"day":1}']);
     expect(answerTo(s, "h-1")).toBe("Fixture rule: the bell stays silent at night.");
-    expect(toolOrder(s)).toEqual(["started:h-1", "ended:h-1", "started:r-1", "ended:r-1"]);
+    expect(eachBeganFirst(s)).toBe(true);
     expect(s.trace.of("rule_fired").map((record) => [record.event.firing.rule, record.event.firing.action, record.event.firing.callId])).toEqual([["fixture-hold", "hold", "h-1"]]);
     expect(ended(s, "h-1")?.result.content).toEqual([{ type: "text", text: "Fixture rule: the bell stays silent at night." }]);
   });
 
-  test("a tool switched off on the server: refused in the file's words, ended before the next call of its message begins; it never runs", async () => {
+  test("a tool switched off on the server: refused in the file's words; it never runs, and the other call of its message runs", async () => {
     const ran: string[] = [];
     const off: SwitchesPort = { state: async () => "off" };
     const s = (open = await stage({

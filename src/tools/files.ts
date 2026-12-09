@@ -85,6 +85,8 @@ export function fileRead(deps: FileToolsDeps): OwnTool {
     name: "file_read",
     family: "files",
     tier: "read",
+    // It reads a file, or asks a reader a question of it (a model call, asked again): run again after a crash cut it off, it does so again and changes nothing anyone keeps.
+    replay: "safe",
     reading: true,
     description: own?.description ?? "",
     parameters: argumentsOf({ path: { type: "string" }, start: { type: "integer", minimum: 1 }, end: { type: "integer", minimum: 1 }, how: PULL_PROPERTIES.how, ...QUESTION_PROPERTY }, ["path"], own),
@@ -138,6 +140,8 @@ export function fileFind(deps: FileToolsDeps): OwnTool {
     name: "file_find",
     family: "files",
     tier: "read",
+    // It lists files: run again after a crash cut it off, it does so again and changes nothing anyone keeps.
+    replay: "safe",
     reading: true,
     description: own?.description ?? "",
     parameters: argumentsOf(

@@ -47,6 +47,8 @@ export function skillLoad(deps: BaseToolsDeps): OwnTool {
     name: SKILL_LOAD,
     family: "skills",
     tier: "read",
+    // It reads a skill's guidance: run again after a crash cut it off, it does so again and changes nothing anyone keeps.
+    replay: "safe",
     description: own?.description ?? "",
     parameters: argumentsOf({ name: { type: "string" } }, ["name"], own),
     async run(args, ctx) {

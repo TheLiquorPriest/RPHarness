@@ -17,6 +17,8 @@ export const DURABLE = worded(
     idle: { key: "durable.idleSeconds", takes: { type: "whole", least: 0 }, default: 600, orNone: true, none: "kept open while RPH runs", perConnection: false, levels: PROCESS, at: "durable.idle", ms: true },
     // pi durable's own: a task that kills the process each time it is resumed would otherwise keep the host from ever starting.
     restartLimit: { key: "durable.restartLimit", takes: { type: "whole", least: 1 }, default: 5, orNone: true, none: "no limit", perConnection: false, levels: PROCESS, at: "durable.restartLimit" },
+    // A read or a write of a database takes milliseconds; ten seconds is long past any that is only slow, and a close of the application should not wait longer on one.
+    closeStep: { key: "durable.closeStepSeconds", takes: { type: "whole", least: 1 }, default: 10, perConnection: false, levels: PROCESS, at: "durable.closeStepMs", ms: true },
     resumeJobs: { key: "durable.resumeJobs", takes: { type: "yesNo" }, default: true, perConnection: false, levels: PROCESS, at: "durable.resumeJobs" },
     // `normal`, as SQLite's own WAL advice: a crash of the process loses nothing committed; a power loss or a crash of the machine may lose the last commits. `full` loses none of them, and every commit waits on the disk.
     synchronous: { key: "durable.synchronous", takes: { type: "oneOf", values: ["normal", "full"] }, default: "normal", perConnection: false, levels: PROCESS, at: "durable.synchronous" },

@@ -58,6 +58,8 @@ export interface SeatSettings {
   busyTimeout?: number;
   /** The WAL's pages before SQLite folds it into the file; absent: only at close. */
   checkpointPages?: number;
+  /** Milliseconds the harness's close waits for a step on a database (`durable.closeStepSeconds`) before it closes the database under it; absent: ten seconds. */
+  closeStepMs?: number;
   /** Pi's telemetry kept beside each database where the host keeps none (`telemetry.*`): days kept (0: none, and no file), and finished records that may wait to be stored. Absent: none kept. */
   telemetry?: { keepDays: number; queuedSpans: number; sinkWaitMs: number };
 }
@@ -151,6 +153,10 @@ export class Seats {
   #ended = false;
   /** What a hold is refused with once the harness is closing (new work) or closed (anything): the harness's own error for it. */
   readonly #refused: ((owner: SeatOwner) => Promise<Error>) | undefined;
+  /** Each database's root session, by its real path: what a close that leaves a step behind names. */
+  readonly #owners = new Map<string, SeatOwner>();
+  /** The databases a close closed under a step, said once each. */
+  readonly #leftUnder = new Set<string>();
   /** Who waits for a hold to be let go while the harness closes. */
   readonly #released = new Set<() => void>();
 
@@ -393,6 +399,7 @@ export class Seats {
     const readOnly = port.readOnly === true;
     const file = realFile(await port.file(owner), !readOnly);
     this.#files.set(ownerKey(owner), file);
+    this.#owners.set(file, owner);
     this.#mine.add(file);
     // Checked again after each wait, and the seat made at once after the last check, so no copy or close begins between.
     while (OPEN.get(file) === undefined && CLOSING.has(file)) await CLOSING.get(file);
@@ -626,7 +633,9 @@ export class Seats {
    * step holds (a read, an owner's stop that opens a database to stop a run there) is closed once the
    * step lets it go, as is one a step opens while the close goes on; one only work holds (work the
    * harness's close has already stopped or left where it stands) is closed under it, as a restart
-   * leaves it. So nothing of the harness holds a database once this resolves. Asked again, it does the same for what was opened since. `last`: the harness's close is
+   * leaves it. A step not let go within `durable.closeStepSeconds` has its database closed under it,
+   * which the log says once for that database. So nothing of the harness holds a database once this
+   * resolves. Asked again, it does the same for what was opened since. `last`: the harness's close is
    * done with it, and no database is opened again.
    */
   async close(last = false): Promise<void> {
@@ -634,16 +643,36 @@ export class Seats {
     const memory = [...this.#memory].filter(([, open]) => open.holds === 0);
     for (const [key] of memory) this.#memory.delete(key);
     const memoryClosed = Promise.allSettled(memory.map(([, open]) => open.seat.then((seat) => seat.close())));
+    const waitMs = this.latest.closeStepMs ?? 10_000;
+    const until = Date.now() + waitMs;
     for (;;) {
+      const late = Date.now() >= until;
       for (const file of this.#mine) {
         const open = OPEN.get(file);
-        if (open !== undefined && open.holds === open.work) this.#drop(file, open);
+        if (open === undefined) continue;
+        if (open.holds === open.work) this.#drop(file, open);
+        else if (late) {
+          // A step past its time: its database is closed under it, and that is said once.
+          if (!this.#leftUnder.has(file)) {
+            this.#leftUnder.add(file);
+            const owner = this.#owners.get(file);
+            this.#log.warn("A close stopped waiting for a step on a chat's database and closed the database under it.", { user: owner?.user ?? "", chat: owner?.chat ?? "", seconds: waitMs / 1000 });
+          }
+          this.#drop(file, open);
+        }
       }
       const held = [...this.#mine].some((file) => OPEN.has(file));
-      const released = held ? new Promise<void>((resolve) => this.#released.add(resolve)) : undefined;
+      let timer: Timer | undefined;
+      const released = held
+        ? new Promise<void>((resolve) => {
+            this.#released.add(resolve);
+            timer = setTimeout(resolve, Math.max(0, until - Date.now()));
+          })
+        : undefined;
       await Promise.allSettled([...this.#mine].map((file) => CLOSING.get(file)));
       if (released === undefined) break;
       await released;
+      clearTimeout(timer);
     }
     await memoryClosed;
     // What the seats told of their runs is kept before the close is done.

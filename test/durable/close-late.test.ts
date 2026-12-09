@@ -8,6 +8,7 @@
 // is free to another process once it has resolved. Every name and text is invented.
 import { expect, test } from "bun:test";
 import type { Environment, ReplyError, RunScope, StorePort } from "../../src/contract";
+import { Seat } from "../../src/durable/seat";
 import { HarnessClosed } from "../../src/harness/closed";
 import { CHAT, request, type Stage, stage, USER, WatchedSink } from "../harness/support";
 
@@ -182,3 +183,31 @@ for (const what of ["talk", "piece"] as const) {
     }, 30_000);
   }
 }
+
+const LEFT_UNDER = "A close stopped waiting for a step on a chat's database and closed the database under it.";
+
+test("a step that never lets go of its database holds the close no longer than durable.closeStepSeconds: the database is closed under it, the log says so once for that database, and another process can open it", async () => {
+  const s = await stage({ durable: true, config: "durable:\n  closeStepSeconds: 1\n", files: FILES, answers: [{ pieces: [{ text: "Fixture: lit." }] }] });
+  const find = Seat.prototype.find;
+  let hang = false;
+  // A read whose step never settles, as a host's store whose write never returns would leave one.
+  Seat.prototype.find = function (this: Seat, ...args: Parameters<typeof find>) {
+    return hang ? new Promise<never>(() => undefined) : find.apply(this, args);
+  };
+  try {
+    await s.harness.talk!(THREAD, "keeper", "Fixture: is the lamp lit?", new WatchedSink());
+    hang = true;
+    void s.harness.talks!.read(THREAD);
+    await Bun.sleep(20);
+    const began = performance.now();
+    await s.harness.close();
+    const took = performance.now() - began;
+    expect(took).toBeGreaterThanOrEqual(900);
+    expect(took).toBeLessThan(5_000);
+    expect(s.logged.filter((line) => line.message === LEFT_UNDER).map((line) => ({ level: line.level, fields: line.fields }))).toEqual([{ level: "warn", fields: { user: USER, chat: CHAT, seconds: 1 } }]);
+    expect(lockedToAnother(s.dir)).toEqual([]);
+  } finally {
+    Seat.prototype.find = find;
+    await s.close();
+  }
+}, 30_000);

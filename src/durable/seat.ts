@@ -960,12 +960,15 @@ export class Seat {
       const registered = this.#tools.get(tool.name);
       return registered !== undefined ? [registered] : [];
     });
-    // The tools found on this conversation before stay callable by the carriers that called them (a call of one a restart left waits on the user's word), never offered to the model.
-    const enabled = (await this.harness.snapshot(AgentDoc, loop.conversation, context))?.tools;
+    // The tools found on this conversation before stay callable by the carriers that called them (a call of one a restart left waits on the user's word), never offered to the model; those a search loaded for its model stay offered to it as they were, so a call of one its engine takes up (a call a restart left waiting on the user's word) finds it, whichever session's run opened the seat first.
+    const agent = await this.harness.snapshot(AgentDoc, loop.conversation, context);
+    const enabled = agent?.tools;
     const found = (Array.isArray(enabled) ? enabled : []).filter((name) => !loop.tools.some((tool) => tool.name === name) && this.#tools.has(name));
     if (found.length > 0) this.#enabled.set(loop, found);
+    const offered = agent?.modelTools;
+    const loaded = (Array.isArray(offered) ? offered : []).filter((name) => found.includes(name));
     const tools = [...own, ...found.flatMap((name) => this.#tools.get(name) ?? [])];
-    await handle.configure({ tools, modelTools: own, extensions: { add: [wraps] } }, context);
+    await handle.configure({ tools, modelTools: [...own, ...loaded.flatMap((name) => this.#tools.get(name) ?? [])], extensions: { add: [wraps] } }, context);
     loop.provider = (await this.harness.snapshot(ProviderDoc, loop.conversation, context))?.sessionId;
     if (fresh !== undefined) await this.record(loop, fresh);
   }

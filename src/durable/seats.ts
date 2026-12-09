@@ -16,6 +16,7 @@
 // is, a seat asked for meanwhile waiting for that copy as for a close.
 import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import type { Models } from "@earendil-works/pi-ai";
 import type { DurablePort, Log, StoreCopy } from "../contract";
 import { Seat, type SeatOptions } from "./seat";
 import { copyDatabase } from "./sqlite";
@@ -105,12 +106,22 @@ export class Seats {
   /** How a seat is opened: `Seat.open`, but for a test that must see what pi durable reports. */
   readonly #open: (options: SeatOptions) => Promise<Seat>;
 
-  /** `port`: the host's place for each root session's database; none, and every seat is in memory. */
-  constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options)) {
+  /** The pi-ai models of each user, which his seats' conversations find their models in (`SeatOptions.models`); none: each as its agent's loop holds it. */
+  readonly #models: ((user: string) => Models) | undefined;
+
+  /** `port`: the host's place for each root session's database; none, and every seat is in memory. `models`: each user's pi-ai models (the model source's `models`). */
+  constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options), models?: (user: string) => Models) {
     this.#port = port;
     this.#log = log;
     this.latest = settings;
     this.#open = open;
+    this.#models = models;
+  }
+
+  /** The user's models, for a seat of his. */
+  #modelsOf(user: string): { models?: () => Models } {
+    const models = this.#models;
+    return models !== undefined ? { models: () => models(user) } : {};
   }
 
   /** Whether the host keeps each root session's database (its `durable` port): what needs a kept store (a session's lines in its database, standing sessions, talks, a copy, a run gone on with whole) asks this, and each run its own seat's `kept`. */
@@ -159,6 +170,7 @@ export class Seats {
         restartLimit: settings.restartLimit ?? Number.POSITIVE_INFINITY,
         progressMs: settings.progressMs,
         persistWithinMs: settings.persistWithinMs,
+        ...this.#modelsOf(owner.user),
         report: (report) => this.#log.warn("pi durable reported a failure in a session's seat in memory.", { session: owner.session, kind: report.kind, error: report.error instanceof Error ? report.error.message : String(report.error) }),
       });
       open = opening;
@@ -220,8 +232,11 @@ export class Seats {
         ...(settings.busyTimeout !== undefined ? { busyTimeoutMs: settings.busyTimeout } : {}),
         ...(settings.checkpointPages !== undefined ? { checkpointPages: settings.checkpointPages } : {}),
         ...(readOnly ? { readOnly: true } : {}),
+        ...this.#modelsOf(owner.user),
         takenUp: (kind) => settings.resumeJobs && kind === "rph.job",
-        ended: (conversation, kind) => this.#log.warn("A run a restart cut off was ended when its database was opened again: nothing takes it up after a restart.", { file, conversation, ...(kind !== undefined ? { owner: kind } : {}) }),
+        lost: (conversation, kind, model) => this.#log.warn("A run taken up after a restart was ended: the model it ran on is no longer among its user's. What it was part of goes on in a new run, on the model its agent has now.", { file, conversation, ...(kind !== undefined ? { owner: kind } : {}), model }),
+        ended: (conversation, kind, earlier) =>
+          this.#log.warn(earlier ? "A run an earlier build left at work was ended as its database was opened; the turn, job, talk or standing session it was part of goes on from its record, where it can still be gone on with." : "A run a restart cut off was ended when its database was opened again: nothing takes it up after a restart.", { file, conversation, ...(kind !== undefined ? { owner: kind } : {}) }),
         report: (report) => {
           const error = report.error instanceof Error ? report.error.message : String(report.error);
           // A model call RPH's stop cut off while the model answered is no failure of the database: the call is ended there, and the work goes on from what it holds.

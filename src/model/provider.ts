@@ -39,6 +39,8 @@ export interface Listed {
 export interface ConnectionProvider extends Provider {
   /** The models its server listed at its last refresh; none before the first. */
   listed(): readonly Listed[];
+  /** Lists a model an agent runs on that it does not list yet (an id the agent's definition names), so that a conversation configured to it finds it (`getModel`). */
+  lists(model: string): void;
 }
 
 /** How a connection's server is asked for its models: its own list, with the key and headers its auth resolved. */
@@ -118,7 +120,7 @@ async function callOf(deps: CallDeps, connection: Connection, model: Model<Api>,
 }
 
 /** A connection of a kind pi-ai offers, as one of pi-ai's providers (see the head of this file). */
-export function connectionProvider(deps: CallDeps, connection: BareConnection, kind: ProviderKind, list: ListModels): ConnectionProvider {
+export function connectionProvider(deps: CallDeps, connection: BareConnection, kind: ProviderKind, list: ListModels, named: Set<string>): ConnectionProvider {
   const id = providerIdOf(connection.id);
   /**
    * The addresses this connection's own auth gave (a sign-in's, `AuthResult.auth.baseUrl`), which
@@ -139,8 +141,8 @@ export function connectionProvider(deps: CallDeps, connection: BareConnection, k
     const ids = new Set<string>();
     if (kind.compatible === undefined) for (const m of deps.pi.getModels(kind.id)) ids.add(m.id);
     if (connection.model !== undefined && connection.model !== "") ids.add(connection.model);
-    for (const named of [...Object.keys(connection.limits ?? {}), ...Object.keys(connection.reported ?? {}), ...listed.map((m) => m.id)]) ids.add(named);
-    models = [...ids].map((named) => ({ ...modelOn(deps.pi, kind, connection, named).model, provider: id }));
+    for (const one of [...Object.keys(connection.limits ?? {}), ...Object.keys(connection.reported ?? {}), ...listed.map((m) => m.id), ...named]) ids.add(one);
+    models = [...ids].map((one) => ({ ...modelOn(deps.pi, kind, connection, one).model, provider: id }));
     return models;
   };
   const streamSimple = (model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions): AssistantMessageEventStream => {
@@ -187,5 +189,10 @@ export function connectionProvider(deps: CallDeps, connection: BareConnection, k
     stream: (model, context, options) => streamSimple(model, context, options as SimpleStreamOptions | undefined),
     streamSimple,
     listed: () => listed,
+    lists: (model) => {
+      if (named.has(model)) return;
+      named.add(model);
+      models = undefined;
+    },
   };
 }

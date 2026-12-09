@@ -32,6 +32,7 @@ import { SessionBook } from "../sessions/book";
 import { RunRecords } from "../durable/runs";
 import type { Seat } from "../durable/seat";
 import { placeOf, type SeatSettings, Seats } from "../durable/seats";
+import { requireBunFloor } from "../durable/sqlite";
 import { approvalsApi } from "../durable/approvals";
 import { earlierRoots, sessionDatabase, sessionRoots } from "../durable/sessions";
 import { type Owners, takenBy } from "../durable/forget";
@@ -145,6 +146,8 @@ export function createTestHarness(env: Environment, options: TestHarnessOptions 
 }
 
 function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
+  // Where the host gives each chat a place for its database, the Bun this runs on must free a database at its close (`BUN_FLOOR`): refused here, before anything of the harness is made and no database opened, so nothing is half done. A seat in memory is not held to it.
+  if (given.durable !== undefined) requireBunFloor();
   // The watches on the files guidance is loaded from, where the host gives a watch: what an agent's work reads of them before each request is read again only where a file changed. Every write through the files port is told to them as it answers (`Watches.writes`).
   const watches = new Watches(given.files, given.log);
   const files = watches.writes(given.files);

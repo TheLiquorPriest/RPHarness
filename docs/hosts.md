@@ -18,6 +18,12 @@ RPH runs on Pi's packages as this repository patches them (`patchedDependencies`
 it, so a host that installs RPH carries the same entries and the same patch files, Pi's code mode
 (`@earendil-works/pi-codemode`) among them, at the versions RPH pins.
 
+RPH runs on Bun 1.4.4 or later (`engines` in its `package.json`). Where a host gives the `durable`
+port, `createHarness` refuses an earlier Bun at once, before any database is opened, with an error
+that says what RPH needs, what it runs on and that updating Bun mends it (`code` `bun_too_old`): in
+Bun 1.4.0 to 1.4.3 `node:sqlite` leaves a database it has closed locked. A host
+with no `durable` port, every agent on a seat in memory, is not held to it.
+
 A host that reads guidance parts of its own (the answers of its tools, the layouts of its views) for
 an agent words them as RPH words the agent's own ([files.md](files.md), a definition's own
 wording) by these three, never by a rule of its own. It looks for the definition's own file under

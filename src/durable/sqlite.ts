@@ -7,9 +7,10 @@
 // between them: Pi's class is what a seat, the kit and the carry hold. Nothing of the durable layer
 // opens a database through Bun's own SQLite binding; Bun's two bindings run on one SQLite library in
 // the process (one `sqlite_source_id`, and a lock one holds refuses the other). It needs a Bun whose
-// `node:sqlite` frees the file at `close()`, which is Bun 1.4.4 and after: in 1.4.0 to 1.4.3 a closed
-// connection stayed open, its lock held and its `-wal` left, until every statement prepared on it was
-// collected, and Pi's class caches the statements it prepares.
+// `node:sqlite` frees the file at `close()`, which is Bun 1.4.4 and after (`BUN_FLOOR`): in 1.4.0 to
+// 1.4.3 a closed connection stayed open, its lock held and its `-wal` left, until every statement
+// prepared on it was collected, and Pi's class caches the statements it prepares. A harness made with a
+// place for databases on disk refuses an earlier Bun at once (`requireBunFloor`, `BunTooOld`).
 //
 // What stays the harness's is what Pi's open function and class cannot do, each with its case:
 // - The open and what it sets (`openSeatDatabase`). Pi's open function (`openNodeSqliteDatabase`) has no
@@ -78,6 +79,42 @@ export class SeatHeld extends Error {
   constructor(readonly path: string) {
     super(`Another process has this session's database open, so it cannot be opened here as well: ${path}. Close the other process (an RPH running on the same folder) and try again.`);
   }
+}
+
+/**
+ * The first Bun whose `node:sqlite` frees a database at `close()`. `package.json`'s `engines.bun` says
+ * `>=` this, and `test/durable/bun-floor.test.ts` holds the two equal.
+ */
+export const BUN_FLOOR = "1.4.4";
+
+/**
+ * The Bun this runs on is below `BUN_FLOOR` (`code` `bun_too_old`), said to the person who started the
+ * program: what it needs, what it runs on, and that updating Bun mends it.
+ */
+export class BunTooOld extends Error {
+  readonly code = "bun_too_old";
+  constructor(readonly have: string) {
+    super(`RPH needs Bun ${BUN_FLOOR} or later to keep its databases, and this is running on Bun ${have}. Before ${BUN_FLOOR}, Bun's node:sqlite leaves a database it has closed locked, with its log beside it, and the next open is refused as if another process held it. Updating Bun (bun upgrade) mends it.`);
+  }
+}
+
+/**
+ * Whether a Bun version is below `BUN_FLOOR`: the three numbers are compared as numbers (1.4.10 is
+ * after 1.4.4), a build's `+` suffix is not read, and a `-` suffix (a canary) puts the version before
+ * its own release, as semver does. A text that is not a version is below.
+ */
+export function bunBelowFloor(version: string): boolean {
+  const read = /^(\d+)\.(\d+)\.(\d+)(-[^+]*)?(\+.*)?$/.exec(version);
+  if (read === null) return true;
+  const have = [Number(read[1]), Number(read[2]), Number(read[3])];
+  const need = BUN_FLOOR.split(".").map(Number);
+  for (let at = 0; at < 3; at++) if (have[at] !== need[at]) return have[at]! < need[at]!;
+  return read[4] !== undefined;
+}
+
+/** Throws `BunTooOld` where `version` (the Bun this runs on) is below `BUN_FLOOR`. */
+export function requireBunFloor(version: string = process.versions.bun): void {
+  if (bunBelowFloor(version)) throw new BunTooOld(version);
 }
 
 /**

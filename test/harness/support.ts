@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { deflateSync } from "node:zlib";
 import type { ApprovalsPort, ChatRole, Environment, FilesPort, Harness, HostTool, JsonSchema, JsonValue, Log, NamesPort, PromptMessage, ReplyError, RunScope, Scope, StoresPort, Switchable, SwitchesPort, ToolResult, ToolsPort, TraceRecord, TurnEvents, TurnOutcome, TurnRequest, Usage, WebSearchPort } from "../../src/contract";
+import { Seat } from "../../src/durable/seat";
 import { loadGuidance } from "../../src/files";
 import { createFolderHost, type FolderHost, type ToolHandler } from "../../src/hosts/folder";
 import { SHIPPED_GUIDANCE } from "../../src/helpers";
@@ -206,6 +207,26 @@ export interface Stage {
 /** One turn's request, with the stage's chat and the fixture prompt. */
 export function request(turn: string, extra: Partial<TurnRequest> = {}): TurnRequest {
   return { scope: { user: USER, chat: CHAT, session: "s1", turn }, kind: "new", lead: "author", prompt: PROMPT, briefing: [], carry: "nothing", since: [], ...extra };
+}
+
+/** What Pi Durable's forget answered (a plan's too), on every seat opened from now until the test ends. */
+export function piForgetAnswers(): Awaited<ReturnType<Seat["harness"]["forget"]>>[] {
+  const answers: Awaited<ReturnType<Seat["harness"]["forget"]>>[] = [];
+  const open = Seat.open;
+  Seat.open = async (options) => {
+    const seat = await open.call(Seat, options);
+    const forget = seat.harness.forget.bind(seat.harness);
+    seat.harness.forget = (async (...args: Parameters<typeof forget>) => {
+      const answer = await forget(...args);
+      answers.push(answer);
+      return answer;
+    }) as typeof forget;
+    return seat;
+  };
+  onTestFinished(() => {
+    Seat.open = open;
+  });
+  return answers;
 }
 
 const DRAFTED = join(import.meta.dir, "fixtures", "drafted");

@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { Seat } from "../../src/durable/seat";
 import { BunSqliteDatabase } from "../../src/durable/sqlite";
 import type { RecordedRequest, Reply } from "../../src/testing/rig";
-import { CHAT, request, type Stage, stageAt, USER, WatchedSink } from "../harness/support";
+import { CHAT, piForgetAnswers, request, type Stage, stageAt, USER, WatchedSink } from "../harness/support";
 
 // The prompt a turn was given is the host's, laid again each turn and kept in the turn's folder: the chat's database holds none of it.
 const KINDS = ["thinking", "args", "brief", "helper", "reply"] as const;
@@ -233,8 +233,13 @@ afterEach(async () => {
 
   for (const shape of SHAPES) {
     test(`${shape.name}: after a forget, and after a close, no word only the forgotten session held is in the chat's database, its log or its shared memory; the rest stays`, async () => {
+      // No conversation of the session outlives its forget: the product makes no fork of one that another session's conversation stands on, so Pi keeps none through an entry (its `kept`), which would keep that conversation's own documents whole.
+      const answers = piForgetAnswers();
       const { s, file } = await played(shape);
       expect(await s.harness.sessions.forget(scope("s1", "t1"))).toMatchObject({ session: "s1", done: true, rewrite: { ms: expect.any(Number), before: expect.any(Number), after: expect.any(Number) } });
+      const taken = answers.filter((answer) => answer.status === "forgotten" && answer.conversations.length > 0);
+      expect(taken.length).toBeGreaterThan(0);
+      for (const answer of taken) expect(answer).toMatchObject({ kept: [] });
       expect(heldOf(file, shape.gone)).toEqual([]);
       expect(heldOf(file, shape.kept)).toEqual(shape.kept);
       await s.harness.close();

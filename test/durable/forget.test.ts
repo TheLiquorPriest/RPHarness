@@ -10,7 +10,7 @@ import { copyFileSync, existsSync, rmSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { CHARACTER, CHAT, request, type Stage, stage, stageAt, USER } from "../harness/support";
+import { CHARACTER, CHAT, piForgetAnswers, request, type Stage, stage, stageAt, USER } from "../harness/support";
 
 const CHAT_DATABASE = join("files", "chats", CHARACTER, CHAT, "rph.sqlite");
 const at = (session: string, turn: string) => ({ user: USER, chat: CHAT, session, turn });
@@ -41,6 +41,7 @@ async function readBack(s: Stage): Promise<{ free: number; keys: string[] }> {
 }
 
 test("a plan takes nothing; a forget takes the session's conversations and nothing of the chat's other session, which goes on, and gives back the room at once", async () => {
+  const answers = piForgetAnswers();
   const s = (open = await stage({ durable: true, answers: [reply("Fixture: the tide is out."), reply("Fixture: the storm reaches the cove."), reply("Fixture: the storm passes.")] }));
   expect((await s.turn(request("t1", { lead: "lead", scope: at("s1", "t1") }))).outcome.status).toBe("released");
   expect((await s.turn(request("t2", { lead: "lead", scope: at("s2", "t2") }))).outcome.status).toBe("released");
@@ -50,6 +51,8 @@ test("a plan takes nothing; a forget takes the session's conversations and nothi
   expect((planned as { bytes: number }).bytes).toBeGreaterThan(0);
   expect((await s.harness.sessions.get(at("s1", "t1")))?.turns).toBe(1);
   expect(await s.harness.sessions.forget(at("s1", "t1"))).toEqual({ ...planned, done: true, rewrite: { ms: expect.any(Number), before: expect.any(Number), after: expect.any(Number) } });
+  // Pi kept no conversation of the session through an entry, which would keep its documents.
+  expect(answers.filter((answer) => answer.status === "forgotten" && answer.conversations.length > 0)).toEqual([expect.objectContaining({ kept: [] })]);
   expect(await s.harness.sessions.forget(at("s1", "t1"))).toEqual({ session: "s1", refused: "none", earlier: [] });
   expect((await s.turn(request("t3", { lead: "lead", scope: at("s2", "t3"), parent: "t2", carry: "continuing" }))).outcome.status).toBe("released");
   expect((await s.harness.sessions.get(at("s2", "t3")))?.turns).toBe(2);

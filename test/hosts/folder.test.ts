@@ -10,10 +10,12 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { AgentRef, Scope, ToolCtx, TraceRecord } from "../../src/contract/index";
 import { createFolderHost, type FolderHost } from "../../src/hosts/folder/index";
 import { hitsOf } from "../../src/testing/kit/context";
-import { KIT_SEED, runContractKit } from "../../src/testing/kit/index";
+import { KIT_SEED, runContractKit, runKitEnv } from "../../src/testing/kit/index";
+import { machineEnv } from "../../src/hosts/disk";
 import { FOLDER_GIVES, folderKitFactory, KIT_MANIFEST, levelDir, makeFolderHost } from "./folder-kit";
 
 runContractKit("folder host", folderKitFactory, FOLDER_GIVES);
+runKitEnv("folder host", (cwd) => machineEnv({ cwd }));
 
 const scope = KIT_SEED.scope;
 const agentA: AgentRef = { id: "kit-a", definition: "character", parent: "kit-lead" };

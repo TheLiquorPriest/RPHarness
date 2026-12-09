@@ -531,9 +531,10 @@ export class TurnGate implements ToolGate {
   /**
    * Keeps each of an answer's pictures in a file of its own beside the file its whole is kept at
    * (`whole`), named after it with `.picture-<n>` and the picture's kind (`picturePath`), as the
-   * harness writes, so that `file_read` with its path brings it back. One kept already is not written
-   * again. The files, in the pictures' order; undefined, logged, where one could not be kept (its kind
-   * is none a picture's file has, or the write failed).
+   * harness writes, so that `file_read` with its path brings it back. Each is written every time,
+   * over whatever stands at its name, so that a line never names a file that holds something else.
+   * The files, in the pictures' order; undefined, logged, where one could not be kept (its kind is
+   * none a model takes, or the write failed).
    */
   async #keepPictures(call: GateCall, whole: string, pictures: readonly { data: string; mimeType: string }[]): Promise<string[] | undefined> {
     const d = this.#d;
@@ -546,11 +547,6 @@ export class TurnGate implements ToolGate {
         return undefined;
       }
       try {
-        const there = await d.files.readBytes(d.scope, at, { offset: 0, length: 0 });
-        if (there.status === "bytes") {
-          paths.push(there.path);
-          continue;
-        }
         const written = await d.files.write(d.scope, at, { op: "bytes", data: Buffer.from(picture.data, "base64") }, "harness");
         if (written.status !== "written") {
           this.#failing.failed(at, failed, { agent: d.agent.id, tool: call.tool, callId: call.callId, path: at, status: written.status, reason: written.reason });

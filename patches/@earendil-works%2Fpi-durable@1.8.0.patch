@@ -67,7 +67,7 @@ index de3d8bc23f5ee29215b5126ac39fef0001951ada..11033a3b7bb2cf8c4f7e91afe1bd74b1
  			"source": "./src/tools/index.ts",
  			"types": "./dist/tools/index.d.ts",
 diff --git a/dist/harness/generation.js b/dist/harness/generation.js
-index cb9461c181f2aba124f5a0e57f8f45251026544f..1b73a14d8d1efe7e8da2905dd3f8d0d3ca2d8326 100644
+index cb9461c181f2aba124f5a0e57f8f45251026544f..20a7b643ab76d8877e6fd276e51b50bac073a029 100644
 --- a/dist/harness/generation.js
 +++ b/dist/harness/generation.js
 @@ -22,11 +22,12 @@ const DEFAULT_POLL_AFTER_MS = 5000;
@@ -98,7 +98,78 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..1b73a14d8d1efe7e8da2905dd3f8d0d3
              const { conversationId } = runtime;
              const agent = await runtime.agent(context);
              const settings = runtime.settings;
-@@ -385,15 +392,23 @@ async function failModelError(runtime, text, context) {
+@@ -48,10 +55,12 @@ export const GenerationTask = defineTask({
+             const resolved = model === undefined ? undefined : runtime.models.getModel(model.provider, model.modelId);
+             if (model === undefined || resolved === undefined)
+                 return failNoModel(runtime, model, context);
+-            const { attempt, compacted, overflow, threshold: blocked } = task.state.checkpoint;
++            const { attempt, compacted, overflow, threshold: blocked, asked } = task.state.checkpoint;
+             if (compacted !== undefined && overflow !== undefined) {
+                 const [outcome] = await runtime.outcomes([compacted], context);
+-                if (outcome?.status !== "completed" || outcome.result.entryId === undefined) {
++                // One the failed attempt's hook asked for that placed nothing lets the attempt go: the hook made room otherwise.
++                const placed = outcome?.status === "completed" && (asked === true || outcome.result.entryId !== undefined);
++                if (!placed) {
+                     return failModelError(runtime, overflow, context);
+                 }
+             }
+@@ -87,7 +96,7 @@ export const GenerationTask = defineTask({
+             }), context);
+             const entries = planSystemEntries(view, desired, agent.tools, runtime.now());
+             const threshold = compacted === undefined
+-                ? thresholdCompaction(view, entries, resolved.contextWindow, compactionPolicy(settings, model, agent.compaction))
++                ? thresholdCompaction(view, entries, resolved, compactionPolicy(settings, model, agent.compaction))
+                 : undefined;
+             if (threshold === "blocking") {
+                 // Compact first and prepare again; the transcript is unchanged until the compaction appends.
+@@ -159,7 +168,7 @@ export const GenerationTask = defineTask({
+         },
+         /** After the backoff's sleep; a run before `until` (an early wake, or a record of an earlier version) sleeps again. */
+         retry: async (task, runtime, context) => {
+-            const { attempt, compacted, until, poll } = task.state.checkpoint;
++            const { attempt, compacted, until, poll, compact } = task.state.checkpoint;
+             if (cutOffTooOften(task, runtime))
+                 return endCutOff(runtime, task, context);
+             if (until > runtime.now())
+@@ -167,6 +176,13 @@ export const GenerationTask = defineTask({
+             await runtime.commit(async (tx) => {
+                 const live = await tx.doc(LiveDoc, runtime.conversationId);
+                 const kept = compacted === undefined ? {} : { compacted };
++                // A compaction the failed attempt's hook asked for after its delay: started now, and the next attempt prepared once it settles.
++                if (compact !== undefined) {
++                    delete live.generation;
++                    const child = await createCompaction(tx, runtime.conversationId, { reason: "overflow" }, runtime.taskId);
++                    const checkpoint = { phase: "prepare", attempt: attempt + 1, compacted: child, overflow: compact, asked: true };
++                    return { status: "waiting", checkpoint, on: [child], policy: "allSettled" };
++                }
+                 // A poll the host died during polls its response again, as the next attempt.
+                 if (poll !== undefined) {
+                     const pollAt = runtime.now();
+@@ -346,16 +362,17 @@ function createToolTask(tx, runtime, assistant, callId, unoffered) {
+ /**
+  * Which threshold compaction preparation starts before its request (spec §8.3): `blocking` above
+  * `contextWindow - reserveTokens`, `background` above the background threshold, and only when range selection finds a
+- * cut. The caller starts a background one only while no compaction is listed.
++ * cut. The caller starts a background one only while no compaction is listed. Tokens are estimated as the model's
++ * `estimate` says.
+  */
+-function thresholdCompaction(view, planned, contextWindow, policy) {
+-    if (!policy.enabled || contextWindow <= 0)
++function thresholdCompaction(view, planned, model, policy) {
++    if (!policy.enabled || model.contextWindow <= 0)
+         return undefined;
+-    const tokens = estimateContext(view, planned.flatMap((entry) => entry.model ?? []));
+-    const blocking = contextWindow - policy.reserveTokens;
++    const tokens = estimateContext(view, planned.flatMap((entry) => entry.model ?? []), model.estimate);
++    const blocking = model.contextWindow - policy.reserveTokens;
+     const background = blocking - policy.backgroundTokens;
+     const over = tokens > blocking ? "blocking" : policy.backgroundTokens > 0 && tokens > background ? "background" : undefined;
+-    if (over === undefined || selectCut(view, policy.keepRecentTokens) === undefined)
++    if (over === undefined || selectCut(view, policy.keepRecentTokens, model.estimate) === undefined)
+         return undefined;
+     return over;
+ }
+@@ -385,15 +402,25 @@ async function failModelError(runtime, text, context) {
  }
  /**
   * The host stopped while this attempt's request or poll was in flight (`TaskRecord.restarts`): a failed attempt under
@@ -119,6 +190,8 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..1b73a14d8d1efe7e8da2905dd3f8d0d3
 +        attempt,
 +        interrupted: true,
 +        overflow: false,
++        // A request the host died during is made again as it was: an interrupted attempt is never compacted.
++        compactable: false,
 +        ...(partial === undefined ? {} : { message: { ...copyJson(partial), stopReason: "aborted" } }),
 +    }, context);
 +    const retry = decided !== undefined ? decided.retry : policy.enabled && attempt <= policy.maxRetries;
@@ -126,7 +199,7 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..1b73a14d8d1efe7e8da2905dd3f8d0d3
      const text = polled === undefined
          ? `The host stopped while the model was answering, on attempt ${attempt}`
          : `The host stopped while the deferred answer was fetched, on attempt ${attempt}`;
-@@ -406,6 +421,10 @@ async function interrupted(runtime, checkpoint, context) {
+@@ -406,6 +433,10 @@ async function interrupted(runtime, checkpoint, context) {
          const live = await tx.doc(LiveDoc, runtime.conversationId);
          await convertPartial(tx, live, runtime.conversationId);
          if (failure === undefined) {
@@ -137,7 +210,7 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..1b73a14d8d1efe7e8da2905dd3f8d0d3
              live.generation = { attempt, retry: { at: until, error: text } };
              const poll = polled === undefined
                  ? {}
-@@ -541,6 +560,25 @@ async function providerPayload(runtime, model, payload, context) {
+@@ -541,6 +572,25 @@ async function providerPayload(runtime, model, payload, context) {
      });
      return current;
  }
@@ -163,8 +236,44 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..1b73a14d8d1efe7e8da2905dd3f8d0d3
  /**
   * Stream one request and return the terminal message. Partials commit as trailing writes at most every
   * `progress.partialIntervalMs` (default 100 ms) with one commit in flight, deferred (`PROGRESS_COMMIT`); `finally` stops
-@@ -668,19 +706,26 @@ async function classify(runtime, request, message, context) {
-         }
+@@ -649,44 +699,58 @@ async function classify(runtime, request, message, context) {
+     // The retry and compaction policies govern the next attempt, so they are read now rather than pinned at preparation.
+     const settings = runtime.settings;
+     const overflow = message.stopReason === "error" && isContextOverflow(message);
+-    const compaction = overflow && compacted === undefined
+-        ? compactionPolicy(settings, ref, (await runtime.agent(context)).compaction)
+-        : undefined;
+-    if (compaction?.enabled === true) {
+-        const view = await runtime.context(conversationId, context, { at: cutoff });
+-        if (selectCut(view, compaction.keepRecentTokens) !== undefined) {
+-            const text = message.errorMessage ?? "Context overflow";
+-            await runtime.commit(async (tx) => {
+-                const live = await tx.doc(LiveDoc, conversationId);
+-                await appendAssistant(tx, conversationId, message);
+-                delete live.generation;
+-                const child = await createCompaction(tx, conversationId, { reason: "overflow" }, runtime.taskId);
+-                const checkpoint = { phase: "prepare", attempt, compacted: child, overflow: text };
+-                return { status: "waiting", checkpoint, on: [child], policy: "allSettled" };
+-            }, context);
+-            return;
+-        }
++    // Whether a compaction would take this attempt now: the hook is asked with it, before an overflow compacts.
++    const compaction = compactionPolicy(settings, ref, (await runtime.agent(context)).compaction);
++    const compactable = compaction.enabled &&
++        selectCut(await runtime.context(conversationId, context, { at: cutoff }), compaction.keepRecentTokens, runtime.models.getModel(ref.provider, ref.modelId)?.estimate) !== undefined;
++    const decided = await failedAttempt(runtime, { attempt, message, overflow, compactable }, context);
++    // Without a decision, an overflow compacts once, as before.
++    if (decided === undefined && overflow && compacted === undefined && compactable) {
++        const text = message.errorMessage ?? "Context overflow";
++        await runtime.commit(async (tx) => {
++            const live = await tx.doc(LiveDoc, conversationId);
++            await appendAssistant(tx, conversationId, message);
++            delete live.generation;
++            const child = await createCompaction(tx, conversationId, { reason: "overflow" }, runtime.taskId);
++            const checkpoint = { phase: "prepare", attempt, compacted: child, overflow: text };
++            return { status: "waiting", checkpoint, on: [child], policy: "allSettled" };
++        }, context);
++        return;
      }
      const policy = settings.retry;
 -    // An overflow is never retried: only a compaction can make the next request fit.
@@ -174,7 +283,6 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..1b73a14d8d1efe7e8da2905dd3f8d0d3
 -        policy.enabled &&
 -        attempt <= policy.maxRetries;
 -    const until = retry ? runtime.now() + retryDelayMs(policy, attempt) : 0;
-+    const decided = await failedAttempt(runtime, { attempt, message, overflow }, context);
 +    // An overflow is never retried by the policy: only a compaction can make the next request fit.
 +    const retry = decided !== undefined
 +        ? decided.retry
@@ -194,10 +302,24 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..1b73a14d8d1efe7e8da2905dd3f8d0d3
 +            if (decided?.retry === true && decided.input !== undefined) {
 +                await tx.appendEntry(UserEntry, conversationId, { model: [{ role: "user", content: decided.input, timestamp: runtime.now() }] });
 +            }
++            // A compaction the hook asked for with no delay: started in this commit, and the next attempt prepared once it settles.
++            if (decided?.retry === true && decided.compact === true && until <= runtime.now()) {
++                delete live.generation;
++                const child = await createCompaction(tx, conversationId, { reason: "overflow" }, runtime.taskId);
++                const checkpoint = { phase: "prepare", attempt: attempt + 1, compacted: child, overflow: message.errorMessage ?? "Context overflow", asked: true };
++                return { status: "waiting", checkpoint, on: [child], policy: "allSettled" };
++            }
              live.generation = { attempt, retry: { at: until, error: message.errorMessage ?? "" } };
              const checkpoint = {
                  phase: "retry",
-@@ -907,15 +952,73 @@ async function endAnsweredCutOff(runtime, task, answer, context) {
+                 attempt,
+                 ...(compacted === undefined ? {} : { compacted }),
+                 until,
++                ...(decided?.retry === true && decided.compact === true ? { compact: message.errorMessage ?? "Context overflow" } : {}),
+             };
+             return { status: "sleeping", checkpoint, until };
+         }
+@@ -907,15 +971,73 @@ async function endAnsweredCutOff(runtime, task, answer, context) {
  }
  /**
   * Whether an answer's `onYield` continuation is taken (spec §8.3), decided from the inbox before the final boundary
@@ -275,7 +397,7 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..1b73a14d8d1efe7e8da2905dd3f8d0d3
   * Append the tool-calling answer and start its tool round in one commit (spec §8.3). Every call gets a tool task owned by
   * the generation, in call order, only the first one now when the round is sequential; a call to a tool the request did
 diff --git a/dist/harness/types.d.ts b/dist/harness/types.d.ts
-index b122613225b7b4238ecc80497f726d8efaf5f44d..0f6046e70581aa486ace7f7c9d054de7cbe01693 100644
+index b122613225b7b4238ecc80497f726d8efaf5f44d..3609818aafc5a2fd6496a01e92669ad6f66c1873 100644
 --- a/dist/harness/types.d.ts
 +++ b/dist/harness/types.d.ts
 @@ -6,7 +6,7 @@ import type { Static } from "@earendil-works/pi-schema";
@@ -321,7 +443,7 @@ index b122613225b7b4238ecc80497f726d8efaf5f44d..0f6046e70581aa486ace7f7c9d054de7
      /** `not_found` for an unknown submission or one of another conversation than `conversationId`. */
      abortSubmission(id: SubmissionId, context: Context, conversationId?: ConversationId): Promise<"aborted" | "already_placed" | "settled" | "not_found">;
      /**
-@@ -1002,8 +1022,68 @@ export interface HookApi extends DocumentReader {
+@@ -1002,8 +1022,82 @@ export interface HookApi extends DocumentReader {
      entries(query: Omit<EntryQuery, "conversationId">, limit: number, cursor: Cursor | undefined, context: Context): Promise<Page<EntryRecord, Cursor>>;
  }
  export type HookResult<T> = T | undefined | Promise<T | undefined>;
@@ -356,8 +478,14 @@ index b122613225b7b4238ecc80497f726d8efaf5f44d..0f6046e70581aa486ace7f7c9d054de7
 +    readonly message?: AssistantMessage;
 +    /** The host stopped while the request or poll was in flight (spec §8.3). */
 +    readonly interrupted?: true;
-+    /** `isContextOverflow(message)`, where compaction did not take it: disabled, already tried, or nothing to cut. */
++    /** `isContextOverflow(message)`. Asked before an overflow compacts, so `true` here may still be compacted (`compactable`). */
 +    readonly overflow: boolean;
++    /**
++     * A compaction would take this attempt now: compaction is enabled for its model and range selection finds a cut.
++     * Without a decision, an overflow that is `compactable` compacts once, as before; a decision may ask for one
++     * (`compact`) whether or not one ran before in this attempt chain.
++     */
++    readonly compactable: boolean;
 +};
 +/**
 + * What `onFailedAttempt` decides. `retry: true` sleeps `delayMs` on the Harness clock, as a backoff does, and makes the
@@ -368,6 +496,14 @@ index b122613225b7b4238ecc80497f726d8efaf5f44d..0f6046e70581aa486ace7f7c9d054de7
 +    readonly retry: true;
 +    readonly delayMs: number;
 +    readonly input?: UserInput;
++    /**
++     * Compact before the next attempt, as an overflow does (a blocking compaction, reason `overflow`), after `delayMs`
++     * and with `input` placed first; the next attempt is prepared once it settles. A compaction asked so that completes
++     * without placing a summary (nothing to cut, or declined) lets the attempt go ahead, since the hook made room
++     * otherwise; one that fails fails the run. Taken for an attempt that failed with an answer: an attempt the host
++     * stopped during (`interrupted`) is made again without one.
++     */
++    readonly compact?: true;
 +} | {
 +    readonly retry: false;
 +};
@@ -390,18 +526,33 @@ index b122613225b7b4238ecc80497f726d8efaf5f44d..0f6046e70581aa486ace7f7c9d054de7
      /** Before every request attempt, including recovery; the result is used for that request only. */
      beforeRequest(request: {
          readonly messages: readonly Message[];
-@@ -1023,6 +1103,11 @@ export interface GenerationHooks {
+@@ -1023,6 +1117,12 @@ export interface GenerationHooks {
      }>;
      /** Every terminal provider message, before classification. */
      afterResponse(message: AssistantMessage, api: HookApi, context: Context): void | Promise<void>;
 +    /**
-+     * A failed attempt, before `settings.retry` is asked; the first result wins. Without one, `settings.retry` and
-+     * `isRetryableAssistantError()` decide as before. An overflow that compaction takes never reaches it.
++     * A failed attempt, an overflow included, before compaction and `settings.retry` are asked; the first result wins.
++     * Without one, an overflow that is `compactable` compacts once and `settings.retry` and `isRetryableAssistantError()`
++     * decide as before.
 +     */
 +    onFailedAttempt(failure: FailedAttempt, api: HookApi, context: Context): HookResult<RetryDecision>;
      /**
       * A final answer; the first result wins. Kind `continue` appends a user message and continues the run. `tasks` decide
       * whether the answer stands (spec suspendable §6): the answer is appended, the run's inputs stay open
+@@ -1140,6 +1240,13 @@ export interface CompactionHooks {
+     } | {
+         readonly kind: "summary";
+         readonly summary: string;
++        /**
++         * The messages the summary entry contributes to model context in place of `summary` in the default framing as
++         * one user message: an application's own wording, or messages it keeps verbatim across compactions.
++         */
++        readonly model?: readonly Message[];
++        /** Application data kept on the summary entry beside `reason`, which it cannot replace. */
++        readonly data?: JsonObject;
+     }>;
+ }
+ export {};
 diff --git a/dist/index.d.ts b/dist/index.d.ts
 index 01315042a755c9225fd17cf5d31442e51c8afe81..fc696966099d934d64dd9907af7df87fbc4f24a2 100644
 --- a/dist/index.d.ts
@@ -1319,3 +1470,194 @@ index d8435c749e3286e520395cb29405f36d8d92ef36..e6eb404073e392b8582e8d4c8351dcb6
  export {};
  //# sourceMappingURL=types.d.ts.map
 \ No newline at end of file
+diff --git a/dist/entries.d.ts b/dist/entries.d.ts
+index 63eaa89918fd3f9e40cb2c3d6bea193c00bee89a..ecdacbed175b9d21a2c9a43d203b6aedb59aeb61 100644
+--- a/dist/entries.d.ts
++++ b/dist/entries.d.ts
+@@ -22,10 +22,12 @@ export declare const ToolResultEntry: Entry<{
+  */
+ export declare const ResetEntry: Entry<never>;
+ /**
+- * Compaction summary: `model` is `[UserMessage]` with the wrapped summary, `head` the first kept entry. Written by
++ * Compaction summary: `model` is `[UserMessage]` with the wrapped summary, or the messages a `beforeCompact` hook gave
++ * in its place; `head` the first kept entry; `data` the reason and any data that hook gave beside it. Written by
+  * compaction tasks, directly or through a write submission.
+  */
+ export declare const CompactionEntry: Entry<{
+     reason: CompactionReason;
++    [key: string]: JsonValue;
+ }>;
+ //# sourceMappingURL=entries.d.ts.map
+\ No newline at end of file
+diff --git a/dist/harness/compaction.d.ts b/dist/harness/compaction.d.ts
+index 02d9e3d97d9cdb1199f42605306c1a8066051184..eff6d7a83255687f4700ab016f3db2aea2d1f4aa 100644
+--- a/dist/harness/compaction.d.ts
++++ b/dist/harness/compaction.d.ts
+@@ -1,4 +1,5 @@
+ import type { Message, ModelThinkingLevel } from "@earendil-works/pi-ai";
++import type { EstimateOptions } from "@earendil-works/pi-ai/utils/estimate";
+ import type { ConversationId, EntryId, TaskId, Tx } from "../types.ts";
+ import type { CompactionHooks, CompactionPolicy, CompactionReason, CompactionResult, CompactionSettings, ContextView, ConversationStreamOptions, ModelRef, Settings } from "./types.ts";
+ export type CompactionInput = {
+@@ -47,17 +48,19 @@ export declare function compactionPolicy(settings: Settings, model: ModelRef, co
+  * Index in `view.entries` of the first entry a summary keeps, or `undefined` when there is nothing to compact
+  * (spec §8.7). Walks back from the tail until `keepRecentTokens` are kept, then cuts at the first candidate at or after
+  * that entry: an entry whose contribution starts with a user or assistant message, never a tool result, and never a
+- * user entry that a result of the preceding assistant's calls still follows.
++ * user entry that a result of the preceding assistant's calls still follows. Tokens are estimated as `estimate` says
++ * (the model's `Model.estimate`); without it, at pi-ai's defaults.
+  */
+-export declare function selectCut(view: ContextView, keepRecentTokens: number): number | undefined;
++export declare function selectCut(view: ContextView, keepRecentTokens: number, estimate?: EstimateOptions): number | undefined;
+ /** Model messages of the entries before `cut`: the head marker first, ordered like model context (spec §2.1). */
+ export declare function summarizedMessages(view: ContextView, cut: number): Message[];
+ /**
+  * Size of a request over `view` followed by `extra` (spec §8.3): the usage of the newest assistant appended after the
+  * head marker, whose request included the marker, plus estimates of the messages after it; without one, estimates of
+- * every message.
++ * every message. Messages are estimated as `estimate` says (the model's `Model.estimate`); without it, at pi-ai's
++ * defaults.
+  */
+-export declare function estimateContext(view: ContextView, extra: readonly Message[]): number;
++export declare function estimateContext(view: ContextView, extra: readonly Message[], estimate?: EstimateOptions): number;
+ /**
+  * Messages as plain text, so the summarizer reads a transcript instead of continuing it. System messages are omitted.
+  * Thinking is omitted too: providers return summaries of the real reasoning, and replayed thinking is often not part of
+diff --git a/dist/harness/compaction.js b/dist/harness/compaction.js
+index c403297c5dc7f4e7738f3928225ffb7baf0a7e79..a0f502af3a9b3a718fd7b29c43a42c297c8c5310 100644
+--- a/dist/harness/compaction.js
++++ b/dist/harness/compaction.js
+@@ -1,3 +1,4 @@
++import { copyJson } from "@earendil-works/chord/json";
+ import { calculateContextTokens, estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
+ import { isRetryableAssistantError, retryDelayMs } from "@earendil-works/pi-ai/utils/retry";
+ import { CompactionEntry } from "../entries.js";
+@@ -68,7 +69,7 @@ export const CompactionTask = defineTask({
+                 return failNoModel(runtime, ref, context);
+             const policy = compactionPolicy(settings, ref, agent.compaction);
+             const view = await runtime.context(conversationId, context);
+-            const cut = selectCut(view, policy.keepRecentTokens);
++            const cut = selectCut(view, policy.keepRecentTokens, model.estimate);
+             if (cut === undefined)
+                 return complete(runtime, context);
+             const firstKept = view.entries[cut].id;
+@@ -88,7 +89,7 @@ export const CompactionTask = defineTask({
+             if (decision?.kind === "decline")
+                 return complete(runtime, context);
+             if (decision?.kind === "summary")
+-                return place(runtime, firstKept, decision.summary, context);
++                return place(runtime, firstKept, decision, context);
+             const request = {
+                 attempt: 1,
+                 model: ref,
+@@ -224,9 +225,10 @@ export function compactionPolicy(settings, model, conversation) {
+  * Index in `view.entries` of the first entry a summary keeps, or `undefined` when there is nothing to compact
+  * (spec §8.7). Walks back from the tail until `keepRecentTokens` are kept, then cuts at the first candidate at or after
+  * that entry: an entry whose contribution starts with a user or assistant message, never a tool result, and never a
+- * user entry that a result of the preceding assistant's calls still follows.
++ * user entry that a result of the preceding assistant's calls still follows. Tokens are estimated as `estimate` says
++ * (the model's `Model.estimate`); without it, at pi-ai's defaults.
+  */
+-export function selectCut(view, keepRecentTokens) {
++export function selectCut(view, keepRecentTokens, estimate) {
+     const { contributions } = view;
+     const start = view.head === undefined ? 0 : 1;
+     const candidates = [];
+@@ -238,7 +240,7 @@ export function selectCut(view, keepRecentTokens) {
+     let cut;
+     for (let index = contributions.length - 1; index >= start; index--) {
+         for (const message of contributions[index])
+-            kept += estimateMessageTokens(message);
++            kept += estimateMessageTokens(message, estimate);
+         if (kept < keepRecentTokens)
+             continue;
+         cut = candidates.find((candidate) => candidate >= index) ?? candidates.at(-1);
+@@ -285,9 +287,10 @@ export function summarizedMessages(view, cut) {
+ /**
+  * Size of a request over `view` followed by `extra` (spec §8.3): the usage of the newest assistant appended after the
+  * head marker, whose request included the marker, plus estimates of the messages after it; without one, estimates of
+- * every message.
++ * every message. Messages are estimated as `estimate` says (the model's `Model.estimate`); without it, at pi-ai's
++ * defaults.
+  */
+-export function estimateContext(view, extra) {
++export function estimateContext(view, extra, estimate) {
+     let measured;
+     const after = view.head?.id ?? Number.NEGATIVE_INFINITY;
+     for (let index = view.entries.length - 1; index >= 0 && measured === undefined; index--) {
+@@ -298,9 +301,9 @@ export function estimateContext(view, extra) {
+     const from = measured === undefined ? 0 : view.messages.lastIndexOf(measured) + 1;
+     let tokens = measured === undefined ? 0 : calculateContextTokens(measured.usage);
+     for (const message of view.messages.slice(from))
+-        tokens += estimateMessageTokens(message);
++        tokens += estimateMessageTokens(message, estimate);
+     for (const message of extra)
+-        tokens += estimateMessageTokens(message);
++        tokens += estimateMessageTokens(message, estimate);
+     return tokens;
+ }
+ /** The summary of a clean `stop` with text and no tool call; anything else is not a summary. */
+@@ -376,9 +379,9 @@ function truncate(text, maxChars) {
+         return text;
+     return `${text.slice(0, maxChars)}\n\n[... ${text.length - maxChars} more characters truncated]`;
+ }
+-/** Place a summary supplied by a hook in its own commit. */
+-async function place(runtime, firstKept, summary, context) {
+-    await runtime.commit(async (tx, current) => placeSummary(tx, runtime, current, await tx.doc(LiveDoc, runtime.conversationId), firstKept, summary), context);
++/** Place a summary supplied by a hook in its own commit: its text, and the messages and data the hook gave with it. */
++async function place(runtime, firstKept, decision, context) {
++    await runtime.commit(async (tx, current) => placeSummary(tx, runtime, current, await tx.doc(LiveDoc, runtime.conversationId), firstKept, decision.summary, decision), context);
+ }
+ /**
+  * Place the summary entry and complete (spec §8.7). A blocking compaction, owned by its generation, appends it: the
+@@ -386,15 +389,18 @@ async function place(runtime, firstKept, summary, context) {
+  * idle, otherwise at the next boundary, or settled `stale`.
+  * REMINDER: nothing else may append to a busy conversation, so every non-blocking summary goes through admission.
+  */
+-async function placeSummary(tx, runtime, current, live, firstKept, summary) {
++async function placeSummary(tx, runtime, current, live, firstKept, summary, given) {
+     removeCompactionStatus(live, runtime.taskId);
+     delete live.compactionFailure;
+-    const text = `${SUMMARY_PREFIX}${summary}${SUMMARY_SUFFIX}`;
++    // A hook's own messages stand in place of the framed summary; without them, the summary in the default framing.
++    const model = given?.model !== undefined
++        ? copyJson(given.model)
++        : [{ role: "user", content: [{ type: "text", text: `${SUMMARY_PREFIX}${summary}${SUMMARY_SUFFIX}` }], timestamp: runtime.now() }];
+     const entry = {
+         kind: CompactionEntry.kind,
+         head: firstKept,
+-        model: [{ role: "user", content: [{ type: "text", text }], timestamp: runtime.now() }],
+-        data: { reason: current.input.reason },
++        model,
++        data: { ...(given?.data === undefined ? {} : copyJson(given.data)), reason: current.input.reason },
+     };
+     const result = current.owner === undefined
+         ? {
+diff --git a/dist/harness/generation.d.ts b/dist/harness/generation.d.ts
+index ed1f22bfb64bbecaafed01395467919530ca54af..53e16120d71fdbf665f14a576d8f4312fdebd5a4 100644
+--- a/dist/harness/generation.d.ts
++++ b/dist/harness/generation.d.ts
+@@ -14,6 +14,11 @@ export type GenerationCheckpoint = {
+     overflow?: string;
+     /** Set when the blocking threshold started `compacted`; its outcome is checked once when `prepare` resumes. */
+     threshold?: true;
++    /**
++     * Set when an `onFailedAttempt` decision asked for `compacted` (`compact`): one that completes without placing a
++     * summary lets the attempt go ahead, since the hook made room otherwise.
++     */
++    asked?: true;
+ } | {
+     phase: "request";
+     attempt: number;
+@@ -29,6 +34,11 @@ export type GenerationCheckpoint = {
+     attempt: number;
+     compacted?: TaskId<CompactionResult>;
+     until: number;
++    /**
++     * Set when an `onFailedAttempt` decision asked for a compaction after its delay: the error text of the failed
++     * attempt, which the blocking compaction started on waking carries as `overflow`. Absent otherwise.
++     */
++    compact?: string;
+     /**
+      * The deferred response a poll was fetching when the host died: the next attempt polls it again instead of
+      * sending another request, so the provider's job is neither lost nor paid twice. Absent otherwise.

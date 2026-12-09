@@ -56,7 +56,7 @@ export interface SeatSettings {
   /** The WAL's pages before SQLite folds it into the file; absent: only at close. */
   checkpointPages?: number;
   /** Pi's telemetry kept beside each database where the host keeps none (`telemetry.*`): days kept (0: none, and no file), and finished records that may wait to be stored. Absent: none kept. */
-  telemetry?: { keepDays: number; queuedSpans: number };
+  telemetry?: { keepDays: number; queuedSpans: number; sinkWaitMs: number };
 }
 
 /** A root session: whose, in which chat, and which. */
@@ -132,8 +132,8 @@ export class Seats {
   /** `port`: the host's place for each root session's database; none, and every seat is in memory. `models`: each user's pi-ai models (the model source's `models`). */
   constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options), models?: (user: string) => Models, approvals?: ApprovalsPort, telemetry?: TelemetryContext) {
     this.#port = port;
-    // Nothing reaches the host's telemetry but through the harness's own context (`telemetry-guard.ts`).
-    this.#telemetry = telemetry !== undefined ? guardedLive(telemetry, (text, fields) => log.warn(text, fields)) : undefined;
+    // Nothing reaches the host's telemetry but through the harness's own context (`telemetry-guard.ts`); one the harness made already is that context.
+    this.#telemetry = telemetry !== undefined ? guardedLive(telemetry, (text, fields) => log.warn(text, fields), () => this.latest.telemetry?.sinkWaitMs) : undefined;
     this.#log = log;
     this.latest = settings;
     this.#open = open;
@@ -176,7 +176,7 @@ export class Seats {
       if (kept === undefined || kept.keepDays === 0 || readOnly) return undefined;
       if (file === undefined) {
         const memory = new InMemoryTelemetryContext();
-        return { context: guardedLive(memory, (text, fields) => this.#log.warn(text, fields)), store: memory };
+        return { context: guardedLive(memory, (text, fields) => this.#log.warn(text, fields), () => this.latest.telemetry?.sinkWaitMs), store: memory };
       }
       const path = telemetryFile(file);
       const log = this.#log;

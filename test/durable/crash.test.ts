@@ -41,7 +41,7 @@ type Shape = "turn" | "talk" | "job" | "halted" | "judge";
 /** No wait between tries and no try again of a refusal, so one refusal halts the turn. */
 const ONCE = "calls:\n  retryWaitSeconds: 0\n  refusalRetries: 0\n";
 const REFUSED = { pieces: [{ thinking: "Fixture thought." }], end: { error: "This request was blocked as it seems to violate the provider's Terms of Service. Fixture words.", stop: "refusal" } };
-/** The words the open logs a run an earlier build left at work with. */
+/** The words the open logs a run an earlier build left at work with. The build before is this one with the seat's model (`asEarlierBuild`), so it writes a record of what its run is, which no earlier build did: the run gone on with writes its own over it. */
 const EARLIER_ENDED = "A run an earlier build left at work was ended as its database was opened; the turn, job, talk or standing session it was part of goes on from its record, where it can still be gone on with.";
 /** A rule a judge asks of every reply of the keeper's: its run is one apart from any call. */
 const QUESTION = "Does it promise a reward?";
@@ -195,7 +195,7 @@ if (process.env.CRASH_CHILD !== undefined) {
     try {
       expect(await modelsNamed(file)).toEqual([`rig/${s.model.model.id}`]);
       // What the earlier build wrote stands: its transcript, its conversations, its documents' kept revisions; what moved is pi durable's control of the run the open ended (its run state, its tasks, its submission), and the ledger, which keeps its latest state alone and gains the spend of the run gone on with under its model.
-      expect(rewritten(before, rowsOf(file))).toEqual({ conversations: [], entries: [], documents: [], document_revisions: ["pi.live", "pi.usage"], tasks: ["pi.generation", "pi.tool"], submissions: ["continue"] });
+      expect(rewritten(before, rowsOf(file))).toEqual({ conversations: [], entries: [], documents: [], document_revisions: ["rph.about", "pi.live", "pi.usage"], tasks: ["pi.generation", "pi.tool"], submissions: ["continue"] });
     } finally {
       await s.close();
     }
@@ -215,7 +215,7 @@ if (process.env.CRASH_CHILD !== undefined) {
     try {
       expect(await modelsNamed(file)).toEqual([`rig/${s.model.model.id}`]);
       // What the earlier build wrote stands; what moved is the run state, whose failure the run gone on with cleared, and the ledger, which keeps its latest state alone and gains the spend of the run gone on with under its model.
-      expect(rewritten(before, rowsOf(file))).toEqual({ conversations: [], entries: [], documents: [], document_revisions: ["pi.live", "pi.usage"], tasks: [], submissions: [] });
+      expect(rewritten(before, rowsOf(file))).toEqual({ conversations: [], entries: [], documents: [], document_revisions: ["rph.about", "pi.live", "pi.usage"], tasks: [], submissions: [] });
     } finally {
       await s.close();
     }
@@ -236,7 +236,7 @@ if (process.env.CRASH_CHILD !== undefined) {
     try {
       expect(await modelsNamed(file)).toEqual([`rig/${s.model.model.id}`]);
       // What the earlier build wrote stands: its transcript, its conversations, its documents' kept revisions; what moved is pi durable's control of the run the open ended (its run state, its tasks, its submission), and the ledger, which keeps its latest state alone and gains the spend of the run gone on with under its model.
-      expect(rewritten(before, rowsOf(file))).toEqual({ conversations: [], entries: [], documents: [], document_revisions: ["pi.live", "pi.usage"], tasks: ["pi.generation", "pi.tool"], submissions: ["continue"] });
+      expect(rewritten(before, rowsOf(file))).toEqual({ conversations: [], entries: [], documents: [], document_revisions: ["rph.about", "pi.live", "pi.usage"], tasks: ["pi.generation", "pi.tool"], submissions: ["continue"] });
     } finally {
       await s.close();
     }
@@ -297,6 +297,16 @@ if (process.env.CRASH_CHILD !== undefined) {
       expect(s.logged.filter((line) => line.message === LET_GO)).toEqual([]);
       expect(await s.harness.live.waiting(USER, CHAT)).toEqual([]);
       expect(await settles(s.harness.close())).toBe(true);
+    } finally {
+      await s.close();
+    }
+  });
+
+  test("a turn whose run a crash left parked, gone on with and released, is offered to be gone on with no more", async () => {
+    const s = await after(await crashed("turn"), { answers: [{ pieces: [{ text: "<reply>The lamp is lit.</reply>" }] }] });
+    try {
+      expect((await s.turn(request("t1", { lead: "keeper", resume: {} }))).outcome.status).toBe("released");
+      expect(await s.harness.resumable(request("t1").scope)).toBeUndefined();
     } finally {
       await s.close();
     }

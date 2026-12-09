@@ -8,6 +8,7 @@
 // whatever fails: a set-up that throws removes it, and the stage is closed when the test that made
 // it ends, whether or not the test closed it.
 import { onTestFinished } from "bun:test";
+import { existsSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -236,6 +237,8 @@ export function stageAt(dir: string, options: StageOptions): Promise<Stage> {
 async function staged(dir: string, options: StageOptions, hosted: (host: FolderHost) => void): Promise<Stage> {
   const files = join(dir, "files");
   const shipped = join(files, "defaults");
+  // A folder a process laid before (one killed, or closed, and this the one after it): that process numbered its ids from one as well, so this one's are its own, as a real host's never repeat.
+  const again = existsSync(join(dir, "host"));
   await cp(SHIPPED_GUIDANCE, shipped, { recursive: true });
   await layLead(shipped);
   if (options.drafted === true) await cp(DRAFTED, shipped, { recursive: true });
@@ -322,7 +325,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
     ended: (_user: string, session: string) => options.ended?.(session),
     models: () => listed,
   };
-  const made = (over: Environment) => createHarness(options.around?.(over) ?? over, { ...(options.fetch !== undefined ? { fetch: options.fetch } : { models: scripted }), ids: () => `id-${(next += 1)}`, ...(options.ratios !== undefined ? { ratios: options.ratios } : {}) });
+  const made = (over: Environment) => createHarness(options.around?.(over) ?? over, { ...(options.fetch !== undefined ? { fetch: options.fetch } : { models: scripted }), ids: () => (again ? `id-${process.pid}-${(next += 1)}` : `id-${(next += 1)}`), ...(options.ratios !== undefined ? { ratios: options.ratios } : {}) });
   let harness = made(env);
   // A second host over the same folder, for its place of each root session's database alone.
   let other: FolderHost | undefined;

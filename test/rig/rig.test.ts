@@ -3,16 +3,21 @@
 // script splits them, at the times its waits set on the rig's clock or when a gate opens; an answer
 // can end cut off half way or in an error; and a call's signal stops it like a provider's stream,
 // unless the script says to go on regardless. The runner tries no call again here: what the rig
-// gives is what each call ends with.
+// gives is what each call ends with. And the scripted model is a provider on pi-ai: an answer that
+// comes through pi-ai's `Models` is, event for event and record for record, the script as it plays;
+// a price given is reckoned by pi-ai and none marks each call unpriced; an answer the script makes of
+// the request says the layer's events to the run; a source keeps models that share an id apart; and
+// models that answer as one provider are told apart only by a route.
 
 import { describe, expect, test } from "bun:test";
-import type { Message } from "@earendil-works/pi-ai";
-import { contentText } from "@earendil-works/pi-ai";
+import type { AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, Message, SimpleStreamOptions, TranscriptContext } from "@earendil-works/pi-ai";
+import { contentText, normalizeContext } from "@earendil-works/pi-ai";
 import type { JsonValue } from "../../src/contract";
 import { callTerms, DEFAULT_SETTINGS } from "../../src/harness/settings";
 import type { LoopTool } from "../../src/loop";
-import type { Reply, ScriptedModel } from "../../src/testing/rig";
-import { FakeClock, scriptedModel, scriptedSource } from "../../src/testing/rig";
+import type { LayerEvent, LayerOptions } from "../../src/model/source";
+import type { Gate, Reply, ScriptedModel } from "../../src/testing/rig";
+import { FakeClock, gate, rigModels, scriptedModel, scriptedSource } from "../../src/testing/rig";
 import { rigAgent, type Rigged, TraceRecorder, user } from "../loop/support";
 
 const agent = { id: "finder", definition: "finder" };
@@ -202,5 +207,111 @@ describe("the script", () => {
     const work = runner.start({ messages: [user("Well?")] });
     await expect(model.clock.settle(work.done)).rejects.toThrow("The work waits on something no timer will bring");
     work.stop();
+  });
+});
+
+/** What a stream gave: its events without their partial messages, and the message it ended with. */
+async function played(stream: AssistantMessageEventStream): Promise<{ events: unknown[]; result: AssistantMessage }> {
+  const events: unknown[] = [];
+  for await (const event of stream) {
+    const { partial: _partial, message: _message, error, ...rest } = event as AssistantMessageEvent & { partial?: unknown; message?: unknown; error?: AssistantMessage };
+    events.push({ ...rest, ...(error !== undefined ? { error: { stopReason: error.stopReason, errorMessage: error.errorMessage } } : {}) });
+  }
+  return { events, result: await stream.result() };
+}
+
+/** Lets every callback already waiting run, the rig's clock where it is. */
+async function turns(): Promise<void> {
+  for (let i = 0; i < 30; i += 1) await new Promise((resolve) => setImmediate(resolve));
+}
+
+const ASKED: TranscriptContext = normalizeContext({ messages: [{ role: "system", content: "Fixture: you find things in the house.", timestamp: 0 }, { role: "user", content: "Where are the keys?", timestamp: 0 }] });
+
+describe("the scripted model as a provider on pi-ai", () => {
+  // Each kind of answer, and what the test does while it is played.
+  const kinds: [string, (g: Gate) => Reply, (clock: FakeClock, g: Gate, stop: AbortController) => Promise<void>][] = [
+    ["text in the script's split, thinking with its signature, a call and a usage", () => ({ pieces: [{ thinking: "The keys", signature: "sig-1" }, { thinking: " first." }, { text: "Let me " }, { text: "look." }, { call: "lookup", args: { what: "keys" } }], usage: { input: 120, output: 30, cacheRead: 900, cacheWrite: 40 } }), async () => undefined],
+    ["a wait on the rig's clock", () => ({ pieces: [{ text: "Under " }, { wait: 5_000 }, { text: "the mat." }] }), async (clock) => {
+      await turns();
+      clock.advance(5_000);
+    }],
+    ["a hold at a gate", (g) => ({ pieces: [{ text: "Under " }, { hold: g }, { text: "the mat." }] }), async (_clock, g) => {
+      await turns();
+      g.open();
+    }],
+    ["an error in the provider's words, with its own stop", () => ({ pieces: [{ text: "Under" }], end: { error: "529 Overloaded", stop: "overloaded" } }), async () => undefined],
+    ["a stream cut off in the middle of a call", () => ({ pieces: [{ text: "Let me look." }, { callBegun: "lookup", written: '{"what":' }], end: "cut" }), async () => undefined],
+    ["a stop at a hold", (g) => ({ pieces: [{ text: "Under " }, { hold: g }, { text: "the mat." }] }), async (_clock, _g, stop) => {
+      await turns();
+      stop.abort();
+    }],
+  ];
+  for (const [kind, reply, meanwhile] of kinds) {
+    test(`an answer comes through pi-ai's models as the script plays it, event for event and record for record: ${kind}`, async () => {
+      const seen: unknown[] = [];
+      for (const through of [false, true]) {
+        const clock = new FakeClock();
+        const g = gate();
+        const stop = new AbortController();
+        const model = scriptedModel([reply(g)], { clock, contextWindow: 64_000, maxTokens: 4_000 });
+        const options: SimpleStreamOptions & LayerOptions = { signal: stop.signal, sessionId: "session-house", cache: { inPlay: true, front: ["Where are the keys?"] } };
+        const stream = through ? rigModels([model]).streamSimple(model.model, ASKED, options) : model.stream(model.model, ASKED, options);
+        const answer = played(stream);
+        await meanwhile(clock, g, stop);
+        const { events, result } = await answer;
+        seen.push({ events, result, requests: model.requests.map((request) => ({ ...request, pushed: request.pushed.map((piece) => ({ ...piece, wall: 0 })) })) });
+      }
+      expect(seen[1]).toEqual(seen[0]);
+    });
+  }
+
+  test("a scripted model given a price has each call's usage priced by pi-ai's reckoning, and its run told the call is priced; one given none marks each call unpriced", async () => {
+    const price = { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 };
+    const usage = { input: 1_000, output: 200, cacheRead: 10_000, cacheWrite: 500 };
+    const priced = scriptedModel([{ pieces: [{ text: "Here." }], usage }], { cost: price });
+    const told: LayerEvent[] = [];
+    const { result } = await played(rigModels([priced]).streamSimple(priced.model, ASKED, { heard: (event: LayerEvent) => told.push(event) } as SimpleStreamOptions));
+    const cost = result.usage.cost;
+    expect([cost.input, cost.output, cost.cacheRead, cost.cacheWrite, cost.total, cost.totalFromProvider, cost.unpriced]).toEqual([0.003, 0.003, 0.003, 0.001875, cost.input + cost.output + cost.cacheRead + cost.cacheWrite, false, undefined]);
+    expect(told).toEqual([{ kind: "priced", price }]);
+    expect(priced.agentModel().limits.cost).toEqual({ ...price, from: "user" });
+
+    const unpriced = scriptedModel([{ pieces: [{ text: "Here." }], usage }]);
+    const plain = await played(rigModels([unpriced]).streamSimple(unpriced.model, ASKED));
+    expect(plain.result.usage.cost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, unpriced: 1 });
+    expect(unpriced.agentModel().limits.cost).toBeNull();
+  });
+
+  test("an answer the script makes of the request says the layer's events to the run, as a connection's stream does", async () => {
+    const told: LayerEvent[] = [];
+    const model = scriptedModel([(_request, call) => (call?.heard?.({ kind: "connection_stand_in", named: "Fixture gone", used: "Fixture default" }), { pieces: [{ text: "Here." }] })]);
+    await played(rigModels([model]).streamSimple(model.model, ASKED, { heard: (event: LayerEvent) => told.push(event) } as SimpleStreamOptions));
+    expect(told).toEqual([{ kind: "connection_stand_in", named: "Fixture gone", used: "Fixture default" }]);
+  });
+
+  test("a source keeps models that share an id apart, each a provider of its own name, and a call through its models reaches the one the agent was given", async () => {
+    const gm = scriptedModel([{ pieces: [{ text: "Ruled." }] }]);
+    const scribe = scriptedModel([{ pieces: [{ text: "Written." }] }]);
+    const source = scriptedSource({ gm, scribe }, "reader");
+    const chosen = await source.agentModel({ user: "reader", connectionId: null, model: "scribe" });
+    expect([chosen.model.provider, chosen.model.id]).toEqual(["rig:scribe", "scripted"]);
+    const { result } = await played(source.models!("reader").streamSimple(chosen.model, ASKED));
+    expect(contentText(result.content)).toBe("Written.");
+    expect([gm.requests.length, scribe.requests.length]).toEqual([0, 1]);
+  });
+
+  test("two models that answer as one provider are refused, unless a route says which answers each call; a call the route gives to none ends in its words", async () => {
+    const gm = scriptedModel([{ pieces: [{ text: "Ruled." }] }]);
+    const scribe = scriptedModel([{ pieces: [{ text: "Written." }] }]);
+    expect(() => rigModels([gm, scribe])).toThrow('2 scripted models answer as the provider "rig"');
+    const route = (context: TranscriptContext) => {
+      const opening = textIn(context.messages[0]) || (context.messages[0]?.role === "system" ? String(context.messages[0].content) : "");
+      return opening.includes("scribe") ? scribe : opening.includes("keeper") ? "Fixture: no agent here is a keeper." : gm;
+    };
+    const listed = rigModels([gm, scribe], route);
+    const asked = (opening: string) => played(listed.streamSimple(gm.model, normalizeContext({ messages: [{ role: "system", content: opening, timestamp: 0 }, { role: "user", content: "Well?", timestamp: 0 }] })));
+    expect(contentText((await asked("Fixture: you are the scribe.")).result.content)).toBe("Written.");
+    expect(contentText((await asked("Fixture: you are the gm.")).result.content)).toBe("Ruled.");
+    expect((await asked("Fixture: you are the keeper.")).result).toMatchObject({ stopReason: "error", errorMessage: "Fixture: no agent here is a keeper." });
   });
 });

@@ -35,6 +35,8 @@ async function stopped(s: Stage): Promise<void> {
   const stop = new AbortController();
   const answering = s.turn(turn("t4", { parent: "t3" }), new WatchedSink(s.clock), stop.signal);
   await s.trace.seen((record) => record.scope.turn === "t4" && record.event.kind === "call_started");
+  // The call reaches the model through pi-ai's models a few turns after it starts: the stop comes once the model has it.
+  await s.model.received(4);
   stop.abort();
   const { outcome, sink } = await answering;
   expect(outcome.status).toBe("stopped");

@@ -454,27 +454,31 @@ export class UsageBook implements UsageApi {
 
   /**
    * The calls of `run` a restart cut off, read from its conversations' records as the run is taken
-   * up (`durable/spent.ts`), each counted once in every book here that lacks it: those past `past`,
-   * the calls of each agent the run's own record of its spend had counted (a job's), or else past
-   * those its book of the run had counted. The user's day gains each it holds no spend of by its key,
-   * at the call's own time, where that is within the last 24 hours, and nowhere where it is not; the
-   * run's book gains each: this process's, where the run is at work here, else its kept one, made
-   * where none was and kept as a finished run's. Answers the calls the day lacked, which no record
-   * told: the run tells them again, and this book counts their records no more.
+   * up (`durable/spent.ts`), each counted once in every book here that lacks it. The run's book,
+   * which nothing kept while the run was cut off, gains every call past those it counted: this
+   * process's book, where the run is at work here (a job taken up under its id), from the first call
+   * its record holds; else its kept one, made where none was and kept as a finished run's. The user's
+   * day, which outlived the cut, gains each it holds no spend of by its key, at the call's own time,
+   * where that is within the last 24 hours, and nowhere where it is not; with `past`, the calls of
+   * each agent the run's own record of its spend had counted (a job's), only those past it. Answers
+   * the calls the day lacked, which no record told: the run tells them again, and this book counts
+   * their records no more.
    */
   async madeUp(user: string, run: string, calls: readonly RunCall[], past?: CallsThrough): Promise<RunCall[]> {
     const live = this.#runs.get(run);
     const stored = live === undefined ? await this.#d.store.get({ user }, runKey(run)) : undefined;
     const kept = runUsageOf(stored, run);
     const book = live ?? (kept !== undefined ? bookOf(kept, throughOf(stored)) : { run, total: emptyUsage(), agents: new Map(), operations: new Map(), connections: new Map(), through: new Map() });
-    const fresh = calls.filter((call) => call.key.call > (past !== undefined ? (past[call.key.agent] ?? 0) : (book.through.get(call.key.agent) ?? 0)));
-    if (fresh.length === 0) return [];
+    const unbooked = calls.filter((call) => call.key.call > (book.through.get(call.key.agent) ?? 0));
+    const undayed = past !== undefined ? calls.filter((call) => call.key.call > (past[call.key.agent] ?? 0)) : calls;
+    for (const call of unbooked) countIn(book, call);
+    if (live === undefined && unbooked.length > 0) this.#pend(this.#keepRun(user, book), "A run's usage could not be kept.", { run });
+    if (undayed.length === 0) return [];
     const day = await this.#day(user);
     const since = this.#d.clock.now() - DAY_MS;
     const held = new Set(day.spends.flatMap((spent) => (spent.key !== undefined ? [spent.key] : [])));
     const untold: RunCall[] = [];
-    for (const call of fresh) {
-      countIn(book, call);
+    for (const call of undayed) {
       const key = callKeyText(call.key);
       if (call.at <= since || held.has(key)) continue;
       this.#spend(user, { at: call.at, in: call.agent.job !== undefined ? "job" : "turn", usage: call.usage, key });
@@ -485,7 +489,6 @@ export class UsageBook implements UsageApi {
       for (const call of untold) retold.add(callKeyText(call.key));
       this.#retold.set(run, retold);
     }
-    if (live === undefined) this.#pend(this.#keepRun(user, book), "A run's usage could not be kept.", { run });
     return untold;
   }
 

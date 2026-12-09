@@ -289,16 +289,18 @@ describe("a run a restart cut off (task 4.87)", () => {
     expect((await book(store, clock).run(USER, "t-dead"))?.total).toMatchObject({ calls: 3, input: 700 });
   });
 
-  test("a job taken up under its id: its live book and the day gain only the calls past those its own record had counted", async () => {
+  test("a job taken up under its id: the day gains only the calls past those its own record had counted, and its run's book, kept by nothing while it was cut off, gains every one, by agent and connection", async () => {
     const clock = new FakeClock(START);
     const usage = book(memoryStore(), clock);
     usage.begin("job-1");
     const calls = [1, 2, 3].map((n) => made("job-1", keeper, n, START - n, spent(n * 100, n)));
     expect((await usage.madeUp(USER, "job-1", calls, { "keeper-1": 2 })).map((call) => call.key.call)).toEqual([3]);
+    // Taken up a second time in the same process, nothing is counted again.
+    expect(await usage.madeUp(USER, "job-1", calls, { "keeper-1": 3 })).toEqual([]);
     work(usage, clock, "job-1", keeper, [spent(5, 5)]);
     usage.end("job-1");
     await usage.settled();
     expect(await usage.day(USER, "jobs")).toMatchObject({ calls: 2, input: 305 });
-    expect((await usage.run(USER, "job-1"))?.total).toMatchObject({ calls: 2, input: 305 });
+    expect(await usage.run(USER, "job-1")).toMatchObject({ total: { calls: 4, input: 605 }, agents: [{ agent: keeper, usage: { calls: 4, input: 605 } }], connections: [{ connection: "Harbour", model: "m", usage: { calls: 3, input: 600 } }] });
   });
 });

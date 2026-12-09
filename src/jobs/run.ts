@@ -207,12 +207,13 @@ export interface PreparedJob {
   /** Runs it to its end. `hearing` is told what its agent writes, what all its agents have spent and each write any of them makes, as they happen; the signal stops every agent of it. */
   run(signal: AbortSignal, hearing: JobHearing): Promise<JobEnd>;
   /**
-   * The calls of the job's own agents that a restart cut off from its record, read from their
-   * conversations' records as its run is taken up (`durable/spent.ts`), each counted once: those past
-   * the calls of each agent its record of its spend had counted (`JobSpent.through`). Each counts in
-   * what its own agents spent and in what its limits count, as a call that ended does, and its record
-   * is kept; the run's book and the user's day gain the same calls, past the same bound. Answers those
-   * the day lacked, which the run tells again. None for a talk's run or a stretch's.
+   * The calls of the job's own agents that a restart cut off, read from their conversations' records
+   * as its run is taken up (`durable/spent.ts`). Those past the calls of each agent its record of its
+   * spend had counted (`JobSpent.through`) count in what its own agents spent and in what its limits
+   * count, as a call that ended does, and its record is kept; the user's day gains the same, past the
+   * same bound. The run's book, which nothing kept while the run was cut off, gains every one of them,
+   * so it says what the job's record says. Answers those the day lacked, which the run tells again.
+   * None for a talk's run or a stretch's.
    */
   madeUp?(calls: readonly RunCall[]): Promise<RunCall[]>;
   /** The job ends without its run having begun (refused, cancelled while it waited): what it holds is let go. Nothing where it ran. */
@@ -489,15 +490,15 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   };
   const madeUp = async (calls: readonly RunCall[]): Promise<RunCall[]> => {
     const past = { ...through };
-    const fresh = calls.filter((call) => call.key.run === ask.id && call.key.call > (past[call.key.agent] ?? 0));
-    if (fresh.length === 0) return [];
+    const own = calls.filter((call) => call.key.run === ask.id);
     const spent = emptyUsage();
-    for (const call of fresh) {
+    for (const call of own) {
+      if (call.key.call <= (past[call.key.agent] ?? 0)) continue;
       addUsage(spent, call.usage);
       through[call.key.agent] = Math.max(through[call.key.agent] ?? 0, call.key.call);
     }
-    budget.callEnded(budget.count(spent));
-    return core.usage.madeUp(scope.user, ask.id, fresh, past);
+    if (spent.calls > 0 || spent.input + spent.output > 0) budget.callEnded(budget.count(spent));
+    return core.usage.madeUp(scope.user, ask.id, own, past);
   };
   /** The budget its limits are kept in: a job's limits; a stretch's own run's own, under the run that binds it. */
   const bounds = limits ?? budget;

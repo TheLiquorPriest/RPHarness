@@ -2,7 +2,7 @@
 // read from its file in `.tools/` (§5.4, §6.8: a tool's description is an editable file and says
 // only what the tool does and what it takes), and its answers, each a line of a file. A tool never
 // says anything in words of its own: an answer whose line the file does not have is given empty.
-import type { JsonObject, JsonSchema, JsonValue, ToolTier } from "../contract";
+import type { JsonObject, JsonSchema, JsonValue, Switchable, ToolTier } from "../contract";
 import type { Fields, PromptPart } from "../files/api";
 import type { Misfit } from "../loop/check";
 import type { LoopTool, LoopToolResult } from "../loop/types";
@@ -12,6 +12,10 @@ export interface OwnTool extends LoopTool {
   family: string;
   tier: ToolTier;
   lane?: string;
+  /** For one of RPH's own that runs code (code mode): what the host's switches must have on for its call to run. */
+  switchable?: Switchable;
+  /** Code mode's: the most tokens of the declarations of its holder's tools that give data its opening lists (none: all of them), at the characters to a token they are counted at. */
+  listing?: { readonly tokens?: number; readonly charsPerToken: number };
 }
 
 /**

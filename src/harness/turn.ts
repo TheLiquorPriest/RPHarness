@@ -46,6 +46,8 @@ import { Compactor, type EarlierTurns, saveBeforeCompaction } from "../sessions/
 import { entryOf } from "../sessions/runs";
 import { answer, type EditCall, type OwnTool, Registry, type ReplyWork, type ToolText, toolTextOf, type Words, type WriteCall } from "../tools";
 import type { PictureMeans } from "../tools/picture";
+import { codemodeAllowed } from "../tools/codemode";
+import type { Scripts } from "./scripts";
 import { worded } from "../tools/registry";
 import { type PullSizes, tokensOf as tokensIn } from "../tools/pull";
 import { DELEGATION_PART, GIVEN_PART, guidanceChange, guidanceChangedLine, leadOpening, type OpeningBlock, openingOf, ownFolderOf, pinsOf } from "./opening";
@@ -257,6 +259,8 @@ export interface TurnCore {
   models: ModelSource;
   /** What `picture_draw` draws and reads pictures with: the model layer's draw and the harness's one picture processor. */
   pictures: PictureMeans;
+  /** The harness's sandbox for scripts in code mode, which an agent holds where the owner has switched code mode on; none: code mode is held by none. */
+  scripts?: Scripts;
   /** The connections, to find the one a definition names. */
   connections: ModelsApi;
   hub: LiveHub;
@@ -1038,7 +1042,9 @@ export class Turn {
     // The turn's run is the cause of every stretch its words wake, and tags every stretch that begins on words said under it: its trace, its stop, and what it lays in the writer that stands. Each stretch is a run of its own.
     this.#cause = standing.cause({ ids: { run: this.run, turn: scope.turn }, scope, trace: this.#trace, signal: this.#halt.signal, tags: true, lay: (key, input) => this.#lay(key, input) });
     // His servers' tools are named clear of the names RPH's own and the host's hold; a name one of his tools bore before that no tool bears now finds that tool.
-    const [ownTools, hostTools] = [this.#ownTools(texts, team, guidance), await env.tools.all(scope)];
+    // Code mode runs code: held only where the owner has switched it on for this user, as the turn starts.
+    const scripts = this.#c.scripts !== undefined && (await codemodeAllowed(env.switches, scope.user)) ? this.#c.scripts : undefined;
+    const [ownTools, hostTools] = [this.#ownTools(texts, team, guidance, scripts), await env.tools.all(scope)];
     const registry = new Registry(ownTools, hostTools, await this.#c.external.tools(guidance, settings, this.#words, [...ownTools, ...hostTools].map((tool) => tool.name)));
     this.#registry = registry;
     if (registry.shadowed.length > 0) this.#unheld("shadowed", req.lead, registry.shadowed, "Host tools that take the name of one of RPH's own are left out.");
@@ -1735,7 +1741,7 @@ export class Turn {
     return texts;
   }
 
-  #ownTools(texts: ReadonlyMap<string, ToolText>, team: TeamWork, guidance: Guidance): OwnTool[] {
+  #ownTools(texts: ReadonlyMap<string, ToolText>, team: TeamWork, guidance: Guidance, scripts?: Scripts): OwnTool[] {
     return ownTools({
       // The agents' tools read through the turn's files, so a view still being written is waited for.
       env: this.#env,
@@ -1743,6 +1749,7 @@ export class Turn {
       texts,
       settings: this.#settings,
       pictures: this.#c.pictures,
+      ...(scripts !== undefined ? { scripts } : {}),
       // What a tool tells an agent of the turn is counted at that agent's own ratio.
       ratioOf: (agent) => this.#trace.ratioOf(agent.id),
       keptSessions: (scope) => this.#c.book.seatedSessions(scope),

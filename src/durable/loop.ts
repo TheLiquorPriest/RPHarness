@@ -13,7 +13,7 @@
 import type { AgentEvent, AgentMessage, AgentToolResult, AgentTurnDecision, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { createAssistantMessageEventStream, normalizeContext, type Api, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type TextContent, type Tool, type ToolCall, type ToolResultMessage, type TranscriptContext, type Usage as PiUsage, type UserMessage } from "@earendil-works/pi-ai";
 import type { EstimateOptions } from "@earendil-works/pi-ai/utils/estimate";
-import { type AgentLoop, type FoundCall, type KeptDocs, type RepeatsKept, type CallBefore, type CallEnding, type CallPass, CUT_OFF, type Joins, type LoopCalls, type LoopHeldTool, type LoopOptions, type SpentAside } from "../loop/types";
+import { type AgentLoop, type FoundCall, type KeptDocs, type RepeatsKept, type CallBefore, type CallEnding, type CallPass, CUT_OFF, type Joins, type LoopCalls, type LoopHeldTool, type LoopOptions, type PiCall, type SpentAside } from "../loop/types";
 import type { ConversationId, JsonObject, TaskId, ToolExecutionResult, ToolPark } from "@earendil-works/pi-durable";
 import type { JsonValue } from "../contract";
 import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
@@ -392,6 +392,11 @@ export class DurableLoop implements AgentLoop {
   /** The request pi durable makes (the seat's `Models`): the runner's own model call, with what its request hook chose, its events heard as pi-agent-core's loop hears them. */
   spent(usage: PiUsage, aside: SpentAside): void {
     this.#seat.spent(this, usage, aside);
+  }
+
+  /** The Pi tool call being run here, on this loop's seat. */
+  piCall(): PiCall | undefined {
+    return this.#seat.current();
   }
 
   callTelemetry(): TelemetrySpan | undefined {

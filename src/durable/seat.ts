@@ -1212,7 +1212,7 @@ export class Seat {
   /** Keeps each of `tools` in `TOOLS` as it is declared now, where this process has not kept it so: one commit for those that changed. */
   async #keepOffered(tools: readonly LoopHeldTool[]): Promise<void> {
     const changed = tools.flatMap((tool) => {
-      const declared: JsonObject = { general: tool.general as unknown as JsonObject, ...(tool.sequential === true ? { sequential: true } : {}), ...(tool.replay !== undefined ? { replay: tool.replay } : {}), ...(tool.dataSchema !== undefined ? { dataSchema: tool.dataSchema } : {}) };
+      const declared: JsonObject = { general: tool.general as unknown as JsonObject, ...(tool.sequential === true ? { sequential: true } : {}), ...(tool.replay !== undefined ? { replay: tool.replay } : {}), ...(tool.callers !== undefined ? { callers: [...tool.callers] } : {}), ...(tool.dataSchema !== undefined ? { dataSchema: tool.dataSchema } : {}) };
       const text = JSON.stringify(declared);
       return this.#offered.get(tool.name) === text ? [] : [{ name: tool.name, declared, text }];
     });
@@ -1360,6 +1360,8 @@ export class Seat {
       parameters: held.general.parameters,
       deferred: true,
       replay: held.replay ?? "unsafe",
+      // Who may call it, said tool by tool (code mode the model's alone, so a script starts no script); every other, the model and a script alike.
+      ...(held.callers !== undefined ? { callers: held.callers } : {}),
       // A schema no data can be checked by is not given Pi, whose own check of it would fault the call: its data is left out of every answer (`#misfitOf`).
       ...(held.dataSchema !== undefined && unreadSchema(held.dataSchema) === undefined ? { structuredOutputSchema: held.dataSchema } : {}),
       ...(held.sequential === true ? { executionMode: "sequential" as const } : {}),
@@ -1509,5 +1511,6 @@ async function liveOffered(harness: Harness, readOnly: boolean, context: Context
 function heldFrom(name: string, kept: JsonObject): LoopHeldTool {
   const general = kept["general"] as unknown as LoopHeldTool["general"];
   const dataSchema = kept["dataSchema"];
-  return { name, ...general, general, ...(kept["sequential"] === true ? { sequential: true } : {}), ...(kept["replay"] === "safe" ? { replay: "safe" as const } : {}), ...(typeof dataSchema === "object" && dataSchema !== null && !Array.isArray(dataSchema) ? { dataSchema } : {}) };
+  const callers = Array.isArray(kept["callers"]) ? kept["callers"].filter((one): one is "model" | "tools" => one === "model" || one === "tools") : undefined;
+  return { name, ...general, general, ...(kept["sequential"] === true ? { sequential: true } : {}), ...(kept["replay"] === "safe" ? { replay: "safe" as const } : {}), ...(callers !== undefined ? { callers } : {}), ...(typeof dataSchema === "object" && dataSchema !== null && !Array.isArray(dataSchema) ? { dataSchema } : {}) };
 }

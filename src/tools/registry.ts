@@ -30,6 +30,8 @@ export interface HeldTool extends LoopTool {
   formerly?: readonly string[];
   /** For a host's tool of the write tier that gives them: the lanes a call writes to (`HostTool.lanes`). */
   lanes?: HostTool["lanes"];
+  /** Code mode's (`OwnTool.listing`): how much of the declarations scripts can call its holder's opening lists. */
+  listing?: OwnTool["listing"];
 }
 
 /**

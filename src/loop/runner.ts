@@ -2411,8 +2411,10 @@ export class AgentRunner {
     if (stint === undefined || tool === undefined) return { content: [] };
     let answered = false;
     const telemetry = this.#pi.callTelemetry?.();
+    const pi = this.#pi.piCall?.();
     const ctx: LoopToolCtx = {
       ...(telemetry !== undefined ? { telemetry } : {}),
+      ...(pi !== undefined ? { pi } : {}),
       pictured: (usage, model) => this.#pi.spent?.(usage, { of: "picture", model }),
       scope: this.#o.trace.scope,
       agent: this.agent,
@@ -2959,6 +2961,7 @@ function heldOf(tool: LoopTool, loads = false): LoopHeldTool {
     general: tool.general ?? { description: tool.description, parameters: tool.parameters },
     ...(tool.sequential === true ? { sequential: true as const } : {}),
     ...(tool.replay !== undefined ? { replay: tool.replay } : {}),
+    ...(tool.callers !== undefined ? { callers: tool.callers } : {}),
     ...(tool.dataSchema !== undefined ? { dataSchema: tool.dataSchema } : {}),
     ...(tool.leftOut !== undefined && tool.leftOut.length > 0 ? { leftOut: tool.leftOut } : {}),
     ...(tool.added !== undefined && tool.added.length > 0 ? { added: tool.added } : {}),

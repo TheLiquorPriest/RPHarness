@@ -1,6 +1,8 @@
 // What the agent runner takes and gives, beyond the contract's own types.
 import type { AgentEvent, AgentMessage, AgentOptions, StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, ImageContent, Message, Model, Tool, Usage as PiUsage } from "@earendil-works/pi-ai";
+import type { Context } from "@earendil-works/chord/context";
+import type { ToolExecutionApi } from "@earendil-works/pi-durable";
 import type { EstimateOptions } from "@earendil-works/pi-ai/utils/estimate";
 import type { AgentRef, AgentStatus, ApprovalAnswer, CallFailureKind, CallPermission, CallRefusal, Clock, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, RequestPartKind, RunScope, Sampling, TodoItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
 import type { RetryTerms } from "../model/failure";
@@ -72,6 +74,8 @@ export interface AgentLoop {
   configure(model: Model<Api>, thinkingLevel: ThinkingLevel | null): Promise<void>;
   /** The span the tool call being run here is made in, where its loop's seat keeps telemetry (Pi's phase of the call): what a model call the tool makes is observed under. */
   callTelemetry?(): TelemetrySpan | undefined;
+  /** The Pi tool call being run here, where its loop's seat runs it (`PiCall`): none outside one. */
+  piCall?(): PiCall | undefined;
   /**
    * A call outside its runs' requests spent `usage` (pi-ai's form, an unpriced one marked): a warm
    * read of its last request, or a picture a tool of its drew. Kept with its conversation's spend,
@@ -109,6 +113,8 @@ export interface LoopHeldTool extends Declaration {
   sequential?: true;
   /** A call a crash cut off may simply run again (`LoopTool.replay`). */
   replay?: "safe";
+  /** Who may call it (`LoopTool.callers`). */
+  callers?: LoopTool["callers"];
   /** The schema of the data its answers give a program that calls it (`LoopTool.dataSchema`). */
   dataSchema?: JsonSchema;
   /** The arguments its schema leaves out of what the agent is handed, dropped from a call that sends them anyway (`LoopTool.leftOut`). */
@@ -217,6 +223,14 @@ export interface LoopToolCtx extends ToolCtx {
   loads?: LoadedTools;
   /** What the agent keeps for its work in documents of its conversation (`AgentLoop.kept`). Absent where a tool is run apart from any agent's loop. */
   kept?: KeptDocs;
+  /** The Pi tool call this call runs as, on a seat (`AgentLoop.piCall`): what a tool of Pi's own that the tool runs (code mode's) is run with. */
+  pi?: PiCall;
+}
+
+/** A Pi tool call as a seat runs it: its api and its context, as Pi hands them to the tool's `execute`. */
+export interface PiCall {
+  api: ToolExecutionApi;
+  context: Context;
 }
 
 /** A tool a search loaded for an agent (`LoadedTools`). */
@@ -294,6 +308,12 @@ export interface LoopTool {
    * such a call is answered as cut off, and never runs again.
    */
   replay?: "safe";
+  /**
+   * Who may call it (Pi's `callers`): the model, a program through `executeTool` (a script in code
+   * mode), or both, which is every tool but those said here, tool by tool. Code mode is the model's
+   * alone, so that a script starts no script.
+   */
+  callers?: readonly ("model" | "tools")[];
   /** The schema of the data every answer of it not marked an error gives a program that calls it (`ToolResult.data`): Pi's `structuredOutputSchema`. */
   dataSchema?: JsonSchema;
   /**

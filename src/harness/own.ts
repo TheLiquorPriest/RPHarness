@@ -16,13 +16,15 @@ import type { GuidesGiven } from "../tools/search/tools";
 import { WINDOW, windowTool, type WindowToolDeps } from "../tools/window";
 import { WINDOW_WRITE, windowWriteTool } from "../tools/window-write";
 import { type PictureMeans, pictureDraw, picturesNamed } from "../tools/picture";
+import { CODEMODE, codemodeTool } from "../tools/codemode";
+import type { Scripts } from "./scripts";
 import type { SharedWindows } from "../windows/api";
 import { Images } from "./images";
 import type { Settings } from "./settings";
 import type { Windows } from "./window";
 
 /** RPH's own tools a turn's agents may hold: the sub-agents' and the standing sessions', the base tools, tool search, `job_start`, the job tools behind the search, the prompt map's, the window and `window_write` among them, and `picture_draw` where pictures are named. */
-export const OWN_TOOLS = ["file_read", "file_find", "file_write", "todo", "write_reply", "reply_edit", "reply_release", ...AGENT_TOOLS, ...BASE_TOOLS, ...SEARCH_TOOLS, JOB_START, ...JOB_SEARCHED, ...PROMPT_TOOLS, WINDOW, WINDOW_WRITE, DRAW_TOOL] as const;
+export const OWN_TOOLS = ["file_read", "file_find", "file_write", "todo", "write_reply", "reply_edit", "reply_release", ...AGENT_TOOLS, ...BASE_TOOLS, ...SEARCH_TOOLS, JOB_START, ...JOB_SEARCHED, ...PROMPT_TOOLS, WINDOW, WINDOW_WRITE, DRAW_TOOL, CODEMODE] as const;
 
 /**
  * Of the tools an agent's definition lists that its run does not hold, those no registration knows
@@ -60,6 +62,8 @@ export interface OwnToolsDeps {
   guidance: Guidance;
   /** What `picture_draw` draws and reads pictures with. */
   pictures: PictureMeans;
+  /** The harness's sandbox for scripts, given where the owner has switched code mode on for the user: then `codemode` is held by whoever lists it. */
+  scripts?: Scripts;
   texts: ReadonlyMap<string, ToolText>;
   settings: Settings;
   /** The characters to a token an agent of the run is counted at (`RunTrace.ratioOf`), which the reading tools tell it sizes at; none, or a handle it does not count: `tokens.charsPerToken`, as a page lists them. */
@@ -166,6 +170,8 @@ export function ownTools(d: OwnToolsDeps): OwnTool[] {
           }),
         ]
       : []),
+    // Held only where the owner has switched code mode on: it runs code.
+    ...(d.scripts !== undefined ? [codemodeTool({ scripts: d.scripts, guidance, text: texts.get(CODEMODE), terms: settings.codemode, searchHits: settings.searchHits, charsPerToken: settings.tokens.charsPerToken, ratioOf: (agent) => d.ratioOf?.(agent) ?? settings.tokens.charsPerToken })] : []),
   ];
 }
 

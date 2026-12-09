@@ -22,6 +22,7 @@ import type { ReplyTags } from "../reply/tags";
 import { SKILLS_PART } from "../files/skills";
 import { SKILL_LOAD, skillsIndex } from "../tools/base/other";
 import { WORKFLOW, WORKFLOWS_PART, workflowsIndex } from "../tools/base/workflow";
+import { CODEMODE, CODEMODE_INDEX, scriptsIndex } from "../tools/codemode";
 import { type HeldTool, type Registry, worded } from "../tools/registry";
 import { toolTextOf } from "../tools/kit";
 import { TOOL_USE, toolState } from "../tools/search";
@@ -194,6 +195,13 @@ export async function openingOf(o: OpeningOf): Promise<OpeningBlock> {
     if (tool.from !== "rph") continue;
     const file = await guidance.tool(tool.name);
     if (file !== undefined) fronted(filePart("description", `tools/${tool.name}`, file.source, toolTextOf(file)?.description ?? tool.description));
+  }
+  // What a holder of code mode's scripts can call: the declarations of the tools that give data, and a line for the rest.
+  const scripted = o.tools.find((tool) => tool.name === CODEMODE && tool.from === "rph");
+  const scriptsPart = scripted === undefined ? undefined : template(await guidance.part(CODEMODE_INDEX));
+  if (scripted !== undefined && scriptsPart !== undefined) {
+    const index = scriptsIndex(scriptsPart, o.tools, scripted.listing);
+    if (index.trim() !== "") fronted(filePart("guide", `prompts/${CODEMODE_INDEX}`, scriptsPart.source, index));
   }
   const skills = await skillsIndex(guidance, canLoadSkills(o.tools, definition?.outOfReach ?? [], definition?.toolStates), (skill) => skillStanding(skill, o.skills).mode);
   const skillsPart = skills === "" ? undefined : await guidance.part(SKILLS_PART);

@@ -38,6 +38,8 @@ import { SEARCH_TOOLS, searchTools } from "../tools/search";
 import { WINDOW, windowTool } from "../tools/window";
 import { WINDOW_WRITE, windowWriteTool } from "../tools/window-write";
 import { type PictureMeans, pictureDraw, picturesNamed } from "../tools/picture";
+import { CODEMODE, codemodeAllowed, codemodeTool } from "../tools/codemode";
+import type { Scripts } from "../harness/scripts";
 import { DRAW_TOOL } from "../files/api";
 import { HeldPlace, PlaceLine } from "../loop/line";
 import type { CauseHandle, CauseRun, PieceBond, SayAnswer, SessionKey, StretchTeam } from "../standing/api";
@@ -53,7 +55,7 @@ import type { Joins } from "../loop/types";
 import type { FirstAgent, KeptBatch, TalkOpened, TeamLoops } from "../agents/team";
 
 /** RPH's own tools a job's agents may hold, each described by its file in `.tools/`. */
-const JOB_TOOLS = ["file_read", "file_find", "file_write", "todo", ...AGENT_TOOLS, ...BASE_TOOLS, ...SEARCH_TOOLS, JOB_START, ...JOB_SEARCHED, ...PROMPT_TOOLS, WINDOW, WINDOW_WRITE, DRAW_TOOL] as const;
+const JOB_TOOLS = ["file_read", "file_find", "file_write", "todo", ...AGENT_TOOLS, ...BASE_TOOLS, ...SEARCH_TOOLS, JOB_START, ...JOB_SEARCHED, ...PROMPT_TOOLS, WINDOW, WINDOW_WRITE, DRAW_TOOL, CODEMODE] as const;
 
 /** The reply's tools, which a stretch's own run holds where it is made while the turn it is tagged with is open. */
 const REPLY_TOOLS = ["write_reply", "reply_edit", "reply_release"] as const;
@@ -65,6 +67,8 @@ export interface JobCore {
   models: ModelSource;
   /** What `picture_draw` draws and reads pictures with. */
   pictures: PictureMeans;
+  /** The harness's sandbox for scripts in code mode, which an agent holds where the owner has switched code mode on; none: code mode is held by none. */
+  scripts?: Scripts;
   connections: ModelsApi;
   hub: LiveHub;
   usage: UsageBook;
@@ -645,6 +649,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   };
   // How much a part of a text holds, and the ratio the reading tools tell a size at: the calling agent's own.
   const sizes = (agent: AgentRef, tool: string): PullSizes => pullSizes(settings, tool, trace.ratioOf(agent.id) ?? settings.tokens.charsPerToken);
+  // Code mode runs code: held only where the owner has switched it on for this user, as the run starts.
+  const scripts = core.scripts !== undefined && (await codemodeAllowed(env.switches, scope.user)) ? core.scripts : undefined;
   const tools: OwnTool[] = [
     fileRead({ files: env.files, words, texts: own, most: settings.perCall, sizes, pictures: core.pictures.images }),
     fileFind({ files: env.files, words, texts: own, most: settings.perCall, sizes }),
@@ -723,6 +729,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
           }),
         ]
       : []),
+    ...(scripts !== undefined ? [codemodeTool({ scripts, guidance, text: own.get(CODEMODE), terms: settings.codemode, searchHits: settings.searchHits, charsPerToken: settings.tokens.charsPerToken, ratioOf: (agent) => trace.ratioOf(agent.id) ?? settings.tokens.charsPerToken })] : []),
   ];
   // His own tools from the manifests are the registry's third source, after RPH's own and the host's. A run with no shared windows (a job of no chat) offers its reading tools no `into`.
   // His servers' tools are named clear of the names RPH's own and the host's hold; a name one of his tools bore before that no tool bears now finds that tool.

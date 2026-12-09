@@ -157,7 +157,7 @@ export async function prepareTagCheck(core: JobCore, ask: Pick<JobAsk, "id" | "s
     limits: budget,
     day,
     missing: [],
-    // A tag check's turns are on its session's seat while it runs, each in a conversation of its own that nothing goes on with: nothing is held past its run, and nothing of it goes on after RPH stops.
+    // A tag check's turns run on a seat in memory of its own, each in a conversation of its own: a one-off whose answer is its record, it keeps nothing, makes no database, holds nothing past its run, and nothing of it goes on after RPH stops.
     release: async () => {},
     leave: async () => false,
     resumed: false,
@@ -176,14 +176,7 @@ export async function prepareTagCheck(core: JobCore, ask: Pick<JobAsk, "id" | "s
       let ended: AgentOutcome = { agent: ref, status: "done", text: "", usage: emptyUsage() };
       let held: HeldSeat | undefined;
       try {
-        const seats = core.seats;
-        const owner = { user, session: scope.session };
-        // Its session's seat; where its database cannot be opened, one in memory, as a job's.
-        held = await seats.hold(owner, settings.durable).catch(async (error: unknown) => {
-          if (env.durable === undefined) throw error;
-          env.log.error("A tag check's database could not be opened; its turns run in memory.", { job: ask.id, error: error instanceof Error ? error.message : String(error) });
-          return seats.memory(owner, settings.durable);
-        });
+        held = await core.seats.memory({ user, session: scope.session }, settings.durable);
         const turns = held.seat.teamLoops();
         const chosen = await core.models.agentModel({ user, scope, connectionId: connection.id, model: null });
         model = chosen.model.id;

@@ -10,6 +10,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { cp, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { jobSpentKey } from "../../src/jobs/run";
 import type { RecordedRequest, Reply } from "../../src/testing/rig";
 import { CHARACTER, CHAT, request, type Stage, stage, stageAt, USER } from "../harness/support";
 
@@ -73,7 +74,11 @@ test("a forget takes every job its session started, a job's job and the user's s
   const jobs = (await s.harness.jobs.list({ user: USER, chat: CHAT })).jobs;
   const of = (session: string) => jobs.filter((job) => job.startedIn === session || jobs.some((parent) => parent.startedIn === session && parent.scope.session === job.startedIn));
   expect(of("s1")).toHaveLength(3);
+  // Each job's record of its spend goes with its record (task 4.87), and the other session's jobs keep theirs.
+  const spends = async (session: string) => Promise.all(of(session).map(async (job) => (await s.env.store.get({ user: USER }, jobSpentKey(job.id))) !== undefined));
+  expect([await spends("s1"), await spends("s2")]).toEqual([[true, true, true], [true, true, true]]);
   expect(await s.harness.sessions.forget(scope("s1", "s1-t1"))).toMatchObject({ session: "s1", done: true });
+  expect([await spends("s1"), await spends("s2")]).toEqual([[false, false, false], [true, true, true]]);
   expect(heldIn(file, "s1")).toEqual([]);
   await s.harness.close();
   expect(heldIn(file, "s1")).toEqual([]);

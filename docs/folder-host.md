@@ -33,14 +33,23 @@ with no chat application. It is also what RPH's own tests run on.
 `host/chats/<chat>/` also keeps each turn's given prompt (`turns/<turn>/`), what RPH told the host
 (`events.jsonl`) and its trace (`trace.jsonl`, each run's streamed text in `deltas/`).
 
-Each root session keeps its database in its own folder, `sessions/<session>/rph.sqlite` (a job of no
-chat under the user's jobs folder), and the harness runs its agents on pi durable there: a run is
-stored as it goes and goes on after the host starts again, and the session's lines are kept in it. A
-session an earlier build kept in `sessions/<session>/<session>.jsonl` is read from that file, which is
-never written again. Made with `durable: false`, the host runs every agent in memory and keeps each
-session in its `.jsonl` file, as before, and has no standing sessions.
+Each chat keeps one database in its folder, beside its sessions, `rph.sqlite` (a job or a talk of no
+chat keeps one of its own under the user's jobs folder), and the harness runs its agents on pi durable
+there: a run is stored as it goes and goes on after the host starts again, and every session's lines
+are kept in it. An earlier build kept a database for each root session in that session's folder,
+`sessions/<session>/rph.sqlite`: the host finds each there (`earlierSessions`), and the harness
+carries it into the chat's database at the chat's first open and never writes it. A session an earlier
+build kept in `sessions/<session>/<session>.jsonl` is read from that file, which is never written
+again. Made with `durable: false`, the host runs every agent in memory and keeps each session in its
+`.jsonl` file, as before, and has no standing sessions.
 
-A standing session is a root session too, `sessions/st-<key>/rph.sqlite` ([files.md](files.md),
+When a forget takes sessions of a chat, the host takes out of `events.jsonl` and `trace.jsonl` their
+lines and their jobs', the streamed text of their runs and their own records, and of `turns/<turn>/`
+the records of the turns they played (the given prompt and where it was found, and their agents'
+lines of the turn's writes), keeping what a session that stays wrote there; then it removes from the
+chat's folder exactly the folders and files the forget named.
+
+A standing session is a root session too, `st-<key>`, kept in its chat's database ([files.md](files.md),
 Standing sessions). Its key for a character is found among the chat's `characters` in `chat.json`,
 by id or by name (`names.played`); words that name nobody there are taken as both. The chat's line of
 turns (`chat.line`) is what the host was told: `givePrompt(scope, prompt, parent)` puts the turn

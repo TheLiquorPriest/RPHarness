@@ -23,7 +23,7 @@ afterEach(async () => {
 });
 
 /** What a call at high effort, its room `room`, sends of its ceiling and its thinking (`maxTokens`/`budget_tokens`) under `global`, and what the log said. */
-async function sentAt(room: number, global: string): Promise<{ pair: string; warned: string[] }> {
+async function sentAt(room: number, global: string): Promise<{ pair: string; warned: string[]; fields: string }> {
   const bodies: string[] = [];
   const server = createServer();
   server.on("stream", (stream: ServerHttp2Stream) => {
@@ -51,7 +51,7 @@ async function sentAt(room: number, global: string): Promise<{ pair: string; war
   const warned = r.warnings.filter((warning) => warning.text.startsWith("A call went without thinking")).map((warning) => warning.text);
   await r.done();
   r = undefined;
-  return { pair: `${String(sent.inferenceConfig?.maxTokens)}/${String(sent.additionalModelRequestFields?.thinking?.budget_tokens)}`, warned };
+  return { pair: `${String(sent.inferenceConfig?.maxTokens)}/${String(sent.additionalModelRequestFields?.thinking?.budget_tokens)}`, warned, fields: JSON.stringify(sent.additionalModelRequestFields ?? {}) };
 }
 
 const set = (high: number): string => `calls:\n  thinkingBudgets:\n    high: ${high}\n`;
@@ -64,5 +64,7 @@ test("on Bedrock, a Claude model that thinks to a budget: the budget fits within
   // 1,500 holds 476 beside the answer, under the least Bedrock's Claude takes: no thinking, and the log says so.
   const without = await sentAt(1_500, "");
   expect(without.pair).toBe("1500/undefined");
+  // Nothing else of its body asks for thinking: its interleaved thinking's beta went with it.
+  expect(without.fields).not.toContain("thinking");
   expect(without.warned).toEqual(["A call went without thinking: its room leaves no thinking budget its provider takes once the answer's least is kept."]);
 });

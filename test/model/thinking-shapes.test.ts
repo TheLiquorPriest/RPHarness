@@ -1,0 +1,63 @@
+// The thinking a call asks for, on every shape of body pi-ai makes that carries thinking beside its
+// reply's ceiling, read from pi-ai's own body as it is sent: a budget is held back to the room less
+// the answer's least (`calls.answerLeastTokens`); where the room leaves the answer's least nothing
+// beside it, the call goes without thinking, nothing else in its body asking for it, and the log says
+// so once. Anthropic's own API and Bedrock's are held in calls.test.ts and budget-shape.test.ts.
+// Every key and text is invented.
+import { afterEach, expect, test } from "bun:test";
+import type { ConnectionInput } from "../../src/contract";
+import type { Rig } from "./support";
+import { bodyOf, call, rig, USER } from "./support";
+
+const KEY = "sk-fixture-0123456789abcdefghijklmnop";
+const ASK = [{ role: "user" as const, content: "Where is Ilse?", timestamp: 1 }];
+let r: Rig | undefined;
+afterEach(async () => {
+  await r?.done();
+  r = undefined;
+});
+
+/** The body a call at high effort, its room `room`, sends on `connection` under `global`, and what the log said of its thinking. */
+async function sent(connection: ConnectionInput, room: number, global = ""): Promise<{ body: Record<string, unknown>; warned: number }> {
+  const made = rig({ script: () => new Response("{}", { status: 400 }), global });
+  r = made;
+  const saved = await made.layer.api.save(USER, { ...connection, retries: 0 }, KEY);
+  await call(await made.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "high" }), ASK, { reasoning: "high", maxTokens: room, maxRetries: 0 });
+  const body = bodyOf(made.sent[0]!) as Record<string, unknown>;
+  const warned = made.warnings.filter((warning) => warning.text.startsWith("A call went without thinking")).length;
+  await made.done();
+  r = undefined;
+  return { body, warned };
+}
+
+const least = (tokens: number) => `calls:\n  answerLeastTokens: ${tokens}\n`;
+
+const GEMINI: ConnectionInput = { name: "Gemini", provider: "google", auth: "key", model: "gemini-2.5-flash" };
+const OPENAI: ConnectionInput = { name: "OpenAI", provider: "openai", auth: "key", model: "gpt-5" };
+const MISTRAL: ConnectionInput = { name: "Mistral", provider: "mistral", auth: "key", model: "magistral-medium-latest" };
+const CLAUDE: ConnectionInput = { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-6" };
+const ROUTER: ConnectionInput = { name: "Router", provider: "openrouter", auth: "key", model: "~deepseek/deepseek-flash-latest" };
+
+test("Google's: the budget within the ceiling is held back to it less the answer's least, where pi-ai's own would pass it; with no room beside the answer's least, no thinking", async () => {
+  // pi-ai's own for high on this model is 24,576, beside a ceiling of 1,500.
+  expect((await sent(GEMINI, 1_500)).body.generationConfig).toEqual({ maxOutputTokens: 1_500, thinkingConfig: { includeThoughts: true, thinkingBudget: 1_500 - 1_024 } });
+  expect((await sent(GEMINI, 20_000, least(19_500))).body.generationConfig).toEqual({ maxOutputTokens: 20_000, thinkingConfig: { includeThoughts: true, thinkingBudget: 500 } });
+  const none = await sent(GEMINI, 1_500, least(1_500));
+  expect(none.body.generationConfig).toEqual({ maxOutputTokens: 1_500, thinkingConfig: { thinkingBudget: 0 } });
+  expect(none.warned).toBe(1);
+});
+
+test("an effort beside the ceiling with no budget (OpenAI's Responses, Mistral's, a chat-completions server's, Anthropic's adaptive): sent as asked while the answer's least leaves room; with none left, the provider's own form of no thinking", async () => {
+  expect((await sent(OPENAI, 1_500)).body.reasoning).toEqual({ effort: "high", summary: "auto" });
+  const openai = await sent(OPENAI, 1_500, least(1_500));
+  expect([openai.body.reasoning, openai.body.include, openai.warned]).toEqual([undefined, undefined, 1]);
+  expect((await sent(MISTRAL, 1_500)).body.reasoning_effort).toBe("high");
+  const mistral = await sent(MISTRAL, 1_500, least(1_500));
+  expect([mistral.body.reasoning_effort, mistral.warned]).toEqual(["none", 1]);
+  expect((await sent(ROUTER, 1_500)).body.reasoning).toEqual({ effort: "high" });
+  const router = await sent(ROUTER, 1_500, least(1_500));
+  expect([router.body.reasoning, router.warned]).toEqual([{ effort: "none" }, 1]);
+  expect((await sent(CLAUDE, 1_500)).body.output_config).toEqual({ effort: "high" });
+  const claude = await sent(CLAUDE, 1_500, least(1_500));
+  expect([claude.body.thinking, claude.body.output_config, claude.warned]).toEqual([{ type: "disabled" }, undefined, 1]);
+});

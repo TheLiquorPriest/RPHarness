@@ -11,7 +11,7 @@ import type { Guidance, Problem, PromptPart } from "../files/api";
 import { namesNothing } from "../files/folder";
 import { problemAt } from "../files/header";
 import type { LoopTool, LoopToolResult } from "../loop/types";
-import { leftOutOf, type OwnTool, toolTextOf, withDoorArguments, withoutLeftOut } from "./kit";
+import { leftOutOf, type OwnTool, type ToolText, toolTextOf, withDoorArguments, withoutLeftOut } from "./kit";
 
 /** A tool as an agent holds it, with what the user's permissions are judged by. */
 export interface HeldTool extends LoopTool {
@@ -79,7 +79,7 @@ export class Registry {
           this.shadowed.push(tool.name);
           continue;
         }
-        this.#tools.set(tool.name, withDoorArguments({ name: tool.name, description: tool.description, parameters: tool.parameters, general: { description: tool.description, parameters: tool.parameters }, run: (args, ctx) => tool.run(args, ctx), family: tool.family, tier: tool.tier, ...(tool.lane !== undefined ? { lane: tool.lane } : {}), ...(tool.switchable !== undefined ? { switchable: tool.switchable } : {}), ...(tool.reading === true ? { reading: true as const } : {}), ...(tool.parallel === true ? {} : { touches: hostsOwn }), ...(tool.lanes !== undefined ? { lanes: tool.lanes.bind(tool) } : {}), from }, windows));
+        this.#tools.set(tool.name, withDoorArguments({ name: tool.name, description: tool.description, parameters: tool.parameters, general: { description: tool.description, parameters: tool.parameters }, run: (args, ctx) => tool.run(args, ctx), family: tool.family, tier: tool.tier, ...(tool.lane !== undefined ? { lane: tool.lane } : {}), ...(tool.switchable !== undefined ? { switchable: tool.switchable } : {}), ...(tool.reading === true ? { reading: true as const } : {}), ...(tool.parallel === true ? {} : { touches: hostsOwn }), ...(tool.lanes !== undefined ? { lanes: tool.lanes.bind(tool) } : {}), ...(tool.dataSchema !== undefined ? { dataSchema: tool.dataSchema } : {}), ...(tool.replay === "safe" ? { replay: "safe" as const } : {}), from }, windows));
       }
     }
     for (const given of owner) {
@@ -173,6 +173,12 @@ async function toolFile(tool: Pick<HeldTool, "name" | "formerly">, guidance: Gui
   return undefined;
 }
 
+/** `tool` described as `text` says, for an agent whose model loads found tools as for any other (its own words for that are given up). */
+function rewritten(tool: HeldTool, text: ToolText): HeldTool {
+  const { describedWith: _given, ...rest } = tool;
+  return { ...rest, description: text.description, ...(text.describedWith !== undefined ? { describedWith: text.describedWith } : {}) };
+}
+
 export async function worded(tools: readonly HeldTool[], guidance: Guidance): Promise<HeldTool[]> {
   const notices = tools.some((tool) => (tool.added ?? []).length > 0) ? await guidance.part("tool-notices") : undefined;
   const argumentWords = (name: string): string | undefined => (notices?.format === "lines" ? notices.line(`${name}_argument`) : undefined);
@@ -184,14 +190,14 @@ export async function worded(tools: readonly HeldTool[], guidance: Guidance): Pr
       const added = tool.added ?? [];
       if (text === undefined && added.length === 0) return withoutLeftOut(tool, leaves);
       const properties = tool.parameters["properties"];
-      if (typeof properties !== "object" || properties === null || Array.isArray(properties)) return text === undefined ? withoutLeftOut(tool, leaves) : { ...tool, description: text.description };
+      if (typeof properties !== "object" || properties === null || Array.isArray(properties)) return text === undefined ? withoutLeftOut(tool, leaves) : rewritten(tool, text);
       const described: JsonObject = {};
       for (const [name, schema] of Object.entries(properties)) {
         const said = text?.arguments[name] ?? (added.includes(name) ? argumentWords(name) : undefined);
         described[name] = said !== undefined && typeof schema === "object" && schema !== null && !Array.isArray(schema) ? { ...schema, description: said } : schema;
       }
       const parameters: JsonSchema = { ...tool.parameters, properties: described };
-      return withoutLeftOut({ ...tool, ...(text !== undefined ? { description: text.description } : {}), parameters }, leaves);
+      return withoutLeftOut({ ...(text !== undefined ? rewritten(tool, text) : tool), parameters }, leaves);
     }),
   );
 }

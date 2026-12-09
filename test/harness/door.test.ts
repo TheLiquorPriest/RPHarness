@@ -8,7 +8,8 @@
 import { afterEach, expect, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import type { FilesPort, JsonValue, RunScope } from "../../src/contract";
-import { promptChars } from "../../src/model/tokens";
+import type { KeptWindow } from "../../src/loop/window";
+import { contentTokens, promptChars, tokensOf } from "../../src/model/tokens";
 import { all, answered, call, CHIEF, keptAt, lead, LEDGER, LEDGER_PATH, PLACE, REPLY, TOO_LONG } from "./door-support";
 import { CHAT, type RecordedRequest, request, type Stage, stage, USER, WatchedSink } from "./support";
 
@@ -483,7 +484,7 @@ test("a talk's next message lays what it was handed the same, byte for byte, tho
   expect(next!.tools).toEqual(first!.tools);
 });
 
-test("a turn with a lead and a helper that let nothing go writes no window of either, on a seat and off one; the helper's session names in its opening the ratio its item at hand was laid at", async () => {
+test("a turn with a lead and a helper that let nothing go keeps no thing in the window of either, only the sizes their answers were counted at, on a seat and off one; the helper's session names in its opening the ratio its item at hand was laid at", async () => {
   const GIVEN = "---\nname: helper\ndescription: Fixture helper.\nmodel: default\ntools: [file_read, window]\ngiven: [at-hand:file:persistent-workspace/note.md]\n---\nFixture helper: you read what you are asked.\n";
   const NOTE = Array.from({ length: 40 }, (_, n) => `Fixture note ${n}: the tide turned at the pier.`).join("\n");
   for (const durable of [true, false]) {
@@ -494,7 +495,8 @@ test("a turn with a lead and a helper that let nothing go writes no window of ei
     }));
     expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
     expect(all(s.model.requests[1]!)).toMatch(/\[At hand: given:file:persistent-workspace\/note\.md, \d+ tokens/);
-    expect([durable, await Array.fromAsync(new Bun.Glob("**/cache/window/**").scan({ cwd: s.dir }))]).toEqual([durable, []]);
+    const kept = await Array.fromAsync(new Bun.Glob("**/cache/window/**/*.json").scan({ cwd: s.dir, absolute: true }));
+    for (const path of kept) expect([durable, ((await Bun.file(path).json()) as KeptWindow).things]).toEqual([durable, []]);
     if (!durable) {
       const opening = (await Array.fromAsync(new Bun.Glob("**/*.jsonl").scan({ cwd: s.dir, absolute: true }))).map((path) => JSON.parse(readFileSync(path, "utf8").split("\n")[0]!) as { type: string; agent?: string; laidAt?: number }).find((header) => header.type === "session" && header.agent === "helper");
       expect(opening?.laidAt).toBe(3.2);
@@ -542,4 +544,25 @@ test("agent_drop puts back what a helper wrote in its own folder, and leaves the
   const kept = (await Array.fromAsync(new Bun.Glob("**/cache/given/*").scan({ cwd: s.dir }))).filter((path) => path.includes("helper"));
   expect(kept.length).toBe(1);
   expect(readFileSync(`${s.dir}/${kept[0]}`, "utf8")).toBe(LEDGER);
+});
+
+test("an answer of text and pictures past the door by the one count is laid as its door's line, its pictures kept before it, though its text alone is within the door; the line names the size the door weighed and its pictures", async () => {
+  // A picture of one pixel: within what the model takes, so the fit leaves it as it came.
+  const PICTURE = { type: "image" as const, data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", mimeType: "image/png" };
+  const CAPTION = "Fixture chart: the tide at the bar, hour by hour. ".repeat(8);
+  const s = (open = await stage({
+    config: "results:\n  doorTokens: 200\n",
+    tools: { chart: { tier: "read", description: "Fixture: gives a chart.", run: async () => ({ content: [{ type: "text", text: CAPTION }, PICTURE, PICTURE] }) } },
+    files: { ".agents/chief.md": lead(["chart"]) },
+    answers: [call("chart", {}, "c-1"), REPLY],
+  }));
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  // Its text alone is within the door; with its pictures, as the request counts it, it is past it.
+  expect(tokensOf(CAPTION, 3.2)).toBeLessThan(200);
+  const result = s.model.requests[1]!.messages.find((message) => message.role === "toolResult")!;
+  expect(result.role === "toolResult" && result.content.map((part) => part.type)).toEqual(["image", "image", "text"]);
+  expect(answered(s.model.requests[1]!.messages, "c-1")).not.toContain(CAPTION.trim());
+  // The size the door weighed, pictures and all, and how many there are.
+  const weighed = contentTokens([{ type: "text", text: CAPTION }, PICTURE, PICTURE], 3.2, 1372);
+  expect(answered(s.model.requests[1]!.messages, "c-1")).toContain(`[chart answered ${weighed} tokens (${CAPTION.length} characters, pictures: 2), more than is laid before you`);
 });

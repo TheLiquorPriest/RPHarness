@@ -124,6 +124,8 @@ export async function resourceTools(d: ResourceToolsDeps): Promise<HostTool[]> {
       parallel: true,
       description: text?.description ?? "",
       parameters: argumentsOf({ server: { type: "string" }, cursor: { type: "string" } }, [], text),
+      // Its words are its list as JSON: a program reads the same list as a value.
+      dataSchema: { type: "object", properties: { server: { type: "string" }, [key]: { type: "array", items: { type: "object" } }, nextCursor: { type: "string" }, errors: { type: "array", items: { type: "object", properties: { server: { type: "string" }, error: { type: "string" } }, required: ["server", "error"] } } }, required: [key] },
       run: async (args, ctx) => {
         const given: JsonObject = typeof args === "object" && args !== null && !Array.isArray(args) ? args : {};
         if (given["server"] !== undefined) {
@@ -143,7 +145,7 @@ export async function resourceTools(d: ResourceToolsDeps): Promise<HostTool[]> {
               nextCursor = page.nextCursor;
             }
             const data: JsonObject = { server: reached.server.name, [key]: items.filter((item) => !isAppResource(item)).map((item) => listed(reached.server.name, item, reached.clean)), ...(nextCursor !== undefined ? { nextCursor: reached.clean(nextCursor) } : {}) };
-            return { content: [{ type: "text", text: JSON.stringify(data) }] };
+            return { content: [{ type: "text", text: JSON.stringify(data) }], data };
           });
         }
         const all: JsonValue[] = [];
@@ -160,7 +162,7 @@ export async function resourceTools(d: ResourceToolsDeps): Promise<HostTool[]> {
           }
         }
         const data: JsonObject = { [key]: all, ...(errors.length > 0 ? { errors } : {}) };
-        return { content: [{ type: "text", text: JSON.stringify(data) }] };
+        return { content: [{ type: "text", text: JSON.stringify(data) }], data };
       },
     };
   };

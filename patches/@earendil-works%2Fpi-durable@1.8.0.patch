@@ -1,5 +1,5 @@
 diff --git a/dist/env/index.d.ts b/dist/env/index.d.ts
-index e30c237f1916874ff593c7f5fa70c0f5c86c046c..eaec7b0b892a744c495c54c0fccb1919724e67f8 100644
+index e30c237f1916874ff593c7f5fa70c0f5c86c046c..510ef3733d672c05ab6285af3a62839b6b61115f 100644
 --- a/dist/env/index.d.ts
 +++ b/dist/env/index.d.ts
 @@ -32,6 +32,13 @@ export interface FileInfo {
@@ -32,7 +32,7 @@ index e30c237f1916874ff593c7f5fa70c0f5c86c046c..eaec7b0b892a744c495c54c0fccb1919
      appendFile(path: string, content: string | Uint8Array, context: Context): Promise<Result<void, FileError>>;
      /** Truncate or extend a file to exactly `size` bytes. */
      truncateFile(path: string, size: number, context: Context): Promise<Result<void, FileError>>;
-@@ -222,8 +236,13 @@ export interface FileSystem {
+@@ -222,9 +236,19 @@ export interface FileSystem {
      watch(targets: readonly WatchTarget[], onChange: (change: FileChange) => void, context: Context): Promise<Result<FileWatcher, FileError>>;
      canonicalPath(path: string, context: Context): Promise<Result<string, FileError>>;
      exists(path: string, context: Context): Promise<Result<boolean, FileError>>;
@@ -44,9 +44,15 @@ index e30c237f1916874ff593c7f5fa70c0f5c86c046c..eaec7b0b892a744c495c54c0fccb1919
          recursive?: boolean;
 +        mode?: number;
      } | undefined, context: Context): Promise<Result<void, FileError>>;
++    /**
++     * Sets the permission bits of the file or directory at `path` to `mode` (POSIX, as given: the umask does not apply),
++     * whatever they were. A link at `path` is followed. Windows ignores it.
++     */
++    setMode(path: string, mode: number, context: Context): Promise<Result<void, FileError>>;
      remove(path: string, options: {
          recursive?: boolean;
-@@ -263,6 +282,11 @@ export interface ShellExecOptions {
+         force?: boolean;
+@@ -263,6 +287,11 @@ export interface ShellExecOptions {
       * as `info.skipped`. Without it, every chunk is delivered.
       */
      window?: ShellOutputWindow;
@@ -59,9 +65,18 @@ index e30c237f1916874ff593c7f5fa70c0f5c86c046c..eaec7b0b892a744c495c54c0fccb1919
  /**
   * The tail of the combined output a caller keeps, and how often it samples it. An environment that transfers output
 diff --git a/dist/env/node.js b/dist/env/node.js
-index 118ab7a8ef5ad4604ca2b9306c78c93f8ecdaaf7..2bbbed739cd85482344d4f54f8b552f9da49e0ca 100644
+index 118ab7a8ef5ad4604ca2b9306c78c93f8ecdaaf7..5cfbf7cbf0a193b81233175b40f28cc4c206ec8f 100644
 --- a/dist/env/node.js
 +++ b/dist/env/node.js
+@@ -1,7 +1,7 @@
+ import { spawn } from "node:child_process";
+ import { randomUUID } from "node:crypto";
+ import { constants, createWriteStream } from "node:fs";
+-import { access, appendFile, lstat, mkdir, mkdtemp, opendir, open as openFile, readdir, readFile, realpath, rename, rm, stat, writeFile, } from "node:fs/promises";
++import { access, appendFile, chmod, lstat, mkdir, mkdtemp, opendir, open as openFile, readdir, readFile, realpath, rename, rm, stat, writeFile, } from "node:fs/promises";
+ import { homedir, constants as osConstants, tmpdir } from "node:os";
+ import { basename, isAbsolute, join, resolve, win32 } from "node:path";
+ import { fileURLToPath } from "node:url";
 @@ -64,6 +64,8 @@ function fileInfoFromStats(path, stats) {
          kind,
          size: stats.size,
@@ -120,12 +135,25 @@ index 118ab7a8ef5ad4604ca2b9306c78c93f8ecdaaf7..2bbbed739cd85482344d4f54f8b552f9
              return ok(undefined);
          }
          catch (error) {
-@@ -1203,7 +1213,7 @@ export class NodeExecutionEnv {
+@@ -1203,7 +1213,20 @@ export class NodeExecutionEnv {
          if (aborted)
              return aborted;
          try {
 -            await mkdir(resolved, { recursive: options?.recursive ?? true });
 +            await mkdir(resolved, options?.mode === undefined ? { recursive: options?.recursive ?? true } : { recursive: options?.recursive ?? true, mode: options.mode });
++            return ok(undefined);
++        }
++        catch (error) {
++            return err(toFileError(error, resolved));
++        }
++    }
++    async setMode(path, mode, context) {
++        const resolved = resolvePath(this.cwd, path);
++        const aborted = abortResult(context.abortSignal, resolved);
++        if (aborted)
++            return aborted;
++        try {
++            await chmod(resolved, mode);
              return ok(undefined);
          }
          catch (error) {
@@ -2425,7 +2453,7 @@ index 117f75ef28403b6c78ee31dc87a0223746c70aa5..e56994afa005929017157e54f2735abc
      schemaText(tool.parameters, tool.parameters, parts, new Set([tool.parameters]));
      return parts.filter((part) => part.trim() !== "").join(" ");
 diff --git a/dist/env/node.d.ts b/dist/env/node.d.ts
-index b93f63ee6d0f7c02c3248b31dd2ba40e1e0baebd..b1f474a21170ea143da434beee14090eb46d04b6 100644
+index b93f63ee6d0f7c02c3248b31dd2ba40e1e0baebd..c0006e5daf09b8d3e42c884e8c1d3bac51584a1a 100644
 --- a/dist/env/node.d.ts
 +++ b/dist/env/node.d.ts
 @@ -28,7 +28,9 @@ export declare class NodeExecutionEnv implements ExecutionEnv {
@@ -2439,14 +2467,16 @@ index b93f63ee6d0f7c02c3248b31dd2ba40e1e0baebd..b1f474a21170ea143da434beee14090e
      appendFile(path: string, content: string | Uint8Array, context: Context): Promise<Result<void, FileError>>;
      truncateFile(path: string, size: number, context: Context): Promise<Result<void, FileError>>;
      flushFile(path: string, context: Context): Promise<Result<void, FileError>>;
-@@ -41,6 +43,7 @@ export declare class NodeExecutionEnv implements ExecutionEnv {
+@@ -41,7 +43,9 @@ export declare class NodeExecutionEnv implements ExecutionEnv {
      exists(path: string, context: Context): Promise<Result<boolean, FileError>>;
      createDir(path: string, options: {
          recursive?: boolean;
 +        mode?: number;
      } | undefined, context: Context): Promise<Result<void, FileError>>;
++    setMode(path: string, mode: number, context: Context): Promise<Result<void, FileError>>;
      remove(path: string, options: {
          recursive?: boolean;
+         force?: boolean;
 diff --git a/dist/tools/index.d.ts b/dist/tools/index.d.ts
 index 4f1294e2b296c824441264407edd77f8e4889c01..0d9791fd93ec038c12f1e36b7258e781cbc15dae 100644
 --- a/dist/tools/index.d.ts

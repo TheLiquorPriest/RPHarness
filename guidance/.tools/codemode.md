@@ -19,7 +19,7 @@ What comes back:
 - Where a script gives several pieces of text, each begins with a line `==> text N/M <==`. Console lines come last, together, between `<console_output>` tags.
 - A script that fails comes back with what ended it and the calls it had made before that. Those calls are not undone.
 
-An optional first line sets the script's own bounds: `// @options: {"timeout_ms": 60000, "max_output_tokens": 10000}`. `timeout_ms` ends the script once that much time has passed, its calls and its waits included. `max_output_tokens` cuts its output to about that size, keeping the start and the end. Without the line the user's settings hold.
+An optional first line sets the script's own bounds: `// @options: {"timeout_ms": 60000, "max_output_tokens": 10000}`. `timeout_ms` ends the script once that much time has passed, its calls and its waits included. `max_output_tokens` cuts its output to about that size, keeping the start and the end. Neither passes what the user has set: a line that asks more is held to the user's settings, and without the line they hold alone.
 
 Between scripts, `store(key, value)` keeps a JSON value for the later scripts of this conversation, `load(key)` reads it back, and `store(key, undefined)` removes it. It is for small things such as ids and sums.
 

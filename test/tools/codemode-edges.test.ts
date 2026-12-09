@@ -115,6 +115,34 @@ test("a script is ended at the user's time for scripts, and fails past his memor
   expect(lastResult(s.model.requests[1]?.messages ?? [])).toContain("The script printed more than 1000 characters, or made more than 100000 calls of text(), image() and console.");
 }, 30_000);
 
+test("a script's own first line may set less than the user's time and output, never more, and where he sets none it stands alone", async () => {
+  /** How long a spinning script with `line` first ran, ms, by its answer, under `config`. */
+  const spun = async (line: string, config: string): Promise<number> => {
+    const s = await scripted(`${line}\n${SPIN}`, { config });
+    await s.turn(request("t1", { lead: "lead" }));
+    const ended = /It was ended after (\d+) ms\./.exec(lastResult(s.model.requests[1]?.messages ?? []));
+    await s.close();
+    return Number(ended?.[1]);
+  };
+  // Asking more is held to his time; asking less stands; with no time of his, the line alone.
+  expect(await spun('// @options: {"timeout_ms": 4000}', "codemode:\n  scriptSeconds: 1\n")).toBeLessThan(1_500);
+  expect(await spun('// @options: {"timeout_ms": 300}', "codemode:\n  scriptSeconds: 5\n")).toBeLessThan(1_000);
+  expect(await spun('// @options: {"timeout_ms": 300}', "codemode:\n  scriptSeconds: null\n")).toBeLessThan(1_000);
+
+  /** The answer of a script with `line` first that prints 10,000 characters, under `config`. */
+  const printed = async (line: string, config: string): Promise<string> => {
+    const s = await scripted(`${line}\ntext("a".repeat(10000));`, { config });
+    await s.turn(request("t1", { lead: "lead" }));
+    const answer = lastResult(s.model.requests[1]?.messages ?? []);
+    await s.close();
+    return answer;
+  };
+  expect((await printed('// @options: {"max_output_tokens": 100000}', "codemode:\n  outputTokens: 20\n")).length).toBeLessThan(1_000);
+  expect((await printed('// @options: {"max_output_tokens": 20}', "codemode:\n  outputTokens: 100000\n")).length).toBeLessThan(1_000);
+  expect((await printed('// @options: {"max_output_tokens": 20}', "codemode:\n  outputTokens: null\n")).length).toBeLessThan(1_000);
+  expect(await printed("", "codemode:\n  outputTokens: null\n")).toContain("a".repeat(10000));
+}, 60_000);
+
 test("a script reaches no file system, socket, timer, module or environment, nor a tool its agent does not hold, and a call that needs the player's word waits for it", async () => {
   // The script asks for a module by import, which the sandbox must refuse: the boundary under test, inside the script's own text.
   const probe = [

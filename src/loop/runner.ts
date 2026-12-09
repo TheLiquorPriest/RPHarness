@@ -40,12 +40,12 @@ import { estimateOf, promptChars, promptTokens, type ProviderCount, requestToken
 import { ratioOn } from "../model/ratio";
 import { addUsage, Budget, countLimit, emptyUsage, type Left, type Room, usageOf } from "./budget";
 import { PlaceLine } from "./line";
+import { check, type Misfit } from "./check";
 import type { ChannelMarks, TextChannel } from "./channel";
 import type { Fired, Judged, Judgment, QuestionRules, RunEndRules, StreamFired, StreamRules } from "./rules";
 import type { Counting, ParentCall, RunTrace } from "./trace";
 import type { AgentLimits, AgentLoop, AgentOutcome, Bounded, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, Joins, KeepRequest, LoopClock, LoopMaker, LoopTool, LoopToolCtx, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, ToolGate } from "./types";
 import { isCutOff } from "./types";
-import { check, type Misfit } from "../tools/check";
 
 /** The limits a model call a tool makes is held to, as the agent's own calls are: on calls, and on tokens sent, written, and both. */
 const SPENT_LIMITS: readonly LimitName[] = ["calls", "tokensIn", "tokensOut", "tokens"];

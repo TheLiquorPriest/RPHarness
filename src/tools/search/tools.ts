@@ -6,7 +6,7 @@
 // `.prompts/tool-search.md`.
 import type { AgentRef, JsonValue, Switchable, SwitchesPort } from "../../contract";
 import type { Guidance, PromptPart } from "../../files/api";
-import { check } from "../check";
+import { check } from "../../loop/check";
 import { answer, argumentsOf, fieldsOf, invalidFields, type OwnTool, text, type ToolText, whole, withoutLeftOut, type Words } from "../kit";
 import { plainRank, type Rank } from "./rank";
 import { type AgentReach, Reach, type ReachableTool, TOOL_SEARCH, TOOL_USE, type ToolReach } from "./reach";

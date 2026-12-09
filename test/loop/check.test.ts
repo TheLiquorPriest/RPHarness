@@ -7,8 +7,8 @@ import type { StreamFn } from "@earendil-works/pi-agent-core";
 import { type AssistantMessage, type AssistantMessageEventStream, createAssistantMessageEventStream, type Model, parseToolCallArguments, type ToolCall } from "@earendil-works/pi-ai";
 import { describe, expect, test } from "bun:test";
 import { AgentRunner, type LoopTool, RunTrace } from "../../src/loop";
-import { check } from "../../src/tools/check";
-import { FakeClock, said, scope, seated, scriptedModel, terms, texts, textOf, TraceRecorder, user } from "../loop/support";
+import { check } from "../../src/loop/check";
+import { FakeClock, said, scope, seated, scriptedModel, terms, texts, textOf, TraceRecorder, user } from "./support";
 
 const author = { id: "author", definition: "author" };
 

@@ -172,3 +172,29 @@ test("an address that answers with a redirect is not followed: the server is not
   expect(await kept.tools(USER, [server], guidance, terms(), words)).toEqual([]);
   expect(kept.problem(USER, server)).toBeDefined();
 });
+
+test("a call whose server reports its progress goes on past mcp.callTimeoutSeconds, its progress shown in the live view", async () => {
+  const tools = await keep().tools(USER, [started()], guidance, terms({ callMs: 400 }), words);
+  const updates: JsonValue[] = [];
+  const slow = await toolNamed(tools, "slow").run({ steps: 4, ms: 250, progress: true }, ctx(new AbortController().signal, (partial) => updates.push(partial.details ?? null)));
+  expect(textOf(slow)).toBe("done");
+  expect(updates).toEqual([1, 2, 3, 4].map((progress) => ({ server: "harbor", progress, total: 4, message: `step ${progress}` })));
+  await pidsOf(tools);
+});
+
+test("closing ends the server's whole process group, what it started with it", async () => {
+  const kept = keep();
+  const tools = await kept.tools(USER, [started()], guidance, terms(), words);
+  const { server, child } = await pidsOf(tools);
+  await kept.close();
+  expect(await ends(server)).toBe(true);
+  expect(await ends(child)).toBe(true);
+});
+
+test("a server that dies takes what it started with it", async () => {
+  const tools = await keep().tools(USER, [started()], guidance, terms(), words);
+  const { child } = await pidsOf(tools);
+  expect(lineOf(await toolNamed(tools, "die").run({}, ctx()))[0]).toBe("server_stopped");
+  expect(await ends(child)).toBe(true);
+  await pidsOf(tools);
+});

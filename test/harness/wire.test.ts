@@ -31,6 +31,10 @@
 // session's records stamped the host's clock (before, its inbox's heading carried the machine's
 // time), where the helper still ran on `Agent`. It is never made again for them.
 //
+// A fork a standing session's stretch asks for by `task` is held too, its record made at `02dc0a5`,
+// the first line where it answers: before, such a fork waited on its caller for good and sent no
+// request, so no earlier request of it could exist. It is never made again either.
+//
 // What a request carries of the machine it runs on (its platform, its architecture, the runtime's
 // version, which some clients put in their headers) is written in the record as a name in angle
 // brackets, and the test checks it is the machine's own: the record holds across machines, and no
@@ -196,6 +200,8 @@ const SCRIBE = "---\nname: scribe\ndescription: Fixture reader of logs.\nmodel: 
 const GM = "---\nname: gm\ndescription: Fixture keeper of the harbour's log.\nmodel: default\nstanding: true\ntools: [task]\n---\nFixture GM: rule on what you are asked.\n";
 const GM_STEPS: StepClass = { marker: "Fixture GM: rule on what you are asked.", steps: [{ call: "task", args: { agent: "scribe", pieces: [{ brief: "Fixture brief: read the log." }] } }, { text: "Fixture ruling: the log is kept." }] };
 const SCRIBE_SAYS: StepClass = { marker: "Fixture scribe: read what you are handed.", steps: [{ text: "The log is kept." }] };
+// The GM and its fork share its definition's words: their requests take these steps in the order they come (the GM's call, its fork's answer, the GM's ruling).
+const GM_FORKS: StepClass = { marker: "Fixture GM: rule on what you are asked.", steps: [{ call: "task", args: { pieces: [{ brief: "Fixture brief: weigh the log.", fork: true }] } }, { text: "Fixture fork: the log is kept." }, { text: "Fixture ruling: the log is kept." }] };
 const QUESTION = "Does it promise a reward?";
 const JUDGED = `---\ndescription: Fixture - a reward promised.\nagents: [chief]\nscope: [text]\nquestion: ${QUESTION}\ninterrupt: always\n---\nFixture rule: no reward is promised here.\n`;
 const SAVE_TEXT = "Fixture save rule: record what should last, then say you are done.";
@@ -245,6 +251,18 @@ const RUN_CASES: { name: string; run: Omit<Case, "name" | "connection" | "key"> 
       files: { ".agents/chief.md": CHIEF("say"), ".agents/gm.md": GM, ".agents/scribe.md": SCRIBE },
       turns: [[{ call: "say", args: { to: "@gm", text: "Fixture words: is the log kept?", wait: true } }, { text: REPLY }]],
       classes: [SCRIBE_SAYS, GM_STEPS],
+      requests: 5,
+    },
+  },
+  // The same, the GM's stretch asking for a fork of itself instead.
+  {
+    name: "stretch-fork",
+    run: {
+      lead: "chief",
+      durable: true,
+      files: { ".agents/chief.md": CHIEF("say"), ".agents/gm.md": GM },
+      turns: [[{ call: "say", args: { to: "@gm", text: "Fixture words: is the log kept?", wait: true } }, { text: REPLY }]],
+      classes: [GM_FORKS],
       requests: 5,
     },
   },

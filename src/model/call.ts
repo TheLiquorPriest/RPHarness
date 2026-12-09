@@ -65,6 +65,7 @@ import { createHash } from "node:crypto";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { AnthropicMessagesCompat, Api, AssistantMessage, Context, ModelsSimpleStreamOptions, AssistantMessageEvent, AssistantMessageEventStream, CacheRetention, Message, Model, ModelThinkingLevel, MutableModels, OpenAICompletionsCompat, OpenAIResponsesCompat, SimpleStreamOptions, ThinkingBudgets, ThinkingLevel, ToolChoice, TranscriptContext } from "@earendil-works/pi-ai";
 import { createAssistantMessageEventStream, getCurrentTools, isContextOverflow } from "@earendil-works/pi-ai";
+import type { TelemetryContext } from "@earendil-works/pi-telemetry";
 import { DEFAULT_THINKING_BUDGETS, MIN_ANSWER_TOKENS, clampReasoning } from "@earendil-works/pi-ai/api/simple-options";
 import { clampThinkingLevel } from "@earendil-works/pi-ai/models";
 import { retryAssistantCall } from "@earendil-works/pi-ai/utils/retry";
@@ -130,6 +131,8 @@ export interface CallDeps {
   warmer?: Warmer;
   /** Told of what each request for vectors spent (embed.ts), for the user's day; absent: told nowhere. */
   embedded?(usage: Usage): void;
+  /** The host's own telemetry (`Environment.telemetry`), which a call made for no run is observed on; absent: none is. */
+  telemetry?: TelemetryContext;
 }
 
 /** What a call is made under, read at its scope's levels as it is made: the layer's settings and its texts. */

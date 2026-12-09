@@ -27,6 +27,15 @@ export const RPH_TELEMETRY_SCHEMA = defineTelemetrySchema({
       },
       status: { default: "ok", errorWhen: "The run failed." },
     },
+    "rph.call": {
+      description: "A model call the harness makes for no run and no database (a request passed through, a connection's test), on the host's telemetry; pi-ai's span of the call is beneath it.",
+      parents: { kind: "root_or_external" },
+      startAttributes: {
+        "call.kind": { type: "string", required: true, values: ["pass", "test"], description: "What the call is: a request passed through, or a connection's test." },
+      },
+      endAttributes: {},
+      status: { default: "ok", errorWhen: "The call threw." },
+    },
     "rph.agent": {
       description: "One run of an agent's work on its conversation, under its run's span; Pi's trace of the work is linked to it.",
       parents: { kind: "any" },
@@ -44,6 +53,15 @@ export const RPH_TELEMETRY_SCHEMA = defineTelemetrySchema({
 /** Starts the harness's spans under `parent`. */
 export function rphSpans(parent: TelemetryContext) {
   return createTypedSpanStarter(parent, [RPH_TELEMETRY_SCHEMA]);
+}
+
+/**
+ * A model call made for no run (a request passed through, a connection's test) in a span of the
+ * harness's own (`rph.call`) on the host's telemetry, handed to pi-ai so its span of the call goes
+ * beneath; where the host keeps none, as it is: such a call belongs to no database, so nothing of it is kept.
+ */
+export function outsideRuns<T>(telemetry: TelemetryContext | undefined, kind: "pass" | "test", work: (span: TelemetrySpan | undefined) => Promise<T>): Promise<T> {
+  return telemetry === undefined ? work(undefined) : rphSpans(telemetry)("rph.call", { "call.kind": kind }, (span) => work(span));
 }
 
 /**

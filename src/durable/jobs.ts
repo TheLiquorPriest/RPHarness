@@ -21,7 +21,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { defineDocFamily, defineTask, type ConversationId, type Task, type TaskId } from "@earendil-works/pi-durable";
 import type { DurablePort, Log } from "../contract";
 import type { Batches, KeptBatch, TeamLoops } from "../agents/team";
-import type { LoopMaker } from "../loop/types";
+import type { WorkMaker } from "../loop/types";
 import { keptLoop } from "./kept";
 import type { Uncarried } from "./carry";
 import type { RunAbout, Seat } from "./seat";
@@ -237,7 +237,7 @@ export interface SeatedJob {
   /** Its seat keeps what it does (a database): else its run is on a seat in memory, which keeps nothing, and the job cannot be left to go on at the next start. */
   kept: boolean;
   /** The first agent's loop: fresh, or its work as the conversation holds it (`resumed`). */
-  loop: LoopMaker;
+  loop: WorkMaker;
   loops: TeamLoops;
   batches: Batches;
   /** Its run went on after a restart: its agent's work goes on where the conversation holds it. */
@@ -340,7 +340,7 @@ export async function seatJob(seats: Seats, port: DurablePort | undefined, owner
     const anchors = anchorsOf(seat);
     let task: number;
     let conversation: number;
-    let loop: LoopMaker;
+    let loop: WorkMaker;
     let priorWork: AgentMessage[] | undefined;
     let carried: StoredBatch[] = found?.batches ?? [];
     if (found !== undefined) {

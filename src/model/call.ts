@@ -12,9 +12,10 @@
 // whole call (`retryAssistantCall`, its decision and its wait the user's, the wait on the layer's
 // clock), as many times as its connection says (`calls.retries` where it says nothing), after a wait
 // that starts at `calls.retryWaitSeconds` and grows each time, unless its caller says it makes it
-// again itself: an agent's run (the runner) does, counting each try as a call against its limits and going on
-// from what of the reply was shown, whenever in the call it broke. For it the layer makes the call
-// once and tells the run what it knew of the failure (`call_facts`: the status, that no server was
+// again itself: an agent's run does, each try an attempt of Pi Durable's run of its conversation,
+// which its runner decides (`onFailedAttempt`), counting each try as a call against its limits and
+// going on from what of the reply was shown, whenever in the call it broke. For it the layer makes
+// the call once, and its failed answer carries what the layer knew of the failure (`FACTS`: the status, that no server was
 // reached, that its answer went silent, that it was never sent, the provider's own stop reason, and
 // for a refusal on Anthropic's API the category its stream gave, which pi-ai's answer does not carry:
 // it is read from the provider's own events as pi-ai hands them over, `onProviderStreamEvent`; the
@@ -233,7 +234,7 @@ export interface CallAsk {
   sessionId?: string;
   /** How the agent's tools are offered; absent: `auto`. */
   toolsAs?: ToolsAs;
-  /** How many times a call that failed before any piece of its answer came is made again here; absent: the connection's own count, else `calls.retries`. An agent's run that makes it again itself sets 0. */
+  /** How many times a call that failed before any piece of its answer came is made again here; absent: the connection's own count, else `calls.retries`. An agent's run, whose tries are Pi Durable's attempts, sets 0. */
   retries?: number;
   /** What the loop's options carry to pi-ai as they are. */
   carried: Pick<SimpleStreamOptions, "identity" | "transport" | "maxRetryDelayMs" | "timeoutMs" | "metadata" | "onResponse" | "onProviderStreamEvent" | "onPayload">;

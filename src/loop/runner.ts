@@ -1,4 +1,4 @@
-// The agent runner: one agent on a seat's loop (§13.2, §13.3), with what RPH adds around pi's loop.
+// The agent runner: one agent on a seat's work (§13.2, §13.3), whose run is Pi Durable's, with what RPH adds as the extension of that run.
 // Per request, in pi's request hook (`prepareRequest`): the run's point before it, which may put
 // something in place of part of what the request carries, and is asked again when the provider
 // refuses the call as too long (§11); the request's context, the same for every request of the work
@@ -19,7 +19,14 @@
 // the moment the work would end, the rules due then as follow-ups. A message that makes no tool call
 // ends the work, unless a rule is due then. A call that failed is made again where trying again can
 // help, as the settings say: what the broken call produced leaves the transcript, and the next try
-// goes on from the end of what the player was shown. Every event goes to the
+// goes on from the end of what the player was shown. Each try is an attempt of Pi Durable's one run
+// of the conversation, whose `onFailedAttempt` asks this runner what follows a failed try: its wait
+// is Pi's durable sleep, so a restart keeps it, and the line the next try goes on under is that
+// try's input in Pi's record; a refused call is carried to the connection for refusals by
+// configuring the conversation inside the same run; a rule's cut ends the call alone, and the run
+// goes on under the rule's line. Pi fixes in its code whether a failure is tried again and how its
+// wait grows, and asks no hook; the hook is given to Pi by a patch of the pinned package, and the
+// policy it answers by (`model/failure.ts`) is the user's settings. Every event goes to the
 // run's trace with the agent and the run it belongs to, and every time the runner writes is the
 // host's clock's; after a stop, nothing but the agent's end. Its start says what its calls are for
 // (`operation`) and what it was handed; each call's start, its request by part (each message
@@ -35,6 +42,7 @@ import type { AgentEvent, AgentMessage, AgentRequestUpdate, AgentToolResult, Age
 import { calculateCost } from "@earendil-works/pi-ai/models";
 import { evaluateCacheWarming } from "@earendil-works/pi-ai";
 import { contentText, createAssistantMessageEventStream, createInitialSystemMessage, getCurrentTools, isContextOverflow, toToolDeclaration, type Api, type Tool, type AssistantMessage, type AssistantMessageEventStream, type Message, type Model, type ModelThinkingLevel, type SimpleStreamOptions, type SystemMessage, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type Usage as PiUsage, type UserMessage } from "@earendil-works/pi-ai";
+import type { RetryDecision } from "@earendil-works/pi-durable";
 import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
 import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, LimitName, PartSpend, ReaderSource, RequestPart, RequestPartKind, RuleAction, SentItem, TodoItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
 import { askedWaitOf, factsOn, failureOf, retried, retriesOf, retryWait, type CallFailure, type FailureFacts } from "../model/failure";
@@ -48,7 +56,7 @@ import { check, handedOnly, type Misfit } from "./check";
 import type { ChannelMarks, TextChannel } from "./channel";
 import type { Fired, Judged, Judgment, QuestionRules, RunEndRules, StreamFired, StreamRules } from "./rules";
 import type { Counting, ParentCall, RunTrace } from "./trace";
-import type { AgentLimits, AgentLoop, AgentOutcome, Bounded, CallAnswer, CallBefore, CallCounts, CallEnding, CallPass, LoopCalls, LoopHeldTool, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, GateHold, Joins, KeepRequest, LoopClock, LoopMaker, LoadedTools, LoopOptions, LoopTool, LoopToolCtx, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, SpentAside, ToolGate } from "./types";
+import type { AgentLimits, AgentWork, AgentOutcome, Bounded, CallAnswer, CallBefore, CallCounts, CallEnding, CallPass, LoopCalls, LoopHeldTool, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, GateHold, Joins, KeepRequest, LoopClock, WorkMaker, LoadedTools, LoopOptions, LoopTool, LoopToolCtx, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, SpentAside, ToolGate } from "./types";
 import { isCutOff, isEmptyAnswer } from "./types";
 
 /** The opening block a runner lays first in every request: its instructions and the tools it declares, as pi-ai lays them. Undefined where it has neither. */
@@ -253,7 +261,7 @@ export interface RunnerOptions {
    */
   atRunEnd?(): Promise<string | undefined>;
   /** The loop its work runs on: a seat's, over a conversation pi durable keeps or holds in memory (`src/durable/`). */
-  loop: LoopMaker;
+  loop: WorkMaker;
   /**
    * What its calls go on once one was refused under its provider's policy and its retries are spent
    * (`calls.refusalFallback`): another connection, its model, its effort; or why none could be had.
@@ -490,7 +498,7 @@ interface Stint {
 export class AgentRunner {
   readonly agent: AgentRef;
   readonly #o: RunnerOptions;
-  readonly #pi: AgentLoop;
+  readonly #pi: AgentWork;
   readonly #clock: LoopClock;
   /** Its own limits' count, for the stretch of work under way (or the next). */
   #budget: Budget;
@@ -523,7 +531,7 @@ export class AgentRunner {
   readonly #found = new Map<string, { tool: LoopTool; args: JsonObject; leftOut: readonly string[] }>();
   /** Its tools that carry a call of another tool (`LoopTool.carrier`). */
   readonly #carriers = new Set<string>();
-  /** The opening block every request carries first: its instructions, and its tools as the model is told them (none when it has neither), as the engine under its loop resolves them from its first request on (`AgentLoop.declared`). The run's point never touches it (R-119). */
+  /** The opening block every request carries first: its instructions, and its tools as the model is told them (none when it has neither), as the engine under its loop resolves them from its first request on (`AgentWork.declared`). The run's point never touches it (R-119). */
   #opening: SystemMessage | undefined;
   /** Its opening declares the tools as its loop's engine resolves them. */
   #declared = false;
@@ -599,6 +607,7 @@ export class AgentRunner {
         ...(options.thinkingLevel !== undefined ? { thinkingLevel: options.thinkingLevel } : {}),
       },
       prepareRequest: () => this.#prepare(),
+      failedAttempt: (earlier) => this.#failedAttempt(earlier),
       streamFn: (model, context, streamOptions) => this.#call(model, context, streamOptions),
       // The session goes with every request, so the provider's cache knows it (§13.3): a fork's, its caller's.
       sessionId: options.cacheSession ?? options.session,
@@ -725,13 +734,13 @@ export class AgentRunner {
       const asked = this.#asked;
       if (asked !== undefined) {
         this.#answer(asked, input.message);
-        first = () => this.#pi.continue();
+        first = () => this.#pi.run();
       } else {
         const message = this.#message([input.message], "brief");
         first = () => this.#open(stint, [message]);
       }
     } else if ("resume" in input) {
-      first = () => this.#pi.continue();
+      first = () => this.#pi.run();
     } else {
       if (this.#asked !== undefined) throw new Error(`Agent ${this.agent.id} is waiting for the answer to its question; continue it with a message.`);
       first = () => this.#open(stint, input.messages);
@@ -851,7 +860,7 @@ export class AgentRunner {
     const due = (await this.#o.runStart?.due({ agent: this.agent, call: this.#calls })) ?? [];
     if (stint.halt !== undefined) return;
     for (const fired of due) this.#emit(stint, { kind: "rule_fired", firing: { ...fired.firing, agent: this.agent, action: "remind" } });
-    await this.#pi.prompt([...messages, ...due.map((fired) => this.#message([fired.text], "rule"))]);
+    await this.#pi.run([...messages, ...due.map((fired) => this.#message([fired.text], "rule"))]);
   }
 
   /** A fresh count of its own limits, counted into the run's budget too. */
@@ -875,43 +884,101 @@ export class AgentRunner {
     if (stint !== undefined) this.#halt(stint, { status: "limit", hit });
   }
 
+  /**
+   * A stretch of work: its first call, and Pi's run that it starts, to its end. Every try of a call is
+   * inside that run (`#failedAttempt`): nothing here starts a second run after a failure or a cut.
+   */
   async #drive(stint: Stint, first: () => Promise<void>): Promise<void> {
-    let next: (() => Promise<void>) | undefined = first;
     let failure: string | undefined;
-    while (next !== undefined) {
-      try {
-        await this.#follow();
-        await next();
-      } catch (error) {
-        failure = error instanceof Error ? error.message : String(error);
-      }
-      failure ??= stint.failure;
-      next = undefined;
+    try {
+      await this.#follow();
+      await first();
+    } catch (error) {
+      failure = error instanceof Error ? error.message : String(error);
+    }
+    this.#finish(stint, failure ?? stint.failure);
+  }
+
+  /**
+   * After a failed try of its run (Pi's `onFailedAttempt`), what follows it, with the tries before it
+   * in this row as Pi's record of the run keeps them (`earlier`, oldest first): what the try produced
+   * leaves the work, and the next try is made after the wait Pi sleeps, under the line its input
+   * carries. A call a rule cut goes on at once under the rule's text and the line that says where the
+   * player's view ends (§5.4); a request too long for its model is the run's point's to make room for
+   * (`#resend`); any other failure, and one too long that is not sent again, is made again as the
+   * settings say, or carried to the connection for refusals, or ends the work under its kind
+   * (`#retry`). Nothing follows a stopped work, or one whose request hook failed.
+   */
+  async #failedAttempt(earlier: readonly AssistantMessage[]): Promise<RetryDecision> {
+    const stint = this.#stint;
+    if (stint === undefined || stint.halt !== undefined || stint.failure !== undefined) return { retry: false };
+    try {
       const cut = stint.cut;
-      if (cut === undefined) {
-        try {
-          if (failure === undefined && stint.halt === undefined) {
-            // What broke the call, judged once: a request too long for its model (refused, or cut to fit) is the run's point's to make room for; any other failure, and one too long that is not sent again, is made again as the settings say or ends the work under its kind.
-            const broke = this.#broke(stint);
-            next = broke === undefined ? undefined : ((broke.failure.kind === "too-long" ? await this.#resend(stint, broke.failure, broke.stop) : undefined) ?? (await this.#retry(stint, broke.failure, broke.retries, broke.stop)));
-          }
-        } catch (error) {
-          failure = error instanceof Error ? error.message : String(error);
-        }
+      if (cut !== undefined) {
+        // The call a rule stopped leaves no trace in the work, whatever the provider had sent before the match was read: its words, its calls.
+        stint.cut = undefined;
+        this.#pi.state.messages = this.#pi.state.messages.slice(0, stint.callFrom);
+        const shown = this.#o.channel?.tail() ?? "";
+        const goOn = this.#o.texts.continueAfterRule({ shown, ...this.#o.channel?.marks });
+        return await this.#again(stint, 0, this.#message(goOn === "" ? [cut.text] : [cut.text, goOn], "rule"));
+      }
+      const broke = this.#broke(stint);
+      if (broke === undefined) return { retry: false };
+      // The row's counts as Pi's record of the run's tries says them: a restart that took the run up in the middle of its row counts on from where it stood.
+      const row = this.#rowOf(earlier);
+      stint.retried = row.retried;
+      stint.resent = row.resent;
+      stint.before = row.before;
+      if (row.fellBack) this.#fellBack = true;
+      const resent = broke.failure.kind === "too-long" ? await this.#resend(stint, broke.failure, broke.stop) : undefined;
+      return resent ?? (await this.#retry(stint, broke.failure, broke.retries, broke.stop));
+    } catch (error) {
+      stint.failure = error instanceof Error ? error.message : String(error);
+      return { retry: false };
+    }
+  }
+
+  /**
+   * The counts of a row of tries, from the tries before the one that just failed, as Pi's record of the
+   * run keeps them (each failed answer with what the model layer knew of it, `FACTS`), each sorted as
+   * the decision after it sorted it: how many were sent again as too long (`resent`), how many times
+   * the call was made again on the connection it is on now (`retried`) and on the one before it
+   * (`before`), and whether a refusal carried it to the connection for refusals (`fellBack`). A call
+   * a rule cut and one a restart cut (each ended `aborted`) count in none of them.
+   */
+  #rowOf(earlier: readonly AssistantMessage[]): { retried: number; resent: number; before: number; fellBack: boolean } {
+    const terms = this.#o.terms.retry;
+    const point = this.#o.point;
+    let retriedCount = 0;
+    let resent = 0;
+    let before = 0;
+    let fellBack = false;
+    for (const answer of earlier) {
+      if (answer.stopReason !== "error") continue;
+      const failure = this.#failureOf(answer);
+      if (failure.kind === "too-long" && point !== undefined && resent < point.resend) {
+        resent += 1;
         continue;
       }
-      // The call a rule stopped leaves no trace in the transcript, whatever the provider had sent
-      // before pi's loop read the match: its words, its calls, and pi's answers to them.
-      stint.cut = undefined;
-      this.#pi.state.messages = this.#pi.state.messages.slice(0, stint.callFrom);
-      if (stint.halt !== undefined || failure !== undefined) continue;
-      // The agent goes on under the rule's text and the line that says where the player's view ends (§5.4).
-      const shown = this.#o.channel?.tail() ?? "";
-      const goOn = this.#o.texts.continueAfterRule({ shown, ...this.#o.channel?.marks });
-      const message = this.#message(goOn === "" ? [cut.text] : [cut.text, goOn], "rule");
-      next = () => this.#pi.prompt(message);
+      if (terms === undefined) continue;
+      const retries = retriesOf(terms, failure, factsOn(answer)?.retries);
+      if (retried(terms, failure, retriedCount, retries)) retriedCount += 1;
+      else if (failure.kind === "refused" && !fellBack && this.#o.fallback !== undefined) {
+        before += retriedCount + 1;
+        retriedCount = 0;
+        fellBack = true;
+      }
     }
-    this.#finish(stint, failure);
+    return { retried: retriedCount, resent, before, fellBack };
+  }
+
+  /** What broke a failed answer, as `#broke` sorts the one the last call ended with: by its words, what the model layer knew of it, and Pi's verdict on it. */
+  #failureOf(answer: AssistantMessage): CallFailure {
+    const facts = factsOn(answer) ?? {};
+    const model = this.#settings.model ?? this.#on.model;
+    const overflow = factsOn(answer) !== undefined ? facts.overflow === true : isContextOverflow(answer, model.contextWindow > 0 ? model.contextWindow : undefined);
+    const stop = answer.rawStopReason ?? facts.stop;
+    return failureOf(answer.errorMessage ?? "", { ...facts, ...(stop !== undefined ? { stop } : {}), ...(overflow ? { overflow: true } : {}) }, this.#o.terms.retry);
   }
 
   #finish(stint: Stint, failure: string | undefined): void {
@@ -1320,10 +1387,10 @@ export class AgentRunner {
    * policy is kept whole where the settings ask it, and once its own tries are spent goes on the
    * connection for refusals where one is named (`#fallBack`). Gives the work that sends it again.
    */
-  async #retry(stint: Stint, failure: CallFailure, connectionRetries: number | undefined, stop: string | undefined): Promise<(() => Promise<void>) | undefined> {
+  async #retry(stint: Stint, failure: CallFailure, connectionRetries: number | undefined, stop: string | undefined): Promise<RetryDecision> {
     const terms = this.#o.terms.retry;
     const last = stint.last;
-    if (terms === undefined || last === undefined) return undefined;
+    if (terms === undefined || last === undefined) return { retry: false };
     const words = last.errorMessage ?? "";
     const retries = retriesOf(terms, failure, connectionRetries);
     const wait = retried(terms, failure, stint.retried, retries) ? retryWait(terms, stint.retried, failure.asked) : undefined;
@@ -1351,27 +1418,33 @@ export class AgentRunner {
         stint.before += tries;
         stint.retried = 0;
         this.#pi.state.messages = this.#pi.state.messages.slice(0, stint.callFrom);
-        return this.#again();
+        return this.#again(stint, 0);
       }
       stint.broke = { failure: failure.kind, tries: stint.before + tries, ...(failure.category !== undefined ? { category: failure.category } : {}), ...(refused !== undefined ? { connection: refused.connection } : {}) };
-      return undefined;
+      return { retry: false };
     }
     stint.retried = tries;
     this.#pi.state.messages = this.#pi.state.messages.slice(0, stint.callFrom);
-    if (!(await this.#pause(stint, wait))) return undefined;
-    return this.#again();
+    return this.#again(stint, wait);
   }
 
-  /** The work that makes a broken call again: on from what of the reply was shown, under the line that says so; else as it was. */
-  #again(): () => Promise<void> {
-    const shown = this.#o.channel?.tail() ?? "";
-    const goOn = shown === "" ? "" : (this.#o.texts.continueAfterBreak?.({ shown, ...this.#o.channel?.marks }) ?? "");
-    if (goOn !== "") {
-      const message = this.#message([goOn], "reminder");
-      return () => this.#pi.prompt(message);
+  /**
+   * The decision that makes a broken call again after `delayMs`, which Pi sleeps: under `given` (a
+   * rule's line), else on from what of the reply was shown, under the line that says so, else as it
+   * was. The line joins the work, and is the next try's input in Pi's record; the conversation follows
+   * the model its next call goes on first (`#follow`).
+   */
+  async #again(stint: Stint, delayMs: number, given?: UserMessage): Promise<RetryDecision> {
+    let message = given;
+    if (message === undefined) {
+      const shown = this.#o.channel?.tail() ?? "";
+      const goOn = shown === "" ? "" : (this.#o.texts.continueAfterBreak?.({ shown, ...this.#o.channel?.marks }) ?? "");
+      if (goOn !== "") message = this.#message([goOn], "reminder");
     }
-    // A first call has nothing of the agent's own to go on from.
-    return this.#pi.state.messages.length === 0 ? () => this.#pi.prompt([]) : () => this.#pi.continue();
+    if (message !== undefined) this.#pi.state.messages = [...this.#pi.state.messages, message];
+    await this.#follow();
+    if (stint.halt !== undefined) return { retry: false };
+    return { retry: true, delayMs, ...(message !== undefined ? { input: typeof message.content === "string" ? [{ type: "text" as const, text: message.content }] : message.content } : {}) };
   }
 
   /** What its loop's conversation was last configured to (`#configure`). */
@@ -1469,7 +1542,7 @@ export class AgentRunner {
    * room included; then room is made. Where none was asked, room is made first and the run is told
    * once it is. Gives the work that sends it again.
    */
-  async #resend(stint: Stint, failure: CallFailure, stop: string | undefined): Promise<(() => Promise<void>) | undefined> {
+  async #resend(stint: Stint, failure: CallFailure, stop: string | undefined): Promise<RetryDecision | undefined> {
     const point = this.#o.point;
     const last = stint.last;
     if (point === undefined || last === undefined || stint.resent >= point.resend) return undefined;
@@ -1485,8 +1558,8 @@ export class AgentRunner {
     }
     if (!(await this.#atPoint(stint, point, last.errorMessage ?? ""))) return undefined;
     if (wait === undefined) tell();
-    // A first call has nothing of the agent's own to go on from.
-    return this.#pi.state.messages.length === 0 ? () => this.#pi.prompt([]) : () => this.#pi.continue();
+    await this.#follow();
+    return stint.halt !== undefined ? { retry: false } : { retry: true, delayMs: 0 };
   }
 
   /**
@@ -1594,7 +1667,7 @@ export class AgentRunner {
           else if (event.kind === "warm_judged" && event.made) this.#o.trace.event({ ...this.agent, id: `${this.agent.id}-warm`, parent: this.agent.id }, stint.parent, event);
           else this.#emit(stint, event);
         },
-        // The run makes a failed call again itself, each try a call of its own (`#retry`).
+        // Each try of the call is an attempt of Pi Durable's run, which this runner decides (`#failedAttempt`): the layer makes it once. pi-ai's own tries inside a request stay at none, or a try would be made that no one counts, traces or sees, and the count spent twice.
         ...(this.#o.terms.retry !== undefined ? { retries: 0 } : {}),
         // A warm read of this request is made while this stretch of the agent's work is still under way, or after it where the run says (the writer between its stretches); it is this agent's own, whoever else sends under its session.
         // An agent that holds no tool, and whose conversation is not read again, makes one call.
@@ -1772,7 +1845,7 @@ export class AgentRunner {
         const overflow = !stint.unmade && (told !== undefined ? told.overflow === true : isContextOverflow(message, model.contextWindow > 0 ? model.contextWindow : undefined));
         // Cut to fit: an answer to a request its provider did not read whole, like a refusal with no words, which the connection's stream ended as the failed call it is.
         const cutToFit = told?.cutToFit === true;
-        // An answer cut to fit is no part of the work, whether its request is sent again or not: it leaves the live work at once, before anything else is decided. A seat's loop takes this verdict for its own (`DurableLoop`).
+        // An answer cut to fit is no part of the work, whether its request is sent again or not: it leaves the live work at once, before anything else is decided. A seat's loop takes this verdict for its own (`SeatWork`).
         if (cutToFit) this.#pi.state.messages = this.#pi.state.messages.filter((one) => one !== message);
         // A provider's count of the request: the next estimate starts from it, and its connection's ratio hears it. An answer with none leaves the last count standing, and so does one cut to fit: its count is of a request the provider cut.
         if (!cutToFit && !stint.estimated && message.usage.input + message.usage.output + message.usage.cacheRead + message.usage.cacheWrite > 0) {
@@ -1981,7 +2054,8 @@ export class AgentRunner {
     stint.cut = fired;
     const dropped = this.#o.channel !== undefined ? this.#o.channel.cut() : stint.callText;
     this.#emit(stint, { kind: "rule_fired", firing: { ...fired.firing, agent: this.agent, action: "cut", ...(dropped !== "" ? { dropped } : {}) } });
-    this.#pi.abort();
+    // The call alone ends: the run goes on under the rule's line (`#failedAttempt`).
+    this.#pi.cut();
     return true;
   }
 
@@ -2146,7 +2220,7 @@ export class AgentRunner {
 
   /**
    * Counts an answer's calls in its order (`#countsOf`). Where the loop counts the same call in a row
-   * (`limits.repeats`), the row is kept (`AgentLoop.repeats`) before any call of the answer is decided:
+   * (`limits.repeats`), the row is kept (`AgentWork.repeats`) before any call of the answer is decided:
    * an answer a dead process counted is found counted, each call as it was; the row a run taken up
    * goes on from is the one the dead process kept; and the writes it kept break a row as the run's
    * writes do in one process.
@@ -2651,7 +2725,7 @@ export class AgentRunner {
   /**
    * Runs the tool a carrier's call names (`tool_use`, §6.8) as itself, from inside that call: its
    * arguments checked against its own schema, then a call nested under the carrier's, which its
-   * loop's engine runs by its own steps for a call (`AgentLoop.found`), asking the runner's steps
+   * loop's engine runs by its own steps for a call (`AgentWork.found`), asking the runner's steps
    * before and after it under its own name and the carrier's call id. It gives what the model reads
    * of the call. Outside a carrier's call of the work in flight it runs nothing.
    */

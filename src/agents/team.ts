@@ -41,7 +41,7 @@ import { assistantMessage, promptMessages, systemMessage, userMessage } from "..
 import { type NamedText, partsOf, sentOf } from "../harness/parts";
 import { placed } from "../harness/requests";
 import type { AgentSettings } from "../harness/settings";
-import { type AgentOutcome, AgentRunner, type Budget, firstRequestTokens, madeAs, type CallTerms, type DescribeMessage, type KeepRequest, type LoopMaker, type LoopToolResult, type ParentCall, type QuestionRules, type RunnerOptions, type RunnerTexts, type RunTrace, type ToolGate, type Work, type WorkInput, type WorkOptions } from "../loop";
+import { type AgentOutcome, AgentRunner, type Budget, firstRequestTokens, madeAs, type CallTerms, type DescribeMessage, type KeepRequest, type WorkMaker, type LoopToolResult, type ParentCall, type QuestionRules, type RunnerOptions, type RunnerTexts, type RunTrace, type ToolGate, type Work, type WorkInput, type WorkOptions } from "../loop";
 import { PlaceLine } from "../loop/line";
 import { type CompactFacts, Compactor, saveBeforeCompaction } from "../sessions/compact";
 import { charsFor, promptTokens, tokensOf } from "../model/tokens";
@@ -80,18 +80,18 @@ const QUESTION_MARK = "question";
 /** Where the agents a call starts run, on a seat (`TeamDeps.loops`). `child`, `fork` and `kept` answer none outside a seat's tool call. */
 export interface TeamLoops {
   /** A sub-agent's or an instance's loop, on a conversation of its own that the call owns. */
-  child(): Promise<LoopMaker | undefined>;
+  child(): Promise<WorkMaker | undefined>;
   /** A fork's loop, on a fork of its caller's conversation at the answer that made `callId`: it starts holding its caller's work up to that answer. */
-  fork(callId: string): Promise<LoopMaker | undefined>;
+  fork(callId: string): Promise<WorkMaker | undefined>;
   /** A kept agent's loop (`keep: true`), on a conversation of its own that a background task the call makes owns, which ends with the turn or job that kept it (`KeptLoop.end`). None: it runs as any sub-agent does. */
   kept?(): Promise<KeptLoop | undefined>;
   /** The loop of a run of `agent` apart from any call (an agent started outside one, a writer, a judge, a compaction's save or summary, a tag check): a conversation of its own, owned by nobody, on the run's seat. */
-  own(agent: AgentRef): Promise<LoopMaker>;
+  own(agent: AgentRef): Promise<WorkMaker>;
 }
 
 /** A kept agent's loop on a seat, and the end of the task that holds it, once its turn's or job's work is over. */
 export interface KeptLoop {
-  loop: LoopMaker;
+  loop: WorkMaker;
   end(): Promise<void>;
 }
 
@@ -352,7 +352,7 @@ interface Origin {
   /** The agent the user talks with (`Team.talker`): no brief, so no frame; what its definition gives it is its fixed context, and the user's messages its work. */
   talk?: true;
   /** The loop its work runs on, where it is given one (a job's first agent on its seat, a talk's on its thread's); else a seat's child, or none. */
-  loop?: LoopMaker;
+  loop?: WorkMaker;
   /** Where a run that goes on with an earlier one at the owner's press puts it (`JobResumeOptions`): another connection, model or effort than its definition gives. */
   on?: { connection?: string; model?: string; effort?: Effort };
   /** Told the opening block it is made with, once made: a talk's agent's, which its thread compares with the one of its next message. */
@@ -1021,7 +1021,7 @@ export class Team implements TeamWork {
    * is carried on or resumed; `loop`, the loop it runs on where it has one (its job's on a seat).
    * Gives it ready to start, or the answer that says why none can be made.
    */
-  async first(call: DelegateCall, by: AgentRef | undefined, parent: ParentCall | undefined, session: string, loop?: LoopMaker, on?: Origin["on"]): Promise<FirstAgent | LoopToolResult> {
+  async first(call: DelegateCall, by: AgentRef | undefined, parent: ParentCall | undefined, session: string, loop?: WorkMaker, on?: Origin["on"]): Promise<FirstAgent | LoopToolResult> {
     const hands = by === undefined ? undefined : await this.#hands(by);
     const made = await this.#make(call, { ...(by !== undefined ? { agent: by.id } : {}), ...(parent !== undefined ? { parent } : {}), session, operation: "job", purpose: call.for ?? call.agent, ...(hands !== undefined ? { hands } : {}), ...(loop !== undefined ? { loop } : {}), ...(on !== undefined ? { on } : {}) }, await this.#load());
     if (!("runner" in made)) return made;
@@ -1049,7 +1049,7 @@ export class Team implements TeamWork {
    * made from at the thread's last message and that changed, its work is told so after the user's
    * message, as a lead's briefing tells it (`guidance_changed`).
    */
-  async talker(agent: string, session: string, loop: LoopMaker, opened?: TalkOpened): Promise<FirstAgent | LoopToolResult> {
+  async talker(agent: string, session: string, loop: WorkMaker, opened?: TalkOpened): Promise<FirstAgent | LoopToolResult> {
     const seen: { block?: OpeningBlock } = {};
     const opening = (block: OpeningBlock): void => {
       seen.block = block;

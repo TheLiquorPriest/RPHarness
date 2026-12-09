@@ -15,10 +15,10 @@ import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { createModels, createProvider } from "@earendil-works/pi-ai/models";
 import { AgentDoc, type AgentState, type ConversationId, type Cursor, LiveDoc, UsageDoc, type UsageState } from "@earendil-works/pi-durable";
 import type { ConnectionInput } from "../../src/contract";
-import type { DurableLoop } from "../../src/durable/loop";
+import type { SeatWork } from "../../src/durable/work";
 import { Seat, seatModels } from "../../src/durable/seat";
 import { INPUT } from "../../src/durable/view";
-import type { AgentLoop, LoopMaker } from "../../src/loop/types";
+import type { AgentWork, WorkMaker } from "../../src/loop/types";
 import type { ConnectionRatios } from "../../src/model/ratio";
 import { promptChars } from "../../src/model/tokens";
 import { rigAgent, type Rigged, scriptedModel, terms, user } from "../loop/support";
@@ -201,7 +201,7 @@ test("a seat's models find a model in the user's list first, else as a loop of t
   const held: Model<Api> = { ...listed, input: [...listed.input], id: "harbour-old", name: "Fixture: the removed connection's model.", provider: "connection:c-2" };
   const copy: Model<Api> = { ...listed, input: [...listed.input], name: "Fixture: the loop's copy." };
   // Neither has a count of its own yet: a model is given as it is found.
-  const loops = [{ configuredModel: held, estimate: () => undefined }, { configuredModel: copy, estimate: () => undefined }] as unknown as DurableLoop[];
+  const loops = [{ configuredModel: held, estimate: () => undefined }, { configuredModel: copy, estimate: () => undefined }] as unknown as SeatWork[];
   const handed: string[] = [];
   const stream = (model: Model<Api>): AssistantMessageEventStream => {
     handed.push(`${model.provider}/${model.id}`);
@@ -325,12 +325,12 @@ test("the model pi durable is given for a conversation carries its agent's count
   const seat = await memorySeat();
   const heard = new Heard();
   const inner = await seat.loop();
-  let made: AgentLoop | undefined;
-  const loop: LoopMaker = (options, tools, unfinished) => (made = inner(options, tools, unfinished));
+  let made: AgentWork | undefined;
+  const loop: WorkMaker = (options, tools, unfinished) => (made = inner(options, tools, unfinished));
   // Its provider reports a token for every two characters sent.
   const scripted = scriptedModel([(req) => ({ pieces: [{ text: "Lit." }], usage: { input: Math.ceil(promptChars(req.messages).chars / 2), output: 5 } })], { id: "model-a" });
   const { runner } = await rigAgent({ id: "keeper-1", definition: "keeper" }, [], { loop, model: scripted.model, streamFn: scripted.streamFn, terms: { ...terms, ratios: heard } });
-  const models = seatModels(undefined, () => [made as DurableLoop], () => createAssistantMessageEventStream());
+  const models = seatModels(undefined, () => [made as SeatWork], () => createAssistantMessageEventStream());
   const asked = (): unknown => models.getModel(scripted.model.provider, scripted.model.id)?.estimate;
   const at = (ratio: number): unknown => ({ charsPerToken: ratio, imageTokens: terms.pictureTokens });
   expect(asked()).toEqual(at(terms.charsPerToken));

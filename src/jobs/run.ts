@@ -28,7 +28,7 @@ import { type HeldFile, MIB, type SessionBook, sessionScope } from "../sessions/
 import { keptWork } from "../sessions/work";
 import { answerUnanswered, cutAt, holdsCutOff, writesIn } from "../harness/resume";
 import { userMessage } from "../harness/prompt";
-import { type AgentOutcome, type AgentRecord, type AgentRunner, Budget, emptyUsage, leftFact, type LoopMaker, type LoopTool, type LoopToolResult, type ParentCall, type RunnerTexts, RunTrace, type Work } from "../loop";
+import { type AgentOutcome, type AgentRecord, type AgentRunner, Budget, emptyUsage, leftFact, type WorkMaker, type LoopTool, type LoopToolResult, type ParentCall, type RunnerTexts, RunTrace, type Work } from "../loop";
 import type { ModelSource } from "../model/source";
 import type { Ratios } from "../model/ratio";
 import { answer, fileFind, fileRead, fileWrite, type OwnTool, Registry, replyEdit, replyRelease, type ReplyWork, todo, type ToolText, toolTextOf, type Words, writeReply } from "../tools";
@@ -144,7 +144,7 @@ export interface JobAsk {
    * is no job: no job's hooks run for it, and its agents' writes are no job's.
    */
   /** `untold`: what the open of the chat's database could not carry of its earlier databases, which this run of the talk tells on its trace (`HeldSeat.untold`). */
-  talk?: { loop: LoopMaker; loops: TeamLoops; memory?: RuleMemory; opened?: TalkOpened; untold?: Uncarried[]; carried?: CarryProgress[] };
+  talk?: { loop: WorkMaker; loops: TeamLoops; memory?: RuleMemory; opened?: TalkOpened; untold?: Uncarried[]; carried?: CarryProgress[] };
   /**
    * A job a restart cut off, found live in its root session's database (build 2): its agent's work
    * goes on there as it stood, the call the restart cut off answered as cut off, and its run counts

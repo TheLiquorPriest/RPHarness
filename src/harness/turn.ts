@@ -28,7 +28,7 @@ import { CACHE, type CacheDeps, cacheFiles, GUIDES_KEY, hostCached, keepCached, 
 import { createFacts, loadGuidance, type PartFields } from "../files";
 import type { AgentDefinition, Facts, Fields, Guidance, LinesPart, OwnFactValues, PromptPart, RuleRun, TemplatePart } from "../files/api";
 import { factFields, factsNamed } from "../files/facts";
-import { type AgentOutcome, type AgentRecord, AgentRunner, Budget, firstRequestTokens, type Judged, type KeepRequest, leftFact, type LoopMaker, type LoopTool, type LoopToolResult, type ParentCall, type RunnerOptions, type RunnerTexts, RunTrace, type TextChannel, type Work, type WorkInput } from "../loop";
+import { type AgentOutcome, type AgentRecord, AgentRunner, Budget, firstRequestTokens, type Judged, type KeepRequest, leftFact, type WorkMaker, type LoopTool, type LoopToolResult, type ParentCall, type RunnerOptions, type RunnerTexts, RunTrace, type TextChannel, type Work, type WorkInput } from "../loop";
 import type { StreamRules } from "../loop/rules";
 import type { Window } from "../loop/window";
 import { charsTokens, promptTokens, tokensOf } from "../model/tokens";
@@ -1584,7 +1584,7 @@ export class Turn {
     const { seat } = this.#held();
     const conversation = await seat.conversation(scope.session, this.#waits(seat));
     this.#conversation = conversation;
-    let loop: LoopMaker;
+    let loop: WorkMaker;
     let first: AgentMessage[] = [];
     if (resuming === undefined || req.resume === undefined) {
       // A run of the session's last turn that a restart left parked is let go first, its work kept: this turn does not go on with it.
@@ -1782,7 +1782,7 @@ export class Turn {
    * lead goes on from the break under `continue-after-break`, its channel going on from that text.
    * Told to the trace (`resumed`) and the chat (`resuming`). Gives the lead's loop and its first messages.
    */
-  async #goingOn(run: HaltedRun, options: ResumeOptions, d: { seat: Seat; conversation: ConversationId; log: SessionLog; model: AgentModel["model"]; notices: LinesPart | undefined; connection: string; channel: TextChannel }): Promise<{ loop: LoopMaker; messages: AgentMessage[] }> {
+  async #goingOn(run: HaltedRun, options: ResumeOptions, d: { seat: Seat; conversation: ConversationId; log: SessionLog; model: AgentModel["model"]; notices: LinesPart | undefined; connection: string; channel: TextChannel }): Promise<{ loop: WorkMaker; messages: AgentMessage[] }> {
     const unfinished = (tool: string): string | undefined => this.#texts.unfinished?.({ tool });
     const { seat, conversation } = d;
     // Its work comes back whole only from a seat that keeps it.
@@ -1854,7 +1854,7 @@ export class Turn {
   }
 
   /** The loop of a run of the turn's apart from any call (the writer, a judge, a compaction's save or summary): a conversation of its own on the turn's seat. */
-  #own(agent: AgentRef): Promise<LoopMaker> {
+  #own(agent: AgentRef): Promise<WorkMaker> {
     return this.#held().seat.teamLoops(this.scope.session).own(agent);
   }
 

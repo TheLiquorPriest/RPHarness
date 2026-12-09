@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Message } from "@earendil-works/pi-ai";
 import type { ConversationRecord } from "@earendil-works/pi-durable";
-import type { LoopMaker } from "../../src/loop";
+import type { WorkMaker } from "../../src/loop";
 import type { RequestPoint } from "../../src/loop/types";
 import { LiveDoc } from "@earendil-works/pi-durable";
 import { Seat } from "../../src/durable/seat";
@@ -27,7 +27,7 @@ function open(file: string): Promise<Seat> {
 }
 
 /** The agent of the run that is killed: a tool that counts its runs (and, where `hang`, never finishes; where `safe`, is declared safe to run again), its brief, and the answers it is given. */
-async function killedAgent(seatLoop: LoopMaker, answers: Parameters<typeof rigAgent>[1], runs: { count: number }, hang?: () => void, safe = process.env.SEAT_CHILD_SAFE === "1") {
+async function killedAgent(seatLoop: WorkMaker, answers: Parameters<typeof rigAgent>[1], runs: { count: number }, hang?: () => void, safe = process.env.SEAT_CHILD_SAFE === "1") {
   const tools = [tool("note_read", async () => {
     runs.count += 1;
     if (hang !== undefined) {

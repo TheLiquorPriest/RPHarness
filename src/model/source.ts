@@ -117,7 +117,7 @@ export interface CacheShape {
 /** What the runner hands an agent's stream function besides pi-ai's options: where the layer tells the agent's run of each such event (absent: nobody is told), how many times the layer makes a call that failed before any of its answer came again, and what the run knows that the cache's marks and warm read go by. */
 export interface LayerOptions {
   heard?(event: LayerEvent): void;
-  /** Absent: its connection's own count, else `calls.retries`. A run that makes its failed calls again itself, each a call of its own, says 0. */
+  /** Absent: its connection's own count, else `calls.retries`. An agent's run, whose tries are Pi Durable's attempts, says 0. */
   retries?: number;
   cache?: CacheShape;
   /** The characters to a token the run counts this agent's connection at (its reports' ratio, `model/ratio.ts`), read as the call is shaped, after the layer said which connection carries it (`connection_stand_in`): what the call's throttle estimate and reply room are made at. Absent: its connection's own reports', else `tokens.charsPerToken`. */

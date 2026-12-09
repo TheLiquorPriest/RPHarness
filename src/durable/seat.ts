@@ -51,7 +51,7 @@ import type { Api, AssistantMessage, AssistantMessageEventStream, Context as PiC
 import { MemoryStorage, recordUsage, type Cursor, type Storage, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import { createAssistantMessageEventStream, toToolDeclaration } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
-import { AgentDoc, createRegistry, defineDoc, defineDocFamily, defineExtension, defineSignal, defineTask, defineTool, GenerationTask, Harness, hook, hookTask, LiveDoc, ProviderDoc, ToolTask, wrapTool, type AfterToolsDecision, type AgentChange, type HookApi, type AnyTask, type Conversation, type ConversationId, type EntryRecord, type Extension, type JsonObject, type Registry, type Report, type ToolExecutionApi, type ToolExecutionResult, type ToolPark, type ToolRegistration, type ToolTaskInput } from "@earendil-works/pi-durable";
+import { AgentDoc, createRegistry, defineDoc, defineDocFamily, defineExtension, defineSignal, defineTask, defineTool, GenerationTask, Harness, hook, hookTask, LiveDoc, ProviderDoc, ToolTask, wrapTool, type AfterToolsDecision, type AgentChange, type HookApi, type AnyTask, type Conversation, type ConversationId, type EntryRecord, type Extension, type JsonObject, type Registry, type Report, type ToolExecutionApi, type ToolExecutionResult, type ToolPark, type SetTimer, type ToolRegistration, type ToolTaskInput } from "@earendil-works/pi-durable";
 import { CURRENT_SQLITE_SCHEMA_VERSION, SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { obj } from "@earendil-works/pi-schema";
 import type { AgentRef, RunScope, WaitOn } from "../contract";
@@ -70,7 +70,7 @@ import { keepBeforeMigration, schemaVersion } from "./schema";
 import { JOBS } from "./jobs";
 import { endKept, keptLoop } from "./kept";
 import { CUT_RESULTS, endsInCut, entriesOf, INPUT, type Item, messageOf, natural, PASSED, placedOf, QUEUED, rebuilt, START, unplaced, VIEW } from "./view";
-import type { Joins, KeptAt, KeptDocs } from "../loop/types";
+import type { Joins, KeptAt, KeptDocs, LoopClock } from "../loop/types";
 
 /** Pi's telemetry a seat opens Pi with: the host's context, or one the harness keeps for the seat (a recorder of a file beside its database, or one in memory), with its reader and, for one it keeps, its close after Pi's. */
 export interface SeatTelemetry {
@@ -95,6 +95,12 @@ interface SeatRunOptions {
   progressMs: number;
   /** How long such pieces may wait in memory before they are stored (`durable.persistWithinMs`): what a crash may lose of an answer. */
   persistWithinMs: number;
+  /**
+   * The host's clock, which Pi is opened with (`now`, `setTimer`): the clock its sleeping tasks keep
+   * their deadlines on (a retry's wait among them) and the one that wakes them, so a test's clock
+   * drives every wait. Absent: Pi's own, `Date.now` and `setTimeout`.
+   */
+  clock?: LoopClock;
   /**
    * Told of each run the open ended because nothing can take it up: its conversation and the kind of
    * the task that owns it (none for one nobody owns). Every other run the open finds under way is left
@@ -537,6 +543,8 @@ export class Seat {
         },
         ...(readOnly ? { readOnly: true } : {}),
         ...(telemetry !== undefined ? { telemetry: telemetry.context } : {}),
+        // The host's clock is Pi's: its sleeping tasks keep their deadlines on it and are woken by its timers, so a wait before a try runs on the clock every other wait of the harness runs on. No `onWake`: a host of the harness is a process, which Pi's own timer on that clock wakes.
+        ...(options.clock !== undefined ? { now: () => options.clock?.now() ?? Date.now(), setTimer: timerOn(options.clock) } : {}),
       },
       own.context,
     ).catch(async (error: unknown) => {
@@ -1920,6 +1928,23 @@ export function seatModels(user: (() => Models) | undefined, loops: () => Iterab
       return typeof value === "function" ? value.bind(models) : value;
     },
   });
+}
+
+/**
+ * Pi's `setTimer` on the host's clock: a timer that paces or wakes work (a sleeping task's wake, a
+ * deferred commit's store) is armed on that clock; one that only frees memory is a timer of the
+ * process, unreferenced so that it never keeps the process alive, as Pi's own `nativeTimer` arms it.
+ */
+function timerOn(clock: LoopClock): SetTimer {
+  return (callback, delayMs, { background }) => {
+    if (background) {
+      const timer = setTimeout(callback, delayMs);
+      timer.unref?.();
+      return () => clearTimeout(timer);
+    }
+    const handle = clock.setTimeout(callback, delayMs);
+    return () => clock.clearTimeout(handle);
+  };
 }
 
 /**

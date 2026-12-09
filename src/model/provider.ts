@@ -16,7 +16,7 @@
 import type { Api, AssistantMessageEventStream, AuthResult, Model, Provider, RefreshModelsContext, SimpleStreamOptions, TranscriptContext } from "@earendil-works/pi-ai";
 import { ModelsError, createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import type { ModelLimitsEntry } from "../contract";
-import type { Connection, Signing } from "./book";
+import type { BareConnection, Connection, Signing } from "./book";
 import type { CallDeps, ConnectionCall, Given } from "./call";
 import { providerIdOf } from "./book";
 import { CONNECTION_CALL, NO_KEY, askOf, emptyAnswer, endWith, makeCall, modelOn, shapeOf, termsOf } from "./call";
@@ -98,8 +98,20 @@ async function callOf(deps: CallDeps, connection: Connection, model: Model<Api>,
 }
 
 /** A connection of a kind pi-ai offers, as one of pi-ai's providers (see the head of this file). */
-export function connectionProvider(deps: CallDeps, connection: Connection, kind: ProviderKind, list: ListModels): ConnectionProvider {
+export function connectionProvider(deps: CallDeps, connection: BareConnection, kind: ProviderKind, list: ListModels): ConnectionProvider {
   const id = providerIdOf(connection.id);
+  /**
+   * The addresses this connection's own auth gave (a sign-in's, `AuthResult.auth.baseUrl`), which
+   * pi-ai sets on the model it hands the stream and nowhere else: a model's address is taken only
+   * where it is one of them, so that whoever holds the user's models can't send the connection's key
+   * anywhere else.
+   */
+  const given = new Set<string>();
+  const resolve = async (signal: AbortSignal | undefined): Promise<AuthResult> => {
+    const result = await authOf(deps, connection, kind, signal);
+    if (result.auth.baseUrl !== undefined) given.add(result.auth.baseUrl);
+    return result;
+  };
   let listed: readonly Listed[] = [];
   let models: Model<Api>[] | undefined;
   const modelsOf = (): Model<Api>[] => {
@@ -114,12 +126,12 @@ export function connectionProvider(deps: CallDeps, connection: Connection, kind:
   const streamSimple = (model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions): AssistantMessageEventStream => {
     const out = createAssistantMessageEventStream();
     void (async () => {
-      const given = givenOf(options);
+      const signed = givenOf(options);
       try {
         const call = await callOf(deps, connection, model, options);
-        // An address its sign-in gives stands over the connection's, as pi-ai sends it.
-        const shape = model.baseUrl !== call.shape.model.baseUrl ? { ...call.shape, model: { ...call.shape.model, baseUrl: model.baseUrl } } : call.shape;
-        await makeCall(deps, shape, context, call.ask, call.terms, options?.signal, out, given);
+        // An address its own auth gave (a sign-in's) stands over the connection's, as pi-ai sends it; any other a model names is left aside, and the call goes to the connection's own.
+        const shape = model.baseUrl !== call.shape.model.baseUrl && given.has(model.baseUrl) ? { ...call.shape, model: { ...call.shape.model, baseUrl: model.baseUrl } } : call.shape;
+        await makeCall(deps, shape, context, call.ask, call.terms, options?.signal, out, signed);
       } catch (error) {
         endWith(out, emptyAnswer(model, options?.signal?.aborted === true ? "aborted" : "error", errorWords(error), deps.now()));
       }
@@ -129,7 +141,7 @@ export function connectionProvider(deps: CallDeps, connection: Connection, kind:
   return {
     id,
     name: connection.name,
-    auth: { apiKey: { name: connection.name, resolve: ({ signal }) => authOf(deps, connection, kind, signal) } },
+    auth: { apiKey: { name: connection.name, resolve: ({ signal }) => resolve(signal) } },
     getModels: modelsOf,
     ...(kind.needsBaseUrl
       ? {

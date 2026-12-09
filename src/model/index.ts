@@ -117,7 +117,7 @@ export interface ModelLayer extends ModelSource {
   turnStarting(user: string): Promise<readonly string[]>;
   /** The value of a secret his tools and servers send (C4), for their calls alone: never a page's, a trace's or a model's. */
   toolSecret(user: string, name: string): Promise<string | undefined>;
-  /** The user's pi-ai models: pi-ai's providers, one for each of his connections among them (provider.ts), each holding no secret of his. */
+  /** The user's pi-ai models: pi-ai's providers, one for each of his connections among them (provider.ts), each holding no secret of his. The harness's own, for its seats: never handed to a host. */
   models(user: string): Models;
   /** Ends open sign-ins and waits for the documents to be written. */
   close(): Promise<void>;

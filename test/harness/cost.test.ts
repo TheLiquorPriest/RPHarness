@@ -117,6 +117,49 @@ test("a priced call its provider gave no count for, broken off in its answer, co
   expect(used?.cost?.total).toBeCloseTo((used?.cost?.input ?? 0) + (used?.cost?.output ?? 0), 12);
 });
 
+test("a later run of a turn carries its own part of what its calls cost, not its earlier runs'", async () => {
+  const { s, usage } = await played(
+    { name: "Anthropic", provider: "anthropic", auth: "key", model: "claude-sonnet-4-6" },
+    (n) => anthropicStream(anthropicTurn(n === 1 ? { tool: CALL, usage: { input: 1_000, output: 200 } } : { text: "<reply>The sea is grey.</reply>", usage: { input: 2_000, output: 100 } })),
+    "limit",
+    "limits:\n  turn:\n    calls: 1\n",
+  );
+  const later = (await s.turn(request("t1", { lead: "lead", resume: { more: { calls: 1 } } }))).outcome;
+  expect(later.status).toBe("released");
+  const [first, second] = (s.trace.of("call_ended") as Ended[]).map((record) => record.event.usage);
+  expect(costOf(usage)).toEqual(costOf(first));
+  expect(later.usage?.calls).toBe(1);
+  expect(later.usage?.cost?.total).toBeCloseTo(second?.cost?.total ?? 0, 12);
+  expect(later.usage?.cost?.unpriced).toBeUndefined();
+});
+
+test("a provider's bill for a call whose tokens were estimated stands over the reckoning of them", async () => {
+  // OpenRouter bills the call and counts none of its tokens, then the connection breaks.
+  const begun = new TextEncoder().encode(
+    `data: ${JSON.stringify(chunk({ role: "assistant", content: "<reply>The sea is grey and the boat has not come, and the harbour wall is wet" }))}\n\n` +
+      `data: ${JSON.stringify({ ...chunk({}), choices: [], usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cost: 0.0042, is_byok: false } })}\n\n`,
+  );
+  const broken = (): ReadableStream<Uint8Array> => {
+    let given = false;
+    return new ReadableStream({
+      async pull(controller) {
+        if (!given) {
+          given = true;
+          controller.enqueue(begun);
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        controller.error(new Error("socket hang up"));
+      },
+    });
+  };
+  const { s } = await played({ name: "OpenRouter", provider: "openrouter", auth: "key", model: "~deepseek/deepseek-flash-latest" }, broken, "failed", "calls:\n  retries: 0\n");
+  const used = (s.trace.of("call_ended") as Ended[])[0]?.event.usage;
+  // Its tokens were estimated; its cost is the bill.
+  expect([used?.input ?? 0, used?.output ?? 0].every((tokens) => tokens > 0)).toBe(true);
+  expect(used?.cost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.0042, totalFromProvider: true });
+});
+
 test("a model a catalogue lists at 0 throughout is unpriced: its call carries no cost, unless its provider billed it, whose bill is its cost", async () => {
   const answer = (cost?: number) => (): string =>
     chatStream([chunk({ role: "assistant", content: "<reply>The sea is grey.</reply>" }), { ...chunk({}, "stop"), usage: { prompt_tokens: 1_000, completion_tokens: 20, total_tokens: 1_020, ...(cost !== undefined ? { cost, is_byok: false } : {}) } }]);

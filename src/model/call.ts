@@ -603,7 +603,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
   try {
     if (signal?.aborted === true) return endWith(out, emptyAnswer(model, "aborted", stopWords(signal), deps.now()));
     // Its run is told the call is priced, where anybody knows the model's price: the cost pi-ai reckons of it is then a cost, not a nothing.
-    if (limits.cost !== null) ask.heard?.({ kind: "priced" });
+    if (limits.cost !== null) ask.heard?.({ kind: "priced", price: model.cost });
     // A call its connection could not sign is not made: its provider's auth said why (unmade.ts).
     if (signed.unmade !== undefined) throw new UnmadeCall(signed.unmade);
     const { apiKey, headers } = signed;

@@ -81,3 +81,38 @@ describe("the limits reached", () => {
     expect(hits.find((hit) => hit.limit !== "calls")).toEqual({ limit: "tokens", per: "day", max: 10_000, value: 10_700 });
   });
 });
+
+describe("what calls cost, summed", () => {
+  const priced = (total: number): Usage => spent({ calls: 1, input: 100, output: 10, cost: { input: total / 2, output: total / 2, cacheRead: 0, cacheWrite: 0, total } });
+  const unpriced = (): Usage => spent({ calls: 1, input: 100, output: 10 });
+
+  test("calls of several agents under way at once, priced and unpriced, sum alike in every order they end in: a call still under way is never counted as one no price was known for", () => {
+    const spends: Record<string, Usage> = { P1: priced(0.25), U: unpriced(), P2: priced(0.125) };
+    const orders = [
+      ["P1", "U", "P2"],
+      ["P1", "P2", "U"],
+      ["U", "P1", "P2"],
+      ["U", "P2", "P1"],
+      ["P2", "P1", "U"],
+      ["P2", "U", "P1"],
+    ];
+    for (const order of orders) {
+      const turn = new Budget("turn", {});
+      const agents: Record<string, Budget> = { P1: new Budget("agent", {}, turn), U: new Budget("agent", {}, turn), P2: new Budget("agent", {}, turn) };
+      for (const name of ["P1", "U", "P2"]) agents[name]?.begin();
+      for (const name of order) agents[name]?.count(spends[name] ?? unpriced(), true);
+      expect([order.join(">"), turn.used.calls, turn.used.cost]).toEqual([order.join(">"), 3, { input: 0.1875, output: 0.1875, cacheRead: 0, cacheWrite: 0, total: 0.375, unpriced: 1 }]);
+    }
+    // Two unpriced calls end while a priced one is under way, then it ends: two unpriced, never three.
+    const turn = new Budget("turn", {});
+    const long = new Budget("agent", {}, turn);
+    const short = new Budget("agent", {}, turn);
+    long.begin();
+    short.begin();
+    short.count(unpriced(), true);
+    short.begin();
+    short.count(unpriced(), true);
+    long.count(priced(0.25), true);
+    expect([turn.used.calls, turn.used.cost?.total, turn.used.cost?.unpriced]).toEqual([3, 0.25, 2]);
+  });
+});

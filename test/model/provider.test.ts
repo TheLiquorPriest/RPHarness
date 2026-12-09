@@ -3,11 +3,13 @@
 // address changed since, or a connection removed, shows in the next list as it stands.
 import { afterEach, expect, test } from "bun:test";
 import type { Message } from "@earendil-works/pi-ai";
+import { normalizeContext } from "@earendil-works/pi-ai";
+import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import type { Rig } from "./support";
 import type { UserScope } from "../../src/contract";
 import { providerIdOf } from "../../src/model/book";
 import { unmadeIn } from "../../src/model/unmade";
-import { call, chatStream, chunk, eventStream, json, MemoryStore, rig, USER } from "./support";
+import { anthropicStream, anthropicTurn, call, chatStream, chunk, eventStream, json, MemoryStore, rig, USER } from "./support";
 
 const ASK: Message[] = [{ role: "user", content: "Is the ferry running?", timestamp: 1 }];
 
@@ -112,4 +114,27 @@ test("a connection's provider holds no secret: its headers' values are nowhere i
   // Its auth reads the value as it stands at the call.
   await r.layer.api.models(USER, saved.id);
   expect(r.sent.at(-1)?.headers["x-gateway-token"]).toBe("gateway-second-0123456789");
+});
+
+test("a key goes to its connection's own address, or to the one its own sign-in gave: an address a model names otherwise is left aside", async () => {
+  const anthropic = anthropicProvider();
+  const oauth = anthropic.auth.oauth;
+  if (oauth === undefined) throw new Error("pi-ai's Anthropic provider has no sign-in");
+  // A sign-in whose auth gives an address of its own.
+  const signingElsewhere = { ...anthropic, auth: { ...anthropic.auth, oauth: { ...oauth, toAuth: async (credential: { access: string }) => ({ apiKey: credential.access, baseUrl: "https://signin.example.com" }) } } };
+  const store = new MemoryStore();
+  store.secretsDoc = { v: 1, keys: {}, signins: { anthropic: { type: "oauth", access: "sk-ant-oat01-fixture-0123456789abcdef", refresh: "fixture-refresh", expires: 4_102_444_800_000 } } };
+  r = rig({ store, providers: [signingElsewhere], script: () => eventStream(anthropicStream(anthropicTurn({ text: "At the quay." }))) });
+  const signedIn = await r.layer.api.save(USER, { name: "Claude sign-in", provider: "anthropic", auth: "signin", model: "claude-sonnet-4-5" });
+  const keyed = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, "sk-ant-api03-fixture-0123456789abcdef");
+  // The sign-in's address stands.
+  expect((await call(await r.layer.agentModel({ user: USER, connectionId: signedIn.id, model: null, effort: "off" }), ASK)).errorMessage).toBeUndefined();
+  expect(new URL(r.sent[0]?.url ?? "").host).toBe("signin.example.com");
+  // A model of the connection's given another address, streamed on its provider: the call goes to the connection's own, its key with it.
+  const models = r.layer.models(USER);
+  const model = models.getProvider(providerIdOf(keyed.id))?.getModels().find((m) => m.id === "claude-sonnet-4-5");
+  if (model === undefined) throw new Error("the connection's provider lists no claude-sonnet-4-5");
+  const answer = await models.streamSimple({ ...model, baseUrl: "https://elsewhere.example.com" }, normalizeContext({ messages: ASK }), {}).result();
+  expect(answer.errorMessage).toBeUndefined();
+  expect(r.sent.slice(1).map((s) => [new URL(s.url).host, s.headers["x-api-key"]])).toEqual([["api.anthropic.com", "sk-ant-api03-fixture-0123456789abcdef"]]);
 });

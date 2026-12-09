@@ -341,9 +341,13 @@ function withValues(connection: Connection, kept: Readonly<Record<string, string
   return connection.headers === undefined ? connection : { ...connection, headers: valuesOf(connection.headers, kept) };
 }
 
+/** A connection that holds no secret: its headers named, none with a value. What a provider is set for (provider.ts) is of this type alone. */
+export type BareConnection = Omit<Connection, "headers"> & { headers?: Record<string, null> };
+
 /** A connection without its headers' values (their names kept): what is held of it where no secret may be, as its provider is (provider.ts). */
-export function withoutValues(connection: Connection): Connection {
-  return connection.headers === undefined ? connection : { ...connection, headers: Object.fromEntries(Object.keys(connection.headers).map((name) => [name, null])) };
+export function withoutValues(connection: Connection): BareConnection {
+  const { headers, ...rest } = connection;
+  return headers === undefined ? rest : { ...rest, headers: Object.fromEntries(Object.keys(headers).map((name): [string, null] => [name, null])) };
 }
 
 /** The prefix of the id of a connection's provider among the user's pi-ai models. */

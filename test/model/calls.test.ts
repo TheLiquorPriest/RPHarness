@@ -547,29 +547,37 @@ describe("a call that ends on the model's own message", () => {
 });
 
 describe("a number of thinking tokens the user set, on Anthropic's API", () => {
-  /** What a call at high effort on a model that thinks to a number (its longest reply 64,000) sends of its room and its thinking, the room the call's own, under the settings `global`. */
-  const sentAt = async (room: number, global: string): Promise<{ max_tokens: unknown; thinking: unknown }> => {
+  /**
+   * What a call at high effort on a model that thinks to a number sends of its room and its thinking
+   * (`max_tokens`/`budget_tokens`), under the settings `global`, its room bound by the call's own
+   * (the model's longest reply 64,000), or by the model's longest reply.
+   */
+  const sentAt = async (bound: "call" | "model", room: number, global: string): Promise<string> => {
     const made = rig({ script: () => eventStream(anthropicStream(anthropicTurn({ text: "At the quay." }))), global });
     r = made;
-    const saved = await made.layer.api.save(USER, claude("claude-haiku-4-5"), ANTHROPIC_KEY);
-    await call(await made.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "high" }), ASK, { reasoning: "high", maxTokens: room });
-    const body = bodyOf(made.sent[0]!) as { max_tokens: unknown; thinking: unknown };
+    const saved = await made.layer.api.save(USER, claude("claude-haiku-4-5", bound === "model" ? { limits: { "claude-haiku-4-5": { maxTokens: room } } } : {}), ANTHROPIC_KEY);
+    await call(await made.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "high" }), ASK, { reasoning: "high", ...(bound === "call" ? { maxTokens: room } : {}) });
+    const body = bodyOf(made.sent[0]!) as { max_tokens: unknown; thinking?: { budget_tokens?: unknown } };
     await made.done();
     r = undefined;
-    return { max_tokens: body.max_tokens, thinking: body.thinking };
+    return `${String(body.max_tokens)}/${String(body.thinking?.budget_tokens)}`;
   };
   const set = (high: number): string => `calls:\n  thinkingBudgets:\n    high: ${high}\n`;
 
-  test("is sent as set where the room holds it beside what a reply keeps, under the least a provider takes or not; held back to what the room holds; and where that is under the least, the call is made as with none set", async () => {
-    // 3,000 holds 1,976 beside the 1,024 a reply keeps: 6,000 is held back to it.
-    expect(await sentAt(3_000, set(6_000))).toEqual({ max_tokens: 3_000, thinking: { type: "enabled", budget_tokens: 1_976, display: "summarized" } });
-    // 900 is held: sent as set.
-    expect(await sentAt(3_000, set(900))).toEqual({ max_tokens: 3_000, thinking: { type: "enabled", budget_tokens: 900, display: "summarized" } });
-    // 1,500 holds 476, under the least: the request is the one with nothing set (pi-ai's own number for the level, on top of the room), for 6,000 and for 900 alike.
-    const unset = await sentAt(1_500, "");
-    expect(unset).toEqual({ max_tokens: 17_884, thinking: { type: "enabled", budget_tokens: 16_384, display: "summarized" } });
-    expect(await sentAt(1_500, set(6_000))).toEqual(unset);
-    expect(await sentAt(1_500, set(900))).toEqual(unset);
+  test("under the call's own room and under the model's longest reply: sent as set where the room holds it beside what a reply keeps, under the least a provider takes or not; held back to what the room holds; where that is under the least, the call is made as with none set", async () => {
+    for (const bound of ["call", "model"] as const) {
+      // Held in full: 6,000 at 7,025, and 900 (under the least) at 3,000.
+      expect([bound, await sentAt(bound, 7_025, set(6_000))]).toEqual([bound, "7025/6000"]);
+      expect([bound, await sentAt(bound, 3_000, set(900))]).toEqual([bound, "3000/900"]);
+      // Held back to what the room holds beside the 1,024 a reply keeps.
+      expect([bound, await sentAt(bound, 3_000, set(6_000))]).toEqual([bound, "3000/1976"]);
+      expect([bound, await sentAt(bound, 20_000, set(20_000))]).toEqual([bound, "20000/18976"]);
+      // 1,500 holds 476, under the least: the request is the one with nothing set, for 6,000 and for 900 alike.
+      const unset = await sentAt(bound, 1_500, "");
+      expect([bound, unset]).toEqual([bound, bound === "call" ? "17884/16384" : "1500/476"]);
+      expect([bound, await sentAt(bound, 1_500, set(6_000))]).toEqual([bound, unset]);
+      expect([bound, await sentAt(bound, 1_500, set(900))]).toEqual([bound, unset]);
+    }
   });
 });
 

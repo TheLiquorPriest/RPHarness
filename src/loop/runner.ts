@@ -382,8 +382,8 @@ interface Stint {
   before: number;
   /** The call under way ended before its request went out (the model layer's `call_unmade`): it was no call. */
   unmade: boolean;
-  /** The model layer said the call under way is priced (`priced`): the cost pi-ai reckoned of it is its cost. */
-  priced: boolean;
+  /** The price of the model the call under way was sent to, where the model layer said it is priced (`priced`): the cost pi-ai reckoned of it is its cost, and an estimated one is reckoned on it. */
+  price: Model<Api>["cost"] | undefined;
   /** Its hooks at the work's end were asked this stretch. */
   hooked: boolean;
   /**
@@ -606,7 +606,7 @@ export class AgentRunner {
       before: 0,
       shownAt: 0,
       unmade: false,
-      priced: false,
+      price: undefined,
       hooked: false,
     };
     this.#stint = stint;
@@ -754,7 +754,7 @@ export class AgentRunner {
    * its model is priced, what those tokens cost, by pi-ai's own reckoning on that price.
    */
   #spent(stint: Stint, message: AssistantMessage): Usage {
-    const priced = stint.priced && !stint.unmade;
+    const priced = stint.price !== undefined && !stint.unmade;
     const used = usageOf(message, priced);
     if ((message.stopReason !== "aborted" && message.stopReason !== "error") || message.content.length === 0) return used;
     const ratio = this.#ratio();
@@ -770,7 +770,8 @@ export class AgentRunner {
       estimated = true;
     }
     // A cost its provider billed stands as it is.
-    if (estimated && priced && used.cost?.totalFromProvider !== true) used.cost = reckoned(this.#settings.model ?? this.#on.model, used);
+    // On the price of the model the call was sent to (a stand-in connection's, where one carried it).
+    if (estimated && stint.price !== undefined && !stint.unmade && used.cost?.totalFromProvider !== true) used.cost = reckoned(stint.price, used);
     return used;
   }
 
@@ -1126,7 +1127,7 @@ export class AgentRunner {
     stint.facts = undefined;
     stint.shownAt = this.#o.channel?.shown.length ?? 0;
     stint.unmade = false;
-    stint.priced = false;
+    stint.price = undefined;
     stint.callCache = undefined;
     // The front this request sends: its model, and the run's fixed context as it stands (its opening block and its tools never change).
     stint.callFront = `${model.id}\n${this.#fixed}`;
@@ -1164,7 +1165,7 @@ export class AgentRunner {
         heard: (event) => {
           if (event.kind === "call_facts") stint.facts = event.facts;
           else if (event.kind === "call_unmade") stint.unmade = true;
-          else if (event.kind === "priced") stint.priced = true;
+          else if (event.kind === "priced") stint.price = event.price;
           // A connection stood in for one that is gone: this call is heard, and this agent counted while it lasts, under the name of the one that carries it.
           else if (event.kind === "connection_stand_in") {
             this.#count.connection = event.used;
@@ -2081,10 +2082,10 @@ function usageOf(message: AssistantMessage, priced: boolean): Usage {
   return { calls: 0, input: input + cacheRead + cacheWrite, cacheRead, cacheWrite, output, ...(reasoning !== undefined ? { reasoning } : {}), ...costs };
 }
 
-/** What a call's tokens (the contract's count: what was sent holds what the cache read and wrote) cost on `model`'s price, by pi-ai's own reckoning. */
-function reckoned(model: Model<Api>, used: Usage): UsageCost {
+/** What a call's tokens (the contract's count: what was sent holds what the cache read and wrote) cost at `price`, by pi-ai's own reckoning (which reads a model's price alone). */
+function reckoned(price: Model<Api>["cost"], used: Usage): UsageCost {
   const usage = { input: used.input - used.cacheRead - used.cacheWrite, output: used.output, cacheRead: used.cacheRead, cacheWrite: used.cacheWrite, totalTokens: used.input + used.output, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
-  const { input, output, cacheRead, cacheWrite, total } = calculateCost(model, usage);
+  const { input, output, cacheRead, cacheWrite, total } = calculateCost({ cost: price } as Model<Api>, usage);
   return { input, output, cacheRead, cacheWrite, total };
 }
 

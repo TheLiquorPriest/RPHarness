@@ -75,8 +75,8 @@ export type LayerEvent =
   | Extract<TraceEvent, { kind: "connection_wait" | "connection_stand_in" | "effort_lowered" | "limit" }>
   | { kind: "call_facts"; facts: FailureFacts }
   | { kind: "call_unmade" }
-  /** The call is priced: its model's price is known (`ModelLimits.cost`), so the cost pi-ai reckons of its answer is what it cost. */
-  | { kind: "priced" }
+  /** The call is priced: the price of the model it is sent to is known (`ModelLimits.cost`), so the cost pi-ai reckons of its answer is what it cost; `price` is that model's, in pi-ai's terms, which a cost the run reckons itself is reckoned on. */
+  | { kind: "priced"; price: Model<Api>["cost"] }
   | { kind: "cache"; asked: CacheLifetime; marks: CacheMark[]; lifetime?: number }
   /** A warm read was made: its provider's counts (`input` without what the cache read and wrote), and where its model is priced or its provider billed it, what it cost as pi-ai reckoned it. */
   | { kind: "warm"; model: string; usage: { input: number; cacheRead: number; cacheWrite: number; output: number }; cost?: UsageCost; ms: number; after: number; error?: string }

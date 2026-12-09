@@ -11,6 +11,8 @@ export const ASKED = "rph.ask";
 export const SETTLED = "rph.settled";
 /** The memo of a call's task that keeps the lanes its tool gave for it (`HostTool.lanes`). */
 export const LANES = "rph.lanes";
+/** The memo of a call's task that keeps the user's setting of a lane as the call first came to the gate (`rph.setting:<lane>`). */
+export const SETTING = "rph.setting";
 
 /** Where a question is: the root session (its chat, where it has one, and its id), the call's task in that session's seat, and the key. */
 export interface QuestionAt {

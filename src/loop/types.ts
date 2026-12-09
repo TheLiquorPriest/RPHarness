@@ -111,10 +111,10 @@ export interface CallAnswer {
  */
 export interface LoopCalls {
   /**
-   * The limits, then the gate before the call. `again`: the call was asked about at an earlier pass
-   * (the engine asks again at each wake of a call that waited), so it is not counted again.
+   * The limits, then the gate before the call. The engine asks again at each wake of a call that
+   * waited: its counts are its answer's, taken once for the answer, so they stand as they were.
    */
-  before(callId: string, tool: string, args: JsonValue, signal: AbortSignal | undefined, again: boolean, pass?: CallPass): Promise<CallBefore>;
+  before(callId: string, tool: string, args: JsonValue, signal: AbortSignal | undefined, pass?: CallPass): Promise<CallBefore>;
   /** How a question of a call the work's end cut off was taken down: `stopped` where the work was stopped, else `ended`. */
   takenDown(): "stopped" | "ended";
   /** The call's tool, with `args` as they stand after the steps before it and without what its agent was handed without (`LoopHeldTool.leftOut`, `added`). */
@@ -280,6 +280,8 @@ export interface CallPass {
   keep(name: string, value: JsonValue): Promise<void>;
   /** The user's word given on `key`, where it came. */
   answer(key: string): Promise<ApprovalAnswer | undefined>;
+  /** Whether the question `id` is to be told to the host now: once in a process, the first time it is asked there. */
+  tell(id: string): boolean;
 }
 
 /**
@@ -349,6 +351,8 @@ export interface ToolGate {
   permissionOf?(call: GateCall): Promise<CallPermission | undefined>;
   /** Calls of a write tool that ran without failing so far, by any agent of the run: the same call again after one is not a loop. Absent: none counted. */
   writes?(): number;
+  /** Whether a call of `tool` that ran without failing is one of those writes. */
+  writing?(tool: string): boolean;
   /**
    * The line an answer of this call is turned into where the rescue lets it go (release 3.2.2's
    * means, section 2.3): the door's line and outline, naming the file its whole stands in, with the

@@ -158,12 +158,11 @@ export class DurableLoop implements AgentLoop {
 
   /**
    * Before a call (Pi's `beforeTool`): it begins, and the runner's steps before it decide whether it
-   * runs, and with what arguments. `again`: it was asked about at an earlier pass (a wake), so its
-   * counts stand as they were. A block's mark is the harness's own; the words for it are given after.
+   * runs, and with what arguments. A block's mark is the harness's own; the words for it are given after.
    */
-  async before(callId: string, tool: string, args: JsonObject, again: boolean, pass: CallPass, signal: AbortSignal | undefined): Promise<Decided> {
+  async before(callId: string, tool: string, args: JsonObject, pass: CallPass, signal: AbortSignal | undefined): Promise<Decided> {
     this.#begin(callId, tool, args);
-    return decidedOf(await this.#calls.before(callId, tool, args, signal, again, pass));
+    return decidedOf(await this.#calls.before(callId, tool, args, signal, pass));
   }
 
   /** How a question of a call the work's end cut off is taken down: `stopped` where the work was stopped, else `ended`. */
@@ -228,8 +227,8 @@ export class DurableLoop implements AgentLoop {
   }
 
   /** Before a found tool's call nested under the carrier's call `parent` (Pi's `beforeTool`): the runner's steps before it, under the carrier's call. */
-  async beforeFound(parent: string, tool: string, args: JsonObject, again: boolean, pass: CallPass, signal: AbortSignal | undefined): Promise<Decided> {
-    return decidedOf(await this.#calls.before(parent, tool, args, signal, again, pass));
+  async beforeFound(parent: string, tool: string, args: JsonObject, pass: CallPass, signal: AbortSignal | undefined): Promise<Decided> {
+    return decidedOf(await this.#calls.before(parent, tool, args, signal, pass));
   }
 
   /** A found tool's call nested under the carrier's call `parent` (Pi's `execute`): its tool, in the carrier's place. */

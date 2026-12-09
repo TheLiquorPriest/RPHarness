@@ -2,8 +2,11 @@
 // host is told the question with RPH's id of it (`ApprovalsPort.asked`) and keeps it, or answers it
 // itself; his word comes through the harness (`ApprovalsApi.answer`), from whichever client he gave
 // it in; the host is told when a question it kept no longer waits (`settled`), answered or taken
-// down. A tool whose one call writes to several lanes says which (`HostTool.lanes`), and is given
-// each lane's outcome to act on (`ToolCtx.permissions`). Everything here is invented.
+// down. A lane's setting is read once, as the call first comes to the gate, and kept with it: a lane
+// switched while its question waits changes nothing for it. A question is told once in a process,
+// though its call wakes. A tool whose one call writes to several lanes says which (`HostTool.lanes`,
+// each lane once), and is given each lane's outcome to act on (`ToolCtx.permissions`). Everything
+// here is invented.
 import { afterEach, expect, test } from "bun:test";
 import type { ApprovalAnswer, ApprovalAsk, ApprovalSettled, ApprovalsPort, CallLane, CallPermission, JsonValue, LanePermission, ToolCtx } from "../../src/contract";
 import { loadGuidance } from "../../src/files";
@@ -20,7 +23,7 @@ const HELPER = "---\nname: helper\ndescription: Fixture helper.\nmodel: default\
 const REPLY = { pieces: [{ text: "<reply>The ledger is open.</reply>" }] };
 
 /** The host's port: each lane's setting, what it answers itself (none: it keeps the question), and what it was told. */
-function host(lanes: Readonly<Record<string, LanePermission>>, answers: (ask: ApprovalAsk) => ApprovalAnswer | undefined = () => undefined): ApprovalsPort & { told: ApprovalAsk[]; settledWith: [string, ApprovalSettled][]; firstSettled: Promise<void> } {
+function host(lanes: Record<string, LanePermission>, answers: (ask: ApprovalAsk) => ApprovalAnswer | undefined = () => undefined): ApprovalsPort & { told: ApprovalAsk[]; settledWith: [string, ApprovalSettled][]; firstSettled: Promise<void> } {
   const told: ApprovalAsk[] = [];
   const settledWith: [string, ApprovalSettled][] = [];
   const first = Promise.withResolvers<void>();
@@ -146,16 +149,24 @@ test("a tool that gives its lanes, Auto, Never and Confirm declined with a reaso
   expect(ended?.refused).toBeUndefined();
 });
 
-test("a tool's lanes are asked of it once per call, though the call wakes while its Confirm lane waits, and its question is told again by the same id", async () => {
+test("a tool's lanes, and each lane's setting, are asked once per call, though the call wakes while its Confirm lane waits; the host is told the question once in the process", async () => {
   const ran: { tool: string; permissions?: Readonly<Record<string, CallPermission>> }[] = [];
   const port = host({ c: "confirm" });
   let asked = 0;
+  let settings = 0;
+  const permission = port.permission;
+  port.permission = (scope, lane) => ((settings += 1), permission(scope, lane));
   const lanes = async (): Promise<readonly CallLane[]> => (asked += 1, [{ lane: "c", args: { lights: 4 } }]);
+  // The tool calls out, so the gate asks the host's switches of it at every pass: how many passes the call had.
+  let passes = 0;
+  const switches = { state: async () => ((passes += 1), "on" as const) };
+  const harbour = { ...tools(ran, lanes).harbour_write!, switchable: { kind: "command-tool" as const, name: "harbour", target: "harbour --write" } };
   const helped = gate();
   const s = (open = await stage({
     files: { ".agents/lead.md": LEAD, ".agents/helper.md": HELPER },
     approvals: port,
-    tools: tools(ran, lanes),
+    switches,
+    tools: { ...tools(ran, lanes), harbour_write: harbour },
     answers: [
       { pieces: [{ call: "harbour_write", args: { lights: 4 }, id: "h-1" }, { call: "delegate", args: { agent: "helper", brief: "Fixture brief: look at the lights." }, id: "d-1" }] },
       // The helper's agent begins its work while the write waits, which changes what the seat has installed: the waiting call wakes, and is asked about again.
@@ -168,13 +179,13 @@ test("a tool's lanes are asked of it once per call, though the call wakes while 
   await s.trace.seen((record) => record.event.kind === "tool_ended" && record.event.callId === "d-1");
   await s.clock.idle();
   expect(ran).toEqual([]);
-  // Told once as it was asked, and again as the call woke: the same question, by the same id.
-  expect(port.told.length).toBeGreaterThan(1);
-  const ids = new Set(port.told.map((ask) => ask.id));
-  expect(ids.size).toBe(1);
-  expect(await s.harness.approvals.answer(request("t1").scope.user, [...ids][0]!, { go: true })).toEqual({ answered: true });
+  // The call woke while it waited, and the host was told its question once.
+  expect(passes).toBeGreaterThan(1);
+  expect(port.told).toHaveLength(1);
+  expect(await s.harness.approvals.answer(request("t1").scope.user, port.told[0]!.id, { go: true })).toEqual({ answered: true });
   expect((await turn).outcome.status).toBe("released");
   expect(asked).toBe(1);
+  expect(settings).toBe(1);
   expect(ran).toEqual([{ tool: "harbour_write", permissions: { c: { lane: "c", setting: "confirm", answer: { go: true } } } }]);
   expect(s.trace.of("approval_asked")).toHaveLength(1);
 });
@@ -211,4 +222,37 @@ test("a tool without lanes on a lane set to Never: refused in the file's words, 
   expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
   expect(ran).toEqual([]);
   expect(answerTo(s, "w-1")).toBe(await line(s, "never", { tool: "ledger_open", lane: "engine" }));
+});
+
+for (const to of ["auto", "never"] as const) {
+  test(`a lane switched to ${to === "auto" ? "Auto" : "Never"} while its question waits changes nothing for that question: his word answers it, the call goes as he said, and the host is told it answered with his word`, async () => {
+    const ran: { tool: string }[] = [];
+    const lanes: Record<string, LanePermission> = { engine: "confirm" };
+    const port = host(lanes);
+    const s = (open = await stage({ files: { ".agents/lead.md": LEAD }, approvals: port, tools: tools(ran), answers: [OPEN_LEDGER, REPLY] }));
+    const turn = s.turn(request("t1", { lead: "lead" }));
+    await s.trace.seen((record) => record.event.kind === "approval_asked");
+    lanes["engine"] = to;
+    const [ask] = port.told;
+    expect(await s.harness.approvals.answer(request("t1").scope.user, ask!.id, { go: true })).toEqual({ answered: true });
+    expect((await turn).outcome.status).toBe("released");
+    expect(ran).toEqual([{ tool: "ledger_open" }]);
+    expect(port.settledWith).toEqual([[ask!.id, { answered: { go: true } }]]);
+    expect(s.trace.of("tool_ended").find((record) => record.event.callId === "w-1")?.event.permission).toEqual({ lane: "engine", setting: "confirm", answer: { go: true } });
+  });
+}
+
+test("a tool whose lanes name one lane twice: the call is answered as failed, refused as not asked, its tool never runs, and nothing is asked", async () => {
+  const ran: { tool: string }[] = [];
+  const port = host({ c: "confirm" });
+  const twice = async (): Promise<readonly CallLane[]> => [
+    { lane: "c", args: { lights: 1 } },
+    { lane: "c", args: { lights: 2 } },
+  ];
+  const s = (open = await stage({ files: { ".agents/lead.md": LEAD }, approvals: port, tools: tools(ran, twice), answers: [{ pieces: [{ call: "harbour_write", args: {}, id: "h-1" }] }, REPLY] }));
+  expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
+  expect(ran).toEqual([]);
+  expect(port.told).toEqual([]);
+  expect(answerTo(s, "h-1")).toBe(await line(s, "failed", { tool: "harbour_write" }));
+  expect(s.trace.of("tool_ended").find((record) => record.event.callId === "h-1")?.event.refused).toMatchObject({ by: "unasked" });
 });

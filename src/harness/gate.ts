@@ -20,13 +20,13 @@
 // one line and its outline (`door.ts`), the whole kept as a cut answer's is, unless the call asked
 // for the whole (`whole: true`); a reading tool's answer may go into a window of the caller's own in
 // place of its context (`into`), the context given a line that says where it is and how large.
-import type { AgentRef, ApprovalAnswer, ApprovalAsk, ApprovalsPort, CallLane, CallPermission, Clock, FilesPort, JsonObject, JsonValue, Log, Places, RunScope, SwitchesPort, ToolContent, Writer } from "../contract";
+import type { AgentRef, ApprovalAnswer, ApprovalAsk, ApprovalsPort, CallLane, CallPermission, Clock, FilesPort, JsonObject, JsonValue, LanePermission, Log, Places, RunScope, SwitchesPort, ToolContent, Writer } from "../contract";
 import { agentJson, type Hooks, scopeJson } from "../external/hooks";
 import type { RuleRun } from "../files/api";
 import type { Fired } from "../loop/rules";
 import type { ParentCall, RunTrace } from "../loop/trace";
 import type { Bounded, GateAfter, GateBefore, GateCall, LoopToolResult, ToolGate } from "../loop/types";
-import { ASKED, LANES, QUESTION, SETTLED } from "../loop/questions";
+import { ASKED, LANES, QUESTION, SETTING, SETTLED } from "../loop/questions";
 import type { RecordedAnswer } from "../sessions/file";
 import type { HeldTool } from "../tools/registry";
 import { answer, type Words } from "../tools/kit";
@@ -159,7 +159,7 @@ export class TurnGate implements ToolGate {
       const waits: string[] = [];
       permissions = [];
       for (const one of given) {
-        const setting = d.approvals === undefined ? "auto" : await d.approvals.permission(d.scope, one.lane);
+        const setting = d.approvals === undefined ? "auto" : await this.#settingOf(call, d.approvals, one.lane);
         if (setting !== "confirm" || d.approvals === undefined) {
           permissions.push({ lane: one.lane, setting });
           continue;
@@ -174,7 +174,7 @@ export class TurnGate implements ToolGate {
       if (lane !== undefined) {
         // Without the host's approvals port every lane is Auto (Appendix D.1), and the record says so.
         const approvals = d.approvals;
-        const setting = approvals === undefined ? "auto" : await approvals.permission(d.scope, lane);
+        const setting = approvals === undefined ? "auto" : await this.#settingOf(call, approvals, lane);
         permission = { lane, setting };
         if (setting === "never") return { refuse: answer(d.words("never", { tool: call.tool, lane }), true), refused: { by: "never", lane }, remind: [], permission };
         if (setting === "confirm" && approvals !== undefined) {
@@ -199,6 +199,19 @@ export class TurnGate implements ToolGate {
   }
 
   /**
+   * The user's setting of `lane` for a call, read when the call first comes to the gate and kept with
+   * it, as its lanes are: a lane switched while its question waits changes nothing for that question.
+   */
+  async #settingOf(call: GateCall, approvals: ApprovalsPort, lane: string): Promise<LanePermission> {
+    const key = `${SETTING}:${lane}`;
+    const kept = await call.pass?.kept<LanePermission>(key);
+    if (kept !== undefined) return kept;
+    const setting = await approvals.permission(this.#d.scope, lane);
+    await call.pass?.keep(key, setting);
+    return setting;
+  }
+
+  /**
    * The lanes a call of a tool that gives them writes to (`HostTool.lanes`), asked once per call: an
    * earlier pass's answer stands, so the question asked is the question answered even where what
    * the host keeps changed meanwhile.
@@ -208,6 +221,9 @@ export class TurnGate implements ToolGate {
     if (Array.isArray(kept)) return kept.flatMap((one) => (typeof one === "object" && one !== null && !Array.isArray(one) && typeof one["lane"] === "string" ? [{ lane: one["lane"], args: one["args"] ?? null }] : []));
     const d = this.#d;
     const given = await lanes(call.args, { scope: d.scope, agent: d.agent, run: d.trace.run, callId: call.callId, signal, onUpdate: () => undefined });
+    // A lane named twice is the tool's fault, as lanes that throw are: one question per lane, and one outcome.
+    const twice = given.find((one, at) => given.findIndex((other) => other.lane === one.lane) !== at);
+    if (twice !== undefined) throw new Error(`Tool ${call.tool} gave the lane ${twice.lane} twice for one call.`);
     const copied: CallLane[] = given.map((one) => ({ lane: one.lane, args: one.args }));
     await call.pass?.keep(LANES, copied.map((one) => ({ lane: one.lane, args: one.args })));
     return copied;
@@ -228,6 +244,7 @@ export class TurnGate implements ToolGate {
       const ask: ApprovalAsk = { id: pass?.question(key) ?? `${call.callId}.${key}`, agent: d.agent, callId: call.callId, tool: call.tool, lane, args, at: d.clock.now() };
       // Kept before the host is told it, so whatever ends the call from then on finds the question and takes it down.
       await pass?.keep(`${ASKED}:${key}`, { ask: ask as unknown as JsonObject, scope: d.scope as unknown as JsonObject });
+      pass?.tell(ask.id);
       d.trace.event(d.agent, d.parent, { kind: "approval_asked", callId: call.callId, tool: call.tool, lane });
       const said = await approvals.asked(d.scope, ask);
       if (said !== undefined) {
@@ -242,7 +259,8 @@ export class TurnGate implements ToolGate {
     }
     const said = await pass?.answer(key);
     if (said === undefined) {
-      await approvals.asked(d.scope, kept.ask);
+      // Told again only where this process has not told it: after a restart, by the same id; a wake tells nothing.
+      if (pass?.tell(kept.ask.id) === true) await approvals.asked(d.scope, kept.ask);
       return { wait: key };
     }
     d.trace.event(d.agent, d.parent, { kind: "approval_answered", callId: call.callId, tool: call.tool, lane, answer: said });

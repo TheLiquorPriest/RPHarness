@@ -137,9 +137,6 @@ const FOUND = "found";
 /** The user's word on a call's question (`ApprovalsApi.answer`), delivered to the call's task under the key it waits on. */
 export const APPROVAL = defineSignal({ name: "rph.approval", version: 1, schema: obj({ go: bool(), reason: opt(str()) }) });
 
-/** The memo of a call's tool task that says its counts were taken (`LoopCalls.before`'s `again`): a call is counted once, at its first pass. */
-const COUNTED = "rph.counted";
-
 /**
  * The tools found and called through a carrier in this session (`AgentLoop.found`), by name, as each
  * is offered: a seat opened again offers them from its start, so a found tool's call a restart left
@@ -223,6 +220,8 @@ export class Seat {
   readonly #unfound = new WeakMap<DurableLoop, { inputs: AgentMessage[]; answers: AgentMessage[]; results: Map<string, AgentMessage> }>();
   /** Each tool by its name, registered in `rph` as it is declared to every agent of the run (`LoopTool.general`). */
   readonly #tools = new Map<string, ToolRegistration>();
+  /** The questions this process told its host, at their first pass here: a wake tells none again. */
+  readonly #told = new Set<string>();
   /** The questions this process told its host were taken down. */
   readonly #takenDown = new Set<string>();
   /** The found tools kept in `FOUND_TOOLS` by this process. */
@@ -881,6 +880,11 @@ export class Seat {
         if (state?.kind !== "value") return undefined;
         return state.value.go ? { go: true } : { go: false, ...(state.value.reason !== undefined ? { reason: state.value.reason } : {}) };
       },
+      tell: (id) => {
+        if (this.#told.has(id)) return false;
+        this.#told.add(id);
+        return true;
+      },
     };
   }
 
@@ -998,15 +1002,13 @@ export class Seat {
             },
           }),
           hook(ToolTask, {
-            // The steps before a call of an agent's own, asked of its loop: its counts (once, whatever wakes it again later), then the gate. A call that waits for its loop (a restart left it) waits, as long as its task does.
+            // The steps before a call of an agent's own, asked of its loop: its counts (its answer's, the same at every wake), then the gate. A call that waits for its loop (a restart left it) waits, as long as its task does.
             beforeTool: async (call, api, hookContext) => {
               // A call woken after a restart waits for its agent's loop to be made, as long as its task does.
               const loop = await this.#loopFor(api.conversationId, hookContext);
-              const again = (await api.memo<boolean>(COUNTED, hookContext)) === true;
-              if (!again) await api.memo(COUNTED, true, hookContext);
               const pass = this.#pass(api, hookContext);
               // A found tool's call, nested under its carrier's, is asked about as itself, under the carrier's call.
-              const decided = call.parent !== undefined ? await loop.beforeFound(call.parent.callId, call.name, argumentsOf(call.arguments), again, pass, hookContext.abortSignal) : await loop.before(call.id, call.name, argumentsOf(call.arguments), again, pass, hookContext.abortSignal);
+              const decided = call.parent !== undefined ? await loop.beforeFound(call.parent.callId, call.name, argumentsOf(call.arguments), pass, hookContext.abortSignal) : await loop.before(call.id, call.name, argumentsOf(call.arguments), pass, hookContext.abortSignal);
               if (decided === undefined) return undefined;
               if (decided.sleep !== undefined) return { sleep: { signals: decided.sleep.map((key) => APPROVAL.key(key)) } };
               return decided.block !== undefined ? { block: decided.block } : decided.arguments !== undefined ? { arguments: decided.arguments } : undefined;
@@ -1015,8 +1017,8 @@ export class Seat {
             afterTool: async (call, result, api, hookContext) => {
               const loop = this.#loops.get(api.conversationId);
               const code = result.diagnostics?.[0]?.code;
-              // A question of a call that ended without its answer (a stop, the work's end, a restart that cut it off) no longer waits: its host is told so, from what the call's task kept alone (at an open, nothing else of its run is here). One answered is settled already.
-              if (code !== undefined) await this.#takeDown(api, hookContext, loop?.takenDown() ?? "ended");
+              // A question of a call that ended without its answer, whatever ended it (a stop, the work's end, a restart that cut it off, its tool gone), no longer waits: its host is told so, from what the call's task kept alone (at an open, nothing else of its run is here). One answered is settled already.
+              await this.#takeDown(api, hookContext, loop?.takenDown() ?? "ended");
               if (loop === undefined) return undefined;
               if (call.parent !== undefined) return loop.afterFound(call.parent.callId, call.name, argumentsOf(call.arguments), result, result.diagnostics?.[0]?.code, hookContext.abortSignal);
               return loop.after(call.id, call.name, argumentsOf(call.arguments), result, result.diagnostics?.[0]?.code, hookContext.abortSignal);

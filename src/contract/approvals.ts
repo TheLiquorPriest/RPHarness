@@ -35,16 +35,17 @@ export type ApprovalSettled = { answered: ApprovalAnswer } | { takenDown: "stopp
 
 /** Without it, every lane is Auto, and `external` too (Appendix D.1: "Write permission, each lane: Auto"). */
 export interface ApprovalsPort {
-  /** The user's setting in this chat for a lane, or, asked with `external`, for the tools of the external tier. */
+  /** The user's setting in this chat for a lane, or, asked with `external`, for the tools of the external tier. Asked once per call, as the call first comes to the gate: the call keeps it while it waits. */
   permission(scope: RunScope, lane: string): Promise<LanePermission>;
   /**
    * A call on a lane set to Confirm waits for the user's word. Where the host puts no question to him (work of no chat,
    * a call that would only answer that it does nothing here), it answers itself: that answer stands, and the question is
    * neither kept, shown, told again nor settled. Otherwise it keeps the question by its id, shows it, and resolves
-   * undefined once it is kept; his word then comes through `ApprovalsApi.answer`. Told again with the id of a question
-   * it keeps, it keeps the one question and resolves undefined.
+   * undefined once it is kept; his word then comes through `ApprovalsApi.answer`. A question is told once in a
+   * process: after a restart it is told again with the same id, and the host keeps the one question and resolves
+   * undefined.
    */
   asked(scope: RunScope, ask: ApprovalAsk): Promise<ApprovalAnswer | undefined>;
-  /** A question the host kept no longer waits. Never told of a question the host answered itself. */
+  /** A question the host kept no longer waits: answered with his word, or taken down where its call ended any other way. Told once; never of a question the host answered itself. */
   settled(scope: RunScope, id: string, how: ApprovalSettled): Promise<void>;
 }

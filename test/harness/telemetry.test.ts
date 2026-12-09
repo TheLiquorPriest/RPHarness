@@ -40,7 +40,7 @@ async function played(telemetry?: InMemoryTelemetryContext): Promise<{ s: Stage;
   return { s, connection: `connection:${saved.id}` };
 }
 
-test.failing("a host's telemetry context receives a turn's spans: the run's and each agent's, Pi's traces of their work linked to them, and every model call with its tokens and cost under its connection (fails today: no context is given to Pi; turns plain at 4.87's fifth commit)", async () => {
+test("a host's telemetry context receives a turn's spans: the run's and each agent's, Pi's traces of their work linked to them, and every model call with its tokens and cost under its connection", async () => {
   const telemetry = new InMemoryTelemetryContext();
   const { s, connection } = await played(telemetry);
   await s.restart(true);
@@ -62,7 +62,7 @@ test.failing("a host's telemetry context receives a turn's spans: the run's and 
   for (const span of requests) expect(span.attributes["cost.total"]).toBeGreaterThan(0);
 });
 
-test.failing("a host that gives no context finds a turn's spans kept beside its session's database, read by chord's reader after the harness is gone (fails today: no telemetry is kept; turns plain at 4.87's fifth commit)", async () => {
+test("a host that gives no context finds a turn's spans kept beside its session's database, read by chord's reader after the harness is gone", async () => {
   const { s, connection } = await played();
   const file = await s.env.durable!.file({ user: USER, chat: CHAT, session: "s1" });
   await s.restart(true);

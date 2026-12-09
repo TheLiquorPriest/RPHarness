@@ -6,6 +6,8 @@ import type { RetryTerms } from "../model/failure";
 import type { NextModel } from "../model/source";
 import type { ConnectionRatios } from "../model/ratio";
 import type { Fired } from "./rules";
+import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
+import type { AgentSpan } from "./telemetry";
 import type { ParentCall } from "./trace";
 
 /** What the loop needs of the host's clock: the time, and timers. */
@@ -39,15 +41,18 @@ export interface AgentLoop {
    * from its next request (a seat's). Settled once it is.
    */
   configure(model: Model<Api>, thinkingLevel: ThinkingLevel | null): Promise<void>;
+  /** The span the tool call being run here is made in, where its loop's seat keeps telemetry (Pi's phase of the call): what a model call the tool makes is observed under. */
+  callTelemetry?(): TelemetrySpan | undefined;
 }
 
 /**
  * Makes the loop an agent runs on, from the options the runner makes for its work (pi-agent-core's
  * `AgentOptions`), the tools it holds, and the words it answers a call with that was cut off before
  * it finished (its file's `unfinished`; none leaves the answer empty), which a seat's loop needs for
- * a call a crash cut off.
+ * a call a crash cut off; and how each run of its work is made in its agent's span (`AgentSpan`), where
+ * its seat keeps telemetry.
  */
-export type LoopMaker = (options: AgentOptions, tools: readonly AgentTool<any>[], unfinished: (tool: string) => string | undefined) => AgentLoop;
+export type LoopMaker = (options: AgentOptions, tools: readonly AgentTool<any>[], unfinished: (tool: string) => string | undefined, span?: AgentSpan) => AgentLoop;
 
 /**
  * What a loop marks the end of a call with (`tool_execution_end`'s `result.details`) when the call
@@ -81,6 +86,8 @@ export interface CallSpend {
  */
 export interface LoopToolCtx extends ToolCtx {
   spend?: CallSpend;
+  /** The span the call is made in (`AgentLoop.callTelemetry`), for a model call the tool makes. */
+  telemetry?: TelemetrySpan;
   record?(event: TraceEvent): void;
   model?: Model<Api>;
 }

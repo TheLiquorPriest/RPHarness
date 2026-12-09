@@ -1118,7 +1118,7 @@ export function streamFunction(deps: CallDeps, choice: UserChoice): StreamFn {
         const shape = await agentShapeOf(deps, choice);
         if (shape.standIn !== undefined) options.heard?.({ kind: "connection_stand_in", ...shape.standIn });
         const terms = await termsOf(deps, choice.scope ?? { user: choice.user });
-        await forward(onConnection(deps, shape, context, askOf(options, choice, shape, terms.settings), terms, options.signal), out);
+        await forward(onConnection(deps, shape, context, askOf(options, choice, shape, terms.settings), terms, options.signal, options.telemetry), out);
       } catch (error) {
         endWith(out, emptyAnswer(model, options.signal?.aborted === true ? "aborted" : "error", errorWords(error), deps.now()));
       }
@@ -1127,10 +1127,13 @@ export function streamFunction(deps: CallDeps, choice: UserChoice): StreamFn {
   };
 }
 
-/** A call made on its connection's provider through pi-ai's `Models`, which asks the connection's auth for its key and headers and hands the call to the provider's stream (provider.ts). */
-export function onConnection(deps: Pick<CallDeps, "pi" | "now">, shape: CallShape, context: TranscriptContext, ask: CallAsk, terms: CallTerms, signal: AbortSignal | undefined): AssistantMessageEventStream {
+/**
+ * A call made on its connection's provider through pi-ai's `Models`, which asks the connection's auth for its key and headers and hands the call to the provider's stream (provider.ts);
+ * observed by pi-ai under `telemetry` (`pi.ai.request`, the connection as its provider), where the call is made in a span.
+ */
+export function onConnection(deps: Pick<CallDeps, "pi" | "now">, shape: CallShape, context: TranscriptContext, ask: CallAsk, terms: CallTerms, signal: AbortSignal | undefined, telemetry?: SimpleStreamOptions["telemetry"]): AssistantMessageEventStream {
   const call: ConnectionCall = { shape, ask, terms };
-  const options: ModelsSimpleStreamOptions & Record<string, unknown> = { ...(signal !== undefined ? { signal } : {}), [CONNECTION_CALL]: call };
+  const options: ModelsSimpleStreamOptions & Record<string, unknown> = { ...(signal !== undefined ? { signal } : {}), ...(telemetry !== undefined ? { telemetry } : {}), [CONNECTION_CALL]: call };
   const answer = deps.pi.streamSimple({ ...shape.model, provider: providerIdOf(shape.connection.id) }, context, options);
   const out = createAssistantMessageEventStream();
   void (async () => {

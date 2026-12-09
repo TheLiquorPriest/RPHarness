@@ -13,6 +13,8 @@ import { runToolCall, type AgentEvent, type AgentMessage, type AgentOptions, typ
 import { createAssistantMessageEventStream, normalizeContext, type Api, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
 import { type AgentLoop, CUT_OFF, type Joins } from "../loop/types";
 import type { ConversationId } from "@earendil-works/pi-durable";
+import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
+import type { AgentSpan } from "../loop/telemetry";
 import type { Seat } from "./seat";
 
 /** One call of the round under way, as it ended: its result message, and whether it asked to end the work. */
@@ -66,8 +68,12 @@ export class DurableLoop implements AgentLoop {
   /** The model its runner last configured its conversation to (`configure`), which pi durable may ask the seat for though the user's models no longer list it; before any, the one it was made with. */
   configuredModel: Model<Api>;
 
-  constructor(seat: Seat, conversation: ConversationId, options: AgentOptions, tools: readonly AgentTool<any>[], view: AgentMessage[], unfinished: (tool: string) => string | undefined, queued: readonly AgentMessage[] = []) {
+  /** How each run of its work is made in its agent's span (`rph.agent`), where its seat keeps telemetry. */
+  readonly span: AgentSpan | undefined;
+
+  constructor(seat: Seat, conversation: ConversationId, options: AgentOptions, tools: readonly AgentTool<any>[], view: AgentMessage[], unfinished: (tool: string) => string | undefined, queued: readonly AgentMessage[] = [], span?: AgentSpan) {
     this.#seat = seat;
+    this.span = span;
     this.conversation = conversation;
     this.#o = options;
     this.#tools = [...tools];
@@ -277,7 +283,11 @@ export class DurableLoop implements AgentLoop {
   }
 
   /** The request pi durable makes (the seat's `Models`): the runner's own model call, with what its request hook chose, its events heard as pi-agent-core's loop hears them. */
-  stream(options: Pick<SimpleStreamOptions, "signal"> | undefined): AssistantMessageEventStream {
+  callTelemetry(): TelemetrySpan | undefined {
+    return this.#seat.telemetry !== undefined ? this.#seat.current()?.context.telemetry : undefined;
+  }
+
+  stream(options: Pick<SimpleStreamOptions, "signal" | "telemetry"> | undefined): AssistantMessageEventStream {
     const out = createAssistantMessageEventStream();
     const prepared = this.#prepared;
     if (prepared === undefined) {
@@ -304,6 +314,8 @@ export class DurableLoop implements AgentLoop {
       ...(o.transport !== undefined ? { transport: o.transport } : {}),
       ...(o.maxRetryDelayMs !== undefined ? { maxRetryDelayMs: o.maxRetryDelayMs } : {}),
       ...(o.identity !== undefined ? { identity: o.identity } : {}),
+      // pi-ai's span of the call goes under the span Pi made the request in.
+      ...(options?.telemetry !== undefined ? { telemetry: options.telemetry } : {}),
       signal: call.signal,
     };
     void this.#pump(Promise.resolve(o.streamFn(prepared.model, prepared.context, made)), out, prepared.thinkingLevel);

@@ -49,7 +49,7 @@ import type { Clock, DurablePort, JsonValue, Log, Scope } from "../contract";
 import type { KeptWindow } from "../loop/window";
 import type { BegunStretch, HandedItems, InboxItem, LineOf, SessionKey, SessionRecord, SessionRecords, StretchEnd, StretchRecord, StretchStatus } from "../standing/api";
 import { itemsOf, type Seat } from "./seat";
-import type { HeldSeat, SeatOwner, SeatSettings, Seats } from "./seats";
+import { type HeldSeat, type SeatOwner, type SeatSettings, type Seats, telemetryFile } from "./seats";
 import type { Message } from "@earendil-works/pi-ai";
 import { entriesOf, INPUT, type Item, natural, QUEUED, VIEW } from "./view";
 
@@ -268,9 +268,12 @@ export class StandingRecords implements SessionRecords {
       const making = `${file}.copying`;
       await mkdir(dirname(file), { recursive: true });
       await rm(making, { force: true });
+      await rm(telemetryFile(making), { force: true });
       const copied = await this.#seats.copy(source, making);
       if (!copied.copied) continue;
       await rename(making, file);
+      // Its telemetry, where the chat it is copied from kept any, goes beside it.
+      if (existsSync(telemetryFile(making))) await rename(telemetryFile(making), telemetryFile(file));
       this.#log.info("A standing session's database was copied from the chat its chat was branched from.", { user, key, from: chat });
       return;
     }

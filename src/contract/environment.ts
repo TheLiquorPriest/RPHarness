@@ -19,6 +19,10 @@ import type { Searcher, StoresPort, WebSearchPort } from "./stores";
 import type { SwitchesPort } from "./switches";
 import type { ToolsPort } from "./tools";
 import type { TracePort } from "./trace";
+import type { TelemetryContext } from "@earendil-works/pi-telemetry";
+
+/** Pi's telemetry context (`@earendil-works/pi-telemetry`): the host's own, given at the opening (`Environment.telemetry`). */
+export type { TelemetryContext, TelemetryStore } from "@earendil-works/pi-telemetry";
 
 export interface Environment {
   /** The host's name (`rpe`, `folder`), in traces and logs. */
@@ -70,6 +74,15 @@ export interface Environment {
    * in RPH's sections that is not RPH's is logged.
    */
   readonly settingKeys?: readonly string[];
+  /**
+   * The host's own telemetry, Pi's context: every seat opens Pi with it, and the harness's own spans
+   * (`rph.run` for each run, `rph.agent` for each run of an agent's work, ids alone) are made on it,
+   * Pi's traces of each agent's work linked to them and every model call a span of pi-ai's beneath,
+   * with its tokens and cost and no text of anything. Without it, the harness keeps the same in a file
+   * beside each database (`<database>.telemetry`, `telemetry.keepDays`), read by `Harness.telemetry`,
+   * and for a seat in memory in memory while it is open.
+   */
+  telemetry?: TelemetryContext;
   clock: Clock;
   log: Log;
 }

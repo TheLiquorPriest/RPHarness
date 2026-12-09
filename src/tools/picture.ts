@@ -216,6 +216,7 @@ export function pictureDraw(deps: PictureToolDeps): OwnTool {
           {
             scope: ctx.scope,
             ...(ctx.scope.session !== undefined ? { sessionId: sessionKey(ctx.scope.user, ctx.scope.session) } : {}),
+            ...(ctx.telemetry !== undefined ? { telemetry: ctx.telemetry } : {}),
             told: tell,
             spent: (usage) => {
               piUsage = usage;

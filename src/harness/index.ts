@@ -107,7 +107,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   // Each chat's index of its sessions, brought up to date whenever a session's file changes, so the Sessions page lists without reading them.
   const listing = new SessionListing(env.store, env.log);
   // Every agent runs on pi durable, on a seat for each root session at work (build 2): over that root session's database where the host gives each one a place (its `durable` port), the sessions' lines kept there; in memory where it gives none, which keeps nothing.
-  const seats = new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable, undefined, (user) => (options.models ?? layer).models?.(user) ?? layer.models(user));
+  const seats = new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable, undefined, (user) => (options.models ?? layer).models?.(user) ?? layer.models(user), env.telemetry);
   // A session of a chat is listed for its chat; a job's of no chat (C-23) is on no chat's list.
   const book = new SessionBook({
     files: env.files,
@@ -526,6 +526,10 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
 
     rebuildRequest(scope, file) {
       return rebuildRequest(env.files, scope, file);
+    },
+
+    telemetry(scope) {
+      return seats.telemetry({ user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session });
     },
 
     async problems(scope) {

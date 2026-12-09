@@ -491,7 +491,7 @@ export class AgentRunner {
       // pi's loop names itself to providers by default (OpenRouter's attribution headers); RPH's calls go out as the user's own.
       identity: { attribution: null },
     };
-    this.#pi = options.loop(made, [...this.#tools.values()], (tool) => options.texts.unfinished?.({ tool }));
+    this.#pi = options.loop(made, [...this.#tools.values()], (tool) => options.texts.unfinished?.({ tool }), (telemetry, conversation, work) => options.trace.agentSpan(telemetry, this.agent, options.operation, conversation, work));
     this.#pi.subscribe((event) => this.#onEvent(event));
     // Its loop's conversation is configured to its model at the level its calls are sent at; its runs wait on it (a seat's).
     // A configuration that failed fails the run that waits on it, with its cause.
@@ -1978,7 +1978,9 @@ export class AgentRunner {
         // Only a call of the work in flight runs; pi makes no other.
         if (stint === undefined) return { content: [], details: undefined };
         let answered = false;
+        const telemetry = this.#pi.callTelemetry?.();
         const ctx: LoopToolCtx = {
+          ...(telemetry !== undefined ? { telemetry } : {}),
           scope: this.#o.trace.scope,
           agent: this.agent,
           run: this.#o.trace.run,

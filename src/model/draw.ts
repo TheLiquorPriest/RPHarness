@@ -153,6 +153,13 @@ async function recordOf(deps: CallDeps, options: ImagesOptions | undefined): Pro
 export function drawsOn(deps: CallDeps, connection: Connection, kind: ProviderKind, given: ReadonlySet<string>): DrawsOn {
   return async (model, context, options) => {
     const record = await recordOf(deps, options);
+    const answer = await tried(model, context, options, record);
+    // What pi-ai's span of the call (`pi.ai.request`) carries is what all its tries spent, summed: the call is the one request it observes.
+    return record.piSpent !== undefined ? { ...answer, usage: record.piSpent } : answer;
+  };
+
+  /** The call's tries, to the answer its last ended with. */
+  async function tried(model: ImageModel<ImageApi>, context: ImagesContext, options: ImagesOptions | undefined, record: PictureCall): Promise<AssistantImages> {
     const { settings } = record;
     const fail = (failure: DrawFailure, stopReason: "error" | "aborted" = "error"): AssistantImages => {
       record.failure = failure;
@@ -283,7 +290,7 @@ export function drawsOn(deps: CallDeps, connection: Connection, kind: ProviderKi
     } finally {
       taken.hold.settle(spentTokens);
     }
-  };
+  }
 }
 
 /** The connection named for pictures, by its id or its name, and its kind; or why it draws nothing. */
@@ -315,6 +322,8 @@ function pictureModel(deps: CallDeps, connection: Connection, kind: ProviderKind
 export interface DrawCall {
   scope: Scope | UserScope;
   sessionId?: string;
+  /** The span it is made in, where it is made in one (a tool call of a run on a seat that keeps telemetry): pi-ai's span of the call (`pi.ai.request`) goes under it. */
+  telemetry?: ImagesOptions["telemetry"];
   told?(event: DrawEvent): void;
   spent?(usage: PiUsage): void;
 }
@@ -336,6 +345,7 @@ export async function draw(deps: CallDeps, ask: DrawAsk, call: DrawCall, signal?
   const answer = await deps.pi.generateImages(model, { input }, {
     ...(signal !== undefined ? { signal } : {}),
     ...(call.sessionId !== undefined ? { sessionId: call.sessionId } : {}),
+    ...(call.telemetry !== undefined ? { telemetry: call.telemetry } : {}),
     ...(aspectRatio !== undefined ? { aspectRatio } : {}),
     ...(set.size !== undefined ? { size: set.size } : {}),
     [PICTURE_CALL]: record,

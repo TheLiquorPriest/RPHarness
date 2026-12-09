@@ -20,7 +20,8 @@
 // pi durable's own retries and compaction are off: RPH's own make a failed call again and compact,
 // as the runner and its point do. Everything of pi durable that RPH reaches is in this folder.
 import { AsyncLocalStorage } from "node:async_hooks";
-import { awaitWithContext, BACKGROUND_CONTEXT, type Context, withCancel } from "@earendil-works/chord/context";
+import { awaitWithContext, BACKGROUND_CONTEXT, type Context, withCancel, withTelemetry } from "@earendil-works/chord/context";
+import type { TelemetryContext, TelemetryStore } from "@earendil-works/pi-telemetry";
 import type { AgentMessage, AgentOptions, AgentTool } from "@earendil-works/pi-agent-core";
 import type { Api, AssistantMessage, AssistantMessageEventStream, Context as PiContext, Message, Model, Models, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { MemoryStorage, type Cursor, type Storage, type TaskId } from "@earendil-works/pi-durable";
@@ -29,6 +30,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { AgentDoc, createRegistry, defineDocFamily, defineExtension, defineTask, defineTool, GenerationTask, Harness, hook, hookTask, LiveDoc, ProviderDoc, ToolTask, type AfterToolsDecision, type AgentChange, type AnyTask, type Conversation, type ConversationId, type EntryRecord, type JsonObject, type Registry, type Report, type ToolExecutionApi, type ToolExecutionResult, type ToolRegistration } from "@earendil-works/pi-durable";
 import { CURRENT_SQLITE_SCHEMA_VERSION, SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import type { TeamLoops } from "../agents/team";
+import type { AgentSpan } from "../loop/telemetry";
 import type { LoopMaker } from "../loop/types";
 import { DurableLoop } from "./loop";
 import { type BunSqliteDatabase, openBunSqlite, SeatMigrationRefused } from "./sqlite";
@@ -36,6 +38,13 @@ import { keepBeforeMigration } from "./schema";
 import { endKept, keptLoop } from "./kept";
 import { CUT_RESULTS, endsInCut, entriesOf, INPUT, type Item, messageOf, natural, placedOf, QUEUED, rebuilt, START, unplaced, VIEW } from "./view";
 import type { Joins } from "../loop/types";
+
+/** Pi's telemetry a seat opens Pi with: the host's context, or one the harness keeps for the seat (a recorder of a file beside its database, or one in memory), with its reader and, for one it keeps, its close after Pi's. */
+export interface SeatTelemetry {
+  context: TelemetryContext;
+  store?: TelemetryStore;
+  close?(): Promise<void>;
+}
 
 /** What every seat is opened with: the user's settings for pi durable's own pacing and limits, and what it is told. */
 interface SeatRunOptions {
@@ -62,6 +71,8 @@ interface SeatRunOptions {
   lost?(conversation: ConversationId, owner: string | undefined, model: string): void;
   /** Failures pi durable reports that fail no call of RPH's: a hook that threw, a task that faulted, the storage failing. */
   report(report: Report): void;
+  /** Pi's telemetry it opens Pi with, made once its store is open (`SeatTelemetry`); none, or none made: Pi's own no-op. */
+  telemetry?(): Promise<SeatTelemetry | undefined>;
   /** The pi-ai models of the user whose root session it is (the model layer's `models`), which its conversations' models are found in. None: only as each agent's own loop holds its model. */
   models?(): Models;
 }
@@ -181,14 +192,17 @@ export class Seat {
   readonly #db: BunSqliteDatabase | undefined;
   /** Whether what it holds is kept past its close: a seat over a database is; one in memory is not. */
   readonly kept: boolean;
+  /** Pi's telemetry it opened Pi with; none: Pi's own no-op. */
+  readonly telemetry: SeatTelemetry | undefined;
   /** The conversations whose run a restart cut off and this seat's open ended, until a run of theirs begins again: what a stop after the restart stopped. */
   readonly #endedAtOpen = new Set<ConversationId>();
   /** The runs the open left to be taken up, by their conversations: the task of each, the kind of the task that owns it, and the model it was to be asked of (`SeatOptions.lost`). */
   readonly #takenUp = new Map<ConversationId, { task: TaskId; owner: string | undefined; model: string | undefined }>();
   #lost: SeatOptions["lost"];
 
-  private constructor(harness: Harness, registry: Registry, report: (report: Report) => void, db: BunSqliteDatabase | undefined, own: { context: Context; cancel: () => void }) {
+  private constructor(harness: Harness, registry: Registry, report: (report: Report) => void, db: BunSqliteDatabase | undefined, own: { context: Context; cancel: () => void }, telemetry: SeatTelemetry | undefined) {
     this.harness = harness;
+    this.telemetry = telemetry;
     this.#registry = registry;
     this.#report = report;
     this.#db = db;
@@ -232,9 +246,10 @@ export class Seat {
       if (readOnly) opened.queryOnly();
       db = opened;
     } else storage = new MemoryStorage();
+    const telemetry = await options.telemetry?.();
     const own = withCancel(BACKGROUND_CONTEXT);
     const registry = createRegistry();
-    const holder: { loops?: () => Iterable<DurableLoop>; stream?: (model: Model<Api>, options: Pick<SimpleStreamOptions, "sessionId" | "signal"> | undefined) => AssistantMessageEventStream } = {};
+    const holder: { loops?: () => Iterable<DurableLoop>; stream?: (model: Model<Api>, options: Pick<SimpleStreamOptions, "sessionId" | "signal" | "telemetry"> | undefined) => AssistantMessageEventStream } = {};
     const models = seatModels(options.models, () => holder.loops?.() ?? [], (model, streamOptions) => holder.stream?.(model, streamOptions) ?? unclaimed(model));
     const harness = await Harness.open(
       storage,
@@ -253,10 +268,14 @@ export class Seat {
         },
         onReport: (report) => options.report(report),
         ...(readOnly ? { readOnly: true } : {}),
+        ...(telemetry !== undefined ? { telemetry: telemetry.context } : {}),
       },
       own.context,
-    );
-    const seat = new Seat(harness, registry, options.report, db, own);
+    ).catch(async (error: unknown) => {
+      await telemetry?.close?.();
+      throw error;
+    });
+    const seat = new Seat(harness, registry, options.report, db, own, telemetry);
     seat.#lost = options.lost;
     holder.loops = () => seat.#loops.values();
     holder.stream = (model, streamOptions) => seat.#stream(model, streamOptions);
@@ -360,7 +379,7 @@ export class Seat {
       record = { at: 0, base: [], scanned: 0, placed: [] };
     } else ({ view, record, queued } = await this.#rebuild(conversation, context));
     const initial = [...view];
-    return (options: AgentOptions, tools: readonly AgentTool<any>[], unfinished: (tool: string) => string | undefined) => {
+    return (options: AgentOptions, tools: readonly AgentTool<any>[], unfinished: (tool: string) => string | undefined, span?: AgentSpan) => {
       // A call pi durable ended itself as cut off (a crash, a stop, a run ended at an open) is answered in the runner's words for that, never in pi durable's.
       for (const message of view) {
         if (message.role !== "toolResult" || !CUT_RESULTS.has(message)) continue;
@@ -368,7 +387,7 @@ export class Seat {
         message.content = text !== undefined && text !== "" ? [{ type: "text", text }] : [];
         message.isError = true;
       }
-      const loop = new DurableLoop(this, conversation, options, tools, view, unfinished, queued);
+      const loop = new DurableLoop(this, conversation, options, tools, view, unfinished, queued, span);
       this.#loops.set(conversation, loop);
       this.#records.set(loop, record);
       this.#unfound.set(loop, { inputs: [], answers: [], results: new Map() });
@@ -589,6 +608,8 @@ export class Seat {
       await this.harness.close(BACKGROUND_CONTEXT);
     } finally {
       this.#cancel();
+      // What Pi recorded to its close is stored before the recorder goes.
+      await this.telemetry?.close?.();
     }
   }
 
@@ -629,9 +650,15 @@ export class Seat {
     const last = loop.state.messages.at(-1);
     // pi durable answers a context that ends in a user message or results; an agent whose whole input is its fixed context has none of its own yet, and one that begins from what it was given has none in its context. A run that goes on with nothing written (no input, or an empty one) after the runner took its last answer out (cut to fit) has a context that still ends in it; so has one that goes on so after a restart from a context that ends in an answer cut to fit, which the rebuilt work leaves out.
     if (last === undefined || last.role === "assistant" || (given && written.length === 0) || (written.length === 0 && (loop.answerTakenOut || (await endsInCut(handle, context))))) await handle.submit({ type: "write", entry: { kind: START, model: [{ role: "user", content: [], timestamp: Date.now() }] } }, context);
-    const submitted = await handle.submit({ type: "continue" }, context);
-    await submitted.wait(context);
-    await handle.waitForIdle(context);
+    // The run is made in its agent's span where the seat keeps telemetry: Pi's trace of it is linked to that span.
+    const go = async (submitIn: Context): Promise<void> => {
+      const submitted = await handle.submit({ type: "continue" }, submitIn);
+      await submitted.wait(context);
+      await handle.waitForIdle(context);
+    };
+    const telemetry = this.telemetry?.context;
+    if (telemetry !== undefined && loop.span !== undefined) await loop.span(telemetry, loop.conversation, (span) => go(withTelemetry(span, context)));
+    else await go(context);
     await this.record(loop);
   }
 
@@ -820,7 +847,7 @@ export class Seat {
   }
 
   /** A request pi durable makes on a conversation's model: the loop of the conversation whose provider session it names makes it (task 4.85 moves this into pi durable's hooks). */
-  #stream(model: Model<Api>, options: Pick<SimpleStreamOptions, "sessionId" | "signal"> | undefined): AssistantMessageEventStream {
+  #stream(model: Model<Api>, options: Pick<SimpleStreamOptions, "sessionId" | "signal" | "telemetry"> | undefined): AssistantMessageEventStream {
     const session = options?.sessionId;
     for (const loop of this.#loops.values()) if (loop.provider === session) return loop.stream(options);
     return unclaimed(model);
@@ -857,7 +884,7 @@ function json(value: { items: Item[]; placed: string[]; fresh?: true }): JsonObj
  * model is the one its conversation was last configured to (`DurableLoop.configuredModel`): a request
  * of its own may go on another (a setting's model for one call), which pi durable never asks for.
  */
-function seatModels(user: (() => Models) | undefined, loops: () => Iterable<DurableLoop>, stream: (model: Model<Api>, options: Pick<SimpleStreamOptions, "sessionId" | "signal"> | undefined) => AssistantMessageEventStream): Models {
+function seatModels(user: (() => Models) | undefined, loops: () => Iterable<DurableLoop>, stream: (model: Model<Api>, options: Pick<SimpleStreamOptions, "sessionId" | "signal" | "telemetry"> | undefined) => AssistantMessageEventStream): Models {
   const none = createModels();
   const inner = (): Models => user?.() ?? none;
   const held = (provider: string, id: string): Model<Api> | undefined => {
@@ -867,8 +894,8 @@ function seatModels(user: (() => Models) | undefined, loops: () => Iterable<Dura
     }
     return undefined;
   };
-  // Of a request's options, the loop reads its provider session and its signal alone: everything else of the call is its runner's.
-  const handed = (model: Model<Api>, _context: PiContext, options?: Pick<SimpleStreamOptions, "sessionId" | "signal">): AssistantMessageEventStream => stream(model, options);
+  // Of a request's options, the loop reads its provider session, its signal and the span Pi makes it in (its phase's, for pi-ai's span of the call) alone: everything else of the call is its runner's.
+  const handed = (model: Model<Api>, _context: PiContext, options?: Pick<SimpleStreamOptions, "sessionId" | "signal" | "telemetry">): AssistantMessageEventStream => stream(model, options);
   const own: Partial<Models> = {
     getModel: (provider, id) => inner().getModel(provider, id) ?? held(provider, id),
     stream: handed,

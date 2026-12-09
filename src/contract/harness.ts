@@ -3,7 +3,7 @@
 // definitions, models). `createHarness` builds one over an environment.
 
 import type { AgentRef, Effort, RunScope, Scope, Usage, UserScope } from "./common";
-import type { Environment } from "./environment";
+import type { Environment, TelemetryStore } from "./environment";
 import type { RuleFiring } from "./events";
 import type { LayerLevel, SkillMode } from "./files";
 import type { ModelsApi, ToolsAs } from "./models";
@@ -1380,6 +1380,14 @@ export interface Harness {
    * global levels' alone. A read: it changes nothing.
    */
   problems(scope: Scope | UserScope): Promise<FileProblem[]>;
+  /**
+   * The telemetry the harness keeps of the scope's session (`scope.session`), as Pi's reader of it: its
+   * runs, agents, Pi's phases and every model call, with their times, tokens and cost and no text, kept
+   * `telemetry.keepDays`. What a seat still holds to be stored is stored within a second. None where
+   * the host gave its own (`Environment.telemetry`), and where nothing of the session is kept (at
+   * `telemetry.keepDays` 0 none is). A read: it changes nothing.
+   */
+  telemetry(scope: RunScope): Promise<TelemetryStore | undefined>;
   /**
    * Stops every run and job and waits for what RPH keeps to be written. A turn under way is stopped
    * (its outcome `stopped`, as at the host's signal). A talk's run going on is stopped where it stands,

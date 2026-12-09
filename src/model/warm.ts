@@ -17,7 +17,7 @@
 // none can be made (`warm_unmade`) or reckoned (`warm_unjudged`).
 import type { Api, AssistantMessage, Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { evaluateCacheWarming, getCacheWarmingDelayMs, getCacheWarmingRequestOptions, isCacheWarmingReplayable } from "@earendil-works/pi-ai";
-import type { UsageCost } from "../contract";
+import type { JsonValue, UsageCost } from "../contract";
 import type { LayerEvent } from "./source";
 import { errorWords } from "./words";
 
@@ -25,6 +25,8 @@ export interface WarmDeps {
   now(): number;
   setTimeout(run: () => void, ms: number): unknown;
   clearTimeout(handle: unknown): void;
+  /** The layer's log at warn. */
+  warn(text: string, fields?: Record<string, JsonValue>): void;
 }
 
 /** A request that went out, as a warm read of it needs it. */
@@ -71,6 +73,8 @@ export class Warmer {
   readonly #told = new Set<string>();
   /** The sessions told that a read could not be reckoned, its model having no known price: each is told once. */
   readonly #unjudged = new Set<string>();
+  /** The sessions whose settings could not be read as a read fell due, said in the log: each is said once. */
+  readonly #unread = new Set<string>();
 
   constructor(deps: WarmDeps) {
     this.#d = deps;
@@ -109,8 +113,14 @@ export class Warmer {
     const stop = new AbortController();
     held.reading.add(stop);
     try {
-      // Judged by the settings as they stand now, not as they stood when the request went out.
-      const when = await request.when();
+      // Judged by the settings as they stand now, not as they stood when the request went out; where they cannot be read, none is made.
+      const when = await request.when().catch((error: unknown) => {
+        if (!this.#unread.has(request.session)) {
+          this.#unread.add(request.session);
+          this.#d.warn("The settings could not be read as a warm read fell due, so the read was not made.", { error: errorWords(error) });
+        }
+        return "off" as const;
+      });
       if (stop.signal.aborted || when === "off" || !request.working()) return;
       if (when !== "always" && !this.#pays(request, when.least)) return;
       const from = this.#d.now();
@@ -162,6 +172,7 @@ export class Warmer {
     }
     this.#told.delete(session);
     this.#unjudged.delete(session);
+    this.#unread.delete(session);
   }
 
   /** Every session's: the layer is closing. */

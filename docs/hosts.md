@@ -413,6 +413,15 @@ the kit's seed (`KIT_SEED`: a user, a chat, its files, messages, lore) into a fr
 host's own way and makes the environment over it. A host whose ports are built apart runs one area
 against one port with `runKitPart(name, area, make)`.
 
+A host that gives the `durable` port is held to Pi's own conformance suite for a storage
+(`registerStorageConformance`) at the places it gives: each of Pi's cases runs on a fresh database
+opened as a seat opens its own, once at `file({ user, session })` for a new root session of no chat
+(its folder removed after the case) and once in the folder `file({ user, chat })` gives the kit's
+chat, on a file of the kit's own, `kit-pi-storage-<n>.sqlite`, beside the chat's database and never
+the chat's database itself (that file, its `-wal` and its `-shm` removed after the case, and the case
+fails if the folder is not as it was found). So a disk, a path or a lock of yours that breaks SQLite
+where you keep databases is found by the kit. A host that gives no `durable` port is not asked for it.
+
 Then it plays the harness over the whole host, in three parts, each case on a host made again over a
 place of its own holding the play seed (`kitPlaySeed()`: the kit's chat, RPH's shipped files as its
 shipped level, the kit's agent definitions at the global level, and `cast`, the characters the chat

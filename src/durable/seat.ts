@@ -28,7 +28,7 @@ import type { LoopMaker } from "../loop/types";
 import { DurableLoop } from "./loop";
 import { type BunSqliteDatabase, openBunSqlite, SeatMigrationRefused } from "./sqlite";
 import { keepBeforeMigration } from "./schema";
-import { keptLoop } from "./kept";
+import { endKept, keptLoop } from "./kept";
 import { CUT_RESULTS, endsInCut, entriesOf, INPUT, type Item, messageOf, natural, placedOf, QUEUED, rebuilt, START, unplaced, VIEW } from "./view";
 import type { Joins } from "../loop/types";
 
@@ -573,9 +573,10 @@ export class Seat {
     return stopped;
   }
 
-  /** Closes it under no caller's context, as pi durable's own application closes its harness: a close is owed whole. Its own context is cancelled after. */
+  /** Closes it under no caller's context, as pi durable's own application closes its harness: a close is owed whole. Every kept agent's hold still pending ends first, as its turn's end ends it. Its own context is cancelled after. */
   async close(): Promise<void> {
     try {
+      await endKept(this);
       await this.harness.close(BACKGROUND_CONTEXT);
     } finally {
       this.#cancel();

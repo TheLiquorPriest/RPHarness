@@ -42,7 +42,7 @@ import { type ConnectionProvider, type Listed, connectionProvider } from "./prov
 import { unmadeIn } from "./unmade";
 import { embed } from "./embed";
 import { isRecord } from "../contract/json";
-import { KINDS, builtInProviders, kindOf } from "./kinds";
+import { builtInProviders, kindOf, kinds } from "./kinds";
 import { reportedOf } from "./limits";
 import { Warmer } from "./warm";
 import { passRequest } from "./pass";
@@ -329,7 +329,7 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
       const { book } = deskOf(user);
       const chosen = await book.defaultId();
       const views = await Promise.all((await book.connections()).map((c) => viewOf(book, c, chosen)));
-      return { connections: views, default: chosen, providers: KINDS.map((k) => ({ id: k.id, name: k.name, auth: [...k.auth], apis: [...k.apis], needsBaseUrl: k.needsBaseUrl, embeds: k.embeddings !== undefined })) };
+      return { connections: views, default: chosen, providers: kinds().map((k) => ({ id: k.id, name: k.name, auth: [...k.auth], apis: [...k.apis], needsBaseUrl: k.needsBaseUrl, embeds: k.embeddings !== undefined })) };
     },
     async save(user, input, key, id) {
       const { book } = deskOf(user);
@@ -369,7 +369,16 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
       if (c === null) throw new Error(connectionId === null ? "There is no default connection to list models for." : "That connection is no longer there: reload the page.");
       const kind = kindOf(c.provider);
       if (kind === undefined) throw new Error(`The connection "${c.name}" names a provider that isn't offered.`);
-      if (!kind.needsBaseUrl) return calls.pi.getModels(kind.id).map((m) => ({ id: m.id, name: m.name }));
+      if (kind.compatible === undefined) {
+        if (c.auth !== "signin") return calls.pi.getModels(kind.id).map((m) => ({ id: m.id, name: m.name }));
+        // A sign-in's models are its provider's as the provider's own policy gives them to that sign-in (an account's, on GitHub Copilot), its catalogue refreshed first where the provider fetches one; a refresh that failed leaves the catalogue last known, and the log says why.
+        if (calls.pi.getProvider(kind.id)?.refreshModels !== undefined) {
+          const { errors } = await calls.pi.refresh({ providers: [kind.id], force: true });
+          const failed = errors.get(kind.id);
+          if (failed !== undefined) deps.log(`${kind.name}'s list of models was not refreshed: ${redact(errorWords(failed), await book.secretValues(), await deps.settings({ user }))}`);
+        }
+        return (await calls.pi.getAvailable(kind.id)).map((m) => ({ id: m.id, name: m.name }));
+      }
       // A compatible server's list is its provider's, refreshed as pi-ai refreshes a dynamic provider's.
       const id = providerIdOf(c.id);
       const provider = calls.pi.getProvider(id) as ConnectionProvider | undefined;

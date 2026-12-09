@@ -117,7 +117,7 @@ export function connectionProvider(deps: CallDeps, connection: BareConnection, k
   const modelsOf = (): Model<Api>[] => {
     if (models !== undefined) return models;
     const ids = new Set<string>();
-    if (!kind.needsBaseUrl) for (const m of deps.pi.getModels(kind.id)) ids.add(m.id);
+    if (kind.compatible === undefined) for (const m of deps.pi.getModels(kind.id)) ids.add(m.id);
     if (connection.model !== undefined && connection.model !== "") ids.add(connection.model);
     for (const named of [...Object.keys(connection.limits ?? {}), ...Object.keys(connection.reported ?? {}), ...listed.map((m) => m.id)]) ids.add(named);
     models = [...ids].map((named) => ({ ...modelOn(deps.pi, kind, connection, named).model, provider: id }));
@@ -143,7 +143,7 @@ export function connectionProvider(deps: CallDeps, connection: BareConnection, k
     name: connection.name,
     auth: { apiKey: { name: connection.name, resolve: ({ signal }) => resolve(signal) } },
     getModels: modelsOf,
-    ...(kind.needsBaseUrl
+    ...(kind.compatible !== undefined
       ? {
           refreshModelsAuth: "configured" as const,
           async refreshModels(context: RefreshModelsContext): Promise<void> {

@@ -35,8 +35,8 @@
 // its key and headers would go with it to an address nobody gave them for, and neither a key nor a
 // header the loop passes in its options is sent. A key and headers' values given for another place
 // than the connection now goes to wait for the host's switches (book.ts), and the call isn't made
-// until then. Every kind's calls go out through the layer's own fetch, Google's among them. A Google
-// connection takes no address but Google's own (book.ts).
+// until then. Every kind's calls go out through the layer's own fetch but Bedrock's, whose client
+// takes none: a Bedrock connection takes no address but its catalogue's (book.ts, kinds.ts).
 // A stream that goes silent once its answer has begun is ended after `calls.silentAfterSeconds`
 // (`silenceWatch`), in words that say so and name that setting. A call is made under its terms, read
 // as it is made at its agent's chat's levels, or, with no chat in view, at the levels every chat
@@ -75,7 +75,7 @@ import { isRecord } from "../contract/json";
 import { isTokenCount, own } from "./json";
 import { cacheAsked, fitMarks, type MarkFit } from "./cache";
 import type { ProviderKind, Sampling, SamplingName } from "./kinds";
-import { SAMPLING_NAMES, kindOf, unlistedModel } from "./kinds";
+import { SAMPLING_NAMES, addressFor, kindOf, samplingTaken, unlistedModel } from "./kinds";
 import { carriedModel } from "./carried";
 import { limitsOf } from "./limits";
 import type { Refusals } from "./refusals";
@@ -225,11 +225,12 @@ export const NO_KEY = "none";
  * shapes the call whole, as pi's own entry would.
  */
 function modelFor(pi: MutableModels, kind: ProviderKind, connection: Connection, id: string): { model: Model<Api>; listed: Model<Api> | undefined; carried: Model<Api> | undefined } {
-  if (kind.needsBaseUrl) {
+  if (kind.compatible !== undefined) {
+    const { borrows } = kind.compatible;
     const api = connection.api ?? kind.apis[0];
     const baseUrl = connection.baseUrl ?? "";
-    const listed = kind.borrows === undefined ? undefined : pi.getModel(kind.borrows, id);
-    const carried = kind.borrows === undefined || listed !== undefined ? undefined : carriedModel(kind.borrows, id);
+    const listed = pi.getModel(borrows, id);
+    const carried = listed !== undefined ? undefined : carriedModel(borrows, id);
     const lent = listed ?? carried;
     if (lent === undefined) return { model: unlistedModel(id, api, kind.id, baseUrl), listed: undefined, carried: undefined };
     const { compat, ...rest } = lent;
@@ -238,7 +239,9 @@ function modelFor(pi: MutableModels, kind: ProviderKind, connection: Connection,
   }
   const listed = pi.getModel(kind.id, id);
   const carried = listed === undefined ? carriedModel(kind.id, id) : undefined;
-  const model = listed ?? carried ?? unlistedModel(id, kind.apis[0], kind.id, pi.getProvider(kind.id)?.baseUrl ?? "");
+  // A model no catalogue lists speaks the connection's API, else the one most of its provider's models speak, at that API's address.
+  const api = connection.api ?? kind.apis[0];
+  const model = listed ?? carried ?? unlistedModel(id, api, kind.id, addressFor(pi.getProvider(kind.id), api));
   return { model: connection.baseUrl !== undefined ? { ...model, baseUrl: connection.baseUrl } : model, listed, carried };
 }
 
@@ -264,7 +267,7 @@ export function modelOn(pi: MutableModels, kind: ProviderKind, connection: Conne
   // On OpenAI's two APIs a system message may stand anywhere, as a chat application's custom connection sends it, and a compatible server is sent the `system` role every server knows, not OpenAI's newer `developer`. Both APIs' flags have these fields.
   // Kept over pi-ai's own flag: the user's prompt is laid in the order he gave it, a system message in the middle among it, and that order is what a request holds. pi-ai's other ways put words of its own before it ("System note:") or move it to the front, which changes what the user laid and the cached start of the request on six kinds of connection.
   // What it costs: where pi-ai knows a listed model takes no system message in the middle (`deepseek-v4-pro`), it is sent one in place all the same.
-  if (model.api === "openai-completions" || model.api === "openai-responses") model = { ...model, compat: { ...(model.compat as OpenAICompletionsCompat | OpenAIResponsesCompat | undefined), supportsMidConvoSystemMessages: true, ...(kind.needsBaseUrl ? { supportsDeveloperRole: false } : {}) } };
+  if (model.api === "openai-completions" || model.api === "openai-responses") model = { ...model, compat: { ...(model.compat as OpenAICompletionsCompat | OpenAIResponsesCompat | undefined), supportsMidConvoSystemMessages: true, ...(kind.compatible !== undefined ? { supportsDeveloperRole: false } : {}) } };
   // Every request carries everything (see the head of this file); a connection that turns threads on gets pi-ai's own default, which is Anthropic's own endpoint alone.
   if (model.api === "anthropic-messages" && connection.messageThreads !== true) model = { ...model, compat: { ...(model.compat as AnthropicMessagesCompat | undefined), supportsMessageThreads: false } };
   return { model, limits };
@@ -644,7 +647,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
 
     // The sampling parameters its provider takes; the rest are left out. OpenAI's reasoning models refuse a temperature or a top_p.
     const taken: Partial<Record<SamplingName, unknown>> = {};
-    for (const name of kind.sampling) if (ask.sampling[name] !== undefined) taken[name] = ask.sampling[name];
+    for (const name of samplingTaken(kind, model.api)) if (ask.sampling[name] !== undefined) taken[name] = ask.sampling[name];
     if (model.api === "openai-responses" && model.reasoning) {
       delete taken.temperature;
       delete taken.top_p;

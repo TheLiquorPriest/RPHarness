@@ -42,7 +42,7 @@ import type { CallAsk, CallDeps, CallShape } from "./call";
 import { cacheOf, onConnection, shapeOf, termsOf } from "./call";
 import { unmadeCodeOf } from "./unmade";
 import { isRecord } from "../contract/json";
-import type { Sampling } from "./kinds";
+import { type Sampling, samplingTaken } from "./kinds";
 import type { ModelEffort } from "./source";
 import { compatSays } from "./transcript";
 import { errorWords, untakenWords } from "./words";
@@ -317,7 +317,7 @@ function refuseUnplaced(body: JsonObject, shape: CallShape): void {
     const placed = !Object.hasOwn(READ, field)
       ? false
       : SAMPLED.includes(field)
-        ? (kind.sampling as readonly string[]).includes(field) && !(model.api === "openai-responses" && model.reasoning && (field === "temperature" || field === "top_p"))
+        ? (samplingTaken(kind, model.api) as readonly string[]).includes(field) && !(model.api === "openai-responses" && model.reasoning && (field === "temperature" || field === "top_p"))
         : field !== "reasoning" || (isRecord(value) && Object.entries(value).every(([inner, held]) => inner === "effort" || holdsNothing(held)));
     if (!placed) throw new NotCarried(`it has the field \`${field}\`, which the connection "${connection.name}" (${kind.name}, ${model.id}) has no place for: leave it out, or send the request on a connection that speaks OpenAI's chat completions, where it goes as it came`);
   }

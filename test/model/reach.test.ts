@@ -13,7 +13,7 @@ import { SETTINGS } from "rp-harness/helpers";
 import type { Scope } from "../../src/contract";
 import type { AgentModel } from "../../src/model";
 import { failureOf } from "../../src/model/failure";
-import { KINDS } from "../../src/model/kinds";
+import { kinds } from "../../src/model/kinds";
 import type { FakeClock } from "../../src/testing/rig";
 import type { Rig } from "./support";
 import { anthropicStream, anthropicTurn, call, failed, rig, USER } from "./support";
@@ -184,8 +184,9 @@ describe("redirects", () => {
     await expect(made.layer.api.models(USER, listing.id)).rejects.toThrow(`The server didn't list its models: ${redirected}`);
     const refused = await call(await made.layer.agentModel({ user: USER, connectionId: listing.id, model: null, effort: "off" }), ASK);
     expect([refused.errorMessage, refused.diagnostics?.map((d) => d.type)]).toEqual([`The call wasn't made: ${redirected}`, ["redirected"]]);
-    const offered = KINDS.filter((kind) => kind.ownAddress !== true);
-    expect(offered.map((kind) => kind.id)).toEqual(["anthropic", "openai", "openrouter", "deepseek", "xai", "groq", "mistral", "openai-compatible", "anthropic-compatible"]);
+    // Every provider whose calls go through the layer's own fetch takes an address: all but Bedrock's, whose client takes none.
+    expect(kinds().filter((kind) => !kind.takesAddress).map((kind) => kind.id)).toEqual(["amazon-bedrock"]);
+    const offered = kinds().filter((kind) => kind.takesAddress && kind.auth.includes("key"));
     for (const kind of offered) {
       const saved = await made.layer.api.save(USER, { name: kind.name, provider: kind.id, auth: "key", ...moved }, SERVER_KEY);
       const before = asked;
@@ -196,12 +197,14 @@ describe("redirects", () => {
     expect(reached).toEqual([]);
   });
 
-  test("a Google connection takes no address but its provider's own", async () => {
+  test("a Bedrock connection takes no address but its catalogue's, and a Google connection takes one", async () => {
     r = rig();
-    await expect(r.layer.api.save(USER, { name: "Gemini", provider: "google", auth: "key", baseUrl: "https://proxy.example.com/v1beta", model: "gemini-2.5-flash" }, SERVER_KEY)).rejects.toThrow(
-      "A Google Gemini connection goes to its provider's own address. Leave the address out.",
+    await expect(r.layer.api.save(USER, { name: "Bedrock", provider: "amazon-bedrock", auth: "key", baseUrl: "https://proxy.example.com", model: "anthropic.claude-fable-5" }, SERVER_KEY)).rejects.toThrow(
+      "A Amazon Bedrock connection goes to its provider's own address. Leave the address out.",
     );
     expect(r.store.writes).toEqual([]);
+    const google = await r.layer.api.save(USER, { name: "Gemini", provider: "google", auth: "key", baseUrl: "https://proxy.example.com/v1beta", model: "gemini-2.5-flash" }, SERVER_KEY);
+    expect(google.baseUrl).toBe("https://proxy.example.com/v1beta");
   });
 
   test("a Google call goes out through the layer's own fetch: a redirect from Google's address is refused, the call ends on the code `redirected`, and its key goes nowhere else", async () => {

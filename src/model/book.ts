@@ -30,7 +30,7 @@
 // or a value for a connection's new place lets go of what it doesn't give again of the old one; what
 // a server reported stays only while the connection goes to that server; a new connection starts
 // with only what it is given, whatever was kept under its id before. A connection that signs in goes
-// to its provider's own address, as does one of a provider that takes none of its own (Google's); an address
+// to its provider's own address, as does one of a provider whose calls can't be kept from following a redirect (Bedrock's, kinds.ts); an address
 // holds no name or password. A save refuses a key shorter than `calls.minSecretChars`, from which length
 // a secret is taken out of a server's words wherever it stands (words.ts); a header's value may be
 // any length.
@@ -273,8 +273,8 @@ function checked(input: ConnectionInput, id: string): Connection {
   const baseUrl = typeof input.baseUrl === "string" && input.baseUrl.trim() !== "" ? addressOf(input.baseUrl) : undefined;
   // A sign-in's token is good at its provider alone, so its calls go nowhere else.
   if (baseUrl !== undefined && input.auth === "signin") throw new Error(`A connection that signs in to ${kind.name} goes to ${kind.name}'s own address: leave the address out.`);
-  if (baseUrl !== undefined && kind.ownAddress === true) throw new Error(`A ${kind.name} connection goes to its provider's own address. Leave the address out.`);
-  if (kind.needsBaseUrl && baseUrl === undefined) throw new Error(`An ${kind.name} connection needs the server's address.`);
+  if (baseUrl !== undefined && !kind.takesAddress) throw new Error(`A ${kind.name} connection goes to its provider's own address. Leave the address out.`);
+  if (kind.needsBaseUrl && baseUrl === undefined) throw new Error(kind.compatible !== undefined ? `An ${kind.name} connection needs the server's address.` : `Give the address your ${kind.name} requests go to: ${kind.name} has no address of its own.`);
   const api = typeof input.api === "string" && input.api !== "" ? input.api : undefined;
   if (api !== undefined && !kind.apis.includes(api)) throw new Error(`${kind.name} connections speak ${kind.apis.join(" or ")}, not ${api}.`);
   const model = typeof input.model === "string" && input.model.trim() !== "" ? input.model.trim() : undefined;

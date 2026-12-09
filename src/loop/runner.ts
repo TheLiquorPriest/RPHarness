@@ -33,7 +33,7 @@
 import { Agent, runToolCall, type AfterToolCallContext, type AfterToolCallResult, type AgentEvent, type AgentMessage, type AgentOptions, type AgentRequestUpdate, type AgentTool, type AgentToolResult, type AgentTurnContext, type AgentTurnDecision, type BeforeToolCallContext, type BeforeToolCallResult, type StreamFn, type ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { calculateCost } from "@earendil-works/pi-ai/models";
 import { contentText, createAssistantMessageEventStream, createInitialSystemMessage, getCurrentTools, isContextOverflow, toToolDeclaration, type Api, type AssistantMessage, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type SystemMessage, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
-import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, ReaderSource, RequestPart, RuleAction, SentItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage, UsageCost } from "../contract";
+import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, LimitName, ReaderSource, RequestPart, RuleAction, SentItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage, UsageCost } from "../contract";
 import { askedWaitOf, failureOf, retried, retriesOf, retryWait, type CallFailure, type FailureFacts } from "../model/failure";
 import type { CacheShape, LayerEvent, LayerOptions } from "../model/source";
 import { estimateOf, promptChars, promptTokens, type ProviderCount, requestTokens, tokensOf } from "../model/tokens";
@@ -44,8 +44,11 @@ import type { ChannelMarks, TextChannel } from "./channel";
 import type { Fired, Judged, Judgment, QuestionRules, RunEndRules, StreamFired, StreamRules } from "./rules";
 import { fit, type Misfit } from "./fit";
 import type { Counting, ParentCall, RunTrace } from "./trace";
-import type { AgentLimits, AgentLoop, AgentOutcome, Bounded, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, Joins, KeepRequest, LoopClock, LoopMaker, LoopTool, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, ToolGate } from "./types";
+import type { AgentLimits, AgentLoop, AgentOutcome, Bounded, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, Joins, KeepRequest, LoopClock, LoopMaker, LoopTool, LoopToolCtx, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, ToolGate } from "./types";
 import { isCutOff } from "./types";
+
+/** The limits a model call a tool makes is held to, as the agent's own calls are: on calls, and on tokens sent, written, and both. */
+const SPENT_LIMITS: readonly LimitName[] = ["calls", "tokensIn", "tokensOut", "tokens"];
 
 /** Texts the runner sends a model. Each comes from a file; one that gives undefined leaves its answer empty. */
 export interface RunnerTexts {
@@ -1842,7 +1845,7 @@ export class AgentRunner {
         // Only a call of the work in flight runs; pi makes no other.
         if (stint === undefined) return { content: [], details: undefined };
         let answered = false;
-        const ctx: ToolCtx = {
+        const ctx: LoopToolCtx = {
           scope: this.#o.trace.scope,
           agent: this.agent,
           run: this.#o.trace.run,
@@ -1852,6 +1855,19 @@ export class AgentRunner {
             if (answered || stint.halt !== undefined) return;
             this.#emit(stint, { kind: "tool_update", callId, tool: tool.name, partial });
           },
+          // A model call the tool makes (a picture) is held to the limits on calls and tokens as the agent's own calls are, and counted where they are.
+          spend: {
+            reached: () => this.#budget.reached(this.agent).filter((hit) => SPENT_LIMITS.includes(hit.limit)),
+            begin: () => {
+              const budget = this.#budget;
+              const begun = budget.begin();
+              return (spent) => {
+                budget.end(spent, begun);
+                budget.callEnded(begun);
+              };
+            },
+          },
+          record: (event) => this.#emit(stint, event),
         };
         // A question a tool is asked with is a reader's to answer; a reader's own calls hand none on.
         const reader = this.#o.operation === "reader" ? undefined : this.#o.reader;
@@ -1869,7 +1885,8 @@ export class AgentRunner {
           answered = true;
           if (ran === undefined) return { content: [], details: undefined };
           stint.ran.set(callId, ran);
-          return { content: ran.content, details: ran.details, ...(ran.error === true ? { isError: true } : {}) };
+          // What the call itself spent on a model goes to pi as the result's usage, for its ledger of the conversation's tools.
+          return { content: ran.content, details: ran.details, ...(ran.error === true ? { isError: true } : {}), ...(ran.usage !== undefined ? { usage: ran.usage } : {}) };
         } finally {
           free();
         }
@@ -1898,7 +1915,7 @@ export class AgentRunner {
    * It gives what the model reads of the call. Outside a carrier's call of the work in flight it runs
    * nothing.
    */
-  async runAs(tool: LoopTool, args: JsonValue, ctx: ToolCtx): Promise<LoopToolResult> {
+  async runAs(tool: LoopTool, args: JsonValue, ctx: LoopToolCtx): Promise<LoopToolResult> {
     const stint = this.#stint;
     const callId = ctx.callId;
     const carried = stint?.carried.get(callId);
@@ -1943,7 +1960,7 @@ export class AgentRunner {
    * said nothing of: they are the gate's. One that throws is answered with the runner's text for it;
    * the error's own words are kept in the call's details, for the trace alone.
    */
-  async #run(tool: LoopTool, args: JsonValue, ctx: ToolCtx): Promise<LoopToolResult> {
+  async #run(tool: LoopTool, args: JsonValue, ctx: LoopToolCtx): Promise<LoopToolResult> {
     const named = typeof args !== "object" || args === null || Array.isArray(args) ? undefined : args;
     const sent = tool.leftOut === undefined || named === undefined ? [] : tool.leftOut.filter((name) => Object.hasOwn(named, name));
     const added = tool.added === undefined || named === undefined ? [] : tool.added.filter((name) => Object.hasOwn(named, name));
@@ -2013,9 +2030,9 @@ function isClean(result: ToolResult): boolean {
   return result.error !== true && (result.reports?.length ?? 0) === 0;
 }
 
-/** A call's answer as the trace keeps it: what only RPH's own tools add to an answer (a question, why it never ran) stays out. */
+/** A call's answer as the trace keeps it: what only RPH's own tools add to an answer (a question, why it never ran, what it spent in pi's report, which its own records carry) stays out. */
 function ownPart(result: LoopToolResult): ToolResult {
-  const { ask: _ask, refused: _refused, ...rest } = result;
+  const { ask: _ask, refused: _refused, usage: _usage, ...rest } = result;
   return rest;
 }
 

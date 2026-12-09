@@ -54,23 +54,31 @@ export function openingBlock(instructions: string | undefined, tools: readonly L
   return createInitialSystemMessage(instructions, tools.map(({ name, description, parameters }) => toToolDeclaration({ name, description, parameters })));
 }
 
+/** An agent's first request as its runner lays it: its messages, where its fixed context ends among them (`to`), and what it comes to by the one count. */
+export interface FirstRequest {
+  messages: readonly AgentMessage[];
+  to: number;
+  tokens: number;
+}
+
 /**
- * What an agent's first request comes to, by the count its runner weighs every request at
- * (`requestTokens` of the request as it is sent): its opening block, its fixed context (a writer's
- * prompt and its brief among it), what it starts with, and a prefilled start after them. `start`
- * holds everything the request carries after the fixed context: the work its conversation already
- * holds, where it goes on from earlier work, then what it is started with. The one count every
- * start of an agent is checked against, before the agent is made (`AgentRunner.startTokens` for one
- * already made).
+ * An agent's first request, laid and counted as its runner weighs every request (`requestTokens` of
+ * the request as it is sent): its opening block, its fixed context (a writer's prompt and its brief
+ * among it), what it starts with, and a prefilled start after them. `start` holds everything the
+ * request carries after the fixed context: the work its conversation already holds, where it goes on
+ * from earlier work, then what it is started with. The one count every start of an agent is checked
+ * against, before the agent is made (`AgentRunner.startRequest` for one already made); where its run
+ * will sum some of it up first, its compactor's `reckon` takes it from there.
  */
-export function firstRequestTokens(o: Pick<RunnerOptions, "instructions" | "tools" | "context" | "prefill" | "terms">, start: readonly AgentMessage[], charsPerToken: number): number {
+export function firstRequest(o: Pick<RunnerOptions, "instructions" | "tools" | "context" | "prefill" | "terms">, start: readonly AgentMessage[], charsPerToken: number): FirstRequest {
   return requestOf(openingBlock(o.instructions, o.tools ?? []), o.context ?? [], start, o.prefill, charsPerToken, o.terms.pictureTokens);
 }
 
-/** A first request's tokens, from its parts as a runner lays them. */
-function requestOf(opening: SystemMessage | undefined, context: readonly AgentMessage[], start: readonly AgentMessage[], prefill: AgentMessage | undefined, charsPerToken: number, pictureTokens: number): number {
-  const request = [...(opening !== undefined ? [opening] : []), ...context, ...start, ...(prefill !== undefined ? [prefill] : [])];
-  return requestTokens(request as Message[], charsPerToken, pictureTokens);
+/** A first request, from its parts as a runner lays them. */
+function requestOf(opening: SystemMessage | undefined, context: readonly AgentMessage[], start: readonly AgentMessage[], prefill: AgentMessage | undefined, charsPerToken: number, pictureTokens: number): FirstRequest {
+  const before = [...(opening !== undefined ? [opening] : []), ...context];
+  const messages = [...before, ...start, ...(prefill !== undefined ? [prefill] : [])];
+  return { messages, to: before.length, tokens: requestTokens(messages as Message[], charsPerToken, pictureTokens) };
 }
 
 /** The limits a model call a tool makes is held to, as the agent's own calls are: on calls, and on tokens sent, written, and both. */
@@ -609,15 +617,13 @@ export class AgentRunner {
   }
 
   /**
-   * What its next stretch's first request comes to, started with `start`, by the one count of a
-   * first request (`firstRequestTokens`): its opening block, its fixed context, the work its
-   * conversation already holds (`held`; left out for an agent whose older work its run's point
-   * summarizes as a request would not fit, where it is not what the request will carry), then
-   * `start`, and its prefilled start. What a start of an agent made already (one continued, one gone
-   * on with) is checked against before it is started.
+   * Its next stretch's first request, started with `start` (`firstRequest`): its opening block, its
+   * fixed context, the work its conversation already holds, then `start`, and its prefilled start.
+   * What a start of an agent made already (one continued, one gone on with) is checked against
+   * before it is started.
    */
-  startTokens(start: readonly AgentMessage[], held = true): number {
-    return requestOf(this.#opening, this.#context, [...(held ? this.#pi.state.messages : []), ...start], this.#o.prefill, this.#ratio(), this.#o.terms.pictureTokens);
+  startRequest(start: readonly AgentMessage[]): FirstRequest {
+    return requestOf(this.#opening, this.#context, [...this.#pi.state.messages, ...start], this.#o.prefill, this.#ratio(), this.#o.terms.pictureTokens);
   }
 
   /** Whether pi's loop has settled: nothing streaming, no tool running. */

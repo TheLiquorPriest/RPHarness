@@ -359,6 +359,38 @@ export class Compactor {
     return { ...(window !== undefined && window > 0 ? { window } : {}), reserve: this.#d.settings.reserveTokens, resend: this.#d.settings.overflowTries, check: (request) => this.check(request) };
   }
 
+  /**
+   * What a first request (`messages`, its fixed context ending at `to`, `tokens` by the one count)
+   * comes to once this run's own summing up has cut it before it goes out, reckoned by where `check`
+   * cuts and with no model call: its older work (`olderWork`) gives way to a summary in the carried
+   * part. Where it fits already, nothing older than the work kept whole stands, or the compaction
+   * part is empty, nothing is cut and it comes to `tokens`. A summing up counted on that then does not
+   * happen (a hook blocks it, its summary comes back empty) is the request's own matter, as for any
+   * request in the middle of a run.
+   *
+   * A summary has no ceiling of its own today: its call is sent with no longest answer, so it may run
+   * to its model's longest reply. It is counted at its frame (the carried part laid around an empty
+   * summary) and `compaction.reserveTokens`, the considered room kept for an answer, which Pi's own
+   * compaction holds a summary within; when the summary is given a ceiling of its own, it is counted
+   * at that.
+   */
+  async reckon(request: { messages: readonly AgentMessage[]; to: number; tokens: number }, window: number | undefined): Promise<number> {
+    const d = this.#d;
+    if (window === undefined || window <= 0) return request.tokens;
+    const fits = window - d.settings.reserveTokens;
+    if (request.tokens <= fits) return request.tokens;
+    const ratio = this.#summarizer.ratio();
+    const pictures = d.terms.pictureTokens;
+    const keep = Math.min(d.settings.keepRecentTokens, Math.floor(fits / 2));
+    const work = olderWork(request.messages, request.to, keep, ratio, pictures, this.#summaries);
+    if (work === undefined) return request.tokens;
+    const parts = await d.parts();
+    if ((parts.compaction?.render().text.trim() ?? "") === "") return request.tokens;
+    const frame = parts.carried?.render({ run: true, summary: "" }).text.trim() ?? "";
+    const summary = weigh([{ role: "user", content: frame, timestamp: 0 }], ratio, pictures) + d.settings.reserveTokens;
+    return request.tokens - weigh(request.messages.slice(work.from, work.to), ratio, pictures) + summary;
+  }
+
   /** What to put in place before `request` goes out: nothing, or the spans the compaction gives. */
   async check(request: PendingRequest): Promise<readonly RequestSpan[] | undefined> {
     const d = this.#d;

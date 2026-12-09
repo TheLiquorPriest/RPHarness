@@ -41,7 +41,7 @@ import { assistantMessage, promptMessages, systemMessage, userMessage } from "..
 import { type NamedText, partsOf, sentOf } from "../harness/parts";
 import { placed } from "../harness/requests";
 import type { AgentSettings } from "../harness/settings";
-import { type AgentOutcome, AgentRunner, type Budget, firstRequestTokens, madeAs, type CallTerms, type DescribeMessage, type KeepRequest, type LoopMaker, type LoopToolResult, type ParentCall, type QuestionRules, type RunnerOptions, type RunnerTexts, type RunTrace, type ToolGate, type Work, type WorkInput, type WorkOptions } from "../loop";
+import { type AgentOutcome, AgentRunner, type Budget, type FirstRequest, firstRequest, madeAs, type CallTerms, type DescribeMessage, type KeepRequest, type LoopMaker, type LoopToolResult, type ParentCall, type QuestionRules, type RunnerOptions, type RunnerTexts, type RunTrace, type ToolGate, type Work, type WorkInput, type WorkOptions } from "../loop";
 import { PlaceLine } from "../loop/line";
 import { type CompactFacts, Compactor, saveBeforeCompaction } from "../sessions/compact";
 import { charsFor, promptTokens, tokensOf } from "../model/tokens";
@@ -273,6 +273,8 @@ interface Member {
   texts?: Map<string, string>;
   /** Its model's limits: what each start of its work is weighed against (`#tooLarge`). Absent for one the team was handed made (the turn's writer), whose starts its maker weighs. */
   limits?: ModelLimits;
+  /** Its run's own compaction, which a start of it reckons the cut of (`#tooLarge`); none where the team compacts nothing. */
+  compactor?: Compactor;
   /** It holds `window` and has a window: what it is given at hand on a continuation is its line, a thing of its window. */
   holds?: boolean;
   /** Its gate and the ratio it is counted at: what it is given again is laid through its door and measured at its ratio, as at its start. */
@@ -311,6 +313,8 @@ interface Made {
   /** Its definition's count of messages after its first answer. */
   most?: number;
   limits: ModelLimits;
+  /** Its run's own compaction (`Member.compactor`). */
+  compactor?: Compactor;
   again: Map<string, string | undefined>;
   /** Each text it was handed, by the name it was found under, and whether it holds a window for what is given at hand (`Member.texts`, `Member.holds`). */
   texts?: Map<string, string>;
@@ -381,6 +385,8 @@ export interface FirstAgent {
   model: AgentModel["model"];
   /** Its model's limits: what a start of it that goes on from earlier work is weighed against (`weigh`). */
   limits: ModelLimits;
+  /** Its run's own compaction, which that weighing reckons the cut of. */
+  compactor?: Compactor;
   /** A talk's agent's first message after the user's, where what its opening block is made from changed since the thread's last message (`guidance_changed`). */
   told?: AgentMessage;
 }
@@ -741,7 +747,7 @@ export class Team implements TeamWork {
       return typeof details === "object" && details !== null && !Array.isArray(details) && details.tooLarge !== undefined ? made : undefined;
     }
     const messages = await work(made.model);
-    const tooLarge = this.#tooLarge(made.ref, made.ref.definition, made.limits, () => made.runner.startTokens(this.#summarizes() ? [] : messages), [], made.door?.ratio() ?? this.#ratioOf(made.ref), loaded);
+    const tooLarge = await this.#tooLarge(made.ref, made.ref.definition, made.limits, () => made.runner.startRequest(messages), made.compactor, [], made.door?.ratio() ?? this.#ratioOf(made.ref), loaded);
     if (tooLarge !== undefined) {
       this.#started -= 1;
       return tooLarge;
@@ -962,7 +968,7 @@ export class Team implements TeamWork {
   /** A made agent as a member of the team, its own session opened and its gauge set: it stands at `level`, under `parent`'s call, on `task`. */
   #member(made: Made, level: number, parent: ParentCall, task: string, kept: boolean, purpose: string | undefined): Member {
     const d = this.#d;
-    const member: Member = { ref: made.ref, runner: made.runner, level, parent, messages: 0, waiting: false, kept, ending: false, over: false, away: 0, owed: false, task, ...(purpose !== undefined ? { for: purpose } : {}), again: made.again, ...(made.texts !== undefined ? { texts: made.texts } : {}), ...(made.holds !== undefined ? { holds: made.holds } : {}), ...(made.door !== undefined ? { door: made.door } : {}), found: made.found, session: made.session, ...(made.most !== undefined ? { most: made.most } : {}), ...(made.anchor !== undefined ? { anchor: made.anchor } : {}), limits: made.limits };
+    const member: Member = { ref: made.ref, runner: made.runner, level, parent, messages: 0, waiting: false, kept, ending: false, over: false, away: 0, owed: false, task, ...(purpose !== undefined ? { for: purpose } : {}), again: made.again, ...(made.texts !== undefined ? { texts: made.texts } : {}), ...(made.holds !== undefined ? { holds: made.holds } : {}), ...(made.door !== undefined ? { door: made.door } : {}), found: made.found, session: made.session, ...(made.most !== undefined ? { most: made.most } : {}), ...(made.anchor !== undefined ? { anchor: made.anchor } : {}), limits: made.limits, ...(made.compactor !== undefined ? { compactor: made.compactor } : {}) };
     this.#members.set(member.ref.id, member);
     d.session?.(member.ref, "agent", parent, made.laidAt);
     d.gauge?.(member.ref, made.limits);
@@ -1026,7 +1032,7 @@ export class Team implements TeamWork {
     if (!("runner" in made)) return made;
     this.#d.gauge?.(made.ref, made.limits);
     this.#d.session?.(made.ref, "job", parent, made.laidAt);
-    return { ref: made.ref, runner: made.runner, given: made.given, missing: made.missing, sent: made.sent, model: made.model, limits: made.limits };
+    return { ref: made.ref, runner: made.runner, given: made.given, missing: made.missing, sent: made.sent, model: made.model, limits: made.limits, ...(made.compactor !== undefined ? { compactor: made.compactor } : {}) };
   }
 
   /**
@@ -1035,7 +1041,7 @@ export class Team implements TeamWork {
    * that says it was not started, with the sizes, or undefined where it fits.
    */
   async weigh(first: FirstAgent, start: readonly AgentMessage[]): Promise<LoopToolResult | undefined> {
-    return this.#tooLarge(first.ref, first.ref.definition, first.limits, () => first.runner.startTokens(this.#summarizes() ? [] : start, !this.#summarizes()), [], this.#ratioOf(first.ref), await this.#load());
+    return this.#tooLarge(first.ref, first.ref.definition, first.limits, () => first.runner.startRequest(start), first.compactor, [], this.#ratioOf(first.ref), await this.#load());
   }
 
   /**
@@ -1064,7 +1070,7 @@ export class Team implements TeamWork {
       if (line !== "") told = userMessage(line, this.#d.trace.clock.now());
       opened.made({ snapshot: block.snapshot, ...(block.skills !== "" ? { skills: block.skills } : {}) });
     }
-    return { ref: made.ref, runner: made.runner, given: made.given, missing: made.missing, sent: made.sent, model: made.model, limits: made.limits, ...(told !== undefined ? { told } : {}) };
+    return { ref: made.ref, runner: made.runner, given: made.given, missing: made.missing, sent: made.sent, model: made.model, limits: made.limits, ...(made.compactor !== undefined ? { compactor: made.compactor } : {}), ...(told !== undefined ? { told } : {}) };
   }
 
   /** An agent made from its definition and ready to start, or the answer that says why none can be. */
@@ -1237,16 +1243,15 @@ export class Team implements TeamWork {
       ...(d.cache !== undefined ? { cache: () => d.cache?.() } : {}),
       describe: agentWindow !== undefined ? windowed(agentWindow, parts) : parts,
     };
-    // Never cut, never silent (§10.5): its first request (its block, a writer's prompt and opening, its brief and all it is given, its tools, a prefilled start, and the work its conversation goes on from: a job's taken up, a standing session's next stretch) is counted as its runner will count it; past its room, nothing starts and its caller is told the sizes, to decide.
-    // The agent the user talks with stands where a turn's lead does: its thread's older work is summarized as it goes, and is not what its start is weighed on.
+    // Never cut, never silent (§10.5): its first request (its block, a writer's prompt and opening, its brief and all it is given, its tools, a prefilled start, and the work its conversation goes on from: a job's taken up, a standing session's next stretch, a talk's thread) is counted as its runner will count it, once its run's own summing up has cut what it will; past its room, nothing starts and its caller is told the sizes, to decide.
     const per = ratio();
     // A stretch's input is laid as its first message, where an agent of a brief has its brief in its fixed context.
     const start = inBrief ? [] : [userMessage(joined([call.shared ?? "", call.brief, ...asLaid.map((item) => item.text)]), d.trace.clock.now())];
-    const goesOn = origin.talk === true || this.#summarizes() ? [] : (origin.loop?.held ?? []);
-    const tooLarge = this.#tooLarge(ref, definition.name, model.limits, () => firstRequestTokens(options, [...goesOn, ...start], per), asLaid, per, loaded);
+    const compactor = this.#compactor(ref, model, connection.label, session, options);
+    const tooLarge = await this.#tooLarge(ref, definition.name, model.limits, () => firstRequest(options, [...(origin.loop?.held ?? []), ...start], per), compactor, asLaid, per, loaded);
     if (tooLarge !== undefined) return tooLarge;
     // What it asks of its window first at the point before each request, then compaction where it asks nothing.
-    const inner = this.#compactor(ref, model, connection.label, session, options)?.point(model.limits.contextWindow?.tokens);
+    const inner = compactor?.point(model.limits.contextWindow?.tokens);
     const point = agentWindow !== undefined ? agentWindow.point(inner) : inner;
     // On a seat a kept one lives under a task of its own, past the call that made it, until its turn's or job's work is over.
     const anchor = origin.loop === undefined && call.keep === true && (origin.operation === "sub" || origin.operation === "task") ? await d.loops.kept?.() : undefined;
@@ -1273,7 +1278,7 @@ export class Team implements TeamWork {
       agentWindow.place(homes, givenThings(message, blocks, homes, "brief"));
       return await agentWindow.lay(message);
     };
-    return { ref, runner, given: [...promptSent.map((item) => item.name), ...attachments.map((block) => block.name)], missing: given.missing, reports, sent: [...openedSent, ...promptSent, ...sentOf(asLaid, chosen, ratio())], found, limits: model.limits, again, texts: new Map(given.blocks.map((block) => [block.name, block.text])), holds: holds && agentWindow !== undefined, door: { gate, ratio }, session, ...(sized ? { laidAt } : {}), model: model.model, ...(limits?.messages !== undefined ? { most: limits.messages } : {}), ...(anchor !== undefined ? { anchor } : {}), ...handed, ...(stand !== undefined ? { input } : {}) };
+    return { ref, runner, given: [...promptSent.map((item) => item.name), ...attachments.map((block) => block.name)], missing: given.missing, reports, sent: [...openedSent, ...promptSent, ...sentOf(asLaid, chosen, ratio())], found, limits: model.limits, ...(compactor !== undefined ? { compactor } : {}), again, texts: new Map(given.blocks.map((block) => [block.name, block.text])), holds: holds && agentWindow !== undefined, door: { gate, ratio }, session, ...(sized ? { laidAt } : {}), model: model.model, ...(limits?.messages !== undefined ? { most: limits.messages } : {}), ...(anchor !== undefined ? { anchor } : {}), ...handed, ...(stand !== undefined ? { input } : {}) };
   }
 
   /**
@@ -1439,10 +1444,11 @@ export class Team implements TeamWork {
       ...(start.for !== undefined ? { purpose: start.for } : {}),
       describe: agentWindow !== undefined ? windowed(agentWindow, describe) : describe,
     };
-    const inner = this.#compactor(ref, model, connection.label, session, options)?.point(model.limits.contextWindow?.tokens);
+    const compactor = this.#compactor(ref, model, connection.label, session, options);
+    const inner = compactor?.point(model.limits.contextWindow?.tokens);
     const point = agentWindow !== undefined ? agentWindow.point(inner) : inner;
     // Its first request holds everything its caller's did up to the call, its answers to the calls and its brief: weighed as every start is, before its conversation is made.
-    const tooLarge = this.#tooLarge(ref, definition.name, model.limits, () => firstRequestTokens(options, [...source.work, ...answered, briefLaid], ratio()), attachments, ratio(), loaded);
+    const tooLarge = await this.#tooLarge(ref, definition.name, model.limits, () => firstRequest(options, [...source.work, ...answered, briefLaid], ratio()), compactor, attachments, ratio(), loaded);
     if (tooLarge !== undefined) return tooLarge;
     // On a seat it is a fork of its caller's conversation, which holds its caller's work up to the answer already: it starts from what follows. Asked apart from a seat's call, it is a conversation of its own, which starts from its caller's work as the fork sees it.
     const forked = await d.loops.fork(ctx.callId);
@@ -1460,6 +1466,7 @@ export class Team implements TeamWork {
       sent: sentOf(attachments.map((item) => ({ name: item.name, text: laidText.get(item.name) ?? item.text })), wanted, ratio()),
       found,
       limits: model.limits,
+      ...(compactor !== undefined ? { compactor } : {}),
       again: new Map(),
       ...(holds && agentWindow !== undefined ? { holds: true } : {}),
       door: { gate, ratio },
@@ -1473,33 +1480,23 @@ export class Team implements TeamWork {
   /**
    * Where every start of an agent of the team is weighed (§10.5), whatever its kind: a helper, a
    * fork, a kept one continued, one gone on with after a restart, a job's first agent, a standing
-   * session's piece. `size` is its first request by the one count of a first request
-   * (`firstRequestTokens`, or its runner's `startTokens` where it is made already): the request that
-   * will be sent, the work it goes on from among it where nothing will summarize that work first
-   * (`#summarizes`); its room, its model's window less the reserve for its reply. Past it, nothing
-   * starts, the log says so, and the answer tells its caller the sizes, to decide; undefined where it
-   * fits, or its model's window is not known.
+   * session's piece, a talk's agent. `request` is its first request as its runner lays it
+   * (`firstRequest`, or its runner's `startRequest` where it is made already), the work it goes on
+   * from among it; with `compactor`, its run's own, as that request will be sent once its run has
+   * summed up what it will before the request goes out (`Compactor.reckon`), else whole. Its room is
+   * its model's window less the reserve for its reply. Past it, nothing starts, the log says so, and
+   * the answer tells its caller the sizes, to decide; undefined where it fits, or its model's window
+   * is not known.
    */
-  #tooLarge(ref: AgentRef, name: string, limits: ModelLimits, size: () => number, attachments: readonly NamedText[], ratio: number, loaded: Loaded): LoopToolResult | undefined {
+  async #tooLarge(ref: AgentRef, name: string, limits: ModelLimits, request: () => FirstRequest, compactor: Compactor | undefined, attachments: readonly NamedText[], ratio: number, loaded: Loaded): Promise<LoopToolResult | undefined> {
     const window = limits.contextWindow?.tokens;
     if (window === undefined || window <= 0) return undefined;
-    const start = size();
+    const laid = request();
+    const start = compactor === undefined ? laid.tokens : await compactor.reckon(laid, window);
     const room = window - (this.#d.compaction?.()?.reserveTokens ?? 0);
     if (start <= room) return undefined;
     this.#d.env.log.info("A sub-agent was not started: what it starts with would not fit its model.", { agent: ref.id, size: start, room });
     return { ...answer(loaded.words("too_large", { agent: name, size: start, room, attachments: attachments.map((block) => ({ name: block.name, tokens: tokensOf(block.text, ratio) })) }), true), details: { tooLarge: { start, room } } };
-  }
-
-  /**
-   * Whether the team's agents are compacted (`TeamDeps.compaction`): where they are, an agent's own
-   * earlier work, which a start goes on from (a standing session's next stretch, a job taken up, a
-   * helper continued or gone on with), is summarized by its run's point at its first request where it
-   * would not fit, so its start is weighed on what is not: its opening, its fixed context and what it
-   * is started with. A fork's work is its caller's, which its point does not summarize: it is weighed
-   * whole whatever this says.
-   */
-  #summarizes(): boolean {
-    return this.#d.compaction?.() !== undefined;
   }
 
   /** The characters to a token an agent of the run is counted at, as its runner counts it; one with no runner of the run's, its definition's setting. */
@@ -1731,7 +1728,7 @@ export class Team implements TeamWork {
     d.gauge?.(made.ref, made.limits);
     d.session?.(made.ref, "standing", input.parent, made.laidAt);
     // Its input is laid only once it is made: its first request is weighed with it then, the work its conversation goes on from among it.
-    const weigh = async (start: readonly AgentMessage[]): Promise<LoopToolResult | undefined> => this.#tooLarge(made.ref, made.ref.definition, made.limits, () => made.runner.startTokens(start, !this.#summarizes()), [], this.#ratioOf(made.ref), await this.#load());
+    const weigh = async (start: readonly AgentMessage[]): Promise<LoopToolResult | undefined> => this.#tooLarge(made.ref, made.ref.definition, made.limits, () => made.runner.startRequest(start), made.compactor, [], this.#ratioOf(made.ref), await this.#load());
     return { ref: made.ref, runner: made.runner, given: made.given, missing: made.missing, sent: made.sent, handed: made.handed?.text ?? "", items: made.handed?.items ?? {}, ...(made.input !== undefined ? { input: made.input } : {}), ...(input.warmBetween !== undefined ? { warmAfter: true } : {}), weigh };
   }
 
@@ -2136,7 +2133,7 @@ export class Team implements TeamWork {
     const input = await this.#continuing(member, text, again.atHand);
     // Its next stretch's first request holds all its work so far: weighed as every start is.
     const start = "messages" in input ? input.messages : [userMessage("message" in input ? input.message : "", this.#d.trace.clock.now())];
-    const tooLarge = member.limits === undefined ? undefined : this.#tooLarge(member.ref, member.ref.definition, member.limits, () => member.runner.startTokens(start, !this.#summarizes()), again.atHand ?? [], member.door?.ratio() ?? this.#ratioOf(member.ref), loaded);
+    const tooLarge = member.limits === undefined ? undefined : await this.#tooLarge(member.ref, member.ref.definition, member.limits, () => member.runner.startRequest(start), member.compactor, again.atHand ?? [], member.door?.ratio() ?? this.#ratioOf(member.ref), loaded);
     if (tooLarge !== undefined) {
       free();
       member.messages -= 1;

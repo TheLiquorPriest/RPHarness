@@ -1,11 +1,17 @@
 // The harness's watches on the files guidance is loaded from (`src/harness/watches.ts`), over a file port whose watch
 // the test drives: a reader kept by them reads again only where a watch is not whole or reported a change; lost
 // events, a stop, a watch that cannot be set and one that can only poll each make every check read, the log saying
-// so once; a watch stands again after lost events. Every name is invented.
-import { describe, expect, test } from "bun:test";
-import type { FileChange, FilesPort, FileWatcher, Layer, Log, Refused, Scope, UserScope, WatchTarget } from "../../src/contract";
+// so once; a watch stands again after lost events. And through real turns on the folder host with its watch, the
+// shipped default, each change made once the watches stand and told at the request after the harness heard of it: a
+// file an agent reads, changed while its work goes on, and a file switched off between two calls of the lead.
+// Every name is invented.
+import { afterEach, describe, expect, test } from "bun:test";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import type { FileChange, FilesPort, FileWatcher, Layer, Log, Refused, Scope, TurnRequest, UserScope, WatchTarget } from "../../src/contract";
 import { FileError } from "../../src/hosts/disk";
 import { Watches } from "../../src/harness/watches";
+import { request, type Stage, stage, textOf } from "./support";
 
 const SCOPE: Scope = { user: "reader", chat: "lighthouse", session: "s1" };
 const LAYERS: Layer[] = [
@@ -187,5 +193,115 @@ describe("a reader kept by the watches", () => {
     await kept();
     expect(reads()).toBe(1);
     await watches.close();
+  });
+});
+
+/**
+ * The folder host's file port as the harness is given it, hearing what its watches are told: how many watches stand,
+ * and each view path reported to the harness, after the harness was told it.
+ */
+function heard(): { wrap: (inner: FilesPort) => FilesPort; until: (what: () => boolean) => Promise<void>; stood: () => number; paths: string[] } {
+  let stood = 0;
+  const paths: string[] = [];
+  const waiting = new Set<() => void>();
+  const wake = () => {
+    for (const one of waiting) one();
+  };
+  const until = (what: () => boolean): Promise<void> => {
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    if (what()) resolve();
+    else {
+      // The platform's watch is what is waited on: it reports within about two seconds where it is native.
+      const timer = setTimeout(() => reject(new Error("The watch did not tell the harness in 10 s.")), 10_000);
+      const one = () => {
+        if (!what()) return;
+        clearTimeout(timer);
+        waiting.delete(one);
+        resolve();
+      };
+      waiting.add(one);
+    }
+    return promise;
+  };
+  const wrap = (inner: FilesPort): FilesPort => {
+    const watch = inner.watch;
+    if (watch === undefined) throw new Error("The folder host gives a watch.");
+    return {
+      ...inner,
+      watch: async (scope, targets, onChange) => {
+        const made = await watch.call(inner, scope, targets, (change) => {
+          onChange(change);
+          if (change.kind === "paths") paths.push(...change.paths);
+          wake();
+        });
+        if (!("status" in made)) stood += 1;
+        wake();
+        return made;
+      },
+    };
+  };
+  return { wrap, until, stood: () => stood, paths };
+}
+
+describe("through real turns, the watch standing", () => {
+  let open: Stage | undefined;
+  afterEach(async () => {
+    await open?.close();
+    open = undefined;
+  });
+  const REPLY = { pieces: [{ text: "<reply>Wren counts the candles.</reply>" }] };
+  const turn = (id: string): TurnRequest => request(id, { lead: "lead" });
+
+  test("a file an agent reads, changed while its work goes on, is told in its next message once the watch has told the harness", async () => {
+    const lead = "---\nname: lead\ndescription: Fixture lead.\nmodel: default\ntools: [delegate]\ngiven: [prompt:*, briefing]\n---\nFixture lead: you run the turn.\n";
+    const keeper = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [file_read]\nreads: [ALL-AGENTS]\n---\nFixture keeper: keep the books.\n";
+    const ear = heard();
+    let s: Stage | undefined;
+    s = open = await stage({
+      filesPort: ear.wrap,
+      files: { ".agents/lead.md": lead, ".agents/keeper.md": keeper, "ALL-AGENTS.md": "Fixture rule for all: keep to the log.\n" },
+      answers: [
+        { pieces: [{ call: "delegate", args: { agent: "keeper", brief: "Keep the books." } }] },
+        { pieces: [{ call: "file_read", args: { path: "persistent-workspace/ledger.md" } }] },
+        async () => {
+          // The keeper's check before this call has read the files, and kept them by the watches: the change is made, and heard, after it, while its second call is answered.
+          await ear.until(() => ear.stood() >= 2);
+          await writeFile(join(s!.dir, "files", "ALL-AGENTS.md"), "Fixture rule for all: the log is closed.\n");
+          await ear.until(() => ear.paths.some((path) => path === "@global/ALL-AGENTS.md" || path === "@global/"));
+          return { pieces: [{ call: "file_read", args: { path: "persistent-workspace/tide.md" } }] };
+        },
+        { pieces: [{ text: "The books are kept." }] },
+        REPLY,
+      ],
+    });
+    expect((await s.turn(turn("t1"))).outcome.status).toBe("released");
+    const [, , second, third] = s.model.requests;
+    const notice = (text: string) => text.includes("@global/ALL-AGENTS.md was changed since this session opened.");
+    expect(second!.messages.map((message) => textOf(message)).some(notice)).toBe(false);
+    const told = third!.messages.slice(second!.messages.length).map((message) => textOf(message));
+    expect(told.find(notice)).toContain("Fixture rule for all: the log is closed.");
+  });
+
+  test("a file switched off between two calls of the lead, once the watch has told the harness, is off at the run's end: the rule that needs it does not fire", async () => {
+    const lead = "---\nname: lead\ndescription: Fixture lead.\nmodel: default\ntools: [file_read]\nreads: [TURN]\ngiven: [prompt:*, briefing]\n---\nFixture lead: you run the turn.\n";
+    const leaving = { ".rules/history-leaving.md": "---\ndescription: Fixture history-leaving.\nagents: [lead]\nneeds: TURN\nat: run-end\nrepeat: once per turn\n---\nFixture: the record is behind the window.\n" };
+    const ear = heard();
+    let s: Stage | undefined;
+    s = open = await stage({
+      filesPort: ear.wrap,
+      files: { ".agents/lead.md": lead, "TURN.md": "Fixture turn: keep the record ahead of the window.\n", ...leaving },
+      answers: [
+        { pieces: [{ call: "file_read", args: { path: "persistent-workspace/tide.md" }, id: "r-1" }] },
+        async () => {
+          await ear.until(() => ear.stood() >= 2);
+          await writeFile(join(s!.dir, "files", "chats/wren-hale/lighthouse/config.yml"), "stack: { off: [TURN] }\n");
+          await ear.until(() => ear.paths.some((path) => path === "config.yml" || path === ""));
+          return REPLY;
+        },
+      ],
+    });
+    expect((await s.turn(turn("t1"))).outcome.status).toBe("released");
+    expect(s.trace.of("rule_fired").map((record) => record.event.firing.rule)).toEqual([]);
+    expect(s.model.requests).toHaveLength(2);
   });
 });

@@ -246,3 +246,20 @@ test("a definition written as one file that names code mode where the owner has 
   expect(await said()).toEqual([]);
   expect((await s.harness.external.list(scope)).filter((entry) => entry.kind === "code-mode").map((entry) => entry.state)).toEqual(["on"]);
 }, 30_000);
+
+test("a model's own call whose id ends as a script's call's or a found tool's would is the model's: traced as its own, its answer in its next request", async () => {
+  const s = (open = await stage({
+    files: { ".agents/lead.md": LEAD },
+    switches: switches("on"),
+    tools: { tide_read: { tier: "read", description: "Fixture: reads the tide.", run: async () => said("The tide is high.") } },
+    answers: [{ pieces: [{ call: "tide_read", args: {}, id: "toolu-1/c1" }, { call: "tide_read", args: {}, id: "toolu-2/found" }] }, { pieces: [{ text: "<reply>Fixture.</reply>" }] }],
+  }));
+  expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
+  for (const id of ["toolu-1/c1", "toolu-2/found"]) {
+    const started = s.trace.of("tool_started").find((record) => record.event.callId === id);
+    expect(started?.event.tool).toBe("tide_read");
+    expect(started?.event.via).toBeUndefined();
+    const answered = s.model.requests[1]?.messages.find((message) => message.role === "toolResult" && message.toolCallId === id);
+    expect(answered?.role === "toolResult" ? answered.content : undefined).toEqual([{ type: "text", text: "The tide is high." }]);
+  }
+}, 30_000);

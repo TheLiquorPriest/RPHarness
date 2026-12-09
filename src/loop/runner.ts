@@ -49,7 +49,7 @@ import type { ChannelMarks, TextChannel } from "./channel";
 import type { Fired, Judged, Judgment, QuestionRules, RunEndRules, StreamFired, StreamRules } from "./rules";
 import type { Counting, ParentCall, RunTrace } from "./trace";
 import type { AgentLimits, AgentLoop, AgentOutcome, Bounded, CallAnswer, CallBefore, CallCounts, CallEnding, CallPass, LoopCalls, LoopHeldTool, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, Joins, KeepRequest, LoopClock, LoopMaker, LoadedTools, LoopOptions, LoopTool, LoopToolCtx, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, SpentAside, ToolGate } from "./types";
-import { isCutOff, isEmptyAnswer, scriptCallOf } from "./types";
+import { isCutOff, isEmptyAnswer } from "./types";
 
 /** The opening block a runner lays first in every request: its instructions and the tools it declares, as pi-ai lays them. Undefined where it has neither. */
 export function openingBlock(instructions: string | undefined, tools: readonly LoopTool[]): SystemMessage | undefined {
@@ -511,6 +511,8 @@ export class AgentRunner {
   readonly #tools = new Map<string, LoopHeldTool>();
   /** Its tools as the runner runs them, by name. */
   readonly #own = new Map<string, LoopTool>();
+  /** The calls a script of code mode is making now, each to the codemode call whose script made it, as Pi's record of the call says (`LoopCalls.script`). */
+  readonly #scripts = new Map<string, string>();
   /** The found tool each carrier's call is running as itself (`runAs`), by the carrier's call id: the tool, the arguments it was sent (with what the harness added), and those its agent was handed it without that the call sent anyway. */
   readonly #found = new Map<string, { tool: LoopTool; args: JsonObject; leftOut: readonly string[] }>();
   /** Its tools that carry a call of another tool (`LoopTool.carrier`). */
@@ -600,6 +602,7 @@ export class AgentRunner {
     };
     const calls: LoopCalls = {
       before: (callId, tool, args, signal, pass) => this.#before(callId, tool, args, signal, pass),
+      script: (callId, codemode) => void (codemode === undefined ? this.#scripts.delete(callId) : this.#scripts.set(callId, codemode)),
       cut: (callId, tool) => this.#wrote(callId, tool),
       takenDown: () => (this.#stint?.halt?.status === "stopped" ? "stopped" : "ended"),
       execute: (callId, tool, args, signal) => this.#execute(callId, tool, args, signal),
@@ -1802,7 +1805,7 @@ export class AgentRunner {
         const args = event.args as JsonValue;
         // A carrier's call is traced as the tool it runs (`runAs`); one that runs none is traced as itself when it ends.
         if (this.#carriers.has(event.toolName)) stint.carried.set(event.toolCallId, { args });
-        else this.#emit(stint, { kind: "tool_started", callId: event.toolCallId, tool: event.toolName, args, ...(scriptCallOf(event.toolCallId) !== undefined ? { via: "codemode" as const } : {}) });
+        else this.#emit(stint, { kind: "tool_started", callId: event.toolCallId, tool: event.toolName, args, ...(this.#scripts.has(event.toolCallId) ? { via: "codemode" as const } : {}) });
         return;
       }
       case "tool_execution_end": {
@@ -1992,7 +1995,7 @@ export class AgentRunner {
     }
     if (this.#carriers.has(name)) return undefined;
     // A script's call of a tool it may not call (one the model alone calls, or one its agent does not hold) is answered as a call of a tool nobody holds, and never runs.
-    if (scriptCallOf(id) !== undefined && !this.#scriptMay(name)) {
+    if (this.#scripts.has(id) && !this.#scriptMay(name)) {
       const line = this.#o.texts.notFound?.({ tool: name });
       return this.#blocked(stint, { agent: this.agent, callId: id, tool: name, args }, { content: line === undefined ? [] : [{ type: "text", text: line }] }, []);
     }
@@ -2026,7 +2029,7 @@ export class AgentRunner {
       this.#ruled(stint, call, before.hold, "hold");
       for (const fired of before.remind) this.#ruled(stint, call, fired, "remind");
       const reminded = before.remind.map((fired) => fired.text.trimEnd());
-      const script = scriptCallOf(id);
+      const script = this.#scripts.get(id);
       if (script !== undefined) this.#noted(stint, script, reminded);
       return this.#blocked(stint, call, { content: [{ type: "text", text: before.hold.text.trimEnd() }] }, script !== undefined ? [] : reminded);
     }
@@ -2167,7 +2170,7 @@ export class AgentRunner {
     stint.read.set(call.callId, read);
     const text = read.map((part) => (part.type === "text" ? part.text : "")).join("");
     // What a script gets is no part of the model's request.
-    if (scriptCallOf(call.callId) === undefined) stint.reading.set(call.callId, tokensOf(text, this.#ratio()));
+    if (!this.#scripts.has(call.callId)) stint.reading.set(call.callId, tokensOf(text, this.#ratio()));
     return { block: true };
   }
 
@@ -2214,7 +2217,7 @@ export class AgentRunner {
    * to the bound as a tool's own answer is.
    */
   async #after(id: string, name: string, given: JsonValue, ending: CallEnding, signal: AbortSignal | undefined): Promise<CallAnswer> {
-    const script = scriptCallOf(id);
+    const script = this.#scripts.get(id);
     if (script !== undefined) return this.#scriptAfter(id, script, name, given, ending, signal);
     const stint = this.#stint;
     const args = this.#argsOf(id, name, given);
@@ -2266,7 +2269,7 @@ export class AgentRunner {
   }
 
   /**
-   * The steps after a call a script of code mode made (`scriptCallOf`): the rules on its result and his
+   * The steps after a call a script of code mode made (`LoopCalls.script`): the rules on its result and his
    * hooks after it, as after a call of the agent's own, each firing traced under the call's own id.
    * What the script gets is the tool's answer whole as the gate kept it: the door does not cut it, and
    * no part of it is the model's request. The texts of the rules that remind on it are said after the

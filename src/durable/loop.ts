@@ -286,11 +286,12 @@ export class DurableLoop implements AgentLoop {
   }
 
   /**
-   * Before a call a script of code mode made (Pi's `beforeTool` of a call nested under the codemode
-   * call, keyed `c<n>`): it begins, once, traced as the script's (`via: "codemode"`), and the
+   * Before a call a script of the codemode call `codemode` made (Pi's `beforeTool` of a call nested
+   * under it, by a key other than a found tool's, as Pi's record of its parent says): it begins, once, traced as the script's (`via: "codemode"`), and the
    * runner's steps before it decide whether it runs, under its own id, as for a call of the agent's own.
    */
-  async beforeScript(callId: string, tool: string, args: JsonObject, pass: CallPass, signal: AbortSignal | undefined): Promise<Decided> {
+  async beforeScript(callId: string, codemode: string, tool: string, args: JsonObject, pass: CallPass, signal: AbortSignal | undefined): Promise<Decided> {
+    this.#calls.script(callId, codemode);
     if (!this.#scriptBegun.has(callId)) {
       this.#scriptBegun.add(callId);
       this.#emit({ type: "tool_execution_start", toolCallId: callId, toolName: tool, args });
@@ -299,8 +300,9 @@ export class DurableLoop implements AgentLoop {
   }
 
   /** A call a script made (Pi's `execute` of the nested call): its tool, run by the runner as a call of the agent's own. */
-  async executeScript(callId: string, tool: string, args: JsonObject, signal: AbortSignal | undefined): Promise<ToolExecutionResult> {
+  async executeScript(callId: string, codemode: string, tool: string, args: JsonObject, signal: AbortSignal | undefined): Promise<ToolExecutionResult> {
     await this.#running.promise;
+    this.#calls.script(callId, codemode);
     const ran = await this.#calls.execute(callId, tool, args, signal);
     return { output: ran.content, ...(ran.error === true ? { isError: true } : {}), ...(ran.data !== undefined ? { structuredOutput: ran.data } : {}), ...(ran.usage !== undefined ? { usage: ran.usage } : {}) };
   }
@@ -311,7 +313,8 @@ export class DurableLoop implements AgentLoop {
    * answer of a script's calls. One a restart or a stop cut off is answered in the runner's words for
    * a call cut off, which the script gets as a failure.
    */
-  async afterScript(callId: string, tool: string, args: JsonObject, result: ToolExecutionResult, code: string | undefined, signal: AbortSignal | undefined): Promise<ToolExecutionResult> {
+  async afterScript(callId: string, codemode: string, tool: string, args: JsonObject, result: ToolExecutionResult, code: string | undefined, signal: AbortSignal | undefined): Promise<ToolExecutionResult> {
+    this.#calls.script(callId, codemode);
     let answer: { content: ToolContent[]; isError: boolean; details?: JsonValue };
     if (code === "interrupted" || code === "restart_limit" || code === "aborted" || code === "abandoned") {
       // A tool a restart cut off may have done its work: a write of it breaks the row of the same call.
@@ -321,6 +324,7 @@ export class DurableLoop implements AgentLoop {
     } else answer = await this.#calls.after(callId, tool, args, endingOf(result, code), signal);
     this.#scriptBegun.delete(callId);
     this.#emit({ type: "tool_execution_end", toolCallId: callId, toolName: tool, result: { content: [...answer.content], details: answer.details }, isError: answer.isError });
+    this.#calls.script(callId, undefined);
     // A failure's words are what the script's call rejects with: Pi reads a tool that gives data by its diagnostics, never its text.
     const said = answer.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
     return { output: answer.content, isError: answer.isError, ...dataOf(result, answer.isError), ...(answer.details !== undefined ? { details: answer.details } : {}), ...(result.usage !== undefined ? { usage: result.usage } : {}), ...(answer.isError && said !== "" ? { diagnostics: [{ severity: "error" as const, code: SCRIPT_FAILED, message: said }] } : {}) };

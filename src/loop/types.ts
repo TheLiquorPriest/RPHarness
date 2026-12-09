@@ -159,6 +159,12 @@ export interface LoopCalls {
    * waited: its counts are its answer's, taken once for the answer, so they stand as they were.
    */
   before(callId: string, tool: string, args: JsonValue, signal: AbortSignal | undefined, pass?: CallPass): Promise<CallBefore>;
+  /**
+   * The call `callId` is one a script of the codemode call `codemode` made, as Pi's record of the call
+   * says (its parent and its key), never as its id looks: its steps are a script's until it is
+   * forgotten (`codemode` undefined), once its steps after are done.
+   */
+  script(callId: string, codemode: string | undefined): void;
   /** A call a restart cut off in its tool (`callId`: a found tool's, its carrier's): a write of its tool may have been made. */
   cut(callId: string, tool: string): Promise<void>;
   /** How a question of a call the work's end cut off was taken down: `stopped` where the work was stopped, else `ended`. */
@@ -180,15 +186,6 @@ export interface LoopCalls {
  */
 export const CUT_OFF = "rph.cutOff";
 
-/**
- * The codemode call whose script made a call, by the call's id: Pi keys a script's call of a tool
- * `c<n>` under its codemode call (`<codemode call>/c<n>`). None for any other call: the model's, or a
- * found tool's (`<carrier>/found`).
- */
-export function scriptCallOf(callId: string): string | undefined {
-  const at = callId.lastIndexOf("/c");
-  return at > 0 && /^\d+$/.test(callId.slice(at + 2)) ? callId.slice(0, at) : undefined;
-}
 
 /**
  * An answer that failed or was stopped before anything of it came: no text, no thinking, no call. It is

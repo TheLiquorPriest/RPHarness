@@ -307,7 +307,7 @@ export function codemodeTool(deps: CodemodeDeps): OwnTool {
       };
       try {
         const code = fieldsOf(args)["code"];
-        // Its script calls the agent's tools that a program may call (Pi's `callable`), each a call nested under this one, put through the runner's steps as a call of the agent's own (`scriptCallOf`).
+        // Its script calls the agent's tools that a program may call (Pi's `callable`), each a call nested under this one, put through the runner's steps as a call of the agent's own (`LoopCalls.script`).
         const result = await createCodemodeTool(options).execute({ code: typeof code === "string" ? code : "" }, api, pi.context);
         if ("kind" in result) throw new Error("Code mode's call parked, which it never does.");
         return { content: contentOf(result.output), ...(result.isError === true ? { error: true as const } : {}), ...(result.details !== undefined ? { details: result.details } : {}) };

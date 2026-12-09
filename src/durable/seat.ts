@@ -67,7 +67,7 @@ import { keepBeforeMigration } from "./schema";
 import { JOBS } from "./jobs";
 import { endKept, keptLoop } from "./kept";
 import { CUT_RESULTS, endsInCut, entriesOf, INPUT, type Item, messageOf, natural, PASSED, placedOf, QUEUED, rebuilt, START, unplaced, VIEW } from "./view";
-import { type Joins, type KeptAt, type KeptDocs, scriptCallOf } from "../loop/types";
+import type { Joins, KeptAt, KeptDocs } from "../loop/types";
 
 /** Pi's telemetry a seat opens Pi with: the host's context, or one the harness keeps for the seat (a recorder of a file beside its database, or one in memory), with its reader and, for one it keeps, its close after Pi's. */
 export interface SeatTelemetry {
@@ -1318,7 +1318,7 @@ export class Seat {
               const loop = await this.#loopFor(api.conversationId, hookContext);
               const pass = this.#pass(api, hookContext);
               // A found tool's call, nested under its carrier's, is asked about as itself, under the carrier's call; a call a script of code mode made, under its own id.
-              const decided = call.parent === undefined ? await loop.before(call.id, call.name, argumentsOf(call.arguments), pass, hookContext.abortSignal) : scriptCallOf(call.id) !== undefined ? await loop.beforeScript(call.id, call.name, argumentsOf(call.arguments), pass, hookContext.abortSignal) : await loop.beforeFound(call.parent.callId, call.name, argumentsOf(call.arguments), pass, hookContext.abortSignal);
+              const decided = call.parent === undefined ? await loop.before(call.id, call.name, argumentsOf(call.arguments), pass, hookContext.abortSignal) : call.parent.key !== FOUND ? await loop.beforeScript(call.id, call.parent.callId, call.name, argumentsOf(call.arguments), pass, hookContext.abortSignal) : await loop.beforeFound(call.parent.callId, call.name, argumentsOf(call.arguments), pass, hookContext.abortSignal);
               if (decided === undefined) return undefined;
               if (decided.sleep !== undefined) return { sleep: { signals: decided.sleep.map((key) => APPROVAL.key(key)) } };
               return decided.block !== undefined ? { block: decided.block } : decided.arguments !== undefined ? { arguments: decided.arguments } : undefined;
@@ -1334,13 +1334,13 @@ export class Seat {
               if (call.parent !== undefined) {
                 // A found tool's call, carried for the model's, is a model's call: data that does not fit is left out and told as a held call's is, and its carrier reads past Pi's failure of the nested call (`FOUND_FAILED`). A program's own call keeps its data for Pi to judge, unless its schema is none, which Pi is not given.
                 const misfit = this.#misfitOf(call.name, result, code);
-                const carried = call.id.endsWith(`/${FOUND}`);
+                const carried = call.parent.key === FOUND;
                 if (misfit !== undefined && (carried || misfit.kind === "schema")) {
                   this.#misfit?.(call.name, misfit);
                   const { structuredOutput: _dropped, ...rest } = result;
-                  return scriptCallOf(call.id) !== undefined ? loop.afterScript(call.id, call.name, argumentsOf(call.arguments), rest, code, hookContext.abortSignal) : loop.afterFound(call.parent.callId, call.name, argumentsOf(call.arguments), rest, code, hookContext.abortSignal);
+                  return !carried ? loop.afterScript(call.id, call.parent.callId, call.name, argumentsOf(call.arguments), rest, code, hookContext.abortSignal) : loop.afterFound(call.parent.callId, call.name, argumentsOf(call.arguments), rest, code, hookContext.abortSignal);
                 }
-                return scriptCallOf(call.id) !== undefined ? loop.afterScript(call.id, call.name, argumentsOf(call.arguments), this.#scriptData(call.name, result), code, hookContext.abortSignal) : loop.afterFound(call.parent.callId, call.name, argumentsOf(call.arguments), result, code, hookContext.abortSignal);
+                return !carried ? loop.afterScript(call.id, call.parent.callId, call.name, argumentsOf(call.arguments), this.#scriptData(call.name, result), code, hookContext.abortSignal) : loop.afterFound(call.parent.callId, call.name, argumentsOf(call.arguments), result, code, hookContext.abortSignal);
               }
               return loop.after(call.id, call.name, argumentsOf(call.arguments), this.#fitted(api.taskId, call.name, result, code), code, hookContext.abortSignal);
             },
@@ -1379,9 +1379,9 @@ export class Seat {
       outputLimits: { maxBytes: Number.POSITIVE_INFINITY, maxLines: Number.POSITIVE_INFINITY },
       execute: async (args, api, callContext): Promise<ToolExecutionResult | ToolPark> => {
         const loop = await this.#loopFor(api.conversationId, callContext);
-        // A found tool's call nested under its carrier's runs in the carrier's place; a call a script of code mode made runs as itself.
-        const parent = api.callId.endsWith(`/${FOUND}`) ? api.callId.slice(0, -FOUND.length - 1) : undefined;
-        return this.inCall(api, loop, callContext, () => (parent !== undefined ? loop.executeFound(parent, held.name, argumentsOf(args), callContext.abortSignal) : scriptCallOf(api.callId) !== undefined ? loop.executeScript(api.callId, held.name, argumentsOf(args), callContext.abortSignal).then((result) => this.#scriptData(held.name, result)) : loop.execute(api.callId, held.name, argumentsOf(args), callContext.abortSignal)));
+        // By Pi's record of the call's parent and key, never its id's look: a found tool's call nested under its carrier's runs in the carrier's place; a call a script of code mode made runs as itself.
+        const parent = api.parent;
+        return this.inCall(api, loop, callContext, () => (parent?.key === FOUND ? loop.executeFound(parent.callId, held.name, argumentsOf(args), callContext.abortSignal) : parent !== undefined ? loop.executeScript(api.callId, parent.callId, held.name, argumentsOf(args), callContext.abortSignal).then((result) => this.#scriptData(held.name, result)) : loop.execute(api.callId, held.name, argumentsOf(args), callContext.abortSignal)));
       },
     });
   }

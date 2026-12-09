@@ -2272,6 +2272,8 @@ export class Team implements TeamWork {
     const untrack = this.#d.track({ runner: member.runner, work });
     const stop = (): void => work.stop();
     signal.addEventListener("abort", stop, { once: true });
+    // A call stopped while its member was being made ready: the member is stopped at once, and nothing of it is sent.
+    if (signal.aborted) stop();
     return { work, untrack, stop };
   }
 

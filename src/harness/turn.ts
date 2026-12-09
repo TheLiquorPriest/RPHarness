@@ -978,10 +978,7 @@ export class Turn {
       terms: (definition) => callTerms(this.#settings, definition, { ratios: this.#c.ratios, user: this.scope.user }),
       limits: (definition) => agentLimits(this.#settings, definition),
       skills: (definition) => this.#settings.agents[definition]?.skills,
-      track: (entry) => {
-        this.#working.add(entry);
-        return () => this.#working.delete(entry);
-      },
+      track: (entry) => this.#track(entry),
       gauge: (agent, limits) => this.#c.usage.gauge(scope, this.run, agent.id, limits.contextWindow?.tokens ?? 0, limits.maxTokens?.tokens ?? 0),
       progress: (name, fields, about) => this.#say(name, about === undefined ? fields : { ...fields, ...this.#named(about) }),
       keep: (agent, kind) => this.#keeper(agent, kind).keep,
@@ -1039,10 +1036,7 @@ export class Turn {
       budget: this.#budget,
       // The Author's connection judges where neither the rule nor `rules.judge` names one: this turn's lead's (Appendix D.1).
       author: async () => connection,
-      track: (entry) => {
-        this.#working.add(entry);
-        return () => this.#working.delete(entry);
-      },
+      track: (entry) => this.#track(entry),
       late: (agent, judged) => this.#late(agent, judged),
       keep: (agent) => this.#agentRuns().keep(agent),
       loop: (agent) => this.#own(agent),
@@ -1266,10 +1260,7 @@ export class Turn {
               return { replaces, message: placed(systemMessage(now, env.clock.now()), "session:carry"), keptTurns: plan.keptTurns };
             },
           };
-    const track = (entry: { runner: AgentRunner; work: Work }): (() => void) => {
-      this.#working.add(entry);
-      return () => this.#working.delete(entry);
-    };
+    const track = (entry: { runner: AgentRunner; work: Work }): (() => void) => this.#track(entry);
     const compactor = new Compactor({
       agent: this.#lead,
       trace: this.#trace,
@@ -1397,7 +1388,7 @@ export class Turn {
         if (waited.trim() !== "") first = [...first, userMessage(waited, env.clock.now())];
         const work = runner.start({ messages: first }, { given: handed, sent, ...(resuming !== undefined ? { resumed: true } : {}) });
         const entry = { runner, work };
-        this.#working.add(entry);
+        this.#track(entry);
         outcome = await work.done;
         this.#working.delete(entry);
       }
@@ -1649,6 +1640,19 @@ export class Turn {
   #held(): HeldSeat {
     if (this.#seat === undefined) throw new Error(`Turn ${this.scope.turn ?? ""} has no seat yet: its agents run only once it is open.`);
     return this.#seat;
+  }
+
+  /**
+   * Tracks a run of the turn's while it works, so that a stop or the turn's time reaches it; gives
+   * what forgets it. A run made ready after the turn was stopped, or after its time ran out (a judge,
+   * a summary, a member whose set-up was under way), is stopped, or held at that limit, at once:
+   * nothing of it is sent.
+   */
+  #track(entry: { runner: AgentRunner; work: Work }): () => void {
+    this.#working.add(entry);
+    if (this.#stopped) entry.work.stop();
+    else if (this.#timeUp !== undefined) entry.runner.limit(this.#timeUp);
+    return () => this.#working.delete(entry);
   }
 
   /**
@@ -2299,7 +2303,7 @@ export class Turn {
     this.#owed = undefined;
     const work = writer.runner.start(input, { parent, given, sent });
     const entry = { runner: writer.runner, work };
-    this.#working.add(entry);
+    this.#track(entry);
     const stop = (): void => work.stop();
     ctx.signal.addEventListener("abort", stop, { once: true });
     let outcome: AgentOutcome;

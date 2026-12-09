@@ -402,6 +402,13 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   /** The budget its limits are kept in: a job's limits; a stretch's own run's own, under the run that binds it. */
   const bounds = limits ?? budget;
   const working = new Set<{ runner: AgentRunner; work: Work }>();
+  /** Tracks a run of the job's while it works, so that a stop or the job's time reaches it; a run made ready after the job was stopped, or after its time ran out, is stopped, or held at that limit, at once: nothing of it is sent. */
+  const track = (entry: { runner: AgentRunner; work: Work }): (() => void) => {
+    working.add(entry);
+    if (halt.signal.aborted) entry.work.stop();
+    else if (timeUp !== undefined) entry.runner.limit(timeUp);
+    return () => working.delete(entry);
+  };
   let registry: Registry | undefined;
   /** Who a run's writes are told to, from the moment it runs. */
   let heard: JobHearing | undefined;
@@ -449,10 +456,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     budget,
     // The Author's connection judges where neither the rule nor `rules.judge` names one: the definition the chat's config names its lead (`turn.lead`), else the asking agent's own.
     author: async (agent) => connectionOf(core.connections, scope, (await guidance.definition(settings.lead ?? agent.definition)) ?? {}, env.log, settings),
-    track: (entry) => {
-      working.add(entry);
-      return () => working.delete(entry);
-    },
+    track,
     keep: (agent) => runs.keep(agent),
     loop: (agent) => loops().own(agent),
     // A job has no briefing to hold a rule's text for.
@@ -527,10 +531,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     terms: (definition) => callTerms(settings, definition, { ratios: core.ratios, user: scope.user }),
     limits: (definition) => agentLimits(settings, definition),
     skills: (definition) => settings.agents[definition]?.skills,
-    track: (entry) => {
-      working.add(entry);
-      return () => working.delete(entry);
-    },
+    track,
     gauge: (agent, limits) => core.usage.gauge(scope, ask.id, agent.id, limits.contextWindow?.tokens ?? 0, limits.maxTokens?.tokens ?? 0),
     keep: (agent, kind) => runs.keep(agent, kind),
     // A job's agents are compacted at any call that would not fit, as a turn's are (§11).

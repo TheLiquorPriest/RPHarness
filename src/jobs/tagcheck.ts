@@ -189,6 +189,8 @@ export async function prepareTagCheck(core: JobCore, ask: Pick<JobAsk, "id" | "s
           const work = runner.start({ messages: [userMessage(played[i % played.length] ?? "", env.clock.now())] });
           const stop = (): void => work.stop();
           signal.addEventListener("abort", stop, { once: true });
+          // A check stopped while its turn was being made ready: the turn is stopped at once, and nothing of it is sent.
+          if (signal.aborted) stop();
           const outcome = await work.done.finally(() => {
             signal.removeEventListener("abort", stop);
             core.models.ended?.(user, session);

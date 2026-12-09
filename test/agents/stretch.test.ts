@@ -183,7 +183,7 @@ describe("a standing session's stretch", () => {
   });
 });
 
-test("a standing session's next stretch is weighed with the work its conversation goes on from: past its room it is not made, and whoever made it is told the sizes", async () => {
+test("a standing session's next stretch is weighed with the work its conversation goes on from as its first request is about to go: past its room it is not sent, and it ends refused with the sizes", async () => {
   const MARA = ["---", "name: mara", "description: Fixture character.", "model: char-model", "tools: []", "reads: []", "given: []", "standing: true", "lane: cast", "tier: cast", "---", "Fixture character: you are Mara.", ""].join("\n");
   const LONG = "Fixture: Mara tells the whole of the gate's history, stone by stone. ".repeat(3300);
   const api = { async route() { return undefined; }, async resolve() { return undefined; }, async say() { return { kind: "asked", by: "gm", words: "" }; } } as unknown as StandingApi;
@@ -216,7 +216,9 @@ test("a standing session's next stretch is weighed with the work its conversatio
   expect((await first.runner.start({ messages: [userMessage("Tell me of the gate.", s.clock.now())] }).done).status).toBe("done");
   // Its earlier stretch wrote some 70,000 tokens into the conversation; the model's window is 64,000.
   const second = await make(2);
-  expect("runner" in second).toBe(false);
-  expect(textOf(second as Parameters<typeof textOf>[0])).toContain("has room for 64000");
+  if (!("runner" in second)) throw new Error(textOf(second));
+  const done = await second.runner.start({ messages: [userMessage("And the gate now?", s.clock.now())] }, second.room !== undefined ? { room: second.room } : {}).done;
+  expect([done.status, done.tooLarge?.room]).toEqual(["failed", 64000]);
+  expect(done.error).toContain("has room for 64000");
   expect(s.models["char-model"]!.requests).toHaveLength(1);
 });

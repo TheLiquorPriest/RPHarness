@@ -403,7 +403,8 @@ type WorkPiece = { work: AgentMessage[] } | { queued: EntryRecord };
  * entries its record names are read one at a time, then those after it a page at a time. What it
  * holds at once is a page, or the one entry larger than the bound.
  */
-async function* workOf(seat: Seat, handle: Conversation, context: Context, bound: number): AsyncGenerator<WorkPiece> {
+async function* workOf(seat: Seat, handle: Conversation, context: Context, reading: Reading): AsyncGenerator<WorkPiece> {
+  const bound = reading.bound;
   // The last record of the work, and the last one marked fresh, found from the newest entry back, keeping no other.
   let view: EntryRecord | undefined;
   let fresh: number | undefined;
@@ -411,7 +412,7 @@ async function* workOf(seat: Seat, handle: Conversation, context: Context, bound
   let limit = 1;
   for (;;) {
     const page = await handle.entries({ order: "descending" }, limit, cursor, context);
-    limit = pageLimit(page.items, bound);
+    limit = reading.page(page.items);
     for (const entry of page.items) {
       if (entry.kind !== VIEW) continue;
       view ??= entry;
@@ -459,7 +460,7 @@ async function* workOf(seat: Seat, handle: Conversation, context: Context, bound
   limit = 1;
   for (;;) {
     const page = await handle.entries({ order: "ascending", minEntryId: ((fresh ?? 0) + 1) as EntryRecord["id"] }, limit, cursor, context);
-    limit = pageLimit(page.items, bound);
+    limit = reading.page(page.items);
     for (const entry of page.items) {
       const id = isObject(entry.data) ? entry.data["id"] : undefined;
       if (entry.kind === QUEUED && typeof id === "string" && !placed.has(id)) queued.push(entry);
@@ -496,10 +497,35 @@ function pieceBytes(piece: WorkPiece): number {
   return "queued" in piece ? sizeOf(piece.queued.model) + sizeOf(piece.queued.data) : sizeOf(piece.work);
 }
 
-/** How many entries the next page of a read takes: about `bound` bytes, as many as the last page's held, each at least one and at most 200. */
-function pageLimit(items: readonly EntryRecord[], bound: number): number {
-  const bytes = items.reduce((sum, entry) => sum + sizeOf(entry.model) + sizeOf(entry.data), 0);
-  return items.length === 0 ? 1 : Math.max(1, Math.min(200, Math.floor((bound * items.length) / Math.max(1, bytes))));
+/**
+ * What a carry reads and writes, a page and a commit at a time: how many entries the next page of a
+ * read takes (about `bound` bytes, as many as the last page's held, each at least one and at most
+ * 200), and, at every `bound` bytes read or written, the garbage they left collected. A carry does not
+ * yield to the event loop between its reads, so the collector would not run before its end: without
+ * this the process's memory grows with the root, not with the commit.
+ */
+class Reading {
+  readonly bound: number;
+  #since = 0;
+
+  constructor(bound: number) {
+    this.bound = bound;
+  }
+
+  /** The next page's limit after `items`, read. */
+  page(items: readonly EntryRecord[]): number {
+    const bytes = items.reduce((sum, entry) => sum + sizeOf(entry.model) + sizeOf(entry.data), 0);
+    this.spent(bytes);
+    return items.length === 0 ? 1 : Math.max(1, Math.min(200, Math.floor((this.bound * items.length) / Math.max(1, bytes))));
+  }
+
+  /** `bytes` read or written. */
+  spent(bytes: number): void {
+    this.#since += bytes;
+    if (this.#since < this.bound) return;
+    this.#since = 0;
+    Bun.gc(true);
+  }
 }
 
 /** One earlier root carried: as the header says; `before`, what an earlier carry of it took, where its database changed since. Answers, where it was carried in part, that. */
@@ -609,17 +635,17 @@ async function liveUnder(seat: Seat, conversations: readonly ConversationId[]): 
 class Commits {
   readonly #seat: Seat;
   readonly #root: string;
-  readonly #bound: number;
+  readonly #reading: Reading;
   #writes: ((tx: Tx, note: CarryNote) => Promise<void>)[] = [];
   #bytes = 0;
   readonly #note: CarryNote;
   /** Commits made, and the bytes of what they carried. */
   made = 0;
 
-  constructor(seat: Seat, root: string, bound: number, appended: Record<string, number>) {
+  constructor(seat: Seat, root: string, reading: Reading, appended: Record<string, number>) {
     this.#seat = seat;
     this.#root = root;
-    this.#bound = bound;
+    this.#reading = reading;
     this.#note = { made: [], documents: [], appended: { ...appended } };
   }
 
@@ -627,13 +653,14 @@ class Commits {
   async add(bytes: number, write: (tx: Tx, note: CarryNote) => Promise<void>): Promise<void> {
     this.#writes.push(write);
     this.#bytes += bytes;
-    if (this.#bytes >= this.#bound) await this.flush();
+    if (this.#bytes >= this.#reading.bound) await this.flush();
   }
 
   /** Commits what is gathered, with the note; `last`, with the root's record written and the note retired. */
   async flush(last?: (tx: Tx, note: CarryNote) => Promise<void>): Promise<void> {
     if (this.#writes.length === 0 && last === undefined) return;
     const writes = this.#writes;
+    const bytes = this.#bytes;
     this.#writes = [];
     this.#bytes = 0;
     const committed = this.#note;
@@ -651,6 +678,7 @@ class Commits {
     committed.documents = note.documents;
     committed.appended = note.appended;
     this.made += 1;
+    this.#reading.spent(bytes);
   }
 }
 
@@ -683,15 +711,15 @@ function sizeOf(value: unknown): number {
   return 8;
 }
 
-/** Each entry of the conversation `id` of `seat`, oldest first, a page of about `bound` bytes at a time (`pageLimit`). */
-async function* pagesOf(seat: Seat, id: ConversationId, context: Context, bound: number): AsyncGenerator<EntryRecord> {
+/** Each entry of the conversation `id` of `seat`, oldest first, a page of about the bound's bytes at a time (`Reading.page`). */
+async function* pagesOf(seat: Seat, id: ConversationId, context: Context, reading: Reading): AsyncGenerator<EntryRecord> {
   const handle = await seat.harness.conversation(id, context);
   if (handle === undefined) return;
   let cursor: Parameters<Conversation["entries"]>[2];
   let limit = 1;
   for (;;) {
     const page = await handle.entries({ order: "ascending" }, limit, cursor, context);
-    limit = pageLimit(page.items, bound);
+    limit = reading.page(page.items);
     yield* page.items;
     if (page.next === undefined) return;
     cursor = page.next;
@@ -704,7 +732,8 @@ async function carryFrom(seat: Seat, earlier: Seat, options: CarryOptions, root:
   const own = seat.own;
   const conversations = keys.get("rph.key") ?? [];
   const free = async (key: string): Promise<boolean> => (await seat.find(key, own)) === undefined;
-  const commits = new Commits(seat, root, options.commitBytes, appended);
+  const reading = new Reading(options.commitBytes);
+  const commits = new Commits(seat, root, reading, appended);
   // Carried under the root the database names itself, whatever its folder is called (a copy carried in its original's stead); one that names none, under its folder's.
   const as = rootNamedBy(keys) ?? root;
 
@@ -719,7 +748,7 @@ async function carryFrom(seat: Seat, earlier: Seat, options: CarryOptions, root:
     const target = new Target(carriedLinesKey(session), await seat.find(carriedLinesKey(session), own));
     const stood = target.id !== undefined;
     let n = 0;
-    for await (const piece of pagesOf(earlier, id, from, options.commitBytes)) {
+    for await (const piece of pagesOf(earlier, id, from, reading)) {
       if (piece.kind !== "rph.session") continue;
       n += 1;
       if (n <= skip) continue;
@@ -745,7 +774,7 @@ async function carryFrom(seat: Seat, earlier: Seat, options: CarryOptions, root:
       if (key.startsWith("standing:") || key.startsWith("talk:")) {
         const moved = new Places();
         places.set(key, moved);
-        for await (const entry of pagesOf(earlier, id, from, options.commitBytes)) {
+        for await (const entry of pagesOf(earlier, id, from, reading)) {
           await commits.add(sizeOf(entry.model) + sizeOf(entry.data), async (tx, note) => {
             moved.set(entry.id, (await tx.appendEntry(await target.in(seat, tx, note), draftOf(entry, moved))).id);
           });
@@ -755,7 +784,7 @@ async function carryFrom(seat: Seat, earlier: Seat, options: CarryOptions, root:
       } else {
         // A lead's work as its rebuild reads it, a piece at a time; its conversation made all the same where it holds none.
         const handle = await earlier.harness.conversation(id, from);
-        if (handle !== undefined) for await (const piece of workOf(earlier, handle, from, options.commitBytes)) await commits.add(pieceBytes(piece), async (tx, note) => writePiece(tx, await target.in(seat, tx, note), piece));
+        if (handle !== undefined) for await (const piece of workOf(earlier, handle, from, reading)) await commits.add(pieceBytes(piece), async (tx, note) => writePiece(tx, await target.in(seat, tx, note), piece));
         if (target.id === undefined) await commits.add(0, async (tx, note) => void (await target.in(seat, tx, note)));
       }
     }
@@ -813,7 +842,7 @@ async function carryFrom(seat: Seat, earlier: Seat, options: CarryOptions, root:
         note.documents.push({ kind: JOBS.definition.kind, key: id });
       });
       const handle = await earlier.harness.conversation(kept.conversation as ConversationId, from);
-      if (handle !== undefined) for await (const piece of workOf(earlier, handle, from, options.commitBytes)) await commits.add(pieceBytes(piece), (tx) => writePiece(tx, owned!, piece));
+      if (handle !== undefined) for await (const piece of workOf(earlier, handle, from, reading)) await commits.add(pieceBytes(piece), (tx) => writePiece(tx, owned!, piece));
     }
   }
   // Written again after it was carried: what it gained besides its lines cannot be joined to a chat's database that went its own way since, and is left; that is said, and stays said.

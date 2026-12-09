@@ -1,4 +1,4 @@
-// What a script hands out of itself (4.96): a value nested deeper than storage takes is refused in the
+// What a script hands out of itself and what it is handed (4.96): a value nested deeper than storage takes is refused in the
 // script where it is handed over (to a tool, to the store, to a model call, printed or returned), in the
 // shipped words, and the script goes on or ends by its own code; one at the bound goes through. The
 // turn is answered either way. Every name and text is invented.
@@ -66,4 +66,22 @@ test("a value nested as deep as the most goes to a tool and into the store, and 
   expect(status).toBe("released");
   expect(answer).toMatch(new RegExp(`Output:\\n${MOST - 1}$`));
   expect(echoed).toBe(1);
+}, 30_000);
+
+test("a tool that gives data and declares no shape for it answers a script's call in its words, as a tool that gives no data does; one that declares the shape gives the data", async () => {
+  const run = async (tool: Record<string, unknown>): Promise<string> => {
+    const s = (open = await stage({
+      files: { ".agents/lead.md": LEAD },
+      switches: ON,
+      tools: { echo_tool: { tier: "read", description: "Fixture: echoes.", run: async () => ({ ...said("echoed"), data: { got: "ok" } }), ...tool } },
+      answers: [{ pieces: [{ call: "codemode", args: { code: 'let said; try { said = JSON.stringify(await tools.echo_tool({})); } catch (error) { said = "threw " + error.message; } text(said);' }, id: "cm-1" }] }, { pieces: [{ text: "<reply>Fixture.</reply>" }] }],
+    }));
+    await s.turn(request("t1", { lead: "lead" }));
+    const answer = lastResult(s.model.requests[1]?.messages);
+    await s.close();
+    open = undefined;
+    return answer;
+  };
+  expect(await run({})).toMatch(/Output:\n"echoed"$/);
+  expect(await run({ dataSchema: { type: "object", properties: { got: { type: "string" } } } })).toMatch(/Output:\n\{"got":"ok"\}$/);
 }, 30_000);

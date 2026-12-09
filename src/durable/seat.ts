@@ -1116,6 +1116,14 @@ export class Seat {
     return rest;
   }
 
+  /** A script's call's answer as Pi is to judge it: the data of a tool Pi is given no schema for is left out, so the script gets the tool's words, as from a tool that gives no data. */
+  #scriptData(tool: string, result: ToolExecutionResult): ToolExecutionResult {
+    const schema = this.#dataSchemas.get(tool);
+    if (result.structuredOutput === undefined || (schema !== undefined && unreadSchema(schema) === undefined)) return result;
+    const { structuredOutput: _dropped, ...rest } = result;
+    return rest;
+  }
+
   /** Where the data of a call of `tool` that ran (no `code`) does not fit the tool's schema, or is missing from an answer not marked an error; none for a tool that gives no data. */
   #misfitOf(tool: string, result: ToolExecutionResult, code: string | undefined): DataMisfit | undefined {
     const schema = this.#dataSchemas.get(tool);
@@ -1332,7 +1340,7 @@ export class Seat {
                   const { structuredOutput: _dropped, ...rest } = result;
                   return scriptCallOf(call.id) !== undefined ? loop.afterScript(call.id, call.name, argumentsOf(call.arguments), rest, code, hookContext.abortSignal) : loop.afterFound(call.parent.callId, call.name, argumentsOf(call.arguments), rest, code, hookContext.abortSignal);
                 }
-                return scriptCallOf(call.id) !== undefined ? loop.afterScript(call.id, call.name, argumentsOf(call.arguments), result, code, hookContext.abortSignal) : loop.afterFound(call.parent.callId, call.name, argumentsOf(call.arguments), result, code, hookContext.abortSignal);
+                return scriptCallOf(call.id) !== undefined ? loop.afterScript(call.id, call.name, argumentsOf(call.arguments), this.#scriptData(call.name, result), code, hookContext.abortSignal) : loop.afterFound(call.parent.callId, call.name, argumentsOf(call.arguments), result, code, hookContext.abortSignal);
               }
               return loop.after(call.id, call.name, argumentsOf(call.arguments), this.#fitted(api.taskId, call.name, result, code), code, hookContext.abortSignal);
             },
@@ -1373,7 +1381,7 @@ export class Seat {
         const loop = await this.#loopFor(api.conversationId, callContext);
         // A found tool's call nested under its carrier's runs in the carrier's place; a call a script of code mode made runs as itself.
         const parent = api.callId.endsWith(`/${FOUND}`) ? api.callId.slice(0, -FOUND.length - 1) : undefined;
-        return this.inCall(api, loop, callContext, () => (parent !== undefined ? loop.executeFound(parent, held.name, argumentsOf(args), callContext.abortSignal) : scriptCallOf(api.callId) !== undefined ? loop.executeScript(api.callId, held.name, argumentsOf(args), callContext.abortSignal) : loop.execute(api.callId, held.name, argumentsOf(args), callContext.abortSignal)));
+        return this.inCall(api, loop, callContext, () => (parent !== undefined ? loop.executeFound(parent, held.name, argumentsOf(args), callContext.abortSignal) : scriptCallOf(api.callId) !== undefined ? loop.executeScript(api.callId, held.name, argumentsOf(args), callContext.abortSignal).then((result) => this.#scriptData(held.name, result)) : loop.execute(api.callId, held.name, argumentsOf(args), callContext.abortSignal)));
       },
     });
   }

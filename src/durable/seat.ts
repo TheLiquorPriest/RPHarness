@@ -59,8 +59,13 @@ interface SeatRunOptions {
    * one whose conversation has no record of what its run is (a build before this one wrote none).
    */
   ended?(conversation: ConversationId, owner: string | undefined, earlier: boolean): void;
-  /** Told the runs of the seat at work or waiting, each time that list changes, for the record a host's read of what waits finds after the seat has closed (`RunEntry`). */
-  runs?(entries: RunEntry[]): void;
+  /**
+   * Told the runs of the seat at work or waiting, each time that list changes, for the record a host's
+   * read of what waits finds after the seat has closed (`RunEntry`); settles once that list is kept. A
+   * run is listed, and its list kept, before it is submitted, and let go once the database holds it
+   * no more: a kill leaves a record that says more than the database, never less.
+   */
+  runs?(entries: RunEntry[]): Promise<void>;
   /** Failures pi durable reports that fail no call of RPH's: a hook that threw, a task that faulted, the storage failing. */
   report(report: Report): void;
   /** The pi-ai models of the user whose root session it is (the model layer's `models`), which its conversations' models are found in. None: only as each agent's own loop holds its model. */
@@ -240,9 +245,9 @@ export class Seat {
   readonly #abouts = new WeakMap<DurableLoop, () => RunAbout | undefined>();
   /** Settles once the open has ended what nothing can take up. */
   #recovered: Promise<void> = Promise.resolve();
-  readonly #runs: ((entries: RunEntry[]) => void) | undefined;
+  readonly #runs: ((entries: RunEntry[]) => Promise<void>) | undefined;
 
-  private constructor(harness: Harness, registry: Registry, report: (report: Report) => void, db: BunSqliteDatabase | undefined, own: { context: Context; cancel: () => void }, runs: ((entries: RunEntry[]) => void) | undefined) {
+  private constructor(harness: Harness, registry: Registry, report: (report: Report) => void, db: BunSqliteDatabase | undefined, own: { context: Context; cancel: () => void }, runs: ((entries: RunEntry[]) => Promise<void>) | undefined) {
     this.harness = harness;
     this.#registry = registry;
     this.#report = report;
@@ -333,7 +338,7 @@ export class Seat {
     const context = this.own;
     const generations = (await this.harness.inspect(context)).tasks.filter((task) => task.record.kind === "pi.generation");
     if (generations.length === 0) {
-      if (this.kept) this.#changed();
+      if (this.kept) await this.#changed();
       return;
     }
     const owners = new Map<ConversationId, TaskId>();
@@ -367,7 +372,7 @@ export class Seat {
     }
     await Promise.all(aborted.map((id) => this.harness.waitForTask(id, context)));
     this.harness.resume();
-    this.#changed();
+    await this.#changed();
   }
 
   /** The conversations a key of RPH names. */
@@ -666,6 +671,12 @@ export class Seat {
     return runs.length > 0;
   }
 
+  /** What the conversation's run is, as the work that ran it last said (`loop`'s `about`), kept in the database: none where no work of this build ran it. */
+  async about(conversation: ConversationId, context: Context): Promise<RunAbout | undefined> {
+    const kept = await this.harness.snapshot(ABOUT, String(conversation), context);
+    return kept === undefined ? undefined : (kept as unknown as RunAbout);
+  }
+
   /**
    * Ends the run of a conversation that a restart left parked, where one is and no run of this process
    * works on it: a new run of the conversation's own work that does not go on with it (a turn of the
@@ -776,7 +787,7 @@ export class Seat {
       }, this.own);
     }
     this.#entries.set(conversation, { ...about, conversation, since: Date.now() });
-    this.#changed();
+    await this.#changed();
   }
 
   /**
@@ -794,7 +805,7 @@ export class Seat {
     if (entry?.wait !== undefined) {
       delete entry.wait;
       entry.since = Date.now();
-      this.#changed();
+      void this.#changed();
     }
   }
 
@@ -809,7 +820,7 @@ export class Seat {
     if (entry === undefined || (entry.wait?.on === "hold" && entry.wait.reason === reason)) return;
     entry.wait = { on: "hold", reason };
     entry.since = Date.now();
-    this.#changed();
+    void this.#changed();
   }
 
   /** A run of the conversation went past its gate: listed at work. */
@@ -818,7 +829,7 @@ export class Seat {
     if (entry?.wait === undefined) return;
     delete entry.wait;
     entry.since = Date.now();
-    this.#changed();
+    void this.#changed();
   }
 
   /** A run of the conversation parked at its gate: listed as waiting to be taken up, and whoever waits for its park is told. */
@@ -830,7 +841,7 @@ export class Seat {
     if (entry !== undefined && entry.wait?.on !== "taken-up") {
       entry.wait = { on: "taken-up" };
       entry.since = Date.now();
-      this.#changed();
+      void this.#changed();
     }
   }
 
@@ -839,13 +850,13 @@ export class Seat {
     this.#parks.delete(conversation);
     this.#parked.get(conversation)?.resolve();
     this.#parked.delete(conversation);
-    if (this.#entries.delete(conversation)) this.#changed();
+    if (this.#entries.delete(conversation)) void this.#changed();
   }
 
-  /** The runs at work or waiting changed: their record is told. */
-  #changed(): void {
-    if (!this.kept) return;
-    this.#runs?.([...this.#entries.values()].map((entry) => ({ ...entry })));
+  /** The runs at work or waiting changed: their record is told, and settles once it is kept. */
+  #changed(): Promise<void> {
+    if (!this.kept || this.#runs === undefined) return Promise.resolve();
+    return this.#runs([...this.#entries.values()].map((entry) => ({ ...entry })));
   }
 
   /**

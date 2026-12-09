@@ -112,6 +112,11 @@ export function asLineBefore(dir: string): void {
       db.close();
     }
   }
+  forgetRunRecords(dir);
+}
+
+/** Takes out of the host's store every root session's list of what is at work or waits on its database, as a write that never landed leaves it. */
+export function forgetRunRecords(dir: string): void {
   for (const runs of new Bun.Glob("host/user/*/store/durable/runs").scanSync({ cwd: dir, absolute: true, onlyFiles: false })) rmSync(runs, { recursive: true, force: true });
 }
 

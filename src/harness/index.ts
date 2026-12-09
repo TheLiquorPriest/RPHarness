@@ -8,6 +8,7 @@
 // opening block is kept in the session's file, and what the rules remembered at each turn's end in
 // the host's store, so a restart, or a session open again after a close, goes on with both. A job a
 // restart cut off is found in the host's store.
+import { existsSync } from "node:fs";
 import type { Environment, HandedPart, Harness, HarnessOptions, JsonObject, JsonSchema, ReplySink, RunScope, Scope, UserScope } from "../contract";
 import { hookSettings, Hooks, type HookTrace, scopeJson } from "../external/hooks";
 import { listFacts, loadGuidance, PartFields, partsApi } from "../files";
@@ -246,16 +247,21 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       const conversation = await seat.find(scope.session, seat.own);
       return conversation !== undefined && (await seat.parked(conversation, seat.own));
     })) ?? false;
-  /** Ends the lead's run of the turn that a restart left parked, where the session's record lists one. */
+  /**
+   * Ends the lead's run of the turn that a restart left parked, by what the session's database holds
+   * (its run's record of what it is): opened where it is there, as a stop of a session opens one, and
+   * none made by looking. The store's list of what waits is set right as the run ends.
+   */
   const endParkedTurn = async (scope: Scope): Promise<void> => {
-    const records = seats.records;
     const turn = scope.turn;
-    if (records === undefined || turn === undefined) return;
-    const listed = (await records.waiting(scope.user, scope.chat, (owner) => seats.live(owner))).some((one) => one.what === "turn" && one.scope.session === scope.session && "turn" in one.scope && one.scope.turn === turn);
-    if (!listed) return;
+    if (turn === undefined || env.durable === undefined || !seats.kept) return;
+    if (!existsSync(await env.durable.file({ user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session }))) return;
     await onSessionSeat(scope, async (seat) => {
       const conversation = await seat.find(scope.session, seat.own);
-      if (conversation !== undefined && (await seat.endParked(conversation, seat.own))) env.log.info("A turn's run a restart left parked was ended: its turn left the path.", { session: scope.session, turn });
+      if (conversation === undefined) return;
+      const about = await seat.about(conversation, seat.own);
+      if (about?.what !== "turn" || !("turn" in about.scope) || about.scope.turn !== turn) return;
+      if (await seat.endParked(conversation, seat.own)) env.log.info("A turn's run a restart left parked was ended: its turn left the path.", { session: scope.session, turn });
     });
   };
   const answering = new Set<Promise<unknown>>();

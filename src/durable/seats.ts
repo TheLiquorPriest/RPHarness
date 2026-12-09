@@ -242,7 +242,7 @@ export class Seats {
           if (earlier) this.#log.warn("A run an earlier build left at work was ended as its database was opened; the turn, job, talk or standing session it was part of goes on from its record, where it can still be gone on with.", fields);
           else this.#log.info("A run a restart cut off was ended when its database was opened again: it ran beneath a call or apart from any, and nothing takes it up.", fields);
         },
-        ...(this.records !== undefined ? { runs: (entries: RunEntry[]) => this.records?.keep(owner, entries) } : {}),
+        ...(this.records !== undefined ? { runs: (entries: RunEntry[]) => this.records?.keep(owner, entries) ?? Promise.resolve() } : {}),
         report: (report) => {
           const error = report.error instanceof Error ? report.error.message : String(report.error);
           // A model call RPH's stop cut off while the model answered is no failure of the database: the call is ended there, and the work goes on from what it holds.
@@ -376,6 +376,8 @@ export class Seats {
     const memory = [...this.#memory].filter(([, open]) => open.holds === 0);
     for (const [key] of memory) this.#memory.delete(key);
     await Promise.allSettled([...[...this.#mine].map((file) => CLOSING.get(file)), ...memory.map(([, open]) => open.seat.then((seat) => seat.close()))]);
+    // What the seats told of their runs is kept before the close is done.
+    await this.records?.settled();
     this.#files.clear();
   }
 }

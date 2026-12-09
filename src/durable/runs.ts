@@ -29,8 +29,8 @@ export class RunRecords {
     this.#log = log;
   }
 
-  /** Keeps the root session's list as it stands now, after any write of it before: none at work or waiting removes it. */
-  keep(owner: SeatOwner, entries: readonly RunEntry[]): void {
+  /** Keeps the root session's list as it stands now, after any write of it before: none at work or waiting removes it. Settles once it is kept (or could not be, which is logged). */
+  keep(owner: SeatOwner, entries: readonly RunEntry[]): Promise<void> {
     const key = runsKey(owner);
     const value = JSON.parse(JSON.stringify(entries)) as JsonValue;
     const before = this.#chains.get(key) ?? Promise.resolve();
@@ -41,6 +41,12 @@ export class RunRecords {
     void written.finally(() => {
       if (this.#chains.get(key) === written) this.#chains.delete(key);
     });
+    return written;
+  }
+
+  /** Settles once every list told so far is kept: what a close waits for, so nothing is written after it. */
+  async settled(): Promise<void> {
+    while (this.#chains.size > 0) await Promise.all(this.#chains.values());
   }
 
   /**

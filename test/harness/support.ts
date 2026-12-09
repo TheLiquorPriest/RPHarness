@@ -20,7 +20,7 @@ import { createHarness } from "../../src/index";
 import { layLead } from "../lead-file";
 import type { AgentChoice } from "../../src/model/source";
 import type { Ratios } from "../../src/model/ratio";
-import { type Answer, FakeClock, rigModels, scriptedModel, type ScriptedModel } from "../../src/testing/rig";
+import { type Answer, FakeClock, rigModels, scriptedModel, type ScriptedModel, type ScriptedOptions } from "../../src/testing/rig";
 import { SinkRecorder, textOf, TraceRecorder } from "../loop/support";
 
 export { gate, type RecordedRequest } from "../../src/testing/rig";
@@ -139,6 +139,8 @@ export interface StageOptions {
   answers: Answer[];
   /** How long the model's provider keeps a prompt asked the long lifetime, in milliseconds; unknown when not given. */
   cacheLong?: number;
+  /** The API the scripted model says it speaks, with its compat (`ScriptedOptions.speaks`). */
+  speaks?: ScriptedOptions["speaks"];
   /** Model calls go through the model layer, on the connections the host keeps, over this fetch, in place of the scripted model. */
   fetch?: typeof globalThis.fetch;
   tools?: Record<string, HostToolFixture>;
@@ -316,7 +318,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
     ...(options.switches !== undefined ? { switches: options.switches } : {}),
     ...(options.names !== undefined ? { names: options.names } : {}),
   };
-  const model = scriptedModel(options.answers, { clock, ...(options.contextWindow !== null ? { contextWindow: options.contextWindow ?? 64_000 } : {}), maxTokens: 4_000, ...(options.cacheLong !== undefined ? { cacheLong: options.cacheLong } : {}) });
+  const model = scriptedModel(options.answers, { clock, ...(options.contextWindow !== null ? { contextWindow: options.contextWindow ?? 64_000 } : {}), maxTokens: 4_000, ...(options.cacheLong !== undefined ? { cacheLong: options.cacheLong } : {}), ...(options.speaks !== undefined ? { speaks: options.speaks } : {}) });
   const listed = rigModels([model]);
   let next = 0;
   let asked = 0;

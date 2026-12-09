@@ -240,6 +240,8 @@ export class Seat {
   readonly #unfound = new WeakMap<DurableLoop, { inputs: AgentMessage[]; answers: AgentMessage[]; results: Map<string, AgentMessage> }>();
   /** Each tool by its name, registered in `rph` as it is declared to every agent of the run (`LoopTool.general`). */
   readonly #tools = new Map<string, ToolRegistration>();
+  /** The tools each loop's agent loaded by search (`load`), in the order loaded, offered to its model after its own. */
+  readonly #loaded = new WeakMap<DurableLoop, string[]>();
   /** The questions this process told its host, at their first pass here: a wake tells none again. */
   readonly #told = new Set<string>();
   /** The questions this process told its host were taken down. */
@@ -1028,11 +1030,41 @@ export class Seat {
     for (const one of changed) this.#offered.set(one.name, one.text);
   }
 
-  /** The tools a loop's conversation offers now, as Pi resolves them (its wraps applied), each as a request declares it: what the loop's requests open with. */
+  /** The tools of a loop's own list its conversation offers now, as Pi resolves them (its wraps applied), each as a request declares it: what the loop's requests open with. A tool a search loaded is declared where it was loaded, never in the opening. */
   async declared(loop: DurableLoop): Promise<Tool[]> {
     await this.#ready.get(loop);
     const handle = await this.#conversation(loop.conversation, this.own);
-    return (await handle.agent(this.own)).tools.map((tool) => toToolDeclaration(tool));
+    return (await handle.agent(this.own)).tools.filter((tool) => loop.tools.some((one) => one.name === tool.name)).map((tool) => toToolDeclaration(tool));
+  }
+
+  /**
+   * Offers `tools` to a loop's model besides its own list, loaded by a search (`AgentLoop.load`):
+   * each registered as every agent of the run is declared it, kept for a seat opened again, enabled
+   * for the conversation and offered to its model after its own, in the order loaded. Gives each as a
+   * request declares it.
+   */
+  async load(loop: DurableLoop, tools: readonly LoopHeldTool[]): Promise<Tool[]> {
+    await this.#ready.get(loop);
+    let added = false;
+    for (const tool of tools) {
+      if (this.#tools.has(tool.name)) continue;
+      this.#tools.set(tool.name, this.#tool(tool));
+      added = true;
+    }
+    if (added) this.#install();
+    await this.#keepOffered(tools);
+    const loaded = [...(this.#loaded.get(loop) ?? [])];
+    for (const tool of tools) if (!loaded.includes(tool.name) && !loop.tools.some((one) => one.name === tool.name)) loaded.push(tool.name);
+    this.#loaded.set(loop, loaded);
+    const own = loop.tools.map((tool) => tool.name);
+    const enabled = [...own, ...(this.#enabled.get(loop) ?? []), ...loaded].filter((name, at, all) => all.indexOf(name) === at);
+    const handle = await this.#conversation(loop.conversation, this.own);
+    await handle.configure({ tools: enabled.flatMap((name) => this.#tools.get(name) ?? []), modelTools: [...own, ...loaded].flatMap((name) => this.#tools.get(name) ?? []) }, this.own);
+    const callable = (await handle.agent(this.own)).callable;
+    return tools.flatMap((tool) => {
+      const declared = callable.find((one) => one.name === tool.name);
+      return declared === undefined ? [] : [toToolDeclaration(declared)];
+    });
   }
 
   #install(): void {

@@ -1,8 +1,10 @@
 // `tool_search` and `tool_use` (§6.8): an agent's way to every tool it may reach beyond its fixed
 // list. `tool_search` finds them by words and says what each does and takes, and gives a tool's or
 // a family's guide whole when asked for it by name (`guide`); `tool_use` calls one, which then runs
-// as itself (`ToolReach.run`). Neither adds anything to the tools an agent's requests carry, so the
-// cached front of every prompt holds through a session. Their words are the lines of
+// as itself (`ToolReach.run`). On a model that takes tools added in the middle of a conversation
+// (`toolChangesOf`), `tool_search` loads each tool it shows (`LoopToolResult.load`): from the
+// agent's next call it is one of its own, declared where it was loaded, never in the opening. So
+// the cached front of every prompt holds through a session either way. Their words are the lines of
 // `.prompts/tool-search.md`.
 import type { AgentRef, JsonValue, Switchable, SwitchesPort } from "../../contract";
 import type { Guidance, PromptPart } from "../../files/api";
@@ -150,7 +152,13 @@ export function toolSearch(deps: ToolSearchDeps): OwnTool {
     // It searches the tools within the agent's reach: run again after a crash cut it off, it does so again and changes nothing anyone keeps.
     replay: "safe",
     description: own?.description ?? "",
+    ...(own?.describedWith !== undefined ? { describedWith: own.describedWith } : {}),
     parameters: argumentsOf({ words: { type: "string" }, limit: { type: "integer", minimum: 1 }, guide: { type: "string" } }, [], own),
+    // A tool it loaded, found again by its name as a search finds it, when its agent's work is taken up.
+    finds: async (name, agent, scope) => {
+      const at = await new Reach(await handedReach(deps, agent), deps.switches, scope.user).named(name);
+      return at.at === "found" ? at.tool : undefined;
+    },
     async run(args, ctx) {
       const given = fieldsOf(args);
       const asked = (text(given, "words") ?? "").trim();
@@ -187,12 +195,17 @@ export function toolSearch(deps: ToolSearchDeps): OwnTool {
         entry.tools.push(tool.name);
         waiting.set(key, entry);
       }
+      // On a model that loads them, the tools it shows become the agent's own: those loaded earlier are named as still its own.
+      const loaded = ctx.loaded;
+      const loading = loaded === undefined ? [] : shown.filter((tool) => !loaded.includes(tool.name));
+      const again = loaded === undefined ? [] : shown.filter((tool) => loaded.includes(tool.name));
       // A value whose schema gives no type is written in the file's word for it.
       const untyped = words("untyped") ?? "";
       const lines = [
         ...shown.map((tool) => words("found", { name: tool.name, family: tool.family, line: tool.description.split("\n").map((line) => line.trim()).find((line) => line !== "") ?? "", takes: takes(tool.parameters, untyped) })),
         ...(found.length > shown.length ? [words("more", { count: found.length - shown.length })] : []),
         ...[...waiting.values()].map((thing) => words("waiting", thing)),
+        ...(loading.length + again.length > 0 ? [words("loaded", { ...(loading.length > 0 ? { names: loading.map((tool) => tool.name).join(", ") } : {}), ...(again.length > 0 ? { again: again.map((tool) => tool.name).join(", ") } : {}) })] : []),
       ].filter((line): line is string => line !== undefined && line !== "");
       // The guide of each family a find is of (R-66), once a session: a family of its fixed list has its guide in the opening; one an earlier search gave is named, not repeated.
       const fixedFamilies = new Set(reach.tools.filter((tool) => reach.fixed.includes(tool.name)).map((tool) => tool.family));
@@ -202,13 +215,13 @@ export function toolSearch(deps: ToolSearchDeps): OwnTool {
       const fresh = read.flatMap(({ family, text }) => (text === undefined ? [] : [{ family, text }]));
       if (fresh.length > 0) await guides.add(ctx.agent, fresh.map(({ family }) => family));
       const guideLines = [...fresh.map(({ family, text }) => words("guide", { family, guide: text })), ...families.filter((family) => guided.has(family)).map((family) => words("guide_given", { family }))].filter((line): line is string => line !== undefined && line !== "");
-      const details: JsonValue = { found: shown.map((tool) => tool.name), waiting: [...waiting.values()].map((thing) => thing.name), guides: fresh.map(({ family }) => family), ...guideDetails };
+      const details: JsonValue = { found: shown.map((tool) => tool.name), waiting: [...waiting.values()].map((thing) => thing.name), guides: fresh.map(({ family }) => family), ...(loading.length > 0 ? { loaded: loading.map((tool) => tool.name) } : {}), ...guideDetails };
       if (shown.length === 0 && waiting.size === 0) {
         const none = [...asideGuide, ...[words("none_found", { words: asked })].filter((line): line is string => line !== undefined && line !== "")];
         return { ...answer(none.length === 0 ? undefined : none.join("\n\n")), details };
       }
       const said = [...asideGuide, ...(lines.length === 0 ? [] : [lines.join("\n")]), ...guideLines];
-      return { ...answer(said.length === 0 ? undefined : said.join("\n\n")), details };
+      return { ...answer(said.length === 0 ? undefined : said.join("\n\n")), details, ...(loading.length > 0 ? { load: loading } : {}) };
     },
   };
 }

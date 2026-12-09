@@ -7,10 +7,10 @@
 // Everything here is invented.
 import { afterEach, expect, test } from "bun:test";
 import { join } from "node:path";
-import type { ApprovalsPort, JsonValue } from "../../src/contract";
+import type { ApprovalsPort, JsonValue, RunScope } from "../../src/contract";
 import { SHIPPED_GUIDANCE } from "../../src/helpers";
 import { LEAD_FILE } from "../lead-file";
-import { request, said, type Stage, stage, textOf } from "./support";
+import { CHAT, type RecordedRequest, request, said, type Stage, stage, textOf, USER, WatchedSink } from "./support";
 
 let open: Stage | undefined;
 afterEach(async () => {
@@ -98,6 +98,98 @@ test("a host's tool the lead does not list is found, called through tool_use as 
   expect(s.model.requests[0]!.tools.map((tool) => tool.name)).not.toContain("weather_set");
 });
 
+/** A model that takes tools added mid-conversation, in place (`toolChangesOf`: additions): one a search's finds are loaded on. */
+const LOADS = { api: "openai-completions" as const, compat: { supportsMidConvoSystemMessages: true, supportsMidConvoToolAdditions: true } };
+
+/** A host's tool that sets the weather, each call's arguments kept in `ran`. */
+function weatherSet(ran: JsonValue[]) {
+  return {
+    tier: "read" as const,
+    family: "weather",
+    description: "Fixture: sets the weather over a region.",
+    parameters: { properties: { region: { type: "string" }, state: { type: "string" } }, required: ["region", "state"] },
+    run: async (args: JsonValue) => {
+      ran.push(args);
+      return said(`Weather set: ${JSON.stringify(args)}`);
+    },
+  };
+}
+
+/** The names the system messages after a request's opening add, in order. */
+function added(req: RecordedRequest): string[] {
+  return req.messages.slice(1).flatMap((message) => (message.role === "system" ? (message.toolsAdded ?? []).map((tool) => tool.name) : []));
+}
+
+test("on a model that loads them, a search's finds are loaded: declared once, after its answer, called by their own names as the lead's own from then on, and the opening holds; the next turn's work, begun afresh, holds them no longer", async () => {
+  const ran: JsonValue[] = [];
+  const s = (open = await stage({
+    speaks: LOADS,
+    tools: { weather_set: weatherSet(ran) },
+    answers: [
+      { pieces: [{ call: "tool_search", args: { words: "weather" }, id: "search-1" }] },
+      { pieces: [{ call: "weather_set", args: { region: "Gannet Rock", state: "fog" }, id: "own-1" }] },
+      { pieces: [{ call: "weather_set", args: { region: "Gannet Rock", state: "mist" }, id: "own-2" }] },
+      { pieces: [{ text: "<reply>Fog closes over the rock.</reply>" }] },
+      { pieces: [{ call: "weather_set", args: { region: "Gannet Rock", state: "gale" }, id: "own-3" }] },
+      { pieces: [{ text: "<reply>The gale holds off.</reply>" }] },
+    ],
+  }));
+
+  expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
+  expect((await s.turn(request("t2", { lead: "lead" }))).outcome.status).toBe("released");
+
+  expect(answerTo(s, "search-1").split("\n").at(-1)).toBe("Loaded for you: weather_set. From your next call, call a loaded tool by its own name, as one of your own.");
+  expect(ran).toEqual([
+    { region: "Gannet Rock", state: "fog" },
+    { region: "Gannet Rock", state: "mist" },
+  ]);
+  expect(answerTo(s, "own-1")).toBe('Weather set: {"region":"Gannet Rock","state":"fog"}');
+  // Traced as the lead's own calls: no carrier.
+  expect(s.trace.of("tool_started").filter((record) => record.event.callId === "own-1" || record.event.callId === "own-2").map((record) => [record.event.tool, record.event.via ?? null])).toEqual([
+    ["weather_set", null],
+    ["weather_set", null],
+  ]);
+  const requests = s.model.requests;
+  // Declared once, in the system message right after the search's answer, and in every request of that work after it; not in the next turn's.
+  expect(requests.map(added)).toEqual([[], ["weather_set"], ["weather_set"], ["weather_set"], [], []]);
+  const at = requests[1]!.messages.findIndex((message) => message.role === "toolResult" && message.toolCallId === "search-1");
+  expect(requests[1]!.messages[at + 1]?.role).toBe("system");
+  expect(answerTo(s, "own-3")).toBe("weather_set is not in your own list of tools, but it is within your reach: tool_search with its name loads it, and you then call it by that name.");
+  // The opening, its tools included, is the same in every request; tool_search is described as it loads.
+  expect(new Set(requests.map((req) => JSON.stringify(req.messages[0]))).size).toBe(1);
+  const opening = requests[0]!.messages[0];
+  const declared = opening?.role === "system" ? (opening.toolsAdded ?? []) : [];
+  expect(declared.map((tool) => tool.name)).not.toContain("weather_set");
+  expect(declared.find((tool) => tool.name === "tool_search")?.description).toStartWith("Finds the tools you can use beyond your own, by words in their names, families and descriptions, and loads each one it shows: from your next call it is a tool of your own, called by its own name. Each tool found");
+});
+
+test("a tool loaded in a thread before a restart is the agent's own after it, declared where it was loaded and nowhere else", async () => {
+  const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [tool_search, tool_use]\n---\nFixture keeper: you keep the weather of the rock.\n";
+  const THREAD: RunScope = { user: USER, chat: CHAT, session: "talk-weather" };
+  const ran: JsonValue[] = [];
+  const s = (open = await stage({
+    durable: true,
+    speaks: LOADS,
+    files: { ".agents/keeper.md": KEEPER },
+    tools: { weather_set: weatherSet(ran) },
+    answers: [
+      { pieces: [{ call: "tool_search", args: { words: "weather" }, id: "search-1" }] },
+      { pieces: [{ text: "Fixture: the glass is falling." }] },
+      { pieces: [{ call: "weather_set", args: { region: "Gannet Rock", state: "gale" }, id: "own-1" }] },
+      { pieces: [{ text: "Fixture: the gale comes on." }] },
+    ],
+  }));
+
+  await s.harness.talk!(THREAD, "keeper", "Fixture: what can you set?", new WatchedSink());
+  const again = await s.restart(true);
+  await again.talk!(THREAD, "keeper", "Fixture: set a gale.", new WatchedSink());
+
+  expect(ran).toEqual([{ region: "Gannet Rock", state: "gale" }]);
+  expect(answerTo(s, "own-1")).toBe('Weather set: {"region":"Gannet Rock","state":"gale"}');
+  expect(s.model.requests.map(added)).toEqual([[], ["weather_set"], ["weather_set"], ["weather_set"]]);
+  expect(new Set(s.model.requests.map((req) => JSON.stringify(req.messages[0]))).size).toBe(1);
+});
+
 test("a family the lead's definition keeps out of reach is neither found nor called, and the setting caps how many tools a search gives", async () => {
   const shipped = LEAD_FILE;
   const lead = shipped.replace(/^tools: .*$/m, (line) => `${line}\nout_of_reach: [weather]`);
@@ -176,11 +268,12 @@ test("the tool list holds through a session while its tools' files stand; a tool
 });
 
 /** The answer each call of the lead's first message got, where it called by name a tool within its reach (`tide_read`), one out of it (`weather_set`), and a name no tool answers to. */
-async function calledByName(): Promise<{ reached: string; outOfReach: string; none: string; ran: string[] }> {
+async function calledByName(speaks?: typeof LOADS): Promise<{ reached: string; outOfReach: string; none: string; ran: string[] }> {
   const lead = LEAD_FILE.replace(/^tools: .*$/m, (line) => `${line}\nout_of_reach: [weather]`);
   const ran: string[] = [];
   const tool = (name: string, family: string, description: string) => ({ tier: "read" as const, family, description, run: async () => (ran.push(name), said(`${name} ran`)) });
   const s = (open = await stage({
+    ...(speaks !== undefined ? { speaks } : {}),
     files: { ".agents/lead.md": lead },
     tools: { weather_set: tool("weather_set", "weather", "Fixture: sets the weather."), tide_read: tool("tide_read", "tides", "Fixture: reads the tide table.") },
     answers: [
@@ -195,6 +288,12 @@ async function calledByName(): Promise<{ reached: string; outOfReach: string; no
 test("a tool called by name that is not in the agent's own list but within its reach is answered so: tool_use calls it by that name, tool_search says what it takes", async () => {
   const { reached, ran } = await calledByName();
   expect(reached).toBe("tide_read is not in your own list of tools, but it is within your reach: call it through tool_use by that name, and tool_search tells you what it takes.");
+  expect(ran).toEqual([]);
+});
+
+test("on a model that loads found tools, a tool called by name within the agent's reach is answered so: tool_search with its name loads it", async () => {
+  const { reached, ran } = await calledByName(LOADS);
+  expect(reached).toBe("tide_read is not in your own list of tools, but it is within your reach: tool_search with its name loads it, and you then call it by that name.");
   expect(ran).toEqual([]);
 });
 

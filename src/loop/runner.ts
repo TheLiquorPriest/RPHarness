@@ -33,12 +33,13 @@
 // files. A text the file does not have leaves the answer empty.
 import type { AgentEvent, AgentMessage, AgentOptions, AgentRequestUpdate, AgentToolResult, AgentTurnContext, AgentTurnDecision, StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { calculateCost } from "@earendil-works/pi-ai/models";
-import { contentText, createAssistantMessageEventStream, createInitialSystemMessage, getCurrentTools, isContextOverflow, toToolDeclaration, type Api, type AssistantMessage, type AssistantMessageEventStream, type Message, type Model, type ModelThinkingLevel, type SimpleStreamOptions, type SystemMessage, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
+import { contentText, createAssistantMessageEventStream, createInitialSystemMessage, getCurrentTools, isContextOverflow, toToolDeclaration, type Api, type Tool, type AssistantMessage, type AssistantMessageEventStream, type Message, type Model, type ModelThinkingLevel, type SimpleStreamOptions, type SystemMessage, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
 import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, LimitName, ReaderSource, RequestPart, RuleAction, SentItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage, UsageCost } from "../contract";
 import { askedWaitOf, failureOf, retried, retriesOf, retryWait, type CallFailure, type FailureFacts } from "../model/failure";
 import type { CacheShape, LayerEvent, LayerOptions, NextModel } from "../model/source";
 import { estimateOf, promptChars, promptTokens, type ProviderCount, requestTokens, tokensOf } from "../model/tokens";
 import { ratioOn } from "../model/ratio";
+import { toolChangesOf } from "../model/tool-changes";
 import { addUsage, Budget, countLimit, emptyUsage, type Left, type Room, usageOf } from "./budget";
 import { PlaceLine } from "./line";
 import { check, handedOnly, type Misfit } from "./check";
@@ -69,7 +70,7 @@ export interface RunnerTexts {
   /** The answer to a call of a tool the agent does not hold. */
   notFound?(fields: { tool: string }): string | undefined;
   /** The answer to a call of a tool the agent does not hold but can reach: not in its own list, and called through `tool_use` by that name (`RunnerOptions.reachable`). */
-  notHeldReachable?(fields: { tool: string }): string | undefined;
+  notHeldReachable?(fields: { tool: string; loads?: true }): string | undefined;
   /**
    * The answer to a call whose arguments do not fit what its tool takes: what was sent, and the
    * tool's parameters, both as JSON, and each argument that did not fit and why, as pi's check found
@@ -425,6 +426,14 @@ export class AgentRunner {
   readonly #line: PlaceLine | undefined;
   /** The last tool call it made and how many times in a row, with the run's writes when it was made: the loop's count (`limits.repeats`). */
   #last: { key: string; writes: number; wrote: number; count: number } | undefined;
+  /** Whether its model loads the tools `tool_search` finds (`toolChangesOf`): its tools are declared for that, and a search's finds become its own. */
+  readonly #loads: boolean;
+  /** The tools a search loaded for it, by name, in the order loaded: its own besides its list. */
+  readonly #loaded = new Set<string>();
+  /** Loaded and not yet declared to its model: the next request carries them, after the work so far. */
+  #adding: Tool[] = [];
+  /** Whether the tools its work holds as loaded were found again in this process (`#reload`). */
+  #reloaded = false;
   /** Whether the row of the same call kept for it (`RepeatsKept`) was read in this process: a run taken up goes on from it. */
   #rowRead = false;
   /** Its tools by name, as the model was told them. */
@@ -483,9 +492,10 @@ export class AgentRunner {
     this.#budget = this.#ownBudget();
     const atOnce = options.limits?.toolsAtOnce ?? options.terms.toolsAtOnce;
     this.#line = atOnce !== undefined ? new PlaceLine(atOnce) : undefined;
+    this.#loads = toolChangesOf(options.model) !== "none";
     for (const tool of options.tools ?? []) {
       this.#own.set(tool.name, tool);
-      this.#tools.set(tool.name, heldOf(tool));
+      this.#tools.set(tool.name, heldOf(tool, this.#loads));
       if (tool.carrier === true) this.#carriers.add(tool.name);
     }
     this.#opening = createInitialSystemMessage(options.instructions, [...this.#tools.values()].map(toToolDeclaration));
@@ -597,6 +607,12 @@ export class AgentRunner {
       if (this.#asked !== undefined) throw new Error(`Agent ${this.agent.id} is waiting for the answer to its question; continue it with a message.`);
       first = () => this.#open(stint, input.messages);
     }
+    // The tools its work holds as loaded are its own again before its first request in this process.
+    const begin = first;
+    first = async () => {
+      await this.#reload();
+      await begin();
+    };
     this.#asked = undefined;
     // Its own limits count per stretch of work, the run's over all of them (§13.4): a sub-agent continued has its own calls again.
     this.#budget = this.#ownBudget();
@@ -829,6 +845,49 @@ export class AgentRunner {
   }
 
   /**
+   * Loads `tools` a search found for it (`LoopToolResult.load`): each one of its own from now on, as
+   * its model is declared it, its declaration carried by its next request after its work so far.
+   */
+  async #load(tools: readonly LoopTool[]): Promise<void> {
+    const fresh = tools.filter((tool) => !this.#loaded.has(tool.name) && !this.#own.has(tool.name));
+    if (fresh.length === 0) return;
+    this.#adding.push(...(await this.#pi.load(this.#holdLoaded(fresh))));
+  }
+
+  /**
+   * The tools its work holds as loaded (what its later system messages add, less what they take away),
+   * found again by its searcher (`LoopTool.finds`) and offered again, where this process has not:
+   * declared where they were loaded, as its work holds them. A tool out of its reach now stays out.
+   */
+  async #reload(): Promise<void> {
+    if (this.#reloaded) return;
+    this.#reloaded = true;
+    if (!this.#loads) return;
+    const names = new Set<string>();
+    for (const message of this.#pi.state.messages) {
+      if (message.role !== "system") continue;
+      for (const tool of message.toolsAdded ?? []) names.add(tool.name);
+      for (const tool of message.toolsRemoved ?? []) names.delete(tool.name);
+    }
+    const searcher = [...this.#own.values()].find((tool) => tool.finds !== undefined);
+    if (names.size === 0 || searcher?.finds === undefined) return;
+    const found = await Promise.all([...names].filter((name) => !this.#own.has(name)).map((name) => searcher.finds!(name, this.agent, this.#o.trace.scope)));
+    const tools = found.flatMap((tool) => (tool === undefined ? [] : [tool]));
+    if (tools.length > 0) await this.#pi.load(this.#holdLoaded(tools));
+  }
+
+  /** Makes `tools` loaded ones of its own, each as its loop is handed it. */
+  #holdLoaded(tools: readonly LoopTool[]): LoopHeldTool[] {
+    return tools.map((tool) => {
+      const held = heldOf(tool, this.#loads);
+      this.#own.set(tool.name, tool);
+      this.#tools.set(tool.name, held);
+      this.#loaded.add(tool.name);
+      return held;
+    });
+  }
+
+  /**
    * pi's request hook, before every request (§13.3): the run's point first, where it has one; then
    * the request's context, the same for every request of the work (the opening block, the run's fixed
    * context, the agent's own work), and the call's model, effort, sampling and longest answer,
@@ -855,6 +914,11 @@ export class AgentRunner {
       if (stint !== undefined && point !== undefined && stint.halt === undefined) await this.#atPoint(stint, point, undefined);
       // The rules on what it writes, as the files stand at the start of this call.
       await this.#o.stream?.fresh?.();
+      // Tools a search loaded since its last request are declared after its work so far, where its model takes them.
+      if (this.#adding.length > 0) {
+        this.#pi.state.messages = [...this.#pi.state.messages, { role: "system", content: "", toolsAdded: this.#adding, timestamp: this.#clock.now() }];
+        this.#adding = [];
+      }
       const settings = this.#o.settings?.({ agent: this.agent, call: this.#calls + 1, model: this.#on.model.id }) ?? {};
       this.#settings = settings;
       return { context: { messages: this.#prefilled(stint, this.#request()) }, model: settings.model ?? this.#on.model, thinkingLevel: settings.effort ?? this.#on.thinkingLevel ?? "off" };
@@ -1549,7 +1613,7 @@ export class AgentRunner {
   #notRun(stint: Stint, callId: string, toolName: string, unavailable: boolean): string | undefined {
     const texts = this.#o.texts;
     const tool = this.#tools.get(toolName);
-    if (unavailable || tool === undefined) return this.#o.reachable?.(toolName) === true ? (texts.notHeldReachable?.({ tool: toolName }) ?? texts.notFound?.({ tool: toolName })) : texts.notFound?.({ tool: toolName });
+    if (unavailable || tool === undefined) return this.#o.reachable?.(toolName) === true ? (texts.notHeldReachable?.({ tool: toolName, ...(this.#loads ? { loads: true as const } : {}) }) ?? texts.notFound?.({ tool: toolName })) : texts.notFound?.({ tool: toolName });
     if (stint.last?.stopReason === "length") return texts.cutShort?.({ tool: toolName });
     const content = stint.last?.content ?? [];
     const at = content.findIndex((piece) => piece.type === "toolCall" && piece.id === callId);
@@ -2119,6 +2183,7 @@ export class AgentRunner {
       },
       record: (event) => this.#emit(stint, event),
       model: this.#settings.model ?? this.#on.model,
+      ...(this.#loads ? { loaded: [...this.#loaded] } : {}),
     };
     // A tool that gave its lanes is given each lane's permission, his word among them, and holds back what it must itself.
     const lanes = stint.lanes.get(callId);
@@ -2139,6 +2204,8 @@ export class AgentRunner {
       if (done === undefined) return { content: [] };
       // A carrier that started its found tool's call has no answer yet: it waits on that call, and runs again once it ended.
       if (done.parked !== undefined) return done;
+      // A search's finds become its own: offered to its model from its next request, and run as its own when called by name.
+      if (done.load !== undefined && done.load.length > 0) await this.#load(done.load);
       // A found tool's answer says which arguments it was sent that its agent was handed it without, as a call of the agent's own list does.
       const line = own || found.leftOut.length === 0 ? undefined : this.#o.texts.leftOut?.({ tool: tool.name, arguments: found.leftOut.join(", ") });
       const ran = line === undefined || line === "" ? done : { ...done, content: [...done.content, { type: "text" as const, text: line }] };
@@ -2482,10 +2549,11 @@ function partsCall(messages: readonly AgentMessage[], from: number, to: number):
 }
 
 /** A tool as its loop is handed it (`LoopHeldTool`): as the agent holds it, and as it is declared to every agent of the run. */
-function heldOf(tool: LoopTool): LoopHeldTool {
+/** A tool as its loop is handed it, its description as its file words it for an agent whose model loads found tools (`loads`) or for any other; the declaration every agent of the run is declared it as is the latter. */
+function heldOf(tool: LoopTool, loads = false): LoopHeldTool {
   return {
     name: tool.name,
-    description: tool.description,
+    description: loads && tool.describedWith !== undefined ? tool.describedWith({ loads }) : tool.description,
     parameters: tool.parameters,
     general: tool.general ?? { description: tool.description, parameters: tool.parameters },
     ...(tool.sequential === true ? { sequential: true as const } : {}),

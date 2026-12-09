@@ -43,6 +43,12 @@ export interface AgentLoop {
    * carrier's call while this process lasts, and with the call's own record after a restart).
    */
   found(callId: string, tool: LoopHeldTool, args: JsonObject): Promise<FoundCall>;
+  /**
+   * Offers `tools` to the agent's model as tools of its own besides its list, loaded by a search,
+   * from its next request: each registered and enabled for its conversation and offered to its model.
+   * Gives each as its request declares it, in order.
+   */
+  load(tools: readonly LoopHeldTool[]): Promise<Tool[]>;
   /** Where the loop's count of the same call in a row (`limits.repeats`) is kept for `agent` of `run`, so a restart finds it as it stood. */
   repeats(run: string, agent: string): RepeatsKept;
   /**
@@ -165,6 +171,8 @@ export interface LoopToolCtx extends ToolCtx {
   spend?: CallSpend;
   record?(event: TraceEvent): void;
   model?: Model<Api>;
+  /** Where the agent's model loads the tools `tool_search` finds: those it has loaded, by name. Absent on any other model. */
+  loaded?: readonly string[];
 }
 
 /**
@@ -174,6 +182,14 @@ export interface LoopToolCtx extends ToolCtx {
 export interface LoopTool {
   name: string;
   description: string;
+  /** Its description for an agent whose model loads the tools `tool_search` finds, where its file says something else then (`ToolText.describedWith`). */
+  describedWith?(fields: { loads: boolean }): string;
+  /**
+   * A searcher's (`tool_search`): the tool of `name` within its agent's reach now, as a search finds
+   * it, to load (none where it reaches none of that name). A tool it loaded is the agent's own from
+   * then on, and is found again by its name when the agent's work is taken up.
+   */
+  finds?(name: string, agent: AgentRef, scope: RunScope): Promise<LoopTool | undefined>;
   /** Its arguments, as an object schema: the model is told them as they are, and the tool is called with them. */
   parameters: JsonSchema;
   run(args: JsonValue, ctx: LoopToolCtx): Promise<LoopToolResult>;
@@ -264,6 +280,8 @@ export interface RepeatsKept {
 export interface LoopToolResult extends ToolResult {
   /** The call waits on this task of its engine's (a found tool's call it started) and is run again once that has ended: it has no answer yet. */
   parked?: number;
+  /** The tools a search found to load for its agent (`tool_search`, on a model that loads them): from its next call each is one of its own. */
+  load?: readonly LoopTool[];
   /**
    * Ends the agent's work with this question for whoever started it (`ask_author`, §10.5): the
    * outcome is `asked`, and the next message the agent is given becomes this call's answer. A

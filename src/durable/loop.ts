@@ -178,7 +178,9 @@ export class DurableLoop implements AgentLoop {
     const ran = await this.#calls.execute(callId, tool, args, signal);
     // A carrier that started its found tool's call waits on it, holding nothing, and runs again once it has ended.
     if (ran.parked !== undefined) return { kind: "wait", on: [ran.parked as TaskId], policy: "allSettled" };
-    return { output: ran.content, ...(ran.error === true ? { isError: true } : {}), ...(ran.usage !== undefined ? { usage: ran.usage } : {}) };
+    // A search's tools loaded for its agent are offered to its model from its next request, as Pi offers tools a tool loads.
+    const loaded = ran.load?.map((one) => one.name) ?? [];
+    return { output: ran.content, ...(ran.error === true ? { isError: true } : {}), ...(ran.usage !== undefined ? { usage: ran.usage } : {}), ...(loaded.length > 0 ? { control: { addTools: loaded } } : {}) };
   }
 
   /**
@@ -226,6 +228,10 @@ export class DurableLoop implements AgentLoop {
   /** Runs a tool found through `tool_use` as a call nested under the carrier's call `callId` (Pi's `executeTool`); settles once it ended. */
   found(callId: string, tool: LoopHeldTool, args: JsonObject): Promise<FoundCall> {
     return this.#seat.found(this, callId, tool, args);
+  }
+
+  load(tools: readonly LoopHeldTool[]): Promise<Tool[]> {
+    return this.#seat.load(this, tools);
   }
 
   repeats(run: string, agent: string): RepeatsKept {

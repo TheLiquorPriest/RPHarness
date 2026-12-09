@@ -71,6 +71,8 @@ interface Live {
   settle(view: JobView): void;
   /** RPH stopped and left its run for its next start to take up (`close`): its run's end is none of the job's, and nothing of it is kept or told. */
   left?: boolean;
+  /** RPH's stop leaving its run for its next start (`close`): true once it is left so, false where it could not be and is stopped instead. */
+  leaving?: Promise<boolean>;
 }
 
 /** What came of making a job: the job, as it stands once it had its chance at a place; the user's limit it would pass; why none may be made; or the answer that says why none could be made. */
@@ -636,7 +638,8 @@ export class Jobs implements JobsApi, JobsWork {
     }
     if (goesOn) {
       live.left = true;
-      if (await live.prepared.leave()) return live.done;
+      live.leaving = live.prepared.leave();
+      if (await live.leaving) return live.done;
       live.left = false;
     }
     return this.#stop(live, "interrupted", { by: "engine", reason: "stopping" });
@@ -805,14 +808,24 @@ export class Jobs implements JobsApi, JobsWork {
   #run(live: Live): void {
     // One that asked before a restart still asks: its agents wait at their next call for his answer.
     live.view = { ...live.view, state: live.view.state === "asking" ? "asking" : "running" };
-    this.#changed(live);
+    // Its run begins once this record is kept, so a process killed at any point of the run leaves the job found running.
+    const recorded = this.#changed(live);
     const signal = live.controller.signal;
     // What the run tells as it goes is kept as it comes, so a record found after a crash shows what the job said, wrote and spent.
     const kept = (change: Partial<JobView>): void => {
       live.view = { ...live.view, ...change };
       this.#keep(live.view);
     };
-    void live.prepared
+    void recorded.then(async () => {
+      // RPH's stop left it for its next start before its run began: nothing of it runs in this process. A stop while the record was kept is met by the run at once (its signal).
+      if (live.leaving !== undefined && (await live.leaving.catch(() => false))) return this.#leftAt(live);
+      return this.#runs(live, signal, kept);
+    });
+  }
+
+  /** A job's run, from its record kept as running to its end. */
+  #runs(live: Live, signal: AbortSignal, kept: (change: Partial<JobView>) => void): Promise<void> {
+    return live.prepared
       .run(signal, {
         text: (text) => kept({ report: text }),
         spent: (usage, counted) => {
@@ -884,12 +897,13 @@ export class Jobs implements JobsApi, JobsWork {
     this.#next();
   }
 
-  /** A job's state changed: it is kept, traced in its run, and told to the host. */
-  #changed(live: Live): void {
+  /** A job's state changed: it is kept, traced in its run, and told to the host. Resolves once it is kept, or once it could not be (logged). */
+  #changed(live: Live): Promise<unknown> {
     const view = { ...live.view };
-    this.#keep(view);
+    const kept = this.#keep(view);
     live.prepared.trace.event(live.prepared.agent, undefined, { kind: "job", job: view });
     this.#tell(view);
+    return kept;
   }
 
   /** Keeps the job's view under its user, after its writes before; resolves once kept, or once it could not be (logged). */

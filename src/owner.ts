@@ -1,7 +1,7 @@
 // The members of the harness's API that only the owner's own presses may call (C-5, C-19, C-24):
 // every one that acts on a run, a job or a session on his word: pause or say something to a run,
 // start or answer a job, compact a session, close one himself and take that back, make an agent's
-// opening block afresh (Apply now). His presses are a host's route, or the folder host's command
+// opening block afresh (Apply now), sign in to one of his MCP servers. His presses are a host's route, or the folder host's command
 // line, or the agent he talks with, on his word in a talk (`talk`: his Assistant, through the
 // host's tools for it); no other agent's tool, rule, hook or job reaches one, and no code starts a
 // job or acts for him (§13.5: "Nothing starts a job but an agent's `job_start` or you. Code does not").
@@ -15,7 +15,7 @@
 // `<harness member>.<name> <field>:<value>`: a call of that member whose last argument gives that
 // field that value (`sessions.close by:user`, his own close, S-3; the host's own close and a turn's
 // stay the host's turn lane's to call).
-import type { DefinitionsApi, JobsApi, LiveApi, ModelsApi, RulesApi, SessionsApi } from "./contract";
+import type { DefinitionsApi, ExternalApi, JobsApi, LiveApi, ModelsApi, RulesApi, SessionsApi } from "./contract";
 
 /** The owner-only members, by the member of the harness they are on. */
 const MEMBERS = {
@@ -25,7 +25,8 @@ const MEMBERS = {
   sessions: ["compact", "reopen", "uncompact"],
   models: ["save", "setToolSecret"],
   rules: ["switch"],
-} as const satisfies { live: readonly (keyof LiveApi)[]; definitions: readonly (keyof DefinitionsApi)[]; jobs: readonly (keyof JobsApi)[]; sessions: readonly (keyof SessionsApi)[]; models: readonly (keyof ModelsApi)[]; rules: readonly (keyof RulesApi)[] };
+  external: ["signIn"],
+} as const satisfies { live: readonly (keyof LiveApi)[]; definitions: readonly (keyof DefinitionsApi)[]; jobs: readonly (keyof JobsApi)[]; sessions: readonly (keyof SessionsApi)[]; models: readonly (keyof ModelsApi)[]; rules: readonly (keyof RulesApi)[]; external: readonly (keyof ExternalApi)[] };
 
 /** The calls that are the owner's in one form only: the member, and the field and value of its last argument that make a call of it his. */
 const FORMS = [{ api: "sessions", name: "close", field: "by", value: "user" }] as const satisfies readonly { api: "sessions"; name: keyof SessionsApi; field: keyof NonNullable<Parameters<SessionsApi["close"]>[1]>; value: NonNullable<Parameters<SessionsApi["close"]>[1]>["by"] }[];

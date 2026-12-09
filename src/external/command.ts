@@ -3,6 +3,7 @@
 // else is said in the tool answers' file's words. The command line comes whole from his file and the
 // arguments go on stdin, so nothing an agent sends, nor any lore or chat text, changes what runs.
 
+import type { Shell } from "@earendil-works/pi-durable/env";
 import type { JsonValue, SwitchesPort, ToolCtx, ToolResult } from "../contract";
 import type { RuleCommandAnswer } from "../files/api";
 import { answer, type Words } from "../tools/kit";
@@ -25,13 +26,15 @@ export interface CommandToolCall {
   timeoutMs: number;
   readMost: number;
   switches: SwitchesPort | undefined;
+  /** The environment of this machine, which runs it. */
+  shell: Shell;
   words: Words;
 }
 
 /** Runs a command tool, its arguments as JSON on stdin, and gives what it answered: its JSON as data, or why there is none, in the file's words. */
 export async function callCommandTool(c: CommandToolCall): Promise<ToolResult> {
   const { tool, words } = c;
-  const result = await runCommand({ command: c.command, kind: "command-tool", name: tool, user: c.ctx.scope.user, input: c.args, timeoutMs: c.timeoutMs, readMost: c.readMost, signal: c.ctx.signal }, c.switches);
+  const result = await runCommand({ command: c.command, kind: "command-tool", name: tool, user: c.ctx.scope.user, input: c.args, timeoutMs: c.timeoutMs, readMost: c.readMost, signal: c.ctx.signal }, { switches: c.switches, shell: c.shell });
   // The reason goes to the trace as the failed call's; the model is told it failed.
   if (result.status === "failed") throw new Error(`The command could not be started: ${result.why}`);
   if (result.status !== "ran") return answer(words("not_switched_on", { tool, name: tool, kind: "command-tool", ...(result.status === "waiting" ? { waiting: true } : {}) }), true);
@@ -55,6 +58,8 @@ export interface RuleCommandCall {
   timeoutMs: number;
   readMost: number;
   switches: SwitchesPort | undefined;
+  /** The environment of this machine, which runs it. */
+  shell: Shell;
 }
 
 /**
@@ -63,7 +68,7 @@ export interface RuleCommandCall {
  * timeout or an answer that is neither is said in words, for the rule to show as unable to work.
  */
 export async function askRuleCommand(c: RuleCommandCall): Promise<RuleCommandAnswer> {
-  const result = await runCommand({ command: c.command, kind: "rule-command", name: c.rule, user: c.user, input: c.input, timeoutMs: c.timeoutMs, readMost: c.readMost }, c.switches);
+  const result = await runCommand({ command: c.command, kind: "rule-command", name: c.rule, user: c.user, input: c.input, timeoutMs: c.timeoutMs, readMost: c.readMost }, { switches: c.switches, shell: c.shell });
   if (result.status === "failed") return { failed: `it could not be started: ${result.why}` };
   if (result.status !== "ran") return result.status;
   if (result.timedOut) return { failed: `it did not answer within ${c.timeoutMs / 1000} seconds (the setting "rules.commandTimeoutSeconds")` };

@@ -2,6 +2,7 @@
 // means, section 2.1): a manifest that says `reading: true`, and a tool its server marks
 // `readOnlyHint: true`, are given `whole` and `into` by the harness; one that says neither is not.
 // Every name and text is invented.
+import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { afterEach, expect, test } from "bun:test";
 import type { Server } from "bun";
 import type { JsonValue, Log } from "../../src/contract";
@@ -26,7 +27,7 @@ afterEach(() => {
 test("an owner's manifest that says reading: true is a reading tool, given whole and into; one that does not is not", async () => {
   const manifest = (name: string, reading: boolean) => parseManifest({ path: `.tools/${name}.json`, level: "global", text: JSON.stringify({ family: "fixture", address: "https://tide.invalid/fixture", ...(reading ? { reading: true } : {}) }) } as never, name).manifest!;
   const guidance = { manifests: async () => [manifest("tides", true), manifest("bell", false)], tool: async () => undefined } as unknown as Guidance;
-  const owner = await ownerTools({ guidance, switches: undefined, words: () => undefined, terms, secret: async () => undefined });
+  const owner = await ownerTools({ guidance, switches: undefined, shell: new NodeExecutionEnv({ cwd: process.cwd() }), words: () => undefined, terms, secret: async () => undefined });
   expect(owner.map((tool) => [tool.name, tool.reading === true])).toEqual([["tides", true], ["bell", false]]);
   const registry = new Registry([], [], owner);
   expect(argumentsOf(registry, "tides").added).toEqual(["whole", "into"]);
@@ -52,8 +53,8 @@ test("an MCP tool its server marks readOnlyHint: true is a reading tool, given w
   const harbor = { name: "harbor", runs: { address: `http://localhost:${server.port}/mcp`, headers: {} }, env: {}, path: ".mcp/harbor.json", level: "global" as const };
   const tools = await servers.tools("fixture-user", [harbor], { tool: async () => undefined } as unknown as Guidance, { ...terms, startMs: 5_000, callMs: 5_000 }, () => undefined);
   await servers.close();
-  expect(tools.map((tool) => [tool.name, tool.reading === true])).toEqual([["harbor_tide", true], ["harbor_bell", false]]);
+  expect(tools.map((tool) => [tool.name, tool.reading === true])).toEqual([["mcp__harbor__tide", true], ["mcp__harbor__bell", false]]);
   const registry = new Registry([], tools);
-  expect(argumentsOf(registry, "harbor_tide").added).toEqual(["whole", "into"]);
-  expect(argumentsOf(registry, "harbor_bell")).toEqual({ added: [], properties: [] });
+  expect(argumentsOf(registry, "mcp__harbor__tide").added).toEqual(["whole", "into"]);
+  expect(argumentsOf(registry, "mcp__harbor__bell")).toEqual({ added: [], properties: [] });
 });

@@ -1205,8 +1205,11 @@ export class Team implements TeamWork {
             scope: { user: where.user, chat: where.chat, session: where.session, ...(where.turn !== undefined ? { turn: where.turn } : {}) },
             handed: given.blocks,
             pins: wanted.list.filter((item) => item.from === "pin").map((item) => item.ref),
-            find: async (names) => (await attach({ env: d.env, scope: where, lines: own.lines, most: d.perCall(), moment, ...(slice !== undefined ? { slice } : {}), ...this.#draft(), ...this.#sharedText() }, ref, names.map((name) => ({ ref: name, from: "again" as const })))).blocks.map((block) => handedText(block, undefined)),
-            lay: async (items) => layAgain(await doored(gate, items, holds, laidAt), own.given, agentWindow, d.trace.clock.now()),
+            find: async (names) => {
+              const now = await attach({ env: d.env, scope: where, lines: own.lines, most: d.perCall(), moment, ...(slice !== undefined ? { slice } : {}), ...this.#draft(), ...this.#sharedText() }, ref, names.map((name) => ({ ref: name, from: "again" as const })));
+              return { found: now.blocks.map((block) => handedText(block, undefined)), missing: now.missing };
+            },
+            lay: async (again) => layAgain({ ...again, items: await doored(gate, again.items, holds, laidAt) }, own.given, agentWindow, d.trace.clock.now()),
           });
     const options: Omit<RunnerOptions, "loop"> = {
       ...(handedAgain !== undefined ? { again: handedAgain } : {}),

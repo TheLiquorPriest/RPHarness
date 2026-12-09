@@ -1365,8 +1365,8 @@ export class Turn {
             scope,
             handed: givenFound,
             pins: wanted.filter((item) => item.from === "pin").map((item) => item.ref),
-            find: async (names) => (await this.#given(guidance, this.#lead, names.map((ref) => ({ ref, from: "again" as const })), slice)).found,
-            lay: async (items) => layAgain(items, template(await guidance.part(GIVEN_PART)), leadWindow, env.clock.now()),
+            find: async (names) => await this.#given(guidance, this.#lead, names.map((ref) => ({ ref, from: "again" as const })), slice),
+            lay: async (again) => layAgain(again, template(await guidance.part(GIVEN_PART)), leadWindow, env.clock.now()),
           });
     const leadOptions: Omit<RunnerOptions, "loop"> = {
       ...(handedAgain !== undefined ? { again: handedAgain } : {}),
@@ -1561,7 +1561,7 @@ export class Turn {
     wanted: readonly Wanted[],
     slice: (ref: string, reader: AgentRef) => Promise<string | undefined>,
     atHand?: { slices: (kind: string, reader: AgentRef) => Promise<KindSlice[]>; holds(thing: string): boolean },
-  ): Promise<{ text: string; handed: string[]; found: HandedText[] }> {
+  ): Promise<{ text: string; handed: string[]; found: HandedText[]; missing: string[] }> {
     const [layout, delegation] = await Promise.all([guidance.part(GIVEN_PART), guidance.part(DELEGATION_PART)]);
     const given = await attach({ env: this.#env, scope: this.scope, lines: lines(delegation), most: this.#settings.perCall, moment: { task: "" }, slice, ...(atHand !== undefined ? { slices: atHand.slices, atHand: true as const } : {}), ...this.#sharedText() }, reader, wanted);
     // A slice of a kind given at hand that the reader's window holds already is that thing: nothing is laid twice.
@@ -1569,8 +1569,8 @@ export class Turn {
     const handed = given.blocks.map((block) => block.name);
     const found = given.blocks.map((block): HandedText => ({ name: block.name, text: block.text, ...(block.thing !== undefined ? { thing: block.thing } : {}), ...(block.title !== undefined ? { title: block.title } : {}), ...(block.slice !== undefined ? { slice: block.slice } : {}), ...(block.atHand === true ? { atHand: {} } : {}) }));
     const part = template(layout);
-    if (part === undefined) return { text: joined(given.blocks.map((block) => block.text)), handed, found };
-    return { text: joined([part.render({ ...(given.blocks.length > 0 ? { attachments: headed(found) } : {}), ...(given.missing.length > 0 ? { missing: given.missing } : {}) }).text]), handed, found };
+    if (part === undefined) return { text: joined(given.blocks.map((block) => block.text)), handed, found, missing: given.missing };
+    return { text: joined([part.render({ ...(given.blocks.length > 0 ? { attachments: headed(found) } : {}), ...(given.missing.length > 0 ? { missing: given.missing } : {}) }).text]), handed, found, missing: given.missing };
   }
 
   /** What an agent of a definition runs on and is held to in `run` (the general run where none is named), by the one order over the turn's files (`runMeans`). */
@@ -2606,8 +2606,8 @@ export class Turn {
             scope: this.scope,
             handed: givenFound,
             pins: wanted.filter((item) => item.from === "pin").map((item) => item.ref),
-            find: async (names) => (await this.#given(guidance, ref, names.map((item) => ({ ref: item, from: "again" as const })), writerSlice)).found,
-            lay: async (items) => layAgain(items, template(await guidance.part(GIVEN_PART)), window, this.#c.env.clock.now()),
+            find: async (names) => await this.#given(guidance, ref, names.map((item) => ({ ref: item, from: "again" as const })), writerSlice),
+            lay: async (again) => layAgain(again, template(await guidance.part(GIVEN_PART)), window, this.#c.env.clock.now()),
           });
     const runner = new AgentRunner({
       ...(handedAgain !== undefined ? { again: handedAgain } : {}),

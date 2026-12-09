@@ -5,7 +5,9 @@
 // what the holder was handed is handed again: its holder lays it (its given part's words for what has
 // changed, as a continued sub-agent is laid them) after all its work so far, in the place of the
 // copy before it in its window, which leaves under the window's `replaced` line. The start of its
-// requests does not move.
+// requests does not move. A pinned file that is gone is laid once by the part's line for what could
+// not be found, in the place of the copy before it as a changed one is; one that comes back after is
+// handed again, marked new.
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Scope } from "../contract";
@@ -27,10 +29,17 @@ export interface PinsAgainOptions {
   handed: readonly { name: string; text: string }[];
   /** The names of its pinned files (`file:<path>`). */
   pins: readonly string[];
-  /** Reads the items named as the holder read them at its start. */
-  find(names: readonly string[]): Promise<HandedText[]>;
-  /** Lays the items that changed for the holder: the message that goes into its work, placed in its window where it has one. */
-  lay(items: readonly HandedText[]): Promise<AgentMessage>;
+  /** Reads the items named as the holder read them at its start: those found, and the names of those nothing could be found for. */
+  find(names: readonly string[]): Promise<{ found: HandedText[]; missing: readonly string[] }>;
+  /** Lays what changed for the holder (`Again`): the message that goes into its work, placed in its window where it has one. */
+  lay(again: Again): Promise<AgentMessage>;
+}
+
+/** What is handed again: the items that changed, those of them that come back after they were gone (`back`, by name), and the names of those now gone. */
+export interface Again {
+  items: readonly HandedText[];
+  back: ReadonlySet<string>;
+  gone: readonly string[];
 }
 
 /** The runner's `again`: before each request after its first, its pinned files that changed, handed again; none where it has no pinned file. */
@@ -38,30 +47,40 @@ export function pinsAgain(o: PinsAgainOptions): (() => Promise<AgentMessage | un
   if (o.pins.length === 0) return undefined;
   const pathOf = (name: string) => name.slice(FILE.length);
   const changed = o.watches.pinned(o.scope, o.pins.map(pathOf));
-  const held = new Map(o.handed.filter((item) => o.pins.includes(item.name)).map((item) => [item.name, item.text] as const));
+  // What the holder holds of each pinned file: its text, or null where it was told the file could not be found (at its start too).
+  const handed = new Map(o.handed.map((item) => [item.name, item.text] as const));
+  const held = new Map(o.pins.map((name) => [name, handed.get(name) ?? null] as const));
   return async () => {
     const told = changed();
     const touched = (path: string) => told.all || [...told.paths].some((reported) => reported === path || reported === "" || path.startsWith(`${reported}/`));
     const names = o.pins.filter((name) => touched(pathOf(name)));
     if (names.length === 0) return undefined;
-    const found = (await o.find(names)).filter((item) => held.get(item.name) !== item.text);
-    if (found.length === 0) return undefined;
-    for (const item of found) held.set(item.name, item.text);
-    return o.lay(found);
+    const now = await o.find(names);
+    const items = now.found.filter((item) => held.get(item.name) !== item.text);
+    const gone = now.missing.filter((name) => names.includes(name) && held.get(name) !== null);
+    if (items.length === 0 && gone.length === 0) return undefined;
+    const back = new Set(items.filter((item) => held.get(item.name) === null).map((item) => item.name));
+    for (const item of items) held.set(item.name, item.text);
+    for (const name of gone) held.set(name, null);
+    return o.lay({ items, back, gone });
   };
 }
 
 /**
- * The message that hands `items` again, laid by the given part (`part`: its words for what has changed
- * since the agent was last given it, each item marked changed; without it, the texts one after
- * another), after the agent's work so far; where it has a window, each item a thing of it in the
- * place of the copy before it, which leaves under the window's `replaced` line.
+ * The message that hands `again` to the holder, laid by the given part (`part`: its words for what has
+ * changed since the agent was last given it, each item marked changed, or new where it comes back, and
+ * its line for each that could not be found; without it, the texts one after another), after the
+ * agent's work so far; where it has a window, each a thing of it in the place of the copy before it,
+ * which leaves under the window's `replaced` line: an item by its text, one gone by the line that
+ * names it.
  */
-export async function layAgain(items: readonly HandedText[], part: TemplatePart | undefined, window: Window | undefined, at: number): Promise<AgentMessage> {
-  const text = part?.render({ again: true, attachments: headed(items).map((item) => ({ ...item, changed: true })) }).text ?? items.map((item) => item.text).join("\n\n");
+export async function layAgain(again: Again, part: TemplatePart | undefined, window: Window | undefined, at: number): Promise<AgentMessage> {
+  const attachments = headed(again.items).map((item) => ({ ...item, ...(again.back.has(item.name) ? { new: true } : { changed: true }) }));
+  const text = part?.render({ again: true, ...(attachments.length > 0 ? { attachments } : {}), ...(again.gone.length > 0 ? { missing: [...again.gone] } : {}) }).text ?? again.items.map((item) => item.text).join("\n\n");
   const message = madeAs(userMessage(text.trimEnd(), at), "brief");
   if (window === undefined) return message;
   const homes: PlacedHome[] = [];
-  window.place(homes, givenThings(message, items, homes, "brief").map((thing) => ({ ...thing, replaces: true as const })));
+  const named = [...again.items, ...again.gone.map((name) => ({ name, text: name }))];
+  window.place(homes, givenThings(message, named, homes, "brief").map((thing) => ({ ...thing, replaces: true as const })));
   return window.lay(message);
 }

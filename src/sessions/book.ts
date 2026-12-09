@@ -336,6 +336,8 @@ export class SessionBook {
   readonly #files = new Map<string, Kept>();
   /** The files nothing holds now that are kept read, by key, the one used least recently first. */
   readonly #idle = new Set<string>();
+  /** The sessions a forget in this process took, by user, chat and session. */
+  readonly #gone = new Set<string>();
   /** How many files nothing holds are kept read between their turns (`sessions.held`), as the latest turn read the setting. */
   held = 8;
   /** The bytes of lines given to every file and not on disk yet. */
@@ -417,7 +419,13 @@ export class SessionBook {
       const key = JSON.stringify([user, chat, session]);
       this.#files.delete(key);
       this.#idle.delete(key);
+      this.#gone.add(key);
     }
+  }
+
+  /** Whether a forget in this process took the session: a read of it answers nothing, whether or not its chat's database could be written since. */
+  gone(scope: RunScope): boolean {
+    return this.#gone.has(JSON.stringify([scope.user, scope.chat ?? null, scope.session]));
   }
 
   /** Every session of a user's chat whose lines a database keeps; none without a database. */

@@ -197,16 +197,20 @@ export function errorWords(error: unknown): string {
 
 /**
  * The cause of a failure told whole: the words of the deepest error beneath it (its `cause`, as far
- * as the chain goes), then, on a line of their own, its own words where they differ: what a storage
+ * as the chain goes, and for failures gathered as one, the first of them: the failure a rollback
+ * failed after), then, on a line of their own, its own words where they differ: what a storage
  * failure that pi durable or SQLite wrapped was, before what wrapped it.
  */
 export function causeWords(error: unknown): string {
   const own = errorWords(error);
   let deepest = error;
   const seen = new Set<unknown>();
-  while (deepest instanceof Error && deepest.cause !== undefined && deepest.cause !== null && !seen.has(deepest)) {
+  for (;;) {
+    if (!(deepest instanceof Error) || seen.has(deepest)) break;
     seen.add(deepest);
-    deepest = deepest.cause;
+    const under = deepest instanceof AggregateError && deepest.errors.length > 0 ? deepest.errors[0] : deepest.cause;
+    if (under === undefined || under === null) break;
+    deepest = under;
   }
   const under = errorWords(deepest);
   return under === own ? own : `${under}\n${own}`;

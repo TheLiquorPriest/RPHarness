@@ -240,6 +240,8 @@ export function sessionsApi(book: SessionBook, d: SessionsDeps): SessionsApi {
       }),
 
     get: async (scope) => {
+      // A session a forget took is nothing to read, even while what it took cannot yet be written out of its chat's database.
+      if (book.gone(scope)) return undefined;
       let unkept: SeatUnkept | undefined;
       let seen: SessionView | undefined;
       try {

@@ -217,6 +217,8 @@ export class Seats {
   readonly #uncarried = new Map<string, Map<string, SeatUnkept>>();
   /** The cause of the last storage failure of each database, by its real path, until a forget under way answers it. */
   readonly #storageFailed = new Map<string, string>();
+  /** The forgets this process answered `unwritten` with their note kept, by the database's real path and the session, with their cause: one asked again while the database still cannot be written answers so again, and the next open that can write finishes it. */
+  readonly #unfinished = new Map<string, Map<string, string>>();
 
   /** How a seat is opened: `Seat.open`, but for a test that must see what pi durable reports. */
   readonly #open: (options: SeatOptions) => Promise<Seat>;
@@ -630,20 +632,32 @@ export class Seats {
     } catch (error) {
       // Another process holds the chat's database past the wait for it: refused, nothing taken.
       if (error instanceof SeatHeld) return { session: owner.session, refused: "held", code: "seat_held", path: error.path };
+      // A forget of this session left unwritten with its note kept, its database still not writable (the open that would finish it failed): answered as it was.
+      const unfinished = this.#unfinished.get(real)?.get(owner.session);
+      if (unfinished !== undefined) return { session: owner.session, refused: "unwritten", cause: this.#storageFailed.get(real) ?? unfinished, kept: true };
       throw error;
     }
     this.#storageFailed.delete(real);
     let kept = false;
     try {
-      return await forgetSession(held.seat, { user: owner.user, chat: owner.chat, session: owner.session, noted: () => void (kept = true), plan: how.plan, owners: how.owners, taken, working: this.working(owner.user, owner.chat), earlier, ...extra, outsideHolds: how.outsideHolds === true, folders: how.folders ?? [], files: how.files ?? [], unattributed: how.unattributed ?? [], ...(how.answersOf !== undefined ? { answersOf: how.answersOf } : {}), helpers: how.helpers ?? [], bytes: () => sizeWithLog(real), ...this.#hooks(owner.user, owner.chat) });
+      const view = await forgetSession(held.seat, { user: owner.user, chat: owner.chat, session: owner.session, noted: () => void (kept = true), plan: how.plan, owners: how.owners, taken, working: this.working(owner.user, owner.chat), earlier, ...extra, outsideHolds: how.outsideHolds === true, folders: how.folders ?? [], files: how.files ?? [], unattributed: how.unattributed ?? [], ...(how.answersOf !== undefined ? { answersOf: how.answersOf } : {}), helpers: how.helpers ?? [], bytes: () => sizeWithLog(real), ...this.#hooks(owner.user, owner.chat) });
+      // The database took the writes: a forget left unfinished was finished at this open, or by this one.
+      if (!how.plan) this.#unfinished.get(real)?.delete(owner.session);
+      return view;
     } catch (error) {
       // The database's storage failed under the removal (a disk too full for it, say): pi durable let the seat go, and the next hold opens the database again; a forget whose note was kept is finished then.
       const cause = this.#storageFailed.get(real);
       if (cause === undefined) throw error;
       this.#storageFailed.delete(real);
-      // A forget whose note was kept stands: what the harness keeps of it outside the database goes now, as its finish would take it, so no read answers it meanwhile.
+      // A forget whose note was kept stands (this one's, or one asked before that is not finished yet): what the harness keeps of it outside the database goes now, as its finish would take it, so no read answers it meanwhile.
+      const stands = kept || this.#unfinished.get(real)?.has(owner.session) === true;
       if (kept) await this.#hooks(owner.user, owner.chat).outside?.({ sessions: [...taken.sessions], jobs: [...taken.jobs], folders: how.folders ?? [], files: how.files ?? [], helpers: how.helpers ?? [] });
-      return { session: owner.session, refused: "unwritten", cause, ...(kept ? { kept: true as const } : {}) };
+      if (stands) {
+        const of = this.#unfinished.get(real) ?? new Map<string, string>();
+        of.set(owner.session, cause);
+        this.#unfinished.set(real, of);
+      }
+      return { session: owner.session, refused: "unwritten", cause, ...(stands ? { kept: true as const } : {}) };
     } finally {
       held.release();
     }

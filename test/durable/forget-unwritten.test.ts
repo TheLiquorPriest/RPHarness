@@ -4,6 +4,7 @@
 // session reads as before, and a forget takes it. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import { BunSqliteDatabase } from "../../src/durable/sqlite";
+import { causeWords } from "../../src/model/words";
 import { CHAT, request, type Stage, stage, USER } from "../harness/support";
 
 let open: Stage | undefined;
@@ -46,7 +47,17 @@ test("a forget whose note was kept before the disk refused its removal says so, 
     }) as never) as Promise<T>;
   } as typeof transaction;
   expect(await s.harness.sessions.forget(scope)).toEqual({ session: "s1", refused: "unwritten", cause: expect.stringContaining("database or disk is full"), kept: true });
-  BunSqliteDatabase.prototype.transaction = transaction;
-  // The next open of the chat's database finishes it.
+  // While the disk stays full: asked again, the forget answers as it did, and a read of the session answers nothing of it; neither throws.
+  expect(await s.harness.sessions.forget(scope)).toEqual({ session: "s1", refused: "unwritten", cause: expect.stringContaining("database or disk is full"), kept: true });
   expect(await s.harness.sessions.get(scope)).toBeUndefined();
+  BunSqliteDatabase.prototype.transaction = transaction;
+  // Once the disk takes writes, the next open of the chat's database finishes it, with no restart.
+  expect(await s.harness.sessions.get(scope)).toBeUndefined();
+  expect(await s.harness.sessions.forget(scope)).toMatchObject({ session: "s1", refused: "none" });
+});
+
+test("the cause a full disk gives, where the rollback failed after it too, is the disk's own words first", () => {
+  const full = Object.assign(new Error("database or disk is full"), { code: "SQLITE_FULL" });
+  const wrapped = new Error("A storage operation failed.", { cause: new AggregateError([full, new Error("cannot rollback - no transaction is active")], "A transaction failed and could not be rolled back.") });
+  expect(causeWords(wrapped).split("\n")[0]).toBe("database or disk is full");
 });

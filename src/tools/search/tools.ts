@@ -10,7 +10,7 @@ import type { AgentRef, JsonValue, Switchable, SwitchesPort } from "../../contra
 import type { Guidance, PromptPart } from "../../files/api";
 import { check } from "../../loop/check";
 import { answer, argumentsOf, DATA, fieldsOf, invalidFields, type OwnTool, text, type ToolText, whole, withoutLeftOut, type Words } from "../kit";
-import { plainRank, type Rank } from "./rank";
+import { piRank, type Rank } from "./rank";
 import { type AgentReach, Reach, type ReachableTool, TOOL_SEARCH, TOOL_USE, type ToolReach } from "./reach";
 import { takes } from "./takes";
 
@@ -46,7 +46,7 @@ export interface ToolSearchDeps {
   hits: number;
   /** The most one call takes (the user's `tools.perCall`): a limit the agent names is held to it. */
   perCall: number;
-  /** How the tools a search covers are ordered; `plainRank` when absent. */
+  /** How the tools a search covers are ordered; `piRank` when absent. */
   rank?: Rank;
   /**
    * The families whose guide a search has given in the calling agent's session, kept where the
@@ -194,7 +194,7 @@ export function toolSearch(deps: ToolSearchDeps): OwnTool {
           waitingOn.set(at.tool, at.thing);
         }
       }
-      const ranked = (deps.rank ?? plainRank)(covered, asked);
+      const ranked = (deps.rank ?? piRank)(covered, asked);
       const found = ranked.filter((tool) => !waitingOn.has(tool));
       const shown = found.slice(0, Math.min(whole(given, "limit") ?? deps.hits, deps.perCall));
       // Each thing that waits once, with its tools the words found, in the order they were ranked.

@@ -19,8 +19,8 @@
 // they fall in, read once, the first time this process reads the user's spend: the day's usage of
 // every agent, and the day's job tokens and counts of jobs, in each of their older forms. Read, they
 // leave the store.
-import type { AgentOperation, AgentRef, Clock, FilesPort, JsonObject, JsonValue, LimitHit, Log, RunScope, RunUsage, Scope, StorePort, TraceRecord, Usage, UsageApi, WindowGauge } from "../contract";
-import { addUsage, emptyUsage } from "../loop/budget";
+import type { AgentOperation, AgentRef, Clock, FilesPort, JsonObject, JsonValue, LimitHit, Log, RunScope, RunUsage, Scope, StorePort, TraceRecord, Usage, UsageApi, UsageCost, WindowGauge } from "../contract";
+import { addUsage, emptyUsage, usageSince } from "../loop/budget";
 import { readSettingsOf } from "./settings";
 import { USAGE } from "./settings/usage";
 import { keySegment } from "../keys";
@@ -106,7 +106,18 @@ function storedUsage(value: JsonValue | undefined): Usage {
     return typeof n === "number" ? n : 0;
   };
   const reasoning = fields["reasoning"];
-  return { calls: number("calls"), input: number("input"), cacheRead: number("cacheRead"), cacheWrite: number("cacheWrite"), output: number("output"), ...(typeof reasoning === "number" ? { reasoning } : {}) };
+  const cost = storedCost(fields["cost"]);
+  return { calls: number("calls"), input: number("input"), cacheRead: number("cacheRead"), cacheWrite: number("cacheWrite"), output: number("output"), ...(typeof reasoning === "number" ? { reasoning } : {}), ...(cost !== undefined ? { cost } : {}) };
+}
+
+/** What a stored usage says its calls cost; none where it says nothing that reads as a cost (a record written before costs were kept). */
+function storedCost(value: JsonValue | undefined): UsageCost | undefined {
+  if (!isObject(value)) return undefined;
+  const parts = ["input", "output", "cacheRead", "cacheWrite", "total"] as const;
+  if (!parts.every((part) => typeof value[part] === "number")) return undefined;
+  const [input, output, cacheRead, cacheWrite, total] = parts.map((part) => value[part] as number) as [number, number, number, number, number];
+  const unpriced = value["unpriced"];
+  return { input, output, cacheRead, cacheWrite, total, ...(value["totalFromProvider"] === true ? { totalFromProvider: true as const } : {}), ...(typeof unpriced === "number" && unpriced > 0 ? { unpriced } : {}) };
 }
 
 /**
@@ -133,7 +144,8 @@ function spentOf(value: JsonValue): Spent | undefined {
 }
 
 function spentValue(spent: Spent): JsonObject {
-  return { at: spent.at, in: spent.in, ...spent.usage };
+  const { cost, ...tokens } = spent.usage;
+  return { at: spent.at, in: spent.in, ...tokens, ...(cost !== undefined ? { cost: { ...cost } } : {}) };
 }
 
 /** The spends an hour's document holds. */
@@ -303,14 +315,16 @@ export class UsageBook implements UsageApi {
         book.operations.set(operation, counted);
       }
     }
-    // What its work spent beyond the calls that ended whole: a call a stop or a limit cut off.
+    // What its work spent beyond the calls that ended whole: a call a stop or a limit cut off, with what it cost where its work's calls were priced.
     const ended = stint?.ended ?? emptyUsage();
+    const since = usageSince(event.usage, ended);
     const rest: Usage = {
-      calls: Math.max(0, event.usage.calls - ended.calls),
-      input: Math.max(0, event.usage.input - ended.input),
-      cacheRead: Math.max(0, event.usage.cacheRead - ended.cacheRead),
-      cacheWrite: Math.max(0, event.usage.cacheWrite - ended.cacheWrite),
-      output: Math.max(0, event.usage.output - ended.output),
+      calls: Math.max(0, since.calls),
+      input: Math.max(0, since.input),
+      cacheRead: Math.max(0, since.cacheRead),
+      cacheWrite: Math.max(0, since.cacheWrite),
+      output: Math.max(0, since.output),
+      ...(since.cost !== undefined ? { cost: since.cost } : {}),
     };
     if (rest.calls + rest.input + rest.cacheRead + rest.cacheWrite + rest.output > 0) this.#spend(record.scope.user, { at: record.at, in: kind, usage: rest });
   }

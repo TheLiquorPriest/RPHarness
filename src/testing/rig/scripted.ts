@@ -198,6 +198,8 @@ export function scriptedModel(answers: readonly Answer[], options: ScriptedOptio
     pictures: { takes: true, from: "user" },
     audio: null,
     video: null,
+    // Nobody prices a scripted model: its calls are unpriced.
+    cost: null,
     asked: [...(options.contextWindow === undefined ? ["contextWindow" as const] : []), ...(options.maxTokens === undefined ? ["maxTokens" as const] : [])],
   };
 

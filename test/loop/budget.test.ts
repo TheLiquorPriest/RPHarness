@@ -81,3 +81,88 @@ describe("the limits reached", () => {
     expect(hits.find((hit) => hit.limit !== "calls")).toEqual({ limit: "tokens", per: "day", max: 10_000, value: 10_700 });
   });
 });
+
+describe("what calls cost, summed", () => {
+  const priced = (total: number): Usage => spent({ calls: 1, input: 100, output: 10, cost: { input: total / 2, output: total / 2, cacheRead: 0, cacheWrite: 0, total } });
+  const unpriced = (): Usage => spent({ calls: 1, input: 100, output: 10 });
+
+  test("calls of several agents under way at once, priced and unpriced, sum alike in every order they end in: a call still under way is never counted as one no price was known for", () => {
+    const spends: Record<string, Usage> = { P1: priced(0.25), U: unpriced(), P2: priced(0.125) };
+    const orders = [
+      ["P1", "U", "P2"],
+      ["P1", "P2", "U"],
+      ["U", "P1", "P2"],
+      ["U", "P2", "P1"],
+      ["P2", "P1", "U"],
+      ["P2", "U", "P1"],
+    ];
+    for (const order of orders) {
+      const turn = new Budget("turn", {});
+      const agents: Record<string, Budget> = { P1: new Budget("agent", {}, turn), U: new Budget("agent", {}, turn), P2: new Budget("agent", {}, turn) };
+      const begun: Record<string, readonly Budget[]> = {};
+      for (const name of ["P1", "U", "P2"]) begun[name] = agents[name]?.begin() ?? [];
+      for (const name of order) agents[name]?.end(spends[name] ?? unpriced(), begun[name] ?? []);
+      expect([order.join(">"), turn.used.calls, turn.used.cost]).toEqual([order.join(">"), 3, { input: 0.1875, output: 0.1875, cacheRead: 0, cacheWrite: 0, total: 0.375, unpriced: 1 }]);
+    }
+    // Two unpriced calls end while a priced one is under way, then it ends: two unpriced, never three.
+    const turn = new Budget("turn", {});
+    const long = new Budget("agent", {}, turn);
+    const short = new Budget("agent", {}, turn);
+    const longBegun = long.begin();
+    short.end(unpriced(), short.begin());
+    short.end(unpriced(), short.begin());
+    long.end(priced(0.25), longBegun);
+    expect([turn.used.calls, turn.used.cost?.total, turn.used.cost?.unpriced]).toEqual([3, 0.25, 2]);
+  });
+
+  test("a piece whose waker's run ends between a call's beginning and its end: the call stays its waker's, which counts its calls and tokens alone; the call's tokens and cost are the piece's; and no call is left under way in either", () => {
+    // A waker's count holds its limits alone: calls and tokens, never a cost.
+    const waker = new Budget("job", {}, undefined, { limits: true });
+    let open: Budget | undefined = waker;
+    const piece = new Budget("job", {}, undefined, { under: () => open });
+    const begun = piece.begin();
+    expect([piece.used.calls, waker.used.calls]).toEqual([1, 1]);
+    open = undefined;
+    piece.end(priced(0.25), begun);
+    expect([piece.used, waker.used]).toEqual([
+      { calls: 1, input: 100, cacheRead: 0, cacheWrite: 0, output: 10, cost: { input: 0.125, output: 0.125, cacheRead: 0, cacheWrite: 0, total: 0.25 } },
+      { calls: 1, input: 0, cacheRead: 0, cacheWrite: 0, output: 0 },
+    ]);
+    // Neither holds the call as under way: an unpriced call after it is the piece's one unpriced call; the waker counts it, with no cost.
+    open = waker;
+    piece.end(unpriced(), piece.begin());
+    expect([piece.used.cost?.unpriced, waker.used.calls, waker.used.cost]).toEqual([1, 2, undefined]);
+    // A call never made, begun while its waker's run was open and ended after, is given back in both.
+    const never = piece.begin();
+    open = undefined;
+    piece.end(spent({ calls: 0 }), never);
+    expect([piece.used.calls, waker.used.calls]).toEqual([2, 2]);
+  });
+
+  test("a piece whose waker's run opens between a call's beginning and its end: the call is the piece's alone, its tokens the waker's too and its cost the piece's alone; no call is taken out of the waker that never began in it", () => {
+    const waker = new Budget("job", {}, undefined, { limits: true });
+    let open: Budget | undefined;
+    const piece = new Budget("job", {}, undefined, { under: () => open });
+    const begun = piece.begin();
+    open = waker;
+    piece.end(priced(0.25), begun);
+    expect([piece.used.calls, piece.used.cost?.total, waker.used.calls, waker.used.input, waker.used.cost]).toEqual([1, 0.25, 0, 100, undefined]);
+    // A call never made, begun before the run opened and ended in it: nothing is given back where it never began.
+    open = undefined;
+    const never = piece.begin();
+    open = waker;
+    piece.end(spent({ calls: 0 }), never);
+    expect([piece.used.calls, waker.used.calls]).toEqual([1, 0]);
+  });
+
+  test("a count that holds limits alone takes no cost, whatever it is made from, carried on with or counted into it", () => {
+    const limits = new Budget("turn", {}, undefined, { limits: true, used: priced(0.25) });
+    expect(limits.used).toEqual(spent({ calls: 1, input: 100, output: 10 }));
+    limits.carry({ used: priced(0.5), rounds: 0 });
+    const own = new Budget("turn", {}, limits);
+    own.end(priced(0.125), own.begin());
+    own.count({ ...priced(0.0625), calls: 0 });
+    expect(limits.used).toEqual(spent({ calls: 3, input: 400, output: 40 }));
+    expect([own.used.calls, own.used.cost?.total]).toEqual([1, 0.1875]);
+  });
+});

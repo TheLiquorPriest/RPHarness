@@ -174,6 +174,23 @@ describe("the day", () => {
     expect(await book(store, clock).day(USER)).toEqual({ calls: 3, input: 3_600, cacheRead: 0, cacheWrite: 0, output: 170 });
   });
 
+  test("what a priced work spent beyond its calls that ended whole (a call a stop cut off) counts in the day with its cost, not as a call no price was known for", async () => {
+    const clock = new FakeClock(START);
+    const usage = book(memoryStore(), clock);
+    const priced = (calls: number, input: number, output: number, total: number): Usage => ({ calls, input, cacheRead: 0, cacheWrite: 0, output, cost: { input: total / 2, output: total / 2, cacheRead: 0, cacheWrite: 0, total } });
+    let seq = 0;
+    const record = (event: TraceEvent): void => usage.record({ seq: (seq += 1), run: "t1", scope, at: clock.now(), agent: lead, event });
+    record({ kind: "agent_started", definition: "lead", connection: "c", model: "m", session: "s1", given: [] });
+    record({ kind: "call_ended", call: 1, model: "m", text: "", toolCalls: [], stop: "stop", usage: priced(1, 1_000, 100, 0.01), ms: 1 });
+    // The second call was cut off: its work's end holds it, with what it cost.
+    record({ kind: "agent_ended", status: "stopped", usage: priced(2, 1_800, 130, 0.016) });
+    await usage.settled();
+    const day = await usage.day(USER);
+    expect([day.calls, day.input, day.output]).toEqual([2, 1_800, 130]);
+    expect(day.cost?.total).toBeCloseTo(0.016, 12);
+    expect(day.cost?.unpriced).toBeUndefined();
+  });
+
   test("a day record in an older form counts toward the 24 hours it falls in, once: one number in full, token parts, and the map by user for this user alone", async () => {
     const clock = new FakeClock(START);
     const store = memoryStore();

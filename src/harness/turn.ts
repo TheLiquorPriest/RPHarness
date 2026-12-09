@@ -79,6 +79,7 @@ import { connectionNamed } from "../model/runs-on";
 import { keptWork, workPoints } from "../sessions/work";
 import { answerUnanswered, cutAt, type HaltedRun, haltedRun, holdsCutOff, tooOld, writesIn } from "./resume";
 import { PlaceLine } from "../loop/line";
+import { usageSince } from "../loop/budget";
 import type { CauseHandle, SessionKey, StretchInput } from "../standing/api";
 import { heardEntry, INBOX_PART, inboxText } from "../standing/inbox";
 import type { Standing } from "../standing/standing";
@@ -404,9 +405,10 @@ export class Turn {
    * what each piece of a session's work tagged with the turn spends while the turn's run is open
    * (`limits`), so the turn's limits hold for those pieces too. One budget from the turn's making: a
    * piece counts into it from the moment the turn is open, before its run has read its limits, which
-   * it is given then (`Budget.hold`).
+   * it is given then (`Budget.hold`). It holds limits alone: calls and tokens, never a cost, which the
+   * turn's own count (`#budget`) reports.
    */
-  readonly #limits = new Budget("turn", {});
+  readonly #limits = new Budget("turn", {}, undefined, { limits: true });
   /** What the turn's own agents spend, counted into `#limits`: the turn's usage and its report. */
   #budget = new Budget("turn", {});
   /** What the turn's earlier runs spent (N-22): this run counts on from it, its time too. */
@@ -2878,9 +2880,7 @@ export class Turn {
   #usage(): Usage {
     const used = this.#budget.used;
     const before = this.#earlier?.usage;
-    return before === undefined
-      ? { ...used }
-      : { calls: used.calls - before.calls, input: used.input - before.input, cacheRead: used.cacheRead - before.cacheRead, cacheWrite: used.cacheWrite - before.cacheWrite, output: used.output - before.output, ...(used.reasoning !== undefined ? { reasoning: used.reasoning - (before.reasoning ?? 0) } : {}) };
+    return before === undefined ? { ...used } : usageSince(used, before);
   }
 
   #outcome(ended: Pick<RunOutcome, "status"> & Partial<RunOutcome>): RunOutcome {

@@ -49,7 +49,7 @@ export interface JobView {
   ended?: number;
   /** What it has spent so far, its own agents' alone, kept at the end of each of its calls, so an interrupted job shows what it spent. */
   usage: Usage;
-  /** What its limits had counted when it was last kept: its own agents' spend, with what the pieces its words woke and the jobs its agents started spent. A job gone on with counts its limits on from it. Absent from a record an earlier build kept, where `usage` stands for it. */
+  /** What its limits had counted when it was last kept: its own agents' spend, with what the pieces its words woke and the jobs its agents started spent. A job gone on with counts its limits on from it. Absent from a record an earlier build kept, where `usage` stands for it. It never holds a `cost`: a limit reads calls and tokens alone, and what the job's own agents cost is in `usage`. */
   counted?: Usage;
   /** What its agent last wrote, kept as it writes: its report once it ended, or for an interrupted job what it had done. */
   report?: string;

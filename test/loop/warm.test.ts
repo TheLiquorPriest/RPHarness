@@ -69,6 +69,16 @@ test("a warm read is traced as work of its own under the agent's warm handle, on
   expect(recorder.of("call_ended").filter((record) => record.agent?.id === "gm-1")).toHaveLength(1);
 });
 
+test("a warm read on a priced model carries what it cost on its call and on its work, as a call's usage does", async () => {
+  const cost = { input: 0.000009, output: 0.000015, cacheRead: 0.00027, cacheWrite: 0, total: 0.000294 };
+  const { runner, recorder } = rigged([{ kind: "warm", model: "scripted", usage: { input: 3, cacheRead: 900, cacheWrite: 0, output: 1 }, cost, ms: 40, after: 270_000 }]);
+  await runner.start({ messages: [user("Rule on the jump.")] }).done;
+  const warm = recorder.records.filter((record) => record.agent?.id === "gm-1-warm");
+  const read = { calls: 1, input: 903, cacheRead: 900, cacheWrite: 0, output: 1, cost };
+  expect(warm[2]?.event).toMatchObject({ kind: "call_ended", usage: read });
+  expect(warm[3]?.event).toMatchObject({ kind: "agent_ended", usage: read });
+});
+
 test("a warm read's tokens count against a limit on tokens sent as a call's do, the cache's at its weight, and a limit on the agent's calls is not spent on it", async () => {
   const { runner } = rigged([{ kind: "warm", model: "scripted", usage: { input: 3, cacheRead: 50_000, cacheWrite: 0, output: 1 }, ms: 40, after: 270_000 }], undefined, { calls: 3, tokensIn: 100_000 });
   await runner.start({ messages: [user("Rule on the jump.")] }).done;

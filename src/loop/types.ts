@@ -63,6 +63,16 @@ export type LoopMaker = (options: AgentOptions, tools: readonly AgentTool<any>[]
  */
 export const CUT_OFF = "rph.cutOff";
 
+/**
+ * An answer that failed or was stopped before anything of it came: no text, no thinking, no call. It is
+ * no part of an agent's work, on any path (a run's next request, a rebuilt or recorded work, a fork's
+ * start, a summary's material); Pi's ledger alone keeps what it spent.
+ */
+export function isEmptyAnswer(message: AgentMessage): boolean {
+  if (!("role" in message) || message.role !== "assistant" || (message.stopReason !== "aborted" && message.stopReason !== "error")) return false;
+  return message.content.every((part) => (part.type === "text" ? part.text === "" : part.type === "thinking" ? part.thinking === "" && part.redacted !== true : false));
+}
+
 /** Whether a call's end is one a loop marked as cut off (`CUT_OFF`). */
 export function isCutOff(details: unknown): boolean {
   return typeof details === "object" && details !== null && (details as { [CUT_OFF]?: unknown })[CUT_OFF] === true;

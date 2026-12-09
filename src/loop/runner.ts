@@ -46,7 +46,7 @@ import type { Fired, Judged, Judgment, QuestionRules, RunEndRules, StreamFired, 
 import { fit, type Misfit } from "./fit";
 import type { Counting, ParentCall, RunTrace } from "./trace";
 import type { AgentLimits, AgentLoop, AgentOutcome, Bounded, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, Joins, KeepRequest, LoopClock, LoopMaker, LoopTool, LoopToolCtx, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, ToolGate } from "./types";
-import { isCutOff } from "./types";
+import { isCutOff, isEmptyAnswer } from "./types";
 
 /** The limits a model call a tool makes is held to, as the agent's own calls are: on calls, and on tokens sent, written, and both. */
 const SPENT_LIMITS: readonly LimitName[] = ["calls", "tokensIn", "tokensOut", "tokens"];
@@ -733,6 +733,8 @@ export class AgentRunner {
     // A request cut to fit whose tries are spent ends as a refusal as too long does: failed, under its kind (`Stint.broke`).
     const failed = stint.halt === undefined && (failure !== undefined || last === undefined || last.stopReason === "error" || stint.broke !== undefined);
     if (stint.halt !== undefined || failed) this.#settle(stint);
+    // An answer that failed or was stopped before anything of it came (a stop from outside the run, Pi's task aborted) is no part of the work, however the stint ended.
+    if (this.#pi.state.messages.some(isEmptyAnswer)) this.#pi.state.messages = this.#pi.state.messages.filter((message) => !isEmptyAnswer(message));
     // A message its provider broke off in the middle of is no answer: none of it is the outcome's text.
     const base = { agent: this.agent, usage: stint.usage, text: last !== undefined && stint.halt === undefined && last.stopReason !== "error" ? textOf(last) : "" };
     let outcome: AgentOutcome;

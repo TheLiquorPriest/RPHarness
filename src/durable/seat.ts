@@ -31,7 +31,7 @@ import { AgentDoc, createRegistry, defineDocFamily, defineExtension, defineTask,
 import { CURRENT_SQLITE_SCHEMA_VERSION, SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import type { TeamLoops } from "../agents/team";
 import type { AgentSpan } from "../loop/telemetry";
-import type { LoopMaker } from "../loop/types";
+import { isEmptyAnswer, type LoopMaker } from "../loop/types";
 import { DurableLoop } from "./loop";
 import { type BunSqliteDatabase, openBunSqlite, SeatMigrationRefused } from "./sqlite";
 import { keepBeforeMigration } from "./schema";
@@ -420,13 +420,15 @@ export class Seat {
    */
   byReference(entries: readonly EntryRecord[], items: readonly Item[]): AgentMessage[] {
     const byId = new Map(entries.map((entry) => [entry.id as number, entry]));
-    return items.map((item) => {
-      if ("m" in item) return item.m;
+    // An answer stopped before anything of it came, which a record written before the runner settled its work may name, is no part of the work.
+    return items.flatMap((item) => {
+      if ("m" in item) return isEmptyAnswer(item.m) ? [] : [item.m];
       const entry = byId.get(item.e);
       const message = entry !== undefined ? messageOf(entry, item.i) : undefined;
       if (message === undefined) throw new Error(`The seat's conversation holds no message at entry ${item.e}, place ${item.i}, which a record of its work names.`);
+      if (isEmptyAnswer(message)) return [];
       this.#items.set(message, { e: item.e, i: item.i });
-      return message;
+      return [message];
     });
   }
 
@@ -547,7 +549,7 @@ export class Seat {
     const entries = await entriesOf(await this.#conversation(caller.conversation, call.context), call.context);
     const answer = entries.findLast((entry) => entry.kind === "pi.assistant" && (entry.model?.[0]?.role === "assistant" ? entry.model[0].content.some((part) => part.type === "toolCall" && part.id === callId) : false));
     if (answer === undefined) return undefined;
-    const work = caller.state.messages;
+    const work = caller.state.messages.filter((message) => !isEmptyAnswer(message));
     const at = work.findIndex((message) => message.role === "assistant" && message.content.some((part) => part.type === "toolCall" && part.id === callId));
     if (at < 0) return undefined;
     const conversation = await call.api.commit(async (tx) => (await tx.forkConversation(caller.conversation, answer.id, { ownership: { kind: "task", taskId: call.api.taskId } })).id, call.context);
@@ -692,7 +694,8 @@ export class Seat {
       if (own !== undefined) this.#items.set(own, item);
     }
     for (const entry of entries) record.scanned = Math.max(record.scanned, entry.id);
-    const work = (start ?? loop.state.messages).filter(isMessage);
+    // An answer stopped before anything of it came is no part of the work: the runner settles it out, and no record holds it meanwhile.
+    const work = (start ?? loop.state.messages).filter((message) => isMessage(message) && !isEmptyAnswer(message));
     const items: Item[] = work.map((message) => this.#items.get(message) ?? { m: message });
     const now = JSON.stringify(items);
     if (start === undefined && now === JSON.stringify([...record.base, ...found.map(({ item }) => item)])) return;

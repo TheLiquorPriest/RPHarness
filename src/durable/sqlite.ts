@@ -250,6 +250,18 @@ export class BunSqliteDatabase extends Executor implements SqliteDatabase {
   }
 }
 
+/** An earlier build's database that changed while it was copied (a process of that build writing it): the harness's own finding, a code and its path, which the host words. */
+export class EarlierChanged extends Error {
+  readonly code = "seat_changed_in_copy";
+  readonly path: string;
+
+  constructor(path: string) {
+    super(`The earlier database ${path} changed while it was copied.`);
+    this.name = "EarlierChanged";
+    this.path = path;
+  }
+}
+
 /**
  * A copy of an earlier build's database at `path`, written whole to `to` without ever opening the
  * earlier file: the file, and its `-wal` and `-shm` where they stand (as a killed process leaves
@@ -276,7 +288,7 @@ export function copyEarlier(path: string, to: string): string {
   }
   if (state() !== before) {
     for (const suffix of parts) rmSync(`${to}${suffix}`, { force: true });
-    throw new Error("The earlier database changed while it was copied; its carry is tried again at the next open of its chat's database.");
+    throw new EarlierChanged(path);
   }
   // What was copied, its file and its log: the same bytes are the same database.
   const hash = new Bun.CryptoHasher("sha256");

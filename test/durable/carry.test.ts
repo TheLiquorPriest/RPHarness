@@ -644,19 +644,21 @@ test("a root the published build played a turn on after it was carried has the l
   const earlier = join(dir, SESSIONS, "s1", "rph.sqlite");
   await cp(join(import.meta.dir, "fixtures", "build-4-chat-again", "s1", "rph.sqlite"), earlier);
   await s.restart(true);
-  const inPart: SeatUnkept = { code: "seat_carried_in_part", path: earlier, cause: "An earlier database was written again after it was carried into its chat's database; the lines it gained were carried, and what else it gained was not." };
+  // A code and its facts: the lines it carried, by session; no sentence of the harness's in it.
+  const inPart: SeatUnkept = { code: "seat_carried_in_part", path: earlier, lines: { s1: expect.any(Number) as unknown as number } };
+  const logLine = "An earlier database was written again after it was carried into its chat's database; the lines it gained were carried, and what else it gained was not.";
   expect((await s.turn(request("t6", { lead: "chief", scope: at("s2", "t6"), parent: "t4" }))).outcome.status).toBe("released");
   expect((await s.turn(request("t7", { lead: "chief", scope: at("s2", "t7"), parent: "t6" }))).outcome.status).toBe("released");
   // Told once, on the trace of the run that opened the chat.
   const told = s.trace.records.map((record) => record.event).filter((event) => event.kind === "session" && "code" in event && event.code === "seat_carried_in_part");
-  expect(told).toEqual([expect.objectContaining({ change: "unkept", ...inPart })]);
+  expect(told).toEqual([expect.objectContaining({ change: "unkept", code: inPart.code, path: earlier })]);
   expect(s.trace.records.find((record) => record.event === told[0])?.run).toEqual(s.trace.records.find((record) => record.event.kind === "run_started")?.run);
   // The lines it gained are read: the turn it played is the session's third.
   expect(await s.harness.sessions.get({ user: USER, chat: CHAT, session: "s1" })).toMatchObject({ turns: 3, unkept: inPart });
   expect((await s.harness.sessions.earlier(USER, CHAT)).find((one) => one.session === "s1")?.state).toEqual({ carried: expect.any(Number), inPart });
-  expect(s.logged.filter((line) => line.message === inPart.cause)).toEqual([expect.objectContaining({ level: "warn" })]);
+  expect(s.logged.filter((line) => line.message === logLine)).toEqual([expect.objectContaining({ level: "warn" })]);
   // Opened again, nothing is carried or told again, and it is still said.
   await s.restart(true);
   expect(await s.harness.sessions.get({ user: USER, chat: CHAT, session: "s1" })).toMatchObject({ turns: 3, unkept: inPart });
-  expect(s.logged.filter((line) => line.message === inPart.cause)).toHaveLength(1);
+  expect(s.logged.filter((line) => line.message === logLine)).toHaveLength(1);
 });

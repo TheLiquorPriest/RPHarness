@@ -57,7 +57,7 @@ import { errorWords } from "../model/words";
 import { JOBS, jobTask } from "./jobs";
 import { schemaVersion } from "./schema";
 import { KEYS, Seat } from "./seat";
-import { copyEarlier, BunSqliteDatabase } from "./sqlite";
+import { copyEarlier, BunSqliteDatabase, EarlierChanged } from "./sqlite";
 import { INDEX, ITEM, STRETCH, TEXT, WINDOW, standingSession } from "./standing";
 import { PICTURES, TURNS, turnKey } from "./turns";
 import { cutPlaces, INPUT, messageOf, natural, placedOf, QUEUED, VIEW, type Item } from "./view";
@@ -197,7 +197,8 @@ export async function carryEarlier(seat: Seat, options: CarryOptions): Promise<U
       if (inPart !== undefined) out.push({ session: root, unkept: inPart });
     } catch (error) {
       const cause = options.causeOf(error);
-      const unkept: SeatUnkept = { code: "seat_uncarried", path, cause };
+      // What the harness found itself (the file changed while it was copied) is its code and its path, and no words; any other failure is told by its own words, from beneath.
+      const unkept: SeatUnkept = error instanceof EarlierChanged ? { code: "seat_changed_in_copy", path } : { code: "seat_uncarried", path, cause };
       // A root carried once whose later lines could not be read keeps its record as it stood: what was carried stands.
       if (known?.carried === undefined) {
         // Recorded where the chat's database can be written; told all the same where it cannot.
@@ -788,7 +789,9 @@ async function carryFrom(seat: Seat, earlier: Seat, options: CarryOptions, root:
     }
   }
   // Written again after it was carried: what it gained besides its lines cannot be joined to a chat's database that went its own way since, and is left; that is said, and stays said.
-  const inPart: SeatUnkept | undefined = before !== undefined ? { code: "seat_carried_in_part", path: file.path, cause: IN_PART } : undefined;
+  // The pieces of lines it carried now, by session: what it was carried in part with.
+  const lines = Object.fromEntries(Object.entries(sessions).flatMap(([session, n]) => (n > (before?.sessions[session] ?? 0) ? [[session, n - (before?.sessions[session] ?? 0)]] : [])));
+  const inPart: SeatUnkept | undefined = before !== undefined ? { code: "seat_carried_in_part", path: file.path, lines } : undefined;
   // The root's record, last, the note retired with it: until it stands, the root is not carried.
   const record: CarriedRecord = { path: file.path, bytes: file.bytes, mtime: file.mtime, ...(file.wal !== undefined ? { wal: file.wal } : {}), at: options.now(), carried: { hash: file.hash, ...(file.version !== undefined ? { version: file.version } : {}), sessions, keys: [...new Set([...(before?.keys ?? []), ...standingKeys])] }, ...(inPart !== undefined ? { inPart } : {}) };
   await commits.flush(async (tx) => {

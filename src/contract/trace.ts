@@ -258,14 +258,17 @@ export interface WindowItem {
  * (`cause`, pi durable's own refusal); nothing of it was changed, and its copy stands beside it.
  * `seat_unopened`: any other failure of its open (`cause`, the failure's own words).
  * `seat_uncarried`: an earlier build's database of one of the chat's root sessions could not be
- * carried into the chat's database (`cause`, the failure's own words, whole: its copy could not be
- * made, it changed while it was copied, pi durable refused to move the copy on, a record in it could
+ * carried into the chat's database (`cause`, the failure's own words from beneath, whole: the
+ * deepest cause's first, then on a line of their own the words of what wrapped it, where they
+ * differ: its copy could not be made, pi durable refused to move the copy on, a record in it could
  * not be read, the chat's own database could not be written, as on a full disk); the chat plays on,
  * and the carry is tried again once the earlier database has changed (its file or its `-wal`), and
- * once at each start. `seat_carried_in_part`: an earlier build's database of one of the chat's root
- * sessions was written again by that build after it was carried (`cause`: the lines it gained were
- * carried, and what else it gained was not, as its stretches, its inbox, its standing work, its talks
- * and its jobs, which cannot be joined to a chat's database that went its own way since).
+ * once at each start. WORDS: `seat_changed_in_copy`: the same, where the earlier database changed
+ * while it was copied (a process of an earlier build writing it); no `cause`. `seat_carried_in_part`:
+ * an earlier build's database of one of the chat's root sessions was written again by that build
+ * after it was carried; the lines it gained were carried (`lines`, how many pieces, by session), and
+ * what else it gained was not (its stretches, its inbox, its standing work, its talks and its jobs,
+ * which cannot be joined to a chat's database that went its own way since); no `cause`.
  * `seat_carry_pending`: an earlier build's database of one of the chat's root sessions is not
  * carried into the chat's database yet, and the host opens databases to read alone, which carries
  * nothing: what it held is read once a host that writes has opened the chat. `seat_held`: another
@@ -273,12 +276,14 @@ export interface WindowItem {
  * so what it holds cannot be read here now. `path`: the database, where it was found.
  */
 export interface SeatUnkept {
-  code: "seat_copy_failed" | "seat_behind" | "seat_migration_refused" | "seat_unopened" | "seat_uncarried" | "seat_carry_pending" | "seat_held" | "seat_carried_in_part";
+  code: "seat_copy_failed" | "seat_behind" | "seat_migration_refused" | "seat_unopened" | "seat_uncarried" | "seat_changed_in_copy" | "seat_carry_pending" | "seat_held" | "seat_carried_in_part";
   path?: string;
   to?: string;
   version?: number;
   current?: number;
   cause?: string;
+  /** For `seat_carried_in_part`: the pieces of lines carried, by session. */
+  lines?: Record<string, number>;
 }
 
 /** What RPH did. Each kind's fields are the facts of it; every record carries who did it (`TraceRecord`). */

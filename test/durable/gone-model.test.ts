@@ -16,7 +16,7 @@ const A = { name: "Harbour A", provider: "anthropic", auth: "key", model: "claud
 const B = { name: "Harbour B", provider: "anthropic", auth: "key", model: "claude-opus-4-6" } as const;
 const KEY = "sk-gone-0123456789abcdefghij";
 const LOST = "A run taken up after a restart was ended: the model it ran on is no longer among its user's. What it was part of goes on in a new run, on the model its agent has now.";
-const CUT = "A model call was cut off by RPH stopping while the model answered; the agent's work goes on from what its session's database holds.";
+const CUT = "A model call was cut off by RPH stopping while the model answered; the agent's work goes on from what its chat's database holds.";
 
 type Phase = "tool" | "model";
 

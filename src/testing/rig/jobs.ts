@@ -1,7 +1,7 @@
 // The store's typed part for job records, kept in memory: what a test host that keeps its store in
 // memory gives for `StorePort.jobs`. It does what the contract says and what the folder host does:
 // each user's records apart, the latest started first, a page and the cursor after it, the records
-// of a chat or of some states only, and the ones started before a time removed.
+// of a chat or of some states only, the ones started before a time removed, and one removed by its id.
 
 import type { JobPage, JobQuery, JobRecords, JobView } from "../../contract";
 
@@ -53,6 +53,9 @@ export function memoryJobs(): JobRecords {
         removed += 1;
       }
       return removed;
+    },
+    async delete(scope, id) {
+      of(scope.user).delete(id);
     },
   };
 }

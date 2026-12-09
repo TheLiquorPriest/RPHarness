@@ -138,16 +138,16 @@ if (process.env.CRASH_CHILD !== undefined) {
     }
   });
 
-  /** The one database of a root session the crash left under `dir`, by the session's name. */
-  function databaseOf(dir: string, session: string): string {
-    const [file] = [...new Bun.Glob(`files/**/sessions/${session}/rph.sqlite`).scanSync({ cwd: dir, absolute: true })];
-    if (file === undefined) throw new Error(`No database of ${session} under ${dir}.`);
+  /** The chat's database the crash left under `dir`, which its scene and its talk threads are kept in. */
+  function databaseOf(dir: string): string {
+    const [file] = [...new Bun.Glob("files/chats/*/*/rph.sqlite").scanSync({ cwd: dir, absolute: true })];
+    if (file === undefined) throw new Error(`No chat's database under ${dir}.`);
     return file;
   }
 
   test("a turn an earlier build left at work is ended when the scene's database is opened again, in its own words; the turn goes on from its record on the real model, and nothing the earlier build wrote is rewritten", async () => {
     const dir = await crashed("turn", true);
-    const file = databaseOf(dir, "s1");
+    const file = databaseOf(dir);
     const before = rowsOf(file);
     expect(await modelsNamed(file)).toEqual(["rph/seat"]);
     const s = await after(dir, { answers: [{ pieces: [{ text: "<reply>The lamp is lit.</reply>" }] }] });
@@ -169,7 +169,7 @@ if (process.env.CRASH_CHILD !== undefined) {
 
   test("a turn an earlier build halted goes on from its record on the real model, and nothing the earlier build wrote is rewritten", async () => {
     const dir = await crashed("halted", true);
-    const file = databaseOf(dir, "s1");
+    const file = databaseOf(dir);
     const before = rowsOf(file);
     expect(await modelsNamed(file)).toEqual(["rph/seat"]);
     const s = await after(dir, { answers: [{ pieces: [{ text: "<reply>The lamp is lit.</reply>" }] }], config: ONCE });
@@ -189,7 +189,7 @@ if (process.env.CRASH_CHILD !== undefined) {
 
   test("a talk's run an earlier build left at work is ended when the thread's database is opened again, in its own words; the thread's next message is answered on the real model, and nothing the earlier build wrote is rewritten", async () => {
     const dir = await crashed("talk", true);
-    const file = databaseOf(dir, "talk-1");
+    const file = databaseOf(dir);
     const before = rowsOf(file);
     expect(await modelsNamed(file)).toEqual(["rph/seat"]);
     const s = await after(dir, { answers: [{ pieces: [{ text: "Lit since dusk." }] }] });

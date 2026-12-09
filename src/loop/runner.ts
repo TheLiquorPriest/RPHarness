@@ -541,6 +541,8 @@ export class AgentRunner {
   /** The warm reads made of this agent's requests, each a call of the handle they are traced under. */
   #warms = 0;
   #stint: Stint | undefined;
+  /** Settled once its first work begins: a call its engine took up after a restart, before that work began again, waits for it here (`#before`). */
+  readonly #begun = Promise.withResolvers<void>();
   /** The call its last work ended on with a question, until a message answers it. */
   #asked: string | undefined;
   /** Each message's sizes by part, measured the first time a request carries it (`#sizes`), so that a large prompt is not measured again on every call. */
@@ -779,6 +781,7 @@ export class AgentRunner {
       ...(options.room !== undefined ? { room: options.room } : {}),
     };
     this.#stint = stint;
+    this.#begun.resolve();
     // A run taken up after a restart goes on with the answer under way as the engine's record keeps it, and the loop's count as that record left it.
     if ("resume" in input) this.#takeUp(stint);
     const effort = this.#on.thinkingLevel ?? this.#pi.state.thinkingLevel;
@@ -1971,6 +1974,8 @@ export class AgentRunner {
    * never runs.
    */
   async #before(id: string, name: string, given: JsonValue, signal: AbortSignal | undefined, pass?: CallPass): Promise<CallBefore> {
+    // A call the engine took up after a restart (a parked call, the seat opened first by another session's run) is asked about once its agent's work has begun again, which knows it: it waits for that, as long as its task does.
+    if (this.#stint === undefined) await untilAborted(this.#begun.promise, signal);
     const stint = this.#stint;
     // A found tool's call taken up after a restart is known again by its carrier's call, before its carrier runs again.
     if (stint !== undefined && !this.#found.has(id) && !this.#own.has(name)) await this.#foundAgain(stint, id, name);

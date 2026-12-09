@@ -1,0 +1,4 @@
+{"at":0,"type":"message","call":1,"text":"","toolCalls":[{"id":"say-3","name":"say","args":{"to":"@gm","text":"Fixture words: rule on the rope to the far ledge.","wait":true}}],"stop":"toolUse"}
+{"at":0,"type":"call","callId":"say-3","tool":"say","args":{"to":"@gm","text":"Fixture words: rule on the rope to the far ledge.","wait":true}}
+{"at":0,"type":"result","callId":"say-3","tool":"say","result":{"content":[{"type":"text","text":"@gm answered:\n\nFixture ruling: the rope holds."}]},"clean":true}
+{"at":0,"type":"message","call":2,"text":"<reply>Fixture: she swings across.</reply>","toolCalls":[],"stop":"stop"}

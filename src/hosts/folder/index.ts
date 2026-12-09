@@ -145,17 +145,28 @@ export async function createFolderHost(options: FolderHostOptions): Promise<Fold
     models: folderModels(site),
     store: folderStore(site),
     trace: folderTrace(site, appender, log),
-    events: folderEvents(site, clock),
+    events: folderEvents(site, clock, appender),
     clock,
     log,
-    // Each root session's database in its own folder (build 2), unless the host is made to run its agents in memory.
+    // Each chat's database in the chat's folder, beside its sessions, and each root session's of no chat in its own folder under the user's jobs; where an earlier build kept a root session's, in that session's folder. Unless the host is made to run its agents in memory.
     ...(options.durable !== false
       ? {
           durable: {
-            async file(owner: { user: string; chat?: string; session: string }) {
+            async file(owner: { user: string; chat: string } | { user: string; session: string }) {
+              site.serves(owner);
+              if ("chat" in owner) return join(await site.chatLevel(owner), "rph.sqlite");
+              return join(site.files, JOBS_FOLDER, sha256(owner.user), SESSIONS_FOLDER, safeId("session", owner.session), "rph.sqlite");
+            },
+            async earlier(owner: { user: string; chat?: string; session: string }) {
               site.serves(owner);
               const base = owner.chat !== undefined ? await site.chatFolder({ user: owner.user, chat: owner.chat, session: owner.session }) : join(site.files, JOBS_FOLDER, sha256(owner.user));
               return join(base, SESSIONS_FOLDER, safeId("session", owner.session), "rph.sqlite");
+            },
+            async earlierSessions(owner: { user: string; chat: string }) {
+              const folder = join(await site.chatLevel(owner), SESSIONS_FOLDER);
+              const names = ((await disk.list(folder)) ?? []).map((entry) => entry.name);
+              const found = await Promise.all(names.map(async (name) => ((await disk.info(join(folder, name, "rph.sqlite"))) !== undefined ? [name] : [])));
+              return found.flat().sort();
             },
             ...(options.durable === "read" ? { readOnly: true as const } : {}),
           },

@@ -7,7 +7,7 @@
 // jobs' (`JobsWork`). Each run, a turn's or a job's, makes its own `job_start`, which counts the jobs
 // that run's agents start against the user's `jobs.perRun`. `job_list`, `job_read` and `job_cancel`
 // (`./tools`) are the same family, reached through the search.
-import type { ToolCtx } from "../contract";
+import type { AgentRef, ToolCtx } from "../contract";
 import { type DelegateCall, filled, namesOf, type TeamWork, yesNo } from "../agents/tools";
 import type { LoopToolResult } from "../loop/types";
 import { argumentsOf, fieldsOf, type OwnTool, text, type ToolText } from "../tools/kit";
@@ -28,8 +28,8 @@ export interface RunJobs {
 
 /** What the job tools do: the harness's jobs. Each answers in the words of `.prompts/jobs.md`, for the caller's chat alone. */
 export interface JobsWork {
-  /** Starts a job for an agent's call, tied to the caller's turn and counted among `run`'s; answers with what became of it. */
-  startFor(call: JobCall, ctx: ToolCtx, run: RunJobs): Promise<LoopToolResult>;
+  /** Starts a job for an agent's call, tied to the caller's turn and counted among `run`'s; answers with what became of it. `startedIn`: the session the calling agent belongs to, where its run knows one (a helper's is its starter's); else the run's. */
+  startFor(call: JobCall, ctx: ToolCtx, run: RunJobs, startedIn?: string): Promise<LoopToolResult>;
   /**
    * What a job started for an agent's call would hand its agent, starting none and counting none:
    * the call as its start would read it (an earlier job's start where it repeats one), answered by
@@ -46,9 +46,10 @@ export interface JobsWork {
 
 /**
  * `job_start` for one run: `max` is the most jobs its agents may start, from the run's settings;
- * `team`, the run's team, which says what a start would hand over.
+ * `team`, the run's team, which says what a start would hand over; `rootOf`, the session each of the
+ * run's agents belongs to, which a job it starts is recorded as started in.
  */
-export function jobStart(work: JobsWork, own: ToolText | undefined, max: number | undefined, team: Pick<TeamWork, "preview">): OwnTool {
+export function jobStart(work: JobsWork, own: ToolText | undefined, max: number | undefined, team: Pick<TeamWork, "preview">, rootOf?: (agent: AgentRef) => string | undefined): OwnTool {
   const run: RunJobs = { started: 0, ...(max !== undefined ? { max } : {}) };
   return {
     name: JOB_START,
@@ -89,7 +90,7 @@ export function jobStart(work: JobsWork, own: ToolText | undefined, max: number 
         ...(returns !== undefined && returns.trim() !== "" ? { returns } : {}),
         ...(repeats !== undefined && repeats.trim() !== "" ? { repeats: repeats.trim() } : {}),
       };
-      return yesNo(given, "preview") === true ? work.previewFor(call, ctx, (asked) => team.preview(asked, ctx, "job")) : work.startFor(call, ctx, run);
+      return yesNo(given, "preview") === true ? work.previewFor(call, ctx, (asked) => team.preview(asked, ctx, "job")) : work.startFor(call, ctx, run, rootOf?.(ctx.agent));
     },
   };
 }

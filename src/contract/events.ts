@@ -2,7 +2,7 @@
 // decision: the host records, shows and ties to the turn. The one call that returns something,
 // `attachments`, returns text the host owns, never a ruling.
 
-import type { AgentRef, RunScope, Scope, SearchHit, Usage } from "./common";
+import type { AgentRef, RunScope, Scope, SearchHit, Usage, UserScope } from "./common";
 import type { FactValue } from "./facts";
 import type { LayerLevel } from "./files";
 import type { JobView } from "./harness";
@@ -249,4 +249,14 @@ export interface TurnEvents {
   job?(scope: RunScope, job: JobView): Promise<void>;
   /** A picture was drawn and kept (4.106). Told once it is kept, before the agent is answered. A host without it has the trace: `picture_kept` for where a picture is, `picture_drawn` for what it cost. */
   picture?(scope: RunScope, picture: PictureKept): Promise<void>;
+  /**
+   * A forget took these sessions and jobs of the chat (`SessionsApi.forget`): the host takes out of
+   * what it keeps of its own every record of them it was told or traced (their events, their trace
+   * and its streamed text, their jobs' events, its own records of their turns), so that nothing it
+   * keeps holds their words, and removes from the tree exactly the `folders` and `files` the forget
+   * named (`ForgetTaken`). Told after the chat's database no longer holds them, and told again where
+   * a forget cut off is finished: what is already gone is passed over. A host without it keeps what
+   * it was told, and removes the named folders and files itself.
+   */
+  forgotten?(scope: UserScope & { chat: string }, taken: { sessions: string[]; jobs: string[]; folders: string[]; files: string[] }): Promise<void>;
 }

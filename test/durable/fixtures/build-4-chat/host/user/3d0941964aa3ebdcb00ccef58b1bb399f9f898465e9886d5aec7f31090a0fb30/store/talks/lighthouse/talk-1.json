@@ -1,0 +1,40 @@
+{
+  "agent": "keeper",
+  "agents": [
+    "keeper"
+  ],
+  "opened": 0,
+  "last": 0,
+  "state": "open",
+  "first": "Fixture: was the lamp lit last night?",
+  "rules": {
+    "turns": 2,
+    "fired": {},
+    "held": [],
+    "session": {
+      "id": "talk-1",
+      "fired": []
+    }
+  },
+  "openings": {
+    "keeper": {
+      "snapshot": {
+        "agent": "keeper",
+        "parts": [
+          {
+            "part": "agents/keeper",
+            "path": "@global/.agents/keeper.md",
+            "level": "global",
+            "hash": "28ef24aa4e5ce39e2f59105a6137b5395f71228a453997b78f81bd21bda630e1"
+          },
+          {
+            "part": "tools/todo",
+            "path": "@shipped/.tools/todo.md",
+            "level": "shipped",
+            "hash": "d1b10cba75f411a4ab977acc2486b476c3824bb8b98c86a02bd6c2ddcd615f4f"
+          }
+        ]
+      }
+    }
+  }
+}

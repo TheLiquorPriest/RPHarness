@@ -12,7 +12,7 @@
 // agent, and every runner of the run asks the run's hold before each request. And his hand on the
 // chat's standing sessions (release 1.2.2): his words to one of them or into a shared window, his hold
 // of one session apart from its run, his stop of its stretch; and which of them work in each run.
-import type { AgentRef, JsonValue, LiveApi, LiveFilter, LiveItem, Log, RunScope, RunView, TracePort } from "../contract";
+import type { AgentRef, JsonValue, LiveApi, LiveFilter, LiveItem, Log, RunScope, RunView, RunWait, TracePort } from "../contract";
 import { Holds } from "../jobs/hold";
 import type { RunHold } from "../loop";
 import type { OwnerWords } from "../standing/api";
@@ -57,6 +57,8 @@ interface Subscriber {
 
 export class LiveHub implements LiveApi {
   readonly #runs = new Map<string, Omit<RunView, "held" | "sessions">>();
+  /** What each run going on waits on now, where it waits on the carry of its chat's earlier databases or on a reader of its chat's database. */
+  readonly #waiting = new Map<string, RunWait>();
   /** The owner's hand on each run going on (C-19). */
   readonly holds = new Holds();
   readonly #subscribers = new Set<Subscriber>();
@@ -100,6 +102,7 @@ export class LiveHub implements LiveApi {
   /** A run ended. */
   ended(run: string): void {
     this.#runs.delete(run);
+    this.#waiting.delete(run);
     this.holds.close(run);
   }
 
@@ -111,7 +114,16 @@ export class LiveHub implements LiveApi {
   }
 
   running(user: string): RunView[] {
-    return [...this.#runs.values()].filter((view) => view.scope.user === user).map((view) => ({ ...view, agents: [...view.agents], held: this.holds.held(view.run), sessions: this.#live?.standing.atWork(view.run) ?? [] }));
+    return [...this.#runs.values()].filter((view) => view.scope.user === user).map((view) => {
+      const waiting = this.#waiting.get(view.run);
+      return { ...view, agents: [...view.agents], held: this.holds.held(view.run), sessions: this.#live?.standing.atWork(view.run) ?? [], ...(waiting !== undefined ? { waiting: { ...waiting } } : {}) };
+    });
+  }
+
+  /** The run waits on the carry of its chat's earlier databases, as far as it is, or on a reader of its chat's database; none: it waits on it no more. */
+  waits(run: string, wait: RunWait | undefined): void {
+    if (wait === undefined) this.#waiting.delete(run);
+    else this.#waiting.set(run, wait);
   }
 
   /** The owner's hand on a run, for the runners that work in it. */

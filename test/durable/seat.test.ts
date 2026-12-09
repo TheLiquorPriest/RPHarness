@@ -192,7 +192,7 @@ if (process.env.SEAT_CHILD !== undefined) {
     // Held as the harness holds a root session's seat, its runs left to be taken up as a job's are.
     const logged: { message: string; fields: unknown }[] = [];
     const warn = (message: string, fields?: unknown): void => void logged.push({ message, fields });
-    const seats = new Seats({ file: async () => file }, { debug: () => undefined, info: () => undefined, warn, error: () => undefined }, { progressMs: 100, persistWithinMs: 1000, resumeJobs: true, synchronous: "normal" }, (options) => Seat.open({ ...options, takenUp: () => true }));
+    const seats = new Seats({ file: async () => file, earlierSessions: async () => [], earlier: async () => join(dir!, "earlier", "rph.sqlite") }, { debug: () => undefined, info: () => undefined, warn, error: () => undefined }, { progressMs: 100, persistWithinMs: 1000, resumeJobs: true, synchronous: "normal" }, (options) => Seat.open({ ...options, takenUp: () => true }));
     const held = await seats.hold({ user: "u-1", session: "s1" }, seats.latest);
     seat = held.seat;
     const lost = () => logged.filter((line) => line.message === "A run taken up after a restart was ended: the model it ran on is no longer among its user's. What it was part of goes on in a new run, on the model its agent has now.").map((line) => line.fields);

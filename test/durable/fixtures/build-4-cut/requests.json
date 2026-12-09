@@ -1,0 +1,25 @@
+{
+  "job": "id-8",
+  "requests": [
+    [
+      [
+        "assistant",
+        ""
+      ],
+      [
+        "toolResult",
+        "bell was stopped before it finished. It may have done its work, or not."
+      ],
+      [
+        "user",
+        "Your work on this turn was cut off, and it now goes on from where it stood. Everything above is your own work as you left it. What it shows as done is done, and none of it is done a second time. It was cut off by a restart. A call that was under way when the work was cut off is answered as cut off. Make it again if you still need what it was for. This turn still owes the player its reply."
+      ]
+    ],
+    [
+      [
+        "user",
+        "You are working on a job the player started. It runs in the background, apart from the turns of the roleplay, and nobody above you is waiting on it. It is not a turn: no reply is owed, and the instructions for running a turn do not apply to it. What you write last is kept as its report.\n\n## Your task\n\nFixture brief: count the bells in the tower.\n\n## What you have been given\n\nNothing was attached."
+      ]
+    ]
+  ]
+}

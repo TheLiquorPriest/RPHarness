@@ -1,0 +1,7 @@
+{
+  "agent": "keeper-1",
+  "definition": "keeper",
+  "job": true,
+  "task": "Fixture brief: count the bells in the tower.",
+  "attachments": []
+}

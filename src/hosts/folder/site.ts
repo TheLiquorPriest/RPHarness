@@ -107,11 +107,16 @@ export class Site {
   /** The chat as `chat.json` describes it; a chat the host has no record of is an error. */
   async chat(scope: Scope): Promise<ChatRecord> {
     this.check(scope);
-    const path = join(this.chatRecords(scope.chat), "chat.json");
+    return this.#chatOf(scope.user, scope.chat);
+  }
+
+  /** The chat's record, its user's: read alone, its ids checked by the caller. */
+  async #chatOf(user: string, chat: string): Promise<ChatRecord> {
+    const path = join(this.chatRecords(chat), "chat.json");
     const value = await readJson(this.disk, path);
-    if (value === undefined) throw new Error(`The folder host has no chat ${JSON.stringify(scope.chat)}: ${path} is not there.`);
+    if (value === undefined) throw new Error(`The folder host has no chat ${JSON.stringify(chat)}: ${path} is not there.`);
     const record = chatRecord(path, value);
-    if (record.user !== undefined && record.user !== scope.user) throw new Error(`The chat ${JSON.stringify(scope.chat)} is ${JSON.stringify(record.user)}'s, not ${JSON.stringify(scope.user)}'s.`);
+    if (record.user !== undefined && record.user !== user) throw new Error(`The chat ${JSON.stringify(chat)} is ${JSON.stringify(record.user)}'s, not ${JSON.stringify(user)}'s.`);
     return record;
   }
 
@@ -119,6 +124,13 @@ export class Site {
   async location(scope: Scope): Promise<ChatLocation> {
     const chat = await this.chat(scope);
     return { files: this.files, character: safeId("character folder", chat.character), chat: scope.chat };
+  }
+
+  /** The chat's own level on disk for the chat alone, no session named (where its one database is kept): the user served and the chat's id checked, as a scope's are. */
+  async chatLevel(owner: { user: string; chat: string }): Promise<string> {
+    this.serves(owner);
+    const chat = await this.#chatOf(owner.user, safeId("chat", owner.chat));
+    return join(this.files, "chats", safeId("character folder", chat.character), safeId("chat", owner.chat));
   }
 
   /** The chat's own level on disk, where its generated files (`PROMPT-MAP.md`, `LORE-INDEX.md`) are written. */

@@ -1,7 +1,7 @@
-// A whole turn on a host that gives each root session a database (build 2): the harness holds the
-// session's seat for the turn, its lead runs on the session's conversation, a sub-agent it delegates
-// to on a conversation of its own that the call owns (and a message continues it there), the
-// database is in the session's own folder, and the harness's close closes it. Every text is invented.
+// A whole turn on a host that gives each chat a database (build 2; task 4.112): the harness holds the
+// chat's seat for the turn, its lead runs on the session's conversation, a sub-agent it delegates to
+// on a conversation of its own that the call owns (and a message continues it there), the database is
+// in the chat's folder, and the harness's close closes it. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import { access } from "node:fs/promises";
 import { join } from "node:path";
@@ -19,7 +19,7 @@ afterEach(async () => {
 const CHIEF = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [delegate, agent_message]\ngiven: [prompt:*]\n---\nFixture chief: you run the turn.\n";
 const GM = "---\nname: gm\ndescription: Fixture GM.\nmodel: default\ntools: [ask_author]\n---\nFixture GM: rule on what you are asked.\n";
 
-test("a turn on a host with a place for each root session's database runs its lead and its sub-agent there, in the session's own folder", async () => {
+test("a turn on a host with a place for each chat's database runs its lead and its sub-agent there, in the chat's folder", async () => {
   const s = (open = await stage({
     durable: true,
     files: { ".agents/chief.md": CHIEF, ".agents/gm.md": GM },
@@ -37,7 +37,7 @@ test("a turn on a host with a place for each root session's database runs its le
   expect(outcome.status).toBe("released");
   expect(sink.text).toBe("She falls short of the far ledge.");
   expect(s.harness.kept().find((row) => row.name === "Session databases open")?.count).toBe(1);
-  const file = join(s.dir, "files", "chats", CHARACTER, CHAT, "sessions", "s1", "rph.sqlite");
+  const file = join(s.dir, "files", "chats", CHARACTER, CHAT, "rph.sqlite");
   await s.harness.close();
   await access(file);
 

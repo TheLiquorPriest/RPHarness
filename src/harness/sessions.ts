@@ -103,6 +103,20 @@ function memoryKey(chat: string, turn: string): string {
   return `rules/memory/${textHash(chat)}/${textHash(turn)}`;
 }
 
+/** Takes what the rules remembered at the end of each of `turns` out of the host's store, where a session of `sessions` remembered it last (a forget of them). With `plan`, only counts them. Answers how many it takes or would take. */
+export async function forgetMemories(store: StorePort, user: string, chat: string, turns: readonly string[], sessions: ReadonlySet<string>, plan: boolean): Promise<number> {
+  let count = 0;
+  for (const turn of turns) {
+    const key = memoryKey(chat, turn);
+    const memory = await store.get({ user }, key);
+    const session = isMapping(memory) && isMapping(memory["session"]) ? memory["session"]["id"] : undefined;
+    if (typeof session !== "string" || !sessions.has(session)) continue;
+    count += 1;
+    if (!plan) await store.delete({ user }, key);
+  }
+  return count;
+}
+
 /**
  * What the rules remembered where a run starts: as the nearest turn before it whose memory was kept
  * left them. The turns looked at are those on the session file's path to `from` (the entry the run's
@@ -168,6 +182,11 @@ function keyOf(scope: Scope): string {
 
 export class Sessions {
   readonly #sessions = new Map<string, SessionState>();
+
+  /** Lets go of the state of the chat's sessions a forget took: what their turns kept between them. */
+  forgotten(user: string, chat: string, sessions: ReadonlySet<string>): void {
+    for (const session of sessions) this.#sessions.delete(keyOf({ user, chat, session }));
+  }
 
   /** The session a scope names, opened when first asked for. */
   of(scope: Scope): SessionState {

@@ -3,7 +3,7 @@
 // order, and the hashes the contract names.
 
 import { createHash } from "node:crypto";
-import type { HostDisk } from "../disk";
+import type { HostDisk, Turn } from "../disk";
 
 /** SHA-256 of a text's UTF-8, or of raw bytes, lower-case hex: a file's hash (`FileText.hash`). */
 export function sha256(data: string | Uint8Array): string {
@@ -34,7 +34,9 @@ export async function writeJson(disk: HostDisk, path: string, value: unknown, mo
 /**
  * Lines appended to files, each file's in the order given, without the caller waiting: each line
  * takes its place as it is given and appends in its file's turn (`HostDisk.one`). A line that
- * cannot be written is reported to `failed`, and the lines after it still go.
+ * cannot be written is reported to `failed`, and the lines after it still go. A line whose caller
+ * waits for it (`append`) and a file written again without some of its lines (`rewrite`) take the
+ * same turns, so none is lost between them.
  *
  * An append costs about a sixth more than it did on Node's own calls, for two things of Pi's that
  * stay as they are: the queue resolves the file's canonical path at each call (a `realpath`, about
@@ -44,8 +46,8 @@ export async function writeJson(disk: HostDisk, path: string, value: unknown, mo
 export class Appender {
   readonly #disk: HostDisk;
   readonly #failed: (path: string, error: unknown) => void;
-  /** The lines given and not yet written. */
-  readonly #pending = new Set<Promise<void>>();
+  /** The lines given and the files being written again, not yet done. */
+  readonly #pending = new Set<Promise<unknown>>();
 
   constructor(disk: HostDisk, failed: (path: string, error: unknown) => void) {
     this.#disk = disk;
@@ -53,13 +55,57 @@ export class Appender {
   }
 
   line(path: string, value: unknown): void {
-    const text = `${JSON.stringify(value)}\n`;
-    const written = this.#disk.one(path, () => this.#disk.append(path, text)).catch((error: unknown) => this.#failed(path, error));
-    this.#pending.add(written);
-    void written.then(() => this.#pending.delete(written));
+    void this.append(path, value).catch((error: unknown) => this.#failed(path, error));
   }
 
-  /** Resolves once every line given so far is written. */
+  /** Appends one line in the file's order: in its turn taken now, or in `turn`, one a door took for it. Rejects where it cannot be written. */
+  append(path: string, value: unknown, turn?: Turn): Promise<void> {
+    const text = `${JSON.stringify(value)}\n`;
+    const write = () => this.#disk.append(path, text);
+    return this.#track(turn !== undefined ? turn.run(write) : this.#disk.one(path, write));
+  }
+
+  /**
+   * Writes the file again whole, in its turn (`HostDisk.replace`), with only the lines `keep` keeps
+   * (each parsed), and answers those it left out; a file that is not there, or that loses none, is
+   * left as it is. A line that is not JSON is kept as it stands.
+   */
+  rewrite(path: string, keep: (value: unknown) => boolean): Promise<unknown[]> {
+    return this.#track(
+      this.#disk.one(path, async () => {
+        const text = await this.#disk.text(path);
+        if (text === undefined) return [];
+        const kept: string[] = [];
+        const left: unknown[] = [];
+        for (const line of text.split("\n")) {
+          if (line.trim() === "") continue;
+          let value: unknown;
+          try {
+            value = JSON.parse(line) as unknown;
+          } catch {
+            kept.push(line);
+            continue;
+          }
+          if (keep(value)) kept.push(line);
+          else left.push(value);
+        }
+        if (left.length > 0) await this.#disk.replace(path, kept.map((line) => `${line}\n`).join(""));
+        return left;
+      }),
+    );
+  }
+
+  /** Holds a write among those `flush` waits for until it settles, whatever it came to. */
+  #track<T>(written: Promise<T>): Promise<T> {
+    const settled: Promise<unknown> = written.then(
+      () => this.#pending.delete(settled),
+      () => this.#pending.delete(settled),
+    );
+    this.#pending.add(settled);
+    return written;
+  }
+
+  /** Resolves once every line given so far is written, and every file being written again is. */
   async flush(): Promise<void> {
     while (this.#pending.size > 0) await Promise.all([...this.#pending]);
   }

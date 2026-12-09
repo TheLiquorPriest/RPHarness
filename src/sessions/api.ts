@@ -4,7 +4,7 @@
 // compaction asked for, and each session as it stands now. Every change is told as it happens, to
 // the host's trace and the chat's live view (§13.1: RPH reports everything it does). Code never
 // closes a session for its size, and nothing here is a step of a turn.
-import type { CompactionView, FilesPort, JsonObject, Log, Scope, SessionsApi, SessionView, StandingView, StoreCopy, StretchView, TraceEvent } from "../contract";
+import type { CompactionView, CompactView, EarlierStore, ForgetView, FilesPort, JsonObject, Log, Scope, SeatUnkept, SessionsApi, SessionView, StandingView, StoreCopy, StretchView, TraceEvent } from "../contract";
 import { joined } from "../agents/attachments";
 import type { HookAnswer } from "../external/hooks";
 import type { TemplatePart } from "../files/api";
@@ -88,7 +88,12 @@ export interface SessionsDeps {
   /** His session-close hooks, with what the closing gives them (§5.4 "Hooks"). None: none runs. */
   closing?(scope: Scope, facts: JsonObject): Promise<HookAnswer>;
   /** A copy of a root session's database, through the harness's seats (build 2). None: the host gives no place for databases, and no session has one. */
-  copyStore?(owner: { user: string; chat?: string; session: string }, to: string): Promise<StoreCopy>;
+  copyStore?(owner: Parameters<SessionsApi["copyStore"]>[0], to: string): Promise<StoreCopy>;
+  /** Forgets a session in its chat's database, or plans it, through the harness's seats; compacts a chat's database. None: the host gives no place for databases. */
+  forget?(scope: Scope, plan: boolean): Promise<ForgetView>;
+  compactStore?(user: string, chat: string): Promise<CompactView>;
+  /** The chat's earlier databases and what became of each, through the harness's seats. None: the host gives no place for databases. */
+  earlier?(user: string, chat: string): Promise<EarlierStore[]>;
   /** The chat's standing sessions, from their records, and the stretches a turn holds. None: a chat has none. */
   standing?: { views(user: string, chat: string): Promise<StandingView[]>; stretches(user: string, chat: string, turn: string): Promise<StretchView[]> };
 }
@@ -119,8 +124,12 @@ function compactionsOf(log: SessionLog): CompactionView[] {
 export function sessionsApi(book: SessionBook, d: SessionsDeps): SessionsApi {
   const view = (file: SessionFile, scope: Scope): SessionView => viewOf(file, scope, d.now());
   const turnOf = (scope: Scope): { turn?: string } => (scope.turn !== undefined ? { turn: scope.turn } : {});
-  // A session whose database something works on now is live, so a prune leaves its file (build 2); read when asked, never kept in the index.
-  const lived = async (seen: SessionView): Promise<SessionView> => ((await book.live({ user: seen.user, chat: seen.chat, session: seen.id })) ? { ...seen, live: true } : seen);
+  // A session something works on now is live, so a prune leaves its file (build 2); one whose earlier build's database its chat's could not carry yet says why; read when asked, never kept in the index.
+  const lived = async (seen: SessionView): Promise<SessionView> => {
+    const scope = { user: seen.user, chat: seen.chat, session: seen.id };
+    const [live, unkept] = await Promise.all([book.live(scope), book.unkept(scope)]);
+    return { ...seen, ...(live ? { live: true as const } : {}), ...(unkept !== undefined ? { unkept } : {}) };
+  };
   const livedPage = async (listed: { sessions: SessionView[]; next?: string }): Promise<{ sessions: SessionView[]; next?: string }> => ({ ...listed, sessions: await Promise.all(listed.sessions.map(lived)) });
   // An agent's run is off the path with the turn it was played in (a swipe, a delete), as that turn's session says; its file is kept.
   const placed = async (seen: SessionView): Promise<SessionView> => {
@@ -231,8 +240,23 @@ export function sessionsApi(book: SessionBook, d: SessionsDeps): SessionsApi {
       }),
 
     get: async (scope) => {
-      const seen = await book.with(scope, (file) => (file.header === undefined && file.log.entries.length === 0 ? undefined : view(file, scope)));
-      return seen === undefined ? undefined : lived(await placed(seen));
+      // A session a forget took is nothing to read, even while what it took cannot yet be written out of its chat's database.
+      if (book.gone(scope)) return undefined;
+      let unkept: SeatUnkept | undefined;
+      let seen: SessionView | undefined;
+      try {
+        seen = await book.with(scope, (file) => (file.header === undefined && file.log.entries.length === 0 ? undefined : view(file, scope)));
+      } catch (error) {
+        // A host that reads alone, beside a writer that holds the chat's database: the session is as the chat's index last saw it, and says it cannot be read here now.
+        const held = error as { code?: unknown; path?: unknown };
+        if (held.code !== "seat_held" || typeof held.path !== "string") throw error;
+        unkept = { code: "seat_held", path: held.path };
+      }
+      if (seen !== undefined) return lived(await placed(seen));
+      // Nothing of it can be read here, where an earlier build's database of it stands uncarried (or the host reads alone and has not been given it yet): it is as the chat's index last saw it, said so, never answered as none.
+      unkept ??= scope.chat !== undefined ? await book.unkept(scope) : undefined;
+      const indexed = unkept !== undefined && scope.chat !== undefined ? (await d.listing.all(scope.user, scope.chat))?.find((one) => one.id === scope.session) : undefined;
+      return indexed !== undefined ? { ...indexed, unkept: unkept! } : undefined;
     },
 
     async list(user, chat, page) {
@@ -283,6 +307,9 @@ export function sessionsApi(book: SessionBook, d: SessionsDeps): SessionsApi {
 
     copyStore: async (owner, to) => (d.copyStore !== undefined ? d.copyStore(owner, to) : { copied: false, reason: "none" }),
     standing: async (user, chat) => (await d.standing?.views(user, chat)) ?? [],
+    earlier: async (user, chat) => (await d.earlier?.(user, chat)) ?? [],
+    forget: async (scope, how) => (d.forget !== undefined ? d.forget(scope, how?.plan === true) : { session: scope.session, refused: "none", earlier: [] }),
+    compactStore: async (user, chat) => (d.compactStore !== undefined ? d.compactStore(user, chat) : { refused: "none" }),
     stretches: async (user, chat, turn) => (await d.standing?.stretches(user, chat, turn)) ?? [],
   };
 }

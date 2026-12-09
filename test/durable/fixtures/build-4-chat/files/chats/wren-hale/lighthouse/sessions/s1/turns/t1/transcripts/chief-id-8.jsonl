@@ -1,0 +1,4 @@
+{"at":0,"type":"message","call":1,"text":"","toolCalls":[{"id":"say-1","name":"say","args":{"to":"@gm","text":"Fixture words: rule on the climb to the gallery.","wait":true}}],"stop":"toolUse"}
+{"at":0,"type":"call","callId":"say-1","tool":"say","args":{"to":"@gm","text":"Fixture words: rule on the climb to the gallery.","wait":true}}
+{"at":0,"type":"result","callId":"say-1","tool":"say","result":{"content":[{"type":"text","text":"@gm answered:\n\nFixture ruling: the climb holds."}]},"clean":true}
+{"at":0,"type":"message","call":2,"text":"<reply>Fixture: she reaches the gallery.</reply>","toolCalls":[],"stop":"stop"}

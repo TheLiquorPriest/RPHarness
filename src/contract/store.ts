@@ -75,4 +75,6 @@ export interface JobRecords {
   list(scope: UserScope, query: JobQuery): Promise<JobPage>;
   /** Removes the user's records of the jobs started before `before` (milliseconds, as `Clock.now` counts); the number removed. */
   prune(scope: UserScope, before: number): Promise<number>;
+  /** Removes the user's record of the job `id`, whole, wherever it is kept (a forget of the session that started it); a job with none is passed over. */
+  delete(scope: UserScope, id: string): Promise<void>;
 }

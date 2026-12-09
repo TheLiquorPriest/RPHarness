@@ -108,6 +108,6 @@ export interface ChatPort {
    * delete, a flipped earlier swipe). Without it, every turn stands, in the order RPH first met it.
    */
   line?(scope: Scope, turns: readonly string[]): Promise<(number | null)[]>;
-  /** The chat this one was branched from; none for a chat made new. A branch's first words to a standing session copy that chat's database for it. Without it, no chat is a branch. */
+  /** The chat this one was branched from; none for a chat made new. A branch whose database is first opened, with no earlier build's of its own, begins as a copy of the nearest such chat's database. Without it, no chat is a branch. */
   source?(scope: Scope): Promise<{ chat: string } | undefined>;
 }

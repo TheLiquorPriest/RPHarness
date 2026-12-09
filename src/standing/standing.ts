@@ -37,6 +37,8 @@ import type { WindowLife } from "../windows/api";
 import { chatSegment, keySegment } from "../keys";
 import { failedOpen } from "../durable/seats";
 import { unkeptOf } from "../durable/unkept";
+import { SeatCarryPending } from "../durable/carry";
+import { standingSession } from "../durable/standing";
 import type { Guidance } from "../files/api";
 import type { Moves } from "../files/moved";
 import type { Holds } from "../jobs/hold";
@@ -909,16 +911,21 @@ export class Standing implements StandingApi {
     const job = wakerCause !== undefined && wakerCause.run.own === session.key ? wakerCause.run.team : undefined;
     // Any other is run by a run of its own, made for it here, which works where its waking words were said.
     const where: Scope & { turn: string } = { user: chat.user, chat: chat.chat, session: pick.session, turn };
-    const begun = await record.begin({ turn, cause: wakerCause === undefined ? { owner: true } : wakerCause.run.ids, line, took: items.map((item) => item.id) });
-    await record.take(
-      items.map((item) => item.id),
-      begun.record.id,
-    );
     // The id of the run of its own it is run by, taken once where it has one (not where a job runs it).
     let runId: string | undefined;
     const ownId = (): string => (runId ??= this.#d.ids());
     // The cause the words its agents say carry: the one whose words woke it, else its own, whose run is the stretch's own run and which stands whether or not that run can be made.
     const cause = wakerCause ?? this.#ownCause(ownId(), where);
+    // Its agent's handle in the run that runs it, taken before its record is begun, which says where that run keeps its agent's files and as whom (`StretchRecord.ran`): what a forget of the session names them by.
+    const nth = (cause.nth.get(session.key) ?? 0) + 1;
+    cause.nth.set(session.key, nth);
+    const handle = nth > 1 ? `${safeKey(session.key)}-${nth}` : safeKey(session.key);
+    const ranAt: { session: string; turn?: string } = job !== undefined ? wakerCause!.run.scope : where;
+    const begun = await record.begin({ turn, cause: wakerCause === undefined ? { owner: true } : wakerCause.run.ids, line, took: items.map((item) => item.id), ran: { session: ranAt.session, ...(ranAt.turn !== undefined ? { turn: ranAt.turn } : {}), handle } });
+    await record.take(
+      items.map((item) => item.id),
+      begun.record.id,
+    );
     const stretch: Stretch = { id: begun.record.id, key: session.key, turn, began: begun.record.began, cause, causes: new Set([cause]), session: record.session, stopped: false, halt: new AbortController(), took: [], callers: new Map(), wokenBy: new Set(), cold: false };
     cause.stretches.add(stretch);
     session.stretch = stretch;
@@ -957,8 +964,6 @@ export class Standing implements StandingApi {
         stretch.place = new HeldPlace(places, stretch.halt.signal, run.lined);
         await stretch.place.take();
       }
-      const nth = (cause.nth.get(session.key) ?? 0) + 1;
-      cause.nth.set(session.key, nth);
       const plays = session.plays ?? (await this.#plays(chat, asked, session));
       const purposed = items.findLast((item) => item.wake && item.purpose !== undefined);
       // The earliest of the items it begins with that wakes: who it answers a question to.
@@ -968,7 +973,7 @@ export class Standing implements StandingApi {
         key: session.key,
         session: record.session,
         ...(plays !== undefined ? { plays } : {}),
-        handle: nth > 1 ? `${safeKey(session.key)}-${nth}` : safeKey(session.key),
+        handle,
         loop: begun.loop,
         loops: begun.loops,
         ...(purposed?.purpose !== undefined ? { purpose: purposed.purpose } : {}),
@@ -1367,11 +1372,13 @@ export class Standing implements StandingApi {
       try {
         read = await this.#read(state, key, async (record) => {
           const line = this.#lineOf(state, at !== "" ? at : record.session, undefined);
-          const [stretches, waiting] = await Promise.all([record.stretches(), record.waiting(line)]);
+          const [stretches, waiting, uncarried] = await Promise.all([record.stretches(), record.waiting(line), record.uncarried?.()]);
+          // Its earlier build's record, not carried yet: listed with why, from what its chat's database holds of it.
+          if (uncarried !== undefined) unkept = uncarried;
           return { session: record.session, stretches, waiting, line };
         });
       } catch (error) {
-        if (failedOpen(error) === undefined) throw error;
+        if (failedOpen(error) === undefined && !(error instanceof SeatCarryPending)) throw error;
         unkept = unkeptOf(error);
         const session = this.#d.records.sessionOf(key);
         read = { session, stretches: [], waiting: [], line: this.#lineOf(state, at !== "" ? at : session, undefined) };
@@ -1427,7 +1434,7 @@ export class Standing implements StandingApi {
     if (held !== undefined) return read(await held.record);
     const records = this.#d.records!;
     const scope: Scope = { user: state.user, chat: state.chat, session: records.sessionOf(key) };
-    const record = await records.open(scope, key, () => this.#ancestors(scope));
+    const record = await records.open(scope, key);
     try {
       return await read(record);
     } finally {
@@ -1473,11 +1480,10 @@ export class Standing implements StandingApi {
     return false;
   }
 
-  /** A session at rest is let go: this process holds nothing of it, and its seat is closed where nothing else holds it; the next words open it again. */
+  /** A session at rest is let go: this process holds nothing of it; its chat's database stays open for `durable.idleSeconds`, as after any work of the chat, and the next words find it there. */
   #rest(chat: ChatState, session: Session): void {
     if (chat.sessions.get(session.key) !== session || this.#busy(chat, session)) return;
     chat.sessions.delete(session.key);
-    this.#hold(session.record.then((record) => record.letGo()));
   }
 
   async tell(user: string, chat: string, named: SessionKey, words: string, options: OwnerWords = {}): Promise<"at-work" | "inbox" | "woken" | false> {
@@ -1558,6 +1564,19 @@ export class Standing implements StandingApi {
     return state !== undefined && (state.known.has(key) || state.leads.has(key));
   }
 
+  /** Lets go of what this process holds of the chat's standing sessions a forget took (`sessions`, by their own ids): their records, their leads, what names them. */
+  forgotten(user: string, chat: string, sessions: ReadonlySet<string>): void {
+    const state = this.#chats.get(chatKey(user, chat));
+    if (state === undefined) return;
+    for (const [key, one] of state.sessions) {
+      if (!sessions.has(one.session)) continue;
+      state.sessions.delete(key);
+      state.leads.delete(key);
+      state.named.delete(key);
+      state.known.delete(key);
+    }
+  }
+
   // ---------------------------------------------------------------- the registry
 
   #chat(user: string, chat: string): ChatState {
@@ -1580,7 +1599,7 @@ export class Standing implements StandingApi {
     const sessionId = records.sessionOf(key);
     const scope: Scope = { user: chat.user, chat: chat.chat, session: sessionId };
     const record = (async () => {
-      const opened = await records.open(scope, key, () => this.#ancestors(scope));
+      const opened = await records.open(scope, key);
       await opened.settle();
       return opened;
     })();
@@ -1596,19 +1615,6 @@ export class Standing implements StandingApi {
     this.#hold(record);
     if (!met) this.#hold(this.#remember(chat, key, definition, plays?.id));
     return session;
-  }
-
-  /** The chats this one was branched from, nearest first. */
-  async #ancestors(scope: Scope): Promise<string[]> {
-    const out: string[] = [];
-    const source = this.#d.chat.source;
-    if (source === undefined) return out;
-    for (let at = scope.chat; ; ) {
-      const from = await source.call(this.#d.chat, { ...scope, chat: at });
-      if (from === undefined || from.chat === scope.chat || out.includes(from.chat)) return out;
-      out.push(from.chat);
-      at = from.chat;
-    }
   }
 
   /** Keeps the chat's standing keys, so its sessions are listed whether or not this process opened them. */
@@ -1715,6 +1721,35 @@ function leadInbox(chat: string, key: SessionKey): string {
   return `standing/${chatSegment(chat)}/${keySegment(key)}/inbox`;
 }
 
+/**
+ * Takes the standing sessions of `keys` out of what the host's store keeps for the chat (a forget of
+ * them): their place in the chat's list of standing keys and their lead's inbox. With `plan`, only
+ * counts what it would take. Answers how many records it takes or would take.
+ */
+export async function forgetStanding(store: StorePort, user: string, chat: string, sessions: ReadonlySet<string>, plan: boolean): Promise<number> {
+  const known = keysOf(await store.get({ user }, chatKeys(chat)));
+  const gone = Object.keys(known).filter((key) => sessions.has(standingSession(key)));
+  let count = 0;
+  for (const key of gone) {
+    count += 1 + ((await store.get({ user }, leadInbox(chat, key))) !== undefined ? 1 : 0);
+    if (!plan) await store.delete({ user }, leadInbox(chat, key));
+  }
+  if (!plan && gone.length > 0) {
+    await store.update({ user }, chatKeys(chat), (current) => {
+      const left = { ...keysOf(current) };
+      for (const key of gone) delete left[key];
+      return left as unknown as JsonValue;
+    });
+  }
+  return count;
+}
+
+/** The agents of the chat's standing sessions, among `sessions` where it is given: each one's key, its session, its definition and its first handle in a run (`safeKey`; a later stretch of the same run `-<n>` after it). */
+export async function standingAgentsOf(store: StorePort, user: string, chat: string, sessions?: ReadonlySet<string>): Promise<{ key: string; session: string; definition: string; handle: string }[]> {
+  const known = keysOf(await store.get({ user }, chatKeys(chat)));
+  return Object.entries(known).flatMap(([key, one]) => (sessions === undefined || sessions.has(standingSession(key)) ? [{ key, session: standingSession(key), definition: one.definition, handle: safeKey(key) }] : []));
+}
+
 function keysOf(value: JsonValue | undefined): Record<string, { definition: string; plays?: string }> {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as unknown as Record<string, { definition: string; plays?: string }>) : {};
 }
@@ -1732,3 +1767,8 @@ function heardEvent(heard: Heard, wake: boolean, taken: "start" | "request" | "l
 }
 
 export type { CauseIds };
+
+/** Every standing session's key the chat's list names. */
+export async function standingKeysOf(store: StorePort, user: string, chat: string): Promise<string[]> {
+  return Object.keys(keysOf(await store.get({ user }, chatKeys(chat))));
+}

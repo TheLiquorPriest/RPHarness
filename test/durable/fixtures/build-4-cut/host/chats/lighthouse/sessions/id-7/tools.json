@@ -1,0 +1,18 @@
+{
+  "tools": [
+    {
+      "name": "bell",
+      "family": "fixture",
+      "tier": "read",
+      "description": "Fixture: rings the tower's bell and says what answered.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "times": {
+            "type": "number"
+          }
+        }
+      }
+    }
+  ]
+}

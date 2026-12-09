@@ -93,7 +93,7 @@ async function staged(models: Record<string, Answer[]>): Promise<{ s: Stage; fak
         plays: { id: "c-12", name: "Mara" },
         handle: n === 1 ? "character_c-12" : `character_c-12-${n}`,
         loop: await seat.loop(),
-        loops: seat.seat.teamLoops(),
+        loops: seat.seat.teamLoops(`st-character-c-12-${n}`),
         stretch: { first: true },
         window: { keep: () => undefined },
         ...input,
@@ -207,7 +207,7 @@ test("a standing session's next stretch is weighed with the work its conversatio
       plays: { id: "c-12", name: "Mara" },
       handle: n === 1 ? "mara_c-12" : `mara_c-12-${n}`,
       loop: await seat.seat.loop(conversation, n === 1 ? { fresh: true } : { fresh: false }, seat.seat.own),
-      loops: seat.seat.teamLoops(),
+      loops: seat.seat.teamLoops("st-mara-c-12"),
       stretch: n === 1 ? { first: true } : { first: false, since: "t0", sinceAt: 1 },
       window: { keep: () => undefined },
     });

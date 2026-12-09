@@ -26,7 +26,8 @@
 // by its key: the carrier waits on it holding nothing (it parks), and runs again once it has ended,
 // finding the same call. On Pi: a registry keeps nothing, and a nested call resolves its tool among
 // those its conversation enables. So the seat keeps, of its own, each tool's declaration as it offers
-// it (`TOOLS`: an agent's own and a found one), offers those from its open, and keeps found ones
+// it (`TOOLS`: an agent's own and a found one, by the conversation that offered it, so a forget of the
+// conversation's session takes it), offers those from its open, and keeps found ones
 // enabled on a conversation that enabled them: a call a close or a restart left (its question
 // waiting on the user's word) resolves when the open takes it up, before any agent's loop is made.
 //
@@ -45,9 +46,9 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { awaitWithContext, BACKGROUND_CONTEXT, type Context, withCancel, withTelemetry } from "@earendil-works/chord/context";
 import type { TelemetryContext, TelemetryStore } from "@earendil-works/pi-telemetry";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { AgentMessage, AgentOptions, AgentTool } from "@earendil-works/pi-agent-core";
 import type { Api, AssistantMessage, AssistantMessageEventStream, Context as PiContext, Message, Model, Models, SimpleStreamOptions, Tool, Usage as PiUsage } from "@earendil-works/pi-ai";
-import { MemoryStorage, recordUsage, type Cursor, type Storage, type TaskId } from "@earendil-works/pi-durable";
+import { MemoryStorage, recordUsage, type Cursor, type Storage, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import { createAssistantMessageEventStream, toToolDeclaration } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { AgentDoc, createRegistry, defineDoc, defineDocFamily, defineExtension, defineSignal, defineTask, defineTool, GenerationTask, Harness, hook, hookTask, LiveDoc, ProviderDoc, ToolTask, wrapTool, type AfterToolsDecision, type AgentChange, type HookApi, type AnyTask, type Conversation, type ConversationId, type EntryRecord, type Extension, type JsonObject, type Registry, type Report, type ToolExecutionApi, type ToolExecutionResult, type ToolPark, type ToolRegistration, type ToolTaskInput } from "@earendil-works/pi-durable";
@@ -63,7 +64,7 @@ import { DurableLoop, FITTED, FOUND_DETAILS, FOUND_FAILED, FOUND_READ } from "./
 import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit";
 import type { ImageProcessor } from "@earendil-works/pi-durable/tools";
 import { type BunSqliteDatabase, openBunSqlite, SeatMigrationRefused } from "./sqlite";
-import { keepBeforeMigration } from "./schema";
+import { keepBeforeMigration, schemaVersion } from "./schema";
 import { JOBS } from "./jobs";
 import { endKept, keptLoop } from "./kept";
 import { CUT_RESULTS, endsInCut, entriesOf, INPUT, type Item, messageOf, natural, PASSED, placedOf, QUEUED, rebuilt, START, unplaced, VIEW } from "./view";
@@ -78,7 +79,7 @@ export interface SeatTelemetry {
 
 /** What every seat is opened with: the user's settings for pi durable's own pacing and limits, and what it is told. */
 interface SeatRunOptions {
-  /** The root session the seat holds: what the id of a question asked of a call on it names (`questionId`). */
+  /** The session whose seat it is, where the seat is a session's own (a root session's database of no chat, a seat in memory): what the id of a question asked of a call on it names (`questionId`). A chat's database's seat is named by its chat. */
   owner?: { chat?: string; session: string };
   /**
    * Tells the host a question it kept no longer waits (`ApprovalsPort.settled`), where a call the
@@ -111,6 +112,8 @@ interface SeatRunOptions {
   unkept?(conversation: ConversationId, of: SpentAside["of"], error: unknown): void;
   /** Failures pi durable reports that fail no call of RPH's: a hook that threw, a task that faulted, the storage failing. */
   report(report: Report): void;
+  /** The chat whose seat it is; none for a root session's of no chat. What its log lines name. */
+  chat?: string;
   /** Pi's telemetry it opens Pi with, made once its store is open (`SeatTelemetry`); none, or none made: Pi's own no-op. */
   telemetry?(): Promise<SeatTelemetry | undefined>;
   /** The pi-ai models of the user whose root session it is (the model layer's `models`), which its conversations' models are found in. None: only as each agent's own loop holds its model. */
@@ -139,6 +142,8 @@ export interface SqliteSeatOptions extends SeatRunOptions {
   checkpointPages?: number;
   /** Opened to read alone: nothing is made, written, taken up or stopped. */
   readOnly?: boolean;
+  /** A copy of the harness's own, which nothing keeps (a carry's): moved to pi durable's schema with no copy of it kept beside it first. */
+  ownCopy?: true;
 }
 
 /** A seat in memory: pi durable's memory storage, which keeps nothing past the seat's close. */
@@ -152,24 +157,29 @@ export type SeatOptions = SqliteSeatOptions | MemorySeatOptions;
 /** The provider an earlier build's conversations name, the seat's own then: a run of one left under way at the open is ended, since nothing of this build answers for it. */
 const EARLIER = "rph";
 
+/** The key of a run apart from any call, for the root session `session` (an id with no ":"): `agent:<session>:<agent>`. */
+export function sideKey(session: string, agent: string): string {
+  return `agent:${session}:${agent}`;
+}
+
 /** The extension of RPH's own on every seat: its tools, tasks and hooks. */
 const RPH = "rph";
 
 /** The key of the one call a carrier's call (`tool_use`) nests under itself: its found tool, as itself. Pi names the nested call `<the carrier's call id>/found`. */
 const FOUND = "found";
-/** The one document of `TOOLS` a session keeps. */
-const TOOLS_KEY = "offered";
 
 /** The user's word on a call's question (`ApprovalsApi.answer`), delivered to the call's task under the key it waits on. */
 export const APPROVAL = defineSignal({ name: "rph.approval", version: 1, schema: obj({ go: bool(), reason: opt(str()) }) });
 
 /**
- * Every tool this session's seat has offered (an agent's own, and one found and called through a
- * carrier, `AgentLoop.found`), by name, as each was last declared: a seat opened again offers them
- * from its start, so a call that a close or a restart left (a question waiting on the user's word)
- * resolves when the open takes it up, before any agent's loop is made again.
+ * Every tool a conversation of the seat has offered (an agent's own, and one found and called through
+ * a carrier, `AgentLoop.found`), by name, as each was last declared there, keyed by the
+ * conversation's id: a seat opened again offers those of every conversation from its start, so a
+ * call that a close or a restart left (a question waiting on the user's word) resolves when the open
+ * takes it up, before any agent's loop is made again; and a forget of a session takes those of its
+ * conversations with them.
  */
-const TOOLS = defineDocFamily<{ tools: { [name: string]: JsonObject } }, null>({
+export const TOOLS = defineDocFamily<{ tools: { [name: string]: JsonObject } }, null>({
   kind: "rph.tools",
   version: 1,
   scope: "session",
@@ -227,7 +237,7 @@ function workOf(at: KeptAt): string {
 }
 
 /** Each RPH key's conversation (a session's, an agent's), so a key finds its conversation again after a reopen. */
-const KEYS = defineDocFamily<{ id: number }, number>({
+export const KEYS = defineDocFamily<{ id: number }, number>({
   kind: "rph.key",
   version: 1,
   scope: "session",
@@ -301,7 +311,7 @@ export class Seat {
   readonly #takenDown = new Set<string>();
   /** Each job's task, by the job's id, as `repeats` found it. */
   readonly #jobTasks = new Map<string, Promise<TaskId | undefined>>();
-  /** Each tool's declaration as this process kept it in `TOOLS`, by name. */
+  /** Each tool's declaration as this process kept it in `TOOLS`, by its conversation and its name. */
   readonly #offered = new Map<string, string>();
   /** The found tools each loop's conversation has enabled beyond its agent's own (`found`), in the order they were found: a loop made later on the conversation begins from its agent's own again (`#prepare`). */
   readonly #enabled = new WeakMap<DurableLoop, string[]>();
@@ -329,6 +339,8 @@ export class Seat {
   readonly #db: BunSqliteDatabase | undefined;
   /** Whether what it holds is kept past its close: a seat over a database is; one in memory is not. */
   readonly kept: boolean;
+  /** The chat whose seat it is; none for a root session's of no chat. */
+  readonly chat: string | undefined;
   /** Pi's telemetry it opened Pi with; none: Pi's own no-op. */
   readonly telemetry: SeatTelemetry | undefined;
   /** The conversations whose run a restart cut off and this seat's open ended, until a run of theirs begins again: what a stop after the restart stopped. */
@@ -347,13 +359,14 @@ export class Seat {
   /** Tells the host a question it kept was taken down (`SeatOptions.settled`). */
   #settled: SeatOptions["settled"];
 
-  private constructor(harness: Harness, registry: Registry, report: (report: Report) => void, db: BunSqliteDatabase | undefined, own: { context: Context; cancel: () => void }, telemetry: SeatTelemetry | undefined) {
+  private constructor(harness: Harness, registry: Registry, report: (report: Report) => void, db: BunSqliteDatabase | undefined, own: { context: Context; cancel: () => void }, chat: string | undefined, telemetry: SeatTelemetry | undefined) {
     this.harness = harness;
     this.telemetry = telemetry;
     this.#registry = registry;
     this.#report = report;
     this.#db = db;
     this.kept = db !== undefined;
+    this.chat = chat;
     this.own = own.context;
     this.#cancel = own.cancel;
   }
@@ -380,7 +393,10 @@ export class Seat {
       });
       let behind: number | undefined;
       try {
-        behind = await keepBeforeMigration(opened, options.file, readOnly);
+        if (options.ownCopy === true) {
+          const version = await schemaVersion(opened);
+          behind = version !== undefined && version < CURRENT_SQLITE_SCHEMA_VERSION ? version : undefined;
+        } else behind = await keepBeforeMigration(opened, options.file, readOnly);
       } catch (error) {
         await opened.close();
         throw error;
@@ -431,7 +447,7 @@ export class Seat {
       await telemetry?.close?.();
       throw error;
     });
-    const seat = new Seat(harness, registry, options.report, db, own, telemetry);
+    const seat = new Seat(harness, registry, options.report, db, own, options.chat, telemetry);
     seat.#lost = options.lost;
     seat.#misfit = options.misfit;
     holder.dropped = (task) => seat.#dropped.delete(task);
@@ -440,8 +456,8 @@ export class Seat {
     seat.#settled = options.settled;
     holder.loops = () => seat.#loops.values();
     holder.stream = (model, streamOptions) => seat.#stream(model, streamOptions);
-    // The tools this session offered before, those its calls still live call, are offered from the start, as they were.
-    const offered = await liveOffered(harness, readOnly, own.context);
+    // The tools the seat's conversations offered before, those their calls still live call, are offered from the start, as they were.
+    const offered = await liveOffered(harness, await seat.keysOf(TOOLS.definition.kind), readOnly, own.context);
     for (const [name, kept] of Object.entries(offered)) seat.#tools.set(name, seat.#tool(heldFrom(name, kept)));
     seat.#install();
     if (!readOnly) await seat.#settle(options.takenUp, options.ended);
@@ -505,6 +521,14 @@ export class Seat {
     await this.harness.commit(async (tx) => {
       await tx.doc(KEYS, key, made.id);
     }, this.own);
+    return made.id;
+  }
+
+  /** The conversation of an RPH key made in `tx`, ownerless: a carry's, which writes all it makes in one commit (`carry.ts`). The key must have none yet. */
+  async keyIn(tx: Tx, key: string): Promise<ConversationId> {
+    const made = await tx.createConversation({ ownership: { kind: "ownerless" } });
+    const doc = await tx.doc(KEYS, key, made.id);
+    doc.id = made.id;
     return made.id;
   }
 
@@ -770,6 +794,44 @@ export class Seat {
       .catch(() => undefined);
   }
 
+  /** The keys of its database's own documents of `kind`, oldest first: those alive, or with `all`, every key any incarnation had, live or retired. None for a seat in memory. */
+  async keysOf(kind: string, all = false): Promise<string[]> {
+    if (this.#db === undefined) return [];
+    const rows = await this.#db.all<{ key_value: string }>(`SELECT key_value FROM documents WHERE kind = ? AND scope_kind = 'session'${all ? "" : " AND retired_at IS NULL"} GROUP BY key_value ORDER BY MIN(id)`, kind);
+    return rows.map((row) => row.key_value);
+  }
+
+  /**
+   * The bytes of each entry a scan of a conversation's history gives, as its record is stored, oldest
+   * first: the conversations `segments` name, each up to its `upper` entry where it is one a fork
+   * inherits from. pi durable bounds a page of entries by a count alone, so a reader that must hold
+   * about a bound's bytes at a time plans its pages by these. None for a seat in memory.
+   */
+  async entryBytes(segments: readonly { conversation: ConversationId; upper?: number }[]): Promise<{ ids: number[]; bytes: number[] }> {
+    if (this.#db === undefined || segments.length === 0) return { ids: [], bytes: [] };
+    const clauses = segments.map((segment) => (segment.upper === undefined ? "conversation_id = ?" : "(conversation_id = ? AND id <= ?)"));
+    const params = segments.flatMap((segment) => (segment.upper === undefined ? [segment.conversation as number] : [segment.conversation as number, segment.upper]));
+    const rows = await this.#db.all<{ id: number; bytes: number }>(`SELECT id, length(CAST(record AS BLOB)) AS bytes FROM entries WHERE ${clauses.join(" OR ")} ORDER BY id`, ...params);
+    return { ids: rows.map((row) => row.id), bytes: rows.map((row) => row.bytes) };
+  }
+
+  /**
+   * Gives back the room of what was taken out of its database, between two of its commits, and folds
+   * its log into it, emptied: the free pages at once (`incremental_vacuum`, which a database made with
+   * `auto_vacuum = NONE` takes as nothing), or with `whole`, the database rewritten (`VACUUM`), its
+   * vacuum mode set incremental first. Answers whether the log was folded whole (a reader of another
+   * connection may hold it). Nothing for a seat in memory.
+   */
+  async vacuum(whole: boolean): Promise<boolean> {
+    const db = this.#db;
+    if (db === undefined) return true;
+    if (whole) {
+      await db.exec("PRAGMA auto_vacuum = INCREMENTAL");
+      await db.exec("VACUUM");
+    } else await db.exec("PRAGMA incremental_vacuum");
+    return (await db.get<{ busy: number }>("PRAGMA wal_checkpoint(TRUNCATE)"))?.busy === 0;
+  }
+
   /** A copy of its database as its last commit left it, written whole to `to`, between two of its commits (`BunSqliteDatabase.copyInto`). A seat in memory has none to copy. */
   copyInto(to: string): Promise<void> {
     if (this.#db === undefined) return Promise.reject(new Error(`A seat in memory has no database to copy to ${to}.`));
@@ -916,8 +978,8 @@ export class Seat {
     return CALLS.run({ seat: this, api, loop, context }, work);
   }
 
-  /** The loops of the agents a tool call of the seat starts, for its team (`TeamDeps.loops`). */
-  teamLoops(): TeamLoops {
+  /** The loops of the agents a tool call of the seat starts, for its team (`TeamDeps.loops`); `session`, the root session the work is for, which its runs apart from any call are keyed by. */
+  teamLoops(session: string): TeamLoops {
     return {
       child: async () => {
         const conversation = await this.child();
@@ -929,8 +991,8 @@ export class Seat {
       },
       // A kept agent's conversation is owned by a background task of its own, which ends with its turn's or job's work.
       kept: () => keptLoop(this),
-      // An agent of the run started apart from any call, and every other run of it apart from one: a conversation of its own, keyed by the agent's id.
-      own: async (agent) => this.loop(await this.side(`agent:${agent.id}`), { fresh: true }, this.own),
+      // An agent of the run started apart from any call, and every other run of it apart from one: a conversation of its own, keyed by the root session it is for and the agent's id, which a forget of that session finds it by.
+      own: async (agent) => this.loop(await this.side(sideKey(session, agent.id)), { fresh: true }, this.own),
     };
   }
 
@@ -956,19 +1018,22 @@ export class Seat {
       added = true;
     }
     if (added) this.#install();
-    await this.#keepOffered(loop.tools);
+    await this.#keepOffered(loop.conversation, loop.tools);
     const wraps = this.#wrapsOf(loop.tools);
     const handle = await this.#conversation(loop.conversation, context);
     const own = loop.tools.flatMap((tool) => {
       const registered = this.#tools.get(tool.name);
       return registered !== undefined ? [registered] : [];
     });
-    // The tools found on this conversation before stay callable by the carriers that called them (a call of one a restart left waits on the user's word), never offered to the model.
-    const enabled = (await this.harness.snapshot(AgentDoc, loop.conversation, context))?.tools;
+    // The tools found on this conversation before stay callable by the carriers that called them (a call of one a restart left waits on the user's word), never offered to the model; those a search loaded for its model stay offered to it as they were, so a call of one its engine takes up (a call a restart left waiting on the user's word) finds it, whichever session's run opened the seat first.
+    const agent = await this.harness.snapshot(AgentDoc, loop.conversation, context);
+    const enabled = agent?.tools;
     const found = (Array.isArray(enabled) ? enabled : []).filter((name) => !loop.tools.some((tool) => tool.name === name) && this.#tools.has(name));
     if (found.length > 0) this.#enabled.set(loop, found);
+    const offered = agent?.modelTools;
+    const loaded = (Array.isArray(offered) ? offered : []).filter((name) => found.includes(name));
     const tools = [...own, ...found.flatMap((name) => this.#tools.get(name) ?? [])];
-    await handle.configure({ tools, modelTools: own, extensions: { add: [wraps] } }, context);
+    await handle.configure({ tools, modelTools: [...own, ...loaded.flatMap((name) => this.#tools.get(name) ?? [])], extensions: { add: [wraps] } }, context);
     loop.provider = (await this.harness.snapshot(ProviderDoc, loop.conversation, context))?.sessionId;
     if (fresh !== undefined) await this.record(loop, fresh);
   }
@@ -1018,7 +1083,8 @@ export class Seat {
   #pass(api: HookApi, context: Context): CallPass {
     const owner = this.#owner;
     return {
-      question: (key) => questionId({ ...(owner?.chat !== undefined ? { chat: owner.chat } : {}), session: owner?.session ?? "", task: api.taskId, key }),
+      // A chat's database's seat is named by its chat alone, whichever session opened it; a seat of a session's own, by that session.
+      question: (key) => questionId({ ...(this.#db !== undefined && this.chat !== undefined ? { chat: this.chat } : { ...(owner?.chat !== undefined ? { chat: owner.chat } : {}), session: owner?.session ?? "" }), conversation: api.conversationId, task: api.taskId, key }),
       kept: async <T extends JsonValue>(name: string) => api.memo<T>(name, context),
       keep: async (name, value) => {
         await api.memo(name, value as never, context);
@@ -1080,7 +1146,7 @@ export class Seat {
       this.#tools.set(tool.name, this.#tool(tool));
       this.#install();
     }
-    await this.#keepOffered([tool]);
+    await this.#keepOffered(loop.conversation, [tool]);
     const handle = await this.#conversation(loop.conversation, call.context);
     const enabled = [...loop.tools.map((one) => one.name), ...(this.#enabled.get(loop) ?? [])];
     if (!enabled.includes(tool.name)) {
@@ -1218,19 +1284,20 @@ export class Seat {
     };
   }
 
-  /** Keeps each of `tools` in `TOOLS` as it is declared now, where this process has not kept it so: one commit for those that changed. */
-  async #keepOffered(tools: readonly LoopHeldTool[]): Promise<void> {
+  /** Keeps each of `tools` in `TOOLS` under `conversation`, as it is declared now, where this process has not kept it so there: one commit for those that changed. */
+  async #keepOffered(conversation: ConversationId, tools: readonly LoopHeldTool[]): Promise<void> {
     const changed = tools.flatMap((tool) => {
       const declared: JsonObject = { general: tool.general as unknown as JsonObject, ...(tool.sequential === true ? { sequential: true } : {}), ...(tool.replay !== undefined ? { replay: tool.replay } : {}), ...(tool.callers !== undefined ? { callers: [...tool.callers] } : {}), ...(tool.constrainedSampling !== undefined ? { constrainedSampling: tool.constrainedSampling as unknown as JsonObject } : {}), ...(tool.dataSchema !== undefined ? { dataSchema: tool.dataSchema } : {}) };
       const text = JSON.stringify(declared);
-      return this.#offered.get(tool.name) === text ? [] : [{ name: tool.name, declared, text }];
+      const at = `${conversation}\u0000${tool.name}`;
+      return this.#offered.get(at) === text ? [] : [{ at, name: tool.name, declared, text }];
     });
     if (changed.length === 0) return;
     await this.harness.commit(async (tx) => {
-      const doc = await tx.doc(TOOLS, TOOLS_KEY, null);
+      const doc = await tx.doc(TOOLS, String(conversation), null);
       for (const one of changed) doc.tools[one.name] = one.declared;
     }, this.own);
-    for (const one of changed) this.#offered.set(one.name, one.text);
+    for (const one of changed) this.#offered.set(one.at, one.text);
   }
 
   /** The tools of a loop's own list its conversation offers now, as Pi resolves them (its wraps applied), each as a request declares it: what the loop's requests open with. A tool a search loaded is declared where it was loaded, never in the opening. */
@@ -1256,7 +1323,7 @@ export class Seat {
       added = true;
     }
     if (added) this.#install();
-    await this.#keepOffered(tools);
+    await this.#keepOffered(loop.conversation, tools);
     const enabled = [...(this.#enabled.get(loop) ?? [])];
     for (const tool of tools) if (!enabled.includes(tool.name) && !loop.tools.some((one) => one.name === tool.name)) enabled.push(tool.name);
     this.#enabled.set(loop, enabled);
@@ -1493,28 +1560,38 @@ function unclaimed(model: Model<Api>): AssistantMessageEventStream {
 }
 
 /**
- * The tools `TOOLS` keeps that a call still live calls (a call a close or a restart left: a model's,
- * its name read from its answer, or one nested under a carrier's), and the record cut to them at the
- * open, so it holds no more than the tools offered since the last open and those an open needs. A
- * reader's open cuts nothing.
+ * The tools `TOOLS` keeps, by the conversation that offered them, that a call of that conversation
+ * still live calls (a call a close or a restart left: a model's, its name read from its answer, or one
+ * nested under a carrier's), and each record cut to them at the open, so it holds no more than the
+ * tools offered since the last open and those an open needs. A reader's open cuts nothing.
  */
-async function liveOffered(harness: Harness, readOnly: boolean, context: Context): Promise<{ [name: string]: JsonObject }> {
-  const kept = (await harness.snapshot(TOOLS, TOOLS_KEY, context))?.tools ?? {};
-  if (readOnly || Object.keys(kept).length === 0) return kept;
-  const calls = (await harness.inspect(context)).tasks.flatMap((task) => (task.record.kind === ToolTask.definition.name && task.record.state.status !== "terminal" ? [task.record.input as ToolTaskInput] : []));
+async function liveOffered(harness: Harness, keys: readonly string[], readOnly: boolean, context: Context): Promise<{ [name: string]: JsonObject }> {
+  const kept = new Map<string, { [name: string]: JsonObject }>();
+  for (const key of keys) {
+    const tools = (await harness.snapshot(TOOLS, key, context))?.tools ?? {};
+    if (Object.keys(tools).length > 0) kept.set(key, tools);
+  }
+  if (readOnly || kept.size === 0) return Object.assign({}, ...kept.values()) as { [name: string]: JsonObject };
+  const calls = (await harness.inspect(context)).tasks.flatMap((task) => (task.record.kind === ToolTask.definition.name && task.record.state.status !== "terminal" ? [{ conversation: String(task.record.conversationId), input: task.record.input as ToolTaskInput }] : []));
   return harness.commit(async (tx) => {
-    const names = new Set<string>();
-    for (const call of calls) {
-      if (call.kind === "nested") names.add(call.call.name);
+    const names = new Map<string, Set<string>>();
+    for (const { conversation, input } of calls) {
+      const of = names.get(conversation) ?? new Set<string>();
+      names.set(conversation, of);
+      if (input.kind === "nested") of.add(input.call.name);
       else {
-        const answer = (await tx.entry(call.assistant))?.model?.[0];
-        const part = answer?.role === "assistant" ? answer.content.find((one) => one.type === "toolCall" && one.id === call.callId) : undefined;
-        if (part?.type === "toolCall") names.add(part.name);
+        const answer = (await tx.entry(input.assistant))?.model?.[0];
+        const part = answer?.role === "assistant" ? answer.content.find((one) => one.type === "toolCall" && one.id === input.callId) : undefined;
+        if (part?.type === "toolCall") of.add(part.name);
       }
     }
-    const live = Object.fromEntries(Object.entries(kept).filter(([name]) => names.has(name)));
-    if (Object.keys(live).length < Object.keys(kept).length) (await tx.doc(TOOLS, TOOLS_KEY, null)).tools = live;
-    return live;
+    const out: { [name: string]: JsonObject } = {};
+    for (const [key, tools] of kept) {
+      const live = Object.fromEntries(Object.entries(tools).filter(([name]) => names.get(key)?.has(name) === true));
+      if (Object.keys(live).length < Object.keys(tools).length) (await tx.doc(TOOLS, key, null)).tools = live;
+      Object.assign(out, live);
+    }
+    return out;
   }, context);
 }
 

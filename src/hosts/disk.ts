@@ -91,6 +91,8 @@ export interface HostDisk {
   append(path: string, data: string | Uint8Array): Promise<void>;
   /** Removes a file; with `force`, nothing there is no failure. In the file's turn (`one`, `Place`). */
   remove(path: string, force?: boolean): Promise<void>;
+  /** Removes a folder and everything in it (Pi's `remove`, recursive); nothing there is no failure. In no file's turn: the files in it take none. */
+  removeFolder(path: string): Promise<void>;
   /** Runs a change of one file in a place taken now: after every change of that file asked before, in this process, whatever spelling of its path each names, and before every change asked after. */
   one<T>(path: string, change: () => Promise<T>): Promise<T>;
   /** Runs a door's work in a place taken now, for a door that finds its files before it changes them: the place is left, and every turn it took and did not run given up, when the work ends. The work awaits no change asked after it was called. */
@@ -264,6 +266,9 @@ export function hostDisk(env: ExecutionEnv, options: HostDiskOptions): HostDisk 
     },
     async remove(path, force = false) {
       getOrThrow(await env.remove(path, { force }, context));
+    },
+    async removeFolder(path) {
+      getOrThrow(await env.remove(path, { recursive: true, force: true }, context));
     },
     one(path, change) {
       return takePlace(env).one(path, change);

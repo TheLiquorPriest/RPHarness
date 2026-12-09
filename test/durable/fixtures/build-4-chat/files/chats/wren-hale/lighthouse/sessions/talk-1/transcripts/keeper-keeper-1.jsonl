@@ -1,0 +1,2 @@
+{"at":0,"type":"message","call":1,"text":"Fixture: the lamp was lit at dusk.","toolCalls":[],"stop":"stop"}
+{"at":0,"type":"message","call":1,"text":"Fixture: three nights running.","toolCalls":[],"stop":"stop"}

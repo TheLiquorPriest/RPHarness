@@ -1,0 +1,11 @@
+{
+  "message_head": {
+    "index": 6,
+    "role": "user",
+    "length": 40
+  },
+  "slice_head": {
+    "marker": "message[6]",
+    "kind": "other"
+  }
+}

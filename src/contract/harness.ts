@@ -7,7 +7,7 @@ import type { Environment, TelemetryStore } from "./environment";
 import type { RuleFiring } from "./events";
 import type { LayerLevel, SkillMode } from "./files";
 import type { ModelsApi, ToolsAs } from "./models";
-import type { AgentOperation, SeatUnkept, StretchBegan, TraceDelta, TraceRecord } from "./trace";
+import type { AgentOperation, CarryProgress, SeatUnkept, StretchBegan, TraceDelta, TraceRecord } from "./trace";
 import type { JobPage, JobQuery } from "./store";
 import type { Carry, LimitHit, ReplySink, ResumableTurn, ResumePoint, TurnOutcome, TurnRequest } from "./turn";
 import type { ListedFact } from "./facts";
@@ -60,6 +60,8 @@ export interface JobView {
   scope: RunScope;
   /** Nothing starts a job but an agent's `job_start` or the user (§13.5). */
   startedBy: AgentRef | "user";
+  /** The session it was started in: the session of the agent that started it (a job's own session, for a job a job started), or the one the user's start named. A forget of that session takes the job with it. Absent from a record an earlier build kept, and from a job the user started for no session. */
+  startedIn?: string;
   started: number;
   ended?: number;
   /** What it has spent so far, its own agents' alone, kept at the end of each of its calls, so an interrupted job shows what it spent. */
@@ -367,8 +369,17 @@ export interface SessionView {
   closedHow?: "user" | "turn" | "host" | "run" | "job";
   /** The session and turn it was forked from, for a branch (§10.10). */
   from?: { chat: string; session: string; turn: string };
-  /** Where its lines are kept in its root session's database (build 2): that database is open in this process (something works on it, or it waits out `durable.idleSeconds`, or it is closing), so the session's folder must be left where it is until it is no longer live. */
+  /** Something of it works now in this process (a run of it or of an agent beneath it, or a read of it): its folder must be left where it is until it is no longer live. */
   live?: true;
+  /**
+   * An earlier build kept its root session in a database of its own, which its chat's database could
+   * not carry yet (`seat_uncarried`, with the cause whole): its earlier turns are read once it is
+   * carried, which is tried again once the earlier database has changed, and once at each start. Its
+   * new turns are kept. Or one the earlier build wrote to again after it was carried
+   * (`seat_carried_in_part`): the lines it gained were carried, and what else it gained was not. Or,
+   * for a host that reads alone, why it cannot be read now (`seat_carry_pending`, `seat_held`).
+   */
+  unkept?: SeatUnkept;
   /** Turns played in it. */
   turns: number;
   /** A compaction the host asked for (`compact`), waiting for the session's next turn. */
@@ -420,27 +431,130 @@ export interface SessionsApi {
   /** Undoes a summary (S-8, R-38's "Undo the summary"): from the next turn the turns it stood for are carried whole again, until a later compaction; the file keeps both. Owner's presses only, or the agent the owner talks with, on his word in a talk (C-24). */
   uncompact(scope: Scope, id: string): Promise<CompactionView[]>;
   /**
-   * A consistent copy of a root session's store (its database, build 2), for a backup: written whole
-   * to `to`, a path the host names in a folder that is there, where nothing is yet; a plain SQLite
-   * database (no `-wal` beside it) that opens as the store did, holding every commit made before the
-   * copy began and nothing of one made after. `owner` names the root session as `DurablePort.file`
-   * is asked for it. Where this process holds it open (a turn, a job or a talk works on it, or it
-   * waits out `durable.idleSeconds`), the copy is made through that connection between two of its
-   * commits: a commit under way finishes first, and the run's next commit waits while the copy is
-   * written, which takes about as long as reading the store once. Where nothing holds it, the file
-   * is opened for the copy alone, and a seat asked for meanwhile waits for the copy to end. A
-   * session with no store answers `none`, and none is made for it; so does every session where the
-   * host gives no `durable` port. Another process holding the store refuses it with `seat_held`
-   * (`SeatHeld`): a store open in a process is copied by asking that process.
+   * A consistent copy of a store (a database), for a backup: written whole to `to`, a path the host
+   * names in a folder that is there, where nothing is yet; a plain SQLite database (no `-wal` beside
+   * it) that opens as the store did, holding every commit made before the copy began and nothing of
+   * one made after. `owner` names the store as `DurablePort` places it: a chat's (`{ user, chat }`),
+   * a root session's of no chat (`{ user, session }`), or an earlier build's of a root session, by its
+   * earlier place (`{ user, chat?, session, earlier: true }`, `DurablePort.earlier`), which is copied
+   * as it is and never written. Where this process holds a chat's or a root session's open (a turn,
+   * a job or a talk works on it, or it waits out `durable.idleSeconds`), the copy is made through
+   * that connection between two of its commits: a commit under way finishes first, and every run of
+   * the chat waits at its next commit while the copy is written, which takes about as long as reading
+   * the store once. Where nothing holds it, the file is opened for the copy alone, and a seat asked
+   * for meanwhile waits for the copy to end. A store that is not there answers `none`, and none is
+   * made for it; so does every store where the host gives no `durable` port. Another process holding
+   * the store refuses it with `seat_held` (`SeatHeld`): a store open in a process is copied by asking
+   * that process.
    */
-  copyStore(owner: { user: string; chat?: string; session: string }, to: string): Promise<StoreCopy>;
+  copyStore(owner: { user: string; chat: string } | { user: string; session: string } | { user: string; chat?: string; session: string; earlier: true }, to: string): Promise<StoreCopy>;
   /** The chat's standing sessions, from their records, none read whole. */
   standing(user: string, chat: string): Promise<StandingView[]>;
+  /**
+   * The chat's earlier databases and what became of each (task 4.112): each root session an earlier
+   * build kept in a database of its own, carried into the chat's database or not yet and why. A read;
+   * it opens the chat's database, which carries what is not carried yet. None where the host gives no
+   * place for databases.
+   */
+  earlier(user: string, chat: string): Promise<EarlierStore[]>;
+  /**
+   * Takes the session out of its chat's database (task 4.112), with the sessions whose root it is and
+   * every job any of them started (`JobView.startedIn`), with each job's own session, however deep:
+   * every conversation the harness made for their work and everything those own, and every record
+   * kept for them or a turn of theirs, through pi durable; what a branch made from it stands on stays.
+   * What is taken is overwritten, and the database is rewritten whole and its log folded, so neither
+   * the file nor its log holds it (`rewrite`). An earlier build's database of any of them, carried or
+   * not, is recorded forgotten and never carried again (`EarlierStore.state`); the answer names each
+   * by path (`earlier`), which the host removes or tells the user of. What the harness kept for them
+   * through the host's store goes too (their jobs' records, a talk's record, their place in the chat's
+   * index, their roots, the turns they played, the rules' memory no other session stands on), and the
+   * host is told (`TurnEvents.forgotten`); spend stays. The files of the tree are the host's to
+   * remove: the answer names each folder of them that holds what was taken (`folders`). Refused while
+   * anything of the chat is at work (`working`, with the chat's sessions at work); a prune tries again
+   * later. With `plan`, what it would take, and nothing taken. Where an earlier build's database of it
+   * stands uncarried, the answer says so (`uncarried`), whatever else it says. Owner's presses only,
+   * and his retention settings.
+   */
+  forget(scope: Scope, how?: { plan: true }): Promise<ForgetView>;
+  /**
+   * Compacts the chat's database whole (`VACUUM`), giving back every page what was forgotten left,
+   * and makes one made before give back its room as it goes. Every agent of the chat waits while it
+   * runs, so it is refused while any of them works (`working`). Owner's presses only.
+   */
+  compactStore(user: string, chat: string): Promise<CompactView>;
   /** The stretches recorded under `turn`, session by session: who lived that turn. */
   stretches(user: string, chat: string, turn: string): Promise<StretchView[]>;
 }
 
-/** What `SessionsApi.copyStore` did: the copy's size in bytes, or that the session has no store. */
+/**
+ * What `SessionsApi.forget` took, or with `plan` would take (`done: false`): how many conversations
+ * and entries, and the bytes they held in the chat's database. Or refused: the chat at work
+ * (`working`, its sessions at work and the jobs at work by their ids, which a host stops), nothing
+ * of the session anywhere (`none`), a store that cannot forget (`unsupported`), another process
+ * holding the chat's database past the wait for it (`held`, the seat's own code: `seat_held`, with
+ * the database's path), or the removal that could not begin or commit (`unwritten`, with the
+ * failure's own words, from beneath; the chat's database in use). `kept`: the forget's note was
+ * kept before the failure, so the forget stands and is finished when the chat's database next
+ * opens; without it, nothing was taken and nothing will be. `earlier`: the paths of the earlier builds' databases that still hold records of
+ * the session, which the forget does not touch (none once they are gone). `uncarried`: an earlier
+ * build's database of the session stands uncarried, which a host's prune shows before it removes
+ * the session's folder.
+ */
+export type ForgetView =
+  | ForgetTaken
+  | { session: string; refused: "working"; sessions: string[]; jobs: string[] }
+  | { session: string; refused: "none"; earlier: string[]; uncarried?: SeatUnkept }
+  | { session: string; refused: "unsupported" }
+  | { session: string; refused: "held"; code: "seat_held"; path: string }
+  | { session: string; refused: "unwritten"; cause: string; kept?: true };
+
+/** What a forget took, or with `plan` would take (`done: false`). */
+export interface ForgetTaken {
+  session: string;
+  conversations: number;
+  entries: number;
+  bytes: number;
+  done: boolean;
+  /** Every session the forget takes: the one asked, the sessions whose root it is, and the own sessions of every job they started, however deep. */
+  sessions: string[];
+  /** Every job the forget takes, by its id: each job those sessions started, a job's job among them; their records go from the host's store. */
+  jobs: string[];
+  /** Every folder of the tree that holds files of what the forget takes, by the path the host's `FilesPort.places` gave for it; the harness removes none of them, and a host removes exactly these and the `files`. */
+  folders: string[];
+  /** Every file of the tree that belongs to what the forget takes and lies in a folder that stays, by its path as the host's `FilesPort.find` gives it: named only where the harness knows by its records who wrote it (an agent's transcripts, saved reads, gap checks and answers kept whole, in the turn's folder of the run it was a piece of). The harness removes none of them, and a host removes exactly these with the `folders`. */
+  files: string[];
+  /** Every folder of the tree that stays and may still hold files of what the forget takes that it could not attribute to it for certain (a file whose name another writer that stays writes under too, one of a call a session that stays stands on, or one an earlier build wrote that no record names), by the path the host gave: none of their files is named, and the host removes none of them. */
+  unattributed: string[];
+  earlier: string[];
+  /** The chat's database rewritten whole, so that no page keeps a word of what was taken: how long it took in milliseconds, and the database's size with its log before and after. Absent from a plan, from a forget that took nothing out of the database, and where the rewrite could not be made yet (`unfolded`). */
+  rewrite?: { ms: number; before: number; after: number };
+  /** What was taken is out of the chat's database, and its file and log are not yet rewritten and folded: the rewrite or the fold could not be made (a full disk among the causes); tried again when the chat's database next closes, at the next forget or press of the chat, and at its next open, until it is made. */
+  unfolded?: true;
+  uncarried?: SeatUnkept;
+}
+
+/** What `SessionsApi.compactStore` did: the chat's database's size before and after, each its file with its log (`-wal`) beside it, so that a log folded by the press counts in what it gave back; or refused, the chat at work, or no database. */
+export type CompactView = { bytes: { before: number; after: number } } | { refused: "working"; sessions: string[]; jobs: string[] } | { refused: "none" };
+
+/** An earlier build's database of one of the chat's root sessions (`SessionsApi.earlier`). */
+export interface EarlierStore {
+  /** The root session whose database it was, the sessions whose lines it held, and the standing keys it held. */
+  session: string;
+  sessions: string[];
+  keys: string[];
+  /** Its path, and its size when it was last read. */
+  path: string;
+  bytes: number;
+  /** Carried into the chat's database (when, in milliseconds since 1970), and where an earlier build wrote to it again after, carried in part (`inPart`, `seat_carried_in_part`); where its lines name a chat other than the one whose folder it lies in (a folder copied under a new chat's id), that chat (`namedChat`), a fact told and not acted on: it is carried as this chat's all the same. Or not yet: why, as the code and its data, tried again once the earlier database has changed, and once at each start. Or its session was forgotten (when): it is never carried again. */
+  state: { carried: number; inPart?: SeatUnkept; namedChat?: string } | { uncarried: SeatUnkept } | { forgotten: number } | EarlierDuplicate;
+}
+
+/** Another database of the root `of` (a copy of its folder left beside it, say), which is carried in its place; this one was left as it lies and is never carried, and the host may show it and remove it. `written`: when it was last written (in milliseconds since 1970), the later of its file and its log, beside its size (`bytes`). */
+export interface EarlierDuplicate {
+  duplicate: { of: string; written: number };
+}
+
+/** What `SessionsApi.copyStore` did: the copy's size in bytes, or that there is no such store. */
 export type StoreCopy = { copied: true; bytes: number } | { copied: false; reason: "none" };
 
 /** How a standing session's stretch ended, or that it is at work (`working`); `cut`: a restart cut it off, its work kept. */
@@ -697,7 +811,18 @@ export interface RunView {
   held: boolean;
   /** The standing sessions at work in this run now, each once: a piece's run lists its own session, a job's run the session its agent stands for; a turn's run lists none. Empty where none. */
   sessions: SessionAtWork[];
+  /** What it waits on now: the carry of its chat's earlier databases, as far as it is, or a process that reads its chat's database alone (`HeldWait`), and since when it waits. Absent where it waits on none. */
+  waiting?: RunWait;
 }
+
+/** A run that waits on the carry of its chat's earlier databases (`CarryProgress`), since `since` (milliseconds since 1970): shaped as one more thing a run waits on. */
+export type CarryWait = { on: "carry"; since: number } & CarryProgress;
+
+/** A run whose open of its chat's database waits for another process that has it open to let it go, since `since` (milliseconds since 1970), for up to `durable.readerWaitMs`; then it is refused as held (`seat_held`). */
+export type HeldWait = { on: "held"; since: number };
+
+/** What a run waits on now. */
+export type RunWait = CarryWait | HeldWait;
 
 /** Which runs to follow: a user's, one chat's, or one run. */
 export interface LiveFilter {

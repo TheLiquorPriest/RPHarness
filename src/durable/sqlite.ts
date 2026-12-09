@@ -9,7 +9,7 @@
 // ships keeps them by default (persistent WAL), so that is turned off on every connection, and a
 // clean close leaves the database file alone.
 import { constants, Database, type Statement } from "bun:sqlite";
-import { existsSync, mkdirSync } from "node:fs";
+import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import type { SqliteDatabase, SqliteExecutor, SqliteValue } from "@earendil-works/pi-durable/storage/sqlite";
 
@@ -250,6 +250,77 @@ export class BunSqliteDatabase extends Executor implements SqliteDatabase {
   }
 }
 
+/** An earlier build's database that changed while it was copied (a process of that build writing it): the harness's own finding, a code and its path, which the host words. */
+export class EarlierChanged extends Error {
+  readonly code = "seat_changed_in_copy";
+  readonly path: string;
+
+  constructor(path: string) {
+    super(`The earlier database ${path} changed while it was copied.`);
+    this.name = "EarlierChanged";
+    this.path = path;
+  }
+}
+
+/**
+ * A copy of an earlier build's database at `path`, written whole to `to` without ever opening the
+ * earlier file: the file, and its `-wal` and `-shm` where they stand (as a killed process leaves
+ * them), are copied byte for byte beside `to`, checked unchanged by their size and time from before
+ * the copy to after it, and only the copy is opened, its log folded into it and emptied, so what the
+ * log held is in it. The earlier files and their folder are left as they were, byte for byte and
+ * name for name, and need not be writable. Refused where they changed during the copy (a process of
+ * an earlier build writing them): carried at the next open. Answers the SHA-256 of what was copied,
+ * the file and its log, read from the copy (a clone on APFS shares the earlier file's blocks and not
+ * their cache, so the read brings in what the carry reads next); with `hashed` false, nothing is
+ * hashed (a copy looked into for its keys alone).
+ */
+export function copyEarlier(path: string, to: string): string;
+export function copyEarlier(path: string, to: string, hashed: false): void;
+export function copyEarlier(path: string, to: string, hashed = true): string | void {
+  const parts = ["", "-wal", "-shm"];
+  const state = (): string => JSON.stringify(parts.map((suffix) => {
+    const one = statSync(`${path}${suffix}`, { throwIfNoEntry: false });
+    return one === undefined ? null : [one.size, one.mtimeMs, one.ino];
+  }));
+  const before = state();
+  for (const suffix of parts) {
+    rmSync(`${to}${suffix}`, { force: true });
+    if (!existsSync(`${path}${suffix}`)) continue;
+    copyFileSync(`${path}${suffix}`, `${to}${suffix}`);
+    // The copy is the chat's to write, whatever the earlier file's mode (a copy keeps it: one read-only is common).
+    chmodSync(`${to}${suffix}`, 0o600);
+  }
+  // What was copied, its file and its log: the same bytes are the same database.
+  const hash = hashed ? new Bun.CryptoHasher("sha256") : undefined;
+  if (hash !== undefined) {
+    // Read a piece at a time: the file may be larger than the memory the process may take.
+    const piece = Buffer.allocUnsafe(1 << 20);
+    for (const suffix of ["", "-wal"]) {
+      if (!existsSync(`${to}${suffix}`)) continue;
+      const fd = openSync(`${to}${suffix}`, "r");
+      try {
+        for (let read = readSync(fd, piece); read > 0; read = readSync(fd, piece)) hash.update(piece.subarray(0, read));
+      } finally {
+        closeSync(fd);
+      }
+    }
+  }
+  if (state() !== before) {
+    for (const suffix of parts) rmSync(`${to}${suffix}`, { force: true });
+    throw new EarlierChanged(path);
+  }
+  // The copy's own: its log folded in, and the copy made a file of one piece (no log of its own), which a read alone can open as `copyInto`'s copies are.
+  const db = new Database(to, { readwrite: true, create: false });
+  try {
+    db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    db.exec("PRAGMA journal_mode = DELETE");
+  } finally {
+    db.close();
+  }
+  return hash?.digest("hex");
+}
+
 /**
  * A copy of the database at `path`, which nothing of this process holds, written whole to `to` as
  * `copyInto` writes one: the file is opened for the copy alone, held alone while it is read (one
@@ -290,8 +361,10 @@ export function copyShared(path: string, to: string): void {
 
 /**
  * Opens (and makes, with its folder) the database at `path`, as pi durable's storage takes one; one
- * made now has pages of `pageBytes`, where given. It is held alone for as long as it is open
+ * made now has pages of `pageBytes`, where given, and gives back the room of what is taken out of it
+ * (`auto_vacuum = INCREMENTAL`). It is held alone for as long as it is open
  * (`locking_mode = EXCLUSIVE`, taken at once): a second process's open is refused with `SeatHeld`.
+ * What it deletes is overwritten with zeros (`secure_delete`).
  * Opened `readOnly`, a database that is not there is not made; it is held alone the same, and one
  * another process holds is refused the same. Its opener makes it `queryOnly` once pi durable's
  * storage has opened it (which checks its schema in a transaction that changes nothing of a
@@ -303,12 +376,14 @@ export function openBunSqlite(path: string, options: SqliteOptions): BunSqliteDa
   if (!readOnly) mkdirSync(dirname(path), { recursive: true });
   const made = !existsSync(path);
   const db = new Database(path, { readwrite: true, create: !readOnly });
-  if (made && options.pageBytes !== undefined) db.exec(`PRAGMA page_size = ${Math.trunc(options.pageBytes)}`);
   // SQLite removes `-wal` and `-shm` itself at the last clean close, once it holds the file alone; a crash leaves them, for the next open to recover from.
   db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
-  // Held alone from the first statement that takes the lock until it closes; asked once, at once, so a second process is told now.
+  // Held alone from the first statement that takes the lock until it closes; asked once, at once, so a second process is told now, whichever statement meets its lock first.
   db.exec("PRAGMA busy_timeout = 0");
   try {
+    if (made && options.pageBytes !== undefined) db.exec(`PRAGMA page_size = ${Math.trunc(options.pageBytes)}`);
+    // Set before its first page, as its page size is: the room of what a forget takes out of it is given back as it goes (`PRAGMA incremental_vacuum`).
+    if (made && !readOnly && options.shared !== true) db.exec("PRAGMA auto_vacuum = INCREMENTAL");
     if (options.shared !== true) db.exec("PRAGMA locking_mode = EXCLUSIVE");
     if (!readOnly) db.exec("PRAGMA journal_mode = WAL");
     if (options.shared !== true) {
@@ -321,6 +396,8 @@ export function openBunSqlite(path: string, options: SqliteOptions): BunSqliteDa
   }
   db.exec(`PRAGMA busy_timeout = ${options.busyTimeoutMs ?? 2_147_483_647}`);
   db.exec(`PRAGMA synchronous = ${options.synchronous === "full" ? "FULL" : "NORMAL"}`);
+  // What is deleted is overwritten with zeros, not only unlinked, from the first delete on (a page let go as well as a row). Set here at every open, so no SQLite build's own default matters: a forget leaves no words of what it took in the file, nor what an earlier delete let go of.
+  db.exec("PRAGMA secure_delete = ON");
   db.exec(`PRAGMA wal_autocheckpoint = ${options.checkpointPages ?? 0}`);
   return new BunSqliteDatabase(db);
 }

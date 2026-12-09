@@ -28,7 +28,7 @@ test("a tool's output past pi durable's own limits (3,000 lines, about 120 KB) r
   expect(asked).toContain(JSON.stringify(output).slice(1, -1));
   expect(asked).not.toContain("<harness>");
   // What a request rebuilt from the database would read: the result as pi durable stored it.
-  const file = await s.env.durable!.file({ user: USER, chat: CHAT, session: "s1" });
+  const file = await s.env.durable!.file({ user: USER, chat: CHAT });
   await s.restart(true);
   const seat = await Seat.open({ file, restartLimit: 5, progressMs: 100, persistWithinMs: 1000, readOnly: true, report: () => undefined });
   try {

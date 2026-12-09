@@ -256,16 +256,34 @@ export interface WindowItem {
  * durable's) and the host opens databases to read alone, which never moves one on; it is read once a
  * writer has opened it. `seat_migration_refused`: pi durable refused to move it to its schema
  * (`cause`, pi durable's own refusal); nothing of it was changed, and its copy stands beside it.
- * `seat_unopened`: any other failure of its open (`cause`, the failure's own words). `path`: the
- * database, where it was found.
+ * `seat_unopened`: any other failure of its open (`cause`, the failure's own words).
+ * `seat_uncarried`: an earlier build's database of one of the chat's root sessions could not be
+ * carried into the chat's database (`cause`, the failure's own words from beneath, whole: the
+ * deepest cause's first, then on a line of their own the words of what wrapped it, where they
+ * differ: its copy could not be made, pi durable refused to move the copy on, a record in it could
+ * not be read, the chat's own database could not be written, as on a full disk); the chat plays on,
+ * and the carry is tried again once the earlier database has changed (its file or its `-wal`), and
+ * once at each start. `seat_changed_in_copy`: the same, where the earlier database changed
+ * while it was copied (a process of an earlier build writing it); no `cause`. `seat_carried_in_part`:
+ * an earlier build's database of one of the chat's root sessions was written again by that build
+ * after it was carried; the lines it gained were carried (`lines`, how many pieces, by session), and
+ * what else it gained was not (its stretches, its inbox, its standing work, its talks and its jobs,
+ * which cannot be joined to a chat's database that went its own way since); no `cause`.
+ * `seat_carry_pending`: an earlier build's database of one of the chat's root sessions is not
+ * carried into the chat's database yet, and the host opens databases to read alone, which carries
+ * nothing: what it held is read once a host that writes has opened the chat. `seat_held`: another
+ * process holds the database (for a host that opens databases to read alone, the host that writes),
+ * so what it holds cannot be read here now. `path`: the database, where it was found.
  */
 export interface SeatUnkept {
-  code: "seat_copy_failed" | "seat_behind" | "seat_migration_refused" | "seat_unopened";
+  code: "seat_copy_failed" | "seat_behind" | "seat_migration_refused" | "seat_unopened" | "seat_uncarried" | "seat_changed_in_copy" | "seat_carry_pending" | "seat_held" | "seat_carried_in_part";
   path?: string;
   to?: string;
   version?: number;
   current?: number;
   cause?: string;
+  /** For `seat_carried_in_part`: the pieces of lines carried, by session. */
+  lines?: Record<string, number>;
 }
 
 /** What RPH did. Each kind's fields are the facts of it; every record carries who did it (`TraceRecord`). */
@@ -565,10 +583,21 @@ export type TraceEvent =
   /**
    * A session's database could not be opened for this run, which runs with nothing of it kept there,
    * or, for a standing session's stretch, could not begin (`SeatUnkept`: the code and its data). Told
-   * once for each such run, on its trace; for a stretch, on the trace of the run that woke it.
+   * once for each such run, on its trace; for a stretch, on the trace of the run that woke it. An
+   * earlier build's database of one of the chat's root sessions that the open of the chat's database
+   * could not carry (`seat_uncarried`; `session`, that root) is told once for each such open, by the
+   * first turn, job or talk run after it.
    * `turn`: the turn the run is, where it is one; `key`: a standing session's key, where it is one.
    */
   | ({ kind: "session"; session: string; change: "unkept"; turn?: string; key?: string } & SeatUnkept)
+  /**
+   * The open of the chat's database carries an earlier build's databases of its root sessions into it
+   * (task 4.112), told at each root from the carry's start to its end (`CarryProgress`): on the chat's
+   * own record, a run of its own with no agent; and on the trace of each turn or job that waits on it
+   * (before its `run_started`, which waits for the chat's database), and of a talk's first run after
+   * it.
+   */
+  | ({ kind: "carry" } & CarryProgress)
   /** A job's state changed (§13.5). */
   | { kind: "job"; job: JobView }
   /** An agent's run ended. */
@@ -597,6 +626,18 @@ export type TraceEvent =
 
 /** Every kind of event. */
 export type TraceKind = TraceEvent["kind"];
+
+/**
+ * How far the carry of a chat's earlier databases is: `root`, the root session it carries now (at its
+ * end, the last it carried), `bytes`, the size of that root's earlier database, and `done` of the
+ * `of` roots it carries in all carried (or found uncarriable).
+ */
+export interface CarryProgress {
+  root: string;
+  of: number;
+  done: number;
+  bytes: number;
+}
 
 /** An event with who did it and where. */
 export interface TraceRecord {

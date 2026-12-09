@@ -2,7 +2,9 @@
 // `settled()` waits for a write that is only due as for one under way, and for a value kept while
 // it waits. A harness waits for it as it closes, so it writes nothing to its host's store
 // afterwards. The store here is in memory and holds every write behind a gate the test opens, so
-// nothing depends on how long a write takes. Everything is invented.
+// nothing depends on how long a write takes. Each value is written after the note of who wrote it
+// (`parts/written/<chat>`: the session and its turn, by the value's key), which a forget of that
+// session reads to take the values it wrote; settled() waits for both. Everything is invented.
 import { expect, test } from "bun:test";
 import type { JsonValue, Log, StorePort } from "../../src/contract/index";
 import { PartFields } from "../../src/files/index";
@@ -14,7 +16,7 @@ const log: Log = { debug: () => {}, info: () => {}, warn: () => {}, error: () =>
 /** A store of plain values whose writes wait for `held`: `asked` opens when the first reaches it, `order` takes each as it lands. */
 function heldStore(held: Gate, asked: Gate, order: string[]): StorePort & { values: Map<string, JsonValue> } {
   const values = new Map<string, JsonValue>();
-  const landed = (key: string): void => void order.push(`written ${key.split("/").slice(-2).join("/")}`);
+  const landed = (key: string): void => void order.push(key.startsWith("parts/written/") ? "noted" : `written ${key.split("/").slice(-2).join("/")}`);
   return {
     values,
     get: async (_scope, key) => values.get(key),
@@ -43,9 +45,15 @@ function heldStore(held: Gate, asked: Gate, order: string[]): StorePort & { valu
   };
 }
 
-/** What the store holds, by the part each value is of. */
+/** What the store holds of the parts' values, by the part each value is of. */
 function kept(store: { values: Map<string, JsonValue> }): Record<string, JsonValue> {
-  return Object.fromEntries([...store.values].map(([key, value]) => [key.split("/").slice(-2).join("/"), value]));
+  return Object.fromEntries([...store.values].filter(([key]) => !key.startsWith("parts/written/")).map(([key, value]) => [key.split("/").slice(-2).join("/"), value]));
+}
+
+/** Who the store notes wrote each part's values, by the part. */
+function noted(store: { values: Map<string, JsonValue> }): Record<string, JsonValue> {
+  const notes = [...store.values].filter(([key]) => key.startsWith("parts/written/")).flatMap(([, value]) => Object.entries(value as Record<string, JsonValue>));
+  return Object.fromEntries(notes.map(([key, value]) => [key.split("/").slice(-2).join("/"), value]));
 }
 
 test("settled() waits for a write that is only due: the values are in the store when it resolves", async () => {
@@ -61,6 +69,7 @@ test("settled() waits for a write that is only due: the values are in the store 
 
   await fields.settled();
   expect(kept(store)).toEqual({ "prompts/briefing": { place: "Fixture: the lamp room" } });
+  expect(noted(store)).toEqual({ "prompts/briefing": [scope.session, `${scope.session}@${scope.turn}`] });
 });
 
 test("settled() does not resolve while a write is held at the store", async () => {
@@ -78,7 +87,7 @@ test("settled() does not resolve while a write is held at the store", async () =
 
   held.open();
   await settled;
-  expect(order).toEqual(["written prompts/briefing", "settled"]);
+  expect(order).toEqual(["noted", "written prompts/briefing", "settled"]);
 });
 
 test("a value kept while settled() waits is waited for too, and a part of lines keeps each line's values", async () => {
@@ -98,7 +107,7 @@ test("a value kept while settled() waits is waited for too, and a part of lines 
 
   held.open();
   await settled;
-  expect(order).toEqual(["written prompts/briefing", "written prompts/notices", "settled"]);
+  expect(order).toEqual(["noted", "written prompts/briefing", "noted", "written prompts/notices", "settled"]);
   expect(kept(store)).toEqual({
     "prompts/briefing": { place: "Fixture: the lamp room" },
     "prompts/notices": { "fixture-line": { count: 2 }, "other-line": { name: "Fixture Wren" } },

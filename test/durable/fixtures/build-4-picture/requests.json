@@ -1,0 +1,36 @@
+{
+  "requests": [
+    [
+      [
+        "assistant",
+        "The lamp turns above you; the sea is loud tonight.",
+        []
+      ],
+      [
+        "user",
+        "I climb the stairs to the lamp room.",
+        []
+      ],
+      [
+        "assistant",
+        "Wren is already up there, polishing the brass.",
+        []
+      ],
+      [
+        "user",
+        "I show Wren the map of the cove.",
+        [
+          {
+            "data": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAIAAAA7ljmRAAAAJklEQVR4nAXBsQ0AAAjDsCwVUgc2/s3p2ICDi4cQJ268CHXq1qsPeo0Guz8EBhsAAAAASUVORK5CYII=",
+            "mimeType": "image/png"
+          }
+        ]
+      ],
+      [
+        "user",
+        "Your work on this turn was cut off, and it now goes on from where it stood. Everything above is your own work as you left it. What it shows as done is done, and none of it is done a second time. It was cut off when the player stopped it. This turn still owes the player its reply.",
+        []
+      ]
+    ]
+  ]
+}

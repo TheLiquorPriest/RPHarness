@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { deflateSync } from "node:zlib";
 import type { ApprovalsPort, ChatRole, Environment, FilesPort, Harness, HostTool, JsonSchema, JsonValue, Log, NamesPort, PromptMessage, ReplyError, RunScope, Scope, StoresPort, Switchable, SwitchesPort, ToolResult, ToolsPort, TraceRecord, TurnEvents, TurnOutcome, TurnRequest, Usage, WebSearchPort } from "../../src/contract";
+import { Seat } from "../../src/durable/seat";
 import { loadGuidance } from "../../src/files";
 import { createFolderHost, type FolderHost, type ToolHandler } from "../../src/hosts/folder";
 import { SHIPPED_GUIDANCE } from "../../src/helpers";
@@ -215,6 +216,26 @@ export function request(turn: string, extra: Partial<TurnRequest> = {}): TurnReq
   return { scope: { user: USER, chat: CHAT, session: "s1", turn }, kind: "new", lead: "author", prompt: PROMPT, briefing: [], carry: "nothing", since: [], ...extra };
 }
 
+/** What Pi Durable's forget answered (a plan's too), on every seat opened from now until the test ends; with `standIn`, what stands in for each answer, which the harness is given and which is recorded. */
+export function piForgetAnswers(standIn?: (answer: Awaited<ReturnType<Seat["harness"]["forget"]>>) => Awaited<ReturnType<Seat["harness"]["forget"]>>): Awaited<ReturnType<Seat["harness"]["forget"]>>[] {
+  const answers: Awaited<ReturnType<Seat["harness"]["forget"]>>[] = [];
+  const open = Seat.open;
+  Seat.open = async (options) => {
+    const seat = await open.call(Seat, options);
+    const forget = seat.harness.forget.bind(seat.harness);
+    seat.harness.forget = (async (...args: Parameters<typeof forget>) => {
+      const answer = standIn !== undefined ? standIn(await forget(...args)) : await forget(...args);
+      answers.push(answer);
+      return answer;
+    }) as typeof forget;
+    return seat;
+  };
+  onTestFinished(() => {
+    Seat.open = open;
+  });
+  return answers;
+}
+
 const DRAFTED = join(import.meta.dir, "fixtures", "drafted");
 
 /** A tool's answer in plain text. */
@@ -302,6 +323,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
       // The folder host keeps no jobs of its own: the stage records what it is told of them.
       job: (scope, job) => tell("job", scope, job, () => inner.job?.(scope, job) ?? Promise.resolve()),
       picture: (scope, picture) => tell("picture", scope, picture, () => inner.picture?.(scope, picture) ?? Promise.resolve()),
+      forgotten: (scope, taken) => inner.forgotten?.(scope, taken) ?? Promise.resolve(),
     };
   };
   const events = recorded(options.events !== undefined ? options.events(host.events) : host.events);

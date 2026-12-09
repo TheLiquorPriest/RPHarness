@@ -1,0 +1,92 @@
+{
+  "s0": {
+    "view": {
+      "id": "s0",
+      "user": "reader",
+      "chat": "lighthouse",
+      "kind": "scene",
+      "state": "open",
+      "opened": 0,
+      "turns": 1
+    },
+    "left": []
+  },
+  "st-gm": {
+    "view": {
+      "id": "st-gm",
+      "user": "reader",
+      "chat": "lighthouse",
+      "kind": "standing",
+      "parent": {
+        "owner": true
+      },
+      "agent": "gm",
+      "key": "gm",
+      "state": "open",
+      "opened": 0,
+      "turns": 0
+    },
+    "left": []
+  },
+  "s1": {
+    "view": {
+      "id": "s1",
+      "user": "reader",
+      "chat": "lighthouse",
+      "kind": "scene",
+      "state": "open",
+      "opened": 0,
+      "turns": 2
+    },
+    "left": [
+      "t2b"
+    ]
+  },
+  "talk-1": {
+    "view": {
+      "id": "talk-1",
+      "user": "reader",
+      "chat": "lighthouse",
+      "kind": "talk",
+      "parent": {
+        "owner": true
+      },
+      "agent": "keeper",
+      "state": "open",
+      "opened": 0,
+      "turns": 2
+    },
+    "left": []
+  },
+  "s2": {
+    "view": {
+      "id": "s2",
+      "user": "reader",
+      "chat": "lighthouse",
+      "kind": "scene",
+      "state": "open",
+      "opened": 0,
+      "turns": 2
+    },
+    "left": []
+  },
+  "id-53": {
+    "view": {
+      "id": "id-53",
+      "user": "reader",
+      "chat": "lighthouse",
+      "kind": "job",
+      "parent": {
+        "owner": true
+      },
+      "agent": "keeper",
+      "state": "closed",
+      "opened": 0,
+      "closedBy": "id-54",
+      "closedAt": 0,
+      "closedHow": "job",
+      "turns": 1
+    },
+    "left": []
+  }
+}

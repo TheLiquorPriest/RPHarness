@@ -92,5 +92,15 @@ export function folderJobs(site: Site): JobRecords {
         return files.length;
       });
     },
+
+    delete(scope, id) {
+      return disk.inOrder(async (place) => {
+        const folder = await folderOf(scope);
+        const wanted = `~${checked(id)}`;
+        const files = (await stems(disk, folder)).filter((s) => s.endsWith(wanted)).map((stem) => join(folder, `${stem}${SUFFIX}`));
+        const turns = await place.turns(files);
+        for (const [i, file] of files.entries()) await turns[i]!.run(() => disk.remove(file, true));
+      });
+    },
   };
 }

@@ -70,12 +70,12 @@ const USAGE = { calls: 1, input: 10, cacheRead: 0, cacheWrite: 0, output: 5 };
 
 test("a standing session's stretch stopped before any of its answer came: the next stretch starts from its words alone", async () => {
   const dir = await mkdtemp(join(tmpdir(), "rph-empty-"));
-  const port: DurablePort = { file: async (owner) => join(dir, owner.user, owner.chat ?? "_", owner.session, "rph.sqlite") };
+  const port: DurablePort = { file: async (owner) => join(dir, owner.user, "chat" in owner ? owner.chat : `_${owner.session}`, "rph.sqlite"), earlierSessions: async () => [], earlier: async (owner) => join(dir, owner.user, owner.chat ?? "_", "sessions", owner.session, "rph.sqlite") };
   const seats = new Seats(port, LOG, SETTINGS);
   try {
     const records = new StandingRecords(seats, port, () => SETTINGS, LOG, machineClock);
     const scope: Scope = { user: "u-1", chat: "c-1", session: "scene-1" };
-    const record = await records.open(scope, KEY, async () => []);
+    const record = await records.open(scope, KEY);
     const on = async (asked: readonly string[]) => asked.map((turn) => (["t1", "t2"].includes(turn) ? ["t1", "t2"].indexOf(turn) : null));
     const given = await record.give({ to: KEY, from: { owner: true }, text: "Light the lamp.", attached: [], turn: "t1", wake: true, urgent: false });
     const first = await record.begin({ turn: "t1", cause: { run: "run-t1", turn: "t1" }, line: on, took: [given.id] });

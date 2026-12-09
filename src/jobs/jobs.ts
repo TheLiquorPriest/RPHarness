@@ -71,13 +71,15 @@ interface Live {
   settle(view: JobView): void;
   /** RPH stopped and left its run for its next start to take up (`close`): its run's end is none of the job's, and nothing of it is kept or told. */
   left?: boolean;
+  /** RPH's stop leaving its run for its next start (`close`): true once it is left so, false where it could not be and is stopped instead. */
+  leaving?: Promise<boolean>;
 }
 
 /** What came of making a job: the job, as it stands once it had its chance at a place; the user's limit it would pass; why none may be made; or the answer that says why none could be made. */
 type Begun = { view: JobView } | { hit: LimitHit } | { refusal: JobRefusal } | JobHooked | LoopToolResult;
 
 /** What making a job is asked (`#begin`): a job's ask, the job it starts again and what becomes of it at a restart; and its id where it was made at the start's entry (the owner's own start). */
-type BeginAsk = Omit<JobAsk, "id" | "spend" | "over"> & { id?: string; repeats?: string; afterRestart?: "interrupted" };
+type BeginAsk = Omit<JobAsk, "id" | "spend" | "over"> & { id?: string; repeats?: string; afterRestart?: "interrupted"; startedIn?: string };
 
 /** A user and a chat (none: his jobs of no chat) as one key. */
 function chatKey(user: string, chat: string | undefined): string {
@@ -156,7 +158,7 @@ export class Jobs implements JobsApi, JobsWork {
    * agent, brief, attachments and limits where the call gives none of its own: through this same
    * path, so an agent's limits hold, and never the owner's start again, which only his presses call.
    */
-  async startFor(call: JobCall, ctx: ToolCtx, run: RunJobs): Promise<LoopToolResult> {
+  async startFor(call: JobCall, ctx: ToolCtx, run: RunJobs, startedIn?: string): Promise<LoopToolResult> {
     const { scope } = ctx;
     // Its place among the run's jobs is taken before anything is awaited, so the calls of one step
     // cannot pass the limit together; a call that starts nothing gives it back.
@@ -190,6 +192,8 @@ export class Jobs implements JobsApi, JobsWork {
         scope: scope.chat === undefined ? { user: scope.user, session: this.#core.ids() } : { user: scope.user, chat: scope.chat, session: this.#core.ids(), ...(scope.turn !== undefined ? { turn: scope.turn } : {}) },
         call: asked,
         by: ctx.agent,
+        // The session its starter belongs to (a helper's is its starter's, a standing session's agent's its own): a forget of that session takes the job.
+        startedIn: startedIn ?? scope.session,
         parent: { agent: ctx.agent.id, run: ctx.run, call: ctx.callId },
         ...(limits !== undefined ? { limits } : {}),
         ...(call.repeats !== undefined ? { repeats: call.repeats } : {}),
@@ -358,7 +362,7 @@ export class Jobs implements JobsApi, JobsWork {
       ...(start.leave !== undefined && start.leave.length > 0 ? { leave: [...start.leave] } : {}),
       ...(start.plays !== undefined ? { plays: start.plays } : {}),
     };
-    const begun = await this.#ownStart(scope.user, "chat" in scope ? scope.chat : undefined, { call, ...(start.limits !== undefined ? { limits: start.limits } : {}), ...(start.afterRestart !== undefined ? { afterRestart: start.afterRestart } : {}) });
+    const begun = await this.#ownStart(scope.user, "chat" in scope ? scope.chat : undefined, { call, ...(start.limits !== undefined ? { limits: start.limits } : {}), ...(start.afterRestart !== undefined ? { afterRestart: start.afterRestart } : {}), ...("session" in scope && typeof scope.session === "string" ? { startedIn: scope.session } : {}) });
     return this.#started(begun, start.agent);
   }
 
@@ -426,7 +430,7 @@ export class Jobs implements JobsApi, JobsWork {
     if (!AGAIN.includes(old.state)) return { refused: "state", id, state: old.state, applies: [...AGAIN] };
     // A tag check is started again as a check of the same connection, all its turns played afresh.
     if (old.check !== undefined) return this.tagCheck(user, old.check.connection);
-    const begun = await this.#ownStart(user, old.scope.chat, { call: startOf(old), ...(old.limits !== undefined ? { limits: old.limits } : {}), repeats: id, ...(old.afterRestart !== undefined ? { afterRestart: old.afterRestart } : {}) });
+    const begun = await this.#ownStart(user, old.scope.chat, { call: startOf(old), ...(old.limits !== undefined ? { limits: old.limits } : {}), repeats: id, ...(old.afterRestart !== undefined ? { afterRestart: old.afterRestart } : {}), ...(old.startedIn !== undefined ? { startedIn: old.startedIn } : {}) });
     return this.#started(begun, old.agent);
   }
 
@@ -634,7 +638,8 @@ export class Jobs implements JobsApi, JobsWork {
     }
     if (goesOn) {
       live.left = true;
-      if (await live.prepared.leave()) return live.done;
+      live.leaving = live.prepared.leave();
+      if (await live.leaving) return live.done;
       live.left = false;
     }
     return this.#stop(live, "interrupted", { by: "engine", reason: "stopping" });
@@ -723,6 +728,7 @@ export class Jobs implements JobsApi, JobsWork {
       state: "queued",
       scope,
       startedBy: by ?? "user",
+      ...(ask.startedIn !== undefined ? { startedIn: ask.startedIn } : {}),
       started: core.env.clock.now(),
       usage: emptyUsage(),
       // Its start is kept with it: a job that waits can wait again after a restart, and be started again with the same task, for the same purpose, playing the same character.
@@ -802,14 +808,24 @@ export class Jobs implements JobsApi, JobsWork {
   #run(live: Live): void {
     // One that asked before a restart still asks: its agents wait at their next call for his answer.
     live.view = { ...live.view, state: live.view.state === "asking" ? "asking" : "running" };
-    this.#changed(live);
+    // Its run begins once this record is kept, so a process killed at any point of the run leaves the job found running.
+    const recorded = this.#changed(live);
     const signal = live.controller.signal;
     // What the run tells as it goes is kept as it comes, so a record found after a crash shows what the job said, wrote and spent.
     const kept = (change: Partial<JobView>): void => {
       live.view = { ...live.view, ...change };
       this.#keep(live.view);
     };
-    void live.prepared
+    void recorded.then(async () => {
+      // RPH's stop left it for its next start before its run began: nothing of it runs in this process. A stop while the record was kept is met by the run at once (its signal).
+      if (live.leaving !== undefined && (await live.leaving.catch(() => false))) return this.#leftAt(live);
+      return this.#runs(live, signal, kept);
+    });
+  }
+
+  /** A job's run, from its record kept as running to its end. */
+  #runs(live: Live, signal: AbortSignal, kept: (change: Partial<JobView>) => void): Promise<void> {
+    return live.prepared
       .run(signal, {
         text: (text) => kept({ report: text }),
         spent: (usage, counted) => {
@@ -881,12 +897,13 @@ export class Jobs implements JobsApi, JobsWork {
     this.#next();
   }
 
-  /** A job's state changed: it is kept, traced in its run, and told to the host. */
-  #changed(live: Live): void {
+  /** A job's state changed: it is kept, traced in its run, and told to the host. Resolves once it is kept, or once it could not be (logged). */
+  #changed(live: Live): Promise<unknown> {
     const view = { ...live.view };
-    this.#keep(view);
+    const kept = this.#keep(view);
     live.prepared.trace.event(live.prepared.agent, undefined, { kind: "job", job: view });
     this.#tell(view);
+    return kept;
   }
 
   /** Keeps the job's view under its user, after its writes before; resolves once kept, or once it could not be (logged). */

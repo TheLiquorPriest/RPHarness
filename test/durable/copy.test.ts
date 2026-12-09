@@ -1,18 +1,21 @@
-// A host's copy of a root session's store, for its backup (`SessionsApi.copyStore`, patch
-// 1.2.1.2.01). While a turn's tool call runs, the copy is made through the seat that holds the store
-// and holds every commit made up to then: a plain database, no `-wal` beside it, sound, that a
-// harness over it reads the session's turns from. A store no seat holds is copied from its file. A
-// session with no store answers that there is none, and none is made for it. Every text is invented.
+// A host's copy of a chat's store, for its backup (`SessionsApi.copyStore`, patch 1.2.1.2.01; task
+// 4.112). While a turn's tool call runs, the copy is made through the seat that holds the store and
+// holds every commit made up to then: a plain database, no `-wal` beside it, sound, that a harness
+// over it reads the session's turns from. A store no seat holds is copied from its file. A chat with
+// no store answers that there is none, and none is made for it. An earlier build's store of a root
+// session is copied by its earlier place, and stays byte for byte as it was. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { copyFile, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { CHAT, gate, request, said, type Stage, stage, USER } from "../harness/support";
 
 const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [tide_table]\n---\nFixture keeper.\n";
-const OWNER = { user: USER, chat: CHAT, session: "s1" };
+const OWNER = { user: USER, chat: CHAT };
+const SESSION = { ...OWNER, session: "s1" };
+const FIXTURE = join(import.meta.dir, "fixtures", "pi-schema-2", "rph.sqlite");
 
 let open: Stage[] = [];
 let dir: string | undefined;
@@ -39,14 +42,14 @@ function sound(file: string): { check: unknown; mode: unknown } {
   }
 }
 
-/** The session's turns as a harness over `copy` (put where a store of that session is kept) reads them. */
+/** The session's turns as a harness over `copy` (put where the chat's store is kept) reads them. */
 async function turnsOver(copy: string): Promise<number | undefined> {
   const other = await stage({ durable: true, answers: [] });
   open.push(other);
   const file = await other.env.durable!.file(OWNER);
   await mkdir(dirname(file), { recursive: true });
   await copyFile(copy, file);
-  return (await other.harness.sessions.get(OWNER))?.turns;
+  return (await other.harness.sessions.get(SESSION))?.turns;
 }
 
 test("a copy taken while a turn's tool call runs holds everything committed before it, opens as a sound plain store, and leaves the turn to finish", async () => {
@@ -108,14 +111,31 @@ test("a store no seat holds is copied from its file, which nothing then holds", 
   expect((await s.turn(request("t2", { lead: "keeper", parent: "t1" }))).outcome.status).toBe("released");
 });
 
-test("a session with no store answers that there is none, and none is made", async () => {
+test("a chat with no store answers that there is none, and none is made; so does a root session with no earlier store", async () => {
   const s = await stage({ durable: true, answers: [] });
   open.push(s);
-  const never = { user: USER, chat: CHAT, session: "never-played" };
   const copy = join(await backups(), "never.sqlite");
+  expect(await s.harness.sessions.copyStore(OWNER, copy)).toEqual({ copied: false, reason: "none" });
+  expect(existsSync(copy)).toBe(false);
+  expect(existsSync(await s.env.durable!.file(OWNER))).toBe(false);
+  const never = { ...OWNER, session: "never-played", earlier: true } as const;
   expect(await s.harness.sessions.copyStore(never, copy)).toEqual({ copied: false, reason: "none" });
   expect(existsSync(copy)).toBe(false);
-  expect(existsSync(dirname(await s.env.durable!.file(never)))).toBe(false);
+  expect(existsSync(dirname(await s.env.durable!.earlier(never)))).toBe(false);
+});
+
+test("an earlier build's store of a root session is copied by its earlier place, whole, and stays byte for byte as it was", async () => {
+  const s = await stage({ durable: true, answers: [] });
+  open.push(s);
+  const earlier = await s.env.durable!.earlier(SESSION);
+  await mkdir(dirname(earlier), { recursive: true });
+  await copyFile(FIXTURE, earlier);
+  const before = await readFile(earlier);
+  const copy = join(await backups(), "s1-earlier.sqlite");
+  expect(await s.harness.sessions.copyStore({ ...SESSION, earlier: true }, copy)).toEqual({ copied: true, bytes: Bun.file(copy).size });
+  expect(sound(copy)).toEqual({ check: "ok", mode: "delete" });
+  expect(Buffer.compare(await readFile(earlier), before)).toBe(0);
+  expect(existsSync(await s.env.durable!.file(OWNER))).toBe(false);
 });
 
 test("a host with no place for stores has none to copy", async () => {

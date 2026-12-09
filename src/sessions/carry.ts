@@ -71,7 +71,14 @@ function newestSummary(log: SessionLog, path: readonly SessionEntry[]): Compacte
   return undefined;
 }
 
-/** The turns a summary leaves as they were: those on the path from the first it kept (or the attempt shown again in its place). With no summary, every one. */
+/**
+ * The turns a summary leaves as they were: those on the path from the first it kept (or the attempt
+ * shown again in its place), and those before it that no summary standing on the path stood for,
+ * as when an earlier build's lines, carried after the summary was written, were joined before it:
+ * a summary that never saw a turn does not take its place. A summary written before the turns it
+ * stood for were kept with it (no `turns`) stands for every turn before the first it kept. With no
+ * summary, every one.
+ */
 function unsummarized(log: SessionLog, turns: readonly PathTurn[], path: readonly SessionEntry[], compacted: CompactedEntry | undefined): PathTurn[] {
   if (compacted === undefined) return [...turns];
   const kept = log.inPlaceOf(compacted.kept);
@@ -79,7 +86,18 @@ function unsummarized(log: SessionLog, turns: readonly PathTurn[], path: readonl
   // The turn it kept first is not on this path: the turn the summary was written for, before its own entry.
   if (start < 0) return [];
   const after = new Set(path.slice(start).map((entry) => entry.id));
-  return turns.filter((turn) => after.has(turn.entry.id));
+  // What the summaries on the path up to this one stood for: the turns each names, and every entry before the first kept by one that names none.
+  const stood = new Set<string>();
+  let wholeTo = -1;
+  const upTo = path.indexOf(compacted);
+  for (const entry of upTo < 0 ? path : path.slice(0, upTo + 1)) {
+    if (entry.type !== "compacted" || !summaryStands(log, entry)) continue;
+    if (entry.turns === undefined) wholeTo = Math.max(wholeTo, path.findIndex((step) => step.id === log.inPlaceOf(entry.kept)));
+    else for (const name of entry.turns) stood.add(name);
+  }
+  if (upTo < 0 && compacted.turns === undefined) wholeTo = Math.max(wholeTo, start);
+  else if (upTo < 0) for (const name of compacted.turns!) stood.add(name);
+  return turns.filter((turn) => after.has(turn.entry.id) || (!stood.has(turn.entry.turn) && path.indexOf(turn.entry) >= wholeTo));
 }
 
 /** How much of a call's answer a session carries: the most characters, and nothing for the whole. */
@@ -172,8 +190,31 @@ export async function carriedFields(input: CarriedInput): Promise<Fields | undef
   const opened = tree.opensWith?.summary ?? path.findLast((entry) => entry.type === "opened")?.summary;
   if (carry === "nothing") return fieldsOf(carry, opened, undefined, []);
   const compacted = input.compacted ?? newestSummary(tree, path);
-  const turns = unsummarized(tree, turnsOn(tree, path), path, compacted);
-  return fieldsOf(carry, opened, compacted?.summary, carry === "continuing" ? continuing(turns, input.results) : await records(input, turns));
+  const all = turnsOn(tree, path);
+  const turns = unsummarized(tree, all, path, compacted);
+  const laid = carry === "continuing" ? continuing(turns, input.results) : await records(input, turns);
+  const among = summedAmong(all, turns, compacted);
+  if (among === undefined) return fieldsOf(carry, opened, compacted?.summary, laid);
+  // A summary made of later turns while earlier ones could not be read stands where the turns it sums up stood, the earlier turns before it.
+  const at = laid.findIndex((entry) => typeof entry["n"] === "number" && entry["n"] > among.last);
+  return fieldsOf(carry, opened, undefined, at < 0 ? [...laid, among.entry] : [...laid.slice(0, at), among.entry, ...laid.slice(at)]);
+}
+
+/**
+ * The entry a summary takes among the turns (`{summed, from, to?}`), where carried turns come before
+ * the turns it sums up that it does not: undefined where every carried turn follows it, or it names
+ * no turn of its own.
+ */
+function summedAmong(all: readonly PathTurn[], turns: readonly PathTurn[], compacted: CompactedEntry | undefined): { entry: JsonObject; last: number } | undefined {
+  if (compacted?.turns === undefined || !said(compacted.summary)) return undefined;
+  // It stands for every turn it does not leave to be read: its own, and those of each summary before it on the path, which it took in.
+  const shown = new Set(turns.map((turn) => turn.entry.id));
+  const summed = all.filter((turn) => !shown.has(turn.entry.id));
+  if (summed.length === 0) return undefined;
+  const from = summed[0]!.n;
+  const to = summed.at(-1)!.n;
+  if (!turns.some((turn) => turn.n < from)) return undefined;
+  return { entry: { summed: compacted.summary, from, ...(to !== from ? { to } : {}) }, last: to };
 }
 
 /** What the records a block of the records mode carries weigh, by the model layer's estimate: each record's text, and not the summary they follow. */

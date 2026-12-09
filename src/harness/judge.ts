@@ -11,11 +11,25 @@
 // the agent as every rule's text does (the runner's work; a run does not end while one is
 // unanswered); the rules keep to their `repeat:`. The run waits for judgments still running before
 // it keeps what the rules remembered.
+//
+// Where the user has named a classifier for rules' questions (`rules.classifier.*`, 4.94) and the rule
+// names no `judge:` of its own, the question is put first to the classifier, through the model layer's
+// call on pi-ai's `Models.classify` (`ModelSource.classify`), written from `.prompts/classifier.md`, and
+// fires where how likely yes is reaches the rule's own `bar:`, else `rules.classifier.bar`. Its call is
+// told as a judge's is, an agent of its own under the run (`judges`, operation `judge`) with its call's
+// records, so the run's usage and the day's count it as every call; what it spent is kept in Pi's
+// ledger of the asking agent's conversation, where its seat keeps one, as a picture a tool of its drew
+// is, and no conversation is made for it. Where the classifier cannot answer (its part missing, its
+// connection or model none, its call failed or answered nothing), the question is put to the judging
+// model as with none named, and it is said: once for each question in the trace
+// (`rule_unclassified`), once a run for each cause in the log.
 import { joined } from "../agents/attachments";
-import type { AgentRef, Environment, ModelsApi, RuleView } from "../contract";
-import type { Guidance, Question, RuleRun, TemplatePart } from "../files/api";
+import type { AgentRef, ClassifyFailure, Environment, ModelsApi, RuleView, TraceEvent, Usage } from "../contract";
+import type { Guidance, PromptPart, Question, RuleRun, TemplatePart } from "../files/api";
 import { AgentRunner, type Budget, type Finished, type Judged, type Judgment, type KeepRequest, type QuestionRules, type RunTrace, type Work } from "../loop";
+import { emptyUsage } from "../loop/budget";
 import type { LoopMaker } from "../loop/types";
+import { classifierPartOf } from "../model/classify";
 import type { AgentModel, ModelSource } from "../model/source";
 import { connectionNamed } from "../model/runs-on";
 import { type Connection, judgeConnection, template } from "./means";
@@ -24,6 +38,8 @@ import { callTerms, type Settings } from "./settings";
 
 /** The prompt part the judging model is sent (`.prompts/judge.md`). */
 const JUDGE_PART = "judge";
+/** The prompt part a classifier is put a question by (`.prompts/classifier.md`). */
+const CLASSIFIER_PART = "classifier";
 
 export interface JudgeDeps {
   env: Pick<Environment, "log" | "clock">;
@@ -47,6 +63,10 @@ export interface JudgeDeps {
   keep?(agent: AgentRef): KeepRequest | undefined;
   /** The loop a judge's call runs on: a conversation of its own on the run's seat (`TeamLoops.own`). */
   loop(agent: AgentRef): Promise<LoopMaker>;
+  /** The runner of an agent the run has run, at work or done: a classifier's spend on a question about what it wrote is kept with its conversation's, and observed under its span. Absent, or none: kept in the run's records alone. */
+  runner?(agent: AgentRef): AgentRunner | undefined;
+  /** The run's stop: a classifier's call ends with it. */
+  signal?(): AbortSignal;
 }
 
 /** Whether an answer gives the word that fires the rule: as its first word, whatever the case of its letters. */
@@ -70,11 +90,27 @@ export async function questionsCannot(guidance: Guidance, connections: ModelsApi
   return connectionNamed(await connections.list(user), judge) === undefined ? "connection" : undefined;
 }
 
+/**
+ * What keeps the classifier named for rules' questions from a scope's questions, for the Rules page: its part missing
+ * or switched off, its connection none of his, its connection's provider classifying nothing, or its model none of
+ * that provider's classifiers. None where none is named, or it can be asked. Its questions then go to the judging model.
+ */
+export async function classifierCannotView(guidance: Guidance, models: ModelSource, user: string, named: Settings["classifier"]): Promise<RuleView["classifier"]> {
+  if (named.connection === undefined || named.model === undefined || models.classify === undefined) return undefined;
+  if (classifierPartOf(await guidance.part(CLASSIFIER_PART)) === undefined) return "part";
+  const failure = await models.classifierCannot?.(user, { connection: named.connection, model: named.model, ...(named.api !== undefined ? { api: named.api } : {}) });
+  if (failure?.code === "connection_gone") return "connection";
+  return failure?.code === "classifies_none" || failure?.code === "unknown_model" ? failure.code : undefined;
+}
+
 export class Judges implements QuestionRules {
   readonly #d: JudgeDeps;
   /** Judgments still running. */
   readonly #pending = new Set<Promise<unknown>>();
   #part: Promise<TemplatePart | undefined> | undefined;
+  #classifier: Promise<PromptPart | undefined> | undefined;
+  /** The causes the log has said a question went to the judging model for, this run: each once. */
+  readonly #logged = new Set<string>();
 
   constructor(deps: JudgeDeps) {
     this.#d = deps;
@@ -97,7 +133,7 @@ export class Judges implements QuestionRules {
   /** Puts one question; the run waits for it before it keeps what the rules remembered. */
   #put(question: Question): Promise<Judged | undefined> {
     const d = this.#d;
-    const answer = this.#judge(question).then((yes) => d.rules.answered(question, yes));
+    const answer = this.#answer(question).then((yes) => d.rules.answered(question, yes));
     const pending = answer.catch(() => undefined);
     this.#pending.add(pending);
     void pending.finally(() => this.#pending.delete(pending));
@@ -111,6 +147,96 @@ export class Judges implements QuestionRules {
   /** Waits for every judgment still running. */
   async settled(): Promise<void> {
     while (this.#pending.size > 0) await Promise.allSettled([...this.#pending]);
+  }
+
+  /** The question answered: by the classifier where one is named and the rule names no judge of its own and it can answer; else by the judging model. */
+  async #answer(question: Question): Promise<boolean> {
+    return (await this.#classify(question)) ?? this.#judge(question);
+  }
+
+  /**
+   * The question put to the classifier named for rules' questions: whether how likely yes is reaches its bar. Undefined
+   * where it goes to the judging model: none is named, the rule names its own judge, a limit of the run is reached (the
+   * judging model's run shows it as it always has), or the classifier could not answer, which is said.
+   */
+  async #classify(question: Question): Promise<boolean | undefined> {
+    const d = this.#d;
+    const named = d.settings.classifier;
+    const classify = d.models.classify;
+    if (question.judge !== undefined || named.connection === undefined || named.model === undefined || classify === undefined) return undefined;
+    // A judge of a job's agent is that job's, as the judging model's is.
+    const agent: AgentRef = { id: d.ids(), definition: question.agent.definition, parent: question.agent.id, ...(question.agent.job !== undefined ? { job: question.agent.job } : {}) };
+    if (d.budget.reached(agent).length > 0) return undefined;
+    const part = classifierPartOf(await (this.#classifier ??= d.guidance.part(CLASSIFIER_PART)));
+    if (part === undefined) {
+      this.#unclassified(question, { code: "part" }, named.connection);
+      return undefined;
+    }
+    const asker = d.runner?.(question.agent);
+    const session = d.ids();
+    const tell = (event: TraceEvent): void => d.trace.event(agent, undefined, event);
+    tell({ kind: "agent_started", definition: question.agent.definition, connection: named.connection, model: named.model, session, given: [], judges: { rule: question.rule, agent: question.agent.id }, operation: "judge" });
+    tell({ kind: "call_started", call: 1, connection: named.connection, model: named.model, messages: 0, tools: 0 });
+    const begun = d.budget.begin();
+    const from = d.env.clock.now();
+    const telemetry = asker?.callTelemetry();
+    const result = await classify(
+      {
+        connection: named.connection,
+        model: named.model,
+        ...(named.api !== undefined ? { api: named.api } : {}),
+        name: part.name,
+        instructions: part.instructions({ question: question.question, text: question.text, about: { [question.watched]: true }, rule: question.rule }),
+        meansYes: part.meansYes,
+        meansNo: part.meansNo,
+        state: { [part.keys[question.watched]]: question.text },
+      },
+      {
+        scope: d.trace.scope,
+        sessionId: session,
+        ...(telemetry !== undefined ? { telemetry } : {}),
+        told: (event) => {
+          if (event.kind === "wait") return tell({ kind: "connection_wait", connection: event.connection, for: event.for, ...(event.ms !== undefined ? { ms: event.ms } : {}) });
+          if (event.failure === "redirected" || !event.retried) return;
+          const { kind: _kind, connection: _connection, model: _model, failure, said, usage: _usage, ...facts } = event;
+          tell({ kind: "call_failed", call: 1, failure: failure as Extract<TraceEvent, { kind: "call_failed" }>["failure"], words: said ?? "", at: "before", ...facts });
+        },
+        spent: (usage, model) => asker?.spentAside(usage, { of: "classify", model }),
+      },
+      d.signal?.(),
+    );
+    const usage: Usage = result.usage ?? emptyUsage();
+    d.budget.end(usage, begun);
+    d.budget.callEnded(begun);
+    const model = result.status === "answered" ? result.model : named.model;
+    const ended = (error?: string): void => tell({ kind: "call_ended", call: 1, model, text: "", toolCalls: [], stop: error === undefined ? "stop" : "error", usage, ms: d.env.clock.now() - from, ...(error !== undefined ? { error } : {}) });
+    if (result.status === "answered") {
+      const bar = question.bar ?? named.bar;
+      const fired = result.probability >= bar;
+      ended();
+      tell({ kind: "rule_classified", rule: question.rule, path: question.path, probability: result.probability, bar, fired });
+      tell({ kind: "agent_ended", status: "done", usage });
+      return fired;
+    }
+    ended(result.failure.code);
+    // A stop ends the question with the run: nothing more of it is asked.
+    if (result.failure.code === "stopped") {
+      tell({ kind: "agent_ended", status: "stopped", usage });
+      return false;
+    }
+    tell({ kind: "agent_ended", status: "failed", usage });
+    this.#unclassified(question, result.failure, named.connection);
+    return undefined;
+  }
+
+  /** The classifier could not answer a question, which goes to the judging model: the trace says so as the asking agent's, each time; the log once in the run for each cause and connection. */
+  #unclassified(question: Question, failure: ClassifyFailure, connection: string): void {
+    const d = this.#d;
+    d.trace.event(question.agent, undefined, { kind: "rule_unclassified", rule: question.rule, path: question.path, failure });
+    const cause = JSON.stringify([failure.code, connection]);
+    if (this.#logged.has(cause)) return;
+    this.#logged.add(cause);
+    d.env.log.warn("A rule's question was put to the judging model: the classifier named for rules' questions could not answer it.", { rule: question.rule, path: question.path, code: failure.code, connection });
   }
 
   /** One call to the judging model about the question: whether its answer gives the part's `yes:`. */

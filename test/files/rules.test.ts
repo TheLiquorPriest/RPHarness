@@ -253,6 +253,23 @@ describe("a question", () => {
     ]);
   });
 
+  test("`bar:` is how likely yes must be where a classifier answers it: read from a question's header, refused past 0 to 1, and reported on a rule that asks nothing", async () => {
+    const asks = (bar: string) => `---\ndescription: Fixture - a bar.\nagents: [author]\nscope: [text]\nquestion: Does it promise a reward?\nbar: ${bar}\n---\nFixture text.\n`;
+    const moment = "---\ndescription: Fixture - a bar on a moment.\nagents: [author]\nat: run-end\nbar: 0.4\n---\nFixture text.\n";
+    b = await bench({ chat: { "rules/likely.md": asks("0.7"), "rules/past.md": asks("1.5"), "rules/word.md": asks("high"), "rules/moment.md": moment } });
+    const g = loadGuidance(b.host.files, scope);
+    expect((await g.rules()).map((r) => [r.name, r.inForce])).toEqual([
+      ["likely", true],
+      ["moment", true],
+      ["past", false],
+      ["word", false],
+    ]);
+    const problems = await g.problems();
+    for (const path of ["rules/past.md", "rules/word.md"]) expect(problems).toContainEqual(expect.objectContaining({ path, line: 6, message: expect.stringContaining("`bar:` is not a number from 0 to 1.") }));
+    expect(problems).toContainEqual(expect.objectContaining({ path: "rules/moment.md", line: 5, message: expect.stringContaining("`bar:` is set on a rule that asks no question; it is for a rule with `question:`.") }));
+    expect((await run()).questions(author, { text: "A reward awaits." }).map((q) => [q.rule, q.bar])).toEqual([["likely", 0.7]]);
+  });
+
   test("in the engine: asked about what the rule looks at, it fires on yes alone, and about a reply already shown goes into the next briefing", async () => {
     b = await bench({ chat: { "rules/no-player-voice.md": await draftedFile(".rules/examples/no-player-voice.md") } });
     const file = await b.host.files.read(scope, "rules/no-player-voice.md");

@@ -40,8 +40,8 @@ const MOMENTS: readonly RuleMomentName[] = ["turn-start", "run-start", "run-end"
 export type RuleWhen =
   | { trigger: "always" }
   | { trigger: "pattern"; pattern: RegExp; scope: RuleScope[]; interrupt: boolean; hold: boolean }
-  /** `interrupt`: the agent waits for the judging model's answer before its next call (`interrupt: always`); otherwise it goes on. `judge`: the connection the rule's own header names for the judging model. */
-  | { trigger: "question"; question: string; scope: RuleScope[]; interrupt: boolean; judge?: string }
+  /** `interrupt`: the agent waits for the judging model's answer before its next call (`interrupt: always`); otherwise it goes on. `judge`: the connection the rule's own header names for the judging model. `bar`: how likely yes must be for a classifier's answer to fire it, from 0 to 1. */
+  | { trigger: "question"; question: string; scope: RuleScope[]; interrupt: boolean; judge?: string; bar?: number }
   /** `command`: the command line, as written, asked yes or no at the moment (C5); a yes fires it as a fact that holds does. */
   | { trigger: "moment"; at: RuleMomentName; fact?: FactTest; command?: string }
   | { trigger: "interval"; every: number; fact?: FactTest };
@@ -208,7 +208,10 @@ export function parseRule(file: FileText, name: string, replaces: Replaced[]): R
     if (h.interrupt === "never") problem("interrupt", "`interrupt: never` is not read for a question: left out, the agent goes on and the answer comes in when it comes; `always` has it wait for the answer.");
     const judge = h.judge === undefined || h.judge === null ? undefined : typeof h.judge === "string" && h.judge.trim() !== "" ? h.judge.trim() : false;
     if (judge === false) fail("judge", "`judge:` names the connection the judging model is reached through, by its name or its id.");
-    if (typeof h.question === "string" && scope !== undefined && interrupt !== undefined && judge !== false) when = { trigger: "question", question: h.question.trim(), scope, interrupt, ...(judge !== undefined ? { judge } : {}) };
+    // How likely yes must be where a classifier answers the question; a likelihood past 0 or 1 means nothing.
+    const bar = h.bar === undefined || h.bar === null ? undefined : typeof h.bar === "number" && Number.isFinite(h.bar) && h.bar >= 0 && h.bar <= 1 ? h.bar : false;
+    if (bar === false) fail("bar", "`bar:` is not a number from 0 to 1.");
+    if (typeof h.question === "string" && scope !== undefined && interrupt !== undefined && judge !== false && bar !== false) when = { trigger: "question", question: h.question.trim(), scope, interrupt, ...(judge !== undefined ? { judge } : {}), ...(bar !== undefined ? { bar } : {}) };
   } else if (trigger === "at") {
     read.trigger = command !== undefined ? "command" : "moment";
     const moment = MOMENTS.find((m) => m === h.at);
@@ -226,6 +229,7 @@ export function parseRule(file: FileText, name: string, replaces: Replaced[]): R
   if (trigger !== "condition" && trigger !== "question" && h.interrupt !== undefined) problem("interrupt", "`interrupt:` goes with `condition:` or `question:`, and is not read here.");
   if (trigger !== "condition" && h.hold !== undefined) problem("hold", "`hold:` goes with `condition:`, and is not read here.");
   if (trigger !== "question" && h.judge !== undefined) problem("judge", "`judge:` goes with `question:`, and is not read here.");
+  if (trigger !== "question" && h.bar !== undefined) problem("bar", "`bar:` is set on a rule that asks no question; it is for a rule with `question:`.");
   if (trigger !== "condition" && h.case !== undefined) problem("case", "`case:` goes with `condition:`, and is not read here.");
 
   const turns = nameList(h.turns);

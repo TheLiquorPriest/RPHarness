@@ -104,7 +104,8 @@ test("a database pi durable 1.7.0 wrote is kept beside itself as it stood, then 
     // The copy is the database as the earlier build left it, every row; the database is at this pi durable's schema.
     expect(contents(join(folder, "rph.schema-2.sqlite"))).toEqual(before);
     expect(contents(file).version).toBe(CURRENT_SQLITE_SCHEMA_VERSION);
-    expect((await readdir(folder)).filter((name) => name.startsWith("rph.")).sort()).toEqual(["rph.schema-2.sqlite", "rph.sqlite"]);
+    // Beside them, the telemetry of the session's work on this build; the copy has none.
+    expect((await readdir(folder)).filter((name) => name.startsWith("rph.")).sort()).toEqual(["rph.schema-2.sqlite", "rph.sqlite", "rph.sqlite.telemetry"]);
 
     // The session's conversation is the one the earlier build made: its first turn and this one are in it.
     const seat = await open(file);

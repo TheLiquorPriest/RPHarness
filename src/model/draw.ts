@@ -32,6 +32,7 @@
 
 import type { AssistantImages, ImageApi, ImageContent, ImageModel, ImagesContext, ImagesOptions, Usage as PiUsage } from "@earendil-works/pi-ai";
 import { retryAssistantCall } from "@earendil-works/pi-ai/utils/retry";
+import { addUsage as addPiUsage } from "@earendil-works/pi-durable";
 import type { CallFailureKind, DrawAsk, DrawFailure, Drawn, DrawnPicture, Scope, UnmadeCode, Usage, UserScope } from "../contract";
 import type { ModelSettings } from "../harness/settings";
 import { addUsage, emptyUsage, usageOf } from "../loop/budget";
@@ -78,35 +79,6 @@ export function kindDraws(deps: Pick<CallDeps, "pi">, kind: ProviderKind): boole
   return deps.pi.getProvider(kind.id)?.generateImages !== undefined && deps.pi.getModelsOfType("image", kind.id).length > 0;
 }
 
-/**
- * Adds pi-ai's report of a try's spend into `into`, every counter of it, optional ones once either side reports them: the call's spend in pi's own
- * form, for Pi's ledger of a tool's spend (`ToolExecutionResult.usage`). pi durable sums so (`addUsage` of its `harness/usage`) and does not export it.
- */
-function addPiUsage(into: PiUsage | undefined, usage: PiUsage): PiUsage {
-  if (into === undefined) return { ...usage, cost: { ...usage.cost } };
-  const optional = (a: number | undefined, b: number | undefined): number | undefined => (a === undefined && b === undefined ? undefined : (a ?? 0) + (b ?? 0));
-  const reasoning = optional(into.reasoning, usage.reasoning);
-  const imageOutput = optional(into.imageOutput, usage.imageOutput);
-  const cacheWrite1h = optional(into.cacheWrite1h, usage.cacheWrite1h);
-  return {
-    input: into.input + usage.input,
-    output: into.output + usage.output,
-    cacheRead: into.cacheRead + usage.cacheRead,
-    cacheWrite: into.cacheWrite + usage.cacheWrite,
-    totalTokens: into.totalTokens + usage.totalTokens,
-    ...(reasoning !== undefined ? { reasoning } : {}),
-    ...(imageOutput !== undefined ? { imageOutput } : {}),
-    ...(cacheWrite1h !== undefined ? { cacheWrite1h } : {}),
-    cost: {
-      input: into.cost.input + usage.cost.input,
-      output: into.cost.output + usage.cost.output,
-      cacheRead: into.cost.cacheRead + usage.cost.cacheRead,
-      cacheWrite: into.cost.cacheWrite + usage.cost.cacheWrite,
-      total: into.cost.total + usage.cost.total,
-      ...(into.cost.totalFromProvider === true && usage.cost.totalFromProvider === true ? { totalFromProvider: true } : {}),
-    },
-  };
-}
 
 /** What a try's fetch saw: the status, a server not reached, a redirect refused, the wait a failed response asked for, and that response's own body. */
 interface Seen {
@@ -165,6 +137,13 @@ async function recordOf(deps: CallDeps, options: ImagesOptions | undefined): Pro
 export function drawsOn(deps: CallDeps, connection: Connection, kind: ProviderKind, given: ReadonlySet<string>): DrawsOn {
   return async (model, context, options) => {
     const record = await recordOf(deps, options);
+    const answer = await tried(model, context, options, record);
+    // What pi-ai's span of the call (`pi.ai.request`) carries is what all its tries spent, summed: the call is the one request it observes.
+    return record.piSpent !== undefined ? { ...answer, usage: record.piSpent } : answer;
+  };
+
+  /** The call's tries, to the answer its last ended with. */
+  async function tried(model: ImageModel<ImageApi>, context: ImagesContext, options: ImagesOptions | undefined, record: PictureCall): Promise<AssistantImages> {
     const { settings } = record;
     const fail = (failure: DrawFailure, stopReason: "error" | "aborted" = "error"): AssistantImages => {
       record.failure = failure;
@@ -226,7 +205,12 @@ export function drawsOn(deps: CallDeps, connection: Connection, kind: ProviderKi
       const used = answer.usage === undefined ? undefined : { ...usageOf(answer.usage, isPriced), calls: 1 };
       // A try whose answer reported no spend (a refusal before any picture) counts its call and no tokens, and on a priced model nothing spent, as a chat call broken before its answer does.
       const spent = used ?? { ...emptyUsage(), calls: 1, ...(isPriced ? { cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } : {}) };
-      if (answer.usage !== undefined) record.piSpent = addPiUsage(record.piSpent, answer.usage);
+      if (answer.usage !== undefined) {
+        // In pi's own form, for Pi's ledger of the conversation, summed by Pi's own sum: a try on a model no price is known for, and no bill, is marked unpriced.
+        const report = { ...answer.usage, cost: { ...answer.usage.cost, ...(!isPriced && answer.usage.cost.totalFromProvider !== true ? { unpriced: 1 } : {}) } };
+        if (record.piSpent === undefined) record.piSpent = report;
+        else addPiUsage(record.piSpent, report);
+      }
       addUsage(record.spent, spent);
       if (answer.usage !== undefined) spentTokens = (spentTokens ?? 0) + answer.usage.totalTokens;
       // A picture that came back whole was drawn and paid for: it is given back, whatever stopped after. Nothing more is sent after a stop.
@@ -288,7 +272,7 @@ export function drawsOn(deps: CallDeps, connection: Connection, kind: ProviderKi
     } finally {
       taken.hold.settle(spentTokens);
     }
-  };
+  }
 }
 
 /** The connection named for pictures, by its id or its name, and its kind; or why it draws nothing. */
@@ -315,13 +299,15 @@ function pictureModel(deps: CallDeps, connection: Connection, kind: ProviderKind
 
 /**
  * How a picture is drawn: the scope whose settings it is made under, its session (the provider's key for it, `sessionKey`), who hears of its
- * waits and tries, and who is handed, once it ends, what its tries spent in pi-ai's own report (Pi's ledger of a tool's spend).
+ * waits and tries, and who is handed, once it ends, what its tries spent in pi-ai's own report with the model it was asked of (`provider/modelId`), for Pi's ledger.
  */
 export interface DrawCall {
   scope: Scope | UserScope;
   sessionId?: string;
+  /** The span it is made in, where it is made in one (a tool call of a run on a seat that keeps telemetry): pi-ai's span of the call (`pi.ai.request`) goes under it. */
+  telemetry?: ImagesOptions["telemetry"];
   told?(event: DrawEvent): void;
-  spent?(usage: PiUsage): void;
+  spent?(usage: PiUsage, model: string): void;
 }
 
 /** A picture drawn on the user's connection for pictures (`ModelsApi.draw`, and the tool `picture_draw`): see the head of this file. */
@@ -341,11 +327,13 @@ export async function draw(deps: CallDeps, ask: DrawAsk, call: DrawCall, signal?
   const answer = await deps.pi.generateImages(model, { input }, {
     ...(signal !== undefined ? { signal } : {}),
     ...(call.sessionId !== undefined ? { sessionId: call.sessionId } : {}),
+    ...(call.telemetry !== undefined ? { telemetry: call.telemetry } : {}),
     ...(aspectRatio !== undefined ? { aspectRatio } : {}),
     ...(set.size !== undefined ? { size: set.size } : {}),
     [PICTURE_CALL]: record,
   } as ImagesOptions);
-  if (record.piSpent !== undefined) call.spent?.(record.piSpent);
+  // Under the model it was asked of, as pi's ledger keys a conversation's requests.
+  if (record.piSpent !== undefined) call.spent?.(record.piSpent, `${providerIdOf(connection.id)}/${model.id}`);
   const usage = record.tries > 0 ? { usage: record.spent } : {};
   if (record.failure !== undefined) return { status: "failed", failure: record.failure, ...usage };
   // pi-ai answered before the connection's provider was reached (it holds no provider for the connection): nothing was sent.

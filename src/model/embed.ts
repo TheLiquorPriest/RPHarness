@@ -16,7 +16,8 @@
 // pi-ai): its engine makes them, and the decision and the wait it asks for are the user's settings,
 // as for every call; the wait is on the layer's clock.
 
-import type { Embedded, JsonValue } from "../contract";
+import type { Embedded, JsonValue, Usage } from "../contract";
+import { own } from "./json";
 import { MODELS } from "../harness/settings/models";
 import type { Connection } from "./book";
 import { providerIdOf } from "./book";
@@ -86,6 +87,15 @@ function vectorsOf(wire: Wire, body: unknown, count: number): number[][] | strin
 }
 
 /** The tokens an OpenAI-shaped answer says it read, where it says. */
+/** A body read as JSON; none where it is not. */
+function parsed(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
 function tokensOf(body: unknown): number | undefined {
   if (!isRecord(body) || !isRecord(body.usage)) return undefined;
   const n = body.usage.total_tokens ?? body.usage.prompt_tokens;
@@ -163,14 +173,33 @@ export async function embed(deps: CallDeps, texts: readonly string[], signal?: A
   const headers = { "content-type": "application/json", accept: "application/json", ...signs, ...given };
   const bodyOf = (batch: readonly string[]): string => JSON.stringify(google !== undefined ? { requests: batch.map((text) => ({ model: google, content: { parts: [{ text }] } })) } : { model, input: batch });
 
-  /** One go at a request, held to the provider wait. */
+  /**
+   * One go at a request, held to the provider wait. Each that went out is a call, kept in the user's
+   * day as an agent's try is, answered or not: with its provider's count of its tokens where its answer
+   * gave one; else, for vectors that came, the estimate its throttle was held for, and for one that
+   * failed, nothing.
+   */
   const once = async (batch: readonly string[]): Promise<Sent> => {
+    let went = false;
+    let counted: number | undefined;
+    let answered = false;
+    try {
+      const sent = await tried(batch, () => (went = true), (tokens) => (counted = tokens));
+      answered = "vectors" in sent;
+      return sent;
+    } finally {
+      if (went) deps.embedded?.(spentOn(counted ?? (answered ? Math.ceil(batch.reduce((n, text) => n + text.length, 0) / settings.charsPerToken) : 0)));
+    }
+  };
+
+  const tried = async (batch: readonly string[], going: () => void, count: (tokens: number) => void): Promise<Sent> => {
     const wait = new AbortController();
     const timer = deps.setTimeout(() => wait.abort(new Error(`The provider didn't answer within ${durationWords(settings.providerWait)}. ${settingWords(MODELS.providerWait)} says how long to wait for it.`)), settings.providerWait);
     const ended = signal === undefined ? wait.signal : AbortSignal.any([signal, wait.signal]);
     try {
       let response: Response;
       try {
+        going();
         response = await deps.fetch(url, { method: "POST", headers, body: bodyOf(batch), redirect: "error", signal: ended });
       } catch (error) {
         const said = error instanceof Error ? `${error.name} ${error.message} ${"code" in error ? String(error.code) : ""}` : String(error);
@@ -180,6 +209,9 @@ export async function embed(deps: CallDeps, texts: readonly string[], signal?: A
         return { failed: errorWords(error), again: { unreached: true } };
       }
       const text = await response.text();
+      // What its answer said it spent, a failure's too where its body says.
+      const said = tokensOf(parsed(text));
+      if (said !== undefined) count(said);
       if (!response.ok) {
         const failed = failureWords(`${response.status}: ${text}`);
         // Refused for the length of what was sent: a 413 always; a 400 or 422 whose words say so; a 500 only where its words speak of tokens, context or input length (a bare "too long" is what a timeout says). No other status counts: a 429 is a rate, and a 502, 503 or 504 is a gateway. It is not made again as it is, but made smaller (`take`).
@@ -210,6 +242,12 @@ export async function embed(deps: CallDeps, texts: readonly string[], signal?: A
 
   const terms = retryTermsOf(settings);
   const forever = new AbortController().signal;
+  // What a request spent, kept in the user's day: its provider's count of its tokens, else the estimate its throttle was held for; its cost at the price the user entered for the model, per million tokens, else none, so it is counted unpriced.
+  const price = own(connection.limits, model)?.cost;
+  const spentOn = (tokens: number): Usage => {
+    const input = price === undefined ? undefined : (tokens * price.input) / 1_000_000;
+    return { calls: 1, input: tokens, cacheRead: 0, cacheWrite: 0, output: 0, ...(input !== undefined ? { cost: { input, output: 0, cacheRead: 0, cacheWrite: 0, total: input } } : {}) };
+  };
   const sizeOf = (batch: readonly Piece[]): Record<string, JsonValue> => ({ texts: batch.length, characters: batch.reduce((n, p) => n + p.text.length, 0) });
 
   /** One request for `batch`, in its connection's throttle, made again as a failed one is: its vectors, the words that end the call, or the words of a refusal for length. */

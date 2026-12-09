@@ -21,37 +21,51 @@ export function emptyUsage(): Usage {
   return { calls: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0 };
 }
 
-/** A call's tokens as the contract counts them, from pi-ai's report, what was sent including what the cache read and wrote, its calls none; and where it is priced, or its provider billed it, what it cost as pi-ai reckoned it. */
+/** A call's tokens as the contract counts them, from pi-ai's report, what was sent including what the cache read and wrote, its calls none; and where it is priced, or its provider billed it, what it cost as pi-ai reckoned it, a bill counted as one call billed. */
 export function usageOf(usage: PiUsage, priced: boolean): Usage {
   const { input, output, cacheRead, cacheWrite, reasoning, imageOutput, cost } = usage;
   const billed = cost.totalFromProvider === true;
-  const costs = priced || billed ? { cost: { input: cost.input, output: cost.output, cacheRead: cost.cacheRead, cacheWrite: cost.cacheWrite, total: cost.total, ...(billed ? { totalFromProvider: true as const } : {}) } } : {};
+  const costs = priced || billed ? { cost: { input: cost.input, output: cost.output, cacheRead: cost.cacheRead, cacheWrite: cost.cacheWrite, total: cost.total, ...(billed ? { totalFromProvider: true as const, billed: 1 } : {}) } } : {};
   return { calls: 0, input: input + cacheRead + cacheWrite, cacheRead, cacheWrite, output, ...(reasoning !== undefined ? { reasoning } : {}), ...(imageOutput !== undefined ? { imageOutput } : {}), ...costs };
+}
+
+/** Of a usage's `calls`, those their provider billed: its count, or, in a usage kept before the count was, all of them where it says it was billed throughout. */
+function billedOf(usage: Usage): number {
+  const cost = usage.cost;
+  if (cost === undefined) return 0;
+  return cost.billed ?? (cost.totalFromProvider === true ? usage.calls : 0);
 }
 
 /**
  * Adds `usage` into `into`. What the calls cost is summed where they were priced; a usage with calls
  * and no cost is of calls no price was known for, so where the other side has a cost they are its
- * `unpriced` (and where neither has one, nothing is known of either's cost). `ended` is how many of
- * `into`'s calls had ended before this one (all of them unless a count holds calls still under way,
- * as a budget's does: `Budget.begin`), the calls a first cost finds unpriced.
+ * `unpriced` (and where neither has one, nothing is known of either's cost). The calls their
+ * providers billed are counted (`billed`), and the sum is billed throughout (`totalFromProvider`)
+ * where every one of its calls was. `ended` is how many of `into`'s calls had ended before this one
+ * (all of them unless a count holds calls still under way, as a budget's does: `Budget.begin`), the
+ * calls a first cost finds unpriced.
  */
 export function addUsage(into: Usage, usage: Usage, ended = into.calls): void {
   const { cost } = usage;
   if (cost !== undefined) {
     const was = into.cost;
     const unpriced = (was === undefined ? ended : (was.unpriced ?? 0)) + (cost.unpriced ?? 0);
-    const billed = cost.totalFromProvider === true && (was === undefined ? ended === 0 : was.totalFromProvider === true);
+    const billed = (was === undefined ? 0 : billedOf({ ...into, calls: ended })) + billedOf(usage);
     into.cost = {
       input: (was?.input ?? 0) + cost.input,
       output: (was?.output ?? 0) + cost.output,
       cacheRead: (was?.cacheRead ?? 0) + cost.cacheRead,
       cacheWrite: (was?.cacheWrite ?? 0) + cost.cacheWrite,
       total: (was?.total ?? 0) + cost.total,
-      ...(billed ? { totalFromProvider: true as const } : {}),
+      ...(billed > 0 && billed === ended + usage.calls ? { totalFromProvider: true as const } : {}),
+      ...(billed > 0 ? { billed } : {}),
       ...(unpriced > 0 ? { unpriced } : {}),
     };
-  } else if (into.cost !== undefined && usage.calls > 0) into.cost = { ...into.cost, unpriced: (into.cost.unpriced ?? 0) + usage.calls };
+  } else if (into.cost !== undefined && usage.calls > 0) {
+    const { totalFromProvider: _billedThroughout, ...was } = into.cost;
+    const billed = billedOf({ ...into, calls: ended });
+    into.cost = { ...was, ...(billed > 0 ? { billed } : {}), unpriced: (into.cost.unpriced ?? 0) + usage.calls };
+  }
   into.calls += usage.calls;
   into.input += usage.input;
   into.cacheRead += usage.cacheRead;
@@ -72,7 +86,8 @@ function costless(usage: Usage): Usage {
  * What a count holds beyond what it held before (`before`, an earlier state of the same count): its
  * calls and tokens, and the cost of its calls since, where any of them was priced. Its calls with no
  * price are those of `used`'s unpriced calls that came since (all of `before`'s calls were, where it
- * had no cost); a total billed by the providers stays billed.
+ * had no cost), and its calls billed those of `used`'s billed calls that came since: where every
+ * call since was billed, the part is billed throughout, whatever the whole was.
  */
 export function usageSince(used: Usage, before: Usage): Usage {
   const counts: Usage = { calls: used.calls - before.calls, input: used.input - before.input, cacheRead: used.cacheRead - before.cacheRead, cacheWrite: used.cacheWrite - before.cacheWrite, output: used.output - before.output, ...(used.reasoning !== undefined ? { reasoning: used.reasoning - (before.reasoning ?? 0) } : {}), ...(used.imageOutput !== undefined ? { imageOutput: used.imageOutput - (before.imageOutput ?? 0) } : {}) };
@@ -80,6 +95,7 @@ export function usageSince(used: Usage, before: Usage): Usage {
   if (cost === undefined) return counts;
   const was = before.cost;
   const unpriced = (cost.unpriced ?? 0) - (was === undefined ? before.calls : (was.unpriced ?? 0));
+  const billed = billedOf(used) - billedOf(before);
   // None of the calls since was priced: nothing is known of what they cost.
   if (counts.calls - unpriced <= 0 && cost.total === (was?.total ?? 0)) return counts;
   return {
@@ -90,7 +106,8 @@ export function usageSince(used: Usage, before: Usage): Usage {
       cacheRead: cost.cacheRead - (was?.cacheRead ?? 0),
       cacheWrite: cost.cacheWrite - (was?.cacheWrite ?? 0),
       total: cost.total - (was?.total ?? 0),
-      ...(cost.totalFromProvider === true ? { totalFromProvider: true as const } : {}),
+      ...(billed > 0 && billed === counts.calls ? { totalFromProvider: true as const } : {}),
+      ...(billed > 0 ? { billed } : {}),
       ...(unpriced > 0 ? { unpriced } : {}),
     },
   };
@@ -160,6 +177,8 @@ export class Budget {
   readonly #limitsOnly: boolean;
   /** The calls counted here as they began (`begin`) whose end is still to be counted. */
   #flying = 0;
+  /** The calls counted here that no limit on calls holds (`aside`: a warm read), which its cost's marks count among its calls. */
+  #aside = 0;
 
   /** Each limit absent is no limit. */
   constructor(per: LimitHit["per"], max: Readonly<Partial<Record<Counted, number>>>, over?: Budget, count: BudgetCount = {}) {
@@ -308,9 +327,26 @@ export class Budget {
     return line;
   }
 
-  /** Adds `usage` to this budget's own count: its cost too, unless it holds limits alone; the calls still under way are no calls a first cost finds unpriced. */
+  /**
+   * Counts a call made beside the work (a warm read, its own call among its `calls`) here, where this
+   * budget keeps its own count, and in every budget it counts into now: its tokens, and its cost beside
+   * them where a count keeps cost, its call among those its cost's marks count (unpriced or billed),
+   * and never among the calls a limit holds. Gives those budgets, as the line stood.
+   */
+  aside(usage: Usage): readonly Budget[] {
+    const line = this.#line();
+    for (const budget of line) {
+      if (budget.#spent !== undefined) continue;
+      budget.#add(usage);
+      budget.used.calls -= usage.calls;
+      budget.#aside += usage.calls;
+    }
+    return line;
+  }
+
+  /** Adds `usage` to this budget's own count: its cost too, unless it holds limits alone; the calls still under way are no calls a first cost finds unpriced, and the calls counted aside are. */
   #add(usage: Usage): void {
-    addUsage(this.used, this.#limitsOnly ? costless(usage) : usage, this.used.calls - this.#flying);
+    addUsage(this.used, this.#limitsOnly ? costless(usage) : usage, this.used.calls - this.#flying + this.#aside);
   }
 
   /**

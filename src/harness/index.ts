@@ -54,7 +54,7 @@ import { RunTrace } from "../loop";
 import { type JobCore, prepareJob } from "../jobs/run";
 import { pathTurns } from "../sessions/carry";
 import type { PictureMeans } from "../tools/picture";
-import { Images } from "./images";
+import { Images, type PicturePlaces } from "./images";
 
 export { SHIPPED_GUIDANCE } from "./shipped";
 export { DEFAULT_SETTINGS, type Settings } from "./settings";
@@ -70,13 +70,15 @@ export interface CreateHarnessOptions extends HarnessOptions {
   /** The ratios every count is made at (`model/ratio.ts`), in place of the process's own: a test hears each call through it. */
   ratios?: Ratios;
   /**
-   * Where pi-images' module lies (`pi-images.wasm`), for a host that ships the harness inside one
-   * built file, which carries no package to find it in: a path, or one relative to the built file.
-   * It stands over `RPH_IMAGES_WASM`, which a run from source may set. Where it cannot be loaded, the
-   * module is looked for where the installed package resolves; where it is nowhere, the log says so
-   * once and pictures go as they came.
+   * Where the picture processor's two files lie, for a host that ships the harness inside one built
+   * file, which carries no package to find them in: `module`, pi-images' `pi-images.wasm`; `worker`,
+   * the file the host built from Pi's worker entry (`@earendil-works/pi-durable/images/pi-images/node-worker`).
+   * Each a path, or one relative to the built file. `module` stands over `RPH_IMAGES_WASM`, which a run
+   * from source may set. Where the module cannot be loaded, it is looked for where the installed
+   * package resolves, and where it is nowhere the log says so once and pictures go as they came; where
+   * no worker can start, pictures are fitted on the harness's own thread, which the log says once.
    */
-  picturesModule?: string;
+  pictures?: PicturePlaces;
 }
 
 function turnKey(scope: Scope): string {
@@ -122,7 +124,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   // Each chat's index of its sessions, brought up to date whenever a session's file changes, so the Sessions page lists without reading them.
   const listing = new SessionListing(env.store, env.log);
   // The one picture processor of the harness, found and compiled at its first use: what `picture_draw` works with, and what fits every picture an agent's model reads.
-  const images = new Images(env.log, options.picturesModule ?? process.env.RPH_IMAGES_WASM);
+  const images = new Images(env.log, options.pictures);
   // Every agent runs on pi durable, on a seat for each root session at work (build 2): over that root session's database where the host gives each one a place (its `durable` port), the sessions' lines kept there; in memory where it gives none, which keeps nothing.
   const seats = new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable, undefined, (user) => (options.models ?? layer).models?.(user) ?? layer.models(user), env.approvals, telemetry, (user) => images.fitting(env.clock, async () => (await readModelSettings(env.files, { user }, env.log)).pictureFit));
   // A session of a chat is listed for its chat; a job's of no chat (C-23) is on no chat's list.

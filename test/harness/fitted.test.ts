@@ -104,31 +104,107 @@ async function onTheClock<T>(clock: { idle(): Promise<void>; advance(ms: number)
   return settled;
 }
 
-test("a picture whose fit does not end within calls.pictureFitSeconds is left out with its line, in a tool's answer and in the host's prompt alike, and the work goes on", async () => {
-  // A processor that never answers: as a decode that never ends would.
-  const stuck = spyOn(Images.prototype, "processor").mockResolvedValue({ prepare: () => new Promise(() => undefined) });
+/** The time a picture large enough to pass a small bound takes to make, done before anything is timed. */
+const LARGE = picture(5000, 4000);
+
+test("on the real processor, a fit past calls.pictureFitSeconds is ended with its worker and its picture left out with its line, in a host's prompt and in a tool's answer alike, while the harness's own thread goes on; the next picture is fitted on a fresh worker", async () => {
+  // The real processor, its fits watched: which are under way, and how large each picture is.
+  const real = Images.prototype.processor;
+  const underWay = new Map<number, { large: boolean; done: Promise<unknown> }>();
+  let next = 0;
+  const watching = spyOn(Images.prototype, "processor").mockImplementation(async function (this: Images) {
+    const processor = await real.call(this);
+    return processor === undefined
+      ? undefined
+      : {
+          prepare: (...args: Parameters<typeof processor.prepare>) => {
+            const fit = processor.prepare(...args);
+            const id = (next += 1);
+            const done = fit.then(
+              () => underWay.delete(id),
+              () => underWay.delete(id),
+            );
+            underWay.set(id, { large: args[0].length > 1_000_000, done });
+            return fit;
+          },
+        };
+  });
   try {
     const s = await stage({
-      config: "calls:\n  pictureFitSeconds: 2\n",
+      config: "calls:\n  pictureFitSeconds: 1\n",
       files: { ".agents/lead.md": LEAD_FILE.replace(/^tools: \[(.*)\]$/m, "tools: [$1, lamp_photo]") },
-      tools: { lamp_photo: { tier: "read", description: "Fixture: a picture of the lamp room.", run: async () => ({ content: [{ type: "text", text: "The lamp room." }, picture(2100, 1)] }) } },
-      answers: [{ pieces: [{ call: "lamp_photo", args: {}, id: "p-1" }] }, { pieces: [{ text: "<reply>The lamp is lit.</reply>" }] }],
+      tools: { lamp_photo: { tier: "read", description: "Fixture: a picture of the lamp room.", run: async (args) => ({ content: [{ type: "text", text: "The lamp room." }, typeof args === "object" && args !== null && !Array.isArray(args) && args["large"] === true ? LARGE : picture(2100, 1)] }) } },
+      answers: [{ pieces: [{ call: "lamp_photo", args: { large: true }, id: "p-1" }] }, { pieces: [{ call: "lamp_photo", args: {}, id: "p-2" }] }, { pieces: [{ text: "<reply>The lamp is lit.</reply>" }] }],
     });
     try {
-      const prompt = [{ role: "user" as const, content: [{ type: "text" as const, text: "Fixture: the stair." }, picture(2100, 1)] }];
-      expect((await onTheClock(s.clock, s.turn(request("t1", { lead: "lead", prompt })))).outcome.status).toBe("released");
+      const prompt = [{ role: "user" as const, content: [{ type: "text" as const, text: "Fixture: the stair." }, LARGE] }];
+      // A timer of the harness's own thread, ticking all through the turn.
+      const gaps: number[] = [];
+      let last = performance.now();
+      const ticking = setInterval(() => {
+        const now = performance.now();
+        gaps.push(now - last);
+        last = now;
+      }, 1);
+      const began = performance.now();
+      let done = false;
+      const turn = s.turn(request("t1", { lead: "lead", prompt })).finally(() => {
+        done = true;
+      });
+      try {
+        // The bound's clock is moved past it while a large picture's fit is under way; a small one's is waited for.
+        while (!done) {
+          await s.clock.idle();
+          const fits = [...underWay.values()];
+          if (fits.some((fit) => fit.large)) s.clock.advance(1_000);
+          else if (fits.length > 0) await Promise.all(fits.map((fit) => fit.done));
+          else await Bun.sleep(1);
+        }
+      } finally {
+        clearInterval(ticking);
+      }
+      expect((await turn).outcome.status).toBe("released");
+      console.log(JSON.stringify({ turnMs: Math.round(performance.now() - began), ticks: gaps.length, longestGapMs: Math.round(Math.max(...gaps)) }));
+      // The harness's own thread never stood still for a fit.
+      expect(Math.max(...gaps)).toBeLessThan(100);
       const sent = s.model.requests[0]!.messages.find((message) => message.role === "user" && Array.isArray(message.content) && message.content.some((part) => part.type === "text" && part.text === "Fixture: the stair."));
       expect(sent?.role === "user" && Array.isArray(sent.content) ? sent.content.at(-1) : undefined).toEqual({ type: "text", text: "[A picture stood here (image/png). It could not be made ready for your model, so it was left out.]" });
-      const read = s.model.requests[1]!.messages.find((message) => message.role === "toolResult")?.content ?? [];
-      expect(read).toEqual([
+      const answer = (id: string) => {
+        const read = s.model.requests.flatMap((req) => req.messages).find((message) => message.role === "toolResult" && message.toolCallId === id);
+        return read?.role === "toolResult" ? read.content : [];
+      };
+      expect(answer("p-1")).toEqual([
         { type: "text", text: "The lamp room." },
         { type: "text", text: "[The pictures in lamp_photo's answer were fitted to what your model takes: made smaller, converted, or left out where one could not be made ready. Pictures left out: 1.]" },
       ]);
+      // The next picture, on a fresh worker: fitted.
+      const second = answer("p-2");
+      const fitted = Array.isArray(second) ? second.flatMap((part) => (part.type === "image" ? [widthOf(part.data)] : [])) : [];
+      expect(fitted).toEqual([2000]);
+      expect(second.at(-1)).toEqual({ type: "text", text: "[The pictures in lamp_photo's answer were fitted to what your model takes: made smaller, converted, or left out where one could not be made ready. Pictures it holds now: 1.]" });
     } finally {
       await s.close();
     }
   } finally {
-    stuck.mockRestore();
+    watching.mockRestore();
+  }
+}, 30_000);
+
+test("where no worker can start, pictures are fitted on the harness's own thread, a host's and a tool's alike, and the log says so once", async () => {
+  const s = await stage({
+    pictures: { worker: "./no-worker-here/pi-images-worker.js" },
+    files: { ".agents/lead.md": LEAD_FILE.replace(/^tools: \[(.*)\]$/m, "tools: [$1, lamp_photo]") },
+    tools: { lamp_photo: { tier: "read", description: "Fixture: a picture of the lamp room.", run: async () => ({ content: [{ type: "text", text: "The lamp room." }, picture(2100, 1)] }) } },
+    answers: [{ pieces: [{ call: "lamp_photo", args: {}, id: "p-1" }] }, { pieces: [{ call: "lamp_photo", args: {}, id: "p-2" }] }, { pieces: [{ text: "<reply>The lamp is lit.</reply>" }] }],
+  });
+  try {
+    const prompt = [{ role: "user" as const, content: [{ type: "text" as const, text: "Fixture: the stair." }, picture(2100, 1)] }];
+    expect((await s.turn(request("t1", { lead: "lead", prompt }))).outcome.status).toBe("released");
+    const widths = s.model.requests.at(-1)!.messages.flatMap((message) => (Array.isArray(message.content) ? message.content.flatMap((part) => (part.type === "image" ? [widthOf(part.data)] : [])) : []));
+    expect(widths).toEqual([2000, 2000, 2000]);
+    expect(s.logged.filter((line) => line.level === "warn").map((line) => line.message)).toEqual(["The picture processor's worker could not be started, so pictures are fitted on the harness's own thread: a large picture holds every chat's work while it is fitted, and the bound on a fit is judged only when the fit returns."]);
+  } finally {
+    await s.close();
   }
 });
 
@@ -174,7 +250,7 @@ async function withModule(place: (root: string) => Promise<string>): Promise<{ p
   try {
     const module = await place(root);
     const s = await stage({
-      picturesModule: module,
+      pictures: { module },
       files: { ".agents/keeper.md": KEEPER },
       tools: { lamp_photo: { tier: "read", description: "Fixture: a picture of the lamp room.", run: async () => ({ content: [{ type: "text", text: "The lamp room." }, picture(2100, 1)] }) } },
       answers: [{ pieces: [{ call: "lamp_photo", args: {}, id: "p-1" }] }, { pieces: [{ text: "<reply>The lamp is lit.</reply>" }] }],

@@ -261,10 +261,6 @@ export class StandingRecords implements SessionRecords {
     return record;
   }
 
-  async stopLeft(user: string, chat: string, key: SessionKey, run: string): Promise<boolean> {
-    return (await this.#seats.records?.stopListedAtOpen(this.#owner(user, chat, key), run)) ?? false;
-  }
-
   async stopParked(user: string, chat: string, key: SessionKey): Promise<boolean> {
     const owner = this.#owner(user, chat, key);
     // A session with no database has nothing parked: none is made by looking.
@@ -317,6 +313,8 @@ class StandingRecord implements SessionRecord {
   readonly #clock: Clock;
   /** The seat each stretch begun here holds until it ends. */
   readonly #held = new Map<string, HeldSeat>();
+  /** The conversation each stretch begun here runs on, until it ends: what an owner's stop of one a close left names. */
+  readonly #conversations = new Map<string, number>();
   /** Each stretch's window to keep, the newest only, and its writes one after another. */
   readonly #windows = new Map<string, { pending?: JsonObject; chain: Promise<void> }>();
 
@@ -431,6 +429,7 @@ class StandingRecord implements SessionRecord {
       recorded = true;
       const loop = await seat.loop(conversation, { fresh: true, view }, seat.own, start.about);
       this.#held.set(id, held);
+      this.#conversations.set(id, conversation);
       return {
         record: stretchRecord(record),
         loop,
@@ -515,10 +514,16 @@ class StandingRecord implements SessionRecord {
     } finally {
       if (held !== undefined) {
         this.#held.delete(stretch);
+        this.#conversations.delete(stretch);
         stateOf(held.seat).live.delete(stretch);
         held.release();
       }
     }
+  }
+
+  async stopLeft(stretch: string, run: string): Promise<boolean> {
+    const conversation = this.#conversations.get(stretch);
+    return conversation !== undefined && (await this.#seats.records?.stopAtOpen(this.#owner, conversation, run)) === true;
   }
 
   async leave(stretch: string): Promise<void> {

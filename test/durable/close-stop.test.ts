@@ -8,6 +8,7 @@
 import { expect, test } from "bun:test";
 import type { Environment, RunScope, StorePort, TurnOutcome } from "../../src/contract";
 import { CHAT, type HostToolFixture, request, stage, USER, WatchedSink } from "../harness/support";
+import { runsUnderWay } from "./earlier";
 
 const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [lamp_check]\n---\nFixture keeper: you look after the lamp.\n";
 const WARDEN = "---\nname: warden\ndescription: Fixture warden.\nmodel: default\nstanding: true\ntools: [lamp_check]\n---\nFixture warden: you keep the gate.\n";
@@ -124,6 +125,46 @@ test("the owner's stop of a turn's run, asked 0 to 50 ms into RPH's close while 
       } finally {
         await s.close();
       }
+    }
+  }
+}, 120_000);
+
+test("the owner's stop of a piece's run, asked 0 to 50 ms into RPH's close while the store refuses every write of the list of runs, wins all the same: one that answers true leaves no run in its session's database", async () => {
+  for (const delay of DELAYS) {
+    const asked = Promise.withResolvers<void>();
+    const silent = (): Promise<never> => {
+      asked.resolve();
+      return new Promise<never>(() => undefined);
+    };
+    const refusing = (store: StorePort): StorePort =>
+      new Proxy(store, {
+        get(target, prop, receiver) {
+          const inner = Reflect.get(target, prop, receiver);
+          if (typeof inner !== "function") return inner;
+          if (prop !== "set") return inner.bind(target);
+          return async (...args: unknown[]) => {
+            if (String(args[1]).startsWith("durable/runs/")) throw new Error("Fixture: the store is down.");
+            return (inner as (...a: unknown[]) => Promise<unknown>).apply(target, args);
+          };
+        },
+      });
+    const s = await stage({ durable: true, files: FILES, around: (env: Environment) => ({ ...env, store: refusing(env.store) }), answers: [silent] });
+    try {
+      await s.harness.live.tell(USER, CHAT, "@warden", "Fixture words: is the gate shut?");
+      await asked.promise;
+      const closing = s.harness.close();
+      if (delay > 0) await Bun.sleep(delay);
+      const answered = await s.harness.live.stopSession(USER, CHAT, "warden");
+      await closing;
+      await s.restart(true);
+      const [file] = [...new Bun.Glob("files/**/sessions/st-warden/rph.sqlite").scanSync({ cwd: s.dir, absolute: true })];
+      // Its database is opened, so a stop kept for its open has ended the run.
+      await s.harness.live.tell(USER, CHAT, "@warden", "Fixture words: and now?");
+      await s.harness.close();
+      const where = `${delay} ms`;
+      if (answered) expect({ where, left: runsUnderWay(file!) }).toEqual({ where, left: 0 });
+    } finally {
+      await s.close();
     }
   }
 }, 120_000);

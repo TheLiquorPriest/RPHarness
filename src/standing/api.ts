@@ -133,6 +133,8 @@ export interface SessionRecord {
   end(stretch: string, status: StretchStatus, end: StretchEnd): Promise<void>;
   /** RPH stops in order while the stretch works: the seat it holds is closed under it, its run left parked and its record at work, as a restart leaves them; nothing of its end is written. */
   leave(stretch: string): Promise<void>;
+  /** The owner stopped the stretch of `run` while RPH's close was leaving it: kept so that the database's next open ends that run before anything can take it up. Whether it was kept (none is once the close is done). */
+  stopLeft(stretch: string, run: string): Promise<boolean>;
   /** What the stretch was handed in its input, by name with each text's hash: its successors on its line hold them while their work holds that input. */
   handed(stretch: string, items: HandedItems): Promise<void>;
   /** A rule `repeat: once per session` given to the session in the stretch, by `<rule> <definition>`: never again to it on that stretch's line. */
@@ -153,8 +155,6 @@ export interface SessionRecords {
   open(scope: Scope, key: SessionKey, ancestors: () => Promise<string[]>): Promise<SessionRecord>;
   /** Stops the key's piece that a restart or a close left parked in its database, opening it where no seat of this process has it open: whether there was one. Settles once it has ended. */
   stopParked(user: string, chat: string, key: SessionKey): Promise<boolean>;
-  /** The owner stopped the key's piece of `run` while RPH's close was leaving it: kept so that the database's next open ends that run before anything can take it up. Whether it was kept (none is once the close is done). */
-  stopLeft(user: string, chat: string, key: SessionKey, run: string): Promise<boolean>;
 }
 
 /** Opens a stretch's own window, restored from what its start kept. */

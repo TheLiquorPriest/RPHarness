@@ -79,6 +79,9 @@ class FakeRecord implements SessionRecord {
     record.ended = 99;
   }
   async leave(): Promise<void> {}
+  async stopLeft(): Promise<boolean> {
+    return false;
+  }
   async stretches(): Promise<StretchRecord[]> {
     this.reading?.(this.key);
     return this.kept;
@@ -208,7 +211,6 @@ function rig(options: { line?: boolean; played?: (plays: string) => Promise<void
       return record;
     },
     stopParked: async () => false,
-    stopLeft: async () => false,
   };
   const standing = new Standing({
     chat: options.line === true ? { line: async (scope, turns) => turns.map((turn) => (turn === "t2" && scope.turn === "t2b" ? null : turn === "t1" ? 0 : turn === scope.turn ? 1 : null)) } : {},

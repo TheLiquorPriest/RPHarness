@@ -1542,10 +1542,11 @@ export class Standing implements StandingApi {
   }
 
   async stop(user: string, chat: string, key: SessionKey): Promise<boolean> {
-    const stretch = this.#chats.get(chatKey(user, chat))?.sessions.get(key)?.stretch;
-    if (stretch !== undefined) {
+    const session = this.#chats.get(chatKey(user, chat))?.sessions.get(key);
+    const stretch = session?.stretch;
+    if (session !== undefined && stretch !== undefined) {
       // One RPH's close is leaving, or left, parked: his stop is kept for the next open, which ends its run before anything can take it up. One the close is done with is stopped in its database, below.
-      const kept = stretch.left !== true || (stretch.about !== undefined && (await this.#d.records?.stopLeft(user, chat, key, stretch.about)) === true);
+      const kept = stretch.left !== true || (stretch.about !== undefined && (await (await session.record).stopLeft(stretch.id, stretch.about)));
       this.#stopStretch(stretch);
       if (kept) return true;
     }

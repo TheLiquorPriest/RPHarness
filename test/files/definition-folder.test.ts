@@ -733,4 +733,32 @@ describe("a name that moved", () => {
       ["@global/.skills/tides/SKILL.md", undefined, "`@global/.skills/tides/SKILL.md` is kept under tides, which is tide-tables now, and `@global/.skills/neaps/SKILL.md` stands at the same level. This one is not read."],
     ]);
   });
+
+  test("kept at one level under names it bore as many steps from the name it bears, is read from the one whose entry stands later in the table, in either order of it, and through a name between; the other is said and not read; and so for a skill", async () => {
+    b = await bench({
+      shipped: { ".agents/oak/agent.yml": 'description: "Keeps the oak of the point."\n' },
+      global: {
+        ".agents/elm/config.yml": 'effort: "low"\n',
+        ".agents/yew/config.yml": 'effort: "high"\n',
+        ".skills/tides/SKILL.md": skill("tides", "The reckoning of the tides kept as tides."),
+        ".skills/neaps/SKILL.md": skill("neaps", "The reckoning of the tides kept as neaps."),
+      },
+    });
+    /** Where oak's effort is read from, the skill read as tide-tables, and the files said under the user's global level. */
+    const read = async (table: Moved) => {
+      const g = loadGuidance(moving(b!, table), scope);
+      return [(await g.definition("oak"))?.keys.key("config", "effort")?.source.path, (await g.skill("tide-tables"))?.description, said(await g.problems(), "@global/").sort()];
+    };
+    /** The problem of a file kept under `was`, which is `now` now, beside `read`, the one read. */
+    const keptBeside = (path: string, was: string, now: string, read: string): [string, number | undefined, string] => [path, undefined, `\`${path}\` is kept under ${was}, which is ${now} now, and \`${read}\` stands at the same level. This one is not read.`];
+    const ELM = "@global/.agents/elm/config.yml";
+    const YEW = "@global/.agents/yew/config.yml";
+    const TIDES = "@global/.skills/tides/SKILL.md";
+    const NEAPS = "@global/.skills/neaps/SKILL.md";
+    // Both straight to one name: the entry that stands later was borne last.
+    expect(await read({ definitions: { elm: "oak", yew: "oak" }, skills: { tides: "tide-tables", neaps: "tide-tables" } })).toEqual([YEW, "The reckoning of the tides kept as neaps.", [keptBeside(ELM, "elm", "oak", YEW), keptBeside(TIDES, "tides", "tide-tables", NEAPS)]]);
+    expect(await read({ definitions: { yew: "oak", elm: "oak" }, skills: { neaps: "tide-tables", tides: "tide-tables" } })).toEqual([ELM, "The reckoning of the tides kept as tides.", [keptBeside(YEW, "yew", "oak", ELM), keptBeside(NEAPS, "neaps", "tide-tables", TIDES)]]);
+    // Both two steps away, through a name between: yew's and neaps' entries stand later.
+    expect(await read({ definitions: { elm: "ash", ash: "oak", yew: "ash" }, skills: { tides: "almanac", almanac: "tide-tables", neaps: "almanac" } })).toEqual([YEW, "The reckoning of the tides kept as neaps.", [keptBeside(ELM, "elm", "oak", YEW), keptBeside(TIDES, "tides", "tide-tables", NEAPS)]]);
+  });
 });

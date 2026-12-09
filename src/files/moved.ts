@@ -84,7 +84,7 @@ function circlesOf(table: Readonly<Record<string, string>> | undefined): string[
 /** One table read: where each name ends, followed entry by entry through those `steps` takes, never out of a circle. */
 interface Chain {
   end(name: string): { to: string; steps: number };
-  /** Every name that ends at `name`, the nearest first. */
+  /** Every name that ends at `name`, the one it bore last first: the nearest first, and of those as near, the one whose entry stands later in the table, as a table grows as names move. */
   before(name: string): string[];
   readonly circles: readonly string[][];
   readonly inCircle: ReadonlySet<string>;
@@ -104,11 +104,11 @@ function chainOf(table: Readonly<Record<string, string>> | undefined, steps: (fr
   };
   const before = (name: string): string[] =>
     Object.keys(table ?? {})
-      .flatMap((from) => {
+      .flatMap((from, at) => {
         const ends = from === name ? undefined : end(from);
-        return ends !== undefined && ends.to === name && ends.steps > 0 ? [{ from, steps: ends.steps }] : [];
+        return ends !== undefined && ends.to === name && ends.steps > 0 ? [{ from, steps: ends.steps, at }] : [];
       })
-      .sort((a, b) => a.steps - b.steps)
+      .sort((a, b) => a.steps - b.steps || b.at - a.at)
       .map((one) => one.from);
   return { end, before, circles, inCircle };
 }

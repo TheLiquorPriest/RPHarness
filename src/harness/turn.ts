@@ -771,7 +771,7 @@ export class Turn {
         this.#trace.event(this.#lead, undefined, { kind: "carry", ...progress });
         this.#c.hub.waits(this.run, progress.done < progress.of ? { on: "carry", since: waitedFrom, ...progress } : undefined);
       });
-      const unwatchHeld = this.#c.seats.watchHeld(scope.user, scope.chat, (since) => this.#c.hub.waits(this.run, since !== undefined ? { on: "held", since: env.clock.now() } : undefined));
+      const unwatchHeld = this.#c.seats.watchHeld(scope.user, scope.chat, (since) => this.#c.hub.waits(this.run, since !== undefined ? { on: "held", since } : undefined));
       this.#unwatch = () => {
         unwatch();
         unwatchHeld();

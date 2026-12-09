@@ -425,17 +425,22 @@ export class Seats {
       return await open();
     }
     const since = Date.now();
+    // When the wait began, by the host's clock: what the run's view says it waits since.
+    const began = this.now();
     let marked = false;
     try {
       for (;;) {
         try {
-          return await open();
+          const opened = await open();
+          // A mark a writer killed while it waited left is gone once a writer has the database.
+          if (!marked) rmSync(mark, { force: true });
+          return opened;
         } catch (error) {
           if (!(error instanceof SeatHeld) || Date.now() - since >= wait) throw error;
         }
         if (!marked) {
           marked = true;
-          this.#heldWait(owner, since);
+          this.#heldWait(owner, began);
         }
         // Its time renewed at each try, so a mark a killed process left is past a reader's notice once a wait would be over.
         writeFileSync(mark, "");

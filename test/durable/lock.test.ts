@@ -4,7 +4,8 @@
 // every harness that asks for the same database, however its path is written, is given the same seat.
 // The other process is this file run again. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DurablePort, Log } from "../../src/contract";
@@ -175,14 +176,16 @@ if (process.env.LOCK_RACE !== undefined) {
     try {
       for (let round = 0; round < 8; round += 1) {
         const seats = new Seats(port, log, settings);
+        // The host's clock: what the run's view says the wait began at.
+        seats.now = () => 4242;
         const told: (number | undefined)[] = [];
         const unwatch = seats.watchHeld(USER, CHAT, (since) => told.push(since));
         const held = await seats.hold(owner, settings);
         held.release();
         unwatch();
         await seats.close();
-        // Where it waited, it was said, and then said to be over.
-        if (told.length > 0) expect(told).toEqual([expect.any(Number), undefined]);
+        // Where it waited, it was said, since the host's time it began, and then said to be over.
+        if (told.length > 0) expect(told).toEqual([4242, undefined]);
         await Bun.sleep(50);
       }
     } finally {
@@ -191,6 +194,23 @@ if (process.env.LOCK_RACE !== undefined) {
     // The reader looked all the while.
     expect(Number((await out).trim().split("\n").at(-1))).toBeGreaterThan(100);
   }, 30_000);
+
+  test("the mark a writer killed while it waited left beside the database is gone once a writer opens it", async () => {
+    dir = await mkdtemp(join(tmpdir(), "rph-lock-"));
+    const file = join(dir, "rph.sqlite");
+    const log: Log = { debug: () => undefined, info: () => undefined, warn: () => undefined, error: () => undefined };
+    const settings: SeatSettings = { progressMs: 100, persistWithinMs: 1000, resumeJobs: true, synchronous: "normal", heldWaitMs: 2000 };
+    const port: DurablePort = { file: async () => file, earlierSessions: async () => [], earlier: async (owner) => join(dir!, "sessions", owner.session, "rph.sqlite") };
+    const owner = { user: USER, chat: CHAT, session: "s1" };
+    const made = new Seats(port, log, settings);
+    (await made.hold(owner, settings)).release();
+    await made.close();
+    await writeFile(`${file}.writer-waiting`, "");
+    const seats = new Seats(port, log, settings);
+    (await seats.hold(owner, settings)).release();
+    await seats.close();
+    expect(existsSync(`${file}.writer-waiting`)).toBe(false);
+  });
 
   test("two harnesses of one process asking for the same database, its path written two ways, are given one seat", async () => {
     dir = await mkdtemp(join(tmpdir(), "rph-lock-"));

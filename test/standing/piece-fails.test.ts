@@ -2,13 +2,14 @@
 // 4.44's rulings): where its own run cannot be made (the host's tool list cannot be read) it fails as
 // a piece does, its cause on its record, a say that waits on it answered, its words back in the
 // session's inbox and woken once more; and the session goes on to the next words. A piece a say that
-// did not wait woke fails so too when its agent cannot be made, and its words wait in its inbox.
-// Every name and text is invented.
+// did not wait woke fails so too when its agent cannot be made, and its words wait in its inbox. What
+// a waiter is told of a piece that failed is the line for a piece whose work failed, and nothing of
+// the failure's cause, which its record keeps. Every name and text is invented.
 import { expect, test } from "bun:test";
 import type { Environment } from "../../src/contract";
 import type { Answer, RecordedRequest, Reply } from "../../src/testing/rig";
 import { CHAT, request, type Stage, stage, USER } from "../harness/support";
-import { all, whose } from "./support";
+import { all, ended, whose } from "./support";
 
 function chief(tools: string): string {
   return `---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [${tools}]\n---\nFixture chief: you run the turn.\n`;
@@ -139,4 +140,62 @@ test("a piece woken by a say that did not wait fails before its input is laid wh
   expect(failed.map(([status]) => status)).toEqual(["failed", "failed"]);
   expect((await s.harness.sessions.standing(USER, CHAT))[0]).toMatchObject({ key: "keeper", state: "idle", stretches: 2, waiting: { words: 1, payloads: 0 }, last: { status: "failed" } });
   expect(s.trace.of("stretch_began")).toHaveLength(0);
+});
+
+/** What a waiter is told of a piece whose work failed (`said_ended` in `.prompts/delegation.md`, with `failed` and nothing said). */
+const FAILED = "@keeper ended its stretch of work without an answer: its work failed.";
+
+test("the lead whose say waited on a piece whose run could not be made is told the line for a piece whose work failed, word for word, and nothing of its cause, which the piece's record keeps", async () => {
+  const broken = { on: false };
+  const s = await stage({
+    files: { ".agents/chief.md": chief("say"), ".agents/keeper.md": KEEPER },
+    around: brokenTools(broken),
+    answers: by({
+      chief: [
+        () => {
+          broken.on = true;
+          return say("Fixture words: trim the lamp.", true);
+        },
+        reply("Fixture reply: the night is calm."),
+      ],
+    }),
+  });
+
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome).toMatchObject({ status: "released" });
+
+  expect(ended(s, "say").map((one) => one.text)).toEqual([FAILED]);
+  expect(await stretches(s, 2)).toEqual([
+    ["failed", GONE],
+    ["failed", GONE],
+  ]);
+});
+
+test("the lead whose say waited on a piece whose agent could not be made is told the line for a piece whose work failed, word for word; the refusal is the piece's record's cause and its run's", async () => {
+  const failing = { on: false };
+  const s = await stage({
+    files: { ".agents/chief.md": chief("say"), ".agents/keeper.md": KEEPER },
+    // The lead's model is found; the keeper's is not, each time its piece asks for it.
+    modelAsked: () => {
+      if (failing.on) throw new Error("Fixture: the model's connection is gone.");
+    },
+    answers: by({
+      chief: [
+        () => {
+          failing.on = true;
+          return say("Fixture words: trim the lamp.", true);
+        },
+        reply("Fixture reply: the night is calm."),
+      ],
+    }),
+  });
+
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome).toMatchObject({ status: "released" });
+
+  expect(ended(s, "say").map((one) => one.text)).toEqual([FAILED]);
+  const failed = await stretches(s, 2);
+  expect(failed.map(([status]) => status)).toEqual(["failed", "failed"]);
+  const cause = failed[0]?.[1];
+  expect(cause).toBeDefined();
+  expect(cause).not.toBe("");
+  expect(ended(s, "say")[0]?.text).not.toContain(cause!);
 });

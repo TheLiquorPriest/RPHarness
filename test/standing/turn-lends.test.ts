@@ -2,17 +2,21 @@
 // what it gave the pieces it ran as its guests (the patch's design, 4.44's rulings): one line and one
 // version of each window of the chat, whichever run writes it, and its one reply draft through the
 // window `reply`; the chat's thinking and progress lines; its count of agents and its handles; its
-// limits, across a continue too; its pause and its time, for a piece the user's words woke under it
-// as well. After its run has ended, a piece tagged with it works on its own: what it says wakes
-// another session, which works and ends. The user's words into a window name the session and turn
-// they are said in. Every name and text is invented.
+// limits, across a continue too, and what is left under them; a part of its draft by name, its views
+// of the prompt once written, and its rules' memory; its pause and its time, for a piece the user's
+// words woke under it as well. After its run has ended, a piece tagged with it works on its own: what
+// it says wakes another session, which works and ends; one that begins after a run that ended on a
+// stop or on its time does not work; and nothing a piece of its writer that stands was laid reaches
+// the turn. A write to its reply after the reply went out writes nothing, whoever makes it and
+// whenever. The user's words into a window name the session and turn they are said in. Every name
+// and text is invented.
 import { expect, test } from "bun:test";
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { ThinkingPiece } from "../../src/contract";
+import type { FilesPort, PromptMessage, RawBlock, ThinkingPiece } from "../../src/contract";
 import { type Answer, gate, type RecordedRequest } from "../../src/testing/rig";
 import { CHARACTER, CHAT, type HostToolFixture, request, type Stage, stage, USER, WatchedSink } from "../harness/support";
-import { whose } from "./support";
+import { all, ended as toolEnds, whose } from "./support";
 
 function chief(tools: string): string {
   return `---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [${tools}]\n---\nFixture chief: you run the turn.\n`;
@@ -339,4 +343,296 @@ test("the turn ends while a piece of its writer that stands is at work: the writ
   const of = letGo.filter((one) => one.session === session);
   expect(of.length).toBeGreaterThan(0);
   expect(of.every((one) => one.at > pieceEnded)).toBe(true);
+});
+
+/** How `tool_use` answers a write to the reply after it went out: as `reply_edit` answers one (`second_reply` in `.prompts/tool-notices.md`). */
+const SECOND_REPLY = "The reply for this turn has already gone out. Nothing more goes to the chat.";
+
+/** What each call of `tool` by an agent of `definition` was answered, in order. */
+function answered(s: Stage, definition: string, tool: string): string[] {
+  return toolEnds(s, tool)
+    .filter((one) => one.definition === definition)
+    .map((one) => one.text);
+}
+
+/** The files of the turn's reply draft on disk, sorted; none where it has no folder. */
+async function draftFiles(s: Stage): Promise<string[]> {
+  return (await readdir(join(s.dir, "files", "chats", CHARACTER, CHAT, DRAFT)).catch(() => [])).sort();
+}
+
+test("while the turn's run is open, a write to the window reply after the reply went out, by its lead and by a piece tagged with it, is answered as reply_edit answers one, and nothing is written", async () => {
+  const s = await stage({
+    files: { ".agents/chief.md": chief("window_write, say, reply_release"), ".agents/keeper.md": standing("keeper", "window_write, reply_edit") },
+    answers: by({
+      chief: [
+        call("window_write", { window: "reply", part: "opening", text: "Fixture opening: the lamp is lit." }, "ww-1"),
+        call("reply_release", {}, "r-1"),
+        call("window_write", { window: "reply", part: "opening", text: "Fixture opening: never sent." }, "ww-2"),
+        say("@keeper", "Fixture words: write the closing.", true, "s-1"),
+        words("Fixture chief: done."),
+      ],
+      keeper: [call("window_write", { window: "reply", part: "closing", text: "Fixture closing: never sent." }, "ww-3"), words("Fixture keeper: the closing could not go.")],
+    }),
+  });
+
+  const { outcome } = await s.turn(request("t1", { lead: "chief" }));
+
+  expect(outcome).toMatchObject({ status: "released", reply: "Fixture opening: the lamp is lit." });
+  expect(answered(s, "chief", "window_write").slice(1)).toEqual([SECOND_REPLY]);
+  expect(answered(s, "keeper", "window_write")).toEqual([SECOND_REPLY]);
+  // The draft in the turn's folder is the reply that went out.
+  expect(await draftFiles(s)).toEqual(["01-opening.md"]);
+  expect((await readFile(join(s.dir, "files", "chats", CHARACTER, CHAT, DRAFT, "01-opening.md"), "utf8")).trim()).toBe("Fixture opening: the lamp is lit.");
+});
+
+test("after the turn's run has ended, a write to the window reply by a piece tagged with it is answered as reply_edit answers one after the reply went out, and nothing is written; so too after a restart", async () => {
+  const held = gate();
+  const s = await stage({
+    files: { ".agents/chief.md": chief("say"), ".agents/keeper.md": standing("keeper", "window_write, reply_edit") },
+    answers: by({
+      chief: [say("@keeper", "Fixture words: write the closing.", false, "s-1"), reply("Fixture reply: the lamp is lit.")],
+      keeper: [
+        { pieces: [{ hold: held }, { call: "window_write", args: { window: "reply", part: "closing", text: "Fixture closing: never sent." } as never, id: "ww-1" }] },
+        words("Fixture keeper: the closing could not go."),
+        call("window_write", { window: "reply", part: "late", text: "Fixture late line: never sent." }, "ww-2"),
+        words("Fixture keeper: nothing more goes."),
+      ],
+    }),
+  });
+
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  held.open();
+  expect(await ended(s, "keeper")).toEqual({ status: "done" });
+  // A process that never held the turn's draft reads that its reply went out.
+  const after = await s.restart(true);
+  expect(await after.live.tell(USER, CHAT, "@keeper", "Fixture words: one more line.", { session: "s1", turn: "t1", wake: true })).toBe("woken");
+  await s.trace.seen(() => s.trace.of("agent_ended").filter((record) => record.agent?.key === "keeper").length >= 2);
+
+  expect(answered(s, "keeper", "window_write")).toEqual([SECOND_REPLY, SECOND_REPLY]);
+  expect(await draftFiles(s)).toEqual([]);
+});
+
+test("a piece at work across a continue of its turn: what it spends before the continue's run has read its limits counts toward them, and in what the turn writes as spent", async () => {
+  const second = gate();
+  // The continue's run is held as it reads the draft its earlier run left, before it reads its limits.
+  const at = { armed: false, reached: gate(), go: gate() };
+  const filesPort = (inner: FilesPort): FilesPort => ({
+    layers: (scope) => inner.layers(scope),
+    places: (scope, agent) => inner.places(scope, agent),
+    find: async (scope, query) => {
+      if (at.armed && query.path?.endsWith("output/draft/") === true) {
+        at.armed = false;
+        at.reached.open();
+        await at.go.opened;
+      }
+      return inner.find(scope, query);
+    },
+    read: (scope, path, range) => inner.read(scope, path, range),
+    write: (scope, path, change, by) => inner.write(scope, path, change, by),
+  });
+  const s = await stage({
+    config: "limits:\n  turn:\n    calls: 2\n",
+    filesPort,
+    files: { ".agents/chief.md": chief("say, lamp_check"), ".agents/keeper.md": standing("keeper") },
+    tools: TOOLS,
+    answers: by({
+      chief: [say("@keeper", "Fixture words: trim the lamp.", false, "s-1"), call("lamp_check", {}, "c-1"), reply("Fixture reply: never sent.")],
+      keeper: [{ pieces: [{ hold: second }, { text: "Fixture keeper: the lamp is trimmed." }] }],
+    }),
+  });
+
+  // The lead's two calls make the turn's two while the piece's first is under way: the run ends at the limit, the piece at work.
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome).toMatchObject({ status: "limit", limit: { limit: "calls", per: "turn", max: 2, value: 2 } });
+  at.armed = true;
+  const next = s.turn(request("t1", { lead: "chief", resume: { more: { calls: 1 } } }));
+  await at.reached.opened;
+  second.open();
+  expect(await ended(s, "keeper")).toEqual({ status: "done" });
+  at.go.open();
+
+  // The two of the earlier run, and the piece's one made as the continue began, are the continue's three: its lead's next call is not made.
+  expect((await next).outcome).toMatchObject({ status: "limit", limit: { limit: "calls", per: "turn", max: 3, value: 3 } });
+  // What the continue wrote as spent holds the piece's call: a run that goes on from it starts at three.
+  expect((await s.turn(request("t1", { lead: "chief", resume: { more: { calls: 1 } } }))).outcome).toMatchObject({ status: "limit", limit: { limit: "calls", per: "turn", max: 3, value: 3 } });
+});
+
+for (const end of ["stopped", "limit", "released"] as const) {
+  test(`a piece tagged with a turn whose run ended ${end === "stopped" ? "on a stop" : end === "limit" ? "on its time" : "with its reply released"}, that begins after it, ${end === "released" ? "works as any piece does" : "does not work: it ends as that run did, with no request"}`, async () => {
+    const first = gate();
+    const lead = gate();
+    const asked: RecordedRequest[] = [];
+    const s = await stage({
+      ...(end === "limit" ? { config: "limits:\n  turn:\n    seconds: 60\n" } : {}),
+      files: { ".agents/chief.md": chief("say"), ".agents/keeper.md": standing("keeper") },
+      answers: by(
+        {
+          chief: [say("@keeper", "Fixture words: trim the first lamp.", false, "s-0"), reply("Fixture reply: the first lamp."), { pieces: [{ hold: lead }, { text: "<reply>Fixture reply: the second lamp.</reply>" }] }],
+          keeper: [{ pieces: [{ hold: first }, { text: "Fixture keeper: the first lamp is trimmed." }] }, words("Fixture keeper: the second lamp is trimmed.")],
+        },
+        asked,
+      ),
+    });
+    // The keeper's piece tagged with t0 is at work when t1 begins.
+    expect((await s.turn(request("t0", { lead: "chief" }))).outcome.status).toBe("released");
+    const stop = new AbortController();
+    const turn = s.turn(request("t1", { lead: "chief" }), new WatchedSink(s.clock), stop.signal);
+    await calling(s, "chief", 3);
+    // The user's words under t1 wait for the keeper's next piece.
+    expect(await s.harness.live.tell(USER, CHAT, "@keeper", "Fixture words: trim the second lamp.")).toBe("inbox");
+    if (end === "stopped") stop.abort();
+    if (end === "limit") {
+      await s.clock.idle();
+      s.clock.advance(60_000);
+    }
+    lead.open();
+    expect((await turn).outcome.status).toBe(end);
+
+    first.open();
+    let pieces: string[] = [];
+    for (let tries = 0; tries < 100 && (pieces.length === 0 || pieces.includes("working")); tries += 1) {
+      await s.clock.idle();
+      pieces = (await s.harness.sessions.stretches(USER, CHAT, "t1")).map((one) => one.status);
+    }
+    expect(pieces).toEqual([end === "released" ? "done" : end]);
+    expect(asked.filter((r) => whom(r) === "keeper")).toHaveLength(end === "released" ? 2 : 1);
+  });
+}
+
+test("once the turn's run has ended, nothing a piece of its writer that stands was laid reaches the turn: what it writes after shows nowhere, and no reply of the turn goes out", async () => {
+  const lead = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [write_reply]\nwriter: scribe\n---\nFixture chief: you run the turn.\n";
+  const late = gate();
+  const s = await stage({
+    files: { ".agents/chief.md": lead, ".agents/scribe.md": standing("scribe", "say") },
+    answers: by({
+      chief: [call("write_reply", { brief: "Fixture brief: the quay.", live: true }, "w-1"), words("Fixture chief: the scribe asks; the turn ends here.")],
+      // The writer laid for the live part asks back; it is still at work, laid so, once the turn has ended with no reply.
+      scribe: [say("@chief", "Fixture scribe: which quay?", true, "q-1"), { pieces: [{ hold: late }, { text: "Fixture scribe: the south quay." }] }],
+    }),
+  });
+  const sink = new WatchedSink(s.clock);
+  expect((await s.turn(request("t1", { lead: "chief" }), sink)).outcome.status).toBe("no-reply");
+  const told = s.told.length;
+  await calling(s, "scribe", 2);
+
+  late.open();
+  expect(await ended(s, "scribe")).toEqual({ status: "done" });
+  await s.clock.idle();
+
+  expect(sink.text).toBe("");
+  expect(sink.finished).toEqual([]);
+  expect(s.told.slice(told).map((one) => one.kind)).not.toContain("released");
+  expect(await Bun.file(join(s.dir, "files", "chats", CHARACTER, CHAT, "sessions/s1/turns/t1/output/reply.md")).exists()).toBe(false);
+});
+
+test("while the turn's run is open, what is left under its limits is in limits.left as a piece tagged with it reads it", async () => {
+  const lead = gate();
+  const asked: RecordedRequest[] = [];
+  const s = await stage({
+    config: "limits:\n  turn:\n    calls: 3\n",
+    files: { ".agents/chief.md": chief(""), ".agents/keeper.md": standing("keeper", "lamp_check"), ".rules/last-call.md": "---\ndescription: Fixture - one call is left.\nagents: [keeper]\nfact: limits.left <= 1\nat: after-message\n---\nFixture rule: one call is left.\n" },
+    tools: TOOLS,
+    answers: by({ chief: [{ pieces: [{ hold: lead }, { text: "<reply>Fixture reply: the night is calm.</reply>" }] }], keeper: [call("lamp_check", {}, "k-1"), words("Fixture keeper: the lamp is trimmed.")] }, asked),
+  });
+  const turn = s.turn(request("t1", { lead: "chief" }));
+  await calling(s, "chief");
+  expect(await s.harness.live.tell(USER, CHAT, "@keeper", "Fixture words: trim the lamp.")).toBe("woken");
+
+  // The lead's call under way and the piece's first leave one of the turn's three: the rule fires, and its words go with the piece's next request.
+  expect(await ended(s, "keeper")).toEqual({ status: "done" });
+  const keeper = asked.filter((r) => whom(r) === "keeper");
+  expect(keeper.map((r) => all(r).includes("Fixture rule: one call is left."))).toEqual([false, true]);
+  lead.open();
+  expect((await turn).outcome.status).toBe("released");
+});
+
+test("while the turn's run is open, a piece tagged with it hands on a part of the turn's draft by name, reply:<part>, as it stands", async () => {
+  const asked: RecordedRequest[] = [];
+  const s = await stage({
+    files: { ".agents/chief.md": chief("window_write, say"), ".agents/keeper.md": standing("keeper", "say"), ".agents/watch.md": standing("watch") },
+    answers: by(
+      {
+        chief: [call("window_write", { window: "reply", part: "opening", text: "Fixture opening: the lamp is lit." }, "ww-1"), say("@keeper", "Fixture words: tell the watch.", true, "s-1"), reply("Fixture reply: the watch is told.")],
+        keeper: [call("say", { to: "@watch", text: "Fixture words: read the opening.", attach: ["reply:opening"], wait: true }, "k-1"), words("Fixture keeper: the watch has it.")],
+        watch: [words("Fixture watch: the lamp is lit.")],
+      },
+      asked,
+    ),
+  });
+
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+
+  const watch = asked.filter((r) => whom(r) === "watch");
+  expect(watch).toHaveLength(1);
+  expect(all(watch[0]!)).toContain("Fixture opening: the lamp is lit.");
+});
+
+test("while the turn's run is open, a piece tagged with it that reads a view of the prompt being written waits for its write, and reads it whole", async () => {
+  const persona = "Fixture persona: Mara is a salvage diver who will not go below the third rope.";
+  const prompt: PromptMessage[] = [
+    { role: "system", content: "Fixture preset: two paragraphs at most." },
+    { role: "system", content: persona },
+    { role: "user", content: "I check the rope before the dive." },
+  ];
+  const blocks: RawBlock[] = [{ name: "Persona", type: "persona_description", role: "system", text: persona, kind: "persona" }];
+  const views = gate();
+  /** What reached the files of the view, in order: its write once done, and the piece's read. */
+  const order: string[] = [];
+  const filesPort = (inner: FilesPort): FilesPort => ({
+    layers: (scope) => inner.layers(scope),
+    places: (scope, agent) => inner.places(scope, agent),
+    find: (scope, query) => inner.find(scope, query),
+    read: (scope, path, range) => {
+      if (path.endsWith("/persona.md")) order.push("read");
+      return inner.read(scope, path, range);
+    },
+    write: async (scope, path, change, by) => {
+      if (by !== "harness" || !path.endsWith("/persona.md")) return inner.write(scope, path, change, by);
+      // The view's write waits until the piece's read of it has begun, and the event loop has turned.
+      await views.opened;
+      const done = await inner.write(scope, path, change, by);
+      order.push("written");
+      return done;
+    },
+  });
+  const s = await stage({
+    filesPort,
+    // The views are of the prompt as the lead is given it.
+    files: { ".agents/chief.md": "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [say]\ngiven:\n  - prompt:*\n---\nFixture chief: you run the turn.\n", ".agents/keeper.md": standing("keeper", "file_read") },
+    answers: by({
+      chief: [say("@keeper", "Fixture words: read who dives.", true, "s-1"), reply("Fixture reply: the diver is known.")],
+      keeper: [call("file_read", { path: "sessions/s1/turns/t1/persona.md" }, "f-1"), words("Fixture keeper: she is a diver.")],
+    }),
+  });
+  const req = request("t1", { lead: "chief", prompt });
+  // The prompt with the chat application's block that marks the persona's slot: its view is persona.md.
+  await s.host.givePrompt(req.scope, { messages: prompt, blocks });
+  const turn = s.harness.answer(req, new WatchedSink(s.clock), new AbortController().signal);
+  await s.trace.seen(() => s.trace.of("tool_started").some((record) => record.agent?.key === "keeper" && record.event.tool === "file_read"));
+  await s.clock.idle();
+  views.open();
+
+  expect((await turn).status).toBe("released");
+  expect(order).toEqual(["written", "read"]);
+  expect(answered(s, "keeper", "file_read").join("\n")).toContain(persona);
+});
+
+test("while the turn's run is open, a rule's memory is the turn's in each piece tagged with it: a rule a piece fired, again only after two turns, does not fire in the next piece in that turn", async () => {
+  const lead = gate();
+  const asked: RecordedRequest[] = [];
+  const s = await stage({
+    files: { ".agents/chief.md": chief(""), ".agents/keeper.md": standing("keeper"), ".rules/keeper-note.md": "---\ndescription: Fixture - a note for the keeper.\nagents: [keeper]\nat: run-start\nrepeat: after 2 turns\n---\nFixture rule: mind the tide.\n" },
+    answers: by({ chief: [{ pieces: [{ hold: lead }, { text: "<reply>Fixture reply: the night is calm.</reply>" }] }], keeper: [words("Fixture keeper: the first lamp."), words("Fixture keeper: the second lamp.")] }, asked),
+  });
+  const turn = s.turn(request("t1", { lead: "chief" }));
+  await calling(s, "chief");
+
+  expect(await s.harness.live.tell(USER, CHAT, "@keeper", "Fixture words: trim the first lamp.")).toBe("woken");
+  await s.trace.seen(() => s.trace.of("agent_ended").filter((record) => record.agent?.key === "keeper").length >= 1);
+  expect(await s.harness.live.tell(USER, CHAT, "@keeper", "Fixture words: trim the second lamp.")).toBe("woken");
+  await s.trace.seen(() => s.trace.of("agent_ended").filter((record) => record.agent?.key === "keeper").length >= 2);
+
+  // Each piece continues its session, so the second's request carries the first's; the rule fired once, in the first.
+  expect(s.trace.of("rule_fired").filter((record) => record.event.firing.rule === "keeper-note").map((record) => record.event.firing.agent.key)).toEqual(["keeper"]);
+  lead.open();
+  expect((await turn).outcome.status).toBe("released");
 });

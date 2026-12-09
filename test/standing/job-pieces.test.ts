@@ -1,9 +1,10 @@
 // A job and the pieces of standing sessions' work its words wake (the patch's design, 4.44's rulings):
 // its first agent gives its place in the chat's line back once its work is over, while the job waits
 // on what it woke; its time does not run while it waits in that line, for its own session's piece as
-// for its first agent; and a piece its words woke is its work, held to its limits and stopped by its
-// stop, while the open turn that piece is tagged with does not count it. Every name and text is
-// invented.
+// for its first agent; and a piece its words woke is its work, held to its limits, its pause, its time
+// and its stop, while the open turn that piece is tagged with does not count it. What the job reports
+// it spent is its own agents' alone: the piece reports its own through its own run. Every name and
+// text is invented.
 import { expect, test } from "bun:test";
 import type { JobView } from "../../src/contract";
 import { type Answer, gate, type RecordedRequest } from "../../src/testing/rig";
@@ -183,4 +184,58 @@ test("a piece a job's words woke is stopped by the job's stop", async () => {
 
   expect(await ended(s, "keeper")).toEqual({ status: "stopped" });
   expect(await over(s, id)).toMatchObject({ state: "cancelled" });
+});
+
+test("a job that woke a piece reports its own agents' calls alone: the piece's are reported by its own run", async () => {
+  const s = await stage({
+    files: { ".agents/scout.md": scout("say"), ".agents/keeper.md": standing("keeper", "lamp_check") },
+    tools: TOOLS,
+    answers: by({ scout: [call("say", { to: "@keeper", text: "Fixture words: trim the lamp." }, "s-1"), words("Fixture scout: word is sent.")], keeper: [call("lamp_check", {}, "k-1"), words("Fixture keeper: the lamp is trimmed.")] }),
+  });
+  const id = await started(s, "scout", "Fixture brief: send word to the keeper.");
+
+  expect(await over(s, id)).toMatchObject({ state: "done", usage: { calls: 2 } });
+  const piece = s.trace.of("run_started").find((record) => record.event.run === "stretch")?.run;
+  expect(piece).toBeDefined();
+  expect(s.trace.of("run_ended").find((record) => record.run === piece)?.event.outcome.usage).toMatchObject({ calls: 2 });
+});
+
+test("a job's pause holds a piece its words woke before its next request, and its letting go lets the piece go on", async () => {
+  const held = gate();
+  const asked: RecordedRequest[] = [];
+  const s = await stage({
+    files: { ".agents/scout.md": scout("say"), ".agents/keeper.md": standing("keeper", "lamp_check") },
+    tools: TOOLS,
+    answers: by({ scout: [call("say", { to: "@keeper", text: "Fixture words: trim the lamp." }, "s-1"), words("Fixture scout: word is sent.")], keeper: [{ pieces: [{ hold: held }, { call: "lamp_check", args: {}, id: "k-1" }] }, words("Fixture keeper: the lamp is trimmed.")] }, asked),
+  });
+  const id = await started(s, "scout", "Fixture brief: send word to the keeper.");
+  await calling(s, "keeper");
+  expect(s.harness.live.pause(USER, id)).toBe(true);
+
+  held.open();
+  await s.trace.seen((record) => record.agent?.key === "keeper" && record.event.kind === "paused");
+  expect(asked.filter((r) => whom(r) === "keeper")).toHaveLength(1);
+
+  expect(s.harness.live.letGo(USER, id)).toBe(true);
+  expect(await ended(s, "keeper")).toEqual({ status: "done" });
+  expect(await over(s, id)).toMatchObject({ state: "done" });
+});
+
+test("a job's time running out reaches a piece its words woke while it is at work: it ends at that limit, and so does the job", async () => {
+  const held = gate();
+  const s = await stage({
+    files: { ".agents/scout.md": scout("say"), ".agents/keeper.md": standing("keeper") },
+    answers: by({ scout: [call("say", { to: "@keeper", text: "Fixture words: trim the lamp." }, "s-1"), words("Fixture scout: word is sent.")], keeper: [{ pieces: [{ hold: held }, { text: "Fixture keeper: the lamp is trimmed." }] }] }),
+  });
+  const id = await started(s, "scout", "Fixture brief: send word to the keeper.", { time: 60 });
+  await calling(s, "keeper");
+  // The job's agent has ended: the job waits on the piece its words woke, its clock running.
+  await s.trace.seen((record) => record.agent?.definition === "scout" && record.event.kind === "agent_ended");
+  await s.clock.idle();
+
+  s.clock.advance(60_000);
+  held.open();
+
+  expect(await ended(s, "keeper")).toEqual({ status: "limit", limit: expect.objectContaining({ limit: "time", per: "job" }) });
+  expect(await over(s, id)).toMatchObject({ limit: { limit: "time", per: "job" } });
 });

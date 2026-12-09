@@ -75,7 +75,7 @@ test("a database pi durable 1.7.0 wrote is kept beside itself as it stood, then 
     // The session's conversation is the one the earlier build made: its first turn and this one are in it.
     const seat = await open(file);
     try {
-      const scene = await seat.find("s1");
+      const scene = await seat.find("s1", BACKGROUND_CONTEXT);
       expect(scene).toBeDefined();
       const entries = await (await seat.harness.conversation(scene!, BACKGROUND_CONTEXT))!.entries({ order: "ascending" }, 500, undefined, BACKGROUND_CONTEXT);
       const answers = entries.items.filter((entry) => entry.kind === "pi.assistant").map((entry) => JSON.stringify(entry.model));
@@ -149,7 +149,7 @@ test("a reader refuses a database below this pi durable's schema with seat_behin
   await (await open(file)).close();
   const reader = await open(file, true);
   try {
-    expect(await reader.find("s1")).toBeDefined();
+    expect(await reader.find("s1", BACKGROUND_CONTEXT)).toBeDefined();
   } finally {
     await reader.close();
   }

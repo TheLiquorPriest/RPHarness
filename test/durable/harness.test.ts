@@ -44,14 +44,14 @@ test("a turn on a host with a place for each root session's database runs its le
   const seat = await Seat.open({ file, restartLimit: 5, progressMs: 100, persistWithinMs: 1000, report: () => undefined });
   try {
     const conversations: readonly ConversationRecord[] = await seat.harness.commit(async (tx) => (await tx.scanConversations({}, 100)).items, BACKGROUND_CONTEXT);
-    const scene = await seat.conversation("s1");
+    const scene = await seat.conversation("s1", BACKGROUND_CONTEXT);
     const owned = conversations.filter((record) => record.owner?.conversationId === scene);
     expect(owned.length).toBe(1);
     // The sub-agent's work, its continuation by the message among it, is in its own conversation.
     const entries = await (await seat.harness.conversation(owned[0]!.id, BACKGROUND_CONTEXT))!.entries({ order: "ascending" }, 100, undefined, BACKGROUND_CONTEXT);
     const answers = entries.items.filter((entry) => entry.kind === "pi.assistant").map((entry) => JSON.stringify(entry.model));
     expect(answers.some((text) => text.includes("At twenty feet the jump fails."))).toBe(true);
-    expect(await seat.live()).toEqual([]);
+    expect(await seat.live(BACKGROUND_CONTEXT)).toEqual([]);
   } finally {
     await seat.close();
   }

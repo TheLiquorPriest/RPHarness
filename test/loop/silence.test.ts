@@ -16,7 +16,7 @@ async function silentTurn(silenceMs: number): Promise<{ sink: SinkRecorder; star
   const alive = new KeepAlive({ sink, clock, silenceMs, still: ({ elapsed }) => `Fixture: still working (${elapsed}).` });
   const reply = new TagReply({ tags, sink: alive.sink, heldSentences: 0, tailSentences: DEFAULT_SETTINGS.tailSentences, onReleased: () => alive.sink.finish({ calls: 2, input: 0, cacheRead: 0, cacheWrite: 0, output: 0 }) });
   const consult = tool("consult", async (_args, ctx) => (await clock.sleep(12 * MINUTE, ctx.signal), said("consulted")));
-  const { runner } = rigAgent(author, [{ pieces: [{ text: "<intent>Consult first.</intent>" }, { call: "consult" }] }, { pieces: [{ text: "<reply>At last, the answer.</reply>" }] }], { clock, tools: [consult], channel: reply });
+  const { runner } = await rigAgent(author, [{ pieces: [{ text: "<intent>Consult first.</intent>" }, { call: "consult" }] }, { pieces: [{ text: "<reply>At last, the answer.</reply>" }] }], { clock, tools: [consult], channel: reply });
   const startedAt = clock.now();
   alive.start();
   const outcome = await clock.settle(runner.start({ messages: [user("Take your time.")] }).done);

@@ -16,6 +16,7 @@ import { join } from "node:path";
 import type { DurablePort, Log, Scope } from "../../src/contract";
 import { type SeatSettings, Seats } from "../../src/durable/seats";
 import { StandingRecords } from "../../src/durable/standing";
+import { machineClock } from "../../src/hosts/folder/basics";
 import type { RequestPoint } from "../../src/loop/types";
 import type { KeptWindow } from "../../src/loop/window";
 import type { HandedItems, LineOf, SessionRecord } from "../../src/standing/api";
@@ -44,7 +45,7 @@ async function stretch(record: SessionRecord, turn: string, on: LineOf, words: s
   const given = await record.give({ to: KEY, from: { owner: true }, text: words, attached: [], turn, wake: true, urgent: false });
   const begun = await record.begin({ turn, cause: { run: `run-${turn}`, turn }, line: on, took: [given.id] });
   await record.handed(begun.record.id, handed);
-  const rig = rigAgent({ id: "keeper-1", definition: "keeper" }, [{ pieces: [{ text: answer }] }], { loop: begun.loop });
+  const rig = await rigAgent({ id: "keeper-1", definition: "keeper" }, [{ pieces: [{ text: answer }] }], { loop: begun.loop });
   const outcome = await rig.runner.start({ messages: [user(words)] }).done;
   expect(outcome).toMatchObject({ status: "done", text: answer });
   await record.end(begun.record.id, "done", { usage: USAGE, words: answer });
@@ -54,14 +55,14 @@ async function stretch(record: SessionRecord, turn: string, on: LineOf, words: s
 if (process.env.STANDING_CHILD !== undefined) {
   // The process that is killed: two items given, a stretch that takes the first, a call that ran, and its next request, where it says so and waits.
   const port = portOver(process.env.STANDING_CHILD);
-  const records = new StandingRecords(new Seats(port, LOG, SETTINGS), port, () => SETTINGS, LOG);
+  const records = new StandingRecords(new Seats(port, LOG, SETTINGS), port, () => SETTINGS, LOG, machineClock);
   const record = await records.open(scopeOf("c-1"), KEY, async () => []);
   const first = await record.give({ to: KEY, from: { owner: true }, text: "Light the lamp.", attached: [], turn: "t1", wake: true, urgent: false });
   await record.give({ to: KEY, from: { owner: true }, text: "And trim the wick.", attached: [], turn: "t1", wake: false, urgent: false });
   const begun = await record.begin({ turn: "t1", cause: { run: "run-t1", turn: "t1" }, line: line("t1"), took: [first.id] });
   record.keepWindow(begun.record.id, { things: [], opened: [{ name: "log", seen: 0 }] } as KeptWindow);
   const tools = [tool("note_read", async () => said("The oil is low."))];
-  const rig = rigAgent({ id: "keeper-1", definition: "keeper" }, [{ pieces: [{ call: "note_read", args: { note: "oil" }, id: "n-1" }] }, () => {
+  const rig = await rigAgent({ id: "keeper-1", definition: "keeper" }, [{ pieces: [{ call: "note_read", args: { note: "oil" }, id: "n-1" }] }, () => {
     process.stdout.write("asked\n");
     return new Promise(() => undefined);
   }], { loop: begun.loop, tools });
@@ -80,7 +81,7 @@ if (process.env.STANDING_CHILD !== undefined) {
     dir = await mkdtemp(join(tmpdir(), "rph-standing-"));
     const port = portOver(dir);
     seats = new Seats(port, LOG, SETTINGS);
-    return { records: new StandingRecords(seats, port, () => SETTINGS, LOG), port };
+    return { records: new StandingRecords(seats, port, () => SETTINGS, LOG, machineClock), port };
   }
 
   test("a key's root session is `st-` and the key, every character outside [A-Za-z0-9_-] written `-`", async () => {
@@ -177,7 +178,7 @@ if (process.env.STANDING_CHILD !== undefined) {
       tell!("The dog is loose.");
       return said("The log is open.");
     })];
-    const rig = rigAgent({ id: "keeper-1", definition: "keeper" }, [{ pieces: [{ call: "note_read", args: { note: "log" }, id: "n-1" }] }, { pieces: [{ text: "Logged; the dog is in." }] }], { loop: job.loop, tools });
+    const rig = await rigAgent({ id: "keeper-1", definition: "keeper" }, [{ pieces: [{ call: "note_read", args: { note: "log" }, id: "n-1" }] }, { pieces: [{ text: "Logged; the dog is in." }] }], { loop: job.loop, tools });
     tell = (text) => rig.runner.tell(text);
     await rig.runner.start({ messages: [user("Log the night.")] }).done;
     await record.end(job.record.id, "done", { usage: USAGE, words: "Logged; the dog is in." });
@@ -223,7 +224,7 @@ if (process.env.STANDING_CHILD !== undefined) {
     const begun = await record.begin({ turn: "t1", cause: { run: "run-t1b", turn: "t1" }, line: line("t1"), took: waiting.map((item) => item.id) });
     expect(begun).toMatchObject({ first: false, since: "t1", window: { things: [], opened: [{ name: "log", seen: 0 }] } });
     expect(begun.record).toMatchObject({ base: cut!.id, took: [waiting[0]!.id] });
-    const rig = rigAgent({ id: "keeper-1", definition: "keeper" }, [{ pieces: [{ text: "Trimmed." }] }], { loop: begun.loop, tools: [tool("note_read", async () => said("The oil is low."))] });
+    const rig = await rigAgent({ id: "keeper-1", definition: "keeper" }, [{ pieces: [{ text: "Trimmed." }] }], { loop: begun.loop, tools: [tool("note_read", async () => said("The oil is low."))] });
     await rig.runner.start({ messages: [user("And trim the wick.")] }).done;
     await record.end(begun.record.id, "done", { usage: USAGE, words: "Trimmed." });
     expect(rig.scripted.requests[0]!.messages.filter((message) => message.role !== "system").map((message) => `${message.role}:${textOf(message)}`)).toEqual(["user:Light the lamp.", "assistant:", "toolResult:The oil is low.", "user:And trim the wick."]);
@@ -285,7 +286,7 @@ if (process.env.STANDING_CHILD !== undefined) {
     // At its first request the first stretch's work, its input with it, is summarized; its own input stays.
     const summary = user("Fixture summary: the lamp was lit.");
     const point: RequestPoint = { reserve: 0, resend: 0, check: (request) => (request.call === 1 ? [{ from: request.context.to, to: request.messages.length - 1, messages: [summary] }] : undefined) };
-    const rig = rigAgent({ id: "keeper-1", definition: "keeper" }, [{ pieces: [{ text: "Trimmed." }] }], { loop: two.loop, point });
+    const rig = await rigAgent({ id: "keeper-1", definition: "keeper" }, [{ pieces: [{ text: "Trimmed." }] }], { loop: two.loop, point });
     await rig.runner.start({ messages: [user("Trim the wick.")] }).done;
     expect(rig.scripted.requests[0]!.messages.filter((message) => message.role !== "system").map((message) => `${message.role}:${textOf(message)}`)).toEqual(["user:Fixture summary: the lamp was lit.", "user:Trim the wick."]);
     await record.end(two.record.id, "done", { usage: USAGE, words: "Trimmed." });
@@ -311,7 +312,7 @@ if (process.env.STANDING_CHILD !== undefined) {
     const next = await record.begin({ turn: "t2", cause: { run: "run-t2b", turn: "t2" }, line: line("t1", "t2"), took: waiting.map((item) => item.id) });
     expect(next.held).toEqual({ "file:log.md": "h-log-1" });
     expect(next.record.took).toEqual([first.id, second.id]);
-    const rig = rigAgent({ id: "keeper-1", definition: "keeper" }, [{ pieces: [{ text: "Trimmed." }] }], { loop: next.loop });
+    const rig = await rigAgent({ id: "keeper-1", definition: "keeper" }, [{ pieces: [{ text: "Trimmed." }] }], { loop: next.loop });
     await rig.runner.start({ messages: [user("Trim the wick.")] }).done;
     await record.end(next.record.id, "done", { usage: USAGE, words: "Trimmed." });
     expect(rig.scripted.requests[0]!.messages.filter((message) => message.role !== "system").map((message) => `${message.role}:${textOf(message)}`)).toEqual(["user:Light the lamp.", "assistant:Lit.", "user:Trim the wick."]);

@@ -969,6 +969,7 @@ export class Standing implements StandingApi {
         ...(plays !== undefined ? { plays } : {}),
         handle: nth > 1 ? `${safeKey(session.key)}-${nth}` : safeKey(session.key),
         loop: begun.loop,
+        loops: begun.loops,
         ...(purposed?.purpose !== undefined ? { purpose: purposed.purpose } : {}),
         ...(purposed?.leave !== undefined ? { leave: purposed.leave } : {}),
         stretch: { first: begun.first, ...(begun.since !== undefined ? { since: begun.since } : {}), ...(begun.sinceAt !== undefined ? { sinceAt: begun.sinceAt } : {}) },

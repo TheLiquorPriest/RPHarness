@@ -1,4 +1,4 @@
-// The agent runner: one agent on pi's `Agent` (§13.2, §13.3), with what RPH adds around pi's loop.
+// The agent runner: one agent on a seat's loop (§13.2, §13.3), with what RPH adds around pi's loop.
 // Per request, in pi's request hook (`prepareRequest`): the run's point before it, which may put
 // something in place of part of what the request carries, and is asked again when the provider
 // refuses the call as too long (§11); the request's context, the same for every request of the work
@@ -30,7 +30,7 @@
 // arguments cut short by the length limit, a call its hook blocked, a tool or the gate that threw),
 // the call is answered with the runner's texts or the gate's instead, which the harness reads from
 // files. A text the file does not have leaves the answer empty.
-import { Agent, runToolCall, type AfterToolCallContext, type AfterToolCallResult, type AgentEvent, type AgentMessage, type AgentOptions, type AgentRequestUpdate, type AgentTool, type AgentToolResult, type AgentTurnContext, type AgentTurnDecision, type BeforeToolCallContext, type BeforeToolCallResult, type StreamFn, type ThinkingLevel } from "@earendil-works/pi-agent-core";
+import { runToolCall, type AfterToolCallContext, type AfterToolCallResult, type AgentEvent, type AgentMessage, type AgentOptions, type AgentRequestUpdate, type AgentTool, type AgentToolResult, type AgentTurnContext, type AgentTurnDecision, type BeforeToolCallContext, type BeforeToolCallResult, type StreamFn, type ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { calculateCost } from "@earendil-works/pi-ai/models";
 import { contentText, createAssistantMessageEventStream, createInitialSystemMessage, getCurrentTools, isContextOverflow, toToolDeclaration, type Api, type AssistantMessage, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type SystemMessage, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
 import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, LimitName, ReaderSource, RequestPart, RuleAction, SentItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage, UsageCost } from "../contract";
@@ -215,11 +215,8 @@ export interface RunnerOptions {
    * under its limits. None: nothing is asked.
    */
   atRunEnd?(): Promise<string | undefined>;
-  /**
-   * The loop its work runs on: a seat's, over a conversation pi durable keeps (`src/durable/`).
-   * None: pi-agent-core's `Agent`, in memory.
-   */
-  loop?: LoopMaker;
+  /** The loop its work runs on: a seat's, over a conversation pi durable keeps or holds in memory (`src/durable/`). */
+  loop: LoopMaker;
   /**
    * What its calls go on once one was refused under its provider's policy and its retries are spent
    * (`calls.refusalFallback`): another connection, its model, its effort; or why none could be had.
@@ -482,13 +479,10 @@ export class AgentRunner {
       beforeToolCall: (context, signal) => this.#beforeTool(context, signal),
       afterToolCall: (context, signal) => this.#afterTool(context, signal),
       finishTurn: (turn) => this.#finishTurn(turn),
-      // Every rule due at one moment goes in with the same call.
-      followUpMode: "all",
-      steeringMode: "all",
       // pi's loop names itself to providers by default (OpenRouter's attribution headers); RPH's calls go out as the user's own.
       identity: { attribution: null },
     };
-    this.#pi = options.loop?.(made, [...this.#tools.values()], (tool) => options.texts.unfinished?.({ tool })) ?? new Agent(made);
+    this.#pi = options.loop(made, [...this.#tools.values()], (tool) => options.texts.unfinished?.({ tool }));
     this.#pi.subscribe((event) => this.#onEvent(event));
   }
 
@@ -1144,25 +1138,31 @@ export class AgentRunner {
     stint.calling = true;
     stint.writing.clear();
     this.#o.channel?.begin();
-    const request = this.#o.keep?.(this.#calls, context.messages, this.#opening, [...this.#tools.keys()]);
-    const tools = getCurrentTools(context.messages);
-    const declared = JSON.stringify(tools);
-    this.#emit(stint, {
-      kind: "call_started",
-      call: this.#calls,
-      connection: this.#on.connection,
-      model: model.id,
-      ...(settings.sampling !== undefined ? { sampling: settings.sampling } : {}),
-      ...(settings.maxTokens !== undefined ? { maxTokens: settings.maxTokens } : {}),
-      messages: context.messages.length,
-      tools: this.#tools.size,
-      ...(request !== undefined ? { request } : {}),
-      // The model layer's own estimate, so these weigh as its counts of a whole request do.
-      toolTokens: tokensOf(declared, this.#ratio()),
-      openingTokens: tokensOf(this.#o.instructions ?? "", this.#ratio()),
-      parts: this.#parts(context.messages, tools.length > 0 ? declared.length : 0),
-      ...(this.#lastEnded !== undefined ? { sinceLast: now() - this.#lastEnded } : {}),
-    });
+    // What RPH does of its own as the call begins (its request kept, its start recorded) breaking is RPH's failure, not the model's, whichever loop makes the call: it ends the work under that cause, as a request hook's does.
+    try {
+      const request = this.#o.keep?.(this.#calls, context.messages, this.#opening, [...this.#tools.keys()]);
+      const tools = getCurrentTools(context.messages);
+      const declared = JSON.stringify(tools);
+      this.#emit(stint, {
+        kind: "call_started",
+        call: this.#calls,
+        connection: this.#on.connection,
+        model: model.id,
+        ...(settings.sampling !== undefined ? { sampling: settings.sampling } : {}),
+        ...(settings.maxTokens !== undefined ? { maxTokens: settings.maxTokens } : {}),
+        messages: context.messages.length,
+        tools: this.#tools.size,
+        ...(request !== undefined ? { request } : {}),
+        // The model layer's own estimate, so these weigh as its counts of a whole request do.
+        toolTokens: tokensOf(declared, this.#ratio()),
+        openingTokens: tokensOf(this.#o.instructions ?? "", this.#ratio()),
+        parts: this.#parts(context.messages, tools.length > 0 ? declared.length : 0),
+        ...(this.#lastEnded !== undefined ? { sinceLast: now() - this.#lastEnded } : {}),
+      });
+    } catch (error) {
+      stint.failure = error instanceof Error ? error.message : String(error);
+      throw error;
+    }
     let source: Promise<AssistantMessageEventStream>;
     try {
       const layered: SimpleStreamOptions & LayerOptions = {

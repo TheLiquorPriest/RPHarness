@@ -32,8 +32,9 @@ test("a close leaves a turn's run parked in the middle of its model call: its ca
     const going = await s.turn(request("t1", { lead: "keeper", resume: {} }));
     expect(going.outcome.status).toBe("released");
     expect(going.sink.text).toContain("Fixture: the lamp is lit.");
-    // The cut call is made again from the work as it stood.
+    // The cut call is made again from the work as it stood: the empty answer pi durable kept of the call the close stopped is no answer of the agent's, and is not sent.
     expect(s.model.requests).toHaveLength(2);
+    expect(s.model.requests[1]!.messages.filter((message) => message.role === "assistant")).toEqual([]);
     expect(await s.harness.live.waiting(USER, CHAT)).toEqual([]);
   } finally {
     await s.close();
@@ -54,6 +55,8 @@ test("a close leaves a talk's run parked in the middle of its model call: its me
     const next = new WatchedSink();
     await s.harness.talk!(THREAD, "keeper", "Fixture: and now?", next);
     expect(next.text).toBe("Fixture: lit since dusk.");
+    // The thread shows the agent's one answer: the empty answer kept of the call the close stopped is none.
+    expect((await s.harness.talks!.read(THREAD)).entries.filter((entry) => entry.kind === "agent").map((entry) => entry.text)).toEqual(["Fixture: lit since dusk."]);
     expect(await s.harness.live.waiting(USER, CHAT)).toEqual([]);
   } finally {
     await s.close();

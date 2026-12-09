@@ -172,13 +172,16 @@ export type { RunAs };
 
 /**
  * A key's value for one run, by the one order (section 3.1): its value, `~` as null where `~` is a
- * value of none for the key; where it is set; and whether that is ours (the shipped level, or a whole
- * file read in its place), under which the profile in force stands (section 3.2).
+ * value of none for the key; where it is set; whether that is ours (the shipped level, or a whole
+ * file read in its place), under which the profile in force stands (section 3.2); and the section
+ * that set it (`""` the file's general keys, `as.job`, `session.<key>`), before which a less
+ * particular section's profile does not stand.
  */
 export interface Settled {
   value: JsonValue;
   source: DefinitionKeySource;
   ours: boolean;
+  section: string;
 }
 
 /** An entry of a mapping for one run (a tool, a skill, a name `given` lists): its name as the mapping writes it (`"*"`, a pattern), its state, where it is set, and whether that is ours. */
@@ -199,7 +202,8 @@ export interface SettledEntry {
  * `jobs`, a section's profile).
  */
 export interface DefinitionKeys {
-  key(file: FolderFileKind, path: string): Settled | undefined;
+  /** A key's value by the one order; with `only`, in that one section of the run's alone (`""` its general keys). */
+  key(file: FolderFileKind, path: string, only?: string): Settled | undefined;
   /** How one of `names` stands in a mapping: the entry's own name, a tool's `family` where one is given, the pattern of `speak` or `start` that matches with the longest part that is not `*`, then `"*"`. */
   entry(file: FolderFileKind, mapping: string, names: readonly string[], family?: string): SettledEntry | undefined;
   /** A mapping's entries in the order they are laid (section 2.1), each as it stands; none for `"*"`. */

@@ -91,8 +91,8 @@ function setting(path: string): Takes {
   return { type: "setting", def };
 }
 
-const LIMITS = ["calls", "tokensIn", "tokensOut", "seconds", "callTokensIn", "callTokensOut", "callSeconds", "toolRounds", "toolsPerAnswer", "toolsAtOnce", "messages"] as const;
-const SAMPLING = ["temperature", "topP", "topK", "frequencyPenalty", "presencePenalty", "repetitionPenalty"] as const;
+export const LIMITS = ["calls", "tokensIn", "tokensOut", "seconds", "callTokensIn", "callTokensOut", "callSeconds", "toolRounds", "toolsPerAnswer", "toolsAtOnce", "messages"] as const;
+export const SAMPLING = ["temperature", "topP", "topK", "frequencyPenalty", "presencePenalty", "repetitionPenalty"] as const;
 const YES_NO = ["yes", "no"] as const;
 const ON_OFF = ["on", "off"] as const;
 const GIVEN_STATES = ["on", "off", "first", "at-hand", "first-at-hand"] as const;

@@ -141,14 +141,15 @@ export class Keys implements DefinitionKeys {
   }
 
   #settled(place: Place, kind: FolderFileKind, section: string, path: string, value: JsonValue, line: number | undefined): Settled {
-    return { value, source: this.#source(place, kind, section, path.split("."), line), ours: !isUsers(place) };
+    return { value, source: this.#source(place, kind, section, path.split("."), line), ours: !isUsers(place), section };
   }
 
-  key(kind: FolderFileKind, path: string): Settled | undefined {
+  /** A key's value for this run by the one order; with `only`, in that one section of the run's alone (`""` its general keys), as a section's own key is put before the profile it names. */
+  key(kind: FolderFileKind, path: string, only?: string): Settled | undefined {
     const back = TAKEN_BACK[kind]?.(path) === true;
     const dot = path.lastIndexOf(".");
     const parent = dot < 0 ? undefined : path.slice(0, dot);
-    for (const section of sectionsOf(this.#run, kind)) {
+    for (const section of only === undefined ? sectionsOf(this.#run, kind) : [only]) {
       let passed = false;
       for (const place of this.#places(kind, path)) {
         if (passed && isUsers(place)) continue;

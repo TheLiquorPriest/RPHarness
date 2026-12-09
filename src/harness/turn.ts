@@ -405,9 +405,10 @@ export class Turn {
    * what each piece of a session's work tagged with the turn spends while the turn's run is open
    * (`limits`), so the turn's limits hold for those pieces too. One budget from the turn's making: a
    * piece counts into it from the moment the turn is open, before its run has read its limits, which
-   * it is given then (`Budget.hold`).
+   * it is given then (`Budget.hold`). It holds limits alone: calls and tokens, never a cost, which the
+   * turn's own count (`#budget`) reports.
    */
-  readonly #limits = new Budget("turn", {});
+  readonly #limits = new Budget("turn", {}, undefined, { limits: true });
   /** What the turn's own agents spend, counted into `#limits`: the turn's usage and its report. */
   #budget = new Budget("turn", {});
   /** What the turn's earlier runs spent (N-22): this run counts on from it, its time too. */

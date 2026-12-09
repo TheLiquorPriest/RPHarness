@@ -183,8 +183,7 @@ export class DurableLoop implements AgentLoop {
       return { output: ended.message.content, isError: true };
     }
     this.#begin(callId, tool, args);
-    const ending: CallEnding = code === undefined ? { ran: result.output ?? [], isError: result.isError === true } : { not: code === "tool_unavailable" ? "unavailable" : code === "invalid_arguments" ? "invalid" : code === "blocked" ? "blocked" : "failed" };
-    const answer = await this.#calls.after(callId, tool, args, ending, signal);
+    const answer = await this.#calls.after(callId, tool, args, endingOf(result, code), signal);
     const began = this.#begun.get(callId);
     const durationMs = began === undefined ? undefined : Date.now() - began;
     this.#pending.delete(callId);
@@ -210,6 +209,30 @@ export class DurableLoop implements AgentLoop {
       ...(result.usage !== undefined ? { usage: result.usage } : {}),
       ...(answer.terminate ? { control: { terminate: true } } : {}),
     };
+  }
+
+  /** Runs a tool found through `tool_use` as a call nested under the carrier's call `callId` (Pi's `executeTool`); settles once it ended. */
+  found(callId: string, tool: LoopHeldTool, args: JsonObject): Promise<void> {
+    return this.#seat.found(this, callId, tool, args);
+  }
+
+  /** Before a found tool's call nested under the carrier's call `parent` (Pi's `beforeTool`): the runner's steps before it, under the carrier's call. */
+  async beforeFound(parent: string, tool: string, args: JsonObject, signal: AbortSignal | undefined): Promise<{ block?: string; arguments?: JsonObject } | undefined> {
+    const decided = await this.#calls.before(parent, tool, args, signal, false);
+    if (decided === undefined) return undefined;
+    return "block" in decided ? { block: BLOCKED } : { arguments: decided.args };
+  }
+
+  /** A found tool's call nested under the carrier's call `parent` (Pi's `execute`): its tool, in the carrier's place. */
+  async executeFound(parent: string, tool: string, args: JsonObject, signal: AbortSignal | undefined): Promise<ToolExecutionResult> {
+    const ran = await this.#calls.execute(parent, tool, args, signal);
+    return { output: ran.content, ...(ran.error === true ? { isError: true } : {}), ...(ran.usage !== undefined ? { usage: ran.usage } : {}) };
+  }
+
+  /** After a found tool's call nested under the carrier's call `parent` (Pi's `afterTool`): the runner's steps after it, under the carrier's call, whose answer the carrier gives. */
+  async afterFound(parent: string, tool: string, args: JsonObject, result: ToolExecutionResult, code: string | undefined, signal: AbortSignal | undefined): Promise<ToolExecutionResult> {
+    const answer = await this.#calls.after(parent, tool, args, endingOf(result, code), signal);
+    return { output: answer.content, isError: answer.isError, ...(answer.details !== undefined ? { details: answer.details } : {}) };
   }
 
   /** The runner's words for the arguments a call sent that its tool was handed without (`left_out`); none says nothing. */
@@ -489,6 +512,12 @@ export class DurableLoop implements AgentLoop {
     }
     return placed;
   }
+}
+
+/** How a call ended before the steps after it, from Pi's result and the diagnostic code it ended the call with (none where its tool ran); a call Pi cut off is a failure here, its words the runner's. */
+function endingOf(result: ToolExecutionResult, code: string | undefined): CallEnding {
+  if (code === undefined) return { ran: result.output ?? [], isError: result.isError === true };
+  return { not: code === "tool_unavailable" ? "unavailable" : code === "invalid_arguments" ? "invalid" : code === "blocked" ? "blocked" : "failed" };
 }
 
 /** The mark a call the runner's steps before it blocked is blocked with: the harness's own, never read by a model (its words are given after it). */

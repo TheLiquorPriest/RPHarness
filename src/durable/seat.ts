@@ -106,6 +106,9 @@ const SEAT_MODEL: Model<Api> = {
 /** The extension of RPH's own on every seat: its tools, tasks and hooks. */
 const RPH = "rph";
 
+/** The key of the one call a carrier's call (`tool_use`) nests under itself: its found tool, as itself. Pi names the nested call `<the carrier's call id>/found`. */
+const FOUND = "found";
+
 /** The memo of a call's tool task that says its counts were taken (`LoopCalls.before`'s `again`): a call is counted once, at its first pass. */
 const COUNTED = "rph.counted";
 
@@ -178,6 +181,8 @@ export class Seat {
   readonly #unfound = new WeakMap<DurableLoop, { inputs: AgentMessage[]; answers: AgentMessage[]; results: Map<string, AgentMessage> }>();
   /** Each tool by its name, registered in `rph` as it is declared to every agent of the run (`LoopTool.general`). */
   readonly #tools = new Map<string, ToolRegistration>();
+  /** The found tools each loop's conversation has enabled beyond its agent's own (`found`), in the order they were found: a loop made later on the conversation begins from its agent's own again (`#prepare`). */
+  readonly #enabled = new WeakMap<DurableLoop, string[]>();
   /** A loop not yet made for a conversation that a call of it waits for (a call a restart left to run again), by the conversation. */
   readonly #made = new Map<ConversationId, PromiseWithResolvers<DurableLoop>>();
   /** The extensions of wraps installed, by name (`rph.as.<digest>`): one for each set of tools as agents hold them. */
@@ -795,6 +800,29 @@ export class Seat {
     return awaitWithContext(made.promise, context);
   }
 
+  /**
+   * Runs a tool found through `tool_use` as a call nested under the carrier's call being run (Pi's
+   * `executeTool`, awaited): registered as every agent of the run is declared it, and enabled for the
+   * loop's conversation (never offered to its model), so Pi resolves it among the tools a call may call.
+   */
+  async found(loop: DurableLoop, callId: string, tool: LoopHeldTool, args: JsonObject): Promise<void> {
+    const call = this.#call();
+    if (call === undefined || call.api.callId !== callId) throw new Error(`A found tool runs inside its carrier's call ${callId}, which is not the call being run.`);
+    if (this.#tools.get(tool.name) === undefined) {
+      this.#tools.set(tool.name, this.#tool(tool));
+      this.#install();
+    }
+    const handle = await this.#conversation(loop.conversation, call.context);
+    const enabled = [...loop.tools.map((one) => one.name), ...(this.#enabled.get(loop) ?? [])];
+    if (!enabled.includes(tool.name)) {
+      const names = [...(this.#enabled.get(loop) ?? []), tool.name];
+      this.#enabled.set(loop, names);
+      const tools = [...loop.tools.map((one) => one.name), ...names].flatMap((name) => this.#tools.get(name) ?? []);
+      await handle.configure({ tools }, call.context);
+    }
+    await call.api.executeTool(tool.name, args, call.context, { key: FOUND });
+  }
+
   /** The tools a loop's conversation offers now, as Pi resolves them (its wraps applied), each as a request declares it: what the loop's requests open with. */
   async declared(loop: DurableLoop): Promise<Tool[]> {
     await this.#ready.get(loop);
@@ -840,7 +868,8 @@ export class Seat {
           hook(ToolTask, {
             // The steps before a call of an agent's own, asked of its loop: its counts (once, whatever wakes it again later), then the gate. A call that waits for its loop (a restart left it) waits, as long as its task does.
             beforeTool: async (call, api, hookContext) => {
-              if (call.parent !== undefined) return undefined;
+              // A found tool's call, nested under its carrier's, is asked about as itself, under the carrier's call: its carrier is running, so its loop is here.
+              if (call.parent !== undefined) return this.#loops.get(api.conversationId)?.beforeFound(call.parent.callId, call.name, argumentsOf(call.arguments), hookContext.abortSignal);
               const loop = await this.#loopFor(api.conversationId, hookContext);
               const again = (await api.memo<boolean>(COUNTED, hookContext)) === true;
               if (!again) await api.memo(COUNTED, true, hookContext);
@@ -848,9 +877,9 @@ export class Seat {
             },
             // Every result Pi writes, by its diagnostic code: what the model reads of it is the runner's, and none of Pi's words. A call of a conversation no agent of this process works on (its run ended at the open) keeps what Pi wrote, which its rebuilt work answers in the runner's words.
             afterTool: async (call, result, api, hookContext) => {
-              if (call.parent !== undefined) return undefined;
               const loop = this.#loops.get(api.conversationId);
               if (loop === undefined) return undefined;
+              if (call.parent !== undefined) return loop.afterFound(call.parent.callId, call.name, argumentsOf(call.arguments), result, result.diagnostics?.[0]?.code, hookContext.abortSignal);
               return loop.after(call.id, call.name, argumentsOf(call.arguments), result, result.diagnostics?.[0]?.code, hookContext.abortSignal);
             },
           }),
@@ -878,7 +907,9 @@ export class Seat {
       outputLimits: { maxBytes: Number.POSITIVE_INFINITY, maxLines: Number.POSITIVE_INFINITY },
       execute: async (args, api, callContext): Promise<ToolExecutionResult> => {
         const loop = await this.#loopFor(api.conversationId, callContext);
-        return this.inCall(api, loop, callContext, () => loop.execute(api.callId, held.name, argumentsOf(args), callContext.abortSignal));
+        // A found tool's call nested under its carrier's runs in the carrier's place.
+        const parent = api.callId.endsWith(`/${FOUND}`) ? api.callId.slice(0, -FOUND.length - 1) : undefined;
+        return this.inCall(api, loop, callContext, () => (parent !== undefined ? loop.executeFound(parent, held.name, argumentsOf(args), callContext.abortSignal) : loop.execute(api.callId, held.name, argumentsOf(args), callContext.abortSignal)));
       },
     });
   }

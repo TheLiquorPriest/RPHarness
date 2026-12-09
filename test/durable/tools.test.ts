@@ -4,8 +4,10 @@
 // and takes; two agents on one seat that hold a tool of one name differently are each offered it
 // as their own, and their requests declare it so; and what the seat registers a tool as is its
 // declaration to every agent of the run, whichever agent holds it first, so that a conversation
-// without its agent's wraps is never handed another agent's words. Every text is invented.
+// without its agent's wraps is never handed another agent's words; and a tool found through
+// `tool_use` runs as a call of Pi's own, nested under its carrier's. Every text is invented.
 import { expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ToolRegistration } from "@earendil-works/pi-durable";
 import type { Cursor } from "@earendil-works/pi-durable";
@@ -96,4 +98,28 @@ test("what a seat registers a tool as is its declaration to every agent, whichev
     }
   }
   expect(bases).toEqual([general, general]);
+});
+
+test("a tool found through tool_use runs as a call of Pi's own, nested under its carrier's call, as itself", async () => {
+  const lead = "---\nname: lead\ndescription: Fixture lead.\nmodel: default\ntools: [tool_search, tool_use]\n---\nFixture lead.\n";
+  const s = await stage({
+    durable: true,
+    files: { ".agents/lead.md": lead },
+    tools: { anchor_drop: { tier: "read", family: "harbour", description: "Fixture: says whether the anchor holds.", parameters: { properties: { depth: { type: "integer" } } }, run: async () => said("It holds.") } },
+    answers: [{ pieces: [{ call: "tool_use", args: { name: "anchor_drop", args: { depth: 4 } }, id: "u-1" }] }, { pieces: [{ text: "<reply>It holds.</reply>" }] }],
+  });
+  expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
+  const file = await s.env.durable!.file({ user: USER, chat: CHAT, session: "s1" });
+  await s.restart(true);
+  const db = new Database(file);
+  try {
+    // Pi's own record of each tool call it ran: the carrier's, and the found tool's beneath it.
+    const calls = db.query("select record from tasks where kind = 'pi.tool'").all().map((row) => (JSON.parse((row as { record: string }).record) as { input: Record<string, unknown> }).input);
+    expect(calls).toEqual([
+      { kind: "model", assistant: expect.any(Number), callId: "u-1" },
+      { kind: "nested", parent: expect.any(Number), parentCallId: "u-1", key: "found", call: { type: "toolCall", id: "u-1/found", name: "anchor_drop", arguments: { depth: 4 } } },
+    ]);
+  } finally {
+    db.close();
+  }
 });

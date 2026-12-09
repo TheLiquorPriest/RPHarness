@@ -33,6 +33,13 @@ export interface AgentLoop {
   followUp(message: AgentMessage): void;
   abort(): void;
   /**
+   * Runs a tool found through `tool_use` as a call nested under the carrier's call `callId`, by the
+   * engine's own steps for a call (a seat's: Pi's `executeTool`, through the same hooks as any call,
+   * which ask the runner's steps for it under the carrier's call), with `args` as its tool takes them;
+   * settles once it has ended. What the model reads of it is the runner's, kept under the carrier's call.
+   */
+  found(callId: string, tool: LoopHeldTool, args: JsonObject): Promise<void>;
+  /**
    * The tools its requests offer, each as a request declares it, as the engine under it resolves
    * them (a seat's loop: Pi, with each tool as its agent holds it): what the runner's opening declares
    * from its first request on. None: the runner declares its own.

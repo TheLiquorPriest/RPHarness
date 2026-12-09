@@ -420,8 +420,8 @@ export class AgentRunner {
   readonly #tools = new Map<string, LoopHeldTool>();
   /** Its tools as the runner runs them, by name. */
   readonly #own = new Map<string, LoopTool>();
-  /** The found tool each carrier's call is running as itself (`runAs`), by the carrier's call id. */
-  readonly #found = new Map<string, LoopTool>();
+  /** The found tool each carrier's call is running as itself (`runAs`), by the carrier's call id: the tool, the arguments it was sent (with what the harness added), and those its agent was handed it without that the call sent anyway. */
+  readonly #found = new Map<string, { tool: LoopTool; args: JsonObject; leftOut: readonly string[] }>();
   /** Its tools that carry a call of another tool (`LoopTool.carrier`). */
   readonly #carriers = new Set<string>();
   /** The opening block every request carries first: its instructions, and its tools as the model is told them (none when it has neither), as the engine under its loop resolves them from its first request on (`AgentLoop.declared`). The run's point never touches it (R-119). */
@@ -473,16 +473,7 @@ export class AgentRunner {
     this.#line = atOnce !== undefined ? new PlaceLine(atOnce) : undefined;
     for (const tool of options.tools ?? []) {
       this.#own.set(tool.name, tool);
-      this.#tools.set(tool.name, {
-        name: tool.name,
-        description: tool.description,
-        parameters: tool.parameters,
-        general: tool.general ?? { description: tool.description, parameters: tool.parameters },
-        ...(tool.sequential === true ? { sequential: true as const } : {}),
-        ...(tool.replay !== undefined ? { replay: tool.replay } : {}),
-        ...(tool.leftOut !== undefined && tool.leftOut.length > 0 ? { leftOut: tool.leftOut } : {}),
-        ...(tool.added !== undefined && tool.added.length > 0 ? { added: tool.added } : {}),
-      });
+      this.#tools.set(tool.name, heldOf(tool));
       if (tool.carrier === true) this.#carriers.add(tool.name);
     }
     this.#opening = createInitialSystemMessage(options.instructions, [...this.#tools.values()].map(toToolDeclaration));
@@ -1552,8 +1543,10 @@ export class AgentRunner {
    * back here as itself. A stop does not wait on the gate (a permission still asked, say): the call
    * never runs.
    */
-  async #before(id: string, name: string, args: JsonValue, signal: AbortSignal | undefined, again = false): Promise<CallBefore> {
+  async #before(id: string, name: string, given: JsonValue, signal: AbortSignal | undefined, again = false): Promise<CallBefore> {
     const stint = this.#stint;
+    // A found tool is asked about with the arguments its carrier sent it, those the harness added with them.
+    const args = this.#argsOf(id, name, given);
     if (stint === undefined || stint.halt !== undefined || stint.cut !== undefined) return { block: true };
     // A limit the work has spent past (tokens), here or above it, holds the tool and is named. A count of calls or of tool rounds is reached by the very call that asked for it, which was within the limit: it holds the next call (`#call`), not this call's tools (R-194).
     // The same call again, nothing written since, as many times in a row as `limits.repeats` says, ends the work at the loop's count, as a limit spent does.
@@ -1707,8 +1700,9 @@ export class AgentRunner {
    * before it blocked, a tool that failed in the engine's hands): the runner's words for it, held
    * to the bound as a tool's own answer is.
    */
-  async #after(id: string, name: string, args: JsonValue, ending: CallEnding, signal: AbortSignal | undefined): Promise<CallAnswer> {
+  async #after(id: string, name: string, given: JsonValue, ending: CallEnding, signal: AbortSignal | undefined): Promise<CallAnswer> {
     const stint = this.#stint;
+    const args = this.#argsOf(id, name, given);
     const own = "ran" in ending ? stint?.ran.get(id) : undefined;
     // A tool that answered after the work stopped: nothing more goes around its late answer.
     if (stint === undefined || stint.halt !== undefined || ("ran" in ending && own === undefined)) return { content: "ran" in ending ? ending.ran : [], isError: "ran" in ending ? ending.isError : true, terminate: false };
@@ -1913,9 +1907,11 @@ export class AgentRunner {
    * own list (`own`) waits for a place among its tool calls at once; a found tool runs in its
    * carrier's place (§6.8). Its answer is kept for the steps after it (`Stint.ran`).
    */
-  async #execute(callId: string, name: string, args: JsonValue, signal: AbortSignal | undefined, own = true): Promise<LoopToolResult> {
+  async #execute(callId: string, name: string, args: JsonValue, signal: AbortSignal | undefined): Promise<LoopToolResult> {
     const stint = this.#stint;
-    const tool = own ? this.#own.get(name) : this.#found.get(callId);
+    const found = this.#found.get(callId);
+    const own = found === undefined || found.tool.name !== name;
+    const tool = own ? this.#own.get(name) : found.tool;
     // Only a call of the work in flight runs; the engine makes no other.
     if (stint === undefined || tool === undefined) return { content: [] };
     let answered = false;
@@ -1953,9 +1949,12 @@ export class AgentRunner {
     if (free === undefined) return { content: [] };
     try {
       // The engine waits on a tool until it settles; a stop does not.
-      const ran = await untilAborted(this.#run(tool, args, ctx), signal);
+      const done = await untilAborted(this.#run(tool, args, ctx), signal);
       answered = true;
-      if (ran === undefined) return { content: [] };
+      if (done === undefined) return { content: [] };
+      // A found tool's answer says which arguments it was sent that its agent was handed it without, as a call of the agent's own list does.
+      const line = own || found.leftOut.length === 0 ? undefined : this.#o.texts.leftOut?.({ tool: tool.name, arguments: found.leftOut.join(", ") });
+      const ran = line === undefined || line === "" ? done : { ...done, content: [...done.content, { type: "text" as const, text: line }] };
       stint.ran.set(callId, ran);
       return ran;
     } finally {
@@ -1977,12 +1976,18 @@ export class AgentRunner {
     return free;
   }
 
+  /** The arguments the steps around a call see: a found tool's, those its carrier sent it (with what the harness added); any other's, as given. */
+  #argsOf(id: string, name: string, given: JsonValue): JsonValue {
+    const found = this.#found.get(id);
+    return found !== undefined && found.tool.name === name ? found.args : given;
+  }
+
   /**
-   * Runs the tool a carrier's call names (`tool_use`, §6.8) as itself, from inside that call, by the
-   * steps of a call of its own: its arguments checked against its own schema, then the steps before
-   * it, the tool without what it was handed without (`handedOnly`), and the steps after it, under its
-   * own name and the carrier's call id. It gives what the model reads of the call. Outside a
-   * carrier's call of the work in flight it runs nothing.
+   * Runs the tool a carrier's call names (`tool_use`, §6.8) as itself, from inside that call: its
+   * arguments checked against its own schema, then a call nested under the carrier's, which its
+   * loop's engine runs by its own steps for a call (`AgentLoop.found`), asking the runner's steps
+   * before and after it under its own name and the carrier's call id. It gives what the model reads
+   * of the call. Outside a carrier's call of the work in flight it runs nothing.
    */
   async runAs(tool: LoopTool, args: JsonValue, ctx: LoopToolCtx): Promise<LoopToolResult> {
     const stint = this.#stint;
@@ -2000,24 +2005,19 @@ export class AgentRunner {
       return answer;
     }
     const sent = typeof checked.args === "object" && checked.args !== null && !Array.isArray(checked.args) ? checked.args : {};
-    const before = await this.#before(callId, tool.name, sent, ctx.signal);
-    if (stint.halt !== undefined) return { content: [] };
-    let ending: CallEnding;
-    if (before !== undefined && "block" in before) ending = { not: "blocked" };
-    else {
-      const handed = handedOnly(tool, before?.args ?? sent);
-      this.#found.set(callId, tool);
-      const ran = await this.#execute(callId, tool.name, handed.args, ctx.signal, false);
+    // What its agent was handed it without reaches neither the engine nor the tool.
+    const handed = handedOnly(tool, sent);
+    this.#found.set(callId, { tool, args: sent, leftOut: handed.leftOut });
+    try {
+      await this.#pi.found(callId, heldOf(tool), handed.args);
+    } finally {
       this.#found.delete(callId);
-      const line = handed.leftOut.length === 0 ? undefined : this.#o.texts.leftOut?.({ tool: tool.name, arguments: handed.leftOut.join(", ") });
-      ending = { ran: line === undefined || line === "" ? ran.content : [...ran.content, { type: "text", text: line }], isError: ran.error === true };
     }
-    const answer = await this.#after(callId, tool.name, args, ending, ctx.signal);
     if (stint.halt !== undefined) return { content: [] };
     const kept = stint.results.get(callId);
     return {
-      content: answer.content,
-      ...(answer.isError ? { error: true as const } : {}),
+      content: stint.read.get(callId) ?? [],
+      ...(kept?.error === true ? { error: true as const } : {}),
       ...(kept?.details !== undefined ? { details: kept.details } : {}),
       ...(kept?.ask !== undefined ? { ask: kept.ask } : {}),
     };
@@ -2263,4 +2263,18 @@ function partsCall(messages: readonly AgentMessage[], from: number, to: number):
     if (message.role === "assistant") for (const part of message.content) if (part.type === "toolCall") calls.add(part.id);
   }
   return messages.some((message, at) => message.role === "toolResult" && calls.has(message.toolCallId) !== (at >= from && at < to));
+}
+
+/** A tool as its loop is handed it (`LoopHeldTool`): as the agent holds it, and as it is declared to every agent of the run. */
+function heldOf(tool: LoopTool): LoopHeldTool {
+  return {
+    name: tool.name,
+    description: tool.description,
+    parameters: tool.parameters,
+    general: tool.general ?? { description: tool.description, parameters: tool.parameters },
+    ...(tool.sequential === true ? { sequential: true as const } : {}),
+    ...(tool.replay !== undefined ? { replay: tool.replay } : {}),
+    ...(tool.leftOut !== undefined && tool.leftOut.length > 0 ? { leftOut: tool.leftOut } : {}),
+    ...(tool.added !== undefined && tool.added.length > 0 ? { added: tool.added } : {}),
+  };
 }

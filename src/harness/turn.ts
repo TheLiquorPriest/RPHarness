@@ -533,6 +533,8 @@ export class Turn {
   #inPlay = false;
   #front: string[] = [];
   #stopped = false;
+  /** RPH stopped in order and left the run where it stood, parked in its database (`leave`): its end is told as `closed`, never as stopped. */
+  #left = false;
   /** The turn's work is over: nothing of it is kept warm after. */
   #played = false;
   /** Fires as the turn is stopped: what stops work the turn starts outside a tool call (a sub-agent made again as the run goes on). */
@@ -634,7 +636,7 @@ export class Turn {
     } catch (error) {
       // A wait of the turn on its seat that its stop cut short ends it stopped, as a stop does: the work it waited for goes on to its end under the seat's own context.
       const cut = this.#stopped && this.#halt.signal.aborted && error instanceof Error && error.name === "AbortError";
-      if (!cut) env.log.error("A turn failed in the harness.", { turn: this.scope.turn, run: this.run, error: errorWords(error) });
+      if (!cut && !this.#left) env.log.error("A turn failed in the harness.", { turn: this.scope.turn, run: this.run, error: errorWords(error) });
       // A run that broke before it began says it began, its end after it.
       this.#begin();
       // One that broke because its session's database could not be opened (the session's lines are read from it first) says so, not hidden; for a copy not made, a record behind or one pi durable would not move on, in its line.
@@ -643,6 +645,8 @@ export class Turn {
       const notices = unopened ? lines(await this.#guidance?.part("tool-notices").catch(() => undefined)) : undefined;
       outcome = cut ? this.#outcome({ status: "stopped" }) : this.#outcome({ status: "failed", error: { code: "failed", detail: seatFailureWords(error, (name, fields) => notices?.line(name, fields)) ?? errorWords(error) } });
     }
+    // Left by RPH's orderly stop, its reply not out: the run is parked as it stood, and the host is told the application stopped and the turn can be gone on with.
+    if (this.#left && !this.#desk.released) outcome = this.#outcome({ status: "failed", error: { code: "closed", ...(this.#lastText !== undefined ? { text: this.#lastText } : {}) } });
     this.#played = true;
     this.#keep?.stop();
     // A run with no reply whose session's lines could not be written says so to the chat: they are tried once more first.
@@ -665,7 +669,7 @@ export class Turn {
     const begun = this.#file?.log.turn(this.scope.turn);
     if (begun !== undefined && !this.#refusedResume) this.#file?.add({ type: "spent", parent: begun.id, turn: begun.turn, usage: { ...this.#budget.used }, rounds: this.#budget.rounds, limits: { usage: { ...this.#limits.used }, rounds: this.#limits.rounds }, ms: (this.#earlier?.ms ?? 0) + env.clock.now() - this.#startedAt });
     // A run that ended unfinished, its reply not released, is kept to be gone on with (`Harness.resumable`), as the settings say.
-    const cause = this.#desk.released ? undefined : haltCauseOf(outcome);
+    const cause = this.#desk.released ? undefined : this.#left ? "restart" : haltCauseOf(outcome);
     if (begun !== undefined && !this.#refusedResume && cause !== undefined && this.#settings.resume.turns && this.#workFrom !== undefined && this.#leadOn !== undefined) {
       const shown = this.#channels.map((channel) => channel.shown).find((text) => text !== "") ?? "";
       this.#file?.add({ type: "halted", parent: begun.id, turn: begun.turn, cause, ...(outcome.error !== undefined ? { error: outcome.error as unknown as JsonObject } : {}), ...(outcome.limit !== undefined ? { limit: outcome.limit as unknown as JsonObject } : {}), shown, lead: { definition: this.#req.lead, ...this.#leadOn }, from: this.#workFrom, whole: this.#seat?.seat.kept === true });
@@ -703,6 +707,23 @@ export class Turn {
     this.#stopped = true;
     this.#halt.abort();
     for (const { work } of this.#working) work.stop();
+  }
+
+  /**
+   * RPH stops in order (its `close`, as an update stops it): the turn's run is left where it stands,
+   * as a restart leaves it, never stopped. Its seat is closed, which cuts a model call under way and
+   * leaves every task of the run live in its database: the next open finds it parked, and going on
+   * with the turn takes it up whole. Its answer says so (`closed`). A turn whose seat keeps nothing, not
+   * yet seated, or that the owner stopped, is stopped.
+   */
+  async leave(): Promise<void> {
+    const held = this.#seat;
+    if (held === undefined || !held.seat.kept || this.#stopped) {
+      this.stop();
+      return;
+    }
+    this.#left = true;
+    await held.close();
   }
 
   /** Whether the turn was stopped, or its own time ran out: nothing more of it starts. */

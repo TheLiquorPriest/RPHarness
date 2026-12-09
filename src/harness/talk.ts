@@ -21,7 +21,7 @@
 // session's lines: the work holds the thinking, each call's arguments whole and how each message
 // given at work joined it, which the lines do not.
 import type { AgentRef, JsonObject, JsonValue, ReplySink, RunScope, TalkEntry, TalksApi, TalkView, Usage, UserScope } from "../contract";
-import type { Seat } from "../durable/seat";
+import { type Seat, unclaimedAnswer } from "../durable/seat";
 import { failedOpen, type HeldSeat, type Seats } from "../durable/seats";
 import { seatFailureWords, unkeptOf } from "../durable/unkept";
 import { errorWords } from "../model/words";
@@ -63,6 +63,10 @@ interface Thread {
   run?: string;
   /** The sink of the newest message given to its agent at work: a run its work ended before taking is answered there. */
   late?: ReplySink;
+  /** RPH stopped in order: its run is left where it stands, parked in its database, and its message told `closed`. Set while its seat is held. */
+  leave?(): Promise<void>;
+  /** It was left so: nothing more of it runs here. */
+  left?: boolean;
 }
 
 /** What the store keeps of a thread. */
@@ -243,6 +247,10 @@ export class Talks {
       sink.error({ code: "failed", detail: said });
       return;
     }
+    thread.leave = async () => {
+      thread.left = true;
+      await held.close();
+    };
     try {
       const { seat } = held;
       // The talk's own steps on its seat run under the seat's own context: each is owed whole (its message stored before anything runs, what it owes read), and a stop of the thread stops its run, which the runner's signal ends.
@@ -258,12 +266,14 @@ export class Talks {
       }
       // A run takes what the thread was given and no run took, this message first; then, for as long as one that got to work ends owing an answer (it ended, at its end or at a limit, before taking what was given to it meanwhile), another, answered where the newest of that was given. A run stopped, or failed, is not followed: what it left unanswered is read so, and the next message's run takes it.
       let answer: ReplySink | undefined = sink;
-      while (answer !== undefined && !thread.stop.signal.aborted) {
+      const goesOn = (): boolean => !thread.stop.signal.aborted && thread.left !== true;
+      while (answer !== undefined && goesOn()) {
         const worked = await this.#once(scope, agent, answer, thread, seat, conversation, made);
-        answer = worked && !thread.stop.signal.aborted && (await seat.owed(conversation, context)) ? (thread.late ?? answer) : undefined;
+        answer = worked && goesOn() && (await seat.owed(conversation, context)) ? (thread.late ?? answer) : undefined;
         thread.late = undefined;
       }
     } finally {
+      thread.leave = undefined;
       held.release();
     }
   }
@@ -322,7 +332,9 @@ export class Talks {
     let called = false;
     try {
       const end = await prepared.run(thread.stop.signal, { text: () => undefined, spent: () => undefined, wrote: () => undefined });
-      told(sink, lead, end.outcome, end.usage);
+      // Left by RPH's orderly stop: the host is told the application stopped and the thread's run goes on at its next message.
+      if (thread.left === true) sink.error({ code: "closed", agent: lead.definition });
+      else told(sink, lead, end.outcome, end.usage);
       called = end.usage.calls > 0;
       worked = called && end.outcome.status !== "failed" && end.outcome.status !== "stopped";
     } finally {
@@ -454,12 +466,17 @@ export class Talks {
   };
 
   /**
-   * RPH stops: every run going on is stopped where it stands, as `stop` stops one, and only its stop
-   * is waited for, never its answer. What it had done stays; its message, stored before it ran, reads
-   * as unanswered, and the thread's next message's run takes it up.
+   * RPH stops: every thread's run is left where it stands, as a restart leaves it, never stopped: its
+   * seat is closed, which cuts a model call under way and leaves its run parked in its database, and
+   * its message is told `closed`; the thread's next message takes the run up. One not yet seated is
+   * stopped. Only the leaving is waited for, never an answer.
    */
   async close(): Promise<void> {
-    for (const thread of this.#threads.values()) if (!thread.stop.signal.aborted) thread.stop.abort(new Error("RPH stopped."));
+    for (const thread of this.#threads.values()) {
+      if (thread.stop.signal.aborted) continue;
+      if (thread.leave !== undefined) void thread.leave();
+      else thread.stop.abort(new Error("RPH stopped."));
+    }
     while (this.#running.size > 0) await Promise.allSettled([...this.#running]);
   }
 }
@@ -531,7 +548,8 @@ export function talkEntries(records: readonly EntryRecord[], agent: string, name
       }
     } else if (entry.kind === "pi.assistant") {
       const message = entry.model?.[0];
-      if (message?.role !== "assistant") continue;
+      // The seat's own answer for a request no run made (one a close cut, sent again at the open) is no answer of the agent's.
+      if (message?.role !== "assistant" || unclaimedAnswer(message)) continue;
       const text = message.content.map((part) => (part.type === "text" ? part.text : "")).join("");
       const thinking = message.content.map((part) => (part.type === "thinking" ? part.thinking : "")).join("");
       const failed = message.stopReason === "error" || message.stopReason === "aborted";

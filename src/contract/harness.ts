@@ -1407,11 +1407,14 @@ export interface Harness {
    */
   problems(scope: Scope | UserScope): Promise<FileProblem[]>;
   /**
-   * Stops every run and job and waits for what RPH keeps to be written. A turn under way is stopped
-   * (its outcome `stopped`, as at the host's signal). A talk's run going on is stopped where it stands,
-   * as `TalksApi.stop` stops it, never waited for to its answer: its sink is told `stopped`, what it
-   * had done stays, and its message reads `unanswered` until the thread's next message's run takes it
-   * up. A running or asking
+   * Stops RPH in order and waits for what it keeps to be written; an orderly stop loses no more than a
+   * crash. A turn's, a talk's and a standing session's piece's run under way on a database is left where
+   * it stands, as a restart leaves it, never stopped: a model call under way is cut, the run is kept
+   * parked in its database, and the next open lists it (`LiveApi.waiting`, `resumable` with `parked:
+   * true`) and takes it up whole (`TurnRequest.resume`, the thread's next message, the session's next
+   * words). A turn's caller is told `closed` (its outcome `failed`, `ReplyError.code` `closed`, with
+   * the lead's last text), and so is a talk's sink; never waited for to an answer. A run the owner
+   * stopped stays stopped; one on a seat in memory, or not yet at work, is stopped. A running or asking
    * job whose run is on its root session's database, with `durable.resumeJobs` on and its start not
    * saying `afterRestart: "interrupted"`, is left as a crash leaves it, cleanly: its run stopped where
    * it stands, its database closed, its record kept as it stood (running, or asking with its

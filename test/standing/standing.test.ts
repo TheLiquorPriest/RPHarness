@@ -78,6 +78,7 @@ class FakeRecord implements SessionRecord {
     record.words = end.words;
     record.ended = 99;
   }
+  async leave(): Promise<void> {}
   async stretches(): Promise<StretchRecord[]> {
     this.reading?.(this.key);
     return this.kept;

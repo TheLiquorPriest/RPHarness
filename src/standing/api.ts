@@ -131,6 +131,8 @@ export interface SessionRecord {
   keepWindow(stretch: string, kept: KeptWindow): void;
   /** Ends a stretch; one whose input is not in its work gives back every item it took to the inbox, untaken, in the order given, and holds nothing it was handed. */
   end(stretch: string, status: StretchStatus, end: StretchEnd): Promise<void>;
+  /** RPH stops in order while the stretch works: the seat it holds is closed under it, its run left parked and its record at work, as a restart leaves them; nothing of its end is written. */
+  leave(stretch: string): Promise<void>;
   /** What the stretch was handed in its input, by name with each text's hash: its successors on its line hold them while their work holds that input. */
   handed(stretch: string, items: HandedItems): Promise<void>;
   /** A rule `repeat: once per session` given to the session in the stretch, by `<rule> <definition>`: never again to it on that stretch's line. */

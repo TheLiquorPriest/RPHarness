@@ -996,6 +996,8 @@ export class Seat {
               if (loop === undefined) return undefined;
               return (await loop.afterTools()) ? { tasks: [hookTask(END, null)] } : undefined;
             },
+            // A request of a run no run of this process works on (one a close or a crash cut in the middle of its model call, sent again or charged as failed at the next open) is made again at once: the attempt prepares from the top, and the run parks at its gate until it is taken up. A run of this process's is left to pi durable's own policy.
+            onFailedAttempt: async (_failure, api) => (this.#taken.has(api.conversationId) ? undefined : { retry: true, delayMs: 0 }),
             onYield: async (answer, api) => {
               const loop = this.#loops.get(api.conversationId);
               if (loop === undefined) return undefined;
@@ -1078,9 +1080,16 @@ function json(value: { items: Item[]; placed: string[]; fresh?: true }): JsonObj
   return parsed;
 }
 
+/** Whether an answer the conversation keeps is the seat's own for a request no loop made (`unclaimed`): no answer of the agent's, and no work of it. */
+export function unclaimedAnswer(message: { role: string; provider?: string; model?: string; stopReason?: string }): boolean {
+  return message.role === "assistant" && message.stopReason === "error" && message.provider === SEAT_MODEL.provider && message.model === SEAT_MODEL.id;
+}
+
 /**
- * A request no loop makes (no agent of this process works on its conversation, and its gate let it
- * by): it ends at once, failed, so pi durable ends the run rather than waiting on it.
+ * A request no loop makes (no agent of this process works on its conversation: a request a close cut,
+ * sent again as the database opens): it ends at once, failed, and the seat's `onFailedAttempt` makes
+ * the attempt again from the top, so the run parks at its gate. pi durable keeps the failed answer as
+ * an entry; it is no answer of the agent's (`unclaimedAnswer`).
  */
 function unclaimed(): AssistantMessageEventStream {
   const out = createAssistantMessageEventStream();

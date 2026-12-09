@@ -153,6 +153,8 @@ interface Stretch {
   runner?: AgentRunner;
   work?: Work;
   stopped: boolean;
+  /** RPH stopped in order while its agent worked: its run is left parked in its session's database, as a restart leaves it. */
+  left?: boolean;
   /** Its stop: what it waits for (a place) stops waiting. */
   readonly halt: AbortController;
   /** The items it took, in the order taken. */
@@ -1026,6 +1028,8 @@ export class Standing implements StandingApi {
         const hit = own === undefined ? undefined : this.#binding(chat, own, turn, ofTurn)?.timeUp;
         if (hit !== undefined) made.runner.limit(hit);
         const done = await stretch.work.done;
+        // Left by RPH's orderly stop: its run stays parked in its session's database, its record at work, as a restart leaves it; nothing of its end is written or told here.
+        if (stretch.left === true) return;
         // As its work ended: a stop that reached it once its agent's work had ended whole stopped nothing of it.
         status = done.status;
         words = done.text !== "" ? done.text : (done.worked?.wrote ?? "");
@@ -1062,9 +1066,11 @@ export class Standing implements StandingApi {
       if (stretch.cold && !endedWithIt) this.#d.ended?.(chat.user, record.session);
       // A stretch that failed before its input was laid gave its words back: those that woke it wake the session again, once, and are answered by the stretch that takes them; never against a stop of it or a close.
       if ((ended ?? status) === "failed" && stretch.work === undefined && !stretch.stopped && !this.#closed) this.#again(session, stretch, wakings);
-      this.#answer(chat, session, stretch, ended ?? status, words);
-      this.#pulse();
-      if (own !== undefined) this.#hold(this.#ownerEnded(own, stretch.ref, outcome ?? { status: "failed", released: false, usage: emptyUsage() }));
+      if (stretch.left !== true) {
+        this.#answer(chat, session, stretch, ended ?? status, words);
+        this.#pulse();
+        if (own !== undefined) this.#hold(this.#ownerEnded(own, stretch.ref, outcome ?? { status: "failed", released: false, usage: emptyUsage() }));
+      }
     }
   }
 
@@ -1666,20 +1672,35 @@ export class Standing implements StandingApi {
   }
 
   /**
-   * The harness closes: no stretch begins after; each at work is stopped where it stands, and ends
-   * as a stop ends it, recorded `stopped`; each say still waiting is answered as stopped, and each
-   * listen gives back what it has. Resolves once all of it, and everything begun here that no caller
-   * waits for, has ended. Asked again, it stops what began meanwhile and waits for that too (the
-   * harness asks again once its turns' and jobs' ends have given their last words).
+   * The harness closes: no stretch begins after. Each whose agent is at work is left where it stands,
+   * as a restart leaves it, never stopped: its session's seat is closed, which cuts a model call under
+   * way and leaves its run parked in the database, its record at work, for the session's next words to
+   * take up. One not yet at work (in line for a place) is stopped. Each say still waiting is answered
+   * as stopped, and each listen gives back what it has. Resolves once all of it, and everything begun
+   * here that no caller waits for, has ended. Asked again, it does the same to what began meanwhile and
+   * waits for that too (the harness asks again once its turns' and jobs' ends have given their last
+   * words).
    */
   async close(): Promise<void> {
     this.#closed = true;
     for (const chat of this.#chats.values()) {
-      for (const session of chat.sessions.values()) if (session.stretch !== undefined) this.#stopStretch(session.stretch);
+      for (const session of chat.sessions.values()) {
+        const stretch = session.stretch;
+        if (stretch === undefined) continue;
+        if (stretch.work !== undefined && !stretch.stopped) this.#leave(session, stretch);
+        else this.#stopStretch(stretch);
+      }
       for (const waiter of chat.waiters) this.#finish(waiter, { kind: "off", why: "stopped" });
     }
     this.#pulse();
     while (this.#going.size > 0) await Promise.allSettled([...this.#going]);
+  }
+
+  /** Leaves a stretch at work for the next start: its seat closed under it (`SessionRecord.leave`), waited for with the rest of the close. */
+  #leave(session: Session, stretch: Stretch): void {
+    if (stretch.left === true) return;
+    stretch.left = true;
+    this.#hold(session.record.then((record) => record.leave(stretch.id)));
   }
 
   /** Work begun here that no caller waits for: `close` waits for it. */

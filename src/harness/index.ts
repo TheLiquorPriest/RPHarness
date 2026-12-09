@@ -574,12 +574,12 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     },
 
     async close() {
-      // Every turn and every talk's run is stopped where it stands, never waited for to its answer.
-      for (const turn of turns.values()) turn.stop();
-      // And every run of the owner's words to a standing session.
+      // Every job is left for the next start or stopped, as its own close says; every turn, talk and piece of a standing session at work is left where it stands, its run parked in its database for the next start to take up, as a restart leaves it, never stopped: its seat is closed under it, and its caller told so (`closed`). One the owner stopped stays stopped; one whose seat keeps nothing, or not yet at work, is stopped. No other begins.
+      await Promise.allSettled([jobs.close(), ...[...turns.values()].map((turn) => turn.leave()), talks?.close(), standing.close()]);
+      // The close waits for each to its end, never for an answer.
+      await Promise.allSettled([...answering]);
+      // And every run of the owner's words to a standing session, its pieces left already.
       owners.abort();
-      // Every stretch of a standing session at work is stopped too, and no other begins: the close waits for each to its end, recorded.
-      await Promise.allSettled([...answering, jobs.close(), talks?.close(), standing.close()]);
       // What the turns' and jobs' ends gave the standing sessions (a lead's words kept for its next run, an answer given back) is written too, and the runs of the owner's words ended.
       await standing.close();
       // What the turns and jobs rendered is still on its way to the store: a closed harness writes nothing more.

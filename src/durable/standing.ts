@@ -511,6 +511,15 @@ class StandingRecord implements SessionRecord {
     }
   }
 
+  async leave(stretch: string): Promise<void> {
+    const held = this.#held.get(stretch);
+    if (held === undefined) return;
+    this.#held.delete(stretch);
+    this.#windows.delete(stretch);
+    stateOf(held.seat).live.delete(stretch);
+    await held.close();
+  }
+
   async stretches(): Promise<StretchRecord[]> {
     return this.#use(async (seat) => (await this.#stretches(seat)).map(stretchRecord));
   }

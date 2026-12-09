@@ -506,7 +506,7 @@ export class AgentRunner {
   windowSize(): { tokens: number; results: number } {
     const ratio = this.#ratio();
     const results = this.#pi.state.messages.filter((message) => message.role === "toolResult");
-    return { tokens: requestTokens(this.#request(), ratio, this.#o.terms.pictureTokens, this.#counted), results: promptTokens(results, ratio, this.#o.terms.pictureTokens) };
+    return { tokens: requestTokens(this.#prefilled(this.#stint, this.#request()), ratio, this.#o.terms.pictureTokens, this.#counted), results: promptTokens(results, ratio, this.#o.terms.pictureTokens) };
   }
 
   /** Its model's window, in tokens, as the run's point weighs its requests against it; undefined where nobody knows it. */
@@ -873,8 +873,8 @@ export class AgentRunner {
     const messages = this.#request();
     const from = this.#opening !== undefined ? 1 : 0;
     const to = from + this.#context.length;
-    // The model layer's own estimate of a whole request, the tools its opening block declares included.
-    const estimate = requestTokens(messages, this.#ratio(), this.#o.terms.pictureTokens, this.#counted);
+    // The model layer's own estimate of the whole request as it is sent, the tools its opening block declares and a prefilled start it goes on from included, as its limits count it.
+    const estimate = requestTokens(this.#prefilled(stint, messages), this.#ratio(), this.#o.terms.pictureTokens, this.#counted);
     const request: PendingRequest = {
       agent: this.agent,
       call: this.#calls + 1,
@@ -1678,7 +1678,7 @@ export class AgentRunner {
     const most = fits === undefined ? limit : limit === undefined ? fits : Math.min(fits, limit);
     if (most === undefined) return undefined;
     const ratio = this.#ratio();
-    let taken = requestTokens(this.#request(), ratio, this.#o.terms.pictureTokens, this.#counted);
+    let taken = requestTokens(this.#prefilled(stint, this.#request()), ratio, this.#o.terms.pictureTokens, this.#counted);
     for (const tokens of stint.reading.values()) taken += tokens;
     return Math.max(0, Math.floor((most - taken) * ratio));
   }

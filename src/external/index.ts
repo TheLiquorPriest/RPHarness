@@ -8,10 +8,12 @@
 
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Shell } from "@earendil-works/pi-durable/env";
-import type { ExternalApi, ExternalEntry, FilesPort, HostTool, Log, Scope, SwitchesPort } from "../contract";
+import type { ExternalApi, ExternalEntry, FilesPort, HostTool, Log, Scope, ServerSignInApi, SwitchesPort } from "../contract";
 import { loadGuidance } from "../files";
 import type { Guidance, RuleRunOptions } from "../files/api";
+import type { McpServer } from "../files/mcp";
 import type { Settings } from "../harness/settings";
+import type { ServerSignIns } from "../model";
 import type { Words } from "../tools/kit";
 import { askRuleCommand } from "./command";
 import { externalList } from "./list";
@@ -27,6 +29,8 @@ export interface ExternalDeps {
   log: Log;
   /** The environment of this machine, which runs his commands, hooks and rules' commands. */
   shell: Shell;
+  /** His servers' sign-ins as the secrets document keeps them (the model layer's `serverSignIns`). */
+  kept(user: string): ServerSignIns;
 }
 
 /** The settings his tools, servers and rule commands run under. */
@@ -41,7 +45,7 @@ export class External implements ExternalApi {
   constructor(deps: ExternalDeps) {
     this.#d = deps;
     this.shell = deps.shell;
-    this.#servers = new McpServers({ switches: deps.switches, secret: deps.secret, log: deps.log });
+    this.#servers = new McpServers({ switches: deps.switches, secret: deps.secret, log: deps.log, kept: deps.kept });
   }
 
   list(scope: Scope): Promise<ExternalEntry[]> {
@@ -62,6 +66,26 @@ export class External implements ExternalApi {
   /** How a run's rules ask a rule's command (`RuleRunOptions.command`), under the user's `rules.commandTimeoutSeconds`. */
   ruleCommands(user: string, settings: ExternalSettings): NonNullable<RuleRunOptions["command"]> {
     return (_agent, rule, input) => askRuleCommand({ rule: rule.rule, command: rule.command, user, input, timeoutMs: settings.ruleCommandTimeout, readMost: settings.answerMax, switches: this.#d.switches, shell: this.#d.shell });
+  }
+
+  /**
+   * His servers' sign-ins (`ExternalApi.signIn`): the owner's own presses. A server is named as his files
+   * at his own levels name it; one they do not name, or one that asks for no sign-in, is refused as such.
+   */
+  signIn(user: string): ServerSignInApi {
+    const serverOf = async (name: string): Promise<McpServer> => {
+      const read = (await loadGuidance(this.#d.files, { user }).mcpServers()).find((one) => one.name === name);
+      if (read?.server === undefined) throw new Error(`The server "${name}" asks for no sign-in.`);
+      return read.server;
+    };
+    const signIns = this.#servers.signIns;
+    return {
+      start: async (name, options) => signIns.start(user, await serverOf(name), options),
+      finish: (flow, answer) => signIns.finish(user, flow, answer),
+      cancel: (flow) => signIns.cancel(user, flow),
+      out: async (name) => signIns.out(user, await serverOf(name)),
+      state: async (name) => signIns.state(user, await serverOf(name)),
+    };
   }
 
   /** Stops every MCP server, and ends every command still running: the harness is closing. */

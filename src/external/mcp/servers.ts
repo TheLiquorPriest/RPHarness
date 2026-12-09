@@ -21,13 +21,17 @@
 // server that waits, the words of every answer (pi-mcp's `toLlmContent`, `toMcpModelContent` and
 // `limitMcpContent` write words of their own and cut at a size of their own, so none is used).
 
-import { type CallToolResult, McpClient, McpConnectionClosedError, McpMessageTooLargeError, McpTimeoutError, normalizeMcpInputSchema, StdioTransport, StreamableHttpTransport, type Tool } from "@earendil-works/pi-mcp";
+import { type CallToolResult, McpAuthRequiredError, McpClient, McpConnectionClosedError, McpMessageTooLargeError, McpTimeoutError, normalizeMcpInputSchema, StdioTransport, StreamableHttpTransport, type Tool } from "@earendil-works/pi-mcp";
+import { McpOAuthAuthorizationRequiredError } from "@earendil-works/pi-mcp/oauth";
 import type { HostTool, JsonObject, JsonValue, Log, SwitchesPort, ToolContent, ToolCtx, ToolResult } from "../../contract";
 import type { Guidance } from "../../files/api";
 import type { McpServer } from "../../files/mcp";
-import { redact } from "../../model/words";
+import { DEFAULT_SETTINGS } from "../../harness/settings";
+import type { ServerSignIns } from "../../model";
+import { redact, type SecretTerms } from "../../model/words";
 import { answer, toolTextOf, type Words } from "../../tools/kit";
 import type { ExternalTerms } from "../tools";
+import { SignIns, SignInWaits, signsIn } from "./signin";
 
 /** What a server is started with: the user's secrets, by name, and his settings in milliseconds. */
 export interface McpTerms extends ExternalTerms {
@@ -65,10 +69,22 @@ interface Running {
   stderr(): string;
 }
 
-/** A server running for a user, or starting, with the secrets it was given. */
+/** A server running for a user, or starting, with the secrets it was given and those its sign-in holds now. */
 interface Kept {
   running: Promise<Running>;
-  secrets: string[];
+  secrets(): string[];
+}
+
+/** A server that asks for a sign-in it does not have, or whose sign-in waits for an origin to be switched on. */
+class NeedsSignIn extends Error {
+  constructor(readonly origin?: string) {
+    super(origin === undefined ? "it waits for a sign-in" : `its sign-in waits for ${origin}`);
+  }
+}
+
+/** Whether an error says a server that signs in needs its sign-in: none kept, or one refused, or one waiting for an origin's switch. */
+function needsSignIn(error: unknown): error is McpOAuthAuthorizationRequiredError | McpAuthRequiredError | SignInWaits {
+  return error instanceof McpOAuthAuthorizationRequiredError || error instanceof McpAuthRequiredError || error instanceof SignInWaits;
 }
 
 export class McpServers {
@@ -78,12 +94,37 @@ export class McpServers {
   readonly #kept = new Map<string, Kept>();
   /** Why a server could not be started or reached, by its key, as last tried: what the list shows as its problem. */
   readonly #failed = new Map<string, string>();
+  /** The servers that asked for a sign-in when last reached, by key. */
+  readonly #needed = new Set<string>();
+  /** The terms secrets were last taken out by: the user's, as the last run read them. */
+  #terms: SecretTerms = DEFAULT_SETTINGS.model;
   #closed = false;
+  /** His servers' sign-ins. */
+  readonly signIns: SignIns;
 
-  constructor(deps: { switches: SwitchesPort | undefined; secret: (user: string, name: string) => Promise<string | undefined>; log: Log }) {
+  constructor(deps: { switches: SwitchesPort | undefined; secret: (user: string, name: string) => Promise<string | undefined>; log: Log; kept?: (user: string) => ServerSignIns }) {
     this.#switches = deps.switches;
     this.#secret = deps.secret;
     this.#log = deps.log;
+    const kept = deps.kept ?? ((): ServerSignIns => ({ load: async () => undefined, save: async () => {} }));
+    this.signIns = new SignIns({
+      switches: deps.switches,
+      kept,
+      log: deps.log,
+      letGo: (user, server) => this.letGo(user, server),
+      needs: (user, server) => this.#needed.has(McpServers.key(user, server)),
+      clean: (text, secrets) => redact(text, secrets, this.#terms),
+    });
+  }
+
+  /** Lets a server's running client go, so its next start is made afresh (after a sign-in, or a sign-out). */
+  async letGo(user: string, server: McpServer): Promise<void> {
+    const key = McpServers.key(user, server);
+    this.#needed.delete(key);
+    const kept = this.#kept.get(key);
+    if (kept === undefined) return;
+    this.#kept.delete(key);
+    await kept.running.then((running) => running.client.close()).catch(() => undefined);
   }
 
   static key(user: string, server: McpServer): string {
@@ -101,7 +142,7 @@ export class McpServers {
   }
 
   /** Starts or reaches the server, opens its session and lists its tools, all within `mcp.startTimeoutSeconds`; stopped again where any of it fails. */
-  async #start(server: McpServer, values: Record<string, string>, terms: McpTerms, clean: (text: string) => string): Promise<Running> {
+  async #start(user: string, server: McpServer, values: Record<string, string>, terms: McpTerms, clean: (text: string) => string): Promise<Running> {
     const runs = server.runs;
     let stderr = (): string => "";
     let transport: StdioTransport | StreamableHttpTransport;
@@ -114,7 +155,11 @@ export class McpServers {
       const stdio = new StdioTransport({ command: "/bin/sh", args: ["-c", runs.command], inheritEnv: false, env: { ...passed, ...values }, maxMessageBytes: terms.answerMax });
       stderr = () => stdio.stderr;
       transport = stdio;
-    } else transport = new StreamableHttpTransport({ url: runs.address, headers: values, maxMessageBytes: terms.answerMax, fetch: refusingRedirects });
+    } else {
+      // A server that signs in is reached through its sign-in's fetch, which refuses every origin not switched on, and sends its kept token.
+      const auth = signsIn(server) ? { fetch: this.signIns.fetchFor(user, server), authProvider: this.signIns.providerFor(user, server) } : { fetch: refusingRedirects };
+      transport = new StreamableHttpTransport({ url: runs.address, headers: values, maxMessageBytes: terms.answerMax, ...auth });
+    }
     const client = new McpClient({ name: "rp-harness", version: "1", capabilities: {}, connectTimeoutMs: terms.startMs, requestTimeoutMs: terms.callMs });
     const why = (error: unknown): string => {
       const said = stderr().trim();
@@ -123,6 +168,8 @@ export class McpServers {
     const timeout = AbortSignal.timeout(terms.startMs);
     const { promise: late, reject } = Promise.withResolvers<never>();
     timeout.addEventListener("abort", () => reject(new Error(`it did not start within ${terms.startMs / 1000} seconds (the setting "mcp.startTimeoutSeconds")`)), { once: true });
+    // An origin the sign-in refused before this start is not this start's.
+    this.signIns.takeRefused(user, server);
     try {
       await Promise.race([client.connect(transport), late]);
       const tools = await Promise.race([client.listTools({ signal: timeout, timeoutMs: terms.startMs }), late]);
@@ -145,6 +192,7 @@ export class McpServers {
       return running;
     } catch (error) {
       await client.close().catch(() => undefined);
+      if (signsIn(server) && needsSignIn(error)) throw new NeedsSignIn(error instanceof SignInWaits ? error.origin : this.signIns.takeRefused(user, server));
       throw new Error(timeout.aborted ? `it did not start within ${terms.startMs / 1000} seconds (the setting "mcp.startTimeoutSeconds")` : why(error));
     } finally {
       late.catch(() => undefined);
@@ -152,7 +200,8 @@ export class McpServers {
   }
 
   /** The server, started or reached once the switches have it on: its client, or why there is none (`waiting`, `off`, or words). */
-  async #running(user: string, server: McpServer, terms: McpTerms): Promise<{ running: Running; secrets: string[] } | { not: "waiting" | "off" } | { failed: string }> {
+  async #running(user: string, server: McpServer, terms: McpTerms): Promise<{ running: Running; secrets: string[] } | { not: "waiting" | "off" } | { failed: string } | { signIn: { origin?: string } }> {
+    this.#terms = terms.secrets;
     const state = this.#switches === undefined ? "off" : await this.#switches.state(user, { kind: "mcp-server", name: server.name, target: McpServers.target(server) });
     if (state !== "on") return { not: state };
     if (this.#closed) return { failed: "the harness is closing" };
@@ -166,9 +215,10 @@ export class McpServers {
         if (value === undefined) return { failed: `the secret ${secret} it is given as ${field} is not set` };
         values[field] = value;
       }
-      const secrets = Object.values(values);
-      const clean = (text: string): string => redact(text, secrets, terms.secrets);
-      const running = this.#start(server, values, terms, clean);
+      const given = Object.values(values);
+      const secrets = (): string[] => [...given, ...this.signIns.secretsOf(user, server)];
+      const clean = (text: string): string => redact(text, secrets(), terms.secrets);
+      const running = this.#start(user, server, values, terms, clean);
       kept = { running, secrets };
       this.#kept.set(key, kept);
       const mine = kept;
@@ -185,14 +235,19 @@ export class McpServers {
         },
         (error: unknown) => {
           if (this.#kept.get(key) === mine) this.#kept.delete(key);
-          this.#failed.set(key, clean(errorText(error)));
+          // A server waiting for its sign-in is no failure: the list shows its sign-in.
+          if (error instanceof NeedsSignIn) {
+            this.#needed.add(key);
+            this.#failed.delete(key);
+          } else this.#failed.set(key, clean(errorText(error)));
         },
       );
     }
     try {
-      return { running: await kept.running, secrets: kept.secrets };
+      return { running: await kept.running, secrets: kept.secrets() };
     } catch (error) {
-      return { failed: redact(errorText(error), kept.secrets, terms.secrets) };
+      if (error instanceof NeedsSignIn) return { signIn: error.origin !== undefined ? { origin: error.origin } : {} };
+      return { failed: redact(errorText(error), kept.secrets(), terms.secrets) };
     }
   }
 
@@ -200,7 +255,7 @@ export class McpServers {
    * A server as a tool of the harness's own reaches it (the resource tools): its client once its switch
    * is on and it is running, with what takes its secrets out of anything it says, or why there is none.
    */
-  async reach(user: string, server: McpServer, terms: McpTerms): Promise<{ client: McpClient; clean: (text: string) => string } | { not: "waiting" | "off" } | { failed: string }> {
+  async reach(user: string, server: McpServer, terms: McpTerms): Promise<{ client: McpClient; clean: (text: string) => string } | { not: "waiting" | "off" } | { failed: string } | { signIn: { origin?: string } }> {
     const running = await this.#running(user, server, terms);
     if (!("running" in running)) return running;
     return { client: running.running.client, clean: (text) => redact(text, running.secrets, { ...terms.secrets, wordsMost: Number.MAX_SAFE_INTEGER }) };
@@ -221,6 +276,11 @@ export class McpServers {
         if ("not" in running && running.not === "waiting") {
           const thing = { kind: "mcp-server" as const, name: server.name, target: McpServers.target(server) };
           return [{ name: server.name, family: server.name, tier: "external", description: server.description ?? "", parameters: { type: "object", properties: {} }, switchable: thing, run: async () => answer(words("not_switched_on", { tool: server.name, name: server.name, kind: "mcp-server", waiting: true }), true) }];
+        }
+        // A server that waits for the player to sign in to it lists no tools either: it stands as itself, and a call of it says so.
+        if ("signIn" in running) {
+          const thing = { kind: "mcp-server" as const, name: server.name, target: McpServers.target(server) };
+          return [{ name: server.name, family: server.name, tier: "external", description: server.description ?? "", parameters: { type: "object", properties: {} }, switchable: thing, run: async () => answer(words("server_sign_in", { tool: server.name, server: server.name, ...running.signIn }), true) }];
         }
         if (!("running" in running)) return [];
         return Promise.all(
@@ -253,8 +313,11 @@ export class McpServers {
       this.#log.warn("An MCP server could not be started or reached for a call.", { server: server.name, why: running.failed });
       return answer(words("server_failed", { tool, server: server.name }), true);
     }
+    if ("signIn" in running) return answer(words("server_sign_in", { tool, server: server.name, ...running.signIn }), true);
     const clean = (text: string): string => redact(text, running.secrets, { ...terms.secrets, wordsMost: Number.MAX_SAFE_INTEGER });
     const started = performance.now();
+    // An origin the sign-in refused before this call is not this call's.
+    this.signIns.takeRefused(ctx.scope.user, server);
     let result: CallToolResult;
     try {
       result = await running.running.client.callTool(own, isObject(args) ? args : {}, {
@@ -265,6 +328,13 @@ export class McpServers {
       });
     } catch (error) {
       if (ctx.signal.aborted) throw new Error("The call was stopped with its run.");
+      // Its sign-in no longer holds, or its renewal waits for an origin's switch: it waits for the player, and is reached afresh after.
+      if (signsIn(server) && needsSignIn(error)) {
+        await this.letGo(ctx.scope.user, server);
+        this.#needed.add(McpServers.key(ctx.scope.user, server));
+        const origin = error instanceof SignInWaits ? error.origin : this.signIns.takeRefused(ctx.scope.user, server);
+        return answer(words("server_sign_in", { tool, server: server.name, ...(origin !== undefined ? { origin } : {}) }), true);
+      }
       // Nothing from its server, neither an answer nor word of its progress, for the setting's time: given up.
       if (error instanceof McpTimeoutError) return answer(words("server_silent", { tool, seconds: terms.callMs / 1000 }), true);
       // A server that ended in the call, or was stopped for an answer past the read limit, is said; it is started again at the next call.
@@ -298,6 +368,7 @@ export class McpServers {
   /** Stops every server: the harness is closing. */
   async close(): Promise<void> {
     this.#closed = true;
+    await this.signIns.close();
     const kept = [...this.#kept.values()];
     this.#kept.clear();
     await Promise.all(kept.map((k) => k.running.then((running) => running.client.close()).catch(() => undefined)));

@@ -31,7 +31,7 @@ import type { Api, Model, Provider } from "@earendil-works/pi-ai";
 import { cleanupSessionResources, createAssistantMessageEventStream, getPromptCacheTtlMs, normalizeContext } from "@earendil-works/pi-ai";
 import { registerLazyOAuthFlows } from "@earendil-works/pi-ai/lazy-oauth";
 import { createModels } from "@earendil-works/pi-ai/models";
-import type { ConnectionView, Effort, JsonValue, ModelChoice, ModelLimitsEntry, ModelsApi, ModelsPort, Scope, SignInApi, Switchable, SwitchesPort, UserScope } from "../contract";
+import type { ConnectionView, Effort, JsonObject, JsonValue, ModelChoice, ModelLimitsEntry, ModelsApi, ModelsPort, Scope, SignInApi, Switchable, SwitchesPort, UserScope } from "../contract";
 import type { ModelSettings } from "../harness/settings";
 import { MODELS } from "../harness/settings/models";
 import { promptMessages } from "../harness/prompt";
@@ -116,8 +116,17 @@ export interface ModelLayer extends ModelSource {
   turnStarting(user: string): Promise<readonly string[]>;
   /** The value of a secret his tools and servers send (C4), for their calls alone: never a page's, a trace's or a model's. */
   toolSecret(user: string, name: string): Promise<string | undefined>;
+  /** His MCP servers' sign-ins as the secrets document keeps them (`SecretsDoc.servers`), by `mcp__<server>|<address>`: for the external side's sign-ins alone, never a page's, a trace's or a model's. */
+  serverSignIns(user: string): ServerSignIns;
   /** Ends open sign-ins and waits for the documents to be written. */
   close(): Promise<void>;
+}
+
+/** One user's servers' sign-ins in the secrets document, each read and written whole. */
+export interface ServerSignIns {
+  load(key: string): Promise<JsonObject | undefined>;
+  /** Keeps it, or (null) lets it go; written at once. */
+  save(key: string, state: JsonObject | null): Promise<void>;
 }
 
 /** Mebibytes, as `calls.maxModelListMiB` counts them, in bytes. */
@@ -396,6 +405,7 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
     },
     turnStarting: (user) => deskOf(user).book.refresh(),
     toolSecret: (user, name) => deskOf(user).book.toolSecret(name),
+    serverSignIns: (user) => ({ load: (key) => deskOf(user).book.serverSignIn(key), save: (key, state) => deskOf(user).book.setServerSignIn(key, state) }),
     async close() {
       for (const desk of desks.values()) {
         desk.signIn.close();

@@ -104,6 +104,12 @@ export interface SecretsDoc {
    * the secret and never holds its value, so no value is ever in the tree (§16). Absent when none is set.
    */
   tools?: Record<string, string>;
+  /**
+   * His MCP servers' sign-ins, by `mcp__<server>|<address>` (pi-mcp's `mcpNamespace` of the server's name, then
+   * its address): what pi-mcp keeps of each (`McpOAuthState`: the tokens, the client it registered, the
+   * discovery, an open flow's verifier). Absent when none is kept.
+   */
+  servers?: Record<string, JsonValue>;
   device?: string;
 }
 

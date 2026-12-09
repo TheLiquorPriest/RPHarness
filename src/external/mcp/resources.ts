@@ -76,6 +76,7 @@ export async function resourceTools(d: ResourceToolsDeps): Promise<HostTool[]> {
     const reached = await d.servers.reach(ctx.scope.user, server, d.terms);
     if ("not" in reached) return answer(d.words("not_switched_on", { tool, name: server.name, kind: "mcp-server", ...(reached.not === "waiting" ? { waiting: true } : {}) }), true);
     if ("failed" in reached) return answer(d.words("server_failed", { tool, server: server.name }), true);
+    if ("signIn" in reached) return answer(d.words("server_sign_in", { tool, server: server.name, ...reached.signIn }), true);
     if (reached.client.serverCapabilities?.resources === undefined) return answer(d.words("no_server", { tool, server: server.name, servers: names.join(", ") }), true);
     return { server, ...reached };
   };

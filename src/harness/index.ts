@@ -116,7 +116,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   });
   // The environment of this machine (Pi Durable's), made once: his commands, hooks and rules' commands run through it, in the folder the harness runs in.
   const machine = new NodeExecutionEnv({ cwd: process.cwd() });
-  const external = new External({ files: env.files, switches: env.switches, secret: (user, name) => layer.toolSecret(user, name), log: env.log, shell: machine });
+  const external = new External({ files: env.files, switches: env.switches, secret: (user, name) => layer.toolSecret(user, name), log: env.log, shell: machine, kept: (user) => layer.serverSignIns(user) });
   // The values parts were rendered with are written a moment after the render; they are held here until they have landed.
   const fields = new PartFields();
   // The chat's standing sessions (release 1.2.2), each a root of its own with its record on its own seat, where the host gives each root session a database.
@@ -243,7 +243,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
         { name: "Talks with a run going on", count: talks?.size ?? 0, chars: null },
       ];
     },
-    external: { list: (scope) => external.list(scope) },
+    external: { list: (scope) => external.list(scope), signIn: external.signIn.bind(external) },
     parts: partsApi(env),
     ...(talks !== undefined ? { talk: (scope: RunScope, agent: string, message: string, sink: ReplySink, signal?: AbortSignal) => talks.talk(scope, agent, message, sink, signal), talks: talks.api } : {}),
 

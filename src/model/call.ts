@@ -563,6 +563,11 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     if (input + cacheRead + cacheWrite + output > 0) spent = input + cacheRead + cacheWrite + output;
   };
   const secrets = (): Promise<string[]> => deps.book.secretValues().catch(() => []);
+  /** Pi's verdict on the answer the latest try ended with, as pi-ai gave it, before any of its words are rewritten or cut (`isContextOverflow`, given the model's window): a request too long for its model. Handed on with the facts (`FailureFacts.overflow`). */
+  let overflow = false;
+  const judge = (answer: AssistantMessage): void => {
+    overflow = answer.stopReason === "error" && isContextOverflow(answer, model.contextWindow > 0 ? model.contextWindow : undefined);
+  };
   /** How an answer that ended in an error or a stop goes on: in the words of whatever ended it. */
   const failure = async (message: AssistantMessage): Promise<AssistantMessage> => {
     if (signal?.aborted === true) return { ...message, content: [...message.content], stopReason: "aborted", errorMessage: message.errorMessage ?? stopWords(signal) };
@@ -586,6 +591,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       ...(connection.retries !== undefined ? { retries: connection.retries } : {}),
       ...(stop !== undefined ? { stop } : {}),
       ...(category !== undefined ? { category } : {}),
+      ...(overflow ? { overflow: true } : {}),
     };
   };
   /** Just before its answer ends in a failure, the run is told what the layer knew of it (`call_facts`), so it can sort it and decide whether to make it again. */
@@ -771,6 +777,8 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     };
     /** One go at the call: `out` ended, or the failure of a go that received nothing, which may be made again. */
     const attempt = async (): Promise<AssistantMessage | undefined> => {
+      // Each try is judged on its own answer.
+      overflow = false;
       watching.sent();
       const events = deps.pi.streamSimple(sentTo, { messages }, options);
       const iterator = events[Symbol.asyncIterator]();
@@ -798,6 +806,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
         if (event.type === "toolcall_start" || ((event.type === "text_delta" || event.type === "thinking_delta" || event.type === "toolcall_delta") && event.delta !== "")) watching.begun();
         if (event.type === "error") {
           if (!received) return event.error;
+          judge(event.error);
           close(await failure(event.error));
           return undefined;
         }
@@ -820,6 +829,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       const result = await events.result();
       if (result.stopReason === "error" || result.stopReason === "aborted") {
         if (!received) return result;
+        judge(result);
         close(await failure(result));
         return undefined;
       }
@@ -858,10 +868,10 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
         tried -= 1;
         continue;
       }
-      // Pi's verdict on the answer the try ended with, given the model's window: a request too long for its model, whatever its status.
-      const overflow = isContextOverflow(failed, model.contextWindow > 0 ? model.contextWindow : undefined);
+      // Pi's verdict on the answer the try ended with, as pi-ai gave it: a request too long for its model, whatever its status.
+      judge(failed);
       // Google's client goes out through no fetch of the layer's: its status is the one its words lead with.
-      const broke = failureOf(failureWords(failed.errorMessage ?? ""), { ...factsOf(failed), ...(overflow ? { overflow: true } : {}) });
+      const broke = failureOf(failureWords(failed.errorMessage ?? ""), factsOf(failed));
       // A refusal is made again here as `calls.refusalRetries` says, any other as its connection's count says, else `calls.retries`; a run that makes it again itself said 0.
       if (ended.aborted || !retried(again, broke, tried, ask.retries ?? retriesOf(again, broke, connection.retries))) {
         const ending = await failure(failed);
@@ -877,7 +887,9 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
   } catch (error) {
     if (signal?.aborted === true) return endWith(out, emptyAnswer(model, "aborted", stopWords(signal), deps.now()));
     // Whatever words leave here, no key, token or header's value the layer holds is in them; a connection that broke is said in plain words.
-    const ending = emptyAnswer(model, "error", redact(networkWords(errorWords(error)), await secrets(), settings), deps.now());
+    const thrown = emptyAnswer(model, "error", networkWords(errorWords(error)), deps.now());
+    judge(thrown);
+    const ending = { ...thrown, errorMessage: redact(thrown.errorMessage ?? "", await secrets(), settings) };
     report(ending);
     endWith(out, ending);
   } finally {

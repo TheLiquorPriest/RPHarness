@@ -9,7 +9,7 @@
 // message whole; the work is that record, then the natural order of every entry after it. A new
 // agent on a conversation (a turn's lead, a fork) writes one at its start, so it begins from its own.
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { Message, ToolResultMessage } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Message, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { Context } from "@earendil-works/chord/context";
 import type { Conversation, EntryRecord } from "@earendil-works/pi-durable";
 import type { Joins } from "../loop/types";
@@ -85,7 +85,16 @@ export function messageOf(entry: EntryRecord, i: number): Message | undefined {
   return entry.kind === "pi.tool-result" && i === 0 ? resultOf(entry) : entry.model?.[i];
 }
 
-/** The entries' messages in their natural order, each with its place: answers that ended whole, each call's result after its answer in the order of its calls. */
+/**
+ * An answer its provider stopped at its length before writing anything: what a provider that cut the
+ * request to fit leaves (pi-ai's `isContextOverflow`, its third case). The run takes it out and sends
+ * the request again smaller; it is never part of the work, nor given back by any record of it.
+ */
+export function wroteNothing(message: AssistantMessage): boolean {
+  return message.stopReason === "length" && message.usage.output === 0;
+}
+
+/** The entries' messages in their natural order, each with its place: answers that ended whole and wrote something (`wroteNothing`), each call's result after its answer in the order of its calls. */
 export function natural(entries: readonly EntryRecord[]): { message: Message; item: { e: number; i: number } }[] {
   const out: { message: Message; item: { e: number; i: number } }[] = [];
   const results = new Map<string, { message: ToolResultMessage; item: { e: number; i: number } }>();
@@ -100,7 +109,7 @@ export function natural(entries: readonly EntryRecord[]): { message: Message; it
       model.forEach((message, i) => out.push({ message, item: { e: entry.id, i } }));
     } else if (entry.kind === "pi.assistant") {
       const message = model[0];
-      if (message?.role !== "assistant" || message.stopReason === "error" || message.stopReason === "aborted") continue;
+      if (message?.role !== "assistant" || message.stopReason === "error" || message.stopReason === "aborted" || wroteNothing(message)) continue;
       out.push({ message, item: { e: entry.id, i: 0 } });
       for (const part of message.content) {
         if (part.type !== "toolCall") continue;

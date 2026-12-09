@@ -105,6 +105,8 @@ export interface MessageEntry extends EntryBase {
   text: string;
   stop: string;
   error?: string;
+  /** Its provider cut the request to fit and wrote nothing (`call_ended.cutToFit`): a call made, no part of the work, never given back. */
+  cutToFit?: true;
 }
 
 /** A tool call of the lead, as it ran: by `tool_use` when `via` says so. */

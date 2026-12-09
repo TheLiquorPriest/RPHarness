@@ -123,7 +123,6 @@ describe("a request too long for its model", () => {
       ["Your request exceeded model token limit: 262144 (requested: 300000)", { count: 300_000, maximum: 262_144 }],
       ["Prompt has 140000 tokens, but the configured context size is 131072 tokens", { count: 140_000, maximum: 131_072 }],
       ["Prompt contains 140000 tokens and is too large for model with 131072 maximum context length", { count: 140_000, maximum: 131_072 }],
-      ["Range of input length should be [1, 129024]", { maximum: 129_024 }],
       ["prompt too long; exceeded max context length by 1200 tokens", { past: 1_200 }],
     ];
     for (const [words, named] of cases) expect([words, refusedTokens(words)]).toEqual([words, named]);
@@ -137,6 +136,18 @@ describe("a request too long for its model", () => {
     expect(refusedTokens("This model's maximum prompt length is 131.072 but the request contains 1,196,265 tokens")).toEqual({ count: 1_196_265, maximum: 131_072 });
     expect(refusedTokens("This model's maximum prompt length is 131.07 but the request contains 200 00 tokens")).toEqual({});
     expect(refusedTokens("prompt token count of 1,23 exceeds the limit of 12_8000")).toEqual({});
+  });
+
+  test("any white space, alone or in a run, marks groups as the named marks do; groups parted by marks that differ, or digits standing before a number parted from it only by marks, name none", () => {
+    // A thin space, a figure space, an ideographic space, a tab, two spaces, a tab and a space: none of them named in the code.
+    for (const mark of ["\u2009", "\u2007", "\u3000", "\t", "  ", "\t "]) {
+      const words = `prompt is too long: 213${mark}462 tokens > 200${mark}000 maximum`;
+      expect([JSON.stringify(mark), refusedTokens(words)]).toEqual([JSON.stringify(mark), { count: 213_462, maximum: 200_000 }]);
+    }
+    expect(refusedTokens("This model's maximum prompt length is 1,048.576 but the request contains 1.196,265 tokens")).toEqual({});
+    expect(refusedTokens("This model's maximum prompt length is 131\u2009072 but the request contains 537 812\t000 tokens")).toEqual({ count: 537_812_000, maximum: 131_072 });
+    expect(refusedTokens("prompt is too long: 7, 213462 tokens > 200000 maximum")).toEqual({ maximum: 200_000 });
+    expect(refusedTokens("prompt is too long: 7 \u2009213462 tokens > 200000 maximum")).toEqual({ maximum: 200_000 });
   });
 
   test("where a sentence parts the messages from the answer's room, the count is the messages', in either order; a number that is neither count nor most is not read", () => {
@@ -162,6 +173,8 @@ describe("a request too long for its model", () => {
       "400 status code (no body)",
       '{"code":"1261","message":"Prompt too long"}',
       '{"code":"1261","message":"Prompt exceeds max length"}',
+      // Digits stand before its number, parted from it only by a mark and a space: not read for certain.
+      "Range of input length should be [1, 129024]",
     ])
       expect([words, refusedTokens(words)]).toEqual([words, {}]);
   });

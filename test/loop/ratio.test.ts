@@ -27,7 +27,7 @@ class Heard implements ConnectionRatios {
 /** An answer whose provider reports a token for every two characters sent. */
 const halved = (text: string) => (req: { messages: Parameters<typeof promptChars>[0] }): Reply => ({ pieces: [{ text }], usage: { input: Math.ceil(promptChars(req.messages).chars / 2), output: 5 } });
 
-test("a call made on a connection that stood in for one gone is heard under the stand-in's name, and the agent is counted at its ratio", async () => {
+test("a call made on a connection that stood in for one gone is heard under the stand-in's name; once it ended, the agent is counted at its own connection's ratio", async () => {
   const heard = new Heard();
   const scripted = scriptedModel([halved("Fixture: north.")], { id: "model-a" });
   const standIn: StreamFn = (model, context, options) => {
@@ -38,8 +38,25 @@ test("a call made on a connection that stood in for one gone is heard under the 
   const outcome = await clock.settle(runner.start({ messages: [user("Where is the hall?")] }).done);
   expect(outcome.status).toBe("done");
   expect(heard.calls.map((one) => one.connection)).toEqual(["connection-s"]);
-  expect(trace.ratioOf(author.id)).toBe(heard.of("connection-s")!);
   expect(heard.of("connection-s")).not.toBe(terms.charsPerToken);
+  expect(trace.ratioOf(author.id)).toBe(terms.charsPerToken);
+});
+
+test("the call after a stand-in's is sized and checked at its own connection's ratio, not the stand-in's", async () => {
+  const heard = new Heard();
+  // Some 42,000 characters: some 13,000 tokens at the setting's ratio, 84,000 at the stand-in's half a character a token.
+  const lookup = tool("lookup", async () => said("Fixture tide. ".repeat(3_000)));
+  const scripted = scriptedModel([(req) => ({ pieces: [{ call: "lookup", args: { note: "hall" } }], usage: { input: promptChars(req.messages).chars * 2, output: 5 } }), { pieces: [{ text: "Fixture: north." }] }], { id: "model-a" });
+  let calls = 0;
+  const standInOnce: StreamFn = (model, context, options) => {
+    if ((calls += 1) === 1) (options as LayerOptions | undefined)?.heard?.({ kind: "connection_stand_in", named: "connection-a", used: "connection-s" });
+    return scripted.streamFn(model, context, options);
+  };
+  // A call of more than 40,000 tokens in is past the agent's limit: sized at the stand-in's ratio, the second would be.
+  const { runner, clock } = rigAgent(author, [], { model: scripted.model, streamFn: standInOnce, tools: [lookup], limits: { callTokensIn: 40_000 }, terms: { ...terms, ratios: heard } });
+  const outcome = await clock.settle(runner.start({ messages: [user("Where is the hall?")] }).done);
+  expect([outcome.status, outcome.limit]).toEqual(["done", undefined]);
+  expect(scripted.requests).toHaveLength(2);
 });
 
 test("after its work went on the connection for refusals, its calls are heard there and it is counted at that connection's ratio", async () => {

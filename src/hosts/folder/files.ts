@@ -1,7 +1,9 @@
 // The folder host's file port (§5, §5.1): reads and finds over the agents' view, and writes held to
-// where each writer may write. An agent's write in a turn, save one in its own folder, which lasts
-// from turn to turn, goes in the turn's journal, so the lead can drop that agent's writes (§13.4). A
-// scope that names only the user sees the shipped and global levels alone, and writes nowhere.
+// where each writer may write. An agent's write in a turn goes in the turn's journal, so the lead
+// can drop that agent's writes (§13.4), wherever it may write; save what RPH keeps in an agent's own
+// folder under its `cache/` (a whole its line points at), written as that agent, which is not the
+// turn's. A scope that names only the user sees the shipped and global levels alone, and writes
+// nowhere.
 
 import { createHash, type Hash } from "node:crypto";
 import { appendFile, mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
@@ -28,6 +30,9 @@ function runOf(scope: RunScope | UserScope): RunScope | undefined {
   if (namesChat(scope)) return scope;
   return "session" in scope && typeof scope.session === "string" ? { user: scope.user, session: scope.session } : undefined;
 }
+
+/** Where RPH keeps in an agent's own folder what its lines point at (the wholes of what it was handed past the door): not the turn's (`FilesPort.write`). */
+const OWN_KEPT = "cache/";
 
 /** The journal of agents' writes in a turn. */
 export function journalPath(site: Site, chat: string, turn: string): string {
@@ -336,8 +341,8 @@ export function folderFiles(site: Site, serial: Serial): FilesPort {
         // Found again in this file's turn, so a write that waited sees what the one before it left.
         const again = await locate(loc, path);
         if (!again.ok) return refusal(scope, again.path, again.reason, by);
-        // An agent's write in a turn keeps the file's old text in the turn's journal; any other append runs on the file's running hash. A write in its own folder is not the turn's: that folder lasts from turn to turn.
-        const journaled = by !== "harness" && run.turn !== undefined && !(places.own !== undefined && again.at.path.startsWith(places.own));
+        // An agent's write in a turn keeps the file's old text in the turn's journal; any other append runs on the file's running hash. What RPH keeps in the agent's own folder under its `cache/`, written as that agent, is not the turn's: a drop or a swipe never takes away a whole a line points at.
+        const journaled = by !== "harness" && run.turn !== undefined && !(places.own !== undefined && again.at.path.startsWith(`${places.own}${OWN_KEPT}`));
         const { result, old } = await apply(again.at, op, running, journaled);
         if (result.status === "written" && journaled && typeof by === "object" && run.turn !== undefined) {
           const line: JournalLine = { agent: by, path: result.path, before: old, after: result.hash };

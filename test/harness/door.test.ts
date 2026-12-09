@@ -499,3 +499,28 @@ test("a reading tool reached through tool_use whose own file leaves whole out: t
   expect(line).toContain("file_read with that path reads a part of it (by lines)");
   expect(line).not.toContain("whole true");
 });
+
+test("agent_drop puts back what a helper wrote in its own folder, and leaves there the whole of what it was handed past the door, which RPH keeps and its line points at", async () => {
+  const LEAD = "---\nname: chief\ndescription: Fixture lead that can drop what its helpers wrote.\nmodel: default\ntools: [delegate, agent_drop]\ngiven: [prompt:*]\n---\nFixture chief: you run the turn.\n";
+  const s = (open = await stage({
+    files: { ".agents/chief.md": LEAD, ".agents/helper.md": HELPER(["file_read", "file_write"]), [`${PLACE}ledger.md`]: LEDGER },
+    filesPort: narrowed(["helper"]),
+    answers: [
+      call("delegate", { agent: "helper", brief: "Fixture: count the crates.", attach: [`file:${LEDGER_PATH}`] }, "d-1"),
+      (req) => call("file_write", { path: `${/file_read reads a part of it at (\S+?)cache\/given\//.exec(all(req))?.[1] ?? ""}plan.md`, op: "write", text: "Fixture plan: count them twice.\n" }, "w-1"),
+      { pieces: [{ text: "Fixture: planned." }] },
+      call("agent_drop", { agent: "helper-1" }, "x-1"),
+      REPLY,
+    ],
+  }));
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  const scope = request("t1").scope;
+  const own = (await s.host.files.places(scope, { id: "helper-1", definition: "helper" })).own!;
+  expect(answered(s.model.requests[2]!.messages, "w-1")).not.toContain("refused");
+  // Its own write is the turn's, and goes with what it wrote.
+  expect(await s.host.files.read(scope, `${own}plan.md`)).toMatchObject({ status: "missing" });
+  // The whole its line pointed at is RPH's, and stays.
+  const kept = (await Array.fromAsync(new Bun.Glob("**/cache/given/*").scan({ cwd: s.dir }))).filter((path) => path.includes("helper"));
+  expect(kept.length).toBe(1);
+  expect(readFileSync(`${s.dir}/${kept[0]}`, "utf8")).toBe(LEDGER);
+});

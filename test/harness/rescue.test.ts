@@ -383,3 +383,73 @@ test("a standing session's piece: its answer past the door is its line, and a re
   await s.trace.seen(() => s.trace.of("agent_ended").some((record) => record.agent?.key === "watch"));
   doorAndRescue(watch);
 });
+
+/** What a provider that cut the request to the model's window leaves: a stop at its length with nothing written. */
+const CUT: Answer = { pieces: [], end: "length", usage: { input: 64_000, output: 0 } };
+const CUT_KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [file_read]\n---\nFixture keeper: you answer the user about the harbor.\n";
+
+/** Answers of the work that hold nothing: none is an answer of the work's. */
+function emptyAnswers(messages: readonly unknown[]): unknown[] {
+  return messages.filter((message) => (message as { role?: string }).role === "assistant" && ((message as { content?: unknown[] }).content ?? []).length === 0);
+}
+
+test("a request cut to fit whose tries are spent ends the work failed, too long, as such a refusal does; gone on with, the work holds nothing of the cut answer, on a seat and off one", async () => {
+  for (const durable of [true, false]) {
+    const s = (open = await stage({
+      durable,
+      config: "compaction:\n  overflowTries: 0\n",
+      files: { ".agents/keeper.md": CUT_KEEPER, [`${PLACE}ledger.md`]: LEDGER },
+      answers: [call("file_read", { path: LEDGER_PATH, whole: true }, "r-1"), CUT, { pieces: [{ text: "Fixture: rope and tar." }] }],
+    }));
+    const ended = (state: string) => s.trace.seen(() => s.trace.of("job").some((record) => record.event.job.state === state));
+    const job = await s.harness.jobs.start(request("t1").scope, { agent: "keeper", brief: "Fixture brief: read the ledger." });
+    if ("refused" in job) throw new Error(`The job was refused: ${job.refused}`);
+    await ended("failed");
+    expect([durable, s.trace.of("call_failed").map((record) => record.event)]).toEqual([durable, [expect.objectContaining({ failure: "too-long", retried: false })]]);
+    expect(s.trace.of("call_ended").map((record) => record.event.cutToFit)).toEqual([undefined, true]);
+
+    const resumed = await s.harness.jobs.resume(USER, job.id, {});
+    if ("refused" in resumed) throw new Error(`The job was not gone on with: ${resumed.refused}`);
+    await ended("done");
+    expect(s.model.requests).toHaveLength(3);
+    expect(emptyAnswers(s.model.requests[2]!.messages)).toEqual([]);
+    await s.close();
+    open = undefined;
+  }
+});
+
+test("a talk on a seat whose request was cut to fit and not sent again: after a restart, its next message goes on from work that holds nothing of the cut answer", async () => {
+  const THREAD: RunScope = { user: USER, chat: CHAT, session: "talk-cut" };
+  const s = (open = await stage({
+    durable: true,
+    config: "compaction:\n  overflowTries: 0\n",
+    files: { ".agents/keeper.md": CUT_KEEPER, [`${PLACE}ledger.md`]: LEDGER },
+    answers: [call("file_read", { path: LEDGER_PATH, whole: true }, "r-1"), CUT, { pieces: [{ text: "Fixture: rope and tar." }] }],
+  }));
+  await s.harness.talk!(THREAD, "keeper", "Fixture: read the ledger.", new WatchedSink());
+  expect(s.trace.of("call_ended").map((record) => record.event.cutToFit)).toEqual([undefined, true]);
+  const again = await s.restart(true);
+  const next = new WatchedSink();
+  await again.talk!(THREAD, "keeper", "Fixture: what is on the shelves?", next);
+  expect(next.text).toBe("Fixture: rope and tar.");
+  expect(emptyAnswers(s.model.requests[2]!.messages)).toEqual([]);
+});
+
+test("the player is told at every resend that a request is sent again smaller, with the wait where one is made first, and never that a call failed", async () => {
+  const ASKED = { pieces: [], end: { error: "prompt is too long. Please try again in 6s." } };
+  for (const [answer, ending] of [[CUT, "again."], [ASKED, "again in 6 seconds."]] as const) {
+    const s = await chief([call("file_read", { path: LEDGER_PATH, whole: true }, "r-1"), answer, REPLY]);
+    const turned = s.turn(request("t1", { lead: "chief" }));
+    await s.trace.seen(() => s.trace.of("call_failed").length > 0);
+    await s.clock.idle();
+    s.clock.advance(6_000);
+    const { outcome, sink } = await turned;
+    expect([ending, outcome.status]).toEqual([ending, "released"]);
+    const lines = sink.lines.map((line) => line.line);
+    expect(lines.filter((line) => line.startsWith("A request of "))).toEqual([expect.stringMatching(/^A request of .+ was longer than its model takes\. Making room in it and sending it /)]);
+    expect(lines.filter((line) => line.startsWith("A request of "))[0]).toEndWith(`sending it ${ending}`);
+    expect(lines.filter((line) => line.startsWith("A call to the model failed"))).toEqual([]);
+    await s.close();
+    open = undefined;
+  }
+});

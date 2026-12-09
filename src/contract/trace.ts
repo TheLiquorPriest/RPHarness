@@ -274,9 +274,12 @@ export type TraceEvent =
    * why it stopped, its tokens, its time; or its failure. `cache`: what it asked of its provider's
    * cache and what came of it, where the model layer said what it asked. `pastWindow`: its provider
    * read the request past the model's window and answered (pi-ai's `isContextOverflow`, given the
-   * window): the answer stands, and nothing is sent again.
+   * window): the answer stands, and nothing is sent again. `cutToFit`: its provider cut the request
+   * to fit the model's window and stopped at its length with nothing written (the same judge): no
+   * part of the work, never given back as an answer; the request is sent again smaller while its
+   * tries last.
    */
-  | { kind: "call_ended"; call: number; model: string; text: string; thinking?: string; toolCalls: ToolCallView[]; stop: string; usage: Usage; ms: number; error?: string; cache?: CallCache; pastWindow?: true }
+  | { kind: "call_ended"; call: number; model: string; text: string; thinking?: string; toolCalls: ToolCallView[]; stop: string; usage: Usage; ms: number; error?: string; cache?: CallCache; pastWindow?: true; cutToFit?: true }
   /**
    * A model call failed (§13.2), told just after its end: what broke it (`failure`), the provider's
    * or the layer's words, where in the call it broke (`at`), and the HTTP status where there was one.

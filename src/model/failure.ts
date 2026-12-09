@@ -57,14 +57,15 @@ const CONNECTION = /closed or reset|connection was refused|was refused|could not
 const TIMEOUT = /timed out|timeout|went silent|gave no answer/i;
 const SERVER = /internal server error|server error|bad gateway|service unavailable|\bapi_error\b/i;
 
-/** What marks the groups of three of a number in a provider's words: a comma, a point, a space (plain, no-break or narrow no-break), an apostrophe, an underscore. */
-const MARK = String.raw`[,.'\u2019_ \u00A0\u202F]`;
+/** What marks the groups of three of a number in a provider's words: a comma, a point, an apostrophe, an underscore, or white space of any kind, alone or in a run. */
+const MARK = String.raw`(?:[,.'\u2019_]|\s+)`;
 /**
- * A number in a provider's words (`n`): its digits whole, or written in groups of three, every group
- * marked by the same mark (`m`). Digits that run on, or go on after a mark in groups that are not of
- * three ("131.07", "200 00"), are no such number, and nothing is read of them.
+ * A number in a provider's words (`n`): its digits whole, or written in groups of three, each group
+ * after the first marked (`numberOf` holds the marks to one kind). Digits that run on, that go on
+ * after a mark in groups that are not of three ("131.07", "200 00"), or that stand before it parted
+ * from it only by a mark, are no such number, and nothing is read of them.
  */
-const N = String.raw`(?<!\d|\d${MARK})(?<n>\d{1,3}(?:(?<m>${MARK})\d{3})(?:\k<m>\d{3})*|\d+)(?!\d|${MARK}\d)`;
+const N = String.raw`(?<!\d|\d[,.'\u2019_\s]+)(?<n>\d{1,3}(?:${MARK}\d{3})+|\d+)(?!\d|[,.'\u2019_\s]+\d)`;
 /**
  * The tokens a refusal says the request came to, by the provider's words as pi-ai's own list of
  * them gives them (`utils/overflow.js`): Anthropic's, OpenAI's and OpenRouter's (the messages alone,
@@ -85,7 +86,7 @@ const COUNTS = [
   String.raw`\(requested: ${N}\)`,
   String.raw`prompt has ${N} tokens?`,
 ].map((source) => new RegExp(source, "i"));
-/** The most tokens a refusal says the model takes, by the same providers' words, and DashScope's most input. */
+/** The most tokens a refusal says the model takes, by the same providers' words. DashScope's ("[1, X]") has digits before its number parted from it by a mark, and names none. */
 const MAXIMA = [
   String.raw`tokens?\s*>\s*${N}`,
   String.raw`maximum context length (?:is |of |\()${N}`,
@@ -97,7 +98,6 @@ const MAXIMA = [
   String.raw`exceeded model token limit: ${N}`,
   String.raw`configured context size is ${N}`,
   String.raw`too large for model with ${N} maximum context length`,
-  String.raw`range of input length should be \[\d+, *${N}\]`,
 ].map((source) => new RegExp(source, "i"));
 /** How far past its most a refusal says the request went, where that is what it gives: Ollama's. */
 const PAST = new RegExp(String.raw`exceeded (?:max )?context length by ${N} tokens?`, "i");
@@ -106,10 +106,21 @@ const PAST = new RegExp(String.raw`exceeded (?:max )?context length by ${N} toke
 function numberIn(words: string, patterns: readonly RegExp[]): number | undefined {
   for (const pattern of patterns) {
     const found = pattern.exec(words)?.groups?.["n"];
-    const tokens = found === undefined ? Number.NaN : Number(found.replace(/\D/g, ""));
-    if (Number.isFinite(tokens) && tokens > 0) return tokens;
+    if (found === undefined) continue;
+    // Groups parted by marks that differ are no number read for certain: none is.
+    const tokens = numberOf(found);
+    return tokens !== undefined && tokens > 0 ? tokens : undefined;
   }
   return undefined;
+}
+
+/** A number as written (`N`), where every mark between its groups is of one kind: one and the same mark, or white space throughout. */
+function numberOf(written: string): number | undefined {
+  const marks = written.match(/\D+/g) ?? [];
+  const space = marks.every((mark) => /^\s+$/.test(mark));
+  if (!space && marks.some((mark) => mark !== marks[0])) return undefined;
+  const tokens = Number(written.replace(/\D/g, ""));
+  return Number.isFinite(tokens) ? tokens : undefined;
 }
 
 /**

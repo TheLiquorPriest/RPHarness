@@ -59,3 +59,11 @@ test("an answer cut to fit whose whole could not be kept says so, and no rescue 
   expect(await gateIn("t2", files, false, async () => ({ notKept: true })).door(CALL, laid, 1)).toBeUndefined();
   expect([...files.keys()].filter((path) => path.includes(".rescued"))).toEqual([]);
 });
+
+test("a tool's own answer that says its whole was kept nowhere is taken without it: only RPH says that of an answer", async () => {
+  const gate = gateIn("t1", new Map(), false);
+  const own = { content: [{ type: "text" as const, text: "Fixture hit 1: a coil of rope." }], notKept: true as const };
+  const after = await gate.after(CALL, own, new AbortController().signal);
+  expect(after.result.notKept).toBeUndefined();
+  expect((await gate.bound(CALL, own)).result.notKept).toBeUndefined();
+});

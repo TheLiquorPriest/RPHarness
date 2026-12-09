@@ -7,7 +7,7 @@ import { expect, test } from "bun:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Cursor, EntryRecord } from "@earendil-works/pi-durable";
 import { Seat } from "../../src/durable/seat";
-import { CUT_RESULTS, entriesOf, natural } from "../../src/durable/view";
+import { CUT_RESULTS, entriesOf, natural, rebuilt } from "../../src/durable/view";
 import { CHAT, request, said, stage, USER } from "../harness/support";
 
 const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [tide_table]\n---\nFixture keeper.\n";
@@ -66,4 +66,13 @@ test("a result rebuilt from the database leaves out the diagnostics pi durable r
     expect(message).toMatchObject({ role: "toolResult", content: [{ type: "text", text: "Fixture: low water." }] });
     expect(CUT_RESULTS.has(message)).toBe(cut);
   }
+});
+
+test("an answer that stopped at its length with nothing written, kept by pi durable before any record of the work, is no part of the work rebuilt from the database", () => {
+  const usage = (output: number) => ({ input: 64_000, output, cacheRead: 0, cacheWrite: 0, totalTokens: 64_000 + output, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } });
+  const input = { id: 1, kind: "rph.input", model: [{ role: "user", content: "Fixture: count the crates.", timestamp: 0 }] } as unknown as EntryRecord;
+  const cut = { id: 2, kind: "pi.assistant", model: [{ role: "assistant", content: [], stopReason: "length", usage: usage(0) }] } as unknown as EntryRecord;
+  const said = { id: 3, kind: "pi.assistant", model: [{ role: "assistant", content: [{ type: "text", text: "Fixture: forty crates." }], stopReason: "length", usage: usage(9) }] } as unknown as EntryRecord;
+  expect(rebuilt([input, cut]).map((message) => message.role)).toEqual(["user"]);
+  expect(natural([input, cut, said]).map(({ item }) => item.e)).toEqual([1, 3]);
 });

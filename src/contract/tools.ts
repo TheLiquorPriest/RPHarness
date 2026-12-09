@@ -41,7 +41,8 @@ export interface ToolResult {
   kept?: string;
   /**
    * RPH cut this answer to fit and could not keep its whole anywhere (it says so beside it): what is
-   * carried of it is the cut, and no file holds it whole. Never sent to the model.
+   * carried of it is the cut, and no file holds it whole. RPH's alone to set: a tool's own answer
+   * that carries it is taken without it. Never sent to the model.
    */
   notKept?: true;
 }

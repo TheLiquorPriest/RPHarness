@@ -19,7 +19,7 @@ export function entryOf(event: TraceEvent, turn: string, parent: string | null):
     case "intent":
       return { type: "intent", parent, turn, text: event.text };
     case "call_ended":
-      return { type: "message", parent, turn, call: event.call, text: event.text, stop: event.stop, ...(event.error !== undefined ? { error: event.error } : {}) };
+      return { type: "message", parent, turn, call: event.call, text: event.text, stop: event.stop, ...(event.error !== undefined ? { error: event.error } : {}), ...(event.cutToFit === true ? { cutToFit: true as const } : {}) };
     case "tool_started":
       return { type: "call", parent, turn, callId: event.callId, tool: event.tool, args: event.args, ...(event.via !== undefined ? { via: event.via } : {}) };
     case "tool_ended": {

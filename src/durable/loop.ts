@@ -14,6 +14,7 @@ import { createAssistantMessageEventStream, normalizeContext, type Api, type Ass
 import { type AgentLoop, CUT_OFF, type Joins } from "../loop/types";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import type { Seat } from "./seat";
+import { wroteNothing } from "./view";
 
 /** One call of the round under way, as it ended: its result message, and whether it asked to end the work. */
 interface Ended {
@@ -315,11 +316,13 @@ export class DurableLoop implements AgentLoop {
       const message: AssistantMessage = Object.assign(await response.result(), { thinkingLevel });
       if (!started) this.#emit({ type: "message_start", message: { ...message } });
       this.#streaming = false;
-      this.#messages.push(message);
+      // An answer that wrote nothing before its length (`wroteNothing`: a request its provider cut to fit) is no part of the work, here as in every record of it.
+      const nothing = wroteNothing(message);
+      if (!nothing) this.#messages.push(message);
       this.#added.push(message);
       this.#emit({ type: "message_end", message });
       this.#answer = message.stopReason !== "error" && message.stopReason !== "aborted" ? message : undefined;
-      if (this.#answer !== undefined) this.#seat.answered(this, message);
+      if (this.#answer !== undefined && !nothing) this.#seat.answered(this, message);
       // An answer that failed or was stopped ends the work, after the runner's `finishTurn`, as in pi-agent-core's loop.
       if (message.stopReason === "error" || message.stopReason === "aborted") {
         await this.#o.finishTurn?.({ message, toolResults: [], context: { messages: this.#messages, tools: this.#tools }, newMessages: this.#added });

@@ -184,8 +184,9 @@ export class TurnGate implements ToolGate {
     return { lane, setting: d.approvals === undefined ? "auto" : await d.approvals.permission(d.scope, lane) };
   }
 
-  async after(call: GateCall, result: LoopToolResult, signal?: AbortSignal, added: readonly string[] = [], room?: number): Promise<GateAfter> {
+  async after(call: GateCall, given: LoopToolResult, signal?: AbortSignal, added: readonly string[] = [], room?: number): Promise<GateAfter> {
     const d = this.#d;
+    const result = ownAnswer(given);
     // Every search and read is saved whole beside the gap checks, so another agent, a query, the live view and he can see what was looked at (§5.3).
     const saved = d.tools.get(call.tool)?.tier === "read" ? await this.#saveRead(call, result) : undefined;
     // The rules see the result whole; the model reads it held to the bound, with every rule's text after it.
@@ -431,7 +432,7 @@ export class TurnGate implements ToolGate {
    * its reports where it has any. A whole that could not be kept is said beside it, and logged.
    */
   bound(call: GateCall, result: LoopToolResult, added: readonly string[] = [], room?: number): Promise<Bounded> {
-    return this.#bound(call, result, added, room, []);
+    return this.#bound(call, ownAnswer(result), added, room, []);
   }
 
   /**
@@ -536,6 +537,13 @@ export class TurnGate implements ToolGate {
     }
     return undefined;
   }
+}
+
+/** A tool's answer as it is its own: without `notKept`, which RPH alone sets (`ToolResult.notKept`). */
+function ownAnswer(result: LoopToolResult): LoopToolResult {
+  if (result.notKept === undefined) return result;
+  const { notKept: _set, ...own } = result;
+  return own;
 }
 
 /** The path a whole is kept at in `folder`, as `file` made a file's name. */

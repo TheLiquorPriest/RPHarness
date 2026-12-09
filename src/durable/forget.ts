@@ -1,7 +1,9 @@
 // Forgetting a session in its chat's database, and the press that compacts it (task 4.112). A forget leaves nothing of the session behind: every
 // conversation the harness made for its work and every record it kept for it or for a turn of it.
 // The session is a root session, and with it go the sessions whose root it is (the host's store names
-// each session's root): their lines and what was carried of them (`session:<id>`,
+// each session's root), and every job any of them started, with the job's own session, however deep
+// (`takenBy`: a job's record names the session it was started in; one an earlier build kept, by the
+// turn it names): their lines and what was carried of them (`session:<id>`,
 // `carried:session:<id>`), a scene's lead (keyed by its session), a talk thread's agents
 // (`talk:<thread>:<agent>`), a standing session's work (`standing:<key>`), a job's anchor
 // (`job:<id>`), the runs apart from any call (`agent:<session>:<agent>`: the writer, a judge, a tag
@@ -15,10 +17,15 @@
 // its session (`agent:<agent>`) is not found by a forget; no build that made one was given out.
 //
 // What is deleted is overwritten with zeros, not only unlinked (SQLite's `secure_delete`, on for every
-// database the harness opens, so what an earlier delete let go of is gone too), its room is
-// given back at once (`incremental_vacuum`: every chat's database is made with `auto_vacuum =
-// INCREMENTAL`), and its log is folded into it and emptied (`wal_checkpoint(TRUNCATE)`), so neither
-// the database's file nor its log holds what was forgotten.
+// database the harness opens), and then the database is rewritten whole (`VACUUM`) and its log folded
+// into it and emptied (`wal_checkpoint(TRUNCATE)`), so neither the database's file nor its log holds
+// what was forgotten. `secure_delete` alone does not reach every copy: when SQLite rebuilds a page to
+// make room (a page split or a balance as other rows are written), the cells it moved away stay as
+// bytes in the page's unallocated gap between its cell pointers and its cell content, in no row and
+// in no freeblock, and a later delete of the moved cell zeroes only the cell where it then lies. A
+// session forked from another and played on leaves the forgotten turns' words in such gaps. Only a
+// rewrite of every page takes them out, so a forget costs about what the press costs: its answer says
+// how long the rewrite took and the database's size with its log before and after (`rewrite`).
 //
 // Nothing is forgotten while anything of the chat is at work, in this process (a hold of its seat by
 // a run or a read) or in its database (a task not ended, a submission queued): the answer names the
@@ -28,8 +35,8 @@
 // (`rph.forgetting`, by the session) that holds ids and keys alone: first, in one commit, the keys of
 // the session's conversations are retired (no read finds it again) and the note written, `taking`;
 // then pi durable takes everything out in one transaction of its own; then, in one commit, the note
-// is `folding` and the record that the session was forgotten written; then the room is given back and
-// the log folded; then the note is taken out.
+// is `folding` and the record that the session was forgotten written; then the database is rewritten
+// whole and the log folded; then the note is taken out.
 //
 // The press that compacts the chat's database (`VACUUM`, its vacuum mode set incremental first, which
 // converts a database made before) holds every agent of the chat while it runs, and is refused while
@@ -214,8 +221,8 @@ async function recordsOf(seat: Seat, taken: ReadonlySet<string>, keys: readonly 
   return out;
 }
 
-/** Takes out what the note names, gives the room back, folds the log, and takes the note out, from the step it stands at. */
-async function finish(seat: Seat, session: string, note: Note, now: () => number): Promise<void> {
+/** Takes out what the note names, rewrites the database whole and folds its log, and takes the note out, from the step it stands at; answers how long the rewrite took, in milliseconds. */
+async function finish(seat: Seat, session: string, note: Note, now: () => number): Promise<number> {
   if (note.step === "taking") {
     // Those already gone (a forget a kill cut after its removal) are passed over: pi durable answers an unknown one as none to take.
     const conversations: ConversationId[] = [];
@@ -231,8 +238,13 @@ async function finish(seat: Seat, session: string, note: Note, now: () => number
       }
     }, seat.own);
   }
-  if (!(await seat.vacuum(false))) throw new Error("Its database's log could not be folded: another connection reads it.");
+  const began = performance.now();
+  if (!(await seat.vacuum(true))) throw new Error("Its database's log could not be folded: another connection reads it.");
+  const ms = performance.now() - began;
+  // The note goes, and the log that took its removal is folded too: it holds ids and keys alone.
   await seat.harness.forget([], { documents: [{ kind: FORGETTING.definition.kind, key: session }] }, seat.own);
+  await seat.vacuum(false);
+  return ms;
 }
 
 /** Finishes each forget a kill cut, from its note, at the step it stood at. */
@@ -256,6 +268,8 @@ export interface ForgetOptions {
   /** The earlier builds' databases that still hold records of the sessions it takes, by path. */
   earlier: string[];
   uncarried?: SeatUnkept;
+  /** The chat's database's size in bytes with its log, as it stands. */
+  bytes: () => number;
   now: () => number;
   log: Log;
 }
@@ -286,17 +300,19 @@ export async function forgetSession(seat: Seat, options: ForgetOptions): Promise
   if (planned.status === "unsupported") return { session, refused: "unsupported" };
   if (planned.status === "busy") return { session, refused: "working", sessions: [...work.sessions] };
   if (planned.status === "not_found") return { session, refused: "none", earlier: options.earlier, ...extra };
-  const view = (done: boolean): ForgetView => ({ session, conversations: planned.footprint.conversations, entries: planned.footprint.entries, bytes: planned.footprint.bytes, done, earlier: options.earlier, ...extra });
-  if (options.plan) return view(false);
+  const counts = { session, conversations: planned.footprint.conversations, entries: planned.footprint.entries, bytes: planned.footprint.bytes };
+  if (options.plan) return { ...counts, done: false, earlier: options.earlier, ...extra };
   const note: Note = { step: "taking", conversations: ids.map((id) => id as number), documents, ...(earlier.length > 0 ? { earlier } : {}) };
   await seat.harness.commit(async (tx) => {
     for (const one of mine) await tx.retireDoc(KEYS, one.key);
     const doc = await tx.doc(FORGETTING, session, null);
     for (const [key, value] of Object.entries(note)) doc[key] = JSON.parse(JSON.stringify(value)) as JsonObject;
   }, seat.own);
-  await finish(seat, session, note, options.now);
-  options.log.info("A session was forgotten from its chat's database.", { user: options.user, chat: options.chat, session, conversations: planned.footprint.conversations, entries: planned.footprint.entries, bytes: planned.footprint.bytes });
-  return view(true);
+  const before = options.bytes();
+  const ms = await finish(seat, session, note, options.now);
+  const rewrite = { ms: Math.round(ms), before, after: options.bytes() };
+  options.log.info("A session was forgotten from its chat's database.", { user: options.user, chat: options.chat, session, conversations: planned.footprint.conversations, entries: planned.footprint.entries, bytes: planned.footprint.bytes, rewriteMs: rewrite.ms, before, after: rewrite.after });
+  return { ...counts, done: true, earlier: options.earlier, rewrite, ...extra };
 }
 
 /** Compacts the chat's database whole on `seat`, unless anything of the chat is at work. */

@@ -501,9 +501,10 @@ export class Seats {
     }
     if (port === undefined || !isFile(await placeOf(port, owner))) return { session: owner.session, refused: "none", earlier, ...extra };
     if (port.readOnly === true) return { session: owner.session, refused: "unsupported" };
+    const real = realFile(await placeOf(port, owner), false);
     const held = await this.#holding(port, owner, this.latest);
     try {
-      return await forgetSession(held.seat, { user: owner.user, chat: owner.chat, session: owner.session, plan: how.plan, owners: how.owners, taken, working: this.working(owner.user, owner.chat), earlier, ...extra, now: this.now, log: this.#log });
+      return await forgetSession(held.seat, { user: owner.user, chat: owner.chat, session: owner.session, plan: how.plan, owners: how.owners, taken, working: this.working(owner.user, owner.chat), earlier, ...extra, bytes: () => sizeWithLog(real), now: this.now, log: this.#log });
     } finally {
       held.release();
     }
@@ -518,7 +519,7 @@ export class Seats {
     const held = await this.#holding(port, owner, this.latest);
     try {
       const real = realFile(file, false);
-      return await compactChat(held.seat, { user, chat, working: this.working(user, chat), owners, bytes: () => statSync(real).size + (statSync(`${real}-wal`, { throwIfNoEntry: false })?.size ?? 0), log: this.#log });
+      return await compactChat(held.seat, { user, chat, working: this.working(user, chat), owners, bytes: () => sizeWithLog(real), log: this.#log });
     } finally {
       held.release();
     }
@@ -927,4 +928,9 @@ function seatKey(owner: SeatOwner): string {
 /** A root session's key among those that work (`live`). */
 function sessionKey(owner: SeatOwner): string {
   return JSON.stringify([owner.user, owner.chat ?? null, owner.session]);
+}
+
+/** A database's size in bytes with its log beside it: what a forget and the press count before and after. */
+function sizeWithLog(file: string): number {
+  return statSync(file).size + (statSync(`${file}-wal`, { throwIfNoEntry: false })?.size ?? 0);
 }

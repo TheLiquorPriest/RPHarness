@@ -49,7 +49,7 @@ test("a plan takes nothing; a forget takes the session's conversations and nothi
   expect((planned as { conversations: number }).conversations).toBeGreaterThan(0);
   expect((planned as { bytes: number }).bytes).toBeGreaterThan(0);
   expect((await s.harness.sessions.get(at("s1", "t1")))?.turns).toBe(1);
-  expect(await s.harness.sessions.forget(at("s1", "t1"))).toEqual({ ...planned, done: true });
+  expect(await s.harness.sessions.forget(at("s1", "t1"))).toEqual({ ...planned, done: true, rewrite: { ms: expect.any(Number), before: expect.any(Number), after: expect.any(Number) } });
   expect(await s.harness.sessions.forget(at("s1", "t1"))).toEqual({ session: "s1", refused: "none", earlier: [] });
   expect((await s.turn(request("t3", { lead: "lead", scope: at("s2", "t3"), parent: "t2", carry: "continuing" }))).outcome.status).toBe("released");
   expect((await s.harness.sessions.get(at("s2", "t3")))?.turns).toBe(2);

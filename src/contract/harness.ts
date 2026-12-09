@@ -500,6 +500,8 @@ export interface ForgetTaken {
   bytes: number;
   done: boolean;
   earlier: string[];
+  /** WORDS: the chat's database rewritten whole, so that no page keeps a word of what was taken: how long it took in milliseconds, and the database's size with its log before and after. Absent from a plan. */
+  rewrite?: { ms: number; before: number; after: number };
   uncarried?: SeatUnkept;
 }
 

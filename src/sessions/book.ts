@@ -126,9 +126,11 @@ export interface BookDeps {
   database?: SessionDatabase;
 }
 
-/** What a file is made with: the book's, and where it tells the book of the bytes it holds and lets go. */
+/** What a file is made with: the book's, and where it tells the book of the bytes it holds and lets go, and that it was written. */
 interface FileDeps extends BookDeps {
   held(bytes: number): void;
+  /** A line was given to the file of `scope`: a session begun again under the id of one a forget took is a session again. */
+  wrote(scope: RunScope): void;
 }
 
 /** Mebibytes, as `sessions.unwrittenMiB` counts them, in bytes. */
@@ -254,6 +256,7 @@ export class SessionFile {
     this.chars += text.length;
     this.#queued += text;
     this.#d.held(Buffer.byteLength(text, "utf8"));
+    this.#d.wrote(this.scope);
     this.#writing ??= this.#drain();
   }
 
@@ -351,6 +354,9 @@ export class SessionBook {
       ...d,
       held: (bytes) => {
         this.#heldBytes += bytes;
+      },
+      wrote: (scope) => {
+        if (this.#gone.size > 0) this.#gone.delete(JSON.stringify([scope.user, scope.chat ?? null, scope.session]));
       },
     };
   }

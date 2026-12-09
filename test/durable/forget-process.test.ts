@@ -2,12 +2,13 @@
 // every read the contract has of a session, made just before the forget so that the harness holds
 // what it read, answers nothing of it just after, in the same process, with no restart: its view,
 // its place in the list, what it carries, its compactions, a standing session's place, a talk
-// thread, a turn to go on with, the stretches of a turn it worked in. Every text is invented.
+// thread, a turn to go on with, the stretches of a turn it worked in. A session begun again under
+// the forgotten id is a session again, read whole at once. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import { cp, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CHAT, type Stage, stageAt, USER } from "../harness/support";
+import { CHAT, request, type Stage, stage, stageAt, USER } from "../harness/support";
 
 let open: Stage | undefined;
 let dir: string | undefined;
@@ -48,4 +49,19 @@ test("after a forget, no read of the same process answers anything of the sessio
   expect(before.resumable).toBeDefined();
   for (const session of TAKEN) expect(await h.sessions.forget(at(session))).toMatchObject({ done: true });
   expect(await reads()).toEqual({ listed: [], views: [undefined, undefined, undefined, undefined], carried: ["", "", "", ""], compactions: [], standing: [], talk: undefined, talked: 0, resumable: undefined, stretches: 0 });
+});
+
+test("a session begun again under a forgotten id reads whole in the same process, as after a restart", async () => {
+  const s = (open = await stage({ durable: true, files: { ".agents/author.md": "---\nname: author\ndescription: Fixture author.\nmodel: default\ntools: []\n---\nFixture author: answer between <reply> and </reply>.\n" }, answers: [{ pieces: [{ text: "<reply>Fixture: the first reply.</reply>" }] }, { pieces: [{ text: "<reply>Fixture: a new first reply.</reply>" }] }, { pieces: [{ text: "<reply>Fixture: a new second reply.</reply>" }] }] }));
+  const at = { user: USER, chat: CHAT, session: "s1" };
+  expect((await s.turn(request("t1"))).outcome.status).toBe("released");
+  expect(await s.harness.sessions.forget(at)).toMatchObject({ done: true });
+  expect(await s.harness.sessions.get(at)).toBeUndefined();
+  expect((await s.turn(request("n1"))).outcome.status).toBe("released");
+  expect(await s.harness.sessions.get(at)).toMatchObject({ id: "s1", turns: 1 });
+  expect((await s.turn(request("n2", { parent: "n1" }))).outcome.status).toBe("released");
+  const same = await s.harness.sessions.get(at);
+  expect(same).toMatchObject({ id: "s1", turns: 2 });
+  await s.restart(true);
+  expect(await s.harness.sessions.get(at)).toEqual(same);
 });

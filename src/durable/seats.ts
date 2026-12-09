@@ -112,20 +112,24 @@ export class Seats {
   /** The pi-ai models of each user, which his seats' conversations find their models in (`SeatOptions.models`); none: each as its agent's loop holds it. */
   readonly #models: ((user: string) => Models) | undefined;
 
-  /** The settings a root session's database is opened with, as its owner's read now (`durable.*`); none: the holder's. */
+  /** The settings a root session's database is opened with, as its owner's read now (`durable.*`), while no holder has read them yet; none: the holder's. */
   readonly #settingsOf: ((owner: SeatOwner) => Promise<SeatSettings>) | undefined;
+  /** The settings the seats were made with, which a holder with none of its own read gives (`latest` before any run read them). */
+  readonly #made: SeatSettings;
 
   /**
    * `port`: the host's place for each root session's database; none, and every seat is in memory.
    * `models`: each user's pi-ai models (the model source's `models`). `records`: where what is at work
-   * or waits on each database is kept. `settings`: the settings each database is opened with, read
-   * for its owner at the open whoever holds it first, so a run cut off is counted against the limit
-   * its owner set (`durable.restartLimit`) whether a turn, a page or a read of what waits opens it.
+   * or waits on each database is kept. `settings`: the settings a database is opened with where its
+   * holder read none (before any run of the process read them, as after a restart), read for its
+   * owner at the open, so a run cut off is counted against the limit its owner set
+   * (`durable.restartLimit`) whether a turn, a page or a read of what waits opens it first.
    */
   constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options), means: { models?: (user: string) => Models; records?: RunRecords; settings?: (owner: SeatOwner) => Promise<SeatSettings> } = {}) {
     this.#port = port;
     this.#log = log;
     this.latest = settings;
+    this.#made = settings;
     this.#open = open;
     this.records = means.records;
     this.#models = means.models;
@@ -233,7 +237,7 @@ export class Seats {
     this.#mine.add(file);
     // Checked again after each wait, and the seat made at once after the last check, so no copy or close begins between.
     while (OPEN.get(file) === undefined && CLOSING.has(file)) await CLOSING.get(file);
-    if (OPEN.get(file) === undefined && this.#settingsOf !== undefined) {
+    if (OPEN.get(file) === undefined && this.#settingsOf !== undefined && settings === this.#made) {
       settings = await this.#settingsOf(owner);
       this.latest = settings;
       while (OPEN.get(file) === undefined && CLOSING.has(file)) await CLOSING.get(file);

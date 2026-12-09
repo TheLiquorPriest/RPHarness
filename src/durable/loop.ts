@@ -63,6 +63,10 @@ export class DurableLoop implements AgentLoop {
   readonly #unfinished: (tool: string) => string | undefined;
   /** The answer its last call ended in, where it ended whole: what pi durable's context ends in until something is written after it. */
   #answer: AssistantMessage | undefined;
+  /** Its conversation configured to the model its runner last gave it (`configure`): a run starts once it is. */
+  configured: Promise<void> = Promise.resolve();
+  /** The model its runner last configured its conversation to (`configure`), which pi durable may ask the seat for though the user's models no longer list it; before any, the one it was made with. */
+  configuredModel: Model<Api>;
 
   constructor(seat: Seat, conversation: ConversationId, options: AgentOptions, tools: readonly AgentTool<any>[], view: AgentMessage[], unfinished: (tool: string) => string | undefined, queued: readonly AgentMessage[] = []) {
     this.#seat = seat;
@@ -76,6 +80,7 @@ export class DurableLoop implements AgentLoop {
     const initial = options.initialState ?? {};
     if (initial.model === undefined) throw new Error("A seat's loop needs its agent's model.");
     this.#model = initial.model;
+    this.configuredModel = initial.model;
     this.#thinkingLevel = initial.thinkingLevel ?? "off";
   }
 
@@ -254,6 +259,13 @@ export class DurableLoop implements AgentLoop {
   }
 
   /** Before each request (pi durable's `beforeRequest`): what was left from before this loop (where a run that goes on after a reopen first places it), then what was steered in, then the runner's request hook, whose answer is the whole request. */
+  configure(model: Model<Api>, thinkingLevel: ThinkingLevel | null): Promise<void> {
+    this.configuredModel = model;
+    const change = { model: { provider: model.provider, modelId: model.id }, thinkingLevel };
+    this.configured = this.configured.catch(() => undefined).then(() => this.#seat.configure(this, change));
+    return this.configured;
+  }
+
   async beforeRequest(): Promise<Message[]> {
     this.#place(this.#left);
     this.#place(this.#steering);
@@ -267,7 +279,7 @@ export class DurableLoop implements AgentLoop {
   }
 
   /** The request pi durable makes (the seat's `Models`): the runner's own model call, with what its request hook chose, its events heard as pi-agent-core's loop hears them. */
-  stream(options: SimpleStreamOptions | undefined): AssistantMessageEventStream {
+  stream(options: Pick<SimpleStreamOptions, "signal"> | undefined): AssistantMessageEventStream {
     const out = createAssistantMessageEventStream();
     const prepared = this.#prepared;
     if (prepared === undefined) {

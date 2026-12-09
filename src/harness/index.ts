@@ -111,7 +111,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   const listing = new SessionListing(env.store, env.log);
   // Every agent runs on pi durable, on a seat for each root session at work (build 2): over that root session's database where the host gives each one a place (its `durable` port), the sessions' lines kept there; in memory where it gives none, which keeps nothing.
   // What is at work or waits on each database is kept in the host's store, so a read of what waits finds it with the database closed, after a restart too.
-  const seats = new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable, undefined, env.durable !== undefined ? new RunRecords(env.store, env.log) : undefined);
+  const seats = new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable, undefined, (user) => (options.models ?? layer).models?.(user) ?? layer.models(user), env.durable !== undefined ? new RunRecords(env.store, env.log) : undefined);
   // A session of a chat is listed for its chat; a job's of no chat (C-23) is on no chat's list.
   const book = new SessionBook({
     files: env.files,

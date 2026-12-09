@@ -3,6 +3,7 @@ import type { AgentEvent, AgentMessage, AgentOptions, AgentTool, StreamFn, Think
 import type { Api, Message, Model, Usage as PiUsage } from "@earendil-works/pi-ai";
 import type { AgentRef, AgentStatus, CallFailureKind, CallPermission, CallRefusal, Clock, Effort, JsonSchema, JsonValue, LimitHit, RequestPartKind, RunScope, Sampling, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
 import type { RetryTerms } from "../model/failure";
+import type { NextModel } from "../model/source";
 import type { ConnectionRatios } from "../model/ratio";
 import type { Fired } from "./rules";
 import type { ParentCall } from "./trace";
@@ -32,6 +33,12 @@ export interface AgentLoop {
   steer(message: AgentMessage): void;
   followUp(message: AgentMessage): void;
   abort(): void;
+  /**
+   * The model its agent runs on, as the user's pi-ai models list it (`AgentModel.model`), and the level
+   * its calls are sent at (null: the provider's own default): what its conversation is configured to,
+   * from its next request (a seat's). Settled once it is.
+   */
+  configure(model: Model<Api>, thinkingLevel: ThinkingLevel | null): Promise<void>;
   /**
    * The owner's hold on the run or its agent, asked by the gate before each of its requests (a seat's
    * `beforeTurn`), set by the runner that drives it: what holds it and when that ends, `paused`
@@ -291,6 +298,8 @@ export interface RefusedRequest {
 export interface RunsOn {
   model: Model<Api>;
   streamFn: StreamFn;
+  /** The model its next call goes on as its connection stands now (`AgentModel.next`); absent: always `model`. */
+  next?: () => Promise<NextModel>;
   connection: string;
   thinkingLevel?: ThinkingLevel;
   effortSet?: Effort;

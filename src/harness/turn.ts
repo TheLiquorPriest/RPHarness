@@ -636,7 +636,7 @@ export class Turn {
     } catch (error) {
       // A wait of the turn on its seat that its stop cut short ends it stopped, as a stop does: the work it waited for goes on to its end under the seat's own context.
       const cut = this.#stopped && this.#halt.signal.aborted && error instanceof Error && error.name === "AbortError";
-      if (!cut && !this.#left) env.log.error("A turn failed in the harness.", { turn: this.scope.turn, run: this.run, error: errorWords(error) });
+      if (!cut && !this.#leftOnly()) env.log.error("A turn failed in the harness.", { turn: this.scope.turn, run: this.run, error: errorWords(error) });
       // A run that broke before it began says it began, its end after it.
       this.#begin();
       // One that broke because its session's database could not be opened (the session's lines are read from it first) says so, not hidden; for a copy not made, a record behind or one pi durable would not move on, in its line.
@@ -646,7 +646,7 @@ export class Turn {
       outcome = cut ? this.#outcome({ status: "stopped" }) : this.#outcome({ status: "failed", error: { code: "failed", detail: seatFailureWords(error, (name, fields) => notices?.line(name, fields)) ?? errorWords(error) } });
     }
     // Left by RPH's orderly stop, its reply not out: the run is parked as it stood, and the host is told the application stopped and the turn can be gone on with.
-    if (this.#left && !this.#desk.released) outcome = this.#outcome({ status: "failed", error: { code: "closed", ...(this.#lastText !== undefined ? { text: this.#lastText } : {}) } });
+    if (this.#leftOnly() && !this.#desk.released) outcome = this.#outcome({ status: "failed", error: { code: "closed", ...(this.#lastText !== undefined ? { text: this.#lastText } : {}) } });
     this.#played = true;
     this.#keep?.stop();
     // A run with no reply whose session's lines could not be written says so to the chat: they are tried once more first.
@@ -669,7 +669,7 @@ export class Turn {
     const begun = this.#file?.log.turn(this.scope.turn);
     if (begun !== undefined && !this.#refusedResume) this.#file?.add({ type: "spent", parent: begun.id, turn: begun.turn, usage: { ...this.#budget.used }, rounds: this.#budget.rounds, limits: { usage: { ...this.#limits.used }, rounds: this.#limits.rounds }, ms: (this.#earlier?.ms ?? 0) + env.clock.now() - this.#startedAt });
     // A run that ended unfinished, its reply not released, is kept to be gone on with (`Harness.resumable`), as the settings say.
-    const cause = this.#desk.released ? undefined : this.#left ? "restart" : haltCauseOf(outcome);
+    const cause = this.#desk.released ? undefined : this.#leftOnly() ? "restart" : haltCauseOf(outcome);
     if (begun !== undefined && !this.#refusedResume && cause !== undefined && this.#settings.resume.turns && this.#workFrom !== undefined && this.#leadOn !== undefined) {
       const shown = this.#channels.map((channel) => channel.shown).find((text) => text !== "") ?? "";
       this.#file?.add({ type: "halted", parent: begun.id, turn: begun.turn, cause, ...(outcome.error !== undefined ? { error: outcome.error as unknown as JsonObject } : {}), ...(outcome.limit !== undefined ? { limit: outcome.limit as unknown as JsonObject } : {}), shown, lead: { definition: this.#req.lead, ...this.#leadOn }, from: this.#workFrom, whole: this.#seat?.seat.kept === true });
@@ -724,6 +724,26 @@ export class Turn {
     }
     this.#left = true;
     await held.close();
+    // The owner stopped it while it was being left: his stop stands, and its run, parked as the close left it, is stopped in its database too, so the next start finds nothing to take up.
+    if (this.#stopped) await this.#stopLeft();
+  }
+
+  /** Left by RPH's orderly stop, and not stopped by the owner meanwhile. */
+  #leftOnly(): boolean {
+    return this.#left && !this.#stopped;
+  }
+
+  /** Stops in its database the run a close left parked: the session's database opened again for it, while the close waits. */
+  async #stopLeft(): Promise<void> {
+    const seats = this.#c.seats;
+    const owner = { user: this.scope.user, ...(this.scope.chat !== undefined ? { chat: this.scope.chat } : {}), session: this.scope.session };
+    const held = await seats.hold(owner, this.#settings.durable);
+    try {
+      const conversation = await held.seat.find(this.scope.session, held.seat.own);
+      if (conversation !== undefined) await held.seat.stop(conversation, held.seat.own);
+    } finally {
+      held.release();
+    }
   }
 
   /** Whether the turn was stopped, or its own time ran out: nothing more of it starts. */

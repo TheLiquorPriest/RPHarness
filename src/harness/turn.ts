@@ -795,7 +795,8 @@ export class Turn {
     this.#seat = await seats.hold(owner, settings.durable).catch((error: unknown) => {
       // Another process has the session's database open: the turn is not played beside it, and says so in the refusal's own words.
       if (error instanceof SeatHeld) throw error;
-      env.log.error("The session's database could not be opened; the turn's agents run in memory.", { turn: scope.turn, error: errorWords(error) });
+      if (scope.chat !== undefined) env.log.error("The chat's database could not be opened; the turn's agents run on a seat in memory.", { turn: scope.turn, chat: scope.chat, error: errorWords(error) });
+      else env.log.error("The session's database could not be opened; the turn's agents run on a seat in memory.", { turn: scope.turn, error: errorWords(error) });
       unkept = unkeptOf(error);
       // Its agents run on a seat in memory, which keeps nothing of their work (`seat.kept`).
       return seats.memory(owner, settings.durable);

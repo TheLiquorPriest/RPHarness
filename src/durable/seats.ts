@@ -77,6 +77,8 @@ interface Open {
   seat: Promise<Seat>;
   holds: number;
   timer: Timer | undefined;
+  /** Whose it is: a chat's, or a root session's of no chat, as its log lines name it. */
+  chat: boolean;
 }
 
 /** Every seat of the process, by its database's real path. */
@@ -209,13 +211,18 @@ export class Seats {
     const key = seatKey(owner);
     let open = this.#memory.get(key);
     if (open === undefined) {
-      const opening: Open = { seat: Promise.resolve(undefined as never), holds: 0, timer: undefined };
+      const opening: Open = { seat: Promise.resolve(undefined as never), holds: 0, timer: undefined, chat: owner.chat !== undefined };
       opening.seat = this.#open({
         memory: true,
+        ...(owner.chat !== undefined ? { chat: owner.chat } : {}),
         restartLimit: settings.restartLimit ?? Number.POSITIVE_INFINITY,
         progressMs: settings.progressMs,
         persistWithinMs: settings.persistWithinMs,
-        report: (report) => this.#log.warn("pi durable reported a failure in a session's seat in memory.", { session: owner.session, kind: report.kind, error: report.error instanceof Error ? report.error.message : String(report.error) }),
+        report: (report) => {
+          const error = report.error instanceof Error ? report.error.message : String(report.error);
+          if (owner.chat !== undefined) this.#log.warn("pi durable reported a failure in a chat's seat in memory.", { chat: owner.chat, session: owner.session, kind: report.kind, error });
+          else this.#log.warn("pi durable reported a failure in a session's seat in memory.", { session: owner.session, kind: report.kind, error });
+        },
       });
       open = opening;
       this.#memory.set(key, open);
@@ -237,7 +244,11 @@ export class Seats {
       if (this.#memory.get(key) !== held) return;
       this.#memory.delete(key);
       seat.forget();
-      await seat.close().catch((error: unknown) => this.#log.error("A session's seat in memory could not be closed.", { session: owner.session, error: error instanceof Error ? error.message : String(error) }));
+      await seat.close().catch((error: unknown) => {
+        const words = error instanceof Error ? error.message : String(error);
+        if (owner.chat !== undefined) this.#log.error("A chat's seat in memory could not be closed.", { chat: owner.chat, session: owner.session, error: words });
+        else this.#log.error("A session's seat in memory could not be closed.", { session: owner.session, error: words });
+      });
     };
     return {
       seat,
@@ -265,9 +276,10 @@ export class Seats {
     while (OPEN.get(file) === undefined && CLOSING.has(file)) await CLOSING.get(file);
     let open = OPEN.get(file);
     if (open === undefined) {
-      const opening: Open = { seat: Promise.resolve(undefined as never), holds: 0, timer: undefined };
+      const opening: Open = { seat: Promise.resolve(undefined as never), holds: 0, timer: undefined, chat: owner.chat !== undefined };
       opening.seat = this.#open({
         file,
+        ...(owner.chat !== undefined ? { chat: owner.chat } : {}),
         restartLimit: settings.restartLimit ?? Number.POSITIVE_INFINITY,
         progressMs: settings.progressMs,
         persistWithinMs: settings.persistWithinMs,
@@ -281,8 +293,11 @@ export class Seats {
         report: (report) => {
           const error = report.error instanceof Error ? report.error.message : String(report.error);
           // A model call RPH's stop cut off while the model answered is no failure of the database: the call is ended there, and the work goes on from what it holds.
-          if (report.kind === "task_interrupted" && report.reason === "interrupted") this.#log.info("A model call was cut off by RPH stopping while the model answered; the agent's work goes on from what its session's database holds.", { file, error });
-          else this.#log.warn("pi durable reported a failure in a session's database.", { file, kind: report.kind, error });
+          if (report.kind === "task_interrupted" && report.reason === "interrupted") {
+            if (owner.chat !== undefined) this.#log.info("A model call was cut off by RPH stopping while the model answered; the agent's work goes on from what its chat's database holds.", { file, chat: owner.chat, error });
+            else this.#log.info("A model call was cut off by RPH stopping while the model answered; the agent's work goes on from what its session's database holds.", { file, error });
+          }
+          else this.#log.warn(owner.chat !== undefined ? "pi durable reported a failure in a chat's database." : "pi durable reported a failure in a session's database.", { file, kind: report.kind, error });
           // Its storage failed: pi durable closed it. It is let go now, so the next hold opens the database again.
           if (report.kind === "storage_failed") this.#drop(file, opening);
         },
@@ -344,7 +359,7 @@ export class Seats {
     clearTimeout(open.timer);
     const closed = open.seat
       .then((seat) => seat.close())
-      .catch((error: unknown) => this.#log.error("A session's database could not be closed.", { file, error: error instanceof Error ? error.message : String(error) }))
+      .catch((error: unknown) => this.#log.error(open.chat ? "A chat's database could not be closed." : "A session's database could not be closed.", { file, error: error instanceof Error ? error.message : String(error) }))
       .finally(() => {
         if (CLOSING.get(file) === closed) CLOSING.delete(file);
       });

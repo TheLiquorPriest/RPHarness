@@ -1469,11 +1469,10 @@ export class Standing implements StandingApi {
     return false;
   }
 
-  /** A session at rest is let go: this process holds nothing of it, and its seat is closed where nothing else holds it; the next words open it again. */
+  /** A session at rest is let go: this process holds nothing of it; its chat's database stays open for `durable.idleSeconds`, as after any work of the chat, and the next words find it there. */
   #rest(chat: ChatState, session: Session): void {
     if (chat.sessions.get(session.key) !== session || this.#busy(chat, session)) return;
     chat.sessions.delete(session.key);
-    this.#hold(session.record.then((record) => record.letGo()));
   }
 
   async tell(user: string, chat: string, named: SessionKey, words: string, options: OwnerWords = {}): Promise<"at-work" | "inbox" | "woken" | false> {

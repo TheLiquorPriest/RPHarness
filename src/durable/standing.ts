@@ -250,7 +250,7 @@ export class StandingRecords implements SessionRecords {
       await copying;
     }
     if (!existsSync(file) && this.#port.readOnly !== true) {
-      const copy = this.#copy(scope.user, key, file, ancestors);
+      const copy = this.#copy(scope.user, scope.chat, key, file, ancestors);
       COPYING.set(file, copy);
       try {
         await copy;
@@ -269,7 +269,7 @@ export class StandingRecords implements SessionRecords {
    * file and moved into its place once whole, so a kill in the middle of it leaves no database the
    * next open would take for one.
    */
-  async #copy(user: string, key: SessionKey, file: string, ancestors: () => Promise<string[]>): Promise<void> {
+  async #copy(user: string, branched: string, key: SessionKey, file: string, ancestors: () => Promise<string[]>): Promise<void> {
     for (const chat of await ancestors()) {
       if (!existsSync(await placeOf(this.#port, this.#owner(user, chat, key)))) continue;
       const making = `${file}.copying`;
@@ -278,7 +278,7 @@ export class StandingRecords implements SessionRecords {
       const copied = await this.#seats.copy({ user, chat }, making);
       if (!copied.copied) continue;
       await rename(making, file);
-      this.#log.info("A standing session's database was copied from the chat its chat was branched from.", { user, key, from: chat });
+      this.#log.info("A chat's database was copied from the chat it was branched from.", { user, chat: branched, from: chat });
       return;
     }
   }

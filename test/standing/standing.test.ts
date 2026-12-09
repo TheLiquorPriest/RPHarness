@@ -275,8 +275,8 @@ describe("a standing session's life", () => {
     const keys = ["character:c-12", "gm", "head"];
     for (const key of keys) expect(await words(r, key, "a note", { cause, wake: false })).toMatchObject({ kind: "given", became: "inbox" });
     await settle();
-    // Given its words and at rest, each was let go.
-    expect(keys.map((key) => r.records.get(key)!.letGos)).toEqual([1, 1, 1]);
+    // Given its words and at rest, each is held no more, and its chat's database is not let go for it: it stays open for durable.idleSeconds, as after any work of the chat.
+    expect(keys.map((key) => r.records.get(key)!.letGos)).toEqual([0, 0, 0]);
     const opened = r.opened.length;
     for (let round = 0; round < 2; round += 1) {
       const views = await r.standing.views(USER, CHAT);
@@ -284,7 +284,7 @@ describe("a standing session's life", () => {
     }
     // Each listing opened each record for its read, as none was held, and let it go after.
     expect(r.opened.length).toBe(opened + 6);
-    expect(keys.map((key) => r.records.get(key)!.letGos)).toEqual([3, 3, 3]);
+    expect(keys.map((key) => r.records.get(key)!.letGos)).toEqual([2, 2, 2]);
 
     const hold = deferred<string>();
     r.scripts.set("gm", async () => await hold.promise);

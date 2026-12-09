@@ -49,7 +49,11 @@ export async function turnBatches(seat: Seat, turn: string, goesOn: boolean, log
           doc.batches = JSON.parse(JSON.stringify(batches)) as JsonObject[];
         }, context),
       )
-      .catch((error: unknown) => log.warn("A turn's batches could not be kept in its session's database; going on with the turn may run them again.", { turn, error: error instanceof Error ? error.message : String(error) }));
+      .catch((error: unknown) => {
+        const words = error instanceof Error ? error.message : String(error);
+        if (seat.chat !== undefined) log.warn("A turn's batches could not be kept in its chat's database; going on with the turn may run them again.", { turn, chat: seat.chat, error: words });
+        else log.warn("A turn's batches could not be kept in its session's database; going on with the turn may run them again.", { turn, error: words });
+      });
   };
   if (!goesOn) write([]);
   return { batches: new JobBatches(kept, { checkpoint: write }), settled: () => chain };
@@ -137,7 +141,11 @@ export async function turnPictures(seat: Seat, turn: string, goesOn: boolean, lo
           doc.pictures = copy;
         }, context),
       )
-      .catch((error: unknown) => log.warn("A turn's pictures for its reply could not be kept in its session's database; going on with the turn may send its reply without them.", { turn, error: error instanceof Error ? error.message : String(error) }));
+      .catch((error: unknown) => {
+        const words = error instanceof Error ? error.message : String(error);
+        if (seat.chat !== undefined) log.warn("A turn's pictures for its reply could not be kept in its chat's database; going on with the turn may send its reply without them.", { turn, chat: seat.chat, error: words });
+        else log.warn("A turn's pictures for its reply could not be kept in its session's database; going on with the turn may send its reply without them.", { turn, error: words });
+      });
   };
   if (!goesOn) keep([]);
   return { pictures: kept, keep, settled: () => chain };

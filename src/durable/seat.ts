@@ -51,6 +51,8 @@ interface SeatRunOptions {
   ended?(conversation: ConversationId, owner: string | undefined): void;
   /** Failures pi durable reports that fail no call of RPH's: a hook that threw, a task that faulted, the storage failing. */
   report(report: Report): void;
+  /** The chat whose seat it is; none for a root session's of no chat. What its log lines name. */
+  chat?: string;
 }
 
 /** A seat over the root session's database, which the host's `DurablePort` places: kept. */
@@ -179,15 +181,18 @@ export class Seat {
   readonly #db: BunSqliteDatabase | undefined;
   /** Whether what it holds is kept past its close: a seat over a database is; one in memory is not. */
   readonly kept: boolean;
+  /** The chat whose seat it is; none for a root session's of no chat. */
+  readonly chat: string | undefined;
   /** The conversations whose run a restart cut off and this seat's open ended, until a run of theirs begins again: what a stop after the restart stopped. */
   readonly #endedAtOpen = new Set<ConversationId>();
 
-  private constructor(harness: Harness, registry: Registry, report: (report: Report) => void, db: BunSqliteDatabase | undefined, own: { context: Context; cancel: () => void }) {
+  private constructor(harness: Harness, registry: Registry, report: (report: Report) => void, db: BunSqliteDatabase | undefined, own: { context: Context; cancel: () => void }, chat: string | undefined) {
     this.harness = harness;
     this.#registry = registry;
     this.#report = report;
     this.#db = db;
     this.kept = db !== undefined;
+    this.chat = chat;
     this.own = own.context;
     this.#cancel = own.cancel;
   }
@@ -267,7 +272,7 @@ export class Seat {
       },
       own.context,
     );
-    const seat = new Seat(harness, registry, options.report, db, own);
+    const seat = new Seat(harness, registry, options.report, db, own, options.chat);
     holder.stream = (streamOptions) => seat.#stream(streamOptions);
     seat.#install();
     if (!readOnly) await seat.#settle(options.takenUp, options.ended);

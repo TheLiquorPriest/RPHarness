@@ -2165,7 +2165,15 @@ export class Team implements TeamWork {
     this.#d.end?.(member.ref);
     if (member.session !== undefined) this.#d.models.ended?.(this.#d.trace.scope.user, member.session);
     const anchor = member.anchor;
-    if (anchor !== undefined) void this.#hold(anchor.end().catch((error: unknown) => this.#d.env.log.warn("A kept agent's hold in the session's database did not end.", { agent: member.ref.id, error: error instanceof Error ? error.message : String(error) })));
+    if (anchor !== undefined)
+      void this.#hold(
+        anchor.end().catch((error: unknown) => {
+          const words = error instanceof Error ? error.message : String(error);
+          const chat = this.#d.trace.scope.chat;
+          if (chat !== undefined) this.#d.env.log.warn("A kept agent's hold in the chat's database did not end.", { agent: member.ref.id, chat, error: words });
+          else this.#d.env.log.warn("A kept agent's hold in the session's database did not end.", { agent: member.ref.id, error: words });
+        }),
+      );
   }
 
   /** Work the turn's end waits for, until it settles. */

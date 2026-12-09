@@ -391,7 +391,9 @@ export async function seatJob(seats: Seats, port: DurablePort | undefined, owner
           await anchor.settled();
           await held.close();
         } catch (error) {
-          log.warn("A job's database could not be closed as RPH stopped; the next start finds it as a crash left it.", { job, error: error instanceof Error ? error.message : String(error) });
+          const words = error instanceof Error ? error.message : String(error);
+          if (owner.chat !== undefined) log.warn("The database of a job's chat could not be closed as RPH stopped; the next start finds it as a crash left it.", { job, chat: owner.chat, error: words });
+          else log.warn("A job's database could not be closed as RPH stopped; the next start finds it as a crash left it.", { job, error: words });
         } finally {
           anchors.forget(task);
           working.delete(key);

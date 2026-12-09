@@ -45,7 +45,7 @@ import { existsSync } from "node:fs";
 import { mkdir, rename, rm } from "node:fs/promises";
 import { dirname } from "node:path";
 import { defineDocFamily, type Conversation, type ConversationId, type EntryRecord, type JsonObject } from "@earendil-works/pi-durable";
-import type { DurablePort, JsonValue, Log, Scope } from "../contract";
+import type { Clock, DurablePort, JsonValue, Log, Scope } from "../contract";
 import type { KeptWindow } from "../loop/window";
 import type { BegunStretch, HandedItems, InboxItem, LineOf, SessionKey, SessionRecord, SessionRecords, StretchEnd, StretchRecord, StretchStatus } from "../standing/api";
 import { itemsOf, type Seat } from "./seat";
@@ -209,18 +209,20 @@ function stateOf(seat: Seat): SeatState {
 /** The copies of an ancestor's database under way, by the file they make: a second open of the same key waits for the first. */
 const COPYING = new Map<string, Promise<void>>();
 
-/** The records of a process's standing sessions, each on its own seat, held through the harness's seats and the host's port. */
+/** The records of a process's standing sessions, each on its own seat, held through the harness's seats and the host's port; every time they stamp is the host's `clock`'s. */
 export class StandingRecords implements SessionRecords {
   readonly #seats: Seats;
   readonly #port: DurablePort;
   readonly #settings: () => SeatSettings;
   readonly #log: Log;
+  readonly #clock: Clock;
 
-  constructor(seats: Seats, port: DurablePort, settings: () => SeatSettings, log: Log) {
+  constructor(seats: Seats, port: DurablePort, settings: () => SeatSettings, log: Log, clock: Clock) {
     this.#seats = seats;
     this.#port = port;
     this.#settings = settings;
     this.#log = log;
+    this.#clock = clock;
   }
 
   sessionOf(key: SessionKey): string {
@@ -248,7 +250,7 @@ export class StandingRecords implements SessionRecords {
         if (COPYING.get(file) === copy) COPYING.delete(file);
       }
     }
-    const record = new StandingRecord(key, owner, this.#seats, this.#settings, this.#log);
+    const record = new StandingRecord(key, owner, this.#seats, this.#settings, this.#log, this.#clock);
     // Its database made where there is none, and a stretch an earlier process left at work settled.
     await record.ready();
     return record;
@@ -287,18 +289,20 @@ class StandingRecord implements SessionRecord {
   readonly #seats: Seats;
   readonly #settings: () => SeatSettings;
   readonly #log: Log;
+  readonly #clock: Clock;
   /** The seat each stretch begun here holds until it ends. */
   readonly #held = new Map<string, HeldSeat>();
   /** Each stretch's window to keep, the newest only, and its writes one after another. */
   readonly #windows = new Map<string, { pending?: JsonObject; chain: Promise<void> }>();
 
-  constructor(key: SessionKey, owner: SeatOwner, seats: Seats, settings: () => SeatSettings, log: Log) {
+  constructor(key: SessionKey, owner: SeatOwner, seats: Seats, settings: () => SeatSettings, log: Log, clock: Clock) {
     this.key = key;
     this.session = owner.session;
     this.#owner = owner;
     this.#seats = seats;
     this.#settings = settings;
     this.#log = log;
+    this.#clock = clock;
   }
 
   /** Opens the seat (its database made where there is none), settled as its open settles it. */
@@ -307,7 +311,7 @@ class StandingRecord implements SessionRecord {
   }
 
   async give(item: Omit<InboxItem, "id" | "at">): Promise<InboxItem> {
-    const stored: InboxItem = { ...item, id: crypto.randomUUID(), at: Date.now() };
+    const stored: InboxItem = { ...item, id: crypto.randomUUID(), at: this.#clock.now() };
     await this.#use((seat) =>
       seat.harness.commit(async (tx) => {
         await tx.doc(ITEM, stored.id, plain(stored));
@@ -385,7 +389,7 @@ class StandingRecord implements SessionRecord {
         replayed: replayed.map((one) => one.id),
         took: [],
         status: "working",
-        began: Date.now(),
+        began: this.#clock.now(),
         from: entries.at(-1)?.id ?? 0,
         // Kept from its start, so a stretch with none was recorded by a build before rules were kept here.
         fired: [],
@@ -569,7 +573,7 @@ class StandingRecord implements SessionRecord {
       const existing = await tx.doc(STRETCH, stretch, {});
       const stored = this.#stretch(stretch, existing);
       existing.status = status;
-      existing.ended = Date.now();
+      existing.ended = this.#clock.now();
       existing.last = Math.max(last, stored.from);
       if (end !== undefined) {
         existing.usage = plain(end.usage);
@@ -627,7 +631,7 @@ class StandingRecord implements SessionRecord {
     const index = await tx.doc(INDEX, this.key, null);
     const read = this.#index(index);
     const taken = new Set<string>();
-    const at = Date.now();
+    const at = this.#clock.now();
     for (const id of ids) {
       if (!read.inbox.includes(id)) throw new Error(`Standing session ${this.session} was given no item ${id} to take.`);
       const item = await tx.doc(ITEM, id, {});

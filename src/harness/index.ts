@@ -118,7 +118,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   // The values parts were rendered with are written a moment after the render; they are held here until they have landed.
   const fields = new PartFields();
   // The chat's standing sessions (release 1.2.2), each a root of its own with its record on its own seat, where the host gives each root session a database.
-  const records = env.durable !== undefined ? new StandingRecords(seats, env.durable, () => seats.latest, env.log) : undefined;
+  const records = env.durable !== undefined ? new StandingRecords(seats, env.durable, () => seats.latest, env.log, env.clock) : undefined;
   // The newest turn each chat was asked in this process, and its scene's session: the chat's head as the harness knows it; after a restart, its newest scene's file says.
   const heads = new Map<string, { session: string; turn: string }>();
   const head = async (user: string, chat: string): Promise<{ session: string; turn?: string }> => {

@@ -16,6 +16,7 @@ import { join } from "node:path";
 import type { DurablePort, Log, Scope } from "../../src/contract";
 import { type SeatSettings, Seats } from "../../src/durable/seats";
 import { StandingRecords } from "../../src/durable/standing";
+import { machineClock } from "../../src/hosts/folder/basics";
 import type { RequestPoint } from "../../src/loop/types";
 import type { KeptWindow } from "../../src/loop/window";
 import type { HandedItems, LineOf, SessionRecord } from "../../src/standing/api";
@@ -54,7 +55,7 @@ async function stretch(record: SessionRecord, turn: string, on: LineOf, words: s
 if (process.env.STANDING_CHILD !== undefined) {
   // The process that is killed: two items given, a stretch that takes the first, a call that ran, and its next request, where it says so and waits.
   const port = portOver(process.env.STANDING_CHILD);
-  const records = new StandingRecords(new Seats(port, LOG, SETTINGS), port, () => SETTINGS, LOG);
+  const records = new StandingRecords(new Seats(port, LOG, SETTINGS), port, () => SETTINGS, LOG, machineClock);
   const record = await records.open(scopeOf("c-1"), KEY, async () => []);
   const first = await record.give({ to: KEY, from: { owner: true }, text: "Light the lamp.", attached: [], turn: "t1", wake: true, urgent: false });
   await record.give({ to: KEY, from: { owner: true }, text: "And trim the wick.", attached: [], turn: "t1", wake: false, urgent: false });
@@ -80,7 +81,7 @@ if (process.env.STANDING_CHILD !== undefined) {
     dir = await mkdtemp(join(tmpdir(), "rph-standing-"));
     const port = portOver(dir);
     seats = new Seats(port, LOG, SETTINGS);
-    return { records: new StandingRecords(seats, port, () => SETTINGS, LOG), port };
+    return { records: new StandingRecords(seats, port, () => SETTINGS, LOG, machineClock), port };
   }
 
   test("a key's root session is `st-` and the key, every character outside [A-Za-z0-9_-] written `-`", async () => {

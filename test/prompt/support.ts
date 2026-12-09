@@ -332,6 +332,7 @@ export function memoryHost(): MemoryHost {
         written.set(path, op.text);
         return { status: "written", path, kind: "generated", op: op.op, bytes: op.text.length, hash: null, before: null };
       },
+      readBytes: async (_scope, path) => ({ status: "missing", path }),
       places: async (scope) => {
         const turn = scope.chat === undefined ? undefined : folderOf(scope);
         return { notes: "persistent-workspace/", session: `sessions/${scope.session}/`, ...(turn !== undefined ? { turn } : {}), writable: [] };

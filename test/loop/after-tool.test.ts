@@ -159,6 +159,7 @@ describe("after a tool, in pi's afterToolCall", () => {
           breakRules = false;
           throw new Error("Fixture: the levels cannot be listed.");
         },
+        readBytes: (scope, path, span) => inner.readBytes(scope, path, span),
         places: (scope) => inner.places(scope),
         find: (scope, query) => inner.find(scope, query),
         read: (scope, path, range) => inner.read(scope, path, range),

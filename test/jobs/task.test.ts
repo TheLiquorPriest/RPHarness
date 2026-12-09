@@ -92,6 +92,7 @@ test("on a host that gives a scope of no turn no folder of its session to write 
   /** The stage's files as a host that gives such a scope its notes alone. */
   const notesAlone = (inner: FilesPort): FilesPort => ({
     layers: (scope) => inner.layers(scope),
+    readBytes: (scope, path, span) => inner.readBytes(scope, path, span),
     places: async (scope) => {
       const places = await inner.places(scope);
       return { ...places, writable: places.writable.filter((folder) => folder !== `${places.session}scratch/`) };

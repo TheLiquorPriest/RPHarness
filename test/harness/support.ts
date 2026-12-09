@@ -282,6 +282,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
       ended: (scope, outcome) => tell("ended", scope, outcome, () => inner.ended(scope, outcome)),
       // The folder host keeps no jobs of its own: the stage records what it is told of them.
       job: (scope, job) => tell("job", scope, job, () => inner.job?.(scope, job) ?? Promise.resolve()),
+      picture: (scope, picture) => tell("picture", scope, picture, () => inner.picture?.(scope, picture) ?? Promise.resolve()),
     };
   };
   const events = recorded(options.events !== undefined ? options.events(host.events) : host.events);

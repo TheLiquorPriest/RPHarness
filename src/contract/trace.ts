@@ -12,6 +12,7 @@ import type { ToolResult } from "./tools";
 import type { HaltCause, LimitHit, Release, RunOutcome, Sampling, TurnKind } from "./turn";
 import type { ApprovalAnswer, LanePermission } from "./approvals";
 import type { Switchable, SwitchState } from "./switches";
+import type { DrawFailure } from "./models";
 
 /**
  * Why a tool call never ran, as a fact on its end record (C1's note), so the record says why after
@@ -333,6 +334,29 @@ export type TraceEvent =
    * waited, as it ends.
    */
   | { kind: "connection_wait"; connection: string; for: "minute" | "place"; ms?: number }
+  /**
+   * A picture call of the tool `picture_draw` (`callId`) came back with pictures, on the connection and
+   * model named for pictures, recorded the moment it is known, before any file is written: how many
+   * pictures came; what its last try spent (`usage`; each try before it that failed is a `picture_failed`
+   * of its own, with its spend); how long the call took; the text the model wrote beside them, cleaned;
+   * and its tries in all. Where they were kept follows in `picture_kept`.
+   */
+  | { kind: "picture_drawn"; callId: string; connection: string; model: string; pictures: number; usage: Usage; ms: number; said?: string; tries: number }
+  /**
+   * The pictures of a call recorded by `picture_drawn` (`callId`), once their files are written: each kept
+   * (`kept`: where in the agents' view, its type, its size in bytes and, where read, in pixels, and whether
+   * it goes with the reply); the pictures drawn and paid for that no file holds, where any (`unkept`: how
+   * many, and why: a refusal's or an unapplied change's reason, or `failed` where the host's write threw).
+   */
+  | { kind: "picture_kept"; callId: string; kept: { path: string; mimeType: string; bytes: number; width?: number; height?: number; reply: boolean }[]; unkept?: { pictures: number; reason: string } }
+  /**
+   * A picture call's try failed (`failure`: what broke it, as a model call's is), or the call could not be
+   * made (`failure`: the code of why, `DrawFailure`; `tries` 0), told just after, as `call_failed` is:
+   * the provider's status and its own words where it gave any, the tries made, the retries in all, and
+   * whether it is made again after `wait` milliseconds (the provider's asked-for wait `asked`). `usage`:
+   * what this try spent, where it was made. The last of a call's, not made again, ends it.
+   */
+  | { kind: "picture_failed"; callId: string; connection?: string; model?: string; failure: CallFailureKind | DrawFailure["code"]; status?: number; said?: string; tries: number; retries: number; retried: boolean; wait?: number; asked?: number; usage?: Usage }
   /**
    * A call waits for a place (§10.11): `tool`, one of an answer's tool calls past the agent's tool
    * calls at once; `agent`, a sub-agent (`delegate`, `agent_message`) past the run's sub-agents at

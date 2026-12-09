@@ -2,7 +2,7 @@
 // decision: the host records, shows and ties to the turn. The one call that returns something,
 // `attachments`, returns text the host owns, never a ruling.
 
-import type { AgentRef, RunScope, Scope, SearchHit } from "./common";
+import type { AgentRef, RunScope, Scope, SearchHit, Usage } from "./common";
 import type { FactValue } from "./facts";
 import type { LayerLevel } from "./files";
 import type { JobView } from "./harness";
@@ -188,6 +188,29 @@ export interface Suggestion {
 /** What the host did with a suggestion: kept as open, under its id; or not kept, its chat's open suggestions being at their most. */
 export type SuggestionFiled = { kept: true; id: string } | { kept: false; openMost: number };
 
+/** A picture an agent drew and RPH kept (`picture_draw`, 4.106), as the host is told of it. */
+export interface PictureKept {
+  by: AgentRef;
+  /** The tool call that drew it. */
+  callId: string;
+  /** Where it is kept, in the agents' view. */
+  path: string;
+  mimeType: string;
+  /** Its size in bytes. */
+  bytes: number;
+  /** Its size in pixels, where its bytes could be read. */
+  width?: number;
+  height?: number;
+  connection: string;
+  model: string;
+  /** The prompt as it was sent, the user's picture part applied. */
+  prompt: string;
+  /** The agent asked for it to go with the reply, and may send one (`Release.pictures`). */
+  reply: boolean;
+  /** What the call that drew it cost, every try of it; told with its first picture, and none with the others. */
+  usage?: Usage;
+}
+
 /** RPH tells the host. None of these returns a decision; a suggestion is answered with whether it was kept. */
 export interface TurnEvents {
   /** The lead's intent record for the turn (§10.3): kept and shown, never read by code. */
@@ -224,4 +247,6 @@ export interface TurnEvents {
    * events and `Harness.jobs`.
    */
   job?(scope: RunScope, job: JobView): Promise<void>;
+  /** A picture was drawn and kept (4.106). Told once it is kept, before the agent is answered. A host without it has the trace: `picture_kept` for where a picture is, `picture_drawn` for what it cost. */
+  picture?(scope: RunScope, picture: PictureKept): Promise<void>;
 }

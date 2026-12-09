@@ -102,10 +102,12 @@ export interface Usage {
   cacheRead: number;
   /** Of `input`, the tokens the provider wrote to its cache. */
   cacheWrite: number;
-  /** Tokens written, reasoning included. */
+  /** Tokens written, reasoning and pictures included. */
   output: number;
   /** Of `output`, the model's reasoning, where the provider reported it. */
   reasoning?: number;
+  /** Of `output`, the tokens of pictures a model drew, where the provider reported them (pi-ai's `imageOutput`). */
+  imageOutput?: number;
   /** What the calls cost, in US dollars; absent where no call of them was priced. */
   cost?: UsageCost;
 }

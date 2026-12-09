@@ -3,7 +3,8 @@
 // condition 5, READINGS R-35), and how full each working agent's context is. Everything is kept in
 // the host's store under the user alone, so it outlives a restart and is never another user's.
 //
-// Each call counts the moment it ends: it goes into the record of the user's spend at once, in
+// Each call counts the moment it ends, each try of a picture an agent drew among them (`picture_drawn`,
+// `picture_failed`): it goes into the record of the user's spend at once, in
 // memory and in the store, in a document per UTC hour with its time, so a cap counts exactly the last
 // 24 hours and a crash loses at most the call in flight. What an agent's work spent beyond the calls
 // that ended whole (a call a stop or a limit cut off) counts as its work ends. A job's calls are
@@ -294,6 +295,13 @@ export class UsageBook implements UsageApi {
       const gauge = this.#gauges.get(gaugeKey(record.scope, agent.id));
       // What the call was sent is what the agent's context held.
       if (gauge !== undefined && event.usage.input > 0) gauge.used = event.usage.input;
+      const ended = this.#stints.get(working)?.at(-1)?.ended;
+      if (ended !== undefined) addUsage(ended, event.usage);
+      this.#spend(record.scope.user, { at: record.at, in: kind, usage: event.usage });
+      return;
+    }
+    // A picture's try, drawn or failed, is a call on the user's account: counted the moment it ends, as a model call is. A failure before any try spent nothing.
+    if ((event.kind === "picture_drawn" || event.kind === "picture_failed") && event.usage !== undefined) {
       const ended = this.#stints.get(working)?.at(-1)?.ended;
       if (ended !== undefined) addUsage(ended, event.usage);
       this.#spend(record.scope.user, { at: record.at, in: kind, usage: event.usage });

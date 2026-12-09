@@ -2,7 +2,7 @@
 // for a page that lists what an agent holds (its stack on the Files page), where none of them runs.
 import { AGENT_TOOLS, agentDrop, agentMessage, askAuthor, delegate, listenTool, sayTool, task, type TeamWork } from "../agents";
 import type { AgentRef, Environment, Log, ToolsPort } from "../contract";
-import type { Guidance } from "../files/api";
+import { DRAW_TOOL, type Guidance } from "../files/api";
 import { JOB_START, jobStart, type JobsWork } from "../jobs/tool";
 import { JOB_SEARCHED, jobTools } from "../jobs/tools";
 import { PROMPT_TOOLS, promptMapWrite, promptTool, type SceneMap, type TurnPrompt } from "../prompt";
@@ -15,12 +15,14 @@ import { pullSizes } from "./door";
 import type { GuidesGiven } from "../tools/search/tools";
 import { WINDOW, windowTool, type WindowToolDeps } from "../tools/window";
 import { WINDOW_WRITE, windowWriteTool } from "../tools/window-write";
+import { type PictureMeans, pictureDraw, picturesNamed } from "../tools/picture";
 import type { SharedWindows } from "../windows/api";
+import { Images } from "./images";
 import type { Settings } from "./settings";
 import type { Windows } from "./window";
 
-/** RPH's own tools a turn's agents may hold: the sub-agents' and the standing sessions', the base tools, tool search, `job_start`, the job tools behind the search, the prompt map's, the window and `window_write` among them. */
-export const OWN_TOOLS = ["file_read", "file_find", "file_write", "todo", "write_reply", "reply_edit", "reply_release", ...AGENT_TOOLS, ...BASE_TOOLS, ...SEARCH_TOOLS, JOB_START, ...JOB_SEARCHED, ...PROMPT_TOOLS, WINDOW, WINDOW_WRITE] as const;
+/** RPH's own tools a turn's agents may hold: the sub-agents' and the standing sessions', the base tools, tool search, `job_start`, the job tools behind the search, the prompt map's, the window and `window_write` among them, and `picture_draw` where pictures are named. */
+export const OWN_TOOLS = ["file_read", "file_find", "file_write", "todo", "write_reply", "reply_edit", "reply_release", ...AGENT_TOOLS, ...BASE_TOOLS, ...SEARCH_TOOLS, JOB_START, ...JOB_SEARCHED, ...PROMPT_TOOLS, WINDOW, WINDOW_WRITE, DRAW_TOOL] as const;
 
 /**
  * Of the tools an agent's definition lists that its run does not hold, those no registration knows
@@ -56,6 +58,8 @@ export async function ownTexts(guidance: Pick<Guidance, "tool">): Promise<Map<st
 export interface OwnToolsDeps {
   env: Environment;
   guidance: Guidance;
+  /** What `picture_draw` draws and reads pictures with. */
+  pictures: PictureMeans;
   texts: ReadonlyMap<string, ToolText>;
   settings: Settings;
   /** The characters to a token an agent of the run is counted at (`RunTrace.ratioOf`), which the reading tools tell it sizes at; none, or a handle it does not count: `tokens.charsPerToken`, as a page lists them. */
@@ -145,6 +149,24 @@ export function ownTools(d: OwnToolsDeps): OwnTool[] {
       ...(d.member !== undefined ? { member: d.member } : {}),
     }),
     windowWriteTool({ ...(d.shared !== undefined ? { shared: d.shared } : {}), words: async () => (d.windows === undefined ? () => undefined : (await d.windows.words()).lines), notices: d.words, text: texts.get(WINDOW_WRITE) }),
+    // The one tool held only where a setting is set: no connection and model named for pictures, and no run holds it.
+    ...(picturesNamed(settings.model.pictures)
+      ? [
+          pictureDraw({
+            files: env.files,
+            guidance,
+            text: texts.get(DRAW_TOOL),
+            notices: d.words,
+            pictures: settings.model.pictures,
+            means: d.pictures,
+            replyOpen: () => d.reply.open?.(),
+            withReply: (path, agent) => d.reply.picture?.(path, agent),
+            ...(env.events.picture !== undefined ? { kept: (scope, picture) => env.events.picture?.(scope, picture) ?? Promise.resolve() } : {}),
+            log: env.log,
+            now: () => env.clock.now(),
+          }),
+        ]
+      : []),
   ];
 }
 
@@ -171,6 +193,7 @@ export function listedTools(env: Environment, guidance: Guidance, texts: Readonl
     jobs,
     ids: never,
     prompt: async () => undefined,
+    pictures: { draw: never, images: new Images(env.log) },
     reach: { of: never, run: never },
     runOf: never,
   });

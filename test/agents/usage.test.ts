@@ -230,3 +230,27 @@ describe("the day", () => {
     expect(await again.run("second-reader", "t3")).toBeUndefined();
   });
 });
+
+describe("pictures", () => {
+  test("each try of a picture counts in the day the moment it ends, a failed one too, and the agent's end counts none of them twice", async () => {
+    const clock = new FakeClock(START);
+    const usage = book(memoryStore(), clock);
+    let seq = 0;
+    const record = (event: TraceEvent): void => usage.record({ seq: (seq += 1), run: "t1", scope, at: clock.now(), agent: lead, event });
+    record({ kind: "agent_started", definition: "lead", connection: "c", model: "m", session: "s1", given: [], operation: "lead" });
+    // Invented: a busy provider's try, then a picture drawn and billed.
+    const busy: Usage = { calls: 1, input: 0, cacheRead: 0, cacheWrite: 0, output: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+    const drew: Usage = { calls: 1, input: 12, cacheRead: 0, cacheWrite: 0, output: 1_024, imageOutput: 1_024, cost: { input: 0, output: 0.03, cacheRead: 0, cacheWrite: 0, total: 0.03, totalFromProvider: true } };
+    record({ kind: "picture_failed", callId: "p-1", connection: "Harbour", model: "painter", failure: "overloaded", status: 429, tries: 1, retries: 2, retried: true, wait: 0, usage: busy });
+    // A call that could not be made spent nothing.
+    record({ kind: "picture_failed", callId: "p-0", failure: "no_key", tries: 0, retries: 0, retried: false });
+    record({ kind: "picture_drawn", callId: "p-1", connection: "Harbour", model: "painter", pictures: 1, usage: drew, ms: 9_000, tries: 2 });
+    record({ kind: "picture_kept", callId: "p-1", kept: [{ path: "turns/t1/output/pictures/quay-a1b2c3.png", mimeType: "image/png", bytes: 12, reply: false }] });
+    await usage.settled();
+    expect(await usage.day(USER)).toEqual({ calls: 2, input: 12, cacheRead: 0, cacheWrite: 0, output: 1_024, imageOutput: 1_024, cost: { input: 0, output: 0.03, cacheRead: 0, cacheWrite: 0, total: 0.03 } });
+    // The agent's own count held both tries; its end adds nothing to the day.
+    record({ kind: "agent_ended", status: "done", usage: { calls: 2, input: 12, cacheRead: 0, cacheWrite: 0, output: 1_024, imageOutput: 1_024, cost: { input: 0, output: 0.03, cacheRead: 0, cacheWrite: 0, total: 0.03 } } });
+    await usage.settled();
+    expect((await usage.day(USER)).calls).toBe(2);
+  });
+});

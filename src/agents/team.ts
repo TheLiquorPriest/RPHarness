@@ -162,6 +162,8 @@ export interface TeamDeps {
    * line is about, which the turn names as a person calls it, never by its handle.
    */
   progress?(name: string, fields: Fields, about?: AgentRef): void;
+  /** An agent's writes were dropped (`agent_drop`): what the run holds of that agent's that follows its writes goes with them, its pictures off the reply's list (`Release.pictures`). Without it, nothing else follows. */
+  dropped?(agent: AgentRef): void;
   /** A slice of the prompt by its name as written (`prompt:persona`), from the prompt map. Without it, such a name is not found. */
   slice?(ref: string, reader: AgentRef): Promise<string | undefined>;
   /** Each slice of a kind by itself, from the prompt map, for `at-hand:prompt:kind(<kind>)`. Without it, such a name gives the kind's slices as one text. */
@@ -2186,6 +2188,7 @@ export class Team implements TeamWork {
     if (member.runner.working) return answer(words("busy", fieldsOf(member.ref)), true);
     try {
       await d.env.events.dropStaged(d.trace.scope, member.ref);
+      d.dropped?.(member.ref);
     } catch (error) {
       d.env.log.error("The host could not drop a sub-agent's writes.", { agent: member.ref.id, error: error instanceof Error ? error.message : String(error) });
       return answer(words("not_dropped", fieldsOf(member.ref)), true);
@@ -2202,7 +2205,10 @@ export class Team implements TeamWork {
     // Only a session the caller said words to this run, as only the agent that started one drops its writes.
     if (handles.length === 0 || this.#spoken.get(ctx.agent.id)?.has(session.key) !== true) return answer(words("no_handle", { agent: addressOf(session.key) }), true);
     try {
-      for (const id of handles) await d.env.events.dropStaged(d.trace.scope, { ...ref, id });
+      for (const id of handles) {
+        await d.env.events.dropStaged(d.trace.scope, { ...ref, id });
+        d.dropped?.({ ...ref, id });
+      }
     } catch (error) {
       d.env.log.error("The host could not drop a standing session's writes.", { agent: session.key, error: error instanceof Error ? error.message : String(error) });
       return answer(words("not_dropped", fields), true);

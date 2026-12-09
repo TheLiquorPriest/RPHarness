@@ -7,7 +7,9 @@
 // A job keeps its batches in its task's checkpoint instead (`jobs.ts`); a turn has no task that
 // outlives its run, so its record is a document of the database's own, which a stop and a restart
 // both leave as it was last written. A turn with no seat keeps the same record as a file of its own
-// folder (`cache/batches.json`), which its run writes as each batch ends.
+// folder (`cache/batches.json`), which its run writes as each batch ends. Beside them, on a seat alone,
+// the pictures drawn to go with the turn's reply (`rph.turn-pictures`), so that the reply of a run that
+// goes on with the turn carries them.
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { defineDocFamily, type JsonObject } from "@earendil-works/pi-durable";
 import type { FilesPort, Log, Scope } from "../contract";
@@ -88,4 +90,55 @@ export async function folderBatches(files: Pick<FilesPort, "read" | "write">, sc
   };
   if (!goesOn && found.length > 0) write([]);
   return { batches: new JobBatches(goesOn ? found : [], { checkpoint: write }), settled: () => chain };
+}
+
+/** Each turn's pictures to go with its reply (4.106), by its turn's id: `{ pictures: { path, agent }[] }`, as JSON. */
+const PICTURES = defineDocFamily<JsonObject, null>({
+  kind: "rph.turn-pictures",
+  version: 1,
+  scope: "session",
+  family: true,
+  initial: () => ({ pictures: [] }),
+  checkpointWhen: () => true,
+});
+
+/** A picture drawn to go with a turn's reply: its path in the agents' view, and the agent that drew it (whose drop takes it off). */
+export interface ReplyPicture {
+  path: string;
+  agent: string;
+}
+
+/** A turn's pictures for its reply on its seat: those it was given, and the list kept as it changes, written in order; `settled` once every write asked for so far is done. */
+export interface TurnPictures {
+  pictures: ReplyPicture[];
+  keep(pictures: readonly ReplyPicture[]): void;
+  settled(): Promise<void>;
+}
+
+function picturesOf(kept: unknown): ReplyPicture[] {
+  if (typeof kept !== "object" || kept === null || !("pictures" in kept) || !Array.isArray(kept.pictures)) return [];
+  return kept.pictures.flatMap((one: unknown) => (typeof one === "object" && one !== null && "path" in one && typeof one.path === "string" && "agent" in one && typeof one.agent === "string" ? [{ path: one.path, agent: one.agent }] : []));
+}
+
+/**
+ * The pictures for a turn's reply on its session's seat: those a run of the turn that ended unfinished
+ * kept, where this run goes on with it (`goesOn`); else none, and the record is emptied first. Like the
+ * batches, a document of the database's own, which a stop and a restart leave as it was last written.
+ */
+export async function turnPictures(seat: Seat, turn: string, goesOn: boolean, log: Log): Promise<TurnPictures> {
+  const kept = goesOn ? picturesOf(await seat.harness.snapshot(PICTURES, turn, context)) : [];
+  let chain: Promise<void> = Promise.resolve();
+  const keep = (pictures: readonly ReplyPicture[]): void => {
+    const copy = pictures.map(({ path, agent }) => ({ path, agent }));
+    chain = chain
+      .then(() =>
+        seat.harness.commit(async (tx) => {
+          const doc = await tx.doc(PICTURES, turn, null);
+          doc.pictures = copy;
+        }, context),
+      )
+      .catch((error: unknown) => log.warn("A turn's pictures for its reply could not be kept in its session's database; going on with the turn may send its reply without them.", { turn, error: error instanceof Error ? error.message : String(error) }));
+  };
+  if (!goesOn) keep([]);
+  return { pictures: kept, keep, settled: () => chain };
 }

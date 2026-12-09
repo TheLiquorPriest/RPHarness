@@ -453,8 +453,10 @@ export interface JournalLine {
   agent: AgentRef;
   /** The path in the agents' view. */
   path: string;
-  /** The file's text before this write; null when it was not there. */
+  /** The file's text before this write; null when it was not there. With `base64`, its bytes in base64: they were not UTF-8 text. */
   before: string | null;
+  /** `before` holds bytes in base64. */
+  base64?: true;
   /** The file's hash after this write; null when the write deleted it. */
   after: string | null;
 }
@@ -467,6 +469,7 @@ export function journalLine(where: string, value: unknown): JournalLine {
   const plays = optionalText(where, agent.plays, "agent.plays");
   if (v.before !== null && typeof v.before !== "string") throw new ShapeError(where, `"before" must be text or null`);
   if (v.after !== null && typeof v.after !== "string") throw new ShapeError(where, `"after" must be text or null`);
+  if (v.base64 !== undefined && v.base64 !== true) throw new ShapeError(where, `"base64" must be true where it is given`);
   return {
     agent: {
       id: text(where, agent.id, "agent.id"),
@@ -477,6 +480,7 @@ export function journalLine(where: string, value: unknown): JournalLine {
     },
     path: text(where, v.path, "path"),
     before: v.before,
+    ...(v.base64 === true ? { base64: true as const } : {}),
     after: v.after,
   };
 }

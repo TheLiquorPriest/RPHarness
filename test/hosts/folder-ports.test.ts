@@ -1,7 +1,8 @@
 // The folder host's ports for standing sessions and shared windows: the chat's line of turns from the
 // prompts it was given, each after the turn its request follows, across its sessions, with a swiped
 // turn off the line; no branch; a `plays` found among the chat's characters by id or name, else the
-// words as both; and the chat's own windows folder, which RPH writes and an agent does not.
+// words as both; the chat's own windows folder, which RPH writes and an agent does not; and bytes an
+// agent wrote over, put back as they were, beside a picture RPH kept, which stays.
 // Everything here is invented.
 
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -78,4 +79,29 @@ test("the chat's own windows are a folder RPH writes as itself and an agent does
   expect((await host.files.places(scope)).windows).toBe("windows/");
   expect(await host.files.write(scope, "windows/kit-table/record.jsonl", { op: "append", text: "{}\n" }, "harness")).toMatchObject({ status: "written" });
   expect(await host.files.write(scope, "windows/kit-table/record.jsonl", { op: "append", text: "{}\n" }, keeper)).toMatchObject({ status: "refused" });
+});
+
+test("bytes an agent wrote over in a turn are put back as the bytes they were when the turn leaves the path or the agent's writes are dropped; a picture RPH kept in the turn's folder stays", async () => {
+  const turn: Scope = { ...scope, turn: KIT_SEED.scope.turn };
+  const places = await host.files.places(turn);
+  if (places.turn === undefined) throw new Error("The kit's turn has no folder.");
+  // Invented bytes no UTF-8 text holds, in a note that was there before the turn, which the agent writes over.
+  const sketch = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff, 0xfe, 0x80, 0xc3, 0x28]);
+  const note = `${places.notes}kit/sketch.png`;
+  expect(await host.files.write(scope, note, { op: "bytes", data: sketch }, "harness")).toMatchObject({ status: "written" });
+  expect(await host.files.write(turn, note, { op: "write", text: "a text over it\n" }, keeper)).toMatchObject({ status: "written" });
+  const kept = `${places.turn}output/pictures/kit.png`;
+  expect(await host.files.write(turn, kept, { op: "bytes", data: sketch }, "harness")).toMatchObject({ status: "written" });
+  await host.turnLeft(turn);
+  const back = await host.files.readBytes(scope, note);
+  expect(back.status === "bytes" ? [...back.data] : back).toEqual([...sketch]);
+  const stays = await host.files.readBytes(scope, kept);
+  expect(stays.status === "bytes" ? [...stays.data] : stays).toEqual([...sketch]);
+
+  // The same when the lead drops the agent's writes.
+  const other: Scope = { ...turn, turn: "kit-drop" };
+  expect(await host.files.write(other, note, { op: "bytes", data: new Uint8Array([0x00, 0x01]) }, keeper)).toMatchObject({ status: "written" });
+  await host.events.dropStaged(other, keeper);
+  const again = await host.files.readBytes(scope, note);
+  expect(again.status === "bytes" ? [...again.data] : again).toEqual([...sketch]);
 });

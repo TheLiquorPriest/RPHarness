@@ -126,9 +126,11 @@ export interface UsageCost {
   cacheRead: number;
   cacheWrite: number;
   total: number;
-  /** Every call summed here was billed by its provider (pi-ai's `totalFromProvider`); absent, `total` is reckoned from prices. */
+  /** Every call summed here was billed by its provider (pi-ai's `totalFromProvider`): `billed` is all of them. Absent, `total` is reckoned from prices for some or all. */
   totalFromProvider?: true;
-  /** Of `Usage.calls`, those no price was known for: their tokens are counted, nothing of them is in this cost. */
+  /** Of `Usage.calls`, those their provider billed: their cost here is the provider's bill. */
+  billed?: number;
+  /** Of the calls summed here, those no price was known for: their tokens are counted, nothing of them is in this cost. A warm read is among them where it was unpriced, though it is no call a limit on calls holds. */
   unpriced?: number;
 }
 

@@ -3,15 +3,14 @@
 // is the record of a paid call, so the harness keeps it, not the agent: in the turn's `output/`, under
 // the folder `pictures.folder` names, else in the session's folder, and only where neither takes it
 // is it lost, which is said. Its cost is counted where the agent's calls are (`LoopToolCtx.spend`),
-// recorded on the agent's trace (`picture_drawn`, `picture_failed`), and handed to Pi's ledger as the
-// tool's usage. Where the agent may see it and its model takes pictures, it follows the answer, made
+// recorded on the agent's trace (`picture_drawn`, `picture_failed`), and kept in Pi's ledger of the
+// agent's conversation under the connection and model that drew it (`LoopToolCtx.pictured`). Where the agent may see it and its model takes pictures, it follows the answer, made
 // ready for that model by the harness's one picture processor (`Images`).
 //
 // Every word is a file's: the tool's own (`.tools/picture_draw.md`), the request it is laid into
 // (`.prompts/picture-request.md`; none, and the agent's words go alone), its answers and its live
 // view (`.prompts/picture-answers.md`), and for a path in `from`, the file tools' lines.
 import { randomBytes } from "node:crypto";
-import type { Usage as PiUsage } from "@earendil-works/pi-ai";
 import { imageLimits } from "@earendil-works/pi-durable/tools";
 import type { DrawAsk, Drawn, DrawFailure, FilesPort, JsonValue, Log, PictureKept, RunScope, ToolContent, TraceEvent, Usage } from "../contract";
 import { DRAW_FAMILY, DRAW_TOOL, type Guidance, type LinesPart } from "../files/api";
@@ -211,7 +210,6 @@ export function pictureDraw(deps: PictureToolDeps): OwnTool {
         }
       };
 
-      let piUsage: PiUsage | undefined;
       const started = deps.now();
       const end = ctx.spend?.begin();
       let drawn: Drawn | undefined;
@@ -221,10 +219,10 @@ export function pictureDraw(deps: PictureToolDeps): OwnTool {
           {
             scope: ctx.scope,
             ...(ctx.scope.session !== undefined ? { sessionId: sessionKey(ctx.scope.user, ctx.scope.session) } : {}),
+            ...(ctx.telemetry !== undefined ? { telemetry: ctx.telemetry } : {}),
             told: tell,
-            spent: (usage) => {
-              piUsage = usage;
-            },
+            // Kept with the agent's conversation's spend under the connection and model that drew it, never as the tool's.
+            spent: (usage, model) => ctx.pictured?.(usage, model),
           },
           ctx.signal,
         );
@@ -233,8 +231,6 @@ export function pictureDraw(deps: PictureToolDeps): OwnTool {
         end?.(drawn === undefined ? told : drawn.status === "drawn" ? drawn.usage : drawn.status === "failed" ? (drawn.usage ?? emptyUsage()) : emptyUsage());
       }
       const ms = deps.now() - started;
-      // What the call spent goes to Pi's ledger with the answer, whatever it is.
-      const spent = (result: LoopToolResult): LoopToolResult => (piUsage !== undefined ? { ...result, usage: piUsage } : result);
       // Each picture to draw from that was sent smaller, said once the request went.
       const fittedLines = (): (string | undefined)[] => fitted.map((one) => words("from_fitted", one));
 
@@ -248,7 +244,7 @@ export function pictureDraw(deps: PictureToolDeps): OwnTool {
           record({ kind: "picture_failed", callId: ctx.callId, ...where, failure: failure.code, tries: "tries" in failure ? failure.tries : failedTries, retries: 0, retried: false, ...("said" in failure && failure.said !== undefined ? { said: failure.said } : {}), ...(left !== undefined && left.calls > 0 ? { usage: left } : {}) });
         }
         const sentAny = (drawn.usage?.calls ?? 0) > 0;
-        return spent({ ...joinedAnswer([words(failure.code, failureFields(failure)), ...(sentAny ? fittedLines() : [])]), error: true });
+        return { ...joinedAnswer([words(failure.code, failureFields(failure)), ...(sentAny ? fittedLines() : [])]), error: true };
       }
 
       // The paid call is on record the moment it is known, before anything is written, so that a process that ends while its files are written has its cost in the trace and the day's book.
@@ -294,7 +290,7 @@ export function pictureDraw(deps: PictureToolDeps): OwnTool {
       record({ kind: "picture_kept", callId: ctx.callId, kept: placed.map(({ path, data, mimeType, width, height, reply }) => ({ path, mimeType, bytes: data.byteLength, ...(width !== undefined && height !== undefined ? { width, height } : {}), reply })), ...(unkept !== undefined ? { unkept } : {}) });
       if (placed.length === 0) {
         deps.log.error("Pictures drawn and paid for could be kept nowhere: nothing of them is left.", { pictures: unkept?.pictures ?? 0, reason: unkept?.reason ?? "failed", connection: drawn.connection, model: drawn.model });
-        return spent({ ...joinedAnswer([words("not_kept"), ...fittedLines()]), error: true });
+        return { ...joinedAnswer([words("not_kept"), ...fittedLines()]), error: true };
       }
 
       // Each told to the host, said to the agent, and where it may see it and its model takes pictures, handed to it made ready for that model.
@@ -333,7 +329,7 @@ export function pictureDraw(deps: PictureToolDeps): OwnTool {
       }
       const cost = drawn.usage.cost?.total;
       const lines = joinedAnswer([words("drawn", { pictures: said, ...(drawn.said !== undefined ? { said: drawn.said } : {}), ...(cost !== undefined ? { cost } : {}) }), ...out.map((path) => words("reply_out", { path })), ...fittedLines()]);
-      return spent({ content: [...lines.content, ...shown] });
+      return { content: [...lines.content, ...shown] };
     },
   };
 }

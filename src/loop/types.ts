@@ -6,6 +6,8 @@ import type { RetryTerms } from "../model/failure";
 import type { NextModel } from "../model/source";
 import type { ConnectionRatios } from "../model/ratio";
 import type { Fired } from "./rules";
+import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
+import type { AgentSpan } from "./telemetry";
 import type { ParentCall } from "./trace";
 
 /** What the loop needs of the host's clock: the time, and timers. */
@@ -57,6 +59,15 @@ export interface AgentLoop {
    * from its next request (a seat's). Settled once it is.
    */
   configure(model: Model<Api>, thinkingLevel: ThinkingLevel | null): Promise<void>;
+  /** The span the tool call being run here is made in, where its loop's seat keeps telemetry (Pi's phase of the call): what a model call the tool makes is observed under. */
+  callTelemetry?(): TelemetrySpan | undefined;
+  /**
+   * A call outside its runs' requests spent `usage` (pi-ai's form, an unpriced one marked): a warm
+   * read of its last request, or a picture a tool of its drew. Kept with its conversation's spend,
+   * where its seat keeps one, under the model it was asked of (`provider/modelId`; a warm read's, its
+   * conversation's own).
+   */
+  spent?(usage: PiUsage, aside: SpentAside): void;
   /**
    * The owner's hold on the run or its agent, asked by the gate before each of its requests (a seat's
    * `beforeTurn`), set by the runner that drives it: what holds it and when that ends, `paused`
@@ -71,12 +82,16 @@ export interface GateHold {
   until: Promise<void>;
 }
 
+/** What spent outside an agent's runs' requests, and the model it was asked of where that is not its conversation's (`AgentLoop.spent`). */
+export type SpentAside = { of: "warm" } | { of: "picture"; model: string };
+
 /**
  * Makes the loop an agent runs on, from the options the runner makes for its work (pi-agent-core's
  * `AgentOptions`: its request hook, its stream, its end of a round), the tools it holds, and the
- * runner's steps around each call (`LoopCalls`), which the loop's engine runs each call through.
+ * runner's steps around each call (`LoopCalls`), which the loop's engine runs each call through; and
+ * how each run of its work is made in its agent's span (`AgentSpan`), where its seat keeps telemetry.
  */
-export type LoopMaker = (options: AgentOptions, tools: readonly LoopHeldTool[], calls: LoopCalls) => AgentLoop;
+export type LoopMaker = (options: AgentOptions, tools: readonly LoopHeldTool[], calls: LoopCalls, span?: AgentSpan) => AgentLoop;
 
 /**
  * A tool as a loop is handed it: as its agent holds it (its description and schema, the arguments
@@ -150,6 +165,16 @@ export interface LoopCalls {
  */
 export const CUT_OFF = "rph.cutOff";
 
+/**
+ * An answer that failed or was stopped before anything of it came: no text, no thinking, no call. It is
+ * no part of an agent's work, on any path (a run's next request, a rebuilt or recorded work, a fork's
+ * start, a summary's material); Pi's ledger alone keeps what it spent.
+ */
+export function isEmptyAnswer(message: AgentMessage): boolean {
+  if (!("role" in message) || message.role !== "assistant" || (message.stopReason !== "aborted" && message.stopReason !== "error")) return false;
+  return message.content.every((part) => (part.type === "text" ? part.text === "" : part.type === "thinking" ? part.thinking === "" && part.redacted !== true : false));
+}
+
 /** Whether a call's end is one a loop marked as cut off (`CUT_OFF`). */
 export function isCutOff(details: unknown): boolean {
   return typeof details === "object" && details !== null && (details as { [CUT_OFF]?: unknown })[CUT_OFF] === true;
@@ -175,6 +200,10 @@ export interface CallSpend {
  */
 export interface LoopToolCtx extends ToolCtx {
   spend?: CallSpend;
+  /** The span the call is made in (`AgentLoop.callTelemetry`), for a model call the tool makes. */
+  telemetry?: TelemetrySpan;
+  /** A picture the tool drew spent `usage` (pi-ai's form), asked of `model` (`provider/modelId`): kept with the agent's conversation's spend under that model (`AgentLoop.spent`). */
+  pictured?(usage: PiUsage, model: string): void;
   record?(event: TraceEvent): void;
   model?: Model<Api>;
 }
@@ -288,9 +317,10 @@ export interface LoopToolResult extends ToolResult {
    */
   refused?: CallRefusal;
   /**
-   * What the call itself spent on a model (a picture drawn), in pi-ai's own report: handed to pi as the
-   * tool result's usage, which Pi keeps in the conversation's ledger (`pi.usage.tools`). Never sent to
-   * the model. The harness's own counts of it are the tool's to make, as it spends.
+   * What the call itself spent, in pi-ai's own report, where it has no model it was asked of: handed to
+   * pi as the tool result's usage, which Pi keeps in the conversation's ledger (`pi.usage.tools`). A
+   * picture's is kept under the model that drew it instead (`LoopToolCtx.pictured`). Never sent to the
+   * model. The harness's own counts of it are the tool's to make, as it spends.
    */
   usage?: PiUsage;
 }

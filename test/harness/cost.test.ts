@@ -157,7 +157,7 @@ test("a provider's bill for a call whose tokens were estimated stands over the r
   const used = (s.trace.of("call_ended") as Ended[])[0]?.event.usage;
   // Its tokens were estimated; its cost is the bill.
   expect([used?.input ?? 0, used?.output ?? 0].every((tokens) => tokens > 0)).toBe(true);
-  expect(used?.cost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.0042, totalFromProvider: true });
+  expect(used?.cost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.0042, totalFromProvider: true, billed: 1 });
 });
 
 test("a model a catalogue lists at 0 throughout is unpriced: its call carries no cost, unless its provider billed it, whose bill is its cost", async () => {
@@ -170,7 +170,7 @@ test("a model a catalogue lists at 0 throughout is unpriced: its call carries no
   await open?.close();
   open = undefined;
   const billed = await played(router, answer(0.0042), "released");
-  expect((billed.s.trace.of("call_ended") as Ended[])[0]?.event.usage.cost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.0042, totalFromProvider: true });
+  expect((billed.s.trace.of("call_ended") as Ended[])[0]?.event.usage.cost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.0042, totalFromProvider: true, billed: 1 });
 });
 
 test("a call on a model nobody priced carries no cost, and neither does its agent's record", async () => {

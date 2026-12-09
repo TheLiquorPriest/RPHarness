@@ -161,7 +161,8 @@ export class Talks {
       await thread.made;
       if (this.#threads.get(key) === thread && thread.tell !== undefined) {
         const as = (await this.#settings(scope)).talk.whileBusy;
-        if (this.#threads.get(key) === thread && thread.tell(message, as)) {
+        // Its work may have ended while the settings were read: it then takes no message.
+        if (this.#threads.get(key) === thread && thread.tell?.(message, as) === true) {
           thread.late = sink;
           await thread.stored?.();
           return;

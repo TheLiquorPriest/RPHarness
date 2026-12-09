@@ -106,6 +106,9 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     fetch: options.fetch ?? globalThis.fetch,
     setTimeout: (run, ms) => env.clock.setTimeout(run, ms),
     clearTimeout: (handle) => env.clock.clearTimeout(handle),
+    // What a search by meaning spent, in the user's day (the book is made below, before any call).
+    embedded: (user, spent) => usage.embedded(user, spent),
+    ...(env.telemetry !== undefined ? { telemetry: env.telemetry } : {}),
     appName: options.appName ?? env.id,
     texts: (scope) => modelTexts(env.files, scope),
     settings: (scope) => readModelSettings(env.files, scope, env.log),
@@ -123,6 +126,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     models: (user) => (options.models ?? layer).models?.(user) ?? layer.models(user),
     ...(env.durable !== undefined ? { records: new RunRecords(env.store, env.log, env.durable) } : {}),
     ...(env.approvals !== undefined ? { approvals: env.approvals } : {}),
+    ...(env.telemetry !== undefined ? { telemetry: env.telemetry } : {}),
     settings: async (owner) => {
       const scope: Scope | UserScope = owner.chat !== undefined ? { user: owner.user, chat: owner.chat, session: owner.session } : { user: owner.user };
       return (await readSettings(loadGuidance(env.files, scope), env, scope)).durable;
@@ -608,6 +612,10 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
 
     rebuildRequest(scope, file) {
       return rebuildRequest(env.files, scope, file);
+    },
+
+    telemetry(scope) {
+      return seats.telemetry({ user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session });
     },
 
     async problems(scope) {

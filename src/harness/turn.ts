@@ -2863,8 +2863,8 @@ export class Turn {
         this.#firings.push({ firing: event.firing, call: this.#calls.get(agent) ?? 0 });
         return;
       case "call_ended": {
-        // A call cut by a rule, or broken off, did nothing a rule's firing waits to hear of: no tool runs from it.
-        if (event.stop === "cut" || event.stop === "error") return;
+        // A call cut by a rule, broken off, or stopped did nothing a rule's firing waits to hear of: no tool runs from it.
+        if (event.stop === "cut" || event.stop === "error" || event.stop === "aborted") return;
         if (agent === this.#lead.id && event.error === undefined) {
           // In the tag form, its marked parts (the intent record, a reply) taken out: never the record into the chat.
           const tags = this.#opening?.form === "tags" ? this.#opening.tags : undefined;

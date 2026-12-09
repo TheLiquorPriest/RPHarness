@@ -14,11 +14,11 @@
 // fresh one opened as a seat opens its own (`openSeatStore`, whatever the seat's adapter is): at a
 // root session of no chat's place, a new session for each case, its folder removed after; and at the
 // chat's place, on a file of the kit's own in the chat's folder beside the chat's database, never the
-// chat's database itself, with that file, its `-wal` and its `-shm` removed after and the folder left
-// as it was found, which the case holds. A host that gives no such place runs every agent in memory,
-// and these cases ask nothing of it.
+// chat's database itself, with that file, its `-wal` and its `-shm` removed after, and the folder too
+// where the case made it, which the case holds and nothing more of the folder. A host that gives no
+// such place runs every agent in memory, and these cases ask nothing of it.
 
-import { lstat, mkdtemp, readdir, rm, rmdir } from "node:fs/promises";
+import { mkdtemp, rm, rmdir } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
@@ -316,15 +316,18 @@ export function durableCases(ctx: KitContext<"durable">): void {
     if (port === undefined) return;
     const folder = dirname(await port.file({ user: ctx.scope.user, chat: ctx.scope.chat }));
     const file = join(folder, `kit-pi-storage-${++made}.sqlite`);
-    const before = await folderPicture(folder);
+    const there = existsSync(folder);
+    const leavings = [file, `${file}-wal`, `${file}-shm`];
     try {
       await onDatabase(storeAt(file, DEFAULT_SETTINGS.durable.pageBytes), use);
     } finally {
-      await Promise.all([file, `${file}-wal`, `${file}-shm`].map((path) => rm(path, { force: true })));
-      // A folder the case made, where the host makes the chat's on its first write, goes as it came; one that holds anything else stays, and the check below names it.
-      if (before === undefined) await rmdir(folder).catch(() => undefined);
+      await Promise.all(leavings.map((path) => rm(path, { force: true })));
+      // A folder the case made, where the host makes the chat's on its first write, goes as it came.
+      if (!there) await rmdir(folder).catch(() => undefined);
     }
-    expect(await folderPicture(folder)).toEqual(before);
+    // The kit's own leavings and nothing else: what a host keeps in its own folder is its own.
+    expect(leavings.filter((path) => existsSync(path))).toEqual([]);
+    if (!there) expect(existsSync(folder)).toBe(false);
   });
 }
 
@@ -348,23 +351,6 @@ async function onDatabase(options: SeatStoreOptions, use: (storage: Storage) => 
   } finally {
     await db.close();
   }
-}
-
-/** What a folder holds, as it lies: each entry's name, and for a file its size and time of change. None where the folder is not there. */
-async function folderPicture(folder: string): Promise<string[] | undefined> {
-  let names: string[];
-  try {
-    names = (await readdir(folder)).sort();
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
-  }
-  return Promise.all(
-    names.map(async (name) => {
-      const info = await lstat(join(folder, name));
-      return info.isDirectory() ? `${name}/` : `${name} ${info.size} ${info.mtimeMs}`;
-    }),
-  );
 }
 
 /** A model call's usage, as pi gives it, and as RPH counts it. */

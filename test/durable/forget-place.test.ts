@@ -265,3 +265,34 @@ test("G: a window shared with a session that stays stays whole; a chat-level win
   expect(gm.folders.some((folder) => folder.includes("ledger"))).toBe(true);
   expect(holding(s.dir, [mark("gm", "ledger")])).toEqual({});
 }, 120_000);
+
+/** A picture of one pixel, as a read's answer may hold one. */
+const PIXEL = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+test("H: s1 forgotten, whose saved read holds a picture and whose talk holds a message refused for its size: nothing of either anywhere, s2 whole", async () => {
+  const route = (asked: RecordedRequest) => {
+    const system = JSON.stringify(asked.messages[0]);
+    const all = JSON.stringify(asked.messages);
+    const who = all.includes("QZtwo-") ? "two" : "one";
+    const m = (kind: string) => mark(who, kind);
+    if (system.includes("Fixture keeper")) return { pieces: [{ text: m("talkanswer") }] };
+    if (who === "one" && !all.includes(m("result"))) return { pieces: [{ call: "zqone_tool", args: { note: m("args") } }] };
+    return { pieces: [{ text: `<reply>${m("reply-t1")}</reply>` }] };
+  };
+  const s = (open = await stage({
+    durable: true,
+    answers: Array.from({ length: 20 }, () => route),
+    files: { ".agents/chief.md": def("chief", "zqone_tool"), ".agents/keeper.md": def("keeper", "") },
+    tools: { zqone_tool: { tier: "read", description: "Fixture: shows a thing.", parameters: { type: "object", properties: { note: { type: "string" } } }, run: async () => ({ content: [{ type: "text", text: mark("one", "result") }, { type: "image", data: PIXEL, mimeType: "image/png" }] }) } },
+  }));
+  for (const session of ["s1", "s2"]) expect((await s.turn(request("t1", { lead: "chief", scope: scope(session, "t1"), prompt: [{ role: "user", content: mark(NAMES[session]!, "prompt-t1") }] }))).outcome.status).toBe("released");
+  const pictures = () => walk(s.dir).filter((path) => /\.picture-[0-9]+\.png$/.test(path));
+  expect(pictures().length).toBeGreaterThan(0);
+  for (const session of ["s1", "s2"]) await s.harness.talk!({ user: USER, chat: CHAT, session }, "keeper", mark(NAMES[session]!, "talkmsg"), new WatchedSink());
+  const refused = new WatchedSink();
+  await s.harness.talk!({ user: USER, chat: CHAT, session: "s1" }, "keeper", `${mark("one", "talkrefused")} ${Array.from({ length: 50_000 }, (_, n) => `lamp${n % 10}`).join(" ")}`, refused);
+  expect(JSON.stringify(refused.errors)).toMatch(/was not started/);
+  const kept = ["prompt-t1", "reply-t1", "talkmsg", "talkanswer"].map((kind) => mark("two", kind));
+  await forgottenWhole(s, scope("s1", "t1"), ["prompt-t1", "args", "result", "talkmsg", "talkanswer", "talkrefused", "reply-t1"].map((kind) => mark("one", kind)), kept);
+  expect(pictures()).toEqual([]);
+}, 120_000);

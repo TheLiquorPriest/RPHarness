@@ -355,7 +355,14 @@ const DECLINES: ApprovalsPort = {
 };
 /** The host's switches: the dice tower is off. */
 const TOWER_OFF: SwitchesPort = { state: async () => "off" };
-/** The owner's bound on what the model reads of one call; the tide table's own door at none, so that its answer is past it whatever ratio the scripted servers' counts teach the connection; and an outline short enough that its line comes within the bound. */
+/**
+ * The owner's bound on what the model reads of one call; the tide table's own door; and an outline
+ * short enough that the door's line comes within the bound. A door of real size never opens here:
+ * the scripted servers say every request took about ten tokens, so the connection learns that a
+ * token is some thousands of characters, and no answer comes to a hundred tokens by that count. The
+ * door is set at none, so that the tide table's answer is past it whatever the ratio learned, and
+ * its line is in the record.
+ */
 const BOUNDS = "results:\n  clipChars: 2000\n  doorOutlineLines: 3\n  door:\n    tide_table: 0\n";
 const CALLS: readonly Step[] = [
   { call: "tide_table", args: { day: 3 }, id: "w-1" },

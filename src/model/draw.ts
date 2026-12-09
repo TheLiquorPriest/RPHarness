@@ -188,7 +188,7 @@ export function drawsOn(deps: CallDeps, connection: Connection, kind: ProviderKi
     if (own?.generateImages === undefined) return fail({ code: "draws_none", connection: connection.name, provider: kind.id });
     // An address its own auth gave stands over the connection's, as for a chat call; any other a model names is left aside. A kind that takes no address of a connection's goes to its provider's.
     const providerAddress = deps.pi.getModelOfType("image", kind.id, model.id)?.baseUrl ?? own.baseUrl ?? "";
-    const baseUrl = given.has(model.baseUrl) ? model.baseUrl : kind.ownAddress === true ? providerAddress : (connection.baseUrl ?? providerAddress);
+    const baseUrl = given.has(model.baseUrl) ? model.baseUrl : kind.takesAddress ? (connection.baseUrl ?? providerAddress) : providerAddress;
     const sent: ImageModel<ImageApi> = { ...model, provider: kind.id, baseUrl };
     const { [PICTURE_CALL]: _record, ...rest } = (options ?? {}) as ImagesOptions & Record<string, unknown>;
     const isPriced = priced(model);
@@ -212,6 +212,8 @@ export function drawsOn(deps: CallDeps, connection: Connection, kind: ProviderKi
         const timer = deps.setTimeout(() => late.abort(), settings.pictures.wait);
         let answer: AssistantImages;
         try {
+          // pi-ai makes the SDK's client as the try begins: what would steer it is taken out of the environment first, as for a chat call (index.ts `request`). Its fetch, the layer's, cleans it again as the request leaves.
+          deps.unsteer();
           answer = await own.generateImages(sent, context, {
             ...rest,
             ...(env !== undefined ? { env } : {}),
@@ -280,7 +282,7 @@ function pictureModel(deps: CallDeps, connection: Connection, kind: ProviderKind
   if (api === undefined || !apis.includes(api)) return { code: "unknown_model", connection: connection.name, model: id, apis, ...(api !== undefined ? { api } : {}) };
   // Nothing is known of it but its id and the way it is spoken to: no price (its provider's bill stands where it gives one), and pictures given to draw from are sent for its provider to take or refuse.
   const address = deps.pi.getProvider(kind.id)?.baseUrl ?? "";
-  return { type: "image", id, name: id, api, provider: providerIdOf(connection.id), baseUrl: kind.ownAddress === true ? address : (connection.baseUrl ?? address), input: ["text", "image"], output: ["image"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
+  return { type: "image", id, name: id, api, provider: providerIdOf(connection.id), baseUrl: kind.takesAddress ? (connection.baseUrl ?? address) : address, input: ["text", "image"], output: ["image"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
 }
 
 /**

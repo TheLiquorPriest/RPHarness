@@ -44,6 +44,12 @@ export interface StoredConnection {
   baseUrl?: string;
   /** The API a compatible server speaks, where it may speak more than one. */
   api?: string;
+  /**
+   * What a connection of its provider gives beside its key, by the name pi-ai keeps each under
+   * (`CLOUDFLARE_ACCOUNT_ID`): an account's or a gateway's id. Never a secret. Absent when its
+   * provider asks for none.
+   */
+  settings?: Record<string, string>;
   /** Its model, for an agent whose definition names none. */
   model?: string;
   /** Its own effort, for an agent that names none. */
@@ -170,6 +176,8 @@ export interface ConnectionInput {
   auth: ConnectionAuth;
   baseUrl?: string | null;
   api?: string | null;
+  /** What its provider asks beside the key (`ProviderOffer.settings`), by name. Null clears them. */
+  settings?: Record<string, string> | null;
   model?: string | null;
   effort?: Effort | null;
   /** Absent: the stored headers stay. Null: all are taken away. A record: exactly these, a text setting a value and null keeping the stored one. */
@@ -181,18 +189,29 @@ export interface ConnectionInput {
   limits?: Record<string, ModelLimitsEntry> | null;
 }
 
-/** A provider the Connections page offers, and how its connections may sign their calls. */
+/** A provider the Connections page offers: pi-ai's, or a compatible server of the user's own. */
 export interface ProviderOffer {
   id: string;
   name: string;
   auth: ConnectionAuth[];
   apis: string[];
-  /** A connection of it must give its address (a compatible server). */
+  /** A connection of it must give its address: a compatible server, or a provider with none of its own (Azure). */
   needsBaseUrl: boolean;
   /** It makes embeddings (`ModelsApi.embed`), for a connection of it that signs with a key or with nothing: one signed in makes none. */
   embeds: boolean;
   /** It draws pictures (`ModelsApi.draw`, the tool `picture_draw`): pi's catalogue lists image models of it. */
   draws: boolean;
+  /** What a connection of it that signs with a key gives beside the key, in the order the page asks it. */
+  settings: ProviderSetting[];
+}
+
+/** A value a provider asks beside a key, as pi-ai's own setup asks it, with the layer's words for it. */
+export interface ProviderSetting {
+  /** The name pi-ai keeps it under, and the key of `StoredConnection.settings`. */
+  name: string;
+  /** Its name and what it is, in words; its `name` where the layer has none for it. */
+  label: string;
+  about?: string;
 }
 
 /** The Connections page's list. */
@@ -333,13 +352,22 @@ export interface ModelLimits {
   asked: ModelFigure[];
 }
 
-/** The providers RPH can sign in to (§13.2). */
-export type SignInProvider = "anthropic" | "openai";
+/** A provider RPH can sign in to: the id of one the Connections page offers whose `auth` holds `signin`. */
+export type SignInProvider = string;
 
-/** A sign-in started: the flow to finish, the address the user opens, and what to know first. */
+/** A sign-in started: the flow, the address the user opens, what he gives back, and what to know first. */
 export interface SignInStart {
   flow: string;
+  /** Where he signs in, or where he enters `code`. */
   url: string;
+  /**
+   * What he pastes back to finish it (`finish`): the code the provider shows, or the address his
+   * browser ended at. Null: nothing; the flow finishes by itself once he has signed in at `url`,
+   * and `state` says when.
+   */
+  paste: "code" | "address" | null;
+  /** The code he enters at `url`, for a sign-in that gives one. */
+  code?: string;
   note: string;
 }
 

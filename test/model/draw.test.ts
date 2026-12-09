@@ -27,14 +27,15 @@ async function withConnection(r: Rig, key: string | null = KEY): Promise<void> {
 }
 
 describe("draw", () => {
-  test("with no connection or no model named for pictures nothing is drawn and nothing sent; OpenRouter alone draws, and its image models are listed from pi's catalogue", async () => {
+  test("with no connection or no model named for pictures nothing is drawn and nothing sent; the kinds pi-ai draws on alone draw, and their image models are listed from pi's catalogue", async () => {
     const r = rig({ script: () => drawn() });
     await withConnection(r);
     expect(await r.layer.api.draw(USER, { prompt: "a lighthouse at dusk" })).toEqual({ status: "none" });
     r.configs.global = "pictures:\n  connection: Harbour\n";
     expect(await r.layer.api.draw(USER, { prompt: "a lighthouse at dusk" })).toEqual({ status: "none" });
     expect(r.sent).toHaveLength(0);
-    expect((await r.layer.api.list(USER)).providers.filter((p) => p.draws).map((p) => p.id)).toEqual(["openrouter"]);
+    // Every kind pi-ai has a provider that draws for, with image models in its catalogue: OpenRouter and Radius at this pin.
+    expect((await r.layer.api.list(USER)).providers.filter((p) => p.draws).map((p) => p.id)).toEqual(["openrouter", "radius"]);
     const pictures = await r.layer.api.models(USER, null, "picture");
     expect(pictures.map((m) => m.id)).toContain(FLUX);
     expect(pictures.map((m) => m.id)).toContain(GEMINI);

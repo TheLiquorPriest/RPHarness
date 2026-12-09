@@ -124,6 +124,8 @@ export interface HostToolFixture {
   lanes?: HostTool["lanes"];
   /** The schema of the data its answers give (`HostTool.dataSchema`). */
   dataSchema?: JsonSchema;
+  /** A call a restart cut off may simply run again (`HostTool.replay`). */
+  replay?: "safe";
 }
 
 /** A message of the chat's active path, as the folder host keeps it. */
@@ -310,13 +312,15 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
   const lanes = new Map(Object.entries(options.tools ?? {}).flatMap(([name, tool]) => (tool.lanes !== undefined ? [[name, tool.lanes] as const] : [])));
   // Nor of the schema of a tool's data, which the code that makes the host gives.
   const dataSchemas = new Map(Object.entries(options.tools ?? {}).flatMap(([name, tool]) => (tool.dataSchema !== undefined ? [[name, tool.dataSchema] as const] : [])));
+  // Nor of whether a call a restart cut off may simply run again, which is the tool's code's to say.
+  const replays = new Set(Object.entries(options.tools ?? {}).flatMap(([name, tool]) => (tool.replay === "safe" ? [name] : [])));
   const tools: ToolsPort = {
     all: async (scope) =>
       (await host.tools.all(scope)).map((tool) => {
         const switchable = calls.get(tool.name);
         const given = lanes.get(tool.name);
         const dataSchema = dataSchemas.get(tool.name);
-        return { ...tool, ...(switchable !== undefined ? { switchable } : {}), ...(given !== undefined ? { lanes: given } : {}), ...(dataSchema !== undefined ? { dataSchema } : {}) };
+        return { ...tool, ...(switchable !== undefined ? { switchable } : {}), ...(given !== undefined ? { lanes: given } : {}), ...(dataSchema !== undefined ? { dataSchema } : {}), ...(replays.has(tool.name) ? { replay: "safe" as const } : {}) };
       }),
   };
   const env: Environment = {

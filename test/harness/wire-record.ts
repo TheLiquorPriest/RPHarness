@@ -11,6 +11,14 @@ import { join } from "node:path";
 /** Records are written again, not read, when this is set: `RPH_WIRE_RECORD=1 bun test <file>`. */
 export const RECORD = process.env.RPH_WIRE_RECORD === "1";
 
+/** Pi Durable's own words for a compaction (its summarizer's instructions and transcript, its framing of a summary, its failures), none of which any request may carry (4.86). */
+export const PI_WORDS: readonly string[] = ["You are a context summarization assistant", "Create a structured context checkpoint summary", "The conversation history before this point was compacted", "Additional focus:", "[Tool result]:", "Summarization failed", "Summarization hit the token limit", "Compaction failed", "Compaction was interrupted", "Context overflow"];
+
+/** That no request carries any of Pi's own words for a compaction. */
+export function holdsNoPiWords(requests: readonly Wired[]): void {
+  for (const request of requests) for (const words of PI_WORDS) expect(request.body).not.toContain(words);
+}
+
 /** One request as its provider received it. */
 export interface Wired {
   url: string;
@@ -54,8 +62,9 @@ export function onRecord(request: Wired): Wired {
   return { ...request, headers };
 }
 
-/** Holds `requests` to the record `<folder>/<name>.json`, byte for byte; writes it instead where `RECORD` is set. */
+/** Holds `requests` to the record `<folder>/<name>.json`, byte for byte; writes it instead where `RECORD` is set. No request may carry any of Pi's own words for a compaction. */
 export async function heldToRecord(folder: string, name: string, requests: readonly Wired[]): Promise<void> {
+  holdsNoPiWords(requests);
   const file = join(folder, `${name}.json`);
   if (RECORD) {
     await mkdir(folder, { recursive: true });

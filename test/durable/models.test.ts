@@ -15,13 +15,17 @@ import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { createModels, createProvider } from "@earendil-works/pi-ai/models";
 import { AgentDoc, type AgentState, type ConversationId, type Cursor, LiveDoc, UsageDoc, type UsageState } from "@earendil-works/pi-durable";
 import type { ConnectionInput } from "../../src/contract";
-import { Seat } from "../../src/durable/seat";
+import type { DurableLoop } from "../../src/durable/loop";
+import { Seat, seatModels } from "../../src/durable/seat";
 import { INPUT } from "../../src/durable/view";
-import { rigAgent, type Rigged, user } from "../loop/support";
+import type { AgentLoop, LoopMaker } from "../../src/loop/types";
+import type { ConnectionRatios } from "../../src/model/ratio";
+import { promptChars } from "../../src/model/tokens";
+import { rigAgent, type Rigged, scriptedModel, terms, user } from "../loop/support";
 import { memorySeat } from "../../src/testing/rig";
 import { CHAT, request, type Stage, stage, USER } from "../harness/support";
 import { anthropicStream, anthropicTurn, chatStream, chunk } from "../model/support";
-import type { Api, Model } from "@earendil-works/pi-ai";
+import { type Api, createAssistantMessageEventStream, type Model } from "@earendil-works/pi-ai";
 
 let open: Stage | undefined;
 afterEach(async () => {
@@ -270,5 +274,37 @@ test("an agent whose connection changed between two runs of its own (a kept agen
   moved = { ...rig.scripted.model, provider: "rig-moved", id: "model-moved" };
   expect(await runner.start({ messages: [user("And now?")] }).done).toMatchObject({ status: "done", text: "Still lit." });
   expect(asked).toEqual([["rig/model-of-keeper-1"], ["rig-moved/model-moved"]]);
+  await seat.close();
+});
+
+/** Ratios that answer each connection's last call heard. */
+class Heard implements ConnectionRatios {
+  readonly #last = new Map<string, number>();
+  of(connection: string): number | undefined {
+    return this.#last.get(connection);
+  }
+  heard(connection: string, chars: number, tokens: number): void {
+    this.#last.set(connection, chars / tokens);
+  }
+}
+
+test("the model pi durable is given for a conversation carries its agent's count as it stands when pi durable asks: the setting's ratio before the connection reports, the connection's own after, a picture at tokens.pictureTokens", async () => {
+  const seat = await memorySeat();
+  const heard = new Heard();
+  const inner = await seat.loop();
+  let made: AgentLoop | undefined;
+  const loop: LoopMaker = (options, tools, unfinished) => (made = inner(options, tools, unfinished));
+  // Its provider reports a token for every two characters sent.
+  const scripted = scriptedModel([(req) => ({ pieces: [{ text: "Lit." }], usage: { input: Math.ceil(promptChars(req.messages).chars / 2), output: 5 } })], { id: "model-a" });
+  const { runner } = await rigAgent({ id: "keeper-1", definition: "keeper" }, [], { loop, model: scripted.model, streamFn: scripted.streamFn, terms: { ...terms, ratios: heard } });
+  const models = seatModels(undefined, () => [made as DurableLoop], () => createAssistantMessageEventStream());
+  const asked = (): unknown => models.getModel(scripted.model.provider, scripted.model.id)?.estimate;
+  const at = (ratio: number): unknown => ({ charsPerToken: ratio, imageChars: terms.pictureTokens * ratio });
+  expect(asked()).toEqual(at(terms.charsPerToken));
+  expect(await runner.start({ messages: [user("Is the lamp lit?")] }).done).toMatchObject({ status: "done", text: "Lit." });
+  const reported = heard.of("connection-a");
+  expect(reported).toBeDefined();
+  expect(reported).not.toBe(terms.charsPerToken);
+  expect(asked()).toEqual(at(reported!));
   await seat.close();
 });

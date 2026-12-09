@@ -64,7 +64,7 @@ import { createHash } from "node:crypto";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { AnthropicMessagesCompat, Api, AssistantMessage, Context, ModelsSimpleStreamOptions, AssistantMessageEvent, AssistantMessageEventStream, CacheRetention, Message, Model, ModelThinkingLevel, MutableModels, OpenAICompletionsCompat, OpenAIResponsesCompat, SimpleStreamOptions, ThinkingBudgets, ThinkingLevel, ToolChoice, TranscriptContext } from "@earendil-works/pi-ai";
 import { createAssistantMessageEventStream, getCurrentTools, isContextOverflow } from "@earendil-works/pi-ai";
-import { DEFAULT_THINKING_BUDGETS, MIN_ANSWER_TOKENS, clampReasoning } from "@earendil-works/pi-ai/api/simple-options";
+import { DEFAULT_THINKING_BUDGETS, clampReasoning } from "@earendil-works/pi-ai/api/simple-options";
 import { clampThinkingLevel } from "@earendil-works/pi-ai/models";
 import type { JsonObject, JsonValue, ModelLimits, Scope, ToolsAs, UnmadeCode, UserScope } from "../contract";
 import type { ModelSettings } from "../harness/settings";
@@ -83,7 +83,7 @@ import type { AgentChoice, CacheSetting, LayerEvent, LayerOptions, ModelEffort, 
 import type { Hold, Throttle, Throttles } from "./throttle";
 import { askedWait, type FailureFacts, failureOf, retried, retriesOf, retryTermsOf, retryWait } from "./failure";
 import { emptyStopFailure } from "./empty-stop";
-import { promptTokens } from "./tokens";
+import { estimateAt, promptTokens } from "./tokens";
 import type { ModelTexts } from "./texts";
 import { asText, refusesTools, withWrittenCalls } from "./tools-text";
 import { levelBelow, refusesEffort } from "./effort";
@@ -92,6 +92,8 @@ import { REDIRECT_REFUSED, REDIRECT_WORDS, durationWords, errorWords, failureWor
 import type { Warmer } from "./warm";
 import { type Unmade, UnmadeCall } from "./unmade";
 
+/** The least thinking budget Anthropic's API takes, in tokens: a smaller one is refused, so none is sent. */
+const LEAST_THINKING_BUDGET = 1024;
 
 export interface CallDeps {
   /** The user's pi-ai models: pi-ai's providers, one for each of his connections among them (provider.ts). */
@@ -707,14 +709,15 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       const budgetLevel = clampReasoning(thinksAt);
       if (room !== undefined && thinksAt !== undefined && budgetLevel !== undefined && model.api === "anthropic-messages" && !compatSays(model, "forceAdaptiveThinking")) {
         const own = set[budgetLevel];
-        // A number the user set is sent as he set it where the room holds it beside what a reply keeps, under the least a provider takes or not; where the room holds less of it, as much as it holds; where that is under the least, the call goes as with no number set.
+        // A number the user set is sent as he set it where the room holds it beside what the answer keeps (`calls.answerLeastTokens`), under the least a provider takes or not; where the room holds less of it, as much as it holds; where that is under the least, the call goes as with no number set.
+        const answer = settings.answerLeastTokens;
         if (own !== undefined) {
-          const holds = room - MIN_ANSWER_TOKENS;
+          const holds = room - answer;
           if (own <= holds) return { maxTokens: room - own, thinkingBudgets: { [budgetLevel]: own } };
-          if (holds >= MIN_ANSWER_TOKENS) return { maxTokens: room - holds, thinkingBudgets: { [budgetLevel]: holds } };
+          if (holds >= LEAST_THINKING_BUDGET) return { maxTokens: room - holds, thinkingBudgets: { [budgetLevel]: holds } };
         }
-        const thinking = Math.min(ask.thinkingBudgets?.[budgetLevel] ?? DEFAULT_THINKING_BUDGETS[budgetLevel] ?? MIN_ANSWER_TOKENS, room - MIN_ANSWER_TOKENS);
-        if (thinking >= MIN_ANSWER_TOKENS) return { maxTokens: room - thinking, thinkingBudgets: { [budgetLevel]: thinking } };
+        const thinking = Math.min(ask.thinkingBudgets?.[budgetLevel] ?? DEFAULT_THINKING_BUDGETS[budgetLevel] ?? LEAST_THINKING_BUDGET, room - answer);
+        if (thinking >= LEAST_THINKING_BUDGET) return { maxTokens: room - thinking, thinkingBudgets: { [budgetLevel]: thinking } };
         return { maxTokens: room };
       }
       // Elsewhere pi-ai is given the numbers the user set (Google's API takes them), and keeps its own for the rest.
@@ -740,7 +743,9 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     let messages = sent(toolsAsText);
     // A transcript that ends on the model's own message: DeepSeek is asked to continue it, on its prefix path.
     const prefix = kind.id === "deepseek" && context.messages.at(-1)?.role === "assistant";
-    const sentTo = prefix ? onPrefixPath(model) : model;
+    // The model as pi-ai is given it carries the count the harness makes (the connection's characters to a token as the call goes, a picture at `tokens.pictureTokens`), so pi-ai fits the reply's room to the request as the harness counts it.
+    const counted: Model<Api> = { ...model, estimate: estimateAt(ask.ratio ?? settings.charsPerToken, settings.pictureTokens) };
+    const sentTo = prefix ? onPrefixPath(counted) : counted;
     // Under the provider's own default its model may think, so what thinking refuses is left out then too.
     const changes: PayloadChanges = {
       sampling: openAI ? {} : rest,
@@ -788,6 +793,9 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       // Anthropic's API names a refusal's category in its stream, which pi-ai's answer does not carry: its events are read for it.
       onProviderStreamEvent: eventHook(wire, ask.carried.onProviderStreamEvent),
       ...budget,
+      // The user's margins of a reply's room and the answer's room beside its thinking, in place of pi-ai's own numbers.
+      contextMargin: { tokens: settings.roomMarginTokens, share: settings.roomMarginShare, leastReply: settings.roomMarginLeastReply },
+      minAnswerTokens: settings.answerLeastTokens,
       ...(reasoning !== undefined ? { reasoning } : {}),
       ...(typeof temperature === "number" ? { temperature } : {}),
       ...(openAI && Object.keys(rest).length > 0 ? { samplingParams: rest } : {}),

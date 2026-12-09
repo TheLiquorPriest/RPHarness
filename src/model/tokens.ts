@@ -17,8 +17,8 @@ import type { Api, AssistantMessage, Message, Model } from "@earendil-works/pi-a
 import { contentText } from "@earendil-works/pi-ai";
 import { type EstimateOptions, estimateMessageChars, estimateMessageTokens, estimateTextTokens } from "@earendil-works/pi-ai/utils/estimate";
 
-/** pi-ai's estimate at `charsPerToken`, a picture counted as `pictureTokens` tokens whatever the characters to a token. */
-function estimateAt(charsPerToken: number, pictureTokens: number): EstimateOptions {
+/** pi-ai's estimate at `charsPerToken`, a picture counted as `pictureTokens` tokens whatever the characters to a token: what a model given to pi-ai carries as its `estimate`, so that pi-ai and Pi Durable count as the harness does. */
+export function estimateAt(charsPerToken: number, pictureTokens: number): EstimateOptions {
   return { charsPerToken, imageChars: pictureTokens * charsPerToken };
 }
 

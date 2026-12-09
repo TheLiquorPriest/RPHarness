@@ -12,6 +12,13 @@
 // where Anthropic's read 600 and OpenAI's was not sent. Nothing else of any request changed when the
 // layer moved under Pi.
 //
+// Another was made with the one count (4.86): each call's model carries the harness's count
+// (`Model.estimate`: the connection's characters to a token, else `tokens.charsPerToken`, where pi-ai
+// counted at its own 3.5), so pi-ai fits a reply's room to the request as the harness counts it. Four
+// records were made again for it, `mistral` and the three of `compaction-run`: in each, the number of
+// the reply's room moved on the requests whose room the window bounds, and no other byte of any
+// request.
+//
 // Four cases set numbers of thinking tokens (`calls.thinkingBudgets`, and a connection's own over
 // it) on a model that thinks to a number, on Anthropic's API and on Google's: each request carries the
 // number as set, one under Anthropic's least among them. Every other case sets none, and its requests

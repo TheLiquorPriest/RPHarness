@@ -21,7 +21,7 @@
 // as the runner and its point do. Everything of pi durable that RPH reaches is in this folder.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { awaitWithContext, BACKGROUND_CONTEXT, type Context, withCancel } from "@earendil-works/chord/context";
-import type { AgentMessage, AgentOptions, AgentTool } from "@earendil-works/pi-agent-core";
+import type { AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
 import type { Api, AssistantMessage, AssistantMessageEventStream, Context as PiContext, Message, Model, Models, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { MemoryStorage, type Cursor, type Storage, type TaskId } from "@earendil-works/pi-durable";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
@@ -29,7 +29,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import { AgentDoc, createRegistry, defineDocFamily, defineExtension, defineTask, defineTool, GenerationTask, Harness, hook, hookTask, LiveDoc, ProviderDoc, ToolTask, type AfterToolsDecision, type AgentChange, type AnyTask, type Conversation, type ConversationId, type EntryRecord, type JsonObject, type Registry, type Report, type ToolExecutionApi, type ToolExecutionResult, type ToolRegistration } from "@earendil-works/pi-durable";
 import { CURRENT_SQLITE_SCHEMA_VERSION, SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import type { TeamLoops } from "../agents/team";
-import type { LoopMaker } from "../loop/types";
+import type { LoopMaker, LoopOptions } from "../loop/types";
 import { DurableLoop } from "./loop";
 import { type BunSqliteDatabase, openBunSqlite, SeatMigrationRefused } from "./sqlite";
 import { keepBeforeMigration } from "./schema";
@@ -360,7 +360,7 @@ export class Seat {
       record = { at: 0, base: [], scanned: 0, placed: [] };
     } else ({ view, record, queued } = await this.#rebuild(conversation, context));
     const initial = [...view];
-    return (options: AgentOptions, tools: readonly AgentTool<any>[], unfinished: (tool: string) => string | undefined) => {
+    return (options: LoopOptions, tools: readonly AgentTool<any>[], unfinished: (tool: string) => string | undefined) => {
       // A call pi durable ended itself as cut off (a crash, a stop, a run ended at an open) is answered in the runner's words for that, never in pi durable's.
       for (const message of view) {
         if (message.role !== "toolResult" || !CUT_RESULTS.has(message)) continue;
@@ -856,8 +856,10 @@ function json(value: { items: Item[]; placed: string[]; fresh?: true }): JsonObj
  * request handed to `stream`, which gives it to the loop of the conversation that makes it. A loop's
  * model is the one its conversation was last configured to (`DurableLoop.configuredModel`): a request
  * of its own may go on another (a setting's model for one call), which pi durable never asks for.
+ * A model a loop is configured to carries that loop's count (`Model.estimate`) as it stands when pi
+ * durable asks for it, so that its threshold and its cut count as the harness does.
  */
-function seatModels(user: (() => Models) | undefined, loops: () => Iterable<DurableLoop>, stream: (model: Model<Api>, options: Pick<SimpleStreamOptions, "sessionId" | "signal"> | undefined) => AssistantMessageEventStream): Models {
+export function seatModels(user: (() => Models) | undefined, loops: () => Iterable<Pick<DurableLoop, "configuredModel" | "estimate">>, stream: (model: Model<Api>, options: Pick<SimpleStreamOptions, "sessionId" | "signal"> | undefined) => AssistantMessageEventStream): Models {
   const none = createModels();
   const inner = (): Models => user?.() ?? none;
   const held = (provider: string, id: string): Model<Api> | undefined => {
@@ -867,10 +869,20 @@ function seatModels(user: (() => Models) | undefined, loops: () => Iterable<Dura
     }
     return undefined;
   };
+  const counted = (model: Model<Api> | undefined): Model<Api> | undefined => {
+    if (model === undefined) return undefined;
+    for (const loop of loops()) {
+      const on = loop.configuredModel;
+      if (on.provider !== model.provider || on.id !== model.id) continue;
+      const estimate = loop.estimate();
+      if (estimate !== undefined) return { ...model, estimate };
+    }
+    return model;
+  };
   // Of a request's options, the loop reads its provider session and its signal alone: everything else of the call is its runner's.
   const handed = (model: Model<Api>, _context: PiContext, options?: Pick<SimpleStreamOptions, "sessionId" | "signal">): AssistantMessageEventStream => stream(model, options);
   const own: Partial<Models> = {
-    getModel: (provider, id) => inner().getModel(provider, id) ?? held(provider, id),
+    getModel: (provider, id) => counted(inner().getModel(provider, id) ?? held(provider, id)),
     stream: handed,
     streamSimple: handed,
     complete: (model, context, options) => handed(model, context, options).result(),

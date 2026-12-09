@@ -9,9 +9,10 @@
 //
 // The agent's own work as the runner sees it (`state.messages`) is the loop's; what pi durable
 // stores is the record it is rebuilt from after the storage is opened again (`view.ts`).
-import { runToolCall, type AgentEvent, type AgentMessage, type AgentOptions, type AgentTool, type AgentToolResult, type AgentTurnDecision, type ThinkingLevel } from "@earendil-works/pi-agent-core";
+import { runToolCall, type AgentEvent, type AgentMessage, type AgentTool, type AgentToolResult, type AgentTurnDecision, type ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { createAssistantMessageEventStream, normalizeContext, type Api, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
-import { type AgentLoop, CUT_OFF, type Joins } from "../loop/types";
+import type { EstimateOptions } from "@earendil-works/pi-ai/utils/estimate";
+import { type AgentLoop, CUT_OFF, type Joins, type LoopOptions } from "../loop/types";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import type { Seat } from "./seat";
 
@@ -33,7 +34,7 @@ export class DurableLoop implements AgentLoop {
   /** Its conversation's provider session, by which the seat's model finds the loop a request is for. */
   provider: string | undefined;
   readonly #seat: Seat;
-  readonly #o: AgentOptions;
+  readonly #o: LoopOptions;
   readonly #tools: AgentTool<any>[];
   readonly #listeners = new Set<(event: AgentEvent) => void>();
   readonly #steering: AgentMessage[] = [];
@@ -66,7 +67,7 @@ export class DurableLoop implements AgentLoop {
   /** The model its runner last configured its conversation to (`configure`), which pi durable may ask the seat for though the user's models no longer list it; before any, the one it was made with. */
   configuredModel: Model<Api>;
 
-  constructor(seat: Seat, conversation: ConversationId, options: AgentOptions, tools: readonly AgentTool<any>[], view: AgentMessage[], unfinished: (tool: string) => string | undefined, queued: readonly AgentMessage[] = []) {
+  constructor(seat: Seat, conversation: ConversationId, options: LoopOptions, tools: readonly AgentTool<any>[], view: AgentMessage[], unfinished: (tool: string) => string | undefined, queued: readonly AgentMessage[] = []) {
     this.#seat = seat;
     this.conversation = conversation;
     this.#o = options;
@@ -80,6 +81,11 @@ export class DurableLoop implements AgentLoop {
     this.#model = initial.model;
     this.configuredModel = initial.model;
     this.#thinkingLevel = initial.thinkingLevel ?? "off";
+  }
+
+  /** The count its agent's requests are made at, as its runner has it now: what the seat gives Pi Durable with the model its conversation is configured to. None where its runner gave none. */
+  estimate(): EstimateOptions | undefined {
+    return this.#o.estimate?.();
   }
 
   get state(): AgentLoop["state"] {

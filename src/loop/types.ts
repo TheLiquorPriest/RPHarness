@@ -1,6 +1,7 @@
 // What the agent runner takes and gives, beyond the contract's own types.
 import type { AgentEvent, AgentMessage, AgentOptions, AgentTool, StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, Message, Model, Usage as PiUsage } from "@earendil-works/pi-ai";
+import type { EstimateOptions } from "@earendil-works/pi-ai/utils/estimate";
 import type { AgentRef, AgentStatus, CallFailureKind, CallPermission, CallRefusal, Clock, Effort, JsonSchema, JsonValue, LimitHit, RequestPartKind, RunScope, Sampling, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
 import type { RetryTerms } from "../model/failure";
 import type { NextModel } from "../model/source";
@@ -41,13 +42,16 @@ export interface AgentLoop {
   configure(model: Model<Api>, thinkingLevel: ThinkingLevel | null): Promise<void>;
 }
 
+/** What the runner makes its loop with: pi-agent-core's `AgentOptions`, and the count its agent's requests are made at, as it stands each time it is asked (`estimate`: its connection's characters to a token, a picture at `tokens.pictureTokens`), which a seat gives Pi Durable with its model. */
+export type LoopOptions = AgentOptions & { estimate?(): EstimateOptions };
+
 /**
- * Makes the loop an agent runs on, from the options the runner makes for its work (pi-agent-core's
- * `AgentOptions`), the tools it holds, and the words it answers a call with that was cut off before
- * it finished (its file's `unfinished`; none leaves the answer empty), which a seat's loop needs for
- * a call a crash cut off.
+ * Makes the loop an agent runs on, from the options the runner makes for its work (`LoopOptions`),
+ * the tools it holds, and the words it answers a call with that was cut off before it finished (its
+ * file's `unfinished`; none leaves the answer empty), which a seat's loop needs for a call a crash
+ * cut off.
  */
-export type LoopMaker = (options: AgentOptions, tools: readonly AgentTool<any>[], unfinished: (tool: string) => string | undefined) => AgentLoop;
+export type LoopMaker = (options: LoopOptions, tools: readonly AgentTool<any>[], unfinished: (tool: string) => string | undefined) => AgentLoop;
 
 /**
  * What a loop marks the end of a call with (`tool_execution_end`'s `result.details`) when the call

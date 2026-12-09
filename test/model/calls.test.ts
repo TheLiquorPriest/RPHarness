@@ -12,6 +12,7 @@ import type { Message, SimpleStreamOptions, Tool } from "@earendil-works/pi-ai";
 import { isContextOverflow, normalizeContext } from "@earendil-works/pi-ai";
 import type { ConnectionInput, UserScope } from "../../src/contract";
 import type { LayerEvent, LayerOptions, ModelEffort } from "../../src/model";
+import { promptTokens } from "../../src/model/tokens";
 import type { Rig, Script } from "./support";
 import { anthropicStream, anthropicTurn, bodyOf, call, chatStream, chunk, eventStream, failed, MemoryStore, rig, textOf, USER } from "./support";
 
@@ -579,6 +580,15 @@ describe("a number of thinking tokens the user set, on Anthropic's API", () => {
       expect([bound, await sentAt(bound, 1_500, set(900))]).toEqual([bound, unset]);
     }
   });
+
+  test("the tokens kept for the answer beside its thinking are the user's (`calls.answerLeastTokens`), in the harness's fitting and in pi-ai's: the budget is held back to the room less them, fewer or more than pi-ai's own 1,024", async () => {
+    const kept = (least: number): string => `${set(20_000)}  answerLeastTokens: ${least}\n`;
+    expect(await sentAt("call", 20_000, set(20_000))).toBe("20000/18976");
+    expect(await sentAt("call", 20_000, kept(2_000))).toBe("20000/18000");
+    expect(await sentAt("call", 20_000, kept(500))).toBe("20000/19500");
+    // A budget the room holds beside them is sent as set, whatever they are.
+    expect(await sentAt("call", 7_025, `${set(6_000)}  answerLeastTokens: 1000\n`)).toBe("7025/6000");
+  });
 });
 
 describe("the wait a refused call's response asked for", () => {
@@ -616,5 +626,55 @@ describe("Mistral's wait for a response's headers", () => {
       AbortSignal.timeout = timeout;
     }
     expect(waits).toEqual([2_147_483_647]);
+  });
+});
+
+describe("the room a reply is given, fitted to the request as the harness counts it", () => {
+  const WINDOW = 100_000;
+  const answer: Script = () => eventStream(chatStream([chunk({ role: "assistant", content: "At the quay." }), chunk({}, "stop")]));
+  const local = (pictures: boolean): ConnectionInput => ({ name: "Local", provider: "openai-compatible", auth: "key", baseUrl: "http://127.0.0.1:8080/v1", model: "served-model", limits: { "served-model": { contextWindow: WINDOW, maxTokens: WINDOW, pictures } } });
+  // About 5,100 tokens at 3.2 characters a token: more than the margin in tokens, so a whole share of it is more than that margin, and 15% of it is less.
+  const LONG: Message[] = [{ role: "user", content: "Fixture tide table, harbour of the bell. ".repeat(400), timestamp: 1 }];
+  const CHART: Message[] = [{ role: "user", content: [{ type: "text", text: "Look at this chart." }, { type: "image", data: "aGFyYm91cg==", mimeType: "image/png" }], timestamp: 1 }];
+
+  /** What a call of `messages` sent under the settings `global`: the room its reply was given, and the rest of its body. */
+  const sent = async (messages: Message[], global: string, pictures = false): Promise<{ room: number; rest: string }> => {
+    const made = rig({ script: answer, global });
+    r = made;
+    const saved = await made.layer.api.save(USER, local(pictures), SERVER_KEY);
+    await call(await made.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" }), messages);
+    const { max_tokens, max_completion_tokens, ...rest } = bodyOf(made.sent[0]!) as Record<string, unknown>;
+    await made.done();
+    r = undefined;
+    return { room: Number(max_tokens ?? max_completion_tokens), rest: JSON.stringify(rest) };
+  };
+  const calls = (lines: string): string => `calls:\n${lines}`;
+
+  test("at the settings' defaults, the window less the request at the harness's count (3.2 characters a token) and 4,096 tokens", async () => {
+    const base = await sent(LONG, "");
+    expect(base.room).toBe(WINDOW - promptTokens(LONG, 3.2, 1372) - 4096);
+  });
+
+  test("each margin setting moves the room as it says, and nothing else of the request", async () => {
+    const base = await sent(LONG, "");
+    const counted = WINDOW - 4096 - base.room;
+    // `calls.roomMarginTokens`: the least margin.
+    expect(await sent(LONG, calls("  roomMarginTokens: 5000\n"))).toEqual({ room: base.room - 904, rest: base.rest });
+    // `calls.roomMarginShare`: the margin as a share of the request, here the whole of it, the larger of the two.
+    const whole = await sent(LONG, calls("  roomMarginShare: 1\n"));
+    expect(whole).toEqual({ room: WINDOW - 2 * counted, rest: base.rest });
+    // `calls.roomMarginLeastReply`: where the share leaves the reply less than it, only the margin in tokens is kept, and the reply has at most it.
+    const least = WINDOW - 2 * counted + 200;
+    expect(await sent(LONG, calls(`  roomMarginShare: 1\n  roomMarginLeastReply: ${least}\n`))).toEqual({ room: least, rest: base.rest });
+    // It moves nothing where the share leaves the reply more than it.
+    expect(await sent(LONG, calls(`  roomMarginLeastReply: ${least}\n`))).toEqual(base);
+    // `calls.answerLeastTokens` moves no room of a call that does not think.
+    expect(await sent(LONG, calls("  answerLeastTokens: 2000\n"))).toEqual(base);
+  });
+
+  test("a picture counts as `tokens.pictureTokens` in the request the room is fitted to, and moves nothing where the request holds none", async () => {
+    const base = await sent(CHART, "", true);
+    expect(await sent(CHART, "tokens:\n  pictureTokens: 2000\n", true)).toEqual({ room: base.room - 628, rest: base.rest });
+    expect(await sent(LONG, "tokens:\n  pictureTokens: 2000\n")).toEqual(await sent(LONG, ""));
   });
 });

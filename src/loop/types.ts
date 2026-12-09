@@ -43,6 +43,8 @@ export interface AgentLoop {
    * carrier's call while this process lasts, and with the call's own record after a restart).
    */
   found(callId: string, tool: LoopHeldTool, args: JsonObject): Promise<FoundCall>;
+  /** Where the loop's count of the same call in a row (`limits.repeats`) is kept for `agent` of `run`, so a restart finds it as it stood. */
+  repeats(run: string, agent: string): RepeatsKept;
   /**
    * The tools its requests offer, each as a request declares it, as the engine under it resolves
    * them (a seat's loop: Pi, with each tool as its agent holds it): what the runner's opening declares
@@ -115,6 +117,8 @@ export interface LoopCalls {
    * waited: its counts are its answer's, taken once for the answer, so they stand as they were.
    */
   before(callId: string, tool: string, args: JsonValue, signal: AbortSignal | undefined, pass?: CallPass): Promise<CallBefore>;
+  /** A call a restart cut off in its tool (`callId`: a found tool's, its carrier's): a write of its tool may have been made. */
+  cut(callId: string, tool: string): Promise<void>;
   /** How a question of a call the work's end cut off was taken down: `stopped` where the work was stopped, else `ended`. */
   takenDown(): "stopped" | "ended";
   /** The call's tool, with `args` as they stand after the steps before it and without what its agent was handed without (`LoopHeldTool.leftOut`, `added`). */
@@ -231,6 +235,31 @@ export interface Declaration {
 /** A tool's answer, with what only RPH's own tools may add. */
 /** A found tool's call nested under its carrier's (`AgentLoop.found`): started, the task the carrier waits on; or ended, with what the model reads of it. */
 export type FoundCall = { parked: number } | { read: ToolContent[]; isError: boolean; details?: JsonValue };
+
+/** A call's counts in its answer (`limits.repeats`, `limits.toolsPerAnswer`): the limit the same call in a row reached, and the count of the answer's calls it was past. */
+export type CallCounts = { repeats?: LimitHit; past?: number };
+
+/** One agent's row of the same call (`limits.repeats`): the call, how many times in a row, and how many writes of the run were kept when it was counted. */
+export interface RepeatsRow {
+  key: string;
+  count: number;
+  wrote: number;
+}
+
+/**
+ * The loop's count of the same call in a row as it is kept for one agent of a run: what it counts
+ * and what breaks its row, each kept by what it is (the answer it counted, by its first call; a
+ * write, by its call) and before the engine records that thing as done, so that a kill on either
+ * side leaves it saying no more and no less than happened.
+ */
+export interface RepeatsKept {
+  /** The writes of the run kept so far, and the agent's row: the answer it last counted, each of that answer's calls' counts, and the row after it (none: no row). */
+  read(): Promise<{ wrote: number; answer?: string; counts?: Record<string, CallCounts>; after?: RepeatsRow }>;
+  /** An answer counted: each of its calls' counts and the row after it. */
+  counted(answer: string, counts: Record<string, CallCounts>, after: RepeatsRow | undefined): Promise<void>;
+  /** A write of the run, by its call: one that ran without failing, or one a restart cut off (it may have written). Kept once. */
+  wrote(callId: string): Promise<void>;
+}
 
 export interface LoopToolResult extends ToolResult {
   /** The call waits on this task of its engine's (a found tool's call it started) and is run again once that has ended: it has no answer yet. */

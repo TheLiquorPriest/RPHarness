@@ -12,7 +12,7 @@
 // stores is the record it is rebuilt from after the storage is opened again (`view.ts`).
 import type { AgentEvent, AgentMessage, AgentOptions, AgentToolResult, AgentTurnDecision, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { createAssistantMessageEventStream, normalizeContext, type Api, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type TextContent, type Tool, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
-import { type AgentLoop, type FoundCall, type CallBefore, type CallEnding, type CallPass, CUT_OFF, type Joins, type LoopCalls, type LoopHeldTool } from "../loop/types";
+import { type AgentLoop, type FoundCall, type RepeatsKept, type CallBefore, type CallEnding, type CallPass, CUT_OFF, type Joins, type LoopCalls, type LoopHeldTool } from "../loop/types";
 import type { ConversationId, JsonObject, TaskId, ToolExecutionResult, ToolPark } from "@earendil-works/pi-durable";
 import type { JsonValue } from "../contract";
 import type { Seat } from "./seat";
@@ -189,6 +189,8 @@ export class DurableLoop implements AgentLoop {
    */
   async after(callId: string, tool: string, args: JsonObject, result: ToolExecutionResult, code: string | undefined, signal: AbortSignal | undefined): Promise<ToolExecutionResult> {
     if (code === "interrupted" || code === "restart_limit" || code === "aborted" || code === "abandoned") {
+      // A tool a restart cut off may have done its work: a write of it breaks the row of the same call.
+      if (code === "interrupted" || code === "restart_limit") await this.#calls.cut(callId, tool);
       const ended = this.cutOff(callId);
       return { output: ended.message.content, isError: true };
     }
@@ -226,6 +228,10 @@ export class DurableLoop implements AgentLoop {
     return this.#seat.found(this, callId, tool, args);
   }
 
+  repeats(run: string, agent: string): RepeatsKept {
+    return this.#seat.repeats(run, agent);
+  }
+
   /** Before a found tool's call nested under the carrier's call `parent` (Pi's `beforeTool`): the runner's steps before it, under the carrier's call. */
   async beforeFound(parent: string, tool: string, args: JsonObject, pass: CallPass, signal: AbortSignal | undefined): Promise<Decided> {
     return decidedOf(await this.#calls.before(parent, tool, args, signal, pass));
@@ -239,6 +245,7 @@ export class DurableLoop implements AgentLoop {
 
   /** After a found tool's call nested under the carrier's call `parent` (Pi's `afterTool`): the runner's steps after it, under the carrier's call, whose answer the carrier gives. */
   async afterFound(parent: string, tool: string, args: JsonObject, result: ToolExecutionResult, code: string | undefined, signal: AbortSignal | undefined): Promise<ToolExecutionResult> {
+    if (code === "interrupted" || code === "restart_limit") await this.#calls.cut(parent, tool);
     const answer = await this.#calls.after(parent, tool, args, endingOf(result, code), signal);
     // What the model reads of it is kept with its record too, where its carrier, run again after a restart, reads it.
     return { output: answer.content, isError: answer.isError, details: { [FOUND_READ]: answer.content as unknown as JsonValue, ...(answer.details !== undefined ? { [FOUND_DETAILS]: answer.details } : {}) } };

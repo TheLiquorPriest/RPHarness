@@ -56,7 +56,7 @@ import { handedOnly } from "../loop/check";
 import { ASKED, LANES as LANES_KEPT, QUESTION, questionId, SETTLED } from "../loop/questions";
 import { bool, obj, opt, str } from "@earendil-works/pi-schema";
 import type { ApprovalSettled, JsonValue, RunScope, ToolContent } from "../contract";
-import type { CallPass, FoundCall, LoopCalls, LoopHeldTool, LoopMaker } from "../loop/types";
+import type { CallCounts, CallPass, FoundCall, LoopCalls, LoopHeldTool, LoopMaker, RepeatsKept, RepeatsRow } from "../loop/types";
 import { DurableLoop, FOUND_DETAILS, FOUND_READ } from "./loop";
 import { type BunSqliteDatabase, openBunSqlite, SeatMigrationRefused } from "./sqlite";
 import { keepBeforeMigration } from "./schema";
@@ -151,6 +151,21 @@ const TOOLS = defineDocFamily<{ tools: { [name: string]: JsonObject } }, null>({
   scope: "session",
   family: true,
   initial: () => ({ tools: {} }),
+  checkpointWhen: () => true,
+});
+
+/**
+ * The loop's count of the same call in a row (`limits.repeats`) for each run of the session, by the
+ * run: each agent's row as its last counted answer left it (that answer, by its first call, with each
+ * of its calls' counts), and every write of the run, by its agent and call. Kept by what it counts,
+ * before the engine records that thing as done (`RepeatsKept`).
+ */
+const REPEATS = defineDocFamily<{ wrote: string[]; rows: { [agent: string]: JsonObject } }, null>({
+  kind: "rph.repeats",
+  version: 1,
+  scope: "session",
+  family: true,
+  initial: () => ({ wrote: [], rows: {} }),
   checkpointWhen: () => true,
 });
 
@@ -953,6 +968,32 @@ export class Seat {
     const kept = typeof details === "object" && details !== null && !Array.isArray(details) ? details : {};
     const read = Array.isArray(kept[FOUND_READ]) ? (kept[FOUND_READ] as unknown as ToolContent[]) : [];
     return { read, isError: result.isError, ...(kept[FOUND_DETAILS] !== undefined ? { details: kept[FOUND_DETAILS] } : {}) };
+  }
+
+  /** Where the row of the same call is kept for `agent` of `run` (`REPEATS`). */
+  repeats(run: string, agent: string): RepeatsKept {
+    const write = (change: (doc: { wrote: string[]; rows: { [agent: string]: JsonObject } }) => void) =>
+      this.harness.commit(async (tx) => {
+        change(await tx.doc(REPEATS, run, null));
+      }, this.own);
+    return {
+      read: async () => {
+        const doc = await this.harness.snapshot(REPEATS, run, this.own);
+        const row = doc?.rows[agent] as { answer?: string; counts?: { [call: string]: CallCounts }; after?: RepeatsRow } | undefined;
+        return { wrote: doc?.wrote.length ?? 0, ...(row ?? {}) };
+      },
+      counted: async (answer, counts, after) => {
+        await write((doc) => {
+          doc.rows[agent] = { answer, counts: counts as unknown as JsonObject, ...(after !== undefined ? { after: after as unknown as JsonObject } : {}) };
+        });
+      },
+      wrote: async (callId) => {
+        const key = `${agent}\u0000${callId}`;
+        await write((doc) => {
+          if (!doc.wrote.includes(key)) doc.wrote.push(key);
+        });
+      },
+    };
   }
 
   /** Keeps each of `tools` in `TOOLS` as it is declared now, where this process has not kept it so: one commit for those that changed. */

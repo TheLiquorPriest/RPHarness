@@ -45,7 +45,7 @@ import { check, handedOnly, type Misfit } from "./check";
 import type { ChannelMarks, TextChannel } from "./channel";
 import type { Fired, Judged, Judgment, QuestionRules, RunEndRules, StreamFired, StreamRules } from "./rules";
 import type { Counting, ParentCall, RunTrace } from "./trace";
-import type { AgentLimits, AgentLoop, AgentOutcome, Bounded, CallAnswer, CallBefore, CallEnding, CallPass, LoopCalls, LoopHeldTool, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, Joins, KeepRequest, LoopClock, LoopMaker, LoopTool, LoopToolCtx, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, ToolGate } from "./types";
+import type { AgentLimits, AgentLoop, AgentOutcome, Bounded, CallAnswer, CallBefore, CallCounts, CallEnding, CallPass, LoopCalls, LoopHeldTool, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, Joins, KeepRequest, LoopClock, LoopMaker, LoopTool, LoopToolCtx, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, ToolGate } from "./types";
 import { isCutOff } from "./types";
 
 /** The limits a model call a tool makes is held to, as the agent's own calls are: on calls, and on tokens sent, written, and both. */
@@ -353,7 +353,9 @@ interface Stint {
    * the loop's count of the same call (`limits.repeats`), and the place of a call past the count of
    * calls in one answer (`limits.toolsPerAnswer`). Its found tools are not counted again.
    */
-  readonly counts: Map<string, { repeats?: LimitHit; past?: number }>;
+  readonly counts: Map<string, CallCounts>;
+  /** Each answer's counting under way or done, by its first call (`#countsOf`): its calls are asked about at once. */
+  readonly counting: Map<string, Promise<void>>;
   /** What each call of the answer under way names (`LoopTool.touches`), by call id, taken for the whole answer once (`#namesOf`). */
   names: Promise<ReadonlyMap<string, readonly string[]>> | undefined;
   /** Each call of the answer under way that a later call naming the same thing waits for, by call id: settled once the call has ended. */
@@ -422,7 +424,9 @@ export class AgentRunner {
   /** Where an answer's tool calls wait for a place past its tool calls at once (`limits.toolsAtOnce`); none: all run at once. */
   readonly #line: PlaceLine | undefined;
   /** The last tool call it made and how many times in a row, with the run's writes when it was made: the loop's count (`limits.repeats`). */
-  #last: { key: string; writes: number; count: number } | undefined;
+  #last: { key: string; writes: number; wrote: number; count: number } | undefined;
+  /** Whether the row of the same call kept for it (`RepeatsKept`) was read in this process: a run taken up goes on from it. */
+  #rowRead = false;
   /** Its tools by name, as the model was told them. */
   /** Its tools as its loop is handed them, by name, in its definition's order. */
   readonly #tools = new Map<string, LoopHeldTool>();
@@ -504,6 +508,7 @@ export class AgentRunner {
     };
     const calls: LoopCalls = {
       before: (callId, tool, args, signal, pass) => this.#before(callId, tool, args, signal, pass),
+      cut: (callId, tool) => this.#wrote(callId, tool),
       takenDown: () => (this.#stint?.halt?.status === "stopped" ? "stopped" : "ended"),
       execute: (callId, tool, args, signal) => this.#execute(callId, tool, args, signal),
       after: (callId, tool, args, ending, signal) => this.#after(callId, tool, args, ending, signal),
@@ -624,6 +629,7 @@ export class AgentRunner {
       unclean: new Set(),
       counts: new Map(),
       names: undefined,
+      counting: new Map(),
       ends: new Map(),
       ended: new Set(),
       finished: new Set(),
@@ -680,32 +686,11 @@ export class AgentRunner {
   /**
    * What a run taken up after a restart knows of its work from the engine's record of it: its last
    * answer is the answer under way (`Stint.last`), whose calls are ordered, counted and carried by
-   * it; and the loop's count (`limits.repeats`) stands as the calls before it left it. A write that
-   * ran without failing ends a row, as the run's count of writes does: the record holds this agent's
-   * own; another agent's in the dead process is not known.
+   * it. The loop's count is kept apart (`#countAnswer`).
    */
   #takeUp(stint: Stint): void {
-    const answers = this.#pi.state.messages.filter((message): message is AssistantMessage => message.role === "assistant");
-    const last = answers.at(-1);
-    if (last === undefined) return;
-    stint.last = last;
-    const ended = new Map(this.#pi.state.messages.flatMap((message) => (message.role === "toolResult" ? [[message.toolCallId, message.isError] as const] : [])));
-    const callsOf = (answer: AssistantMessage) => answer.content.filter((part): part is ToolCall => part.type === "toolCall");
-    // The answer under way is counted when a call of it is asked about; one whose calls have all ended counts in the row before the next.
-    const before = callsOf(last).every((call) => ended.has(call.id)) ? answers : answers.slice(0, -1);
-    const most = this.#o.terms.repeats;
-    if (most === undefined) return;
-    let row: { key: string; count: number } | undefined;
-    for (const answer of before) {
-      const calls = callsOf(answer).filter((call) => !this.#carriers.has(call.name));
-      // An answer's calls are counted together, before any of them runs; the writes among them end the row for the next answer.
-      for (const call of calls) {
-        const key = JSON.stringify([call.name, call.arguments]);
-        row = row !== undefined && row.key === key ? { key, count: row.count + 1 } : { key, count: 1 };
-      }
-      if (calls.some((call) => this.#o.gate?.writing?.(call.name) === true && ended.get(call.id) === false)) row = undefined;
-    }
-    if (row !== undefined) this.#last = { ...row, writes: this.#o.gate?.writes?.() ?? 0 };
+    const last = this.#pi.state.messages.findLast((message): message is AssistantMessage => message.role === "assistant");
+    if (last !== undefined) stint.last = last;
   }
 
   /** A stretch's first call: what starts it, then the text of each rule due at a run's start (`at: run-start`), each as a rule's message. */
@@ -1644,7 +1629,7 @@ export class AgentRunner {
     // A limit the work has spent past (tokens), here or above it, holds the tool and is named. A count of calls or of tool rounds is reached by the very call that asked for it, which was within the limit: it holds the next call (`#call`), not this call's tools (R-194).
     // The same call again, nothing written since, as many times in a row as `limits.repeats` says, ends the work at the loop's count, as a limit spent does.
     // Its answer's counts, taken once for the answer in its order: a wake, or a process taken up after a restart, finds them as they were.
-    const counted = this.#countsOf(stint, id);
+    const counted = await this.#countsOf(stint, id);
     const hit = this.#budget.reached(this.agent).find((reached) => !countLimit(reached)) ?? counted.repeats;
     if (hit !== undefined) {
       this.#halt(stint, { status: "limit", hit });
@@ -1758,32 +1743,71 @@ export class AgentRunner {
    * call of the answer counts once, in its place, whenever and however often it is asked about. A
    * found tool (carried) is counted as its carrier was.
    */
-  #countsOf(stint: Stint, id: string): { repeats?: LimitHit; past?: number } {
+  async #countsOf(stint: Stint, id: string): Promise<CallCounts> {
     const known = stint.counts.get(id);
     if (known !== undefined) return known;
-    const most = this.#o.limits?.toolsPerAnswer;
     const calls = (stint.last?.content ?? []).filter((part): part is ToolCall => part.type === "toolCall");
-    calls.forEach((call, at) => {
-      const repeats = this.#looped(call.name, call.arguments as JsonValue);
-      stint.counts.set(call.id, { ...(repeats !== undefined ? { repeats } : {}), ...(most !== undefined && at >= most ? { past: most } : {}) });
-    });
+    const answer = calls[0]?.id;
+    if (answer === undefined) return {};
+    let counting = stint.counting.get(answer);
+    if (counting === undefined) {
+      counting = this.#countAnswer(stint, answer, calls);
+      stint.counting.set(answer, counting);
+    }
+    await counting;
     return stint.counts.get(id) ?? {};
   }
 
   /**
-   * The loop's count (`limits.repeats`): a call of the same tool with the same arguments as its last,
-   * with no write by any agent of the run since, counts one more in a row; at the count, the limit it
-   * ends the work at. A carrier's call is not counted: the tool it carries is, as itself.
+   * Counts an answer's calls in its order (`#countsOf`). Where the loop counts the same call in a row
+   * (`limits.repeats`), the row is kept (`AgentLoop.repeats`) before any call of the answer is decided:
+   * an answer a dead process counted is found counted, each call as it was; the row a run taken up
+   * goes on from is the one the dead process kept; and the writes it kept break a row as the run's
+   * writes do in one process.
    */
-  #looped(name: string, args: JsonValue): LimitHit | undefined {
+  async #countAnswer(stint: Stint, answer: string, calls: readonly ToolCall[]): Promise<void> {
+    const most = this.#o.limits?.toolsPerAnswer;
+    const kept = this.#o.terms.repeats === undefined ? undefined : this.#pi.repeats(this.#o.trace.run, this.agent.id);
+    const row = await kept?.read();
+    const writes = this.#o.gate?.writes?.() ?? 0;
+    if (row !== undefined && !this.#rowRead) this.#last = row.after === undefined ? undefined : { ...row.after, writes };
+    this.#rowRead = true;
+    if (row?.answer === answer && row.counts !== undefined) {
+      for (const call of calls) stint.counts.set(call.id, row.counts[call.id] ?? {});
+      this.#last = row.after === undefined ? undefined : { ...row.after, writes };
+      return;
+    }
+    const counts: Record<string, CallCounts> = {};
+    calls.forEach((call, at) => {
+      const repeats = this.#looped(call.name, call.arguments as JsonValue, row?.wrote ?? 0);
+      counts[call.id] = { ...(repeats !== undefined ? { repeats } : {}), ...(most !== undefined && at >= most ? { past: most } : {}) };
+    });
+    const last = this.#last;
+    await kept?.counted(answer, counts, last === undefined ? undefined : { key: last.key, count: last.count, wrote: last.wrote });
+    for (const call of calls) stint.counts.set(call.id, counts[call.id] ?? {});
+  }
+
+  /**
+   * The loop's count (`limits.repeats`): a call of the same tool with the same arguments as its last,
+   * with no write by any agent of the run since (the run's in this process, and those kept: `wrote`),
+   * counts one more in a row; at the count, the limit it ends the work at. A carrier's call is not
+   * counted: the tool it carries is, as itself.
+   */
+  #looped(name: string, args: JsonValue, wrote: number): LimitHit | undefined {
     const most = this.#o.terms.repeats;
     if (most === undefined || this.#carriers.has(name)) return undefined;
     const key = JSON.stringify([name, args]);
     const writes = this.#o.gate?.writes?.() ?? 0;
     const last = this.#last;
-    const count = last !== undefined && last.key === key && last.writes === writes ? last.count + 1 : 1;
-    this.#last = { key, writes, count };
+    const count = last !== undefined && last.key === key && last.writes === writes && last.wrote === wrote ? last.count + 1 : 1;
+    this.#last = { key, writes, wrote, count };
     return count >= most ? { limit: "repeats", per: "agent", max: most, value: count, agent: this.agent } : undefined;
+  }
+
+  /** Keeps a write of the run by `callId` where the loop counts the same call in a row: one of `tool` that ran without failing, or that a restart cut off. */
+  async #wrote(callId: string, tool: string): Promise<void> {
+    if (this.#o.terms.repeats === undefined || this.#o.gate?.writing?.(tool) !== true) return;
+    await this.#pi.repeats(this.#o.trace.run, this.agent.id).wrote(callId);
   }
 
   /**
@@ -1875,6 +1899,8 @@ export class AgentRunner {
       stint.argued.delete(id);
       taken = await this.#gateAfter(stint, call, ran, argued, signal);
     }
+    // A write that ran without failing breaks the row of the same call, kept before the engine records the call as done.
+    if (!carrier && ran.error !== true) await this.#wrote(id, name);
     if (taken === undefined || stint.halt !== undefined) return { content: ran.content, isError: ran.error === true, terminate: false };
     stint.results.set(id, taken.kept);
     stint.read.set(id, taken.read);

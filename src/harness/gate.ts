@@ -20,13 +20,14 @@
 // one line and its outline (`door.ts`), the whole kept as a cut answer's is, unless the call asked
 // for the whole (`whole: true`); a reading tool's answer may go into a window of the caller's own in
 // place of its context (`into`), the context given a line that says where it is and how large.
-import type { AgentRef, ApprovalsPort, CallPermission, Clock, FilesPort, JsonObject, JsonValue, Log, Places, RunScope, SwitchesPort, ToolContent, Writer } from "../contract";
+import type { AgentRef, ApprovalAnswer, ApprovalAsk, ApprovalsPort, CallLane, CallPermission, Clock, FilesPort, JsonObject, JsonValue, LanePermission, Log, Places, RunScope, SwitchesPort, ToolContent, Writer } from "../contract";
 import { agentJson, type Hooks, scopeJson } from "../external/hooks";
 import type { RuleRun } from "../files/api";
 import type { Fired } from "../loop/rules";
 import type { ParentCall, RunTrace } from "../loop/trace";
 import type { Bounded, GateAfter, GateBefore, GateCall, LoopToolResult, ToolGate } from "../loop/types";
 import { contentTokens, scaledTokens, tokensOf } from "../model/tokens";
+import { ASKED, LANES, QUESTION, SETTING, SETTLED } from "../loop/questions";
 import type { RecordedAnswer } from "../sessions/file";
 import type { HeldTool } from "../tools/registry";
 import { answer, type Words } from "../tools/kit";
@@ -152,20 +153,40 @@ export class TurnGate implements ToolGate {
         return { refuse: answer(d.words("not_switched_on", { tool: call.tool, name: thing.name, kind: thing.kind, ...(state === "waiting" ? { waiting: true } : {}) }), true), refused: { by: "switch", thing, state }, remind: [], ...(would !== undefined ? { permission: would } : {}) };
       }
     }
-    const lane = laneOf(tool);
     let permission: CallPermission | undefined;
-    if (lane !== undefined) {
-      // Without the host's approvals port every lane is Auto (Appendix D.1), and the record says so.
-      const approvals = d.approvals;
-      const setting = approvals === undefined ? "auto" : await approvals.permission(d.scope, lane);
-      permission = { lane, setting };
-      if (setting === "never") return { refuse: answer(d.words("never", { tool: call.tool, lane }), true), refused: { by: "never", lane }, remind: [], permission };
-      if (setting === "confirm" && approvals !== undefined) {
-        d.trace.event(d.agent, d.parent, { kind: "approval_asked", callId: call.callId, tool: call.tool, lane });
-        const said = await approvals.ask(d.scope, { agent: d.agent, callId: call.callId, tool: call.tool, lane, args: call.args, at: d.clock.now() }, signal);
-        d.trace.event(d.agent, d.parent, { kind: "approval_answered", callId: call.callId, tool: call.tool, lane, answer: said });
-        permission = { lane, setting, answer: said };
-        if (!said.go) return { refuse: answer(d.words("declined", { tool: call.tool, ...(said.reason !== undefined ? { reason: said.reason } : {}) }), true), refused: { by: "declined", lane, ...(said.reason !== undefined ? { reason: said.reason } : {}) }, remind: [], permission };
+    let permissions: CallPermission[] | undefined;
+    const lanes = tool?.tier === "write" ? tool.lanes : undefined;
+    if (lanes !== undefined) {
+      // A tool that gives its lanes: each lane's setting, and his word on each set to Confirm, for the tool to act on; nothing refuses the call.
+      const given = await this.#lanesOf(call, lanes, signal);
+      const waits: string[] = [];
+      permissions = [];
+      for (const one of given) {
+        const setting = d.approvals === undefined ? "auto" : await this.#settingOf(call, d.approvals, one.lane);
+        if (setting !== "confirm" || d.approvals === undefined) {
+          permissions.push({ lane: one.lane, setting });
+          continue;
+        }
+        const word = await this.#word(d.approvals, call, one.lane, one.args, `${QUESTION}:${one.lane}`);
+        if ("wait" in word) waits.push(word.wait);
+        else permissions.push({ lane: one.lane, setting, answer: word.answer });
+      }
+      if (waits.length > 0) return { wait: waits, remind: [] };
+    } else {
+      const lane = laneOf(tool);
+      if (lane !== undefined) {
+        // Without the host's approvals port every lane is Auto (Appendix D.1), and the record says so.
+        const approvals = d.approvals;
+        const setting = approvals === undefined ? "auto" : await this.#settingOf(call, approvals, lane);
+        permission = { lane, setting };
+        if (setting === "never") return { refuse: answer(d.words("never", { tool: call.tool, lane }), true), refused: { by: "never", lane }, remind: [], permission };
+        if (setting === "confirm" && approvals !== undefined) {
+          const word = await this.#word(approvals, call, lane, call.args, QUESTION);
+          if ("wait" in word) return { wait: [word.wait], remind: [], permission };
+          const said = word.answer;
+          permission = { lane, setting, answer: said };
+          if (!said.go) return { refuse: answer(d.words("declined", { tool: call.tool, ...(said.reason !== undefined ? { reason: said.reason } : {}) }), true), refused: { by: "declined", lane, ...(said.reason !== undefined ? { reason: said.reason } : {}) }, remind: [], permission };
+        }
       }
     }
     // His hooks before the call, one after another (R-200): a block is its answer, in the hook's words.
@@ -177,7 +198,78 @@ export class TurnGate implements ToolGate {
       if (hooked.added.length > 0) this.#added.set(call.callId, hooked.added);
     }
     const fired = await d.rules.toolCall(d.agent, { id: call.callId, tool: call.tool, args });
-    return { ...(fired.hold !== undefined ? { hold: fired.hold } : {}), remind: fired.remind, ...(permission !== undefined ? { permission } : {}), ...(args !== call.args ? { args } : {}) };
+    return { ...(fired.hold !== undefined ? { hold: fired.hold } : {}), remind: fired.remind, ...(permission !== undefined ? { permission } : {}), ...(permissions !== undefined ? { permissions } : {}), ...(args !== call.args ? { args } : {}) };
+  }
+
+  /**
+   * The user's setting of `lane` for a call, read when the call first comes to the gate and kept with
+   * it, as its lanes are: a lane switched while its question waits changes nothing for that question.
+   */
+  async #settingOf(call: GateCall, approvals: ApprovalsPort, lane: string): Promise<LanePermission> {
+    const key = `${SETTING}:${lane}`;
+    const kept = await call.pass?.kept<LanePermission>(key);
+    if (kept !== undefined) return kept;
+    const setting = await approvals.permission(this.#d.scope, lane);
+    await call.pass?.keep(key, setting);
+    return setting;
+  }
+
+  /**
+   * The lanes a call of a tool that gives them writes to (`HostTool.lanes`), asked once per call: an
+   * earlier pass's answer stands, so the question asked is the question answered even where what
+   * the host keeps changed meanwhile.
+   */
+  async #lanesOf(call: GateCall, lanes: NonNullable<HeldTool["lanes"]>, signal: AbortSignal): Promise<readonly CallLane[]> {
+    const kept = await call.pass?.kept<JsonValue>(LANES);
+    if (Array.isArray(kept)) return kept.flatMap((one) => (typeof one === "object" && one !== null && !Array.isArray(one) && typeof one["lane"] === "string" ? [{ lane: one["lane"], args: one["args"] ?? null }] : []));
+    const d = this.#d;
+    const given = await lanes(call.args, { scope: d.scope, agent: d.agent, run: d.trace.run, callId: call.callId, signal, onUpdate: () => undefined });
+    // A lane named twice is the tool's fault, as lanes that throw are: one question per lane, and one outcome.
+    const twice = given.find((one, at) => given.findIndex((other) => other.lane === one.lane) !== at);
+    if (twice !== undefined) throw new Error(`Tool ${call.tool} gave the lane ${twice.lane} twice for one call.`);
+    const copied: CallLane[] = given.map((one) => ({ lane: one.lane, args: one.args }));
+    await call.pass?.keep(LANES, copied.map((one) => ({ lane: one.lane, args: one.args })));
+    return copied;
+  }
+
+  /**
+   * The user's word on a call's lane set to Confirm, under `key`. Asked once (`approval_asked`): where
+   * the host answers itself, its answer stands and nothing is kept; else the question is kept in the
+   * call's task, and the call waits on its key. At each pass after, the word given on the key, where it
+   * came (`approval_answered`, and the host told it is settled); where none came yet, the host is told
+   * the question again, by the same id, and the call waits again.
+   */
+  async #word(approvals: ApprovalsPort, call: GateCall, lane: string, args: JsonValue, key: string): Promise<{ answer: ApprovalAnswer } | { wait: string }> {
+    const d = this.#d;
+    const pass = call.pass;
+    const kept = await pass?.kept<{ ask: ApprovalAsk & JsonObject }>(`${ASKED}:${key}`);
+    if (kept === undefined) {
+      const ask: ApprovalAsk = { id: pass?.question(key) ?? `${call.callId}.${key}`, agent: d.agent, callId: call.callId, tool: call.tool, lane, args, at: d.clock.now() };
+      // Kept before the host is told it, so whatever ends the call from then on finds the question and takes it down.
+      await pass?.keep(`${ASKED}:${key}`, { ask: ask as unknown as JsonObject, scope: d.scope as unknown as JsonObject });
+      pass?.tell(ask.id);
+      d.trace.event(d.agent, d.parent, { kind: "approval_asked", callId: call.callId, tool: call.tool, lane });
+      const said = await approvals.asked(d.scope, ask);
+      if (said !== undefined) {
+        d.trace.event(d.agent, d.parent, { kind: "approval_answered", callId: call.callId, tool: call.tool, lane, answer: said });
+        // The host answered it as it was asked: it keeps nothing to be told of.
+        await pass?.keep(`${SETTLED}:${key}`, true);
+        return { answer: said };
+      }
+      // Nothing keeps a question where the call's engine keeps no task for it: it cannot wait, and is answered as a step that could not be asked.
+      if (pass === undefined) throw new Error(`The question of call ${call.callId} on ${lane} has nowhere to wait for the user's word.`);
+      return { wait: key };
+    }
+    const said = await pass?.answer(key);
+    if (said === undefined) {
+      // Told again only where this process has not told it: after a restart, by the same id; a wake tells nothing.
+      if (pass?.tell(kept.ask.id) === true) await approvals.asked(d.scope, kept.ask);
+      return { wait: key };
+    }
+    d.trace.event(d.agent, d.parent, { kind: "approval_answered", callId: call.callId, tool: call.tool, lane, answer: said });
+    await pass?.keep(`${SETTLED}:${key}`, true);
+    await approvals.settled(d.scope, kept.ask.id, { answered: said });
+    return { answer: said };
   }
 
   async permissionOf(call: GateCall): Promise<CallPermission | undefined> {

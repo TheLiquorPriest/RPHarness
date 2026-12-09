@@ -66,6 +66,8 @@ export function chatRead(deps: BaseToolsDeps): OwnTool {
     name: "chat_read",
     family: "chat",
     tier: "read",
+    // It reads the chat: run again after a crash cut it off, it does so again and changes nothing anyone keeps.
+    replay: "safe",
     reading: true,
     description: own?.description ?? "",
     parameters: argumentsOf(
@@ -118,6 +120,8 @@ export function chatSearch(deps: BaseToolsDeps): OwnTool {
     name: "chat_search",
     family: "chat",
     tier: "read",
+    // It searches the chat: run again after a crash cut it off, it does so again and changes nothing anyone keeps.
+    replay: "safe",
     reading: true,
     description: own?.description ?? "",
     parameters: argumentsOf({ query: { type: "string" }, limit: { type: "integer", minimum: 1 }, story: { type: "boolean" } }, ["query"], own),

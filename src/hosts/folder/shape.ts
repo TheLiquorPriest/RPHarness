@@ -412,6 +412,8 @@ export interface ManifestTool {
   command?: string;
   /** `reading: true`: its answer is something it read, which may be asked for again and does nothing twice (`HostTool.reading`), as an owner's manifest says it. */
   reading?: true;
+  /** `parallel: true`: it may run beside the other calls of its answer (`HostTool.parallel`); none: it runs alone. */
+  parallel?: true;
 }
 
 /** The manifest's tools. An entry that is not a tool rejects the whole manifest, with words that say which. */
@@ -442,6 +444,7 @@ export function manifest(where: string, value: unknown): ManifestTool[] {
       ...(descriptionFile !== undefined ? { descriptionFile } : {}),
       ...(command !== undefined ? { command } : {}),
       ...(t.reading === true ? { reading: true as const } : {}),
+      ...(t.parallel === true ? { parallel: true as const } : {}),
     };
   });
 }

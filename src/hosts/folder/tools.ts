@@ -90,7 +90,7 @@ export function folderTools(site: Site, files: FilesPort, manifestPath: string, 
         description = read.text;
       }
       if (description === undefined) continue;
-      out.push({ name: t.name, family: t.family, tier: t.command !== undefined ? "external" : t.tier, ...(t.lane !== undefined ? { lane: t.lane } : {}), description, parameters: t.parameters, ...(t.command !== undefined ? { command: t.command } : {}), ...(t.reading === true ? { reading: true as const } : {}) });
+      out.push({ name: t.name, family: t.family, tier: t.command !== undefined ? "external" : t.tier, ...(t.lane !== undefined ? { lane: t.lane } : {}), description, parameters: t.parameters, ...(t.command !== undefined ? { command: t.command } : {}), ...(t.reading === true ? { reading: true as const } : {}), ...(t.parallel === true ? { parallel: true as const } : {}) });
     }
     return out;
   }

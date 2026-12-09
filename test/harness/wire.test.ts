@@ -59,10 +59,10 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { ConnectionInput, JsonObject } from "../../src/contract";
+import type { ApprovalsPort, ConnectionInput, JsonObject, SwitchesPort } from "../../src/contract";
 import { anthropicStream, anthropicTurn, chatStream, chunk } from "../model/support";
 import { LEAD_FILE } from "../lead-file";
-import { CHAT, PROMPT, request, type Stage, stage, USER } from "./support";
+import { CHAT, type HostToolFixture, png, PROMPT, request, type Stage, stage, USER } from "./support";
 import { holdsNoPiWords } from "./wire-record";
 
 const RECORDS = join(import.meta.dir, "fixtures", "wire");
@@ -76,8 +76,8 @@ interface Wired {
   body: string;
 }
 
-/** One answer: a tool call, or text. */
-type Step = { call: string; args: JsonObject } | { text: string };
+/** One answer: a tool call (`id`, its own id where the stream carries one the model gave: Gemini's, whose calls pi-ai otherwise names by the clock), one whose arguments are the text given as it is (not JSON, where `raw` is), or text. */
+type Step = { call: string; args: JsonObject; id?: string } | { call: string; raw: string } | { text: string };
 
 const REPLY = "<reply>The sea is grey and high.</reply>";
 
@@ -89,14 +89,19 @@ const NARRATED: readonly Step[] = [{ call: "write_reply", args: { brief: "Wren s
 
 /** An answer as Anthropic's Messages API streams it. */
 function anthropicAnswer(step: Step, n: number, input?: number): string {
-  return anthropicStream(anthropicTurn({ ...("call" in step ? { tool: { id: `toolu_${n}`, name: step.call, input: step.args } } : { text: step.text }), ...(input !== undefined ? { usage: { input, output: 5 } } : {}) }));
+  const usage = input !== undefined ? { usage: { input, output: 5 } } : {};
+  if (!("call" in step)) return anthropicStream(anthropicTurn({ text: step.text, ...usage }));
+  const events = anthropicTurn({ tool: { id: `toolu_${n}`, name: step.call, input: "args" in step ? step.args : {} }, ...usage });
+  // Arguments sent as text the model wrote that is not JSON: the stream's one piece of them is that text.
+  if ("raw" in step) for (const event of events) if ((event.delta as { type?: string } | undefined)?.type === "input_json_delta") event.delta = { type: "input_json_delta", partial_json: step.raw };
+  return anthropicStream(events);
 }
 
 /** An answer as a chat-completions server streams it (OpenAI-compatible, OpenRouter, DeepSeek, Groq, and Mistral's own). */
 function chatAnswer(step: Step, n: number, input?: number): string {
   const usage = input !== undefined ? [{ choices: [], usage: { prompt_tokens: input, completion_tokens: 3, total_tokens: input + 3 } }] : [];
   if ("text" in step) return chatStream([chunk({ role: "assistant", content: step.text }), chunk({}, "stop"), ...usage]);
-  return chatStream([chunk({ role: "assistant", tool_calls: [{ index: 0, id: `call_${n}`, type: "function", function: { name: step.call, arguments: JSON.stringify(step.args) } }] }), chunk({}, "tool_calls"), ...usage]);
+  return chatStream([chunk({ role: "assistant", tool_calls: [{ index: 0, id: `call_${n}`, type: "function", function: { name: step.call, arguments: "raw" in step ? step.raw : JSON.stringify(step.args) } }] }), chunk({}, "tool_calls"), ...usage]);
 }
 
 /** An answer as OpenAI's Responses API streams it. */
@@ -110,7 +115,7 @@ function responsesAnswer(step: Step, n: number, input = 10): string {
       { type: "response.output_item.done", output_index: 0, item },
     );
   } else {
-    const item = { type: "function_call", id: `fc_${n}`, call_id: `call_${n}`, name: step.call, arguments: JSON.stringify(step.args), status: "completed" };
+    const item = { type: "function_call", id: `fc_${n}`, call_id: `call_${n}`, name: step.call, arguments: "raw" in step ? step.raw : JSON.stringify(step.args), status: "completed" };
     events.push({ type: "response.output_item.added", output_index: 0, item: { ...item, arguments: "", status: "in_progress" } }, { type: "response.function_call_arguments.done", output_index: 0, item_id: `fc_${n}`, arguments: item.arguments }, { type: "response.output_item.done", output_index: 0, item });
   }
   events.push({ type: "response.completed", response: { id: `resp_${n}`, object: "response", status: "completed", output: [], usage: { input_tokens: input, output_tokens: 3, total_tokens: input + 3 } } });
@@ -119,7 +124,9 @@ function responsesAnswer(step: Step, n: number, input = 10): string {
 
 /** An answer as Google's Gemini API streams it. */
 function geminiAnswer(step: Step, input = 10): string {
-  const part = "text" in step ? { text: step.text } : { functionCall: { name: step.call, args: step.args } };
+  // Gemini's calls carry their arguments as an object: no case sends it text that is not JSON.
+  if ("raw" in step) throw new Error("Gemini's stream carries no arguments that are not JSON.");
+  const part = "text" in step ? { text: step.text } : { functionCall: { name: step.call, args: step.args, ...(step.id !== undefined ? { id: step.id } : {}) } };
   return `data: ${JSON.stringify({ candidates: [{ content: { role: "model", parts: [part] }, finishReason: "STOP", index: 0 }], usageMetadata: { promptTokenCount: input, candidatesTokenCount: 3, totalTokenCount: input + 3 } })}\r\n\r\n`;
 }
 
@@ -209,6 +216,12 @@ interface Case {
   window?: number;
   /** The server reports each request at a token for every four characters of its body, as a provider counts, where the fixed few would make every count tiny. */
   counted?: true;
+  /** The host's own tools, by name. */
+  tools?: Record<string, HostToolFixture>;
+  /** The player's settings by lane and his word. */
+  approvals?: ApprovalsPort;
+  /** The host's switches. */
+  switches?: SwitchesPort;
 }
 
 // The agents of the cases that hold each kind of run this patch moves onto a seat (4.82): an agent
@@ -353,6 +366,77 @@ const CASES: readonly Case[] = [
 /** Each run's case on each kind of connection, its record `fixtures/wire/<run>-<kind>.json`. */
 const RUN_ON: readonly { run: string; c: Case }[] = RUN_CASES.flatMap(({ name, run, without }) => RUN_KINDS.filter((kind) => !(without ?? []).includes(kind.name)).map((kind) => ({ run: name, c: { ...run, ...kind, name: `${name}-${kind.name}` } })));
 
+// The calls' cases (4.84): what a request carries of a lead's calls and of how each was answered,
+// held as every other case is before the tools move onto Pi's own (each a tool of Pi's, the gate in
+// Pi's hooks), so that the move shows here as the difference it is. One turn, one call an answer:
+// a reading tool's answer past its door; arguments that do not fit; a tool the lead does not hold;
+// a call a rule on its arguments holds; a write the player declines; a tool that calls out,
+// switched off; a write whose answer is cut to the owner's bound; a search and the tool it found,
+// called through `tool_use`; the found tool called by its own name; an answer with a picture
+// wider than any model takes. Then the reply. Played on one connection of each way a request is
+// written, on DeepSeek (whose models take no tool added in the middle of a conversation), and on
+// an Anthropic model that takes one (`tools-anthropic-capable`), whose record is expected to
+// change where the found tool becomes the lead's own. Their record was made from the code of
+// `99b9065`, the line before the move. The cases of arguments that are not JSON are played where a
+// stream can carry such text (Anthropic's, a chat-completions server's).
+
+const WARDEN = "---\nname: warden\ndescription: Fixture keeper of the light.\nmodel: default\ntools: [tide_table, ledger_open, bell_toll, dice_roll, log_write, lamp_photo, todo, tool_search, tool_use]\ngiven:\n  - prompt:*\n---\nFixture warden: you keep the light and answer between <reply> and </reply>.\n";
+const NIGHT = "---\ndescription: Fixture - the bell is not tolled at night.\nagents: all\nscope: [arguments:bell_toll]\ncondition: night\nhold: true\n---\nFixture rule: the bell stays silent at night.\n";
+const TIDES = Array.from({ length: 60 }, (_, at) => `Tide line ${at + 1}: high water at ${(at % 12) + 1} o'clock, low water six hours on, the bar covered by four feet.`).join("\n");
+const LOG = Array.from({ length: 30 }, (_, at) => `Log entry ${at + 1}: the watch was kept, the lamp trimmed and the glass cleaned twice before dawn.`).join("\n");
+/** The host's tools of the calls' cases. */
+const HARBOUR: Record<string, HostToolFixture> = {
+  tide_table: { tier: "read", family: "tides", reading: true, description: "Fixture: gives the tide table for a day.", parameters: { properties: { day: { type: "integer" } }, required: ["day"] }, run: async () => ({ content: [{ type: "text", text: TIDES }] }) },
+  ledger_open: { tier: "write", lane: "engine", family: "money", description: "Fixture: opens a ledger for a holder.", parameters: { properties: { holder: { type: "string" } }, required: ["holder"] }, run: async () => ({ content: [{ type: "text", text: "Ledger opened." }] }) },
+  bell_toll: { tier: "read", family: "bells", description: "Fixture: tolls the drowned bell.", parameters: { properties: { when: { type: "string" } }, required: ["when"] }, run: async () => ({ content: [{ type: "text", text: "The bell tolls." }] }) },
+  dice_roll: { tier: "external", family: "dice", description: "Fixture: rolls dice on the dice tower.", parameters: { properties: { formula: { type: "string" } }, required: ["formula"] }, switchable: { kind: "mcp-server", name: "dice-tower", target: "dice-tower --stdio" }, run: async () => ({ content: [{ type: "text", text: "17" }] }) },
+  log_write: { tier: "write", lane: "story", family: "log", description: "Fixture: writes the night's log and gives it back.", parameters: { properties: { text: { type: "string" } }, required: ["text"] }, run: async () => ({ content: [{ type: "text", text: LOG }] }) },
+  lamp_photo: { tier: "read", family: "lamp", description: "Fixture: takes a picture of the lamp room.", run: async () => ({ content: [{ type: "text", text: "The lamp room." }, { type: "image", data: Buffer.from(png(2100, 1)).toString("base64"), mimeType: "image/png" }] }) },
+  anchor_drop: { tier: "read", family: "harbour", description: "Fixture: says how deep the anchor would hold at a depth.", parameters: { properties: { depth: { type: "integer" } }, required: ["depth"] }, run: async () => ({ content: [{ type: "text", text: "It holds." }] }) },
+};
+/** The player's word: the ledger's lane waits for it, and he says no. */
+const DECLINES: ApprovalsPort = {
+  permission: async (_scope, lane) => (lane === "engine" ? "confirm" : "auto"),
+  asked: async () => ({ go: false, reason: "Not tonight." }),
+  settled: async () => undefined,
+};
+/** The host's switches: the dice tower is off. */
+const TOWER_OFF: SwitchesPort = { state: async () => "off" };
+/**
+ * The owner's bound on what the model reads of one call; the tide table's own door; and an outline
+ * short enough that the door's line comes within the bound. A door of real size never opens here:
+ * the scripted servers say every request took about ten tokens, so the connection learns that a
+ * token is some thousands of characters, and no answer comes to a hundred tokens by that count. The
+ * door is set at none, so that the tide table's answer is past it whatever the ratio learned, and
+ * its line is in the record.
+ */
+const BOUNDS = "results:\n  clipChars: 2000\n  doorOutlineLines: 3\n  door:\n    tide_table: 0\n";
+const CALLS: readonly Step[] = [
+  { call: "tide_table", args: { day: 3 }, id: "w-1" },
+  { call: "tide_table", args: { day: "the third" }, id: "w-2" },
+  { call: "compass_read", args: {}, id: "w-3" },
+  { call: "bell_toll", args: { when: "at night" }, id: "w-4" },
+  { call: "ledger_open", args: { holder: "Mira" }, id: "w-5" },
+  { call: "dice_roll", args: { formula: "1d20" }, id: "w-6" },
+  { call: "log_write", args: { text: "the watch" }, id: "w-7" },
+  { call: "tool_search", args: { words: "anchor" }, id: "w-8" },
+  { call: "tool_use", args: { name: "anchor_drop", args: { depth: 4 } }, id: "w-9" },
+  { call: "anchor_drop", args: { depth: 4 }, id: "w-10" },
+  { call: "lamp_photo", args: {}, id: "w-11" },
+  { text: REPLY },
+];
+const UNPARSED: readonly Step[] = [{ call: "tide_table", raw: '{"day": 3,' }, { text: REPLY }];
+const CALLS_RUN: Omit<Case, "name" | "connection" | "key"> = { lead: "warden", files: { ".agents/warden.md": WARDEN, ".rules/fixture-night.md": NIGHT }, config: BOUNDS, tools: HARBOUR, approvals: DECLINES, switches: TOWER_OFF };
+const CALL_KINDS: readonly Pick<Case, "name" | "connection" | "key">[] = [
+  ...RUN_KINDS,
+  { name: "deepseek", connection: { name: "DeepSeek flash", provider: "deepseek", auth: "key", model: "deepseek-flash" }, key: KEY },
+  { name: "anthropic-capable", connection: { name: "Anthropic", provider: "anthropic", auth: "key", model: "claude-sonnet-5-5" }, key: "sk-ant-api03-wire-0123456789abcdefghij" },
+];
+const CALL_CASES: readonly Case[] = [
+  ...CALL_KINDS.map((kind) => ({ ...CALLS_RUN, ...kind, name: `tools-${kind.name}`, turns: [CALLS] })),
+  ...CALL_KINDS.filter((kind) => kind.name === "anthropic" || kind.name === "openrouter-completions").map((kind) => ({ ...CALLS_RUN, ...kind, name: `tools-unparsed-${kind.name}`, turns: [UNPARSED] })),
+];
+
 let open: Stage | undefined;
 const realFetch = globalThis.fetch;
 beforeEach(() => {
@@ -375,7 +459,7 @@ async function played(c: Case): Promise<Wired[]> {
     },
     { preconnect: (): void => undefined },
   );
-  const s = (open = await stage({ fetch, answers: [], ...(c.durable === true ? { durable: true } : {}), ...(c.prefill !== undefined ? { drafted: true } : {}), ...(c.files !== undefined ? { files: c.files } : {}), ...(c.config !== undefined ? { config: c.config } : {}) }));
+  const s = (open = await stage({ fetch, answers: [], ...(c.durable === true ? { durable: true } : {}), ...(c.prefill !== undefined ? { drafted: true } : {}), ...(c.files !== undefined ? { files: c.files } : {}), ...(c.config !== undefined ? { config: c.config } : {}), ...(c.tools !== undefined ? { tools: c.tools } : {}), ...(c.approvals !== undefined ? { approvals: c.approvals } : {}), ...(c.switches !== undefined ? { switches: c.switches } : {}) }));
   if (c.signin !== undefined) await s.env.models.saveSecrets({ user: USER }, { v: 1, keys: {}, signins: { [c.signin.provider]: { type: "oauth", access: c.signin.access, refresh: "wire-refresh", expires: 4_102_444_800_000 } } });
   const saved = await s.harness.models.save(USER, c.window !== undefined ? { ...c.connection, limits: { [c.connection.model ?? ""]: { contextWindow: c.window } } } : c.connection, c.key);
   await s.harness.models.setDefault(USER, saved.id);
@@ -422,4 +506,10 @@ for (const c of CASES) {
 // A run's record is made once, at the line before its run moved: never again.
 for (const { run, c } of RUN_ON) {
   test(`the requests of a turn whose ${run} runs, on a connection of ${c.name.slice(run.length + 1)}, are, byte for byte, the record's`, () => held(c, false));
+}
+
+// A call's record is made once, at the line before the tools moved onto Pi's own: never again but
+// where its commit says the move changes it on purpose.
+for (const c of CALL_CASES) {
+  test(`the requests of a turn of calls answered every way a call is, on a connection of ${c.name.slice("tools-".length)}, are, byte for byte, the record's`, () => held(c, false));
 }

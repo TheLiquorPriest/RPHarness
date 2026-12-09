@@ -3,7 +3,7 @@
 // holding the kit's seed; the lead runs it in both suites (§18.2). A host whose ports are built
 // apart (each by its own lane) runs one area at a time against the one port it needs, with
 // `runKitPart`; the cases that need two ports at once run only for a whole host. The parts that
-// play the harness over a whole host (`standing`, `say`, `windows`) run with the areas, or one at a
+// play the harness over a whole host (`standing`, `say`, `windows`, `approvals`) run with the areas, or one at a
 // time with `runKitPlay`, each case on a host of its own over the play seed; the host declares what
 // it gives of the optional ports they need (`KitGives`), and a case that needs one it does not give
 // is not asked, and says so.
@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe } from "bun:test";
 import type { Environment } from "../../contract/index";
+import { approvalCases } from "./approvals";
 import { chatCases, loreCases } from "./chat";
 import type { KitArea, KitContext, KitFactory, KitHost, KitPartFactory, KitPorts } from "./context";
 import { KIT_AREAS } from "./context";
@@ -32,13 +33,13 @@ export type { KitArea, KitFactory, KitHost, KitPartFactory, KitPlays, KitPorts }
 export { KIT_AREAS } from "./context";
 export { KIT_AGENT } from "./files";
 export { BASE_TOOL_NAMES, factProblems } from "./facts";
-export { KIT_CAST, KIT_DEFINITIONS, kitPlaySeed, type KitGives } from "./play";
+export { KIT_CAST, KIT_DEFINITIONS, kitPlaySeed, type KitApprovals, type KitGives } from "./play";
 export { schemaProblems } from "./schema";
 export type { KitFile, KitMessage, KitPrompt, KitPromptMessage, KitSeed } from "./seed";
 export { KIT_SEED } from "./seed";
 
 /** The parts that play the harness over a whole host, in the order a whole host runs them. */
-export const KIT_PLAY_PARTS = ["standing", "say", "windows"] as const;
+export const KIT_PLAY_PARTS = ["standing", "say", "windows", "approvals"] as const;
 
 export type KitPlayPart = (typeof KIT_PLAY_PARTS)[number];
 
@@ -61,6 +62,7 @@ const PLAY_CASES: Record<KitPlayPart, (make: KitFactory, gives: KitGives) => voi
   standing: standingCases,
   say: sayCases,
   windows: windowCases,
+  approvals: approvalCases,
 };
 
 /** The ports of a whole host that the areas run against. */

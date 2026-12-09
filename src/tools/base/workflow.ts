@@ -107,6 +107,8 @@ export function workflowTool(deps: BaseToolsDeps, own: WorkflowDeps): OwnTool {
   const { guidance } = deps;
   return {
     name: WORKFLOW,
+    // It moves the agent's own workflow on: calls of one answer that move it take effect in the answer's order.
+    touches: () => ["workflow"],
     family: WORKFLOW,
     tier: "read",
     description: file?.description ?? "",

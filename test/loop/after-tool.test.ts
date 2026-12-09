@@ -1,4 +1,4 @@
-// After a tool, pi's own hook for it (`afterToolCall`, §13.3) carries the rules on its result and
+// After a tool, Pi's own hook for it (`afterTool`, §13.3) carries the rules on its result and
 // the bound on what the model reads of one call (`results.clipChars`, R-118): the tool's answer and
 // reports, the rules' texts after it, and, for a call answered in its tool's place, a refusal's or a
 // hold's words. What the model reads stays within the setting, the clipped line comes last, and the
@@ -26,7 +26,7 @@ const TIDE_RULE = `---\ndescription: Fixture - a reminder after every tide table
 const HOLD_TEXT = "Fixture rule: the bell stays silent at night.";
 const HOLD = `---\ndescription: Fixture - the bell is not tolled at night.\nagents: all\nscope: [arguments:bell_toll]\ncondition: night\nhold: true\n---\n${HOLD_TEXT}\n`;
 
-const NEVER_ON_ENGINE: ApprovalsPort = { permission: async (_scope, lane) => (lane === "engine" ? "never" : "auto"), ask: async () => ({ go: true }) };
+const NEVER_ON_ENGINE: ApprovalsPort = { permission: async (_scope, lane) => (lane === "engine" ? "never" : "auto"), asked: async () => ({ go: true }), settled: async () => undefined };
 
 function hostTools(ran: string[]): Record<string, HostToolFixture> {
   const runs = (name: string, text: string): HostToolFixture["run"] => async (args) => {
@@ -67,7 +67,7 @@ function clipped(lines: LinesPart, whole: string, clip: number, callId: string):
 
 const REPLY = { pieces: [{ text: "<reply>High water at six.</reply>" }] };
 
-describe("after a tool, in pi's afterToolCall", () => {
+describe("after a tool, in Pi's afterTool", () => {
   test("a long answer with a long rule text: the request holds no more of the call than the setting, then the line; the kept file holds all of it", async () => {
     const ran: string[] = [];
     const s = (open = await stage({
@@ -98,8 +98,8 @@ describe("after a tool, in pi's afterToolCall", () => {
     expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
 
     const lines = await notices(s);
-    expect(ran).toEqual(['tide_table {"day":9}', 'tide_table {"day":10}']);
-    // The two calls of one message run side by side, so which result's rule is traced first is not fixed: they are compared call by call.
+    // The two calls of one message run side by side, so which runs first, and which result's rule is traced first, is not fixed: they are compared call by call.
+    expect(ran.toSorted()).toEqual(['tide_table {"day":10}', 'tide_table {"day":9}']);
     const fired = s.trace.of("rule_fired").map((record) => [record.event.firing.rule, record.event.firing.tool, record.event.firing.moment, record.event.firing.callId]);
     expect(fired.sort((a, b) => `${a[3]}`.localeCompare(`${b[3]}`))).toEqual([
       ["fixture-tides", "tide_table", "tool-result", "f-1"],

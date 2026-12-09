@@ -53,7 +53,7 @@ index c50f7d233be7a6470a9e98bf4c85fa062065bf12..e79c972f51999228e1b6b1e7340cce72
          (typeof process !== "undefined" ? process.env[name] : undefined) ||
          getBunSandboxEnvValue(name) ||
 diff --git a/dist/types.d.ts b/dist/types.d.ts
-index 3d11ef451d1a88367a662ebabea20e3947f4fd61..37a6c62c2623d0dc2cd75e7a98a64019379ab0ca 100644
+index 3d11ef451d1a88367a662ebabea20e3947f4fd61..9fa930224b3596c53287376fa08655bae1f102d3 100644
 --- a/dist/types.d.ts
 +++ b/dist/types.d.ts
 @@ -11,6 +11,7 @@ import type { OpenAIResponsesOptions } from "./api/openai-responses.ts";
@@ -116,7 +116,19 @@ index 3d11ef451d1a88367a662ebabea20e3947f4fd61..37a6c62c2623d0dc2cd75e7a98a64019
  }
  export type StreamFunction<TApi extends Api = Api, TOptions extends StreamOptions = StreamOptions> = (model: Model<TApi>, context: TranscriptContext, options?: TOptions) => AssistantMessageEventStream;
  export type ImagesFunction<TOptions extends ImagesOptions = ImagesOptions> = (model: ImageModel<ImageApi>, context: ImagesContext, options?: TOptions) => Promise<AssistantImages>;
-@@ -696,6 +728,8 @@ export interface Model<TApi extends Api> extends BaseModel<TApi> {
+@@ -333,6 +365,11 @@ export interface Usage {
+         total: number;
+         /** True when `total` is the billed cost reported by the provider. False when it is a catalog estimate; absent also means false. */
+         totalFromProvider?: boolean;
++        /**
++         * Of the calls summed here, those no price was known for: their tokens are counted and none of their cost; 1 on an
++         * answer whose model has no known price (a price of 0 is a price). Set by whoever knows it, such as the provider.
++         */
++        unpriced?: number;
+     };
+ }
+ export type StopReason = "pending" | "stop" | "length" | "toolUse" | "error" | "aborted" | "deferred";
+@@ -696,6 +733,8 @@ export interface Model<TApi extends Api> extends BaseModel<TApi> {
      promptCache?: ModelPromptCache;
      contextWindow: number;
      maxTokens: number;
@@ -708,3 +720,30 @@ index 45be26d820bb38ab85340e7afb8cb4682db2e6b7..0ddd481dfadd5087c80a32f523eb537a
 -}
  //# sourceMappingURL=estimate.js.map
 \ No newline at end of file
+diff --git a/dist/models.js b/dist/models.js
+index 47387260b0b5d21c25934c8e78f42fe21c80aa30..ea7ab07d093561d9547ed63e29608e87e89172b9 100644
+--- a/dist/models.js
++++ b/dist/models.js
+@@ -12,6 +12,8 @@ export { ModelsError } from "./auth/resolve.js";
+ export { AI_TELEMETRY_SCHEMA } from "./telemetry.js";
+ export { getModelType, isModelType } from "./utils/model-operations.js";
+ const KNOWN_MODEL_TYPES = { chat: true, image: true, classifier: true };
++/** The usage a picture call's span ends with where its provider reported none. */
++const NO_USAGE = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+ /** Models from stores and remote sources may have types that only newer versions know. */
+ function hasKnownModelType(model) {
+     return Object.hasOwn(KNOWN_MODEL_TYPES, getModelType(model));
+@@ -506,6 +508,13 @@ class ModelsImpl {
+         await provider.cancelDeferred(requestModel, handle, requestOptions);
+     }
+     async generateImages(model, context, options) {
++        // Observed as a request is: a `pi.ai.request` span with its stop, usage and cost.
++        const observed = observeModelRequest(model, options, false);
++        const result = await this.#generateImages(model, context, options);
++        observed.onResult({ ...result, usage: result.usage ?? NO_USAGE });
++        return result;
++    }
++    async #generateImages(model, context, options) {
+         try {
+             assertImageModel(model);
+             const provider = this.requireProvider(model);

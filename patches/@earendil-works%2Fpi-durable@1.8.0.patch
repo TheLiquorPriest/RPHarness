@@ -67,9 +67,18 @@ index de3d8bc23f5ee29215b5126ac39fef0001951ada..11033a3b7bb2cf8c4f7e91afe1bd74b1
  			"source": "./src/tools/index.ts",
  			"types": "./dist/tools/index.d.ts",
 diff --git a/dist/harness/generation.js b/dist/harness/generation.js
-index cb9461c181f2aba124f5a0e57f8f45251026544f..20a7b643ab76d8877e6fd276e51b50bac073a029 100644
+index cb9461c181f2aba124f5a0e57f8f45251026544f..935610c56c0593176d2cfcdcc73881c35efa2e6a 100644
 --- a/dist/harness/generation.js
 +++ b/dist/harness/generation.js
+@@ -11,7 +11,7 @@ import { cutOffCount, cutOffTooOften, endRun, LiveDoc, PROGRESS_COMMIT, salvagea
+ import { PartialChanges } from "./partial-changes.js";
+ import { planSystemEntries, renderSections, replaySections } from "./prompt.js";
+ import { ensureProviderSessionId } from "./provider.js";
+-import { endedByCrashes } from "./scheduler.js";
++import { closeSignal, endedByCrashes } from "./scheduler.js";
+ import { appendToolResult, harnessError, ToolTask } from "./tool.js";
+ import { recordUsage } from "./usage.js";
+ import { optionalExtension } from "./util.js";
 @@ -22,11 +22,12 @@ const DEFAULT_POLL_AFTER_MS = 5000;
   */
  export const GenerationTask = defineTask({
@@ -122,7 +131,28 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..20a7b643ab76d8877e6fd276e51b50ba
                  : undefined;
              if (threshold === "blocking") {
                  // Compact first and prepare again; the transcript is unchanged until the compaction appends.
-@@ -159,7 +168,7 @@ export const GenerationTask = defineTask({
+@@ -132,7 +141,7 @@ export const GenerationTask = defineTask({
+             await runtime.commit(async (tx) => {
+                 const live = await tx.doc(LiveDoc, conversationId);
+                 await convertPartial(tx, live, conversationId);
+-                live.generation = { attempt };
++                live.generation = { attempt, model: ref };
+                 return undefined;
+             }, context, PROGRESS_COMMIT);
+             const model = runtime.models.getModel(ref.provider, ref.modelId);
+@@ -154,12 +163,19 @@ export const GenerationTask = defineTask({
+                 onPayload: (payload) => providerPayload(runtime, model, payload, context),
+             };
+             const message = await streamResponse(runtime, model, messages, options, attempt, context);
++            // Held until it is recorded: an abort mark that lands first records what the stream last gave.
++            const closed = closeSignal(runtime);
++            const held = stoppedAnswers.get(closed) ?? new Map();
++            stoppedAnswers.set(closed, held);
++            held.set(runtime.taskId, message);
+             const request = { attempt, compacted, model: ref, thinkingLevel, cutoff, messages: view.messages };
++            // Every path of `classify` records the answer in its last commit, so it returns only once that has landed.
+             await classify(runtime, request, message, context);
++            held.delete(runtime.taskId);
          },
          /** After the backoff's sleep; a run before `until` (an early wake, or a record of an earlier version) sleeps again. */
          retry: async (task, runtime, context) => {
@@ -131,7 +161,7 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..20a7b643ab76d8877e6fd276e51b50ba
              if (cutOffTooOften(task, runtime))
                  return endCutOff(runtime, task, context);
              if (until > runtime.now())
-@@ -167,6 +176,13 @@ export const GenerationTask = defineTask({
+@@ -167,6 +183,13 @@ export const GenerationTask = defineTask({
              await runtime.commit(async (tx) => {
                  const live = await tx.doc(LiveDoc, runtime.conversationId);
                  const kept = compacted === undefined ? {} : { compacted };
@@ -145,7 +175,21 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..20a7b643ab76d8877e6fd276e51b50ba
                  // A poll the host died during polls its response again, as the next attempt.
                  if (poll !== undefined) {
                      const pollAt = runtime.now();
-@@ -346,16 +362,17 @@ function createToolTask(tx, runtime, assistant, callId, unoffered) {
+@@ -313,9 +336,12 @@ export const GenerationTask = defineTask({
+         const unstarted = checkpoint.phase === "tools"
+             ? await readCalls(runtime, checkpoint.assistant, checkpoint.pending, context)
+             : [];
++        const held = stoppedAnswers.get(closeSignal(runtime));
++        const stopped = held?.get(runtime.taskId);
++        held?.delete(runtime.taskId);
+         await runtime.commit(async (tx) => {
+             const live = await tx.doc(LiveDoc, conversationId);
+-            await convertPartial(tx, live, conversationId);
++            await convertPartial(tx, live, conversationId, stopped);
+             for (const call of unstarted) {
+                 // A call its request did not offer could not have run either way.
+                 const unoffered = live.tools?.find((slot) => slot.callId === call.id)?.unoffered === true;
+@@ -346,16 +372,17 @@ function createToolTask(tx, runtime, assistant, callId, unoffered) {
  /**
   * Which threshold compaction preparation starts before its request (spec §8.3): `blocking` above
   * `contextWindow - reserveTokens`, `background` above the background threshold, and only when range selection finds a
@@ -169,7 +213,7 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..20a7b643ab76d8877e6fd276e51b50ba
          return undefined;
      return over;
  }
-@@ -385,15 +402,25 @@ async function failModelError(runtime, text, context) {
+@@ -385,15 +412,25 @@ async function failModelError(runtime, text, context) {
  }
  /**
   * The host stopped while this attempt's request or poll was in flight (`TaskRecord.restarts`): a failed attempt under
@@ -199,7 +243,7 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..20a7b643ab76d8877e6fd276e51b50ba
      const text = polled === undefined
          ? `The host stopped while the model was answering, on attempt ${attempt}`
          : `The host stopped while the deferred answer was fetched, on attempt ${attempt}`;
-@@ -406,6 +433,10 @@ async function interrupted(runtime, checkpoint, context) {
+@@ -406,6 +443,10 @@ async function interrupted(runtime, checkpoint, context) {
          const live = await tx.doc(LiveDoc, runtime.conversationId);
          await convertPartial(tx, live, runtime.conversationId);
          if (failure === undefined) {
@@ -210,7 +254,29 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..20a7b643ab76d8877e6fd276e51b50ba
              live.generation = { attempt, retry: { at: until, error: text } };
              const poll = polled === undefined
                  ? {}
-@@ -541,6 +572,25 @@ async function providerPayload(runtime, model, payload, context) {
+@@ -522,14 +563,16 @@ async function endFailedRun(tx, runtime, live, failure, end) {
+ }
+ /**
+  * Append a committed partial left by an interrupted, aborted, faulted, or orphaned attempt as an aborted assistant
+- * entry; the caller replaces or removes `generation`.
++ * entry, under the model its attempt was requested on; the caller replaces or removes `generation`. `last`: the
++ * attempt's last message as its stream gave it, where this process holds it (an abort of the run), which stands over
++ * the committed partial.
+  */
+-export async function convertPartial(tx, live, conversationId) {
+-    const partial = live.generation?.message;
++export async function convertPartial(tx, live, conversationId, last) {
++    const partial = last ?? live.generation?.message;
+     if (partial === undefined)
+         return;
+-    const message = copyJson(partial);
+-    await appendAssistant(tx, conversationId, { ...message, stopReason: "aborted" });
++    const message = copyJson(partial, { omitUndefinedProperties: true });
++    await appendAssistant(tx, conversationId, { ...message, stopReason: "aborted" }, live.generation?.model);
+ }
+ /** The `beforeProviderRequest` replacement chain over one provider request body. */
+ async function providerPayload(runtime, model, payload, context) {
+@@ -541,6 +584,25 @@ async function providerPayload(runtime, model, payload, context) {
      });
      return current;
  }
@@ -236,7 +302,27 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..20a7b643ab76d8877e6fd276e51b50ba
  /**
   * Stream one request and return the terminal message. Partials commit as trailing writes at most every
   * `progress.partialIntervalMs` (default 100 ms) with one commit in flight, deferred (`PROGRESS_COMMIT`); `finally` stops
-@@ -649,44 +699,58 @@ async function classify(runtime, request, message, context) {
+@@ -610,6 +672,13 @@ async function streamResponse(runtime, model, messages, options, attempt, contex
+         await inFlight;
+     }
+ }
++/**
++ * The last message of each request as its stream gave it, by the Harness (its close signal) and the generation task,
++ * held from the stream's end until the commit that records it lands: where an abort mark lands first (a stop, while the
++ * answer streams or as it is classified), that Harness's abort invocation records it in place of the piece stored
++ * before (`convertPartial`). A process that stopped holds none: the next open records the stored piece as before.
++ */
++const stoppedAnswers = new WeakMap();
+ /** Classify a terminal provider message in one commit that also clears the partial. */
+ async function classify(runtime, request, message, context) {
+     // An abort mark or close: the abort invocation or the reopened run handles the committed state.
+@@ -644,49 +713,63 @@ async function classify(runtime, request, message, context) {
+         return startToolRound(runtime, request, message, calls, context);
+     }
+     if (message.stopReason === "stop" || message.stopReason === "length" || message.stopReason === "toolUse") {
+-        return answer(runtime, message, context);
++        return answer(runtime, message, ref, context);
+     }
      // The retry and compaction policies govern the next attempt, so they are read now rather than pinned at preparation.
      const settings = runtime.settings;
      const overflow = message.stopReason === "error" && isContextOverflow(message);
@@ -267,7 +353,7 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..20a7b643ab76d8877e6fd276e51b50ba
 +        const text = message.errorMessage ?? "Context overflow";
 +        await runtime.commit(async (tx) => {
 +            const live = await tx.doc(LiveDoc, conversationId);
-+            await appendAssistant(tx, conversationId, message);
++            await appendAssistant(tx, conversationId, message, ref);
 +            delete live.generation;
 +            const child = await createCompaction(tx, conversationId, { reason: "overflow" }, runtime.taskId);
 +            const checkpoint = { phase: "prepare", attempt, compacted: child, overflow: text };
@@ -296,7 +382,8 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..20a7b643ab76d8877e6fd276e51b50ba
          // Read before the first table write; only a failure uses it.
          const failure = retry ? undefined : await prepareFailure(tx, runtime);
          const live = await tx.doc(LiveDoc, conversationId);
-         await appendAssistant(tx, conversationId, message);
+-        await appendAssistant(tx, conversationId, message);
++        await appendAssistant(tx, conversationId, message, ref);
          if (failure === undefined) {
 +            // The next attempt goes on under the hook's input, which its context ends in.
 +            if (decided?.retry === true && decided.input !== undefined) {
@@ -319,7 +406,34 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..20a7b643ab76d8877e6fd276e51b50ba
              };
              return { status: "sleeping", checkpoint, until };
          }
-@@ -907,15 +971,73 @@ async function endAnsweredCutOff(runtime, task, answer, context) {
+@@ -705,7 +788,7 @@ async function classify(runtime, request, message, context) {
+  * `afterRun` hooks selected the run waits for the tasks they ask for, in `finish` and `drain`, before the final
+  * boundary; without, selected user items start the next run now.
+  */
+-async function answer(runtime, message, context) {
++async function answer(runtime, message, model, context) {
+     let decided = false;
+     let continuation;
+     const prepared = [];
+@@ -726,7 +809,7 @@ async function answer(runtime, message, context) {
+         // The answer waits for its deciders: appended, no boundary, the inputs still open.
+         await runtime.commit(async (tx) => {
+             const live = await tx.doc(LiveDoc, conversationId);
+-            const entry = await appendAssistant(tx, conversationId, message);
++            const entry = await appendAssistant(tx, conversationId, message, model);
+             const tasks = await createHookTasks(tx, runtime, prepared);
+             delete live.generation;
+             if (live.run?.taskId === runtime.taskId)
+@@ -741,7 +824,7 @@ async function answer(runtime, message, context) {
+         // Queue modes are read on the Session line, when the boundary is decided.
+         const boundary = await prepareBoundary(tx, conversationId, runtime.settings);
+         const live = await tx.doc(LiveDoc, conversationId);
+-        const entry = await appendAssistant(tx, conversationId, message);
++        const entry = await appendAssistant(tx, conversationId, message, model);
+         return concludeAnswer(tx, runtime, live, boundary, entry.id, continuation, afterRun);
+     }, context);
+ }
+@@ -907,15 +990,73 @@ async function endAnsweredCutOff(runtime, task, answer, context) {
  }
  /**
   * Whether an answer's `onYield` continuation is taken (spec §8.3), decided from the inbox before the final boundary
@@ -396,6 +510,32 @@ index cb9461c181f2aba124f5a0e57f8f45251026544f..20a7b643ab76d8877e6fd276e51b50ba
  /**
   * Append the tool-calling answer and start its tool round in one commit (spec §8.3). Every call gets a tool task owned by
   * the generation, in call order, only the first one now when the round is sequential; a call to a tool the request did
+@@ -932,7 +1073,7 @@ async function startToolRound(runtime, request, message, calls, context) {
+         calls.some((call) => offered.has(call.name) && tools.find((tool) => tool.name === call.name)?.executionMode === "sequential");
+     await runtime.commit(async (tx) => {
+         const live = await tx.doc(LiveDoc, conversationId);
+-        const entry = await appendAssistant(tx, conversationId, message);
++        const entry = await appendAssistant(tx, conversationId, message, request.model);
+         const slots = [];
+         const tools = [];
+         const pending = [];
+@@ -1067,11 +1208,13 @@ async function endToolRound(runtime, assistant, tools, taskTerminates, context)
+     }, context);
+ }
+ /**
+- * Append a provider result and add its usage to `pi.usage` in the same commit.
++ * Append a provider result and add its usage to `pi.usage` in the same commit, under `model`, the model the attempt was
++ * requested on, whatever names the answer gives; under the answer's own where none is known (a partial a version before
++ * this one stored).
+  * REMINDER: every built-in writer of assistant entries goes through here, so the usage ledger stays complete.
+  */
+-async function appendAssistant(tx, conversationId, message) {
+-    await recordUsage(tx, conversationId, "models", `${message.provider}/${message.model}`, message.usage);
++async function appendAssistant(tx, conversationId, message, model) {
++    await recordUsage(tx, conversationId, "models", model === undefined ? `${message.provider}/${message.model}` : `${model.provider}/${model.modelId}`, message.usage);
+     return tx.appendEntry(AssistantEntry, conversationId, { model: [message] });
+ }
+ /**
 diff --git a/dist/harness/types.d.ts b/dist/harness/types.d.ts
 index b122613225b7b4238ecc80497f726d8efaf5f44d..3609818aafc5a2fd6496a01e92669ad6f66c1873 100644
 --- a/dist/harness/types.d.ts
@@ -554,19 +694,21 @@ index b122613225b7b4238ecc80497f726d8efaf5f44d..3609818aafc5a2fd6496a01e92669ad6
  }
  export {};
 diff --git a/dist/index.d.ts b/dist/index.d.ts
-index 01315042a755c9225fd17cf5d31442e51c8afe81..fc696966099d934d64dd9907af7df87fbc4f24a2 100644
+index 01315042a755c9225fd17cf5d31442e51c8afe81..640e4288f7cdfcbff2187322edd4f9d1d09de981 100644
 --- a/dist/index.d.ts
 +++ b/dist/index.d.ts
-@@ -18,6 +18,9 @@ export { DURABLE_TELEMETRY_SCHEMA } from "./harness/telemetry.ts";
+@@ -18,7 +18,10 @@ export { DURABLE_TELEMETRY_SCHEMA } from "./harness/telemetry.ts";
  export { NestedCallDoc, type NestedCallState, ToolTask, type ToolTaskCheckpoint, type ToolTaskInput, type ToolTaskResult, } from "./harness/tool.ts";
  export { ConversationTranscript, type ConversationTranscriptOptions, type EntryLoader, type TranscriptItem, type TranscriptView, } from "./harness/transcript.ts";
  export type { AfterFailedRun, AfterToolsDecision, Agent, AgentChange, AgentState, AnyTask, CompactionHooks, CompactionPolicy, CompactionReason, CompactionResult, CompactionSettings, ContextView, Conversation, ConversationAbortOptions, ConversationCreateOptions, ConversationHandle, ConversationInit, ConversationRetryPolicy, ConversationStreamOptions, ConversationWatch, EnvTarget, Extension, GenerationHooks, HarnessInspection, HarnessOptions, HarnessSettings, HookApi, HookRegistration, HookResult, HooksOf, HookTask, InputEntry, InputSubmissionDraft, ModelRef, NestedToolCall, NestedToolExecutionResult, ProgressPolicy, PromptInput, PromptSection, QueueMode, Registry, RegistryReader, RegistrySnapshot, RunSummary, Settings, SettledSubmissionRecord, SettledTask, Submission, SubmissionDraft, TaskInspection, ToolControl, ToolDiagnostic, ToolExecutionApi, ToolExecutionMode, ToolExecutionResult, ToolHookCall, ToolHooks, ToolNamespace, ToolPark, ToolRegistration, UserInput, Wake, Wrap, YieldDecision, } from "./harness/types.ts";
+-export { UsageDoc, type UsageState } from "./harness/usage.ts";
 +export type { FailedAttempt, RetryDecision } from "./harness/types.ts";
 +export type { ForgetResult } from "./harness/types.ts";
 +export type { ConversationRemoval, Footprint } from "./types.ts";
- export { UsageDoc, type UsageState } from "./harness/usage.ts";
++export { addUsage, recordUsage, UsageDoc, type UsageState } from "./harness/usage.ts";
  export type { ConversationView, ConversationWindow } from "./harness/view.ts";
  export { createSession } from "./session/session.ts";
+ export { defineSignal, type SignalDefinition, type SignalKey, type SignalResult, type SignalState, type SignalToken, SubmissionSettled, } from "./signals.ts";
 diff --git a/dist/harness/harness.js b/dist/harness/harness.js
 index 0d2d784019ed1d09e622dfe1b74571129ffe5111..e82313f9bdf665c98349afc004ae19d82dff6367 100644
 --- a/dist/harness/harness.js
@@ -668,10 +810,28 @@ index 0d2d784019ed1d09e622dfe1b74571129ffe5111..e82313f9bdf665c98349afc004ae19d8
          return this.#submissions.get(id, context);
      }
 diff --git a/dist/harness/live.d.ts b/dist/harness/live.d.ts
-index e3b8d2388633e355a1021c031a238fee940d9aa0..81e0b4b066913539e2d94fd4a34814f3753f225b 100644
+index e3b8d2388633e355a1021c031a238fee940d9aa0..426dce9f8c2f5b4b6466d0dc17239395560baea1 100644
 --- a/dist/harness/live.d.ts
 +++ b/dist/harness/live.d.ts
-@@ -158,6 +158,8 @@ export type LiveState = {
+@@ -4,7 +4,7 @@ import type { AssistantMessage, Usage } from "@earendil-works/pi-ai";
+ import type { Transaction } from "../session/transaction.ts";
+ import type { CommitOptions, EntryId, JsonObject, SubmissionId, SubmissionSettlement, TaskId, TaskRecord, Tx } from "../types.ts";
+ import type { SchedulerOutcome } from "./scheduler.ts";
+-import type { CompactionReason, CompactionResult, ToolDiagnostic } from "./types.ts";
++import type { CompactionReason, CompactionResult, ModelRef, ToolDiagnostic } from "./types.ts";
+ /** What a running tool call publishes, shared by model-issued and nested calls. */
+ type SlotProgress = {
+     callId: string;
+@@ -147,6 +147,8 @@ export type LiveState = {
+     /** Presentation of the current generation attempt. */
+     generation?: {
+         attempt: number;
++        /** The model the attempt is requested on, under which its spend is kept; absent in a record of an earlier version. */
++        model?: ModelRef;
+         /** Committed throttled partial of the in-flight response. */
+         message?: JsonRepresentation<AssistantMessage>;
+         /** Durable backoff before the next attempt. */
+@@ -158,6 +160,8 @@ export type LiveState = {
          deferred?: {
              pollAt: number;
          };
@@ -1524,7 +1684,7 @@ index 02d9e3d97d9cdb1199f42605306c1a8066051184..eff6d7a83255687f4700ab016f3db2ae
   * Messages as plain text, so the summarizer reads a transcript instead of continuing it. System messages are omitted.
   * Thinking is omitted too: providers return summaries of the real reasoning, and replayed thinking is often not part of
 diff --git a/dist/harness/compaction.js b/dist/harness/compaction.js
-index c403297c5dc7f4e7738f3928225ffb7baf0a7e79..a0f502af3a9b3a718fd7b29c43a42c297c8c5310 100644
+index c403297c5dc7f4e7738f3928225ffb7baf0a7e79..85f9820cde729b48eaea75570e370ee4cba6c94d 100644
 --- a/dist/harness/compaction.js
 +++ b/dist/harness/compaction.js
 @@ -1,3 +1,4 @@
@@ -1550,6 +1710,15 @@ index c403297c5dc7f4e7738f3928225ffb7baf0a7e79..a0f502af3a9b3a718fd7b29c43a42c29
              const request = {
                  attempt: 1,
                  model: ref,
+@@ -141,7 +142,7 @@ export const CompactionTask = defineTask({
+                 attempt <= policy.maxRetries;
+             const until = retry ? runtime.now() + retryDelayMs(policy, attempt) : 0;
+             await runtime.commit(async (tx, current) => {
+-                await recordUsage(tx, runtime.conversationId, "models", `${message.provider}/${message.model}`, message.usage);
++                await recordUsage(tx, runtime.conversationId, "models", `${model.provider}/${model.id}`, message.usage);
+                 const live = await tx.doc(LiveDoc, runtime.conversationId);
+                 if (summary !== undefined)
+                     return placeSummary(tx, runtime, current, live, firstKept, summary);
 @@ -224,9 +225,10 @@ export function compactionPolicy(settings, model, conversation) {
   * Index in `view.entries` of the first entry a summary keeps, or `undefined` when there is nothing to compact
   * (spec §8.7). Walks back from the tail until `keepRecentTokens` are kept, then cuts at the first candidate at or after
@@ -1661,3 +1830,57 @@ index ed1f22bfb64bbecaafed01395467919530ca54af..53e16120d71fdbf665f14a576d8f4312
      /**
       * The deferred response a poll was fetching when the host died: the next attempt polls it again instead of
       * sending another request, so the provider's job is neither lost nor paid twice. Absent otherwise.
+diff --git a/dist/harness/usage.d.ts b/dist/harness/usage.d.ts
+index 1f87469bfc2cb54dd54d11e984ac3e1cb5af06d6..038a16a32f6dda819bcf1bd23fa8549353edcbf4 100644
+--- a/dist/harness/usage.d.ts
++++ b/dist/harness/usage.d.ts
+@@ -4,7 +4,7 @@ import type { Usage } from "@earendil-works/pi-ai";
+ import type { ConversationId, Tx } from "../types.ts";
+ /** Ledger of one conversation's own spend: its entries, and compaction summarization attempts, which have none. */
+ export type UsageState = {
+-    /** Assistant entries and summarization attempts, keyed `provider/modelId`. */
++    /** Assistant entries and summarization attempts, keyed by the requested model's `provider/modelId`. */
+     models: Record<string, JsonRepresentation<Usage>>;
+     /** Tool results, keyed by tool name; their usage has no model identity. */
+     tools: Record<string, JsonRepresentation<Usage>>;
+@@ -12,7 +12,10 @@ export type UsageState = {
+ export declare const UsageDoc: import("../types.ts").ConversationDocToken<UsageState>;
+ /** Add `usage` to one bucket of the conversation's `pi.usage`, in the commit that records the response. */
+ export declare function recordUsage(tx: Tx, conversationId: ConversationId, bucket: keyof UsageState, key: string, usage: Usage): Promise<void>;
+-/** Add every counter of `usage` to `total`; optional counters are added once either side reports them. */
++/**
++ * Add every counter of `usage` to `total`; optional counters are added once either side reports them, `cost.unpriced`
++ * among them; `cost.totalFromProvider` stays only while every usage added has it.
++ */
+ export declare function addUsage(total: Draft<Usage> | Usage, usage: Usage): void;
+ /** Add every bucket of `state` into `sum`. */
+ export declare function addUsageState(sum: UsageState, state: Readonly<UsageState>): void;
+diff --git a/dist/harness/usage.js b/dist/harness/usage.js
+index 08c93f25c59eebaa983fd37f1a6714dd81c881d8..1285c278dd07cac9156ef6940d2f6633d11a84f5 100644
+--- a/dist/harness/usage.js
++++ b/dist/harness/usage.js
+@@ -38,6 +38,11 @@ export function addUsage(total, usage) {
+     total.cost.cacheRead += usage.cost.cacheRead;
+     total.cost.cacheWrite += usage.cost.cacheWrite;
+     total.cost.total += usage.cost.total;
++    if (usage.cost.unpriced !== undefined)
++        total.cost.unpriced = (total.cost.unpriced ?? 0) + usage.cost.unpriced;
++    // A provider's own total holds for a sum only while every answer in it has one.
++    if (usage.cost.totalFromProvider !== true)
++        delete total.cost.totalFromProvider;
+ }
+ /** Add every bucket of `state` into `sum`. */
+ export function addUsageState(sum, state) {
+diff --git a/dist/index.js b/dist/index.js
+index 44f61dbb91df94b18dfffd7180be7be6aa185971..e1c3e5da1176c5056d351c31e252f4067defb235 100644
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -14,7 +14,7 @@ export { registryReader } from "./harness/registry-reader.js";
+ export { DURABLE_TELEMETRY_SCHEMA } from "./harness/telemetry.js";
+ export { NestedCallDoc, ToolTask, } from "./harness/tool.js";
+ export { ConversationTranscript, } from "./harness/transcript.js";
+-export { UsageDoc } from "./harness/usage.js";
++export { addUsage, recordUsage, UsageDoc } from "./harness/usage.js";
+ export { createSession } from "./session/session.js";
+ export { defineSignal, SubmissionSettled, } from "./signals.js";
+ export { MemoryStorage } from "./storage/memory.js";

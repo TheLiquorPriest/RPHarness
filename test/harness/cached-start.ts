@@ -33,8 +33,9 @@
 //   (not a deferred placeholder after it), on the opening's block where it is one of its own and on
 //   the system's last, at the front where its turn has one (where its turn has none, at the end of
 //   its own history, which the turn after it shares as its front), and on its last block; a mark
-//   more is no miss. A request that ends on the assistant's prefilled start has that last mark on the
-//   last block before the prefill. Where the four the API takes are spent, the tools' mark goes, as
+//   more is no miss. The last mark is on the request's end: the last part its shape marks (a text
+//   part on chat completions, never a picture), before the assistant's prefilled start where the
+//   request ends on one. Where the four the API takes are spent, the tools' mark goes, as
 //   the layer lets it go: the opening's block, or the system's, stands for it.
 import type { JsonValue, TraceRecord } from "../../src/contract";
 import { type Api, apiOf } from "./wire-answers";
@@ -57,8 +58,10 @@ export interface Read {
   opening: number;
   /** How many of `parts` are the tools and the system's blocks: a system message in the conversation (a loaded tool's declaration) is history after them. */
   system: number;
-  /** On Anthropic's API, where the request ends on the assistant's prefilled start: the first of its parts. */
+  /** On a shape that carries Anthropic's marks, where the request ends on the assistant's prefilled start: the first of its parts. */
   prefill?: number;
+  /** On a shape that carries Anthropic's marks, the request's end: the last part its shape marks (on chat completions a text part, never a picture), before a prefill. */
+  end?: number;
   /** Every field besides the parts and the room, and the headers that key a provider's cache, as one text. */
   fields: string;
 }
@@ -173,6 +176,7 @@ export function readRequest(request: Wired, openingChars?: number): Read {
   let opening = 0;
   let system = 0;
   let prefill: number | undefined;
+  let end: number | undefined;
   const shape = markedShape(api, body);
   const add = (block: Block, role: string): void => {
     const bare = JSON.stringify(without(block.value, MARK_KEYS));
@@ -187,9 +191,19 @@ export function readRequest(request: Wired, openingChars?: number): Read {
     // The agent's opening as a block of its own: what follows it of the system is the prompt's.
     const own = openingChars === undefined ? -1 : shape.system.findIndex((block) => isObject(block.value) && typeof block.value["text"] === "string" && block.value["text"].length === openingChars);
     if (own >= 0 && own < shape.system.length - 1) opening = tools + own + 1;
+    // The parts a mark may sit on, as pi-ai marks them on each shape.
+    const markable = (block: Block): boolean => {
+      if (api === "bedrock") return true;
+      const type = isObject(block.value) ? block.value["type"] : undefined;
+      return api === "chat" ? type === "text" : typeof type === "string" && ["text", "image", "tool_result", "tool_addition", "tool_removal"].includes(type);
+    };
     for (const [at, message] of shape.messages.entries()) {
-      if (at === shape.messages.length - 1 && at > 0 && (message.role === "assistant" || message.role.startsWith('{"role":"assistant"'))) prefill = parts.length;
-      for (const block of message.blocks) add(block, message.role);
+      const isPrefill = at === shape.messages.length - 1 && at > 0 && (message.role === "assistant" || message.role.startsWith('{"role":"assistant"'));
+      if (isPrefill) prefill = parts.length;
+      for (const block of message.blocks) {
+        if (!isPrefill && markable(block)) end = parts.length;
+        add(block, message.role);
+      }
     }
   } else if (api === "gemini") {
     const instruction = body["systemInstruction"];
@@ -218,7 +232,7 @@ export function readRequest(request: Wired, openingChars?: number): Read {
   const settings = isObject(toolConfig) ? { ...body, toolConfig: Object.fromEntries(Object.entries(toolConfig).filter(([key]) => key !== "tools")) } : body;
   const fields = without(Object.fromEntries(Object.entries(settings).filter(([key]) => !Object.hasOwn(PART_KEYS, key))), ROOM_KEYS);
   const keyed = Object.fromEntries(KEY_HEADERS.flatMap((name) => (request.headers[name] !== undefined ? [[name, request.headers[name]]] : [])));
-  return { api, marks: shape !== undefined, parts, tools, opening, system: shape !== undefined ? system : opening, ...(prefill !== undefined ? { prefill } : {}), fields: JSON.stringify({ url: request.url, fields, keyed }) };
+  return { api, marks: shape !== undefined, parts, tools, opening, system: shape !== undefined ? system : opening, ...(prefill !== undefined ? { prefill } : {}), ...(end !== undefined ? { end } : {}), fields: JSON.stringify({ url: request.url, fields, keyed }) };
 }
 
 /** How many parts two lists of parts share from their start. */
@@ -341,7 +355,7 @@ export function cachedStart(requests: readonly Wired[], played?: Played): Findin
       const ownText = frontText === undefined && played !== undefined && played.calls.some((other) => other.turn === turn + 1) ? played.fronts?.[turn + 1] : undefined;
       const own = ownText === undefined ? -1 : holding(r.parts, ownText);
       // A request that ends on the assistant's prefilled start has its last mark on the last block before the prefill: the history the next turn shares.
-      const last = (r.prefill ?? r.parts.length) - 1;
+      const last = r.end ?? (r.prefill ?? r.parts.length) - 1;
       const due = [...new Set([...(tool >= 0 ? [tool] : []), ...(r.opening > r.tools ? [r.opening - 1] : []), ...(system >= r.tools ? [system] : []), ...(front >= 0 ? [front] : []), ...(own >= 0 ? [own] : []), last])];
       const full = due.length > MOST_MARKS || r.parts.filter((part) => part.marked).length >= MOST_MARKS;
       const missing = due.filter((index) => r.parts[index]?.marked !== true && !(full && index === tool));

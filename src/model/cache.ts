@@ -70,6 +70,8 @@ export interface MarkFit {
 interface Spot {
   /** Its text, where it is a text: what the front's texts are found by. */
   text: string | undefined;
+  /** It is a part its shape marks, as pi-ai marks one: on Anthropic's Messages a text, a picture, a tool's result or a tool's change; on chat completions a text alone; on Bedrock any block. */
+  markable: boolean;
   marked(): boolean;
   /** Marks it with `mark`, as pi-ai made its own. */
   mark(mark: Record<string, unknown>): void;
@@ -90,9 +92,10 @@ interface Marked {
 }
 
 /** A mark written on the block itself (`cache_control`, Anthropic's and the chat completions that take its convention). */
-function onBlock(block: Record<string, unknown>, text: string | undefined = typeof block["text"] === "string" ? block["text"] : undefined): Spot {
+function onBlock(block: Record<string, unknown>, text: string | undefined = typeof block["text"] === "string" ? block["text"] : undefined, markable = true): Spot {
   return {
     text,
+    markable,
     marked: () => isRecord(block["cache_control"]),
     mark: (mark) => {
       block["cache_control"] = { ...mark };
@@ -110,8 +113,14 @@ function onBlock(block: Record<string, unknown>, text: string | undefined = type
   };
 }
 
-/** A message's text parts and other blocks as spots of marks written on the block; a text given bare stands as one spot that becomes its one block when it is marked. */
-function blockSpots(message: unknown): Spot[] {
+/** The kinds of block pi-ai marks on Anthropic's Messages; on chat completions, a text part alone. */
+const MARKS_ON: Record<string, ReadonlySet<string>> = {
+  "anthropic-messages": new Set(["text", "image", "tool_result", "tool_addition", "tool_removal"]),
+  "openai-completions": new Set(["text"]),
+};
+
+/** A message's text parts and other blocks as spots of marks written on the block, each markable where `api`'s requests mark its kind; a text given bare stands as one spot that becomes its one block when it is marked. */
+function blockSpots(message: unknown, api: string): Spot[] {
   if (!isRecord(message)) return [];
   const content = message["content"];
   if (typeof content === "string") {
@@ -119,6 +128,7 @@ function blockSpots(message: unknown): Spot[] {
     return [
       {
         text: content,
+        markable: true,
         marked: () => false,
         mark: (mark) => {
           message["content"] = [{ type: "text", text: content, cache_control: { ...mark } }];
@@ -128,7 +138,8 @@ function blockSpots(message: unknown): Spot[] {
       },
     ];
   }
-  return Array.isArray(content) ? content.filter(isRecord).map((block) => onBlock(block, block["type"] === "text" && typeof block["text"] === "string" ? block["text"] : undefined)) : [];
+  const kinds = MARKS_ON[api];
+  return Array.isArray(content) ? content.filter(isRecord).map((block) => onBlock(block, block["type"] === "text" && typeof block["text"] === "string" ? block["text"] : undefined, kinds?.has(String(block["type"])) === true)) : [];
 }
 
 /** A mark set as a block of its own after the block it closes (Bedrock's `cachePoint`), in `list`. */
@@ -139,6 +150,7 @@ function pointSpot(list: unknown[], block: Record<string, unknown>): Spot {
   };
   return {
     text: typeof block["text"] === "string" ? block["text"] : undefined,
+    markable: true,
     marked: () => after() !== undefined,
     mark: (mark) => {
       if (after() === undefined) list.splice(list.indexOf(block) + 1, 0, { cachePoint: { ...mark } });
@@ -169,7 +181,7 @@ function markedOf(api: string, payload: Record<string, unknown>): Marked | undef
     const head = api === "openai-completions" ? all.findIndex((message) => isRecord(message) && (message["role"] === "system" || message["role"] === "developer")) : -1;
     const lead = api === "openai-completions" ? (head === 0 ? all[0] : undefined) : undefined;
     const systemList = (): unknown[] => (api === "anthropic-messages" ? listOf(payload["system"]) : isRecord(lead) ? listOf(lead["content"]) : []);
-    const messages = (lead === undefined ? all : all.slice(1)).map((message) => ({ role: isRecord(message) ? message["role"] : undefined, spots: () => blockSpots(message) }));
+    const messages = (lead === undefined ? all : all.slice(1)).map((message) => ({ role: isRecord(message) ? message["role"] : undefined, spots: () => blockSpots(message, api) }));
     const system = (): Spot[] => systemList().filter(isRecord).map((block) => onBlock(block));
     // pi-ai's own mark: on the system, a tool or a block of a message (where it made one, a system message given bare was made its one part).
     const mark = [...systemList(), ...tools, ...all.flatMap((message) => (isRecord(message) ? listOf(message["content"]) : []))].find((item) => isRecord(item) && isRecord(item["cache_control"]));
@@ -233,7 +245,10 @@ function markedOf(api: string, payload: Record<string, unknown>): Marked | undef
  * - The last tool is marked where pi-ai marked none of them (on Bedrock).
  * - Past the four marks the API takes, the tools' mark goes first (the opening's block, or the
  *   system's, stands for it: the API reads the tools, then the system, then the messages), then each
- *   system block's but the last two, then the opening's block's, never a message's.
+ *   system block's but the last two, then the opening's block's, never a message's. That is a
+ *   trade: where the opening changes and the tools do not, nothing marks the tools' end, so the next
+ *   request reads not even the tools from the cache. A handoff keeping the opening's cached start is
+ *   worth more than the tools' read after a change of the opening, which is rare and made afresh once.
  */
 export function fitMarks(api: string, payload: unknown, fit: MarkFit): void {
   if (!isRecord(payload)) return;
@@ -246,14 +261,18 @@ export function fitMarks(api: string, payload: unknown, fit: MarkFit): void {
     if (whole !== undefined) head = body.part(whole, opening.length, body.placed);
     else head = body.system().find((spot) => spot.text === opening);
   }
-  // The request's end: the last block of its last message that has one (past a message with none, as the effort pi-ai sets between messages is), before the assistant's prefilled start where it ends on one. pi-ai's mark stands for the end, but it marks only the user's message there (on Bedrock), the user's or a system message (on Anthropic's Messages), or anything but a system message (on chat completions), so it can fall on the prefill or on an earlier message that nothing after shares: every mark of pi-ai's on a message is taken off but the end's, and the end is marked.
+  // The request's end: the last part its shape marks, of its last message that has one (past a message with none, as the effort pi-ai sets between messages is), before the assistant's prefilled start where it ends on one. One mark stands there. pi-ai's mark stands for the end, but it marks only the user's message there (on Bedrock), the user's or a system message (on Anthropic's Messages), or anything but a system message (on chat completions), so it can fall on the prefill or on an earlier message that nothing after shares: every mark of pi-ai's on a message is taken off but the end's. Where pi-ai marked the end, its mark is the end's; a part it never marks (a picture, on chat completions) is never marked.
   const prefilled = body.messages.at(-1)?.role === "assistant";
   const upTo = prefilled ? body.messages.slice(0, -1) : body.messages;
-  const endAt = upTo.findLastIndex((message) => message.spots().length > 0);
+  const endAt = upTo.findLastIndex((message) => message.spots().some((spot) => spot.markable));
+  const endSpots = endAt < 0 ? [] : body.messages[endAt]!.spots();
+  const endIndex = endSpots.findLastIndex((spot) => spot.markable);
   body.messages.forEach((message, at) => {
-    if (at !== endAt) for (const spot of message.spots()) spot.unmark();
+    message.spots().forEach((spot, index) => {
+      if (at !== endAt || index !== endIndex) spot.unmark();
+    });
   });
-  const end = endAt < 0 ? undefined : body.messages[endAt]?.spots().at(-1);
+  const end = endSpots[endIndex];
   if (end !== undefined && !end.marked()) end.mark(body.placed);
   let front: Spot | undefined;
   for (const text of fit.front ?? []) {

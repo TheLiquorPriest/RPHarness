@@ -29,7 +29,7 @@ import type { Provider } from "@earendil-works/pi-ai";
 import { amazonBedrockProvider } from "@earendil-works/pi-ai/providers/amazon-bedrock";
 import type { ConnectionInput, JsonValue, PromptMessage, TurnRequest } from "../../src/contract";
 import { type Call, cachedStart, callsOf, type Finding } from "./cached-start";
-import { CHARACTER, CHAT, PROMPT, request, type Stage, stage, type StageOptions, USER } from "./support";
+import { CHARACTER, CHAT, png, PROMPT, request, type Stage, stage, type StageOptions, USER } from "./support";
 import { type Api, apiOf, bedrockStreamed, idOf, type Step, streamed } from "./wire-answers";
 import { type Wired, wired as kept } from "./wire-record";
 
@@ -197,6 +197,15 @@ for (const MARKS of MARKED) describe(`on ${MARKS.name}, where the provider keeps
 
   test("the second turn of a session reads the first turn's history from the cache: a turn with no turn before marks the end of its own history", async () => {
     expect(findings(await threeTurns(MARKS))).toEqual([]);
+  });
+
+  test("a tool that answers with a picture: each request after it keeps one mark at its end, on a part its shape marks, and the opening's block its own", async () => {
+    const lead = "---\nname: chief\ndescription: Fixture lead with a camera.\nmodel: default\ntools: [lamp_photo, todo]\ngiven:\n  - prompt:*\n  - briefing\n---\nFixture chief: you run the turn and answer between <reply> and </reply>.\n";
+    const picture = { type: "image" as const, data: Buffer.from(png(40, 30)).toString("base64"), mimeType: "image/png" };
+    const { play, played } = await on(MARKS, [{ call: "lamp_photo", args: {} }, TURN[0]!, { text: REPLY }, ...TURN], { files: { ".agents/chief.md": lead }, tools: { lamp_photo: { tier: "read", description: "Fixture: a picture of the lamp room.", run: async () => ({ content: [{ type: "text", text: "The lamp room." }, picture] }) } } });
+    await play(led("t1", 0, undefined, { lead: "chief" }));
+    await play(led("t2", 1, "t1", { lead: "chief" }));
+    expect(findings(played())).toEqual([]);
   });
 
   test("the two-step narrator's request, which ends on its prefilled start, has its history marked before the prefill, and each turn's narrator reads the history the turn before marked", async () => {

@@ -294,3 +294,65 @@ describe("the other shapes that carry Anthropic's marks", () => {
     expect(JSON.stringify(none)).toBe(before);
   });
 });
+
+// One mark stands at a request's end, on a part its shape marks (a text part, on chat completions),
+// pi-ai's own where it placed one there: a picture last, a tool's result last, a system message last
+// and a prefill last, on each of the three shapes, each written as pi-ai writes it.
+describe("one mark at a request's end, on each shape", () => {
+  const opening = "You narrate a harbour town.";
+  const rest = "\n\nThe preset: second person, present tense.";
+  const cc = { type: "ephemeral" };
+  const point = { cachePoint: { type: "default" } };
+  /** Every mark of a body: Anthropic's on a block, Bedrock's a point after one, each named by where it closes. */
+  const placed = (body: unknown): string[] => {
+    const out: string[] = [];
+    const walk = (value: unknown, at: string): void => {
+      if (Array.isArray(value)) {
+        value.forEach((item, i) => {
+          if (typeof item === "object" && item !== null && "cachePoint" in item) out.push(`${at}[${i - 1}]`);
+          else walk(item, `${at}[${i}]`);
+        });
+      } else if (typeof value === "object" && value !== null) {
+        for (const [key, item] of Object.entries(value)) {
+          if (key === "cache_control") out.push(at);
+          else walk(item, at === "" ? key : `${at}.${key}`);
+        }
+      }
+    };
+    walk(body, "");
+    return out;
+  };
+
+  /** Each ending, as pi-ai writes the request on each shape: the body, and the one place its end's mark must sit. */
+  const CASES: { shape: string; api: string; ending: string; body: () => Record<string, unknown>; end: string }[] = [
+    // Anthropic's Messages: pi-ai marks the last block of a last message that is the user's or a system message.
+    { shape: "Anthropic's Messages", api: "anthropic-messages", ending: "a picture", end: "messages[1].content[1]", body: () => ({ system: [{ type: "text", text: `${opening}${rest}`, cache_control: cc }], tools: [{ name: "lookup", cache_control: cc }], messages: [{ role: "user", content: LORE }, { role: "user", content: [{ type: "text", text: "The lamp room." }, { type: "image", source: { type: "base64", media_type: "image/png", data: "iVBO" }, cache_control: cc }] }] }) },
+    { shape: "Anthropic's Messages", api: "anthropic-messages", ending: "a tool's result", end: "messages[2].content[0]", body: () => ({ system: [{ type: "text", text: `${opening}${rest}`, cache_control: cc }], tools: [{ name: "lookup", cache_control: cc }], messages: [{ role: "user", content: LORE }, { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "lookup", input: {} }] }, { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: [{ type: "text", text: "At the quay." }], cache_control: cc }] }] }) },
+    { shape: "Anthropic's Messages", api: "anthropic-messages", ending: "a system message", end: "messages[1].content[0]", body: () => ({ system: [{ type: "text", text: `${opening}${rest}`, cache_control: cc }], tools: [{ name: "lookup", cache_control: cc }], messages: [{ role: "user", content: LORE }, { role: "system", content: [{ type: "tool_addition", tool: { name: "anchor" }, cache_control: cc }] }] }) },
+    { shape: "Anthropic's Messages", api: "anthropic-messages", ending: "a prefill", end: "messages[0].content[0]", body: () => ({ system: [{ type: "text", text: `${opening}${rest}`, cache_control: cc }], tools: [{ name: "lookup", cache_control: cc }], messages: [{ role: "user", content: NEWEST }, { role: "assistant", content: [{ type: "text", text: "Ilse" }] }] }) },
+    // Chat completions in Anthropic's convention: pi-ai marks the last text part of the last message that is not a system message, a picture's tool answer laid as a user's message after the tool's.
+    { shape: "chat completions", api: "openai-completions", ending: "a picture", end: "messages[3].content[0]", body: () => ({ tools: [{ type: "function", function: { name: "lookup" }, cache_control: cc }], messages: [{ role: "system", content: [{ type: "text", text: `${opening}${rest}`, cache_control: cc }] }, { role: "user", content: LORE }, { role: "tool", tool_call_id: "c1", content: "The lamp room." }, { role: "user", content: [{ type: "text", text: "Attached image(s) from tool result:", cache_control: cc }, { type: "image_url", image_url: { url: "data:image/png;base64,iVBO" } }] }] }) },
+    { shape: "chat completions", api: "openai-completions", ending: "a tool's result", end: "messages[2].content[0]", body: () => ({ tools: [{ type: "function", function: { name: "lookup" }, cache_control: cc }], messages: [{ role: "system", content: [{ type: "text", text: `${opening}${rest}`, cache_control: cc }] }, { role: "user", content: LORE }, { role: "tool", tool_call_id: "c1", content: [{ type: "text", text: "At the quay.", cache_control: cc }] }] }) },
+    { shape: "chat completions", api: "openai-completions", ending: "a system message", end: "messages[2].content[0]", body: () => ({ tools: [{ type: "function", function: { name: "lookup" }, cache_control: cc }], messages: [{ role: "system", content: [{ type: "text", text: `${opening}${rest}`, cache_control: cc }] }, { role: "user", content: [{ type: "text", text: LORE, cache_control: cc }] }, { role: "system", content: "Fixture briefing." }] }) },
+    { shape: "chat completions", api: "openai-completions", ending: "a prefill", end: "messages[1].content[0]", body: () => ({ tools: [{ type: "function", function: { name: "lookup" }, cache_control: cc }], messages: [{ role: "system", content: [{ type: "text", text: `${opening}${rest}`, cache_control: cc }] }, { role: "user", content: NEWEST }, { role: "assistant", content: [{ type: "text", text: "Ilse", cache_control: cc }] }] }) },
+    // Bedrock's Converse: pi-ai sets a point at the end of a last message that is the user's, whatever its last block.
+    { shape: "Bedrock's Converse", api: "bedrock-converse-stream", ending: "a picture", end: "messages[1].content[1]", body: () => ({ system: [{ text: `${opening}${rest}` }, { ...point }], toolConfig: { tools: [{ toolSpec: { name: "lookup" } }] }, messages: [{ role: "user", content: [{ text: LORE }] }, { role: "user", content: [{ text: "The lamp room." }, { image: { format: "png", source: { bytes: "iVBO" } } }, { ...point }] }] }) },
+    { shape: "Bedrock's Converse", api: "bedrock-converse-stream", ending: "a tool's result", end: "messages[2].content[0]", body: () => ({ system: [{ text: `${opening}${rest}` }, { ...point }], toolConfig: { tools: [{ toolSpec: { name: "lookup" } }] }, messages: [{ role: "user", content: [{ text: LORE }] }, { role: "assistant", content: [{ toolUse: { toolUseId: "t1", name: "lookup", input: {} } }] }, { role: "user", content: [{ toolResult: { toolUseId: "t1", content: [{ text: "At the quay." }] } }, { ...point }] }] }) },
+    { shape: "Bedrock's Converse", api: "bedrock-converse-stream", ending: "a system message (as the user's note)", end: "messages[1].content[0]", body: () => ({ system: [{ text: `${opening}${rest}` }, { ...point }], toolConfig: { tools: [{ toolSpec: { name: "lookup" } }] }, messages: [{ role: "user", content: [{ text: LORE }] }, { role: "user", content: [{ text: "System note: Fixture briefing." }, { ...point }] }] }) },
+    { shape: "Bedrock's Converse", api: "bedrock-converse-stream", ending: "a prefill", end: "messages[0].content[0]", body: () => ({ system: [{ text: `${opening}${rest}` }, { ...point }], toolConfig: { tools: [{ toolSpec: { name: "lookup" } }] }, messages: [{ role: "user", content: [{ text: NEWEST }] }, { role: "assistant", content: [{ text: "Ilse" }] }] }) },
+  ];
+
+  for (const c of CASES) {
+    test(`on ${c.shape}, with ${c.ending} last: one mark at the end, on ${c.end}, the opening's block marked, four marks at most`, () => {
+      const body = c.body();
+      fitMarks(c.api, body, { front: [LORE, NEWEST], opening });
+      const marks = placed(body);
+      const inMessages = marks.filter((at) => at.startsWith("messages"));
+      // The end's mark, and the front's where it is another part.
+      expect(inMessages.at(-1)).toBe(c.end);
+      expect(inMessages.filter((at) => at.startsWith(c.end.slice(0, c.end.indexOf(".content"))))).toEqual([c.end]);
+      expect(marks.length).toBeLessThanOrEqual(4);
+      expect(marks.some((at) => /^(system|messages\[0\]\.content)\[0\]$/.test(at) || at === "system[0]")).toBe(true);
+    });
+  }
+});

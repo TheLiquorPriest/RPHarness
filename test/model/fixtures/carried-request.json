@@ -1,0 +1,65 @@
+{
+  "piAi": "1.7.0",
+  "body": {
+    "model": "claude-sonnet-4-5",
+    "messages": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "text",
+            "text": "What is on this chart?"
+          },
+          {
+            "type": "image",
+            "source": {
+              "type": "base64",
+              "media_type": "image/png",
+              "data": "aGFyYm91cg=="
+            },
+            "cache_control": {
+              "type": "ephemeral"
+            }
+          }
+        ]
+      }
+    ],
+    "max_tokens": 64000,
+    "stream": true,
+    "system": [
+      {
+        "type": "text",
+        "text": "You narrate a harbour town.",
+        "cache_control": {
+          "type": "ephemeral"
+        }
+      }
+    ],
+    "tools": [
+      {
+        "name": "lookup",
+        "description": "Looks a harbour thing up.",
+        "eager_input_streaming": true,
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "what": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "what"
+          ]
+        },
+        "cache_control": {
+          "type": "ephemeral"
+        }
+      }
+    ],
+    "thinking": {
+      "type": "enabled",
+      "budget_tokens": 16384,
+      "display": "summarized"
+    }
+  }
+}

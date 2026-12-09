@@ -7,7 +7,7 @@ import type { Environment } from "./environment";
 import type { RuleFiring } from "./events";
 import type { LayerLevel, SkillMode } from "./files";
 import type { ModelsApi, ToolsAs } from "./models";
-import type { AgentOperation, StretchBegan, TraceDelta, TraceRecord } from "./trace";
+import type { AgentOperation, SeatUnkept, StretchBegan, TraceDelta, TraceRecord } from "./trace";
 import type { JobPage, JobQuery } from "./store";
 import type { Carry, LimitHit, ReplySink, ResumableTurn, ResumePoint, TurnOutcome, TurnRequest } from "./turn";
 import type { ListedFact } from "./facts";
@@ -80,6 +80,8 @@ export interface JobView {
   check?: { connection: string };
   /** What its start said becomes of it if RPH stops while it is under way and starts again (`JobStart.afterRestart`), kept as given. */
   afterRestart?: "interrupted";
+  /** For a job a restart cut off that could not be gone on with because its session's database could not be opened: why, as the code and its data. It is kept as interrupted. */
+  unkept?: SeatUnkept;
 }
 
 /**
@@ -460,6 +462,13 @@ export interface StandingView {
   waiting: { words: number; payloads: number };
   /** It is held in this process now, which it is only while it is at work, waited on, or being given words. */
   live?: true;
+  /**
+   * The last open of its database that failed, as the code and its data, held in this process (the
+   * database cannot hold it) and cleared when an open of it succeeds. A session listed with it is
+   * listed from what this process knows of it: its counts are those it could read, none where it
+   * read nothing.
+   */
+  unkept?: SeatUnkept;
 }
 
 /** A standing session at work in a run (`RunView.sessions`). */

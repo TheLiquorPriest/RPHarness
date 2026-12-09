@@ -20,7 +20,7 @@ import type { AssistantMessage, ThinkingContent } from "@earendil-works/pi-ai";
 import { attach, fieldsOf, laneOf, Team, type TeamDeps, type TeamWork } from "../agents";
 import type { DelegateCall } from "../agents/tools";
 import { headed, type KindSlice, marksOff, type Wanted } from "../agents/attachments";
-import type { AgentRef, Effort, Environment, HaltCause, JsonObject, JsonValue, KeptMessage, LimitHit, LoreEntry, ModelsApi, Places, Release, ReleaseForm, ReplyError, ReplySink, ResumeOptions, ResumeRefusal, RuleFiring, RuleThen, RunOutcome, SentItem, ToolCtx, TurnMore, TurnOutcome, TurnRequest, Usage, Writer } from "../contract";
+import type { AgentRef, Effort, Environment, HaltCause, JsonObject, JsonValue, KeptMessage, LimitHit, LoreEntry, ModelsApi, Places, Release, ReleaseForm, ReplyError, ReplySink, ResumeOptions, ResumeRefusal, RuleFiring, RuleThen, RunOutcome, SeatUnkept, SentItem, ToolCtx, TurnMore, TurnOutcome, TurnRequest, Usage, Writer } from "../contract";
 import { CACHE, type CacheDeps, cacheFiles, GUIDES_KEY, hostCached, keepCached, loreKey, PROMPT_MAP_KEY, readCached, standing } from "../sessions/cache";
 import { createFacts, loadGuidance, type PartFields } from "../files";
 import type { AgentDefinition, Facts, Fields, Guidance, LinesPart, OwnFactValues, PromptPart, RuleRun, TemplatePart } from "../files/api";
@@ -69,6 +69,8 @@ import type { UsageBook } from "./usage";
 import { briefPlaced, type HandedText, leadPlaced, type LoreText, type Placed, windowed, Windows } from "./window";
 import type { HeldSeat, Seats } from "../durable/seats";
 import { SeatHeld } from "../durable/sqlite";
+import { failedOpen } from "../durable/seats";
+import { seatFailureWords, unkeptOf } from "../durable/unkept";
 import type { Seat } from "../durable/seat";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import { recordedOf, type SessionLog } from "../sessions/file";
@@ -435,6 +437,8 @@ export class Turn {
   #resumed: TurnOutcome["resumed"];
   /** The run's `run_started` was traced. */
   #begun = false;
+  /** The run told that its session's database could not be opened for it: once a run. */
+  #toldUnkept = false;
   /** Where a lead with no seat keeps its thinking (`cache/thinking.jsonl` in the turn's folder); none on a seat, whose conversation keeps it. */
   #thoughts: string | undefined;
   /** The thinking of the lead's message that ended last, until the session file takes the message. */
@@ -523,7 +527,11 @@ export class Turn {
       env.log.error("A turn failed in the harness.", { turn: this.scope.turn, run: this.run, error: errorWords(error) });
       // A run that broke before it began says it began, its end after it.
       this.#begin();
-      outcome = this.#outcome({ status: "failed", error: { code: "failed", detail: errorWords(error) } });
+      // One that broke because its session's database could not be opened (the session's lines are read from it first) says so, not hidden; for a copy not made, a record behind or one pi durable would not move on, in its line.
+      const unopened = failedOpen(error) !== undefined;
+      if (unopened) this.#tellUnkept(unkeptOf(error));
+      const notices = unopened ? lines(await this.#guidance?.part("tool-notices").catch(() => undefined)) : undefined;
+      outcome = this.#outcome({ status: "failed", error: { code: "failed", detail: seatFailureWords(error, (name, fields) => notices?.line(name, fields)) ?? errorWords(error) } });
     }
     this.#played = true;
     this.#keep?.stop();
@@ -603,6 +611,13 @@ export class Turn {
     this.#trace.event(this.#lead, undefined, { kind: "run_started", run: "turn", turn: this.#req.kind, lead: this.#req.lead, ...(resumes !== undefined ? { resumes } : {}) });
   }
 
+  /** Tells, once a run, that the session's database could not be opened for it (a `session` record, `unkept`). */
+  #tellUnkept(unkept: SeatUnkept): void {
+    if (this.#toldUnkept) return;
+    this.#toldUnkept = true;
+    this.#trace.event(this.#lead, undefined, { kind: "session", session: this.scope.session, change: "unkept", ...(this.scope.turn !== undefined ? { turn: this.scope.turn } : {}), ...unkept });
+  }
+
   async #play(): Promise<RunOutcome> {
     const { env } = this.#c;
     const req = this.#req;
@@ -627,6 +642,8 @@ export class Turn {
     // Its definition's lane and tier on the lead's ref, before its first record.
     Object.assign(this.#lead, laneOf(definition));
     const seats = this.#c.seats;
+    /** Why the session's database could not be opened for this turn, told once the run has begun. */
+    let unkept: SeatUnkept | undefined;
     if (seats !== undefined) {
       this.#seat = await seats
         .hold({ user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session }, settings.durable)
@@ -634,6 +651,7 @@ export class Turn {
           // Another process has the session's database open: the turn is not played beside it, and says so in the refusal's own words.
           if (error instanceof SeatHeld) throw error;
           env.log.error("The session's database could not be opened; the turn's agents run in memory.", { turn: scope.turn, error: errorWords(error) });
+          unkept = unkeptOf(error);
           return undefined;
         });
     }
@@ -692,6 +710,8 @@ export class Turn {
       this.#unreadable = file.unreadable;
       this.#trace.event(this.#lead, undefined, { kind: "session", session: scope.session, change: "unreadable", turn: scope.turn, reason: "reason" in file.unreadable ? file.unreadable.reason : `lines ${file.unreadable.lines.join(", ")}` });
     }
+    // A session's database that could not be opened is told, not hidden: the turn runs with nothing of it kept there.
+    if (unkept !== undefined) this.#tellUnkept(unkept);
     if (refusal !== undefined) {
       this.#refusedResume = true;
       return this.#outcome({ status: "failed", error: { code: "resume", resume: refusal } });

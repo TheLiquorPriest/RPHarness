@@ -12,6 +12,7 @@ import { Seat } from "../../src/durable/seat";
 import { HarnessClosed } from "../../src/harness/closed";
 import { CHAT, request, type Stage, stage, USER, WatchedSink } from "../harness/support";
 import { runsUnderWay } from "./earlier";
+import { lockedToAnother } from "./locks";
 
 const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: []\n---\nFixture keeper: you look after the lamp.\n";
 const WARDEN = "---\nname: warden\ndescription: Fixture warden.\nmodel: default\nstanding: true\ntools: []\n---\nFixture warden: you keep the gate.\n";
@@ -29,15 +30,6 @@ function silent(n = 1): { answer: () => Promise<never>; all: Promise<void> } {
     },
     all: all.promise,
   };
-}
-
-/** The session databases under the stage that another process cannot open and lock at once. */
-export function lockedToAnother(dir: string): string[] {
-  const files = [...new Bun.Glob("**/rph.sqlite").scanSync({ cwd: dir, absolute: true })];
-  if (files.length === 0) return [];
-  const check = `import { Database } from "bun:sqlite"; const out = []; for (const file of process.argv.slice(1)) { try { const db = new Database(file); try { db.run("PRAGMA busy_timeout = 0"); db.run("BEGIN EXCLUSIVE"); db.run("ROLLBACK"); } finally { db.close(); } } catch { out.push(file); } } console.log(JSON.stringify(out));`;
-  const run = Bun.spawnSync([process.execPath, "-e", check, ...files], { env: process.env });
-  return (JSON.parse(run.stdout.toString().trim() || "[]") as string[]).map((file) => file.slice(dir.length + 1));
 }
 
 /** A stage with a talk at work in a model call nobody answers, so its close has a database to close. */

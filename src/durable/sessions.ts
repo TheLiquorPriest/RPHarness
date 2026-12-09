@@ -11,11 +11,15 @@
 // over by every read and listing, and the host may drop its key
 // from its store (`durable/roots/<chat or _>/<session>`, each id a key segment as `keySegment` writes it).
 // Reads and writes run under the seat's own context (`Seat.own`): a session's lines are written
-// whole, and no reader of them has a stop to bound its wait with.
+// whole, and no reader of them has a stop to bound its wait with. A session whose lines an earlier
+// build kept in its root's own database has them carried into the chat's at its open (`carry.ts`),
+// into a conversation of their own, which is read before the session's own.
 import type { Context } from "@earendil-works/chord/context";
+import { statSync } from "node:fs";
 import type { DurablePort, RunScope, StorePort } from "../contract";
 import type { CarriedFile, SessionDatabase, SessionPiece } from "../sessions/book";
-import { placeOf, type SeatOwner, type SeatSettings, type Seats } from "./seats";
+import { carriedLinesKey } from "./carry";
+import type { SeatOwner, SeatSettings, Seats } from "./seats";
 import type { Conversation } from "@earendil-works/pi-durable";
 import type { Seat } from "./seat";
 import { entriesOf } from "./view";
@@ -29,6 +33,16 @@ const ROOTS = "durable/roots";
 
 function rootKey(chat: string | undefined, session: string): string {
   return `${ROOTS}/${chatSegment(chat)}/${keySegment(session)}`;
+}
+
+/** The chat's root sessions, as the host's store names them: those whose lines it keeps, and their roots, each once. */
+export async function earlierRoots(store: StorePort, user: string, chat: string): Promise<string[]> {
+  const out = new Set<string>();
+  for (const key of await store.list({ user }, `${ROOTS}/${chatSegment(chat)}/`)) {
+    const root = await store.get({ user }, key);
+    if (typeof root === "string") out.add(root);
+  }
+  return [...out].sort();
 }
 
 /** The root session `root` of a session of `user`'s chat, as the seats name it. */
@@ -47,14 +61,14 @@ function carriedOf(data: { [key: string]: unknown }): CarriedFile | undefined {
 /** The sessions' lines in their chats' databases, over the harness's seats and the host's port; `settings`, as the latest run read them. */
 export function sessionDatabase(seats: Seats, port: DurablePort, store: StorePort, settings: () => SeatSettings): SessionDatabase {
   const known = new Set<string>();
-  /** Whether the database of the root's seat is there: none is made by asking. */
-  async function there(owner: SeatOwner): Promise<boolean> {
-    return Bun.file(await placeOf(port, owner)).exists();
+  /** Whether anything of the root's is kept: its chat's database, or an earlier build's of the root, which a hold carries. None is made by asking. */
+  function there(owner: SeatOwner): Promise<boolean> {
+    return seats.stored(owner);
   }
-  async function onSeat<T>(scope: RunScope, root: string, make: boolean, work: (conversation: Conversation | undefined, context: Context) => Promise<T>): Promise<T> {
+  async function onSeat<T>(scope: RunScope, root: string, make: boolean, work: (conversation: Conversation | undefined, carried: Conversation | undefined, context: Context) => Promise<T>): Promise<T> {
     const held = await seats.hold(ownerOf(scope.user, scope.chat, root), settings());
     try {
-      return await work(await conversationOf(held.seat, scope.session, make), held.seat.own);
+      return await work(await conversationOf(held.seat, `session:${scope.session}`, make), await conversationOf(held.seat, carriedLinesKey(scope.session), false), held.seat.own);
     } finally {
       held.release();
     }
@@ -68,10 +82,9 @@ export function sessionDatabase(seats: Seats, port: DurablePort, store: StorePor
     },
     async read(scope, root) {
       if (!(await there(ownerOf(scope.user, scope.chat, root)))) return [];
-      // A read finds the session's conversation and makes none: a database that never kept its lines gives no pieces.
-      return onSeat(scope, root, false, async (conversation, context) => {
-        if (conversation === undefined) return [];
-        const entries = await entriesOf(conversation, context);
+      // A read finds the session's conversations and makes none: a database that never kept its lines gives no pieces. What was carried of an earlier build's goes first.
+      return onSeat(scope, root, false, async (conversation, carried, context) => {
+        const entries = [...(carried !== undefined ? await entriesOf(carried, context) : []), ...(conversation !== undefined ? await entriesOf(conversation, context) : [])];
         return entries.flatMap((entry): SessionPiece[] => {
           const data = entry.data;
           if (entry.kind !== SESSION_LINES || typeof data !== "object" || data === null || Array.isArray(data) || typeof data.lines !== "string") return [];
@@ -86,7 +99,7 @@ export function sessionDatabase(seats: Seats, port: DurablePort, store: StorePor
         await store.set(scope, key, root);
         known.add(key);
       }
-      await onSeat(scope, root, true, async (conversation, context) => {
+      await onSeat(scope, root, true, async (conversation, _carried, context) => {
         await conversation?.submit({ type: "write", entry: { kind: SESSION_LINES, data: { lines, ...(carried !== undefined ? { carried: { ...carried } } : {}) } } }, context);
       });
     },
@@ -99,6 +112,12 @@ export function sessionDatabase(seats: Seats, port: DurablePort, store: StorePor
       }
       return out;
     },
+    async unkept(scope) {
+      if (scope.chat === undefined) return undefined;
+      const root = (await store.get(scope, rootKey(scope.chat, scope.session))) ?? scope.session;
+      if (typeof root !== "string" || statSync(await port.earlier({ user: scope.user, chat: scope.chat, session: root }), { throwIfNoEntry: false })?.isFile() !== true) return undefined;
+      return (await seats.carried(scope.user, scope.chat, settings())).get(root)?.uncarried;
+    },
     async live(scope) {
       const root = (await store.get(scope, rootKey(scope.chat, scope.session))) ?? scope.session;
       return typeof root === "string" && seats.live(ownerOf(scope.user, scope.chat, root));
@@ -106,12 +125,11 @@ export function sessionDatabase(seats: Seats, port: DurablePort, store: StorePor
   };
 }
 
-/** The conversation of a session's lines on its root's seat, made there where `make` and none was; none where a read finds none. */
-async function conversationOf(seat: Seat, session: string, make: boolean): Promise<Conversation | undefined> {
-  const key = `session:${session}`;
+/** The conversation of `key` on its root's seat (a session's lines, or those carried of it), made there where `make` and none was; none where a read finds none. */
+async function conversationOf(seat: Seat, key: string, make: boolean): Promise<Conversation | undefined> {
   const id = make ? await seat.conversation(key, seat.own) : await seat.find(key, seat.own);
   if (id === undefined) return undefined;
   const handle = await seat.harness.conversation(id, seat.own);
-  if (handle === undefined) throw new Error(`The seat holds no conversation for session ${session}.`);
+  if (handle === undefined) throw new Error(`The seat holds no conversation for ${key}.`);
   return handle;
 }

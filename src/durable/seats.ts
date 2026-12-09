@@ -21,8 +21,9 @@
 // of a root session is copied by its earlier place alone, never opened by a seat.
 import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import type { DurablePort, Log, StoreCopy } from "../contract";
+import type { DurablePort, EarlierStore, Log, StoreCopy } from "../contract";
 import { Seat, type SeatOptions } from "./seat";
+import { carriedRecords, carryEarlier, type CarriedRecord, type Uncarried } from "./carry";
 import { copyDatabase } from "./sqlite";
 
 /** What the seats are opened and kept by, as the latest holder read the settings (`durable.*`). */
@@ -65,6 +66,11 @@ export interface HeldSeat {
   seat: Seat;
   release(): void;
   /**
+   * The chat's earlier roots its database's last open could not carry, once: the first run that asks
+   * after that open tells them on its trace, and every later ask answers none until the next open.
+   */
+  untold?(): Uncarried[];
+  /**
    * RPH stops with work on the seat that the next start takes up (a job's run, `durable.resumeJobs`):
    * the seat is closed now, whatever else holds it, which stops what runs on it where it stands and
    * leaves its tasks live in its database as a close leaves them (a close is not a crash). Resolves
@@ -79,6 +85,8 @@ interface Open {
   timer: Timer | undefined;
   /** Whose it is: a chat's, or a root session's of no chat, as its log lines name it. */
   chat: boolean;
+  /** What its open could not carry of the chat's earlier databases (`carry.ts`), until a run told it. */
+  uncarried?: Uncarried[];
 }
 
 /** Every seat of the process, by its database's real path. */
@@ -119,6 +127,15 @@ export class Seats {
   /** The settings the latest holder read, which what holds a seat with no run of its own (a session's lines, a page) is given. */
   latest: SeatSettings;
 
+  /**
+   * The chat's earlier root sessions, as the host's store names them: what each open of a chat's
+   * database carries (`carry.ts`) where an earlier build kept a database of one. None: nothing is
+   * carried.
+   */
+  roots: ((user: string, chat: string) => Promise<string[]>) | undefined;
+  /** The host's clock, in milliseconds: what a carry stamps. */
+  now: () => number = () => Date.now();
+
   /** How a seat is opened: `Seat.open`, but for a test that must see what pi durable reports. */
   readonly #open: (options: SeatOptions) => Promise<Seat>;
 
@@ -128,6 +145,7 @@ export class Seats {
     this.#log = log;
     this.latest = settings;
     this.#open = open;
+    this.roots = undefined;
   }
 
   /** Whether the host keeps each chat's database (its `durable` port): what needs a kept store (a session's lines in its database, standing sessions, talks, a copy, a run gone on with whole) asks this, and each run its own seat's `kept`. */
@@ -181,6 +199,42 @@ export class Seats {
     return this.#counted(owner, await this.#inMemory(owner, settings));
   }
 
+  /**
+   * Whether anything of the root session's is kept where the host keeps databases: its chat's
+   * database, or an earlier build's of the root, which a hold carries. None is made by asking. A host
+   * that opens databases to read alone reads none an earlier build kept until a writer carried it.
+   */
+  async stored(owner: SeatOwner): Promise<boolean> {
+    const port = this.#port;
+    if (port === undefined) return false;
+    if (isFile(await placeOf(port, owner))) return true;
+    return owner.chat !== undefined && port.readOnly !== true && isFile(await port.earlier({ user: owner.user, chat: owner.chat, session: owner.session }));
+  }
+
+  /** The chat's earlier databases' records in its database (`rph.carried`), by root: none where it has none. Holds the chat's seat for the read, which carries what is not carried yet. */
+  async carried(user: string, chat: string, settings: SeatSettings): Promise<Map<string, CarriedRecord>> {
+    const roots = (await this.roots?.(user, chat)) ?? [];
+    const owner = { user, chat, session: roots[0] ?? "" };
+    if (this.#port === undefined || roots.length === 0 || !(await this.stored(owner))) return new Map();
+    const held = await this.hold(owner, settings);
+    try {
+      return await carriedRecords(held.seat, roots);
+    } finally {
+      held.release();
+    }
+  }
+
+  /** The chat's earlier databases and what became of each, as its database records them (`SessionsApi.earlier`). */
+  async earlier(user: string, chat: string, settings: SeatSettings): Promise<EarlierStore[]> {
+    const out: EarlierStore[] = [];
+    for (const [session, record] of await this.carried(user, chat, settings)) {
+      const state = record.carried !== undefined ? { carried: record.at } : record.uncarried !== undefined ? { uncarried: record.uncarried } : undefined;
+      if (state === undefined) continue;
+      out.push({ session, sessions: Object.keys(record.carried?.sessions ?? {}), keys: record.carried?.keys ?? [], path: record.path, bytes: record.bytes, state });
+    }
+    return out;
+  }
+
   /** `held`, counted for its root session's `live` until it is let go. */
   #counted(owner: SeatOwner, held: HeldSeat): HeldSeat {
     const key = sessionKey(owner);
@@ -195,6 +249,7 @@ export class Seats {
     };
     return {
       seat: held.seat,
+      ...(held.untold !== undefined ? { untold: held.untold } : {}),
       release: () => {
         uncount();
         held.release();
@@ -277,6 +332,7 @@ export class Seats {
     let open = OPEN.get(file);
     if (open === undefined) {
       const opening: Open = { seat: Promise.resolve(undefined as never), holds: 0, timer: undefined, chat: owner.chat !== undefined };
+      const roots = owner.chat !== undefined && !readOnly ? this.roots : undefined;
       opening.seat = this.#open({
         file,
         ...(owner.chat !== undefined ? { chat: owner.chat } : {}),
@@ -301,6 +357,16 @@ export class Seats {
           // Its storage failed: pi durable closed it. It is let go now, so the next hold opens the database again.
           if (report.kind === "storage_failed") this.#drop(file, opening);
         },
+      }).then(async (seat) => {
+        // Before anything runs on it, every earlier root of the chat not carried yet is carried; one that cannot be stays a record of why, and the chat plays on.
+        if (roots === undefined || owner.chat === undefined) return seat;
+        const chat = owner.chat;
+        try {
+          opening.uncarried = await carryEarlier(seat, { port, user: owner.user, chat, roots: await roots(owner.user, chat), folder: dirname(file), log: this.#log, now: this.now, progressMs: settings.progressMs, persistWithinMs: settings.persistWithinMs });
+        } catch (error) {
+          this.#log.warn("An earlier build's database of a session could not be carried into its chat's database; the chat plays on, and the carry is tried again the next time the chat's database is opened.", { user: owner.user, chat, cause: error instanceof Error ? error.message : String(error) });
+        }
+        return seat;
       });
       open = opening;
       OPEN.set(file, open);
@@ -322,6 +388,11 @@ export class Seats {
     let released = false;
     return {
       seat,
+      untold: () => {
+        const untold = held.uncarried ?? [];
+        held.uncarried = undefined;
+        return untold;
+      },
       release: () => {
         if (released) return;
         released = true;
@@ -429,6 +500,15 @@ export class Seats {
     for (const [key] of memory) this.#memory.delete(key);
     await Promise.allSettled([...[...this.#mine].map((file) => CLOSING.get(file)), ...memory.map(([, open]) => open.seat.then((seat) => seat.close()))]);
     this.#files.clear();
+  }
+}
+
+/** Whether a file is at `path`: a folder there is none. */
+function isFile(path: string): boolean {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
   }
 }
 

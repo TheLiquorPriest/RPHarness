@@ -5,17 +5,24 @@
 // line, a swipe of a turn that build wrote carries the line before it, the standing session's next
 // stretch begins from its own work with the owner's payload, the talk's next message holds its
 // thread, the job the close cut off is taken up, and the turn kept to be gone on with goes on whole.
-// No earlier file of the chat's sessions is changed by any of it, byte for byte. And, marked until the
-// carry is built (4.112's fifth commit), since the chat's seat reads only the chat's one database:
-// every session of it as above, the chat's every root session in the chat's one database from its
-// first hold, a second start carrying nothing again, and an earlier database that cannot be read said
-// with its cause and carried once it can be. Every text is invented.
+// The chat's every root session is in the chat's one database from its first hold, and a second start
+// carries nothing again; an earlier database that cannot be read is said with its cause and carried
+// once it can be; an earlier database an earlier build wrote to again after it was carried has the
+// lines it gained carried, once; a carry cut off in the middle of a root's commit leaves none of that
+// root, and the next open carries it whole; and no earlier file of the chat's sessions is changed by any of it,
+// byte for byte. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { cp, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { carriedLinesKey } from "../../src/durable/carry";
+import { Seat } from "../../src/durable/seat";
+import { Seats, type SeatSettings } from "../../src/durable/seats";
+import type { DurablePort, Log } from "../../src/contract";
+import { entriesOf } from "../../src/durable/view";
 import type { Answer } from "../../src/testing/rig";
 import { CHARACTER, CHAT, request, type Stage, stageAt, textOf, USER, WatchedSink } from "../harness/support";
 import { carried } from "../sessions/support";
@@ -70,7 +77,7 @@ async function documents(dir: string, kind: string): Promise<{ key: string; reco
   await cp(join(dir, CHAT_DATABASE), copy);
   const db = new Database(copy);
   try {
-    return db.query("SELECT key_value AS key, record FROM documents WHERE kind = ? ORDER BY key_value").all(JSON.stringify(kind)) as { key: string; record: string }[];
+    return db.query("SELECT key_value AS key, record FROM documents WHERE kind = ? ORDER BY key_value").all(kind) as { key: string; record: string }[];
   } finally {
     db.close();
     await rm(copy, { force: true });
@@ -79,7 +86,7 @@ async function documents(dir: string, kind: string): Promise<{ key: string; reco
 
 const at = (session: string, turn: string) => ({ user: USER, chat: CHAT, session, turn });
 
-test.failing("every session of the chat the build users have wrote is listed and read as it was, and the turn it kept is offered whole (fails from the chat's seat until the carry, 4.112)", async () => {
+test("every session of the chat the build users have wrote is listed and read as it was, and the turn it kept is offered whole", async () => {
   const { s } = await started([]);
   const { sessions } = await s.harness.sessions.list(USER, CHAT);
   expect(sessions.map((view) => view.id).sort()).toEqual(["id-53", "s0", "s1", "s2", "st-gm", "talk-1"]);
@@ -91,7 +98,7 @@ test.failing("every session of the chat the build users have wrote is listed and
   expect(await s.harness.resumable(at("s2", "t4"))).toMatchObject({ cause: "stopped", whole: true });
 });
 
-test.failing("a turn after the attempt shown again carries that attempt's line, and a swipe of a turn the build users have wrote carries only the line before it (fails from the chat's seat until the carry, 4.112)", async () => {
+test("a turn after the attempt shown again carries that attempt's line, and a swipe of a turn the build users have wrote carries only the line before it", async () => {
   const { s } = await started([{ pieces: [{ text: "<reply>Fixture: she climbs back down.</reply>" }] }, { pieces: [{ text: "<reply>Fixture: she stays on the gallery.</reply>" }] }]);
   expect((await s.turn(request("t5", { lead: "lead", scope: at("s1", "t5"), parent: "t2", carry: "continuing" }))).outcome.status).toBe("released");
   const after = carried(s.model.requests[0]!);
@@ -105,7 +112,7 @@ test.failing("a turn after the attempt shown again carries that attempt's line, 
   expect(swiped).not.toContain("Fixture ruling: the rope holds.");
 });
 
-test.failing("the standing session's next stretch begins from its own work and takes the owner's payload that waited (fails from the chat's seat until the carry, 4.112)", async () => {
+test("the standing session's next stretch begins from its own work and takes the owner's payload that waited", async () => {
   const { s } = await started([
     { pieces: [{ call: "say", args: { to: "@gm", text: "Fixture words: rule on the climb back down.", wait: true }, id: "say-5" }] },
     { pieces: [{ text: "Fixture ruling: the climb down holds." }] },
@@ -119,7 +126,7 @@ test.failing("the standing session's next stretch begins from its own work and t
   expect((await s.harness.sessions.standing(USER, CHAT))[0]).toMatchObject({ key: "gm", stretches: 4, waiting: { words: 0, payloads: 0 } });
 });
 
-test.failing("the job the close cut off is taken up from its own work, the talk's next message holds its thread, and the turn kept to be gone on with goes on whole (fails from the chat's seat until the carry, 4.112)", async () => {
+test("the job the close cut off is taken up from its own work, the talk's next message holds its thread, and the turn kept to be gone on with goes on whole", async () => {
   const { s } = await started([
     { pieces: [{ text: "Fixture: counted the rest, nine bells." }] },
     { pieces: [{ text: "Fixture: the logbook is in the lamp room." }] },
@@ -153,7 +160,7 @@ test("no earlier file of the chat's sessions is changed by the chat's first hold
   for (const root of ROOTS) expect((await readdir(join(dir, SESSIONS, root))).filter((name) => name.startsWith("rph.") && name !== "rph.sqlite")).toEqual([]);
 });
 
-test.failing("the chat's every earlier root session is carried into the chat's one database at its first hold, and a second start carries nothing again (fails until the carry, 4.112)", async () => {
+test("the chat's every earlier root session is carried into the chat's one database at its first hold, and a second start carries nothing again", async () => {
   const { s, dir } = await started([]);
   expect(await s.harness.sessions.get({ user: USER, chat: CHAT, session: "s1" })).toMatchObject({ turns: 2 });
   await s.harness.close();
@@ -165,7 +172,7 @@ test.failing("the chat's every earlier root session is carried into the chat's o
   expect(await documents(dir, "rph.carried")).toEqual(first);
 });
 
-test.failing("an earlier database that cannot be read is said with its cause where the player looks, its chat plays on, and it is carried once it can be read (fails until the carry, 4.112)", async () => {
+test("an earlier database that cannot be read is said with its cause where the player looks, its chat plays on, and it is carried once it can be read", async () => {
   const dir = await mkdtemp(join(tmpdir(), "rph-carry-"));
   await cp(FIXTURE, dir, { recursive: true });
   const standing = join(dir, SESSIONS, "st-gm", "rph.sqlite");
@@ -184,4 +191,92 @@ test.failing("an earlier database that cannot be read is said with its cause whe
   expect((await s.harness.sessions.standing(USER, CHAT))[0]?.unkept).toBeUndefined();
   await s.harness.close();
   expect((await documents(dir, "rph.carried")).map((doc) => doc.key)).toEqual(ROOTS);
+});
+
+/** How many pieces of `session`'s lines the chat's database holds as carried, read from a copy of it, so nothing of the stage's is touched. */
+async function carriedPieces(dir: string, session: string): Promise<number> {
+  const copy = join(dir, "read-copy.sqlite");
+  await cp(join(dir, CHAT_DATABASE), copy);
+  const seat = await Seat.open({ file: copy, restartLimit: 5, progressMs: 100, persistWithinMs: 1000, report: () => undefined });
+  try {
+    const id = await seat.find(carriedLinesKey(session), BACKGROUND_CONTEXT);
+    const handle = id !== undefined ? await seat.harness.conversation(id, BACKGROUND_CONTEXT) : undefined;
+    return handle !== undefined ? (await entriesOf(handle, BACKGROUND_CONTEXT)).filter((entry) => entry.kind === "rph.session").length : 0;
+  } finally {
+    await seat.close();
+    await rm(copy, { force: true });
+  }
+}
+
+test("an earlier database an earlier build wrote to again after it was carried has the lines it gained carried at the chat's next open, once", async () => {
+  const { s, dir } = await started([]);
+  expect(await s.harness.sessions.get({ user: USER, chat: CHAT, session: "s1" })).toMatchObject({ turns: 2 });
+  await s.harness.close();
+  const before = await carriedPieces(dir, "s1");
+  expect(before).toBeGreaterThan(0);
+  // As an earlier build would, a piece of the session's lines written into its own database after the carry.
+  const earlier = await Seat.open({ file: join(dir, SESSIONS, "s1", "rph.sqlite"), restartLimit: 5, progressMs: 100, persistWithinMs: 1000, report: () => undefined });
+  try {
+    const handle = (await earlier.harness.conversation((await earlier.find("session:s1", BACKGROUND_CONTEXT))!, BACKGROUND_CONTEXT))!;
+    await handle.submit({ type: "write", entry: { kind: "rph.session", data: { lines: "" } } }, BACKGROUND_CONTEXT);
+  } finally {
+    await earlier.close();
+  }
+  await s.restart(true);
+  expect(await s.harness.sessions.get({ user: USER, chat: CHAT, session: "s1" })).toMatchObject({ turns: 2 });
+  await s.harness.close();
+  expect(await carriedPieces(dir, "s1")).toBe(before + 1);
+  await s.restart(true);
+  expect(await s.harness.sessions.get({ user: USER, chat: CHAT, session: "s1" })).toMatchObject({ turns: 2 });
+  await s.harness.close();
+  expect(await carriedPieces(dir, "s1")).toBe(before + 1);
+});
+
+test("a carry cut off in the middle of a root's commit leaves none of that root in the chat's database, and the next open carries it whole, once", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "rph-carry-"));
+  open = undefined;
+  try {
+    await cp(FIXTURE, dir, { recursive: true });
+    const chat = join(dir, "files", "chats", CHARACTER, CHAT);
+    const port: DurablePort = { file: async (owner) => ("chat" in owner ? join(chat, "rph.sqlite") : join(dir, "jobs", owner.session, "rph.sqlite")), earlier: async (owner) => join(chat, "sessions", owner.session, "rph.sqlite") };
+    const quiet: Log = { debug: () => undefined, info: () => undefined, warn: () => undefined, error: () => undefined };
+    const settings: SeatSettings = { progressMs: 100, persistWithinMs: 1000, resumeJobs: false, synchronous: "normal" };
+    const owner = { user: USER, chat: CHAT, session: "s1" };
+    // The first commit of the first root (the job's) is cut off after it wrote all it holds, as a kill at its end would.
+    let cut = true;
+    const seats = new Seats(port, quiet, settings, async (options) => {
+      const seat = await Seat.open(options);
+      const commit = seat.harness.commit.bind(seat.harness);
+      seat.harness.commit = (async (change: Parameters<typeof commit>[0], context: Parameters<typeof commit>[1], more?: Parameters<typeof commit>[2]) => {
+        if (!cut) return commit(change, context, more);
+        cut = false;
+        return commit(async (tx) => {
+          await change(tx);
+          throw new Error("Fixture: the process was killed.");
+        }, context, more);
+      }) as typeof commit;
+      return seat;
+    });
+    seats.roots = async () => ROOTS;
+    let held = await seats.hold(owner, settings);
+    expect(held.untold?.().map((one) => one.session)).toEqual(["id-53"]);
+    expect(await held.seat.find("job:id-54", held.seat.own)).toBeUndefined();
+    expect(await held.seat.find(carriedLinesKey("id-53"), held.seat.own)).toBeUndefined();
+    held.release();
+    await seats.close();
+    const again = new Seats(port, quiet, settings);
+    again.roots = async () => ROOTS;
+    held = await again.hold(owner, settings);
+    try {
+      expect(held.untold?.()).toEqual([]);
+      expect(await held.seat.find("job:id-54", held.seat.own)).toBeDefined();
+      const records = await again.earlier(USER, CHAT, settings);
+      expect(records.map((record) => [record.session, "carried" in record.state])).toEqual(ROOTS.map((root) => [root, true]));
+    } finally {
+      held.release();
+      await again.close();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

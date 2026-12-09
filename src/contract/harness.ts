@@ -354,6 +354,12 @@ export interface SessionView {
   from?: { chat: string; session: string; turn: string };
   /** Something of it works now in this process (a run of it or of an agent beneath it, or a read of it): its folder must be left where it is until it is no longer live. */
   live?: true;
+  /**
+   * An earlier build kept its root session in a database of its own, which its chat's database could
+   * not carry yet (`seat_uncarried`, with the cause whole): its earlier turns are read once it is
+   * carried, which is tried again the next time the chat's database is opened. Its new turns are kept.
+   */
+  unkept?: SeatUnkept;
   /** Turns played in it. */
   turns: number;
   /** A compaction the host asked for (`compact`), waiting for the session's next turn. */
@@ -424,8 +430,28 @@ export interface SessionsApi {
   copyStore(owner: { user: string; chat: string } | { user: string; session: string } | { user: string; chat?: string; session: string; earlier: true }, to: string): Promise<StoreCopy>;
   /** The chat's standing sessions, from their records, none read whole. */
   standing(user: string, chat: string): Promise<StandingView[]>;
+  /**
+   * The chat's earlier databases and what became of each (task 4.112): each root session an earlier
+   * build kept in a database of its own, carried into the chat's database or not yet and why. A read;
+   * it opens the chat's database, which carries what is not carried yet. None where the host gives no
+   * place for databases.
+   */
+  earlier(user: string, chat: string): Promise<EarlierStore[]>;
   /** The stretches recorded under `turn`, session by session: who lived that turn. */
   stretches(user: string, chat: string, turn: string): Promise<StretchView[]>;
+}
+
+/** An earlier build's database of one of the chat's root sessions (`SessionsApi.earlier`). */
+export interface EarlierStore {
+  /** The root session whose database it was, the sessions whose lines it held, and the standing keys it held. */
+  session: string;
+  sessions: string[];
+  keys: string[];
+  /** Its path, and its size when it was last read. */
+  path: string;
+  bytes: number;
+  /** Carried into the chat's database (when, in milliseconds since 1970), or not yet: why, as the code and its data; tried again the next time the chat's database is opened. */
+  state: { carried: number } | { uncarried: SeatUnkept };
 }
 
 /** What `SessionsApi.copyStore` did: the copy's size in bytes, or that there is no such store. */

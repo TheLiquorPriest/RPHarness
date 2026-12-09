@@ -23,6 +23,7 @@ import type { DurablePort, Log } from "../contract";
 import type { Batches, KeptBatch, TeamLoops } from "../agents/team";
 import type { LoopMaker } from "../loop/types";
 import { keptLoop } from "./kept";
+import type { Uncarried } from "./carry";
 import type { Seat } from "./seat";
 import { type HeldSeat, placeOf, type SeatOwner, type Seats, type SeatSettings } from "./seats";
 
@@ -44,7 +45,7 @@ interface JobResult {
 }
 
 /** Each job's task and its first agent's conversation, by the job's id, so a reopen finds them. */
-const JOBS = defineDocFamily<{ task: number; conversation: number }, { task: number; conversation: number }>({
+export const JOBS = defineDocFamily<{ task: number; conversation: number }, { task: number; conversation: number }>({
   kind: "rph.job",
   version: 1,
   scope: "session",
@@ -106,15 +107,16 @@ class Anchor {
 
 /** The anchors of one seat's jobs, by their tasks, and the task their phase runs in. */
 class Anchors {
-  readonly task: Task<{ job: string }, JobState, JobResult, object>;
+  readonly task: Task<{ job: string; batches?: StoredBatch[] }, JobState, JobResult, object>;
   readonly #anchors = new Map<number, Anchor>();
   readonly #waiting = new Map<number, (anchor: Anchor) => void>();
 
   constructor() {
-    this.task = defineTask<{ job: string }, JobState, JobResult>({
+    this.task = defineTask<{ job: string; batches?: StoredBatch[] }, JobState, JobResult>({
       name: "rph.job",
       version: 1,
-      initial: () => ({ phase: "run", batches: [] }),
+      // A job carried from an earlier build's database begins with the batches its task there had kept (`carry.ts`); every other, with none.
+      initial: (input) => ({ phase: "run", batches: input.batches ?? [] }),
       phases: {
         // Holds while the job's run goes on in this process, keeping what it is told of its batches, and ends with it, keeping the last of them.
         run: async (task, runtime, phaseContext) => {
@@ -168,6 +170,11 @@ function aborted(signal: AbortSignal): Promise<never> {
 }
 
 const ANCHORS = new WeakMap<Seat, Anchors>();
+
+/** The `rph.job` task of the seat, installed where it was not: what a carry makes a job's task of (`carry.ts`). */
+export function jobTask(seat: Seat): Anchors["task"] {
+  return anchorsOf(seat).task;
+}
 
 /** The seat's anchors, its `rph.job` task installed with the first. */
 function anchorsOf(seat: Seat): Anchors {
@@ -241,6 +248,8 @@ export interface SeatedJob {
    * fresh conversation starts from. None where no earlier conversation is kept, or it could not be read.
    */
   earlier?: AgentMessage[];
+  /** What the open of its chat's database could not carry of the chat's earlier databases, once: the run tells it on its trace (`HeldSeat.untold`). */
+  untold(): Uncarried[];
   /** The run begins: its task's phase holds from now. */
   begin(): void;
   /** The run ended, or ends without having begun (refused, cancelled while it waited): its task ends with it, and then the seat is let go. Once; a later call does nothing. */
@@ -272,7 +281,7 @@ export interface FoundJob {
  */
 export async function liveJob(seats: Seats, port: DurablePort, owner: SeatOwner, settings: SeatSettings, job: string): Promise<FoundJob | undefined> {
   if (WORKING.get(port)?.has(keyOf(owner)) === true) return undefined;
-  if (!(await Bun.file(await placeOf(port, owner)).exists())) return undefined;
+  if (!(await seats.stored(owner))) return undefined;
   const held = await seats.hold(owner, settings);
   try {
     const context = held.seat.own;
@@ -359,6 +368,7 @@ export async function seatJob(seats: Seats, port: DurablePort | undefined, owner
     let done = false;
     return {
       kept: seat.kept,
+      untold: () => held.untold?.() ?? [],
       loop,
       loops: { ...seat.teamLoops(), kept: () => keptLoop(seat) },
       batches,

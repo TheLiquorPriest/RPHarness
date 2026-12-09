@@ -4,7 +4,7 @@
 // compaction asked for, and each session as it stands now. Every change is told as it happens, to
 // the host's trace and the chat's live view (§13.1: RPH reports everything it does). Code never
 // closes a session for its size, and nothing here is a step of a turn.
-import type { CompactionView, FilesPort, JsonObject, Log, Scope, SessionsApi, SessionView, StandingView, StoreCopy, StretchView, TraceEvent } from "../contract";
+import type { CompactionView, EarlierStore, FilesPort, JsonObject, Log, Scope, SessionsApi, SessionView, StandingView, StoreCopy, StretchView, TraceEvent } from "../contract";
 import { joined } from "../agents/attachments";
 import type { HookAnswer } from "../external/hooks";
 import type { TemplatePart } from "../files/api";
@@ -89,6 +89,8 @@ export interface SessionsDeps {
   closing?(scope: Scope, facts: JsonObject): Promise<HookAnswer>;
   /** A copy of a root session's database, through the harness's seats (build 2). None: the host gives no place for databases, and no session has one. */
   copyStore?(owner: Parameters<SessionsApi["copyStore"]>[0], to: string): Promise<StoreCopy>;
+  /** The chat's earlier databases and what became of each, through the harness's seats. None: the host gives no place for databases. */
+  earlier?(user: string, chat: string): Promise<EarlierStore[]>;
   /** The chat's standing sessions, from their records, and the stretches a turn holds. None: a chat has none. */
   standing?: { views(user: string, chat: string): Promise<StandingView[]>; stretches(user: string, chat: string, turn: string): Promise<StretchView[]> };
 }
@@ -119,8 +121,12 @@ function compactionsOf(log: SessionLog): CompactionView[] {
 export function sessionsApi(book: SessionBook, d: SessionsDeps): SessionsApi {
   const view = (file: SessionFile, scope: Scope): SessionView => viewOf(file, scope, d.now());
   const turnOf = (scope: Scope): { turn?: string } => (scope.turn !== undefined ? { turn: scope.turn } : {});
-  // A session whose database something works on now is live, so a prune leaves its file (build 2); read when asked, never kept in the index.
-  const lived = async (seen: SessionView): Promise<SessionView> => ((await book.live({ user: seen.user, chat: seen.chat, session: seen.id })) ? { ...seen, live: true } : seen);
+  // A session something works on now is live, so a prune leaves its file (build 2); one whose earlier build's database its chat's could not carry yet says why; read when asked, never kept in the index.
+  const lived = async (seen: SessionView): Promise<SessionView> => {
+    const scope = { user: seen.user, chat: seen.chat, session: seen.id };
+    const [live, unkept] = await Promise.all([book.live(scope), book.unkept(scope)]);
+    return { ...seen, ...(live ? { live: true as const } : {}), ...(unkept !== undefined ? { unkept } : {}) };
+  };
   const livedPage = async (listed: { sessions: SessionView[]; next?: string }): Promise<{ sessions: SessionView[]; next?: string }> => ({ ...listed, sessions: await Promise.all(listed.sessions.map(lived)) });
   // An agent's run is off the path with the turn it was played in (a swipe, a delete), as that turn's session says; its file is kept.
   const placed = async (seen: SessionView): Promise<SessionView> => {
@@ -282,6 +288,7 @@ export function sessionsApi(book: SessionBook, d: SessionsDeps): SessionsApi {
 
     copyStore: async (owner, to) => (d.copyStore !== undefined ? d.copyStore(owner, to) : { copied: false, reason: "none" }),
     standing: async (user, chat) => (await d.standing?.views(user, chat)) ?? [],
+    earlier: async (user, chat) => (await d.earlier?.(user, chat)) ?? [],
     stretches: async (user, chat, turn) => (await d.standing?.stretches(user, chat, turn)) ?? [],
   };
 }

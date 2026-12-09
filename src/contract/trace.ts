@@ -223,11 +223,15 @@ export interface WindowItem {
  * durable's) and the host opens databases to read alone, which never moves one on; it is read once a
  * writer has opened it. `seat_migration_refused`: pi durable refused to move it to its schema
  * (`cause`, pi durable's own refusal); nothing of it was changed, and its copy stands beside it.
- * `seat_unopened`: any other failure of its open (`cause`, the failure's own words). `path`: the
- * database, where it was found.
+ * `seat_unopened`: any other failure of its open (`cause`, the failure's own words).
+ * `seat_uncarried`: an earlier build's database of one of the chat's root sessions could not be
+ * carried into the chat's database (`cause`, the failure's own words, whole: its copy could not be
+ * made, another process holds it, pi durable refused to move the copy on, a record in it could not be
+ * read); the chat plays on, and the carry is tried again the next time the chat's database is
+ * opened. `path`: the database, where it was found.
  */
 export interface SeatUnkept {
-  code: "seat_copy_failed" | "seat_behind" | "seat_migration_refused" | "seat_unopened";
+  code: "seat_copy_failed" | "seat_behind" | "seat_migration_refused" | "seat_unopened" | "seat_uncarried";
   path?: string;
   to?: string;
   version?: number;
@@ -494,7 +498,10 @@ export type TraceEvent =
   /**
    * A session's database could not be opened for this run, which runs with nothing of it kept there,
    * or, for a standing session's stretch, could not begin (`SeatUnkept`: the code and its data). Told
-   * once for each such run, on its trace; for a stretch, on the trace of the run that woke it.
+   * once for each such run, on its trace; for a stretch, on the trace of the run that woke it. An
+   * earlier build's database of one of the chat's root sessions that the open of the chat's database
+   * could not carry (`seat_uncarried`; `session`, that root) is told once for each such open, by the
+   * first turn or job run after it.
    * `turn`: the turn the run is, where it is one; `key`: a standing session's key, where it is one.
    */
   | ({ kind: "session"; session: string; change: "unkept"; turn?: string; key?: string } & SeatUnkept)

@@ -106,8 +106,9 @@ test("a look at a session never played makes nothing: get, list and live ask the
     const none = { user: USER, chat: CHAT, session: "none" };
     expect(await harness.sessions.get(none)).toBeUndefined();
     expect((await harness.sessions.list(USER, CHAT)).sessions.map((one) => one.id)).not.toContain("none");
-    // A session whose root the store does not hold is looked for in its chat's database, which is only asked where it would be.
-    expect(asked.every((owner) => JSON.stringify(owner) === JSON.stringify({ user: USER, chat: CHAT }))).toBe(true);
+    // A session whose root the store does not hold is looked for in its chat's database, or in the database an earlier build kept of it, each only asked where it would be.
+    expect(asked.every((owner) => [JSON.stringify({ user: USER, chat: CHAT }), JSON.stringify(none)].includes(JSON.stringify(owner)))).toBe(true);
+    expect(await Bun.file(await port.earlier(none)).exists()).toBe(false);
     expect(await Bun.file(join(s.dir, "files", "chats", CHARACTER, CHAT, "rph.sqlite")).exists()).toBe(false);
     expect(await stat(join(s.dir, "files", "chats", CHARACTER, CHAT, "sessions", "none")).then(() => true, () => false)).toBe(false);
   } finally {

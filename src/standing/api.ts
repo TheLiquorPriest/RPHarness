@@ -7,7 +7,7 @@
 // here.
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { AgentRef, LimitHit, PromptMessage, RunScope, Sampling, Scope, SentItem, SessionAtWork, StandingView, StretchStatus, StretchView, Usage } from "../contract/index";
+import type { AgentRef, LimitHit, PromptMessage, RunScope, Sampling, Scope, SeatUnkept, SentItem, SessionAtWork, StandingView, StretchStatus, StretchView, Usage } from "../contract/index";
 import type { TeamLoops } from "../agents/team";
 import type { RoleMark } from "../harness/prompt";
 import type { Placed } from "../harness/window";
@@ -118,6 +118,8 @@ export interface SessionRecord {
   readonly key: SessionKey;
   /** Its root session's id. */
   readonly session: string;
+  /** Where an earlier build kept its record in a database of its own that its chat's could not carry yet: why (`seat_uncarried`); none where it was carried, or there was none. */
+  uncarried?(): Promise<SeatUnkept | undefined>;
   /** Stores words for it, settled before it answers. */
   give(item: Omit<InboxItem, "id" | "at">): Promise<InboxItem>;
   /** The items no stretch took whose turn stands on the line, oldest first. */

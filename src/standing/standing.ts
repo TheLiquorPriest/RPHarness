@@ -1363,7 +1363,9 @@ export class Standing implements StandingApi {
       try {
         read = await this.#read(state, key, async (record) => {
           const line = this.#lineOf(state, at !== "" ? at : record.session, undefined);
-          const [stretches, waiting] = await Promise.all([record.stretches(), record.waiting(line)]);
+          const [stretches, waiting, uncarried] = await Promise.all([record.stretches(), record.waiting(line), record.uncarried?.()]);
+          // Its earlier build's record, not carried yet: listed with why, from what its chat's database holds of it.
+          if (uncarried !== undefined) unkept = uncarried;
           return { session: record.session, stretches, waiting, line };
         });
       } catch (error) {

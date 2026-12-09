@@ -45,7 +45,8 @@ import { existsSync } from "node:fs";
 import { mkdir, rename, rm } from "node:fs/promises";
 import { dirname } from "node:path";
 import { defineDocFamily, type Conversation, type ConversationId, type EntryRecord, type JsonObject } from "@earendil-works/pi-durable";
-import type { Clock, DurablePort, JsonValue, Log, Scope } from "../contract";
+import type { Clock, DurablePort, JsonValue, Log, Scope, SeatUnkept } from "../contract";
+import { carriedRecords } from "./carry";
 import type { KeptWindow } from "../loop/window";
 import type { BegunStretch, HandedItems, InboxItem, LineOf, SessionKey, SessionRecord, SessionRecords, StretchEnd, StretchRecord, StretchStatus } from "../standing/api";
 import { itemsOf, type Seat } from "./seat";
@@ -54,9 +55,9 @@ import type { Message } from "@earendil-works/pi-ai";
 import { entriesOf, INPUT, type Item, natural, QUEUED, VIEW } from "./view";
 
 /** A session's index, by its key: its stretches as they began, its inbox as given, and the items of it no stretch took. */
-type IndexDoc = { stretches: string[]; inbox: string[]; open: string[] };
+export type IndexDoc = { stretches: string[]; inbox: string[]; open: string[] };
 
-const INDEX = defineDocFamily<IndexDoc, null>({
+export const INDEX = defineDocFamily<IndexDoc, null>({
   kind: "rph.standing",
   version: 1,
   scope: "session",
@@ -66,7 +67,7 @@ const INDEX = defineDocFamily<IndexDoc, null>({
 });
 
 /** A stretch's record, by its id (`StoredStretch`). */
-const STRETCH = defineDocFamily<JsonObject, JsonObject>({
+export const STRETCH = defineDocFamily<JsonObject, JsonObject>({
   kind: "rph.stretch",
   version: 1,
   scope: "session",
@@ -76,7 +77,7 @@ const STRETCH = defineDocFamily<JsonObject, JsonObject>({
 });
 
 /** An inbox item, by its id (`StoredItem`). */
-const ITEM = defineDocFamily<JsonObject, JsonObject>({
+export const ITEM = defineDocFamily<JsonObject, JsonObject>({
   kind: "rph.inbox",
   version: 1,
   scope: "session",
@@ -90,7 +91,7 @@ const ITEM = defineDocFamily<JsonObject, JsonObject>({
  * thing's text named by the hash it is kept under (`textHash`, a `TEXT` document). One a build before
  * this one wrote holds its texts inline (`text`), and is read as it is.
  */
-const WINDOW = defineDocFamily<JsonObject, null>({
+export const WINDOW = defineDocFamily<JsonObject, null>({
   kind: "rph.stretch-window",
   version: 1,
   scope: "session",
@@ -104,7 +105,7 @@ const WINDOW = defineDocFamily<JsonObject, null>({
  * Written once, in the commit that writes the first window naming it, before that window; never
  * removed while the seat stands, so every window that names it finds it.
  */
-const TEXT = defineDocFamily<JsonObject, null>({
+export const TEXT = defineDocFamily<JsonObject, null>({
   kind: "rph.window-text",
   version: 1,
   scope: "session",
@@ -231,8 +232,8 @@ export class StandingRecords implements SessionRecords {
 
   async exists(scope: Scope, key: SessionKey): Promise<boolean> {
     const owner = this.#owner(scope.user, scope.chat, key);
-    // A look makes nothing: no chat's database, no record.
-    if (!existsSync(await placeOf(this.#port, owner))) return false;
+    // A look makes nothing: nothing kept of the chat's (its database, or an earlier build's of the session, which a hold carries), no record.
+    if (!(await this.#seats.stored(owner))) return false;
     const held = await this.#seats.hold(owner, this.#settings());
     try {
       return (await held.seat.harness.snapshot(INDEX, key, held.seat.own)) !== undefined;
@@ -508,6 +509,10 @@ class StandingRecord implements SessionRecord {
 
   async stretches(): Promise<StretchRecord[]> {
     return this.#use(async (seat) => (await this.#stretches(seat)).map(stretchRecord));
+  }
+
+  async uncarried(): Promise<SeatUnkept | undefined> {
+    return this.#use(async (seat) => (await carriedRecords(seat, [this.session])).get(this.session)?.uncarried);
   }
 
   async settle(): Promise<StretchRecord[]> {

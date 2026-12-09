@@ -17,7 +17,7 @@
 // write still find the session whole. What is held is bounded by the user's `sessions.unwrittenMiB`:
 // past it, a run whose own file cannot be written ends failed (`over`), and what it held stays held.
 import { createHash } from "node:crypto";
-import type { FileRead, FilesPort, JsonValue, Log, RunScope, Scope } from "../contract";
+import type { FileRead, FilesPort, JsonValue, Log, RunScope, Scope, SeatUnkept } from "../contract";
 import { lineOf, parseSession, type SessionEntry, type SessionHeader, SessionLog } from "./file";
 
 /** A session's own scope within a run's: the user, the chat where there is one (none for a job of no chat, C-23), and the session. */
@@ -70,6 +70,8 @@ export interface SessionDatabase {
   sessions(user: string, chat: string | undefined): Promise<string[]>;
   /** Whether something works on the database the session's lines are kept in now, so its file must be left where it is. */
   live(scope: RunScope): Promise<boolean>;
+  /** Where an earlier build kept the session's root in a database of its own that its chat's could not carry yet: why (`seat_uncarried`); none where it was carried, or there was none. */
+  unkept?(scope: RunScope): Promise<SeatUnkept | undefined>;
 }
 
 /** Where one session's lines go: its file, or its root session's database. */
@@ -417,6 +419,11 @@ export class SessionBook {
   /** Whether something works on the database the session's lines are kept in now; never without a database. */
   live(scope: RunScope): Promise<boolean> {
     return this.#d.database?.live(scope) ?? Promise.resolve(false);
+  }
+
+  /** Why an earlier build's database of the session's root is not carried yet; none where it is, or without a database. */
+  unkept(scope: RunScope): Promise<SeatUnkept | undefined> {
+    return this.#d.database?.unkept?.(scope) ?? Promise.resolve(undefined);
   }
 
   /** The scope's chat's other sessions whose lines a database keeps, each with its lines as its file would hold them: what a search of earlier sessions reads there. */

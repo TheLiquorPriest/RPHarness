@@ -3,11 +3,13 @@
 // every time it is asked; a root session of no chat has its own, apart from it; an earlier build's
 // database of each root session of a chat has the place it had then, one for each root session and
 // apart from the chat's own; a seat opened at the chat's place keeps what it was given across a
-// close; two root sessions of the chat held at once share the chat's one seat; and the chat's store
-// and a root session's of no chat, held by a seat, are each copied, for a backup, to a path the host
-// names, the copy holding what was given. Resumable: what going on with a turn reads from there (its
-// lead's work, its ended batches) is found again after a close. A host that gives no such place runs
-// every agent in memory, and these cases ask nothing of it.
+// close; two root sessions of the chat held at once share the chat's one seat; the chat's store and
+// a root session's of no chat, held by a seat, are each copied, for a backup, to a path the host
+// names, the copy holding what was given; and an earlier build's database of a root session of the
+// chat is carried into the chat's database at its open, read through a copy, and not again.
+// Resumable: what going on with a turn reads from there (its lead's work, its ended batches) is found
+// again after a close. A host that gives no such place runs every agent in memory, and these cases
+// ask nothing of it.
 
 import { mkdtemp, rm } from "node:fs/promises";
 import { existsSync } from "node:fs";
@@ -20,8 +22,10 @@ import { Seats } from "../../durable/seats";
 import type { KitContext } from "./context";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { KeptBatch } from "../../agents/team";
+import { carriedLinesKey } from "../../durable/carry";
+import { SESSION_LINES } from "../../durable/sessions";
 import { turnBatches } from "../../durable/turns";
-import { INPUT } from "../../durable/view";
+import { entriesOf, INPUT } from "../../durable/view";
 import { emptyUsage } from "../../loop";
 
 function seatAt(file: string): Promise<Seat> {
@@ -146,6 +150,47 @@ export function durableCases(ctx: KitContext<"durable">): void {
     } finally {
       await seats.close();
     }
+  });
+
+  test("where the host gives that place, an earlier build's database of a root session of the chat is carried into the chat's database at its open, read through a copy, and not again at the next; the earlier file stays as it was", async () => {
+    const port = ctx.env.durable;
+    if (port === undefined) return;
+    const root = "kit-earlier";
+    const earlierFile = await port.earlier({ user: ctx.scope.user, chat: ctx.scope.chat, session: root });
+    const earlier = await seatAt(earlierFile);
+    try {
+      const made = await earlier.conversation(`session:${root}`, BACKGROUND_CONTEXT);
+      await (await earlier.harness.conversation(made, BACKGROUND_CONTEXT))!.submit({ type: "write", entry: { kind: SESSION_LINES, data: { lines: "Kit: the beacon was lit at dusk.\n" } } }, BACKGROUND_CONTEXT);
+    } finally {
+      await earlier.close();
+    }
+    const before = await Bun.file(earlierFile).bytes();
+    const settings = { progressMs: 100, persistWithinMs: 1000, resumeJobs: true, synchronous: "normal" as const };
+    const quiet = (): void => undefined;
+    const owner = { user: ctx.scope.user, chat: ctx.scope.chat, session: root };
+    const read = async (): Promise<{ lines: unknown[]; at: number | undefined }> => {
+      const seats = new Seats(port, { debug: quiet, info: quiet, warn: quiet, error: quiet }, settings);
+      seats.roots = async () => [root];
+      try {
+        const held = await seats.hold(owner, settings);
+        try {
+          const id = await held.seat.find(carriedLinesKey(root), held.seat.own);
+          const handle = id !== undefined ? await held.seat.harness.conversation(id, held.seat.own) : undefined;
+          const lines = handle !== undefined ? (await entriesOf(handle, held.seat.own)).map((entry) => entry.data) : [];
+          const state = (await seats.earlier(ctx.scope.user, ctx.scope.chat, settings)).find((one) => one.session === root)?.state;
+          return { lines, at: state !== undefined && "carried" in state ? state.carried : undefined };
+        } finally {
+          held.release();
+        }
+      } finally {
+        await seats.close();
+      }
+    };
+    const first = await read();
+    expect(first.lines).toEqual([{ lines: "Kit: the beacon was lit at dusk.\n" }]);
+    expect(first.at).toBeDefined();
+    expect(await read()).toEqual(first);
+    expect(Buffer.compare(Buffer.from(await Bun.file(earlierFile).bytes()), Buffer.from(before))).toBe(0);
   });
 
   test("resumable: where the host gives that place, a lead's work kept in the chat's database is found whole after the seat is closed and opened again, thinking and all, with no answer that failed in it", async () => {

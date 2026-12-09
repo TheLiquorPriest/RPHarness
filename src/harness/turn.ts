@@ -866,6 +866,8 @@ export class Turn {
     }
     // A session's database that could not be opened is told, not hidden: the turn runs with nothing of it kept there.
     if (unkept !== undefined) this.#tellUnkept(unkept);
+    // An earlier build's database of a session of the chat that the open of the chat's database could not carry is told by the first run after that open, on its trace.
+    for (const one of this.#seat?.untold?.() ?? []) this.#trace.event(this.#lead, undefined, { kind: "session", session: one.session, change: "unkept", ...(scope.turn !== undefined ? { turn: scope.turn } : {}), ...one.unkept });
     if (refusal !== undefined) {
       this.#refusedResume = true;
       return this.#outcome({ status: "failed", error: { code: "resume", resume: refusal } });

@@ -18,7 +18,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { awaitWithContext, BACKGROUND_CONTEXT, type Context, withCancel } from "@earendil-works/chord/context";
 import type { AgentMessage, AgentOptions, AgentTool } from "@earendil-works/pi-agent-core";
 import type { Api, AssistantMessage, AssistantMessageEventStream, Message, Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
-import { MemoryStorage, type Cursor, type Storage, type TaskId } from "@earendil-works/pi-durable";
+import { MemoryStorage, type Cursor, type Storage, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { createModels, createProvider } from "@earendil-works/pi-ai/models";
 import { configure, createRegistry, defineDocFamily, defineExtension, defineTask, defineTool, GenerationTask, Harness, hook, hookTask, LiveDoc, ProviderDoc, ToolTask, type AfterToolsDecision, type AgentChange, type AnyTask, type Conversation, type ConversationId, type EntryRecord, type JsonObject, type Registry, type Report, type ToolExecutionApi, type ToolExecutionResult, type ToolRegistration } from "@earendil-works/pi-durable";
@@ -94,7 +94,7 @@ const SEAT_MODEL: Model<Api> = {
 };
 
 /** Each RPH key's conversation (a session's, an agent's), so a key finds its conversation again after a reopen. */
-const KEYS = defineDocFamily<{ id: number }, number>({
+export const KEYS = defineDocFamily<{ id: number }, number>({
   kind: "rph.key",
   version: 1,
   scope: "session",
@@ -318,6 +318,14 @@ export class Seat {
     await this.harness.commit(async (tx) => {
       await tx.doc(KEYS, key, made.id);
     }, this.own);
+    return made.id;
+  }
+
+  /** The conversation of an RPH key made in `tx`, ownerless: a carry's, which writes all it makes in one commit (`carry.ts`). The key must have none yet. */
+  async keyIn(tx: Tx, key: string): Promise<ConversationId> {
+    const made = await tx.createConversation({ ownership: { kind: "ownerless" } });
+    const doc = await tx.doc(KEYS, key, made.id);
+    doc.id = made.id;
     return made.id;
   }
 

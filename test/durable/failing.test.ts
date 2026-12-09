@@ -33,7 +33,7 @@ test("a seat whose storage pi durable reports failed is let go and closed: the n
     first.release();
     // What pi durable says once when the Session's storage fails.
     reports[0]!({ kind: "storage_failed", error: new Error("Fixture: the disk went away.") } as unknown as Parameters<SeatOptions["report"]>[0]);
-    expect(warned).toEqual(["pi durable reported a failure in a session's database."]);
+    expect(warned).toEqual(["pi durable reported a failure in a chat's database."]);
     const second = await seats.hold(owner, settings);
     expect(second.seat).not.toBe(first.seat);
     expect(reports).toHaveLength(2);

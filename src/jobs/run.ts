@@ -882,6 +882,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
       trace.event(ref, ask.parent, { kind: "run_started", run: ask.talk !== undefined ? "talk" : "job", lead: ref.definition });
       // A session's database that could not be opened is told, not hidden: the job runs with nothing of it kept there.
       if (unkept !== undefined) trace.event(ref, ask.parent, { kind: "session", session: scope.session, change: "unkept", ...(scope.turn !== undefined ? { turn: scope.turn } : {}), ...unkept });
+      // An earlier build's database of a session of the chat that the open of the chat's database could not carry is told by the first run after that open, on its trace.
+      for (const one of seated?.untold() ?? []) trace.event(ref, ask.parent, { kind: "session", session: one.session, change: "unkept", ...(scope.turn !== undefined ? { turn: scope.turn } : {}), ...one.unkept });
       // The run's time is the time it runs: while the owner holds it (his pause, all jobs held, or the point it asks him at), and while it waits in the chat's line for a place, the clock waits.
       let left = time;
       let armedAt = startedAt;

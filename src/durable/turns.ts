@@ -18,7 +18,7 @@ import { batchesOf, JobBatches, type StoredBatch } from "./jobs";
 import type { Seat } from "./seat";
 
 /** Each turn's batches, by its turn's id: `{ batches: StoredBatch[] }`, as JSON. */
-const TURNS = defineDocFamily<JsonObject, null>({
+export const TURNS = defineDocFamily<JsonObject, null>({
   kind: "rph.turn",
   version: 1,
   scope: "session",
@@ -96,7 +96,7 @@ export async function folderBatches(files: Pick<FilesPort, "read" | "write">, sc
 }
 
 /** Each turn's pictures to go with its reply (4.106), by its turn's id: `{ pictures: { path, agent }[] }`, as JSON. */
-const PICTURES = defineDocFamily<JsonObject, null>({
+export const PICTURES = defineDocFamily<JsonObject, null>({
   kind: "rph.turn-pictures",
   version: 1,
   scope: "session",

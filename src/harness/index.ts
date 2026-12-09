@@ -26,7 +26,7 @@ import { closingOf, type SessionChange, sessionsApi, viewOf } from "../sessions/
 import { SessionListing } from "../sessions/listing";
 import { SessionBook } from "../sessions/book";
 import { Seats } from "../durable/seats";
-import { sessionDatabase } from "../durable/sessions";
+import { earlierRoots, sessionDatabase } from "../durable/sessions";
 import { LiveHub } from "./live";
 import { connectionOf, definitionRun, runMeans, template } from "./means";
 import { leadOpening, openingOf, ownFolderOf } from "./opening";
@@ -106,8 +106,10 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   const usage = new UsageBook({ store: env.store, clock: env.clock, log: env.log, files: env.files });
   // Each chat's index of its sessions, brought up to date whenever a session's file changes, so the Sessions page lists without reading them.
   const listing = new SessionListing(env.store, env.log);
-  // Every agent runs on pi durable, on a seat for each root session at work (build 2): over that root session's database where the host gives each one a place (its `durable` port), the sessions' lines kept there; in memory where it gives none, which keeps nothing.
+  // Every agent runs on pi durable, on a seat for each chat at work (task 4.112): over the chat's database where the host gives each a place (its `durable` port), the sessions' lines kept there, and each earlier build's database of the chat's root sessions carried into it at its open; in memory where it gives none, which keeps nothing.
   const seats = new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable);
+  seats.roots = (user, chat) => earlierRoots(env.store, user, chat);
+  seats.now = () => env.clock.now();
   // A session of a chat is listed for its chat; a job's of no chat (C-23) is on no chat's list.
   const book = new SessionBook({
     files: env.files,
@@ -380,7 +382,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       },
       listing,
       closed: sessionClosed,
-      ...(env.durable !== undefined ? { copyStore: (owner, to) => seats.copy(owner, to) } : {}),
+      ...(env.durable !== undefined ? { copyStore: (owner, to) => seats.copy(owner, to), earlier: (user, chat) => seats.earlier(user, chat, seats.latest) } : {}),
       standing,
       log: env.log,
       told,

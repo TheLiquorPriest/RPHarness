@@ -165,7 +165,8 @@ export async function prepareTagCheck(core: JobCore, ask: Pick<JobAsk, "id" | "s
       core.usage.begin(ask.id);
       trace.watch((record) => {
         core.usage.record(record);
-        if (record.event.kind === "call_ended") hearing.spent({ ...budget.used });
+        // Its one budget is both what it reports and what its limits count: it wakes nothing and starts no job.
+        if (record.event.kind === "call_ended") hearing.spent({ ...budget.used }, { ...budget.used });
       });
       trace.event(ref, undefined, { kind: "run_started", run: "job", lead: TAG_CHECK });
       let tried = 0;

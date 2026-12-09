@@ -381,6 +381,8 @@ interface Stint {
   before: number;
   /** The call under way ended before its request went out (the model layer's `call_unmade`): it was no call. */
   unmade: boolean;
+  /** The budgets the call under way was counted into as it began: where it is given back if it was no call. */
+  countedIn: readonly Budget[];
   /** Its hooks at the work's end were asked this stretch. */
   hooked: boolean;
   /**
@@ -603,6 +605,7 @@ export class AgentRunner {
       before: 0,
       shownAt: 0,
       unmade: false,
+      countedIn: [],
       hooked: false,
     };
     this.#stint = stint;
@@ -1100,7 +1103,7 @@ export class AgentRunner {
     this.#calls += 1;
     const counted: Usage = { ...emptyUsage(), calls: 1 };
     addUsage(stint.usage, counted);
-    this.#budget.count(counted);
+    stint.countedIn = this.#budget.count(counted);
     const sampling = this.#settings.sampling ?? this.#o.terms.sampling;
     const settings: CallSettings = { ...this.#settings, ...(sampling !== undefined ? { sampling } : {}), ...(room !== undefined ? { maxTokens: room } : {}) };
     stint.callText = "";
@@ -1267,10 +1270,11 @@ export class AgentRunner {
           this.#clock.clearTimeout(stint.callTimer);
           stint.callTimer = undefined;
         }
-        // A call whose request never went out (stopped while it waited for its connection, refused before it was sent) was no call: the one counted as it began is given back.
+        // A call whose request never went out (stopped while it waited for its connection, refused before it was sent) was no call: the one counted as it began is given back where it was counted then. What it spent counts where its budget counts now: a piece's call begun while its turn's run was open and ended after counts in the turn, its tokens in the piece alone.
         const used = { ...this.#spent(stint, message), ...(stint.unmade ? { calls: -1 } : {}) };
         addUsage(stint.usage, used);
-        this.#budget.count(used);
+        this.#budget.count({ ...used, calls: 0 });
+        if (stint.unmade) Budget.countIn(stint.countedIn, { ...emptyUsage(), calls: -1 });
         // An answer that calls tools is a tool round, the agent's and every budget's above it.
         if (stint.halt === undefined && stint.cut === undefined && message.stopReason !== "error" && message.stopReason !== "aborted" && message.content.some((part) => part.type === "toolCall")) this.#budget.round();
         // Pi's judge of the answer, with its model's window: a request too long, whether refused, cut to fit (a length stop with nothing written), or read past the window and answered.

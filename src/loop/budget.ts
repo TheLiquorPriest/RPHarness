@@ -181,9 +181,16 @@ export class Budget {
     return { room: bounds.length > 0 ? Math.min(...bounds) : undefined };
   }
 
-  /** Counts a call's usage here, where this budget keeps its own count, and in every budget it counts into. */
-  count(usage: Usage): void {
-    for (const budget of this.#line()) if (budget.#spent === undefined) addUsage(budget.used, usage);
+  /** Counts a call's usage here, where this budget keeps its own count, and in every budget it counts into: gives those budgets, as the line stood. */
+  count(usage: Usage): readonly Budget[] {
+    const line = this.#line();
+    Budget.countIn(line, usage);
+    return line;
+  }
+
+  /** Counts `usage` into the budgets an earlier count went into (`count`'s answer), whatever they count into now: what is given back of a count goes where that count went. */
+  static countIn(line: readonly Budget[], usage: Usage): void {
+    for (const budget of line) if (budget.#spent === undefined) addUsage(budget.used, usage);
   }
 
   /** Counts an answer that called tools, here and in every budget it counts into. */

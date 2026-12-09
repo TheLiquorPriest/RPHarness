@@ -104,14 +104,15 @@ export interface JobAsk {
   /**
    * A job that goes on (§13.5): carried on with more after it stopped at one of its limits, or
    * resumed after a restart cut it off. Its agent starts from its own work as its session kept it,
-   * then `line` (`.prompts/jobs.md`'s words); its limits count on from what it had spent (`used`),
-   * with what the owner gave it beyond them (`more`) added to each. `resume`: the owner went on with
-   * it after it failed, was cancelled or was cut off by a restart, as `options` say: its agent starts
-   * from its earlier work as its own conversation holds it where it ran on a seat (else as its
-   * session kept it, without its thinking), cut back to a point where they name one, then the line
-   * `resumed_after`; its first agent runs on the connection, model and effort they name.
+   * then `line` (`.prompts/jobs.md`'s words); its limits count on from what they had counted
+   * (`counted`), its report from what its own agents had spent (`used`), with what the owner gave it
+   * beyond its limits (`more`) added to each. `resume`: the owner went on with it after it failed,
+   * was cancelled or was cut off by a restart, as `options` say: its agent starts from its earlier
+   * work as its own conversation holds it where it ran on a seat (else as its session kept it,
+   * without its thinking), cut back to a point where they name one, then the line `resumed_after`;
+   * its first agent runs on the connection, model and effort they name.
    */
-  goOn?: { used: Usage; more?: JobLimits; line?: string; resume?: JobResume };
+  goOn?: { used: Usage; counted: Usage; more?: JobLimits; line?: string; resume?: JobResume };
   /**
    * A run of a talk, not of a job (§13.4, build 2): its thread `scope.session`, with the agent
    * `call.agent` names. Its agent has no brief; it works on `loop`, its thread's conversation, which
@@ -144,10 +145,12 @@ export interface JobAsk {
   owner?: { signal: AbortSignal; cause?: () => CauseHandle | undefined; bond?: () => PieceBond | undefined; turn?: () => OpenTurn | undefined; numbers?: Map<string, number> };
 }
 
-/** How a job's run ended: its agent's outcome, what every agent of it spent, and a limit of the run's own it reached. */
+/** How a job's run ended: its agent's outcome, what its own agents spent, what its limits had counted (those, with what the pieces its words woke and the jobs its agents started spent), and a limit of the run's own it reached. */
 export interface JobEnd {
   outcome: AgentOutcome;
   usage: Usage;
+  /** None: its limits counted its own agents alone. */
+  counted?: Usage;
   limit?: LimitHit;
   /** What goes after its agent's text in the job's report: what his job-end hooks added (§5.4 "Hooks"), then, for a run that could not keep its session, why it failed. */
   added?: string[];
@@ -191,10 +194,10 @@ export interface PreparedJob {
   key?: SessionKey;
 }
 
-/** What a job's run tells its job as it goes, so the job's record is true if the process is cut off: its first agent's latest text, what the run has spent, and each write. */
+/** What a job's run tells its job as it goes, so the job's record is true if the process is cut off: its first agent's latest text, what the run has spent (its own agents', and what its limits counted), and each write. */
 export interface JobHearing {
   text(text: string): void;
-  spent(usage: Usage): void;
+  spent(usage: Usage, counted: Usage): void;
   wrote(write: JobWrite): void;
 }
 
@@ -313,21 +316,21 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
   const given = ask.limits ?? {};
   const owner = ask.by === undefined;
   const limit = (setting: number | undefined, asked: number | undefined): number | undefined => (asked === undefined ? setting : owner || setting === undefined ? asked : Math.min(setting, asked));
-  // What the owner gave it beyond these by carrying it on adds to each (to what it had spent, where none was set); its time is that of the run that goes on.
+  // What the owner gave it beyond these by carrying it on adds to each (to what its limits had counted, where none was set); its time is that of the run that goes on.
   const more = ask.goOn?.more ?? {};
-  const used = ask.goOn?.used ?? emptyUsage();
+  const counted = ask.goOn?.counted ?? emptyUsage();
   const plus = (max: number | undefined, extra: number | undefined, spent: number): number | undefined => (extra === undefined ? max : (max ?? spent) + extra);
   const time = more.time !== undefined ? more.time * 1000 : limit(settings.jobs.run.timeMs, given.time === undefined ? undefined : given.time * 1000);
-  const calls = plus(limit(settings.jobs.run.calls, given.calls), more.calls, used.calls);
-  const tokensIn = plus(limit(settings.jobs.run.tokensIn, given.tokensIn), more.tokensIn, used.input);
-  const tokensOut = plus(limit(settings.jobs.run.tokensOut, given.tokensOut), more.tokensOut, used.output);
-  const tokens = plus(given.tokens, more.tokens, used.input + used.output);
+  const calls = plus(limit(settings.jobs.run.calls, given.calls), more.calls, counted.calls);
+  const tokensIn = plus(limit(settings.jobs.run.tokensIn, given.tokensIn), more.tokensIn, counted.input);
+  const tokensOut = plus(limit(settings.jobs.run.tokensOut, given.tokensOut), more.tokensOut, counted.output);
+  const tokens = plus(given.tokens, more.tokens, counted.input + counted.output);
   // A job started by another job's agent spends from that job's run, which spends from the user's jobs' day, which spends from every agent's day; any other, from the jobs' day. The usage book counts every call into the day as it ends, so these budgets only read the counts.
   const everyAgent = new Budget("day", settings.day.tokens !== undefined ? { tokens: settings.day.tokens } : {}, undefined, { spent: ask.spend.all, cachedWeight: settings.cachedWeight });
   const day = new Budget("day", settings.jobs.tokensPerDay !== undefined ? { tokens: settings.jobs.tokensPerDay } : {}, everyAgent, { spent: ask.spend.jobs, cachedWeight: settings.cachedWeight });
   // Its own `tokens` count a cached re-read at the weight the day's job tokens do, so the two limits on a job's tokens mean the same; tokens in and out count in full, as the run limits they tighten.
   // A stretch's own run is no job: it is held to its agents' definitions' limits and every agent's day, and to the limits of the run that binds it while that run is open (the job whose words woke it, else the turn it is tagged with).
-  // A job's limits count what its own agents spend, what the pieces its words woke spend while it runs, and what the jobs its agents start spend; what it reports is its own agents' alone, counted into its limits, as a turn keeps the two. Each goes on from what the run it carries on reported.
+  // A job's limits count what its own agents spend, what the pieces its words woke spend while it runs, and what the jobs its agents start spend; what it reports is its own agents' alone, counted into its limits, as a turn keeps the two. A job gone on with goes on with each from its own: its limits from what they had counted, its report from what its own agents had spent.
   const limits =
     piece !== undefined
       ? undefined
@@ -335,7 +338,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
           "job",
           { ...(calls !== undefined ? { calls } : {}), ...(tokensIn !== undefined ? { tokensIn } : {}), ...(tokensOut !== undefined ? { tokensOut } : {}), ...(tokens !== undefined ? { tokens } : {}) },
           ask.over ?? day,
-          { cachedWeight: settings.cachedWeight, ...(ask.goOn !== undefined ? { used: { ...ask.goOn.used } } : {}) },
+          { cachedWeight: settings.cachedWeight, ...(ask.goOn !== undefined ? { used: { ...ask.goOn.counted } } : {}) },
         );
   const budget =
     limits === undefined
@@ -768,8 +771,8 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
         }
         const { event } = record;
         if (event.kind !== "call_ended") return;
-        // What every agent of the run has spent, as of the call that ended.
-        hearing.spent({ ...budget.used });
+        // What its own agents have spent, as of the call that ended, and what its limits have counted.
+        hearing.spent({ ...budget.used }, { ...bounds.used });
         // What a call that broke off wrote is no text of the job's: the call is made again, or the job ends failed on it.
         if (record.agent?.id === ref.id && event.stop !== "error" && event.text.trim() !== "") hearing.text(event.text);
       });
@@ -939,7 +942,7 @@ export async function prepareJob(core: JobCore, ask: JobAsk): Promise<PreparedJo
         core.hub.ended(ask.id);
       }
       const reached = outcome.limit ?? timeUp;
-      return { outcome, usage: { ...budget.used }, ...(reached !== undefined ? { limit: reached } : {}), ...(ended.length > 0 ? { added: ended } : {}) };
+      return { outcome, usage: { ...budget.used }, counted: { ...bounds.used }, ...(reached !== undefined ? { limit: reached } : {}), ...(ended.length > 0 ? { added: ended } : {}) };
     },
   };
 }

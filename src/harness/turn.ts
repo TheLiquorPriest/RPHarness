@@ -629,7 +629,7 @@ export class Turn {
     this.#coldStanding();
     signal.removeEventListener("abort", onAbort);
     if (this.#timer !== undefined) env.clock.clearTimeout(this.#timer);
-    // Its run is over for the pieces tagged with it: what they spent from here is their own alone; one that begins after is held to how it ended; and nothing they hold reaches the turn.
+    // Its run is over for the pieces tagged with it: what they spent from here is their own alone; one of its own work that begins after is held to how it ended; and nothing they hold reaches the turn.
     this.#open = false;
     this.#c.standing.turnEnded(this.scope, { stopped: this.#stopped, ...(this.#timeUp !== undefined ? { timeUp: this.#timeUp } : {}) });
     this.#letGo();

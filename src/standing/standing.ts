@@ -256,7 +256,7 @@ interface ChatState {
   readonly met: Map<string, number>;
   /** Every session key this process has met in the chat (spoken to, or listed), held or not: what the owner may pause. */
   readonly known: Set<SessionKey>;
-  /** Each turn of the chat whose latest run ended stopped or at its time's limit, as it ended: what a piece tagged with it that begins after is held to, until a later run of the turn is open (`turnEnded`). */
+  /** Each turn of the chat whose latest run ended stopped or at its time's limit, as it ended: what a piece of that turn's own work that begins after is held to, until a later run of the turn is open (`turnEnded`). */
   readonly over: Map<string, TurnEnd>;
   places?: PlaceLine;
 }
@@ -961,9 +961,9 @@ export class Standing implements StandingApi {
         for (const event of chat.untold.get(item.id) ?? []) trace?.host(event);
         chat.untold.delete(item.id);
       }
-      // It does not work where the run that binds it was stopped before its agent's first request: the job whose words woke it, or its turn, while that run is open; once its turn's run has ended, where that run ended on a stop.
-      const byJob = wakerCause?.run.ids.job !== undefined;
-      if (own !== undefined && this.#binding(chat, own, turn, byJob)?.stopped === true) this.#stopStretch(stretch);
+      // It does not work where the run that binds it was stopped before its agent's first request: the job whose words woke it, or its turn, while that run is open; once its turn's run has ended, where that run ended on a stop and the words that woke it are that turn's own work. Those carry the turn's run's cause: its agents', and those of every piece its words woke, whose own words carry it on. The owner's words, and all they go on to wake, carry causes of their own.
+      const ofTurn = wakerCause?.run.tags === true;
+      if (own !== undefined && this.#binding(chat, own, turn, ofTurn)?.stopped === true) this.#stopStretch(stretch);
       const usage = emptyUsage();
       // What it is handed is part of its work: laid in its input, before its inbox's words, and recorded as handed, so the stretches after it on its line hold it there and are not handed it again. The record counts it held only while the work holds that input: a stop or a kill before the input is laid leaves it held by nothing, and the words it took go back to the inbox as it ends.
       const input = stretch.stopped ? undefined : joined([made.handed, inboxText(await this.#inboxPart(asked), items.map((item) => entryOf(item, this.#waited(chat, item.id))))]);
@@ -980,8 +980,8 @@ export class Standing implements StandingApi {
         });
         for (const item of items) trace?.event(made.ref, undefined, heardEvent(heardOf(item), item.wake, "start"));
         stretch.work = made.runner.start(first, { given: made.given, sent: made.sent, ...(purposed?.purpose !== undefined ? { for: purposed.purpose } : {}) });
-        // Nor where that run's time ran out by then, or its turn's run ended at its time's limit: it ends at that limit before its first request.
-        const hit = own === undefined ? undefined : this.#binding(chat, own, turn, byJob)?.timeUp;
+        // Nor where that run's time ran out by then, or, for the turn's own work, its turn's run ended at its time's limit: it ends at that limit before its first request.
+        const hit = own === undefined ? undefined : this.#binding(chat, own, turn, ofTurn)?.timeUp;
         if (hit !== undefined) made.runner.limit(hit);
         const done = await stretch.work.done;
         status = stretch.stopped ? "stopped" : done.status;
@@ -1063,12 +1063,14 @@ export class Standing implements StandingApi {
   /**
    * What holds a stretch run by a run of its own as it begins: while the run that binds it is open (the
    * job whose words woke it, else the turn it is tagged with), whether that run was stopped and the
-   * limit its time reached; once its turn's run has ended, how that run ended, where it ended stopped
-   * or at its time's limit (`turnEnded`). None for one a job's words woke once the job's run is over.
+   * limit its time reached; once its turn's run has ended, for a stretch of that turn's own work
+   * (`ofTurn`), how that run ended, where it ended stopped or at its time's limit (`turnEnded`). None
+   * for any other once the run that bound it is over: the owner's words and all they wake work on
+   * whatever the turn's end, as does what a job's words woke.
    */
-  #binding(chat: ChatState, own: OwnerRun, turn: string, byJob: boolean): TurnEnd | undefined {
+  #binding(chat: ChatState, own: OwnerRun, turn: string, ofTurn: boolean): TurnEnd | undefined {
     const bond = own.bound();
-    if (bond === undefined) return byJob ? undefined : chat.over.get(turn);
+    if (bond === undefined) return ofTurn ? chat.over.get(turn) : undefined;
     const timeUp = bond.timeUp();
     return { stopped: bond.stopped(), ...(timeUp !== undefined ? { timeUp } : {}) };
   }

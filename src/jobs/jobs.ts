@@ -511,7 +511,7 @@ export class Jobs implements JobsApi, JobsWork {
           ...(view.startedBy !== "user" ? { by: view.startedBy } : {}),
           spend,
           ...(view.limits !== undefined ? { limits: view.limits } : {}),
-          goOn: { used: view.usage, ...(view.more !== undefined ? { more: view.more } : {}), ...(said !== undefined ? { line: said } : {}), ...(resume !== undefined ? { resume } : {}) },
+          goOn: { used: view.usage, counted: view.counted ?? view.usage, ...(view.more !== undefined ? { more: view.more } : {}), ...(said !== undefined ? { line: said } : {}), ...(resume !== undefined ? { resume } : {}) },
         },
       );
     }
@@ -796,8 +796,8 @@ export class Jobs implements JobsApi, JobsWork {
     void live.prepared
       .run(signal, {
         text: (text) => kept({ report: text }),
-        spent: (usage) => {
-          kept({ usage });
+        spent: (usage, counted) => {
+          kept({ usage, counted });
           this.#asks(live, usage);
         },
         wrote: (write) => kept({ wrote: [...(live.view.wrote ?? []), write] }),
@@ -812,7 +812,7 @@ export class Jobs implements JobsApi, JobsWork {
           // What his job-end hooks added goes into its report (§5.4 "Hooks").
           const said = outcome.text.trim() !== "" ? outcome.text : live.view.report;
           const report = end.added !== undefined ? joined([said ?? "", ...end.added]) : said;
-          this.#end(live, { ...live.view, state, usage: end.usage, ...(report !== undefined ? { report } : {}), ...(end.limit !== undefined && stoppedAs === undefined ? { limit: end.limit, stoppedBy: { by: "engine", reason: "limit" } } : {}) });
+          this.#end(live, { ...live.view, state, usage: end.usage, ...(end.counted !== undefined ? { counted: end.counted } : {}), ...(report !== undefined ? { report } : {}), ...(end.limit !== undefined && stoppedAs === undefined ? { limit: end.limit, stoppedBy: { by: "engine", reason: "limit" } } : {}) });
         },
         (error: unknown) => {
           if (live.left === true) return this.#leftAt(live);
@@ -979,7 +979,7 @@ export class Jobs implements JobsApi, JobsWork {
           ...(view.startedBy !== "user" ? { by: view.startedBy } : {}),
           spend,
           ...(view.limits !== undefined ? { limits: view.limits } : {}),
-          goOn: { used: view.usage, ...(view.more !== undefined ? { more: view.more } : {}), ...(line !== undefined ? { line } : {}) },
+          goOn: { used: view.usage, counted: view.counted ?? view.usage, ...(view.more !== undefined ? { more: view.more } : {}), ...(line !== undefined ? { line } : {}) },
           resume: found,
         },
       );

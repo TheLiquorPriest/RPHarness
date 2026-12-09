@@ -34,7 +34,7 @@ import { createHash } from "node:crypto";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Message, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { AgentRef, AttachMoment, BodyFields, ConsentGrant, Effort, Environment, JsonValue, LimitHit, Log, ModelLimits, Scope, SentItem, ToolCtx } from "../contract";
-import { givenFor, loadGuidance, purposeFields } from "../files";
+import { givenFor, loadGuidance, mayStart, maySpeak, permittedNames, purposeFields } from "../files";
 import type { AgentDefinition, DefinitionLimits, Fields, Guidance, LinesPart, PromptPart, RuleRun, SkillChoices, TemplatePart } from "../files/api";
 import { listOnce } from "../files/template";
 import { assistantMessage, promptMessages, systemMessage, userMessage } from "../harness/prompt";
@@ -418,15 +418,6 @@ export function laneOf(definition: AgentDefinition | undefined): Pick<AgentRef, 
   return { ...(lane !== undefined && lane !== "none" ? { agentLane: lane } : {}), ...(tier !== undefined && tier !== "none" ? { tier } : {}) };
 }
 
-/** Whether a `speaks:` pattern (`@character:*`, `@gm`, a window's name; `*` any run of characters) names one of `names`. */
-function speaksTo(patterns: readonly string[] | undefined, names: readonly string[]): boolean {
-  if (patterns === undefined) return true;
-  return patterns.some((pattern) => {
-    const match = new RegExp(`^${pattern.split("*").map((piece) => piece.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`);
-    return names.some((name) => match.test(name));
-  });
-}
-
 /** A `say` target as written: a session (`@<key>`, `@<definition>:<words>`), or a shared window's name. */
 type Target = { session: { definition: string; words?: string; written: string } } | { window: string };
 
@@ -661,13 +652,18 @@ export class Team implements TeamWork {
     return { plays: agent.plays, holds: (tool) => tools.has(tool) };
   }
 
-  async delegate(call: DelegateCall, ctx: ToolCtx): Promise<LoopToolResult> {
+  async delegate(asked: DelegateCall, ctx: ToolCtx): Promise<LoopToolResult> {
     const d = this.#d;
+    // A definition named by a name that moved is the new one.
+    const call: DelegateCall = { ...asked, agent: (await d.guidance.moved()).definition(asked.agent) };
     const loaded = await this.#load(ctx.agent.definition);
     const { words } = loaded;
-    // A definition's `starts:` names the profiles its agent may start; without the line, any.
-    const starts = (await d.guidance.definition(ctx.agent.definition))?.starts;
-    if (starts !== undefined && !starts.includes(call.agent)) return answer(words("not_allowed", { agent: call.agent, starts, ...(starts.length > 0 ? { listed: true } : {}) }), true);
+    // A definition's `start` (a whole file's `starts:`) names the profiles its agent may start; a whole file without the line, any.
+    const own = await d.guidance.definition(ctx.agent.definition);
+    if (own !== undefined && !mayStart(own, call.agent)) {
+      const starts = permittedNames(own, "start");
+      return answer(words("not_allowed", { agent: call.agent, starts, ...(starts.length > 0 ? { listed: true } : {}) }), true);
+    }
     // A definition that stands is reached as its session: the call says the brief to it, and waits for its answer.
     const session = await this.#reach(call.agent, call.plays, ctx.agent);
     if (session !== undefined) return this.#toSession(session, call, ctx, loaded);
@@ -748,8 +744,11 @@ export class Team implements TeamWork {
    * not allow, a fork of another profile, or one past the user's limits is answered with why, and
    * the rest are started. While it waits, the caller's place among the agents at once is another's.
    */
-  async task(call: TaskCall, ctx: ToolCtx): Promise<LoopToolResult> {
+  async task(asked: TaskCall, ctx: ToolCtx): Promise<LoopToolResult> {
     const d = this.#d;
+    // A profile named by a name that moved is the new one.
+    const moves = await d.guidance.moved();
+    const call: TaskCall = { ...asked, ...(asked.agent !== undefined ? { agent: moves.definition(asked.agent) } : {}), pieces: asked.pieces.map((piece) => (piece.agent !== undefined ? { ...piece, agent: moves.definition(piece.agent) } : piece)) };
     const loaded = await this.#load(ctx.agent.definition);
     const { words } = loaded;
     if (call.pieces.length === 0) return answer(words("task_none"), true);
@@ -784,7 +783,7 @@ export class Team implements TeamWork {
         if (kept.agent.startsWith(`${was}-`) && Number.isInteger(number)) this.#numbers.set(was, Math.max(this.#numbers.get(was) ?? 0, number));
         return { piece, agent, key, kept };
       }
-      const why = this.#refusal(ctx, definition?.starts, agent, piece, session === undefined ? agents : undefined, per, words);
+      const why = this.#refusal(ctx, definition, agent, piece, session === undefined ? agents : undefined, per, words);
       if (why === undefined && session === undefined) this.#started += 1;
       return { piece, agent, key, why, ...(session !== undefined ? { session } : {}) };
     });
@@ -919,8 +918,11 @@ export class Team implements TeamWork {
    * started as many agents as the user allows (the trace says which limit). Undefined where it is
    * started.
    */
-  #refusal(ctx: ToolCtx, starts: readonly string[] | undefined, agent: string, piece: TaskPiece, agents: number | undefined, per: "job" | "turn", words: Words): string | undefined {
-    if (starts !== undefined && !starts.includes(agent)) return words("not_allowed", { agent, starts: [...starts], ...(starts.length > 0 ? { listed: true } : {}) }) ?? "";
+  #refusal(ctx: ToolCtx, definition: AgentDefinition | undefined, agent: string, piece: TaskPiece, agents: number | undefined, per: "job" | "turn", words: Words): string | undefined {
+    if (definition !== undefined && !mayStart(definition, agent)) {
+      const starts = permittedNames(definition, "start");
+      return words("not_allowed", { agent, starts, ...(starts.length > 0 ? { listed: true } : {}) }) ?? "";
+    }
     if (piece.fork === true && agent !== ctx.agent.definition) return words("fork_other", { agent, definition: ctx.agent.definition }) ?? "";
     if (piece.fork === true && piece.plays !== undefined && ctx.agent.plays === undefined) return words("fork_plays", { agent, asked: piece.plays }) ?? "";
     // Whom the caller plays, by the name it is told (`#fields`), never by the host's id its ref keeps: a piece that names it by that name plays the same.
@@ -1068,7 +1070,7 @@ export class Team implements TeamWork {
     // Once its runner counts it, at the connection its calls go on now (`RunTrace.ratioOf`).
     const ratio = (): number => d.trace.ratioOf(ref.id) ?? ratioOn(terms, connection.label);
     // A tool it does not hold, but reaches through `tool_use`, is answered so when it calls it by name; the door's lines name only a tool it holds or reaches.
-    const reachable = reachableName(tools, definition.outOfReach, (name) => d.hold([name]).tools[0]);
+    const reachable = reachableName(tools, definition.outOfReach, (name) => d.hold([name]).tools[0], definition.toolStates);
     const gate = d.gate(ref, origin.parent, tools, ownOf(ratio, tools, reachable, (name) => d.hold([name]).tools[0], (name) => leavesOf(d.guidance.as(definition.name), name)));
     // Its opening block, made as every agent's is (§5.2), by the one builder, naming its own folder where its host gives it one.
     const ownFolder = await ownFolderOf(d.env.files, d.trace.scope, ref, tools);
@@ -1661,26 +1663,31 @@ export class Team implements TeamWork {
   /**
    * `say` (release 1.2.2's design, section 6.2): words to a standing session (`@<key>`, or
    * `@<definition>:<words>` routed as `delegate`'s `plays` is), or into a shared window by its name,
-   * with what goes with them found now. Each speaker speaks to whom its definition's `speaks:` lets it
-   * (none: every session, and every window it is a member of); a one-off helper only into windows.
+   * with what goes with them found now. Each speaker speaks to whom its definition's `speak` lets it
+   * (a whole file's `speaks:`, absent: every session, and every window it is a member of); a one-off
+   * helper only into windows. A session or a window named by a name that moved is the new one.
    * To a session they wake it unless `wake` is false; into a window they go to its owner and its
    * writers as payloads unless `wake` is true. With `wait`, the call answers with what came of them.
    */
-  async say(call: SayCall, ctx: ToolCtx): Promise<LoopToolResult> {
+  async say(asked: SayCall, ctx: ToolCtx): Promise<LoopToolResult> {
     const d = this.#d;
+    const call: SayCall = { ...asked, to: (await d.guidance.moved()).address(asked.to) };
     const loaded = await this.#load(ctx.agent.definition);
     const { words } = loaded;
     const scope = this.#chat();
     const standing = d.standing;
     if (call.to === "" || scope === undefined || standing === undefined) return answer(words("said_off", { to: call.to, no_session: true }), true);
     const target = targetOf(call.to);
-    const speaks = (await d.guidance.definition(ctx.agent.definition))?.speaks;
-    const refused = (to: string): LoopToolResult => answer(words("speaks", { to, speaks: speaks ?? [], ...(speaks !== undefined && speaks.length > 0 ? { listed: true } : {}) }), true);
+    const speaker = await d.guidance.definition(ctx.agent.definition);
+    const refused = (to: string): LoopToolResult => {
+      const speaks = speaker === undefined ? [] : permittedNames(speaker, "speak");
+      return answer(words("speaks", { to, speaks, ...(speaks.length > 0 ? { listed: true } : {}) }), true);
+    };
     const wait = call.wait === true;
     const urgent = call.urgent === true;
     const purpose = { ...(call.for !== undefined ? { purpose: call.for } : {}), ...(call.leave !== undefined ? { leave: call.leave } : {}) };
     if ("window" in target) {
-      if (!speaksTo(speaks, [target.window])) return refused(target.window);
+      if (speaker !== undefined && !(await maySpeak(speaker, [target.window]))) return refused(target.window);
       return this.#intoWindow(target.window, { text: call.text, attach: call.attach, wait, wake: call.wake === true, urgent, ...purpose }, ctx, scope, standing, loaded);
     }
     // A one-off helper speaks only into the windows it is a member of.
@@ -1690,7 +1697,7 @@ export class Team implements TeamWork {
     if (resolved !== undefined && "nobody" in resolved) return answer(words("said_off", { to: call.to, no_session: true, ...(resolved.near !== undefined ? { near: listOnce(resolved.near) } : {}) }), true);
     const key = resolved?.key ?? target.session.written;
     if (key === ctx.agent.key) return answer(words("said_self", { to: addressOf(key) }), true);
-    if (!(await this.#speaks(speaks, call.to, key, scope, standing))) return refused(call.to);
+    if (!(await this.#speaks(speaker, call.to, key, scope, standing))) return refused(call.to);
     const to: Reached = { key, ...(resolved?.plays !== undefined ? { plays: resolved.plays } : {}) };
     const { answer: back, reports } = await this.#tell(to, await this.#sessionRef(to), { text: call.text, attach: call.attach, wait, wake: call.wake !== false, urgent, ...purpose }, ctx, scope, standing, loaded);
     return this.#sayAnswer(back, addressOf(key), reports, loaded);
@@ -1790,17 +1797,15 @@ export class Team implements TeamWork {
     return d.standing.route(scope, definition, plays, as);
   }
 
-  /** Whether `speaks:` lets the caller speak to the session `key`, written `to`: a pattern that matches either, or one written with a name (`@character:Wren`) the host resolves to that same session. */
-  async #speaks(patterns: readonly string[] | undefined, to: string, key: SessionKey, scope: Scope, standing: StandingApi): Promise<boolean> {
-    if (speaksTo(patterns, [addressOf(key), to])) return true;
-    for (const pattern of patterns ?? []) {
-      if (pattern.includes("*")) continue;
+  /** Whether the caller's definition lets it speak to the session `key`, written `to`: an entry that names either, or one written with a name (`@character:Wren`) the host resolves to that same session; no definition, any. */
+  async #speaks(speaker: AgentDefinition | undefined, to: string, key: SessionKey, scope: Scope, standing: StandingApi): Promise<boolean> {
+    if (speaker === undefined) return true;
+    return maySpeak(speaker, [addressOf(key), to], async (pattern) => {
       const target = targetOf(pattern);
-      if (!("session" in target) || target.session.words === undefined) continue;
+      if (!("session" in target) || target.session.words === undefined) return false;
       const resolved = await standing.resolve(scope, target.session.definition, target.session.words);
-      if (resolved !== undefined && "key" in resolved && resolved.key === key) return true;
-    }
-    return false;
+      return resolved !== undefined && "key" in resolved && resolved.key === key;
+    });
   }
 
   /** A session a handle names to `agent_message` or `agent_drop`: `@<key>` or `@<definition>:<words>` as `say` writes it, a session the caller said words to, or the handle of a stretch of one this run. */

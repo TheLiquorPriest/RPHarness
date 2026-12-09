@@ -245,6 +245,25 @@ test("a caller whose file tools do not reach the kept whole: its line names no f
   expect(journals.join("")).not.toContain("cache/given/");
 });
 
+test("a turn's writer whose tools.yml holds tool_search and tool_use and sets file_read off: the line of an answer past its door names no file_read, as it reaches none", async () => {
+  const s = (open = await stage({
+    files: {
+      ".agents/chief.md": "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [write_reply, reply_release]\ngiven: [prompt:*]\nwriter: scribe\n---\nFixture chief: you run the turn.\n",
+      ".agents/scribe/agent.yml": 'description: "Fixture writer."\n',
+      ".agents/scribe/tools.yml": 'tools:\n  tool_search: "held"\n  tool_use: "held"\n  survey: "held"\n  file_read: "off"\n',
+      ".agents/scribe/system-prompt.md": "Fixture scribe: you write the reply.\n",
+    },
+    tools: { survey: survey(LEDGER) },
+    answers: [call("write_reply", { brief: "Fixture brief: count the crates." }, "w-1"), call("survey", {}, "x-1"), { pieces: [{ text: "The crates are counted." }] }, call("reply_release", {}, "r-1"), { pieces: [{ text: "Done." }] }],
+  }));
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  // The writer's second request is the one that reads its survey's answer.
+  const line = answered(s.model.requests[2]!.messages, "x-1");
+  expect(line).toStartWith("[survey answered ");
+  expect(line).toContain("Call survey again with whole true for the whole");
+  expect(line).not.toContain("file_read");
+});
+
 test("a lead's session opened before its tools took whole and into: its gate goes by the schema it was declared, acts on neither, and its line names neither", async () => {
   const s = (open = await stage({ durable: false, files: { ".agents/chief.md": CHIEF, [`${PLACE}ledger.md`]: LEDGER }, answers: [REPLY, call("file_read", { path: LEDGER_PATH, whole: true }, "r-1"), REPLY] }));
   expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");

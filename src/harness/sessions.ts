@@ -9,7 +9,7 @@
 // follows, in its session or the scene before's. Memory holds them while the harness runs and the
 // session is open, and the rules' memory only for the turns a later turn can still follow.
 import type { JsonObject, JsonSchema, JsonValue, Log, Scope, StorePort } from "../contract";
-import type { RuleMemory, StackSnapshot } from "../files/api";
+import type { RuleMemory, StackSnapshot, ToolStates } from "../files/api";
 import { isMapping } from "../files/header";
 import { textHash } from "../prompt/text";
 import type { ReplyTags } from "../reply/tags";
@@ -37,6 +37,8 @@ export interface Opening {
   items?: { name: string; chars: number }[];
   /** The families of tools its definition kept out of a search's reach, which hold while the block does, as its tools do (§6.8). */
   outOfReach: string[];
+  /** Where each tool stood for it beyond its list and those families, where its definition said more (`tools.yml`), held as they are. Absent where it said no more, and in a block kept before RPH kept it. */
+  states?: ToolStates;
   /**
    * Each tool it held when the block was made, by name, as it was declared then: a change to the
    * file of one of RPH's tools has the block made afresh at the next run's start, and with it the

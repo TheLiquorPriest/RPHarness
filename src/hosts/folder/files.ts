@@ -8,13 +8,14 @@
 import { createHash, type Hash } from "node:crypto";
 import { appendFile, mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import type { FileHit, FileOp, FileQuery, FileRead, FilesPort, FindStopped, Found, LayerLevel, OwnerWrite, Range, Refused, RunScope, Scope, Unapplied, UserScope, Writer, Written } from "../../contract/index";
+import type { AgentRef, FileHit, FileOp, FileQuery, FileRead, FilesPort, FindStopped, Found, LayerLevel, Log, Moved, OwnerWrite, Places, Range, Refused, RunScope, Scope, Unapplied, UserScope, Writer, Written } from "../../contract/index";
+import { type Moves, movesOf } from "../../helpers";
 import type { Serial } from "./disk";
-import { codeOf, sha256, writeWhole } from "./disk";
-import type { JournalLine } from "./shape";
+import { codeOf, readJson, sha256, writeWhole } from "./disk";
+import { type JournalLine, movedDoc } from "./shape";
 import type { Site } from "./site";
 import type { Located, TopView, TreeLocation } from "./view";
-import { folderLayers, folderPlaces, kindOf, locate, MOUNTS, refusalFor, topView, viewPath, writableFor } from "./view";
+import { folderLayers, folderPlaces, kindOf, locate, MOUNTS, ownFolder, refusalFor, topView, viewPath, writableFor } from "./view";
 import { hostLimits } from "./config";
 
 /** The levels every chat shares, which a scope that names only the user sees. */
@@ -200,9 +201,24 @@ async function apply(at: Located, op: FileOp, running: RunningHashes, keepOld: b
   return { result, old };
 }
 
-/** The file port. `serial` runs one change at a time per file, shared with whatever else changes the tree's files (dropping an agent's writes), so two changes to one file both land. */
-export function folderFiles(site: Site, serial: Serial): FilesPort {
+/** The table of names that moved as the folder host last read it from `host/moved.json`, and the file's size and time when it did. */
+interface MovedKept {
+  size: number;
+  modified: number;
+  table: Moved;
+  moves: Moves;
+}
+
+/** No name moved: the table where there is no `host/moved.json`, or none that can be read as one. */
+const NO_TABLE: Pick<MovedKept, "table" | "moves"> = { table: {}, moves: movesOf(undefined) };
+
+/** The file port. `serial` runs one change at a time per file, shared with whatever else changes the tree's files (dropping an agent's writes), so two changes to one file both land. `log`: where a host file of its own it cannot read is said. */
+export function folderFiles(site: Site, serial: Serial, log: Log): FilesPort {
   const running: RunningHashes = new Map();
+  const movedFile = join(site.host, "moved.json");
+  let movedKept: MovedKept | undefined;
+  /** The words of the last failure to read the table that the log said, so that each is said once. */
+  let movedSaid: string | undefined;
   /** Where a scope's levels are on disk: its chat's, or, with no chat in view, the tree's folder alone. */
   async function locationOf(scope: RunScope | UserScope): Promise<TreeLocation> {
     if (namesChat(scope)) return site.location(scope);
@@ -212,10 +228,68 @@ export function folderFiles(site: Site, serial: Serial): FilesPort {
     return run === undefined ? { files: site.files } : { files: site.files, jobs: sha256(scope.user) };
   }
 
-  function refusal(scope: RunScope | UserScope, path: string, reason: Refused["reason"], writer: Writer | OwnerWrite | undefined): Refused {
+  /** A failure to read `host/moved.json` as the table, said in the log once. */
+  function cannotRead(error: unknown): void {
+    const words = error instanceof Error ? error.message : String(error);
+    if (words === movedSaid) return;
+    movedSaid = words;
+    log.warn(words, { file: movedFile });
+  }
+
+  /**
+   * The names that moved, as `host/moved.json` gives them, read again only when the file's size or
+   * time changed since it was read, so a change while the host runs is seen at the next ask: none
+   * where there is no such file, and none where it cannot be read as the table, which the log says.
+   */
+  async function movedNow(): Promise<Pick<MovedKept, "table" | "moves">> {
+    let info;
+    try {
+      info = await stat(movedFile);
+    } catch (error) {
+      movedKept = undefined;
+      if (codeOf(error) !== "ENOENT") cannotRead(error);
+      return NO_TABLE;
+    }
+    if (movedKept !== undefined && movedKept.size === info.size && movedKept.modified === info.mtimeMs) return movedKept;
+    let table: Moved = {};
+    try {
+      const value = await readJson(movedFile);
+      table = value === undefined ? {} : movedDoc(movedFile, value);
+      movedSaid = undefined;
+    } catch (error) {
+      cannotRead(error);
+    }
+    movedKept = { size: info.size, modified: info.mtimeMs, table, moves: movesOf(table) };
+    return movedKept;
+  }
+
+  /**
+   * A run's places, with an agent's own: where its definition is the end of names that moved, and no
+   * folder stands under its name, the folder kept under the name it bore last of those where one
+   * stands, so that what the agent kept there is still its own.
+   */
+  async function placesFor(run: RunScope, agent: Pick<AgentRef, "definition"> | undefined): Promise<Places> {
+    const places = folderPlaces(run, agent);
+    if (places.own === undefined || agent === undefined || !namesChat(run)) return places;
+    const formerly = (await movedNow()).moves.formerly(agent.definition);
+    if (formerly.length === 0) return places;
+    const loc = await site.location(run);
+    const stands = async (folder: string): Promise<boolean> => {
+      const found = await locate(loc, folder);
+      return found.ok && found.at.is === "folder";
+    };
+    if (await stands(places.own)) return places;
+    for (const old of formerly) {
+      const kept = ownFolder(old);
+      if (kept !== undefined && (await stands(kept))) return { ...places, own: kept, writable: places.writable.map((one) => (one === places.own ? kept : one)) };
+    }
+    return places;
+  }
+
+  async function refusal(scope: RunScope | UserScope, path: string, reason: Refused["reason"], writer: Writer | OwnerWrite | undefined): Promise<Refused> {
     const run = runOf(scope);
     if (run === undefined || writer === "owner") return { status: "refused", path, reason, writable: [] };
-    const places = folderPlaces(run, writer === undefined || writer === "harness" ? undefined : writer);
+    const places = await placesFor(run, writer === undefined || writer === "harness" ? undefined : writer);
     return { status: "refused", path, reason, writable: writer === undefined ? places.writable : writableFor(places, writer) };
   }
 
@@ -301,7 +375,12 @@ export function folderFiles(site: Site, serial: Serial): FilesPort {
 
     async places(scope, agent) {
       site.check(scope);
-      return folderPlaces(scope, agent);
+      return placesFor(scope, agent);
+    },
+
+    async moved(scope) {
+      site.serves(scope);
+      return (await movedNow()).table;
     },
 
     async read(scope, path, range): Promise<FileRead> {
@@ -334,7 +413,7 @@ export function folderFiles(site: Site, serial: Serial): FilesPort {
       // With no chat in view, what is found is a level every chat shares, no one's to write through the port; save a job's own notes and session folder.
       const run = runOf(scope);
       if (run === undefined || (run.chat === undefined && lookup.at.level !== "chat")) return refusal(scope, lookup.at.path, "mounted", by);
-      const places = folderPlaces(run, by === "harness" ? undefined : by);
+      const places = await placesFor(run, by === "harness" ? undefined : by);
       const reason = refusalFor(lookup.at, writableFor(places, by));
       if (reason !== undefined) return refusal(scope, lookup.at.path, reason, by);
       return serial.run(lookup.at.disk, async () => {

@@ -1718,7 +1718,7 @@ export class AgentRunner {
       await Promise.all(
         calls.map(async (call) => {
           const touches = this.#own.get(call.name)?.touches;
-          named.set(call.id, touches === undefined ? [] : await Promise.resolve(touches(call.arguments as JsonValue, this.agent)).catch(() => []));
+          named.set(call.id, touches === undefined ? [] : await Promise.resolve(touches(call.arguments as JsonValue, this.agent, call.id)).catch(() => []));
         }),
       );
       return named;
@@ -1747,7 +1747,7 @@ export class AgentRunner {
     if (own.length === 0) return;
     const calls = (stint.last?.content ?? []).filter((part): part is ToolCall => part.type === "toolCall");
     const answered = new Set(this.#pi.state.messages.flatMap((message) => (message.role === "toolResult" ? [message.toolCallId] : [])));
-    const earlier = calls.slice(0, Math.max(0, calls.findIndex((call) => call.id === id))).filter((call) => !answered.has(call.id) && (named.get(call.id) ?? []).some((name) => own.includes(name)));
+    const earlier = calls.slice(0, Math.max(0, calls.findIndex((call) => call.id === id))).filter((call) => !answered.has(call.id) && (named.get(call.id) ?? []).some((name) => own.some((mine) => overlaps(name, mine))));
     if (earlier.length === 0) return;
     await untilAborted(Promise.race([Promise.all(earlier.map((call) => this.#endOf(stint, call.id).promise)), stint.halted.promise]), signal);
   }
@@ -2277,6 +2277,12 @@ function ownPart(result: LoopToolResult): ToolResult {
 }
 
 /** The tool a carrier's call names (`tool_use`'s `name` and `args`), as itself: undefined where it names none. */
+/** Whether two names of what calls touch (`LoopTool.touches`) name one thing, or one names what is below the other: `file:notes` and `file:notes/a.md`; `file:` and any file. */
+function overlaps(a: string, b: string): boolean {
+  const below = (name: string, over: string) => name.startsWith(over.endsWith(":") ? over : `${over}/`);
+  return a === b || below(a, b) || below(b, a);
+}
+
 function foundOf(args: JsonValue): { name: string; args: JsonValue } | undefined {
   if (typeof args !== "object" || args === null || Array.isArray(args)) return undefined;
   const name = args["name"];

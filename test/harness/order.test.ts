@@ -9,7 +9,8 @@
 // another path and a read of the same path in one answer; two writes to two paths at work at the
 // same time; a `todo` beside two `delegate` calls, the two helpers at work at the same time. A call
 // names the thing itself, not the way it was written: one file by any spelling of its path, one
-// character by its name or the host's id for it.
+// character by its name or the host's id for it; one helper whether it is spoken to or dropped. A
+// say finds whom it names at its own call.
 // Everything here is invented.
 import { expect, test } from "bun:test";
 import type { JsonValue } from "../../src/contract";
@@ -298,5 +299,95 @@ test("two says of one answer to one character, by its name and by the host's id 
   expect(asked(1)).toContain("Fixture words: where is the key?");
   expect(asked(1)).not.toContain("Fixture words: and the lamp?");
   expect(asked(2)).toContain("Fixture words: and the lamp?");
+  await s.close();
+});
+
+test("a message to a helper and a drop of it in one answer take effect in the answer's order: the drop waits for the message's answer", async () => {
+  const LEAD = "---\nname: lead\ndescription: Fixture lead.\nmodel: default\ntools: [delegate, agent_message, agent_drop]\ngiven: [prompt:*]\n---\nFixture lead: you run the turn.\n";
+  const held = gate();
+  const s = await stage({
+    files: { ".agents/lead.md": LEAD, ".agents/helper.md": HELPER },
+    answers: [
+      { pieces: [{ call: "delegate", args: { agent: "helper", brief: "Fixture brief: count the barrels." }, id: "d-1" }] },
+      { pieces: [{ text: "Fixture helper: forty barrels." }] },
+      {
+        pieces: [
+          { call: "agent_message", args: { agent: "helper-1", message: "Fixture: count them again." }, id: "m-1" },
+          { call: "agent_drop", args: { agent: "helper-1" }, id: "x-1" },
+        ],
+      },
+      // The helper's answer to the message is held until everything that can happen meanwhile has happened.
+      async () => (await held.opened, { pieces: [{ text: "Fixture helper: forty-one barrels." }] }),
+      REPLY,
+    ],
+  });
+  const turn = s.turn(request("t1", { lead: "lead" }));
+  await s.trace.seen((record) => record.event.kind === "tool_started" && record.event.callId === "m-1");
+  await s.clock.idle();
+  expect(s.trace.of("tool_ended").map((record) => record.event.callId)).not.toContain("x-1");
+  held.open();
+  expect((await turn).outcome.status).toBe("released");
+  const ended = s.trace.of("tool_ended").map((record) => record.event.callId);
+  expect(ended.indexOf("m-1")).toBeLessThan(ended.indexOf("x-1"));
+  await s.close();
+});
+
+test("a say finds whom it names at its own call: a character the host comes to know after the turn's first say is reached by its second", async () => {
+  let known = false;
+  const CHIEF = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [say]\n---\nFixture chief: you run the turn.\n";
+  const CHARACTER = "---\nname: character\ndescription: Fixture character.\nmodel: default\nstanding: true\ntools: []\n---\nFixture character: you are {{plays}}.\n";
+  // Standing sessions run on a session's database: in memory there are none to speak to.
+  const s = await stage({
+    durable: true,
+    files: { ".agents/chief.md": CHIEF, ".agents/character.md": CHARACTER },
+    names: { agent: () => ({}), played: async (_scope, plays) => (known && plays === "Newt Arden" ? { id: "kc-77", name: "Newt Arden" } : undefined) },
+    answers: [
+      { pieces: [{ call: "say", args: { to: "@character:Newt Arden", text: "Fixture words: are you there?", wait: true }, id: "s-1" }] },
+      // The host comes to know her between the turn's two answers.
+      async () => ((known = true), { pieces: [{ call: "say", args: { to: "@character:Newt Arden", text: "Fixture words: and now?", wait: true }, id: "s-2" }] }),
+      { pieces: [{ text: "Fixture Newt: here." }] },
+      REPLY,
+    ],
+  });
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  expect(s.trace.of("stretch_began").map((record) => record.event.stretch.key)).toEqual(["character:kc-77"]);
+  expect(answerTo(s.model.requests.slice(2), "s-2")).toContain("Fixture Newt: here.");
+  await s.close();
+});
+
+test("a write and a find of the folder that holds it, in one answer: the find waits for the write, and finds what was written", async () => {
+  const LEAD = "---\nname: lead\ndescription: Fixture lead.\nmodel: default\ntools: [file_write, file_find]\ngiven: [prompt:*]\n---\nFixture lead: you keep the stores.\n";
+  const begun = gate();
+  const held = gate();
+  const s = await stage({
+    files: { ".agents/lead.md": LEAD },
+    // The files themselves, as the host keeps them: the write is held once it has begun.
+    filesPort: (inner) => ({
+      ...inner,
+      write: async (scope, path, op, by) => {
+        if (by !== "harness" && path.endsWith("tar.md")) {
+          begun.open();
+          await held.opened;
+        }
+        return inner.write(scope, path, op, by);
+      },
+    }),
+    answers: [
+      {
+        pieces: [
+          { call: "file_write", args: { path: "persistent-workspace/stores/tar.md", op: "write", text: "Fixture tar: six pots.\n" }, id: "w-1" },
+          { call: "file_find", args: { by: "list", path: "persistent-workspace/stores" }, id: "f-1" },
+        ],
+      },
+      REPLY,
+    ],
+  });
+  const turn = s.turn(request("t1", { lead: "lead" }));
+  await begun.opened;
+  await s.clock.idle();
+  expect(s.trace.of("tool_ended").map((record) => record.event.callId)).toEqual([]);
+  held.open();
+  expect((await turn).outcome.status).toBe("released");
+  expect(answerTo(s.model.requests, "f-1")).toContain("tar.md");
   await s.close();
 });

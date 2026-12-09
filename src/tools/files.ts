@@ -33,10 +33,15 @@ function viewPath(path: string): string {
   return clean === "." ? "" : clean;
 }
 
-/** What a file tool's call names (`LoopTool.touches`): the file at its path as the view reads it, so `a.md`, `./a.md` and `//a.md` are one file; nothing where it sends no path. */
+/** What a call names of a file (`LoopTool.touches`): the file at `path` as the view reads it, so `a.md`, `./a.md` and `//a.md` are one file; a folder names every file below it, and the root (`file:`) every file. */
+export function fileNamed(path: string): string {
+  return `file:${viewPath(path)}`;
+}
+
+/** What a file tool's call names (`LoopTool.touches`): the file at its path; nothing where it sends no path. */
 function fileTouched(args: JsonValue): string[] {
   const path = text(fieldsOf(args), "path");
-  return path === undefined || path.trim() === "" ? [] : [`file:${viewPath(path)}`];
+  return path === undefined || path.trim() === "" ? [] : [fileNamed(path)];
 }
 
 /**
@@ -148,8 +153,8 @@ export function fileFind(deps: FileToolsDeps): OwnTool {
     name: "file_find",
     family: "files",
     tier: "read",
-    // It reads what its path names: a call of one answer after a write of that path reads what was written.
-    touches: fileTouched,
+    // It reads every file below the folder its path names (the root where it names none): a call of one answer after a write below it finds what was written.
+    touches: (args) => [fileNamed(text(fieldsOf(args), "path") ?? "")],
     // It lists files: run again after a crash cut it off, it does so again and changes nothing anyone keeps.
     replay: "safe",
     reading: true,

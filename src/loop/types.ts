@@ -179,11 +179,13 @@ export interface LoopTool {
    */
   sequential?: boolean;
   /**
-   * What a call of it reads or changes, named from its arguments (`file:<path>`, `todo`): the calls
-   * of one answer that name the same thing take effect in the answer's order, each waiting, before
-   * it runs, for the earlier ones of that answer to end. None, or nothing named: it runs beside the others.
+   * What a call of it (`callId`) reads or changes, named from its arguments (`file:<path>`, `todo`):
+   * the calls of one answer that name the same thing take effect in the answer's order, each waiting,
+   * before it runs, for the earlier ones of that answer to end. A name is a path below its kind
+   * (`file:notes/a.md`): one names what is below another too (`file:notes`, and `file:` names every
+   * file). None, or nothing named: it runs beside the others.
    */
-  touches?(args: JsonValue, agent: AgentRef): readonly string[] | Promise<readonly string[]>;
+  touches?(args: JsonValue, agent: AgentRef, callId: string): readonly string[] | Promise<readonly string[]>;
   /**
    * A call of it a crash cut off may simply run again (Pi's `replay: "safe"`): it only reads, and a
    * second run of it changes nothing anyone keeps. Declared by the tool's maker, never derived. None:

@@ -50,6 +50,8 @@ export function promptTool(deps: PromptToolsDeps): OwnTool {
   const own = deps.texts.get("prompt");
   return {
     name: "prompt",
+    // It gives the prompt map, which `prompt_map_write` saves: a call of one answer after a save of the map reads what was saved.
+    touches: () => ["prompt-map"],
     family: "prompt",
     tier: "read",
     // It reads the turn's prompt: run again after a crash cut it off, it does so again and changes nothing anyone keeps.

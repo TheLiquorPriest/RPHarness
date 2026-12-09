@@ -629,7 +629,7 @@ export class Team implements TeamWork {
   readonly #stretches = new Map<string, { key: SessionKey; woke?: StretchInput["woke"] }>();
   /** The sessions each agent said words to this run, by its handle: whose writes its `agent_drop` may drop. */
   readonly #spoken = new Map<string, Set<SessionKey>>();
-  /** Each session `say`'s words found, by the words (`#resolve`). */
+  /** The session each `say` call's words found, by its agent and call, until the say takes it (`#resolve`). */
   readonly #resolved = new Map<string, Promise<Resolved>>();
   /** What the team reads, as each definition words it (the general files under ""): read the first time it is asked. */
   readonly #loaded = new Map<string, Promise<Loaded>>();
@@ -1713,7 +1713,7 @@ export class Team implements TeamWork {
     }
     // A one-off helper speaks only into the windows it is a member of.
     if (this.#members.has(ctx.agent.id)) return answer(words("said_helper", { to: call.to }), true);
-    const resolved = await this.#resolve(standing, scope, target.session.definition, target.session.words);
+    const resolved = await this.#resolve(standing, scope, target.session.definition, target.session.words, ctx.agent, ctx.callId, true);
     // A name the host finds nobody for reaches no session, and none is made for it.
     if (resolved !== undefined && "nobody" in resolved) return answer(words("said_off", { to: call.to, no_session: true, ...(resolved.near !== undefined ? { near: listOnce(resolved.near) } : {}) }), true);
     const key = resolved?.key ?? target.session.written;
@@ -1843,20 +1843,22 @@ export class Team implements TeamWork {
     return undefined;
   }
 
-  /** The session the host finds for `say`'s words, found once in the run: the order of an answer's calls and the call itself ask the host once. */
-  #resolve(standing: StandingApi, scope: Scope, definition: string, plays: string | undefined): Promise<Resolved> {
-    const key = JSON.stringify([scope.user, scope.chat ?? null, scope.session, definition, plays ?? null]);
-    let found = this.#resolved.get(key);
-    if (found === undefined) {
-      found = standing.resolve(scope, definition, plays);
-      this.#resolved.set(key, found);
-    }
+  /**
+   * The session the host finds for one `say` call's words, found once for that call: the order of its
+   * answer's calls and the say itself ask the host once, and each call asks it anew. `taken`: the say
+   * itself, which lets it go.
+   */
+  #resolve(standing: StandingApi, scope: Scope, definition: string, plays: string | undefined, agent: AgentRef, callId: string, taken = false): Promise<Resolved> {
+    const key = `${agent.id}\u0000${callId}`;
+    const found = this.#resolved.get(key) ?? standing.resolve(scope, definition, plays);
+    if (taken) this.#resolved.delete(key);
+    else this.#resolved.set(key, found);
     return found;
   }
 
-  async named(as: "say" | "drop", words: string, agent: AgentRef): Promise<string[]> {
-    if (as === "drop") {
-      // As `drop` finds it: a helper by its handle, else a session its caller said words to.
+  async named(as: "say" | "agent", words: string, agent: AgentRef, callId: string): Promise<string[]> {
+    if (as === "agent") {
+      // As `agent_message` and `agent_drop` find it: a helper by its handle, else a session its caller said words to.
       const handle = words.trim();
       if (handle === "") return [];
       const member = this.#members.get(handle);
@@ -1870,7 +1872,7 @@ export class Team implements TeamWork {
     if ("window" in target) return ["windows"];
     const scope = this.#chat();
     const standing = this.#d.standing;
-    const resolved = scope === undefined || standing === undefined ? undefined : await this.#resolve(standing, scope, target.session.definition, target.session.words);
+    const resolved = scope === undefined || standing === undefined ? undefined : await this.#resolve(standing, scope, target.session.definition, target.session.words, agent, callId);
     return [`agent:${resolved !== undefined && !("nobody" in resolved) ? resolved.key : target.session.written}`];
   }
 

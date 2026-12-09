@@ -1,16 +1,17 @@
 // What this repository's patch gives pi-ai 1.8.0's estimate and its fitting of a reply's room
-// (`patches/@earendil-works%2Fpi-ai@1.8.0.patch`, 4.86): the characters to a token and an image's characters as
-// options, a model's own (`Model.estimate`), the characters a message is estimated from (`estimateMessageChars`), and the
-// margins of a reply's room and the tokens left for an answer beside its thinking as options of a request. With none
-// given, every number is pi-ai's as before. Tested as pi-ai tests them, so that a move of the pin that loses a hunk
-// fails here. Every text is invented.
+// (`patches/@earendil-works%2Fpi-ai@1.8.0.patch`, 4.86): the characters to a token and an image's characters, or its
+// tokens, as options, a model's own (`Model.estimate`), the characters a message is estimated from
+// (`estimateMessageChars`), the tokens of a number of characters (`estimateCharsTokens`), and the margins of a reply's
+// room and the tokens left for an answer beside its thinking as options of a request. With none given, every number is
+// pi-ai's as before. Tested as pi-ai tests them, so that a move of the pin that loses a hunk fails here. Every text is
+// invented.
 import { describe, expect, test } from "bun:test";
 import { type Api, type AssistantMessage, type Message, type Model, normalizeContext, type SimpleStreamOptions, type Tool, type TranscriptContext } from "@earendil-works/pi-ai";
 import { streamSimple as anthropicSimple } from "@earendil-works/pi-ai/api/anthropic-messages";
 import { streamSimple as bedrockSimple } from "@earendil-works/pi-ai/api/bedrock-converse-stream";
 import { streamSimple as completionsSimple } from "@earendil-works/pi-ai/api/openai-completions";
 import { adjustMaxTokensForThinking, buildBaseOptions, clampMaxTokensToContext, clampThinkingBudgetToAnswerRoom, DEFAULT_CONTEXT_MARGIN } from "@earendil-works/pi-ai/api/simple-options";
-import { DEFAULT_CHARS_PER_TOKEN, DEFAULT_IMAGE_CHARS, estimateContextTokens, estimateMessageChars, estimateMessageTokens, estimateTextTokens } from "@earendil-works/pi-ai/utils/estimate";
+import { DEFAULT_CHARS_PER_TOKEN, DEFAULT_IMAGE_CHARS, estimateCharsTokens, estimateContextTokens, estimateMessageChars, estimateMessageTokens, estimateTextTokens } from "@earendil-works/pi-ai/utils/estimate";
 
 const TOOL: Tool = { name: "note", description: "Fixture: notes a line.", parameters: { type: "object", properties: { line: { type: "string" } }, required: ["line"] } as never };
 const USER: Message = { role: "user", content: [{ type: "text", text: "a".repeat(35) }, { type: "image", data: "", mimeType: "image/png" }], timestamp: 1 };
@@ -63,6 +64,43 @@ describe("the estimate", () => {
     const after: Message = { role: "user", content: "b".repeat(40), timestamp: 2 };
     expect(estimateContextTokens([USER, answered, after], { charsPerToken: 4 }).tokens).toBe(900 + 10);
     expect(estimateContextTokens([USER, answered, after]).tokens).toBe(900 + Math.ceil(40 / 3.5));
+  });
+
+  test("an image given in tokens counts exactly those tokens beside its message's text, at every characters to a token; the characters of a message still count it as its characters", () => {
+    const two: Message = { role: "toolResult", toolCallId: "c-1", toolName: "note", content: [{ type: "image", data: "", mimeType: "image/png" }, { type: "text", text: "a".repeat(35) }, { type: "image", data: "", mimeType: "image/png" }], isError: false, timestamp: 1 } as Message;
+    // Ratios a connection's reports could give, where an image's characters at that ratio come back one token over.
+    for (const charsPerToken of [1000 / 301, 3134 / 997, 7111 / 4093, 2.5, 3.2, 7]) {
+      expect(estimateMessageTokens(USER, { charsPerToken, imageTokens: 1372 })).toBe(Math.ceil(35 / charsPerToken) + 1372);
+      expect(estimateMessageTokens(two, { charsPerToken, imageTokens: 1372 })).toBe(Math.ceil(35 / charsPerToken) + 2 * 1372);
+    }
+    expect(estimateMessageTokens(USER, { charsPerToken: 1000 / 301, imageTokens: 0 })).toBe(11);
+    // It stands over the image's characters; one not a whole number of 0 or more is passed over for them.
+    expect(estimateMessageTokens(USER, { charsPerToken: 5, imageChars: 100, imageTokens: 7 })).toBe(7 + 7);
+    expect(estimateMessageTokens(USER, { charsPerToken: 5, imageChars: 100, imageTokens: 1.5 })).toBe(Math.ceil(135 / 5));
+    expect(estimateMessageChars(USER, { imageChars: 100, imageTokens: 7 })).toBe(135);
+    // A context's estimate counts what follows the newest usage the same way.
+    expect(estimateContextTokens([USER], { charsPerToken: 3134 / 997, imageTokens: 1372 }).tokens).toBe(Math.ceil(35 / (3134 / 997)) + 1372);
+  });
+
+  test("with no image tokens given, a message with images counts number for number as before: its text and its images' characters together, rounded up once", () => {
+    const result: Message = { role: "toolResult", toolCallId: "c-1", toolName: "note", content: [{ type: "text", text: "a".repeat(35) }, { type: "image", data: "", mimeType: "image/png" }, { type: "image", data: "", mimeType: "image/png" }], isError: false, timestamp: 1 } as Message;
+    for (const charsPerToken of [undefined, 1000 / 301, 3134 / 997, 2.5, 3.2]) {
+      const r = charsPerToken ?? 3.5;
+      for (const imageChars of [undefined, 0, 1372 * r, 100]) {
+        const each = imageChars ?? 4800;
+        const options = { ...(charsPerToken !== undefined ? { charsPerToken } : {}), ...(imageChars !== undefined ? { imageChars } : {}) };
+        expect(estimateMessageTokens(USER, options)).toBe(Math.ceil((35 + each) / r));
+        expect(estimateMessageTokens(result, options)).toBe(Math.ceil((35 + 2 * each) / r));
+        expect(estimateContextTokens([USER, result], options).tokens).toBe(Math.ceil((35 + each) / r) + Math.ceil((35 + 2 * each) / r));
+      }
+    }
+  });
+
+  test("the tokens of a number of characters are a text's of that length", () => {
+    for (const chars of [0, 1, 35, 4801]) {
+      expect(estimateCharsTokens(chars)).toBe(estimateTextTokens("a".repeat(chars)));
+      expect(estimateCharsTokens(chars, { charsPerToken: 3134 / 997 })).toBe(estimateTextTokens("a".repeat(chars), { charsPerToken: 3134 / 997 }));
+    }
   });
 });
 

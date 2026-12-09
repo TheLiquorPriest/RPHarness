@@ -10,6 +10,7 @@
 // before it hears a write after it, and a held change is kept; on the harness's SQLite adapter and on Pi's memory
 // storage. Nothing of what went is read through the Session after it, without a reopen; and a task that stays and
 // still reads the outcome of a task of what would go, which it waited on, holds the removal. Every text is invented.
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -19,7 +20,7 @@ import type { SqliteDatabase, SqliteExecutor } from "@earendil-works/chord/sqlit
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { obj, str } from "@earendil-works/pi-schema";
-import { type Conversation, type ConversationId, createRegistry, defineDoc, defineExtension, defineTask, defineTool, type EntryId, Harness, type Storage, type TaskId } from "@earendil-works/pi-durable";
+import { type Conversation, type ConversationId, createRegistry, defineDoc, defineDocFamily, defineExtension, defineTask, defineTool, type EntryId, Harness, type Storage, type TaskId } from "@earendil-works/pi-durable";
 import { MemoryStorage } from "@earendil-works/pi-durable/storage/memory";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { registerStorageConformance } from "@earendil-works/pi-durable/testing";
@@ -480,6 +481,79 @@ test("a task that stays and reads the outcome of a task of another conversation 
     expect(await harness.forget([gone.id], undefined, context)).toMatchObject({ status: "forgotten" });
   } finally {
     reading.on.resolve();
+    await harness.close(context);
+  }
+});
+
+/** A record of the Session's own scope, one per key, as RPH keeps a turn's or a standing session's. */
+const Own = defineDocFamily<{ text: string }, null>({ kind: "fixture.own", version: 1, scope: "session", family: true, initial: () => ({ text: "" }), checkpointWhen: () => false });
+/** A record of the Session's own scope, one alone. */
+const Alone = defineDoc<{ text: string }>({ kind: "fixture.alone", version: 1, scope: "session", initial: () => ({ text: "" }), checkpointWhen: () => true });
+
+/** Rows of the database at `file`, of documents of `kind` keyed `key` and of their revisions, read as stored. */
+function rowsOf(file: string, kind: string, key: string): { documents: number; revisions: number } {
+  const db = new Database(file);
+  try {
+    const documents = db.query<{ n: number }, [string, string]>("SELECT COUNT(*) AS n FROM documents WHERE kind = ? AND key_value = ?").get(kind, key)!.n;
+    const revisions = db.query<{ n: number }, [string, string]>("SELECT COUNT(*) AS n FROM document_revisions WHERE document_id IN (SELECT id FROM documents WHERE kind = ? AND key_value = ?)").get(kind, key)!.n;
+    return { documents, revisions };
+  } finally {
+    db.close();
+  }
+}
+
+test("forget takes the Session's own documents it names in the same step as the conversations, every incarnation and revision, and no read finds them again, before a reopen or after; with plan it counts them and takes nothing", async () => {
+  dir = await mkdtemp(join(tmpdir(), "rph-forget-"));
+  const file = join(dir, "chat.sqlite");
+  let harness = await opened(file);
+  const gone = await made(harness);
+  await said(gone, "Fixture: a conversation that goes.");
+  // Written, changed, retired and made again: two incarnations, each with revisions; another key and the singleton beside it.
+  await harness.commit(async (tx) => void ((await tx.doc(Own, "gone", null)).text = "Fixture: first words."), context);
+  await harness.commit(async (tx) => void ((await tx.doc(Own, "gone", null)).text = "Fixture: changed words."), context);
+  await harness.commit(async (tx) => {
+    await tx.retireDoc(Own, "gone");
+  }, context);
+  await harness.commit(async (tx) => void ((await tx.doc(Own, "gone", null)).text = "Fixture: words made again."), context);
+  await harness.commit(async (tx) => {
+    (await tx.doc(Own, "stays", null)).text = "Fixture: kept words.";
+    (await tx.doc(Alone)).text = "Fixture: alone.";
+  }, context);
+  // Loaded in the Session's cache, as a read leaves it.
+  expect(await harness.snapshot(Own, "gone", context)).toEqual({ text: "Fixture: words made again." });
+  expect(await harness.snapshot(Alone, context)).toEqual({ text: "Fixture: alone." });
+  await harness.close(context);
+  expect(rowsOf(file, "fixture.own", "gone").documents).toBe(2);
+  harness = await opened(file);
+  expect(await harness.snapshot(Own, "gone", context)).toEqual({ text: "Fixture: words made again." });
+
+  const documents = [{ kind: "fixture.own", key: "gone" }, { kind: "fixture.alone" }];
+  const planned = await harness.forget([gone.id], { plan: true, documents }, context);
+  expect(planned).toMatchObject({ status: "planned", conversations: [gone.id], footprint: { conversations: 1 } });
+  expect(planned.status === "planned" && planned.footprint.documents).toBeGreaterThanOrEqual(3);
+  expect(await harness.snapshot(Own, "gone", context)).toEqual({ text: "Fixture: words made again." });
+
+  expect(await harness.forget([gone.id], { documents }, context)).toMatchObject({ status: "forgotten", conversations: [gone.id] });
+  expect(await harness.snapshot(Own, "gone", context)).toBeUndefined();
+  expect(await harness.snapshot(Alone, context)).toBeUndefined();
+  expect(await harness.snapshot(Own, "stays", context)).toEqual({ text: "Fixture: kept words." });
+  expect(await harness.conversation(gone.id, context)).toBeUndefined();
+  // The address takes a new record, which is all it holds.
+  await harness.commit(async (tx) => void ((await tx.doc(Own, "gone", null)).text = "Fixture: afresh."), context);
+  expect(await harness.snapshot(Own, "gone", context)).toEqual({ text: "Fixture: afresh." });
+  await harness.close(context);
+  expect(rowsOf(file, "fixture.own", "gone")).toEqual({ documents: 1, revisions: 1 });
+  expect(rowsOf(file, "fixture.alone", "")).toEqual({ documents: 0, revisions: 0 });
+
+  harness = await opened(file);
+  try {
+    expect(await harness.snapshot(Own, "gone", context)).toEqual({ text: "Fixture: afresh." });
+    expect(await harness.snapshot(Alone, context)).toBeUndefined();
+    expect(await harness.snapshot(Own, "stays", context)).toEqual({ text: "Fixture: kept words." });
+    // Documents alone, with no conversation, go too.
+    expect(await harness.forget([], { documents: [{ kind: "fixture.own", key: "stays" }] }, context)).toMatchObject({ status: "forgotten", conversations: [] });
+    expect(await harness.snapshot(Own, "stays", context)).toBeUndefined();
+  } finally {
     await harness.close(context);
   }
 });

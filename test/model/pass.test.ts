@@ -9,7 +9,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { fauxAssistantMessage, fauxProvider, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
 import type { JsonObject, PassError, PassResult } from "../../src/contract";
 import type { Rig } from "./support";
-import { anthropicStream, anthropicTurn, bodyOf, chatStream, chunk, eventStream, forever, rig, USER } from "./support";
+import { anthropicStream, anthropicTurn, bodyOf, chatStream, chunk, eventStream, failed, forever, rig, USER } from "./support";
 
 const LOOKUP = { type: "function", function: { name: "lookup", description: "Looks a thing up.", parameters: { type: "object", properties: { what: { type: "string" } } } } };
 
@@ -270,5 +270,19 @@ describe("a request passed through", () => {
     stop.abort(new Error("The request was stopped."));
     expect((await pass(made, BODY, null, stop.signal)).error).toEqual({ code: "stopped", detail: "The request was stopped." });
     expect(made.sent.length).toBe(1);
+  });
+
+  test("says each try that failed in the log with its facts, and none for the try that answered", async () => {
+    const made = rig({ script: (_sent, index) => (index < 2 ? failed(503, { error: { message: "Service Unavailable", type: "server_error" } }) : eventStream(chatStream([chunk({ role: "assistant", content: "The wheel broke." }), chunk({}, "stop")]))) });
+    r = made;
+    await made.layer.api.save(USER, { name: "Writer", provider: "openai-compatible", auth: "none", baseUrl: "http://127.0.0.1:8080/v1", model: "served-model" });
+    const heard = await made.clock.settle(pass(made, BODY, null));
+    expect(heard.result?.content).toBe("The wheel broke.");
+    expect(made.sent.length).toBe(3);
+    expect(made.logs).toEqual(["A try at a request passed through failed.", "A try at a request passed through failed."]);
+    expect(made.logFields).toEqual([
+      { connection: "Writer", model: "served-model", failure: "overloaded", status: 503, tries: 1, retries: 2, retried: true, wait: 1_000 },
+      { connection: "Writer", model: "served-model", failure: "overloaded", status: 503, tries: 2, retries: 2, retried: true, wait: 2_000 },
+    ]);
   });
 });

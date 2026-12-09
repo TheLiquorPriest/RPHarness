@@ -563,6 +563,36 @@ test("a carry the disk refuses mid-way says each root it could not carry with th
   }
 });
 
+test("a carry refused by a failure that storage wrapped says the failure beneath first, in its own words, and the wrapper's after", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "rph-carry-"));
+  const transaction = BunSqliteDatabase.prototype.transaction;
+  try {
+    await cp(FIXTURE, dir, { recursive: true });
+    const file = join(dir, CHAT_DATABASE);
+    // From the chat's database's third commit on, a file-size limit refuses each write, beneath a transaction's own failure.
+    let commits = 0;
+    BunSqliteDatabase.prototype.transaction = function <T>(this: BunSqliteDatabase, callback: (transaction: never) => Promise<T>): Promise<T> {
+      if ((this as unknown as { db: { filename: string } }).db.filename !== file) return transaction.call(this, callback as never) as Promise<T>;
+      commits += 1;
+      if (commits < 3) return transaction.call(this, callback as never) as Promise<T>;
+      return transaction.call(this, (async (inside: never) => {
+        await callback(inside);
+        throw new Error("A transaction failed and could not be rolled back.", { cause: Object.assign(new Error("EFBIG: file too large, write"), { code: "EFBIG" }) });
+      }) as never) as Promise<T>;
+    } as typeof transaction;
+    const seats = seatsOver(dir, counting().log);
+    const held = await seats.hold(OWNER, SEAT_SETTINGS);
+    const untold = held.untold?.() ?? [];
+    held.release();
+    expect(untold.length).toBeGreaterThan(0);
+    for (const one of untold) expect(one.unkept).toMatchObject({ code: "seat_uncarried", cause: "EFBIG: file too large, write\nA transaction failed and could not be rolled back." });
+    await seats.close();
+  } finally {
+    BunSqliteDatabase.prototype.transaction = transaction;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("an earlier database a killed process left with its log is carried with what its log held, from a copy; its folder, read-only, keeps every file as it was, byte for byte and name for name; and it is carried and told once", async () => {
   const dir = await mkdtemp(join(tmpdir(), "rph-carry-"));
   const folder = join(dir, SESSIONS, "s1");

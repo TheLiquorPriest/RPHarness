@@ -37,7 +37,7 @@ import { compactChat, finishForgets, type ForgetHooks, forgetSession, type Owner
 import { Seat, type SeatOptions, type SeatTelemetry } from "./seat";
 import { carriedRecords, carryEarlier, type CarriedRecord, type Uncarried } from "./carry";
 import { copyDatabase, copyEarlier, copyShared, openBunSqlite, SeatHeld } from "./sqlite";
-import { errorWords } from "../model/words";
+import { causeWords, errorWords } from "../model/words";
 
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -678,7 +678,7 @@ export class Seats {
           else this.#log.warn(owner.chat !== undefined ? "pi durable reported a failure in a chat's database." : "pi durable reported a failure in a session's database.", { file, kind: report.kind, error });
           // Its storage failed: pi durable closed it. It is let go now, so the next hold opens the database again; what fails after it is told with this cause.
           if (report.kind === "storage_failed") {
-            opening.storageCause ??= error;
+            opening.storageCause ??= causeWords(report.error);
             this.#drop(file, opening);
           }
         },
@@ -696,7 +696,7 @@ export class Seats {
             this.carrying?.({ user: owner.user, chat }, step);
             for (const watcher of carrying.watchers) watcher(step);
           };
-          const causeOf = (error: unknown): string => opening.storageCause ?? errorWords(error);
+          const causeOf = (error: unknown): string => opening.storageCause ?? causeWords(error);
           const all = await roots(owner.user, chat);
           try {
             opening.uncarried = await carryEarlier(seat, { port, user: owner.user, chat, roots: all, named: (await this.named?.(owner.user, chat)) ?? [], folder: dirname(file), log: this.#log, now: this.now, progressMs: settings.progressMs, persistWithinMs: settings.persistWithinMs, commitBytes: settings.carryCommitBytes ?? 1048576, progress, tried: this.#tried, causeOf });

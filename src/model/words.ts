@@ -194,3 +194,20 @@ export function untakenWords(media: keyof typeof UNTAKEN, part: string, model: s
 export function errorWords(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
+
+/**
+ * The cause of a failure told whole: the words of the deepest error beneath it (its `cause`, as far
+ * as the chain goes), then, on a line of their own, its own words where they differ: what a storage
+ * failure that pi durable or SQLite wrapped was, before what wrapped it.
+ */
+export function causeWords(error: unknown): string {
+  const own = errorWords(error);
+  let deepest = error;
+  const seen = new Set<unknown>();
+  while (deepest instanceof Error && deepest.cause !== undefined && deepest.cause !== null && !seen.has(deepest)) {
+    seen.add(deepest);
+    deepest = deepest.cause;
+  }
+  const under = errorWords(deepest);
+  return under === own ? own : `${under}\n${own}`;
+}

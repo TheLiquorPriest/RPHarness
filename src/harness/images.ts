@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { createPiImages } from "@earendil-works/pi-durable/images/pi-images";
 import type { ImageLimits, ImageProcessor, PreparedImage } from "@earendil-works/pi-durable/tools";
 import { compileImages, openImageJob } from "@earendil-works/pi-images";
-import type { Log } from "../contract";
+import type { Clock, Log } from "../contract";
 
 /** pi-images' WebAssembly, as its package exports it. */
 const WASM = "@earendil-works/pi-images/pi-images.wasm";
@@ -77,15 +77,24 @@ export class Images {
   }
 
   /**
-   * A processor for fitting pictures to a model (Pi's `fitImage`, its `fit-images`), found and
+   * A processor for fitting pictures to a model (Pi's `fitImage` and `fitImages`), found and
    * compiled at the first picture it fits, never before: where none is found, each picture goes as it
-   * came, as every picture is had without it.
+   * came, as every picture is had without it. A fit that has not ended `within` milliseconds
+   * (`calls.pictureFitSeconds`), on `clock`, fails, and the fit leaves its picture out.
    */
-  fitting(): ImageProcessor {
+  fitting(clock: Pick<Clock, "setTimeout" | "clearTimeout">, within: () => number | Promise<number>): ImageProcessor {
     return {
       prepare: async (bytes, mimeType, limits) => {
         const processor = await this.processor();
-        return processor === undefined ? { data: Buffer.from(bytes).toString("base64"), mimeType } : processor.prepare(bytes, mimeType, limits);
+        if (processor === undefined) return { data: Buffer.from(bytes).toString("base64"), mimeType };
+        const ms = await within();
+        const late = Promise.withResolvers<never>();
+        const timer = clock.setTimeout(() => late.reject(new Error(`no fit within ${ms} ms`)), ms);
+        try {
+          return await Promise.race([processor.prepare(bytes, mimeType, limits), late.promise]);
+        } finally {
+          clock.clearTimeout(timer);
+        }
       },
     };
   }

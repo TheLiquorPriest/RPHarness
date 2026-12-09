@@ -131,10 +131,10 @@ export class Seats {
   readonly #telemetry: TelemetryContext | undefined;
 
   /** `port`: the host's place for each root session's database; none, and every seat is in memory. `models`: each user's pi-ai models (the model source's `models`). */
-  /** The harness's picture processor, which each seat fits its calls' pictures with (`SeatOptions.pictures`). */
-  readonly #pictures: ImageProcessor | undefined;
+  /** The harness's picture processor for each user, which each of his seats fits its calls' pictures with (`SeatOptions.pictures`). */
+  readonly #pictures: ((user: string) => ImageProcessor) | undefined;
 
-  constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options), models?: (user: string) => Models, approvals?: ApprovalsPort, telemetry?: TelemetryContext, pictures?: ImageProcessor) {
+  constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options), models?: (user: string) => Models, approvals?: ApprovalsPort, telemetry?: TelemetryContext, pictures?: (user: string) => ImageProcessor) {
     this.#pictures = pictures;
     this.#port = port;
     // Nothing reaches the host's telemetry but through the harness's own context (`telemetry-guard.ts`); one the harness made already is that context.
@@ -282,7 +282,7 @@ export class Seats {
         progressMs: settings.progressMs,
         persistWithinMs: settings.persistWithinMs,
         ...this.#modelsOf(owner.user),
-        ...(this.#pictures !== undefined ? { pictures: this.#pictures } : {}),
+        ...(this.#pictures !== undefined ? { pictures: this.#pictures(owner.user) } : {}),
         unkept: (conversation, of, error) => this.#unkept(conversation, of, error),
         report: (report) => this.#log.warn("pi durable reported a failure in a session's seat in memory.", { session: owner.session, kind: report.kind, error: report.error instanceof Error ? report.error.message : String(report.error) }),
       });
@@ -348,7 +348,7 @@ export class Seats {
         ...(settings.checkpointPages !== undefined ? { checkpointPages: settings.checkpointPages } : {}),
         ...(readOnly ? { readOnly: true } : {}),
         ...this.#modelsOf(owner.user),
-        ...(this.#pictures !== undefined ? { pictures: this.#pictures } : {}),
+        ...(this.#pictures !== undefined ? { pictures: this.#pictures(owner.user) } : {}),
         takenUp: (kind) => settings.resumeJobs && kind === "rph.job",
         unkept: (conversation, of, error) => this.#unkept(conversation, of, error),
         lost: (conversation, kind, model) => this.#log.warn("A run taken up after a restart was ended: the model it ran on is no longer among its user's. What it was part of goes on in a new run, on the model its agent has now.", { file, conversation, ...(kind !== undefined ? { owner: kind } : {}), model }),

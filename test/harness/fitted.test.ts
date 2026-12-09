@@ -7,7 +7,7 @@
 // fitted again at each turn, or by a process started again, gives every request the same bytes, and
 // the provider's cached start holds without keeping the fitted picture anywhere (the ruling on
 // commit 8). Every text and picture is invented.
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { fitImage } from "@earendil-works/pi-durable/images/fit";
 import { DEFAULT_IMAGE_LIMITS } from "@earendil-works/pi-durable/tools";
 import type { Log } from "../../src/contract";
@@ -81,6 +81,51 @@ test("a picture of the host's prompt is fitted to what the model takes, and one 
     expect(parts[2]).toEqual({ type: "text", text: "[A picture stood here (image/png). It could not be made ready for your model, so it was left out.]" });
   } finally {
     await s.close();
+  }
+});
+
+/**
+ * Plays `turn` to its end, the clock moved a second whenever the event loop has turned with nothing
+ * left to do: what waits on a timer is reached with no real time spent, and what waits on the files
+ * goes on between.
+ */
+async function onTheClock<T>(clock: { idle(): Promise<void>; advance(ms: number): void }, turn: Promise<T>): Promise<T> {
+  let done = false;
+  const settled = turn.finally(() => {
+    done = true;
+  });
+  for (let turns = 0; !done && turns < 10_000; turns += 1) {
+    await clock.idle();
+    if (!done) clock.advance(1_000);
+  }
+  return settled;
+}
+
+test("a picture whose fit does not end within calls.pictureFitSeconds is left out with its line, in a tool's answer and in the host's prompt alike, and the work goes on", async () => {
+  // A processor that never answers: as a decode that never ends would.
+  const stuck = spyOn(Images.prototype, "processor").mockResolvedValue({ prepare: () => new Promise(() => undefined) });
+  try {
+    const s = await stage({
+      config: "calls:\n  pictureFitSeconds: 2\n",
+      files: { ".agents/lead.md": LEAD_FILE.replace(/^tools: \[(.*)\]$/m, "tools: [$1, lamp_photo]") },
+      tools: { lamp_photo: { tier: "read", description: "Fixture: a picture of the lamp room.", run: async () => ({ content: [{ type: "text", text: "The lamp room." }, picture(2100, 1)] }) } },
+      answers: [{ pieces: [{ call: "lamp_photo", args: {}, id: "p-1" }] }, { pieces: [{ text: "<reply>The lamp is lit.</reply>" }] }],
+    });
+    try {
+      const prompt = [{ role: "user" as const, content: [{ type: "text" as const, text: "Fixture: the stair." }, picture(2100, 1)] }];
+      expect((await onTheClock(s.clock, s.turn(request("t1", { lead: "lead", prompt })))).outcome.status).toBe("released");
+      const sent = s.model.requests[0]!.messages.find((message) => message.role === "user" && Array.isArray(message.content) && message.content.some((part) => part.type === "text" && part.text === "Fixture: the stair."));
+      expect(sent?.role === "user" && Array.isArray(sent.content) ? sent.content.at(-1) : undefined).toEqual({ type: "text", text: "[A picture stood here (image/png). It could not be made ready for your model, so it was left out.]" });
+      const read = s.model.requests[1]!.messages.find((message) => message.role === "toolResult")?.content ?? [];
+      expect(read).toEqual([
+        { type: "text", text: "The lamp room." },
+        { type: "text", text: "[The pictures in lamp_photo's answer were fitted to what your model takes: made smaller, converted, or left out where one could not be made ready. Pictures left out: 1.]" },
+      ]);
+    } finally {
+      await s.close();
+    }
+  } finally {
+    stuck.mockRestore();
   }
 });
 

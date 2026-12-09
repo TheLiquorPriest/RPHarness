@@ -2124,7 +2124,7 @@ export class Turn {
   /** The prompt's messages with their pictures fitted to what `model` takes (`fitPrompt`), one that cannot be made ready standing as its line of `.prompts/notices.md`. */
   async #fitPictures(messages: readonly AgentMessage[], model: Model<Api>): Promise<AgentMessage[]> {
     const words = lines(await this.#guidance?.part("notices"));
-    return fitPrompt(messages, model, this.#c.pictures.images.fitting(), (type) => words?.line("notice_picture_left_out", { type }));
+    return fitPrompt(messages, model, this.#c.pictures.images.fitting(this.#c.env.clock, () => this.#settings.model.pictureFit), (type) => words?.line("notice_picture_left_out", { type }));
   }
 
   #picturesLeft(agent: AgentRef, parent: ParentCall | undefined, pictures: readonly { message: number; count: number }[]): void {

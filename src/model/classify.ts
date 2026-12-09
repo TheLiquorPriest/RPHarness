@@ -173,9 +173,8 @@ export function classifiesOn(deps: CallDeps, connection: Connection, kind: Provi
     const own = deps.pi.getProvider(kind.id);
     const classify = own?.classify;
     if (own === undefined || classify === undefined) return fail({ code: "classifies_none", connection: connection.name, provider: kind.id });
-    // An address its own auth gave stands over the connection's, as for a chat call; any other a model names is left aside. A kind that takes no address of a connection's goes to its provider's: the catalogue's for the model, or for one newer than it, where its classifiers of the model's API are.
-    const providerAddress = deps.pi.getModelOfType("classifier", kind.id, model.id)?.baseUrl ?? catalogueAddress(deps, kind, model.api) ?? "";
-    const baseUrl = given.has(model.baseUrl) ? model.baseUrl : kind.takesAddress ? (connection.baseUrl ?? providerAddress) : providerAddress;
+    // An address its own auth gave stands over the connection's, as for a chat call; any other a model names is left aside (`addressOf`).
+    const baseUrl = given.has(model.baseUrl) ? model.baseUrl : (addressOf(deps, connection, kind, model.id, model.api) ?? "");
     const sent: ClassifierModel<ClassifierApi> = { ...model, provider: kind.id, baseUrl };
     const { [CLASSIFY_CALL]: _record, ...rest } = (options ?? {}) as ClassifierOptions & Record<string, unknown>;
     // A model with a price: a call on it with no bill of its provider's is reckoned, not unpriced.
@@ -287,19 +286,31 @@ function catalogueAddress(deps: Pick<CallDeps, "pi">, kind: ProviderKind, api: s
 }
 
 /**
+ * Where a question to a classifier model goes: the connection's address, for a kind that takes one; else the catalogue's
+ * for the model; else where its provider's catalogue classifiers of the model's API go, or its provider's own address.
+ * None where none of them is known.
+ */
+function addressOf(deps: Pick<CallDeps, "pi">, connection: Connection, kind: ProviderKind, id: string, api: string): string | undefined {
+  const set = kind.takesAddress ? connection.baseUrl : undefined;
+  if (set !== undefined && set !== "") return set;
+  const own = deps.pi.getModelOfType("classifier", kind.id, id)?.baseUrl;
+  return own !== undefined && own !== "" ? own : catalogueAddress(deps, kind, api);
+}
+
+/**
  * The classifier model a connection answers with: pi's catalogue's, or, for one it does not list, one made on the API
- * `rules.classifier.api` names among those its provider's classifier models speak, sent where those of that API are.
- * Where no address can be known for it, it is not asked at all.
+ * `rules.classifier.api` names among those its provider's classifier models speak. Where no address can be known for
+ * it (`addressOf`), whichever it is, it is not asked at all.
  */
 function classifierModel(deps: CallDeps, connection: Connection, kind: ProviderKind, id: string, api: string | undefined): ClassifierModel<ClassifierApi> | ClassifyFailure {
-  const listed = deps.pi.getModelOfType("classifier", providerIdOf(connection.id), id);
-  if (listed !== undefined) return listed;
   const apis = classifierApis(deps, kind);
   const unknown: ClassifyFailure = { code: "unknown_model", connection: connection.name, model: id, apis, ...(api !== undefined ? { api } : {}) };
+  const listed = deps.pi.getModelOfType("classifier", providerIdOf(connection.id), id);
+  if (listed !== undefined) return addressOf(deps, connection, kind, id, listed.api) === undefined ? unknown : listed;
   if (api === undefined || !apis.includes(api)) return unknown;
+  const address = addressOf(deps, connection, kind, id, api);
+  if (address === undefined) return unknown;
   // Nothing is known of it but its id and the way it is spoken to: no price (its provider's bill stands where it gives one), no window, and text alone.
-  const address = (kind.takesAddress ? connection.baseUrl : undefined) ?? catalogueAddress(deps, kind, api);
-  if (address === undefined || address === "") return unknown;
   return { type: "classifier", id, name: id, api, provider: providerIdOf(connection.id), baseUrl: address, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 0 };
 }
 

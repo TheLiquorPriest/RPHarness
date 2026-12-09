@@ -10,6 +10,8 @@
 
 import { describe, expect, test } from "bun:test";
 import { InMemoryTelemetryContext } from "@earendil-works/pi-telemetry";
+import type { Provider } from "@earendil-works/pi-ai";
+import { builtInProviders } from "../../src/model/kinds";
 import { UnmadeCall } from "../../src/model/unmade";
 import type { ClassifyEvent } from "../../src/model/classify";
 import { CLASSIFIER_PART, type Rig, TEST_PROMPT, USER, bodyOf, failed, json, rig } from "./support";
@@ -179,5 +181,18 @@ describe("classify", () => {
       expect({ provider, tries: newer.tries, calls: newer.usage?.calls, sent: r.sent.length, url: r.sent[1]?.url }).toEqual({ provider, tries: 1, calls: 1, sent: 2, url: r.sent[0]!.url });
       await r.done();
     }
+  });
+
+  test("a classifier with no address to be known, though pi's catalogue lists it, is not asked: nothing is sent, no call is counted, and the cause is the one a newer model's is", async () => {
+    // TypeSafe's provider as pi gives it, but for its catalogue classifiers' addresses, emptied.
+    const typesafe = builtInProviders().find((p) => p.id === "typesafe")!;
+    const emptied: Provider = { ...typesafe, getAllModels: () => (typesafe.getAllModels?.() ?? []).map((m) => (m.type === "classifier" ? { ...m, baseUrl: "" } : m)) };
+    const r = rig({ script: () => answered(0.6), global: GLOBAL, providers: [emptied] });
+    await r.layer.api.save(USER, { name: "Safe", provider: "typesafe", auth: "key", model: "jev-latest" }, KEY);
+    const result = await r.layer.classify!({ ...ASK, connection: "Safe", model: "jev-latest" }, { scope: { user: USER } });
+    expect(result).toEqual({ status: "failed", failure: { code: "unknown_model", connection: "Safe", model: "jev-latest", apis: ["typesafe-system-one"] }, tries: 0 });
+    expect(await r.layer.classifierCannot!(USER, { connection: "Safe", model: "jev-latest" })).toMatchObject({ code: "unknown_model" });
+    expect(r.sent).toHaveLength(0);
+    await r.done();
   });
 });

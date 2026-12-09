@@ -193,7 +193,7 @@ if (process.env.JOB_CHILD !== undefined) {
     await s.trace.seen(() => s.trace.of("job").some((record) => record.event.job.state === "done"));
     expect((await s.harness.jobs.list({ user: USER })).jobs[0]).toMatchObject({ state: "done", report: "The ledger is indexed." });
     // The job's own run was ended at the open, though jobs go on after a restart: the model it named is no longer there.
-    expect(s.logged.filter((line) => line.message === "A run an earlier build left at work was ended as its database was opened; the job or turn it belonged to can go on from its record." && line.fields?.owner === "rph.job")).toHaveLength(1);
+    expect(s.logged.filter((line) => line.message === "A run an earlier build left at work was ended as its database was opened; the turn, job, talk or standing session it was part of goes on from its record, where it can still be gone on with." && line.fields?.owner === "rph.job")).toHaveLength(1);
     expect(s.logged.filter((line) => line.message.startsWith("A run a restart cut off was ended"))).toEqual([]);
     expect(s.trace.of("resumed").find((record) => "agents" in record.event)?.event).toMatchObject({ run: "job", after: "restart" });
     expect(runs.count).toBe(0);

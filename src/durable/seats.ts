@@ -235,7 +235,7 @@ export class Seats {
         ...this.#modelsOf(owner.user),
         takenUp: (kind) => settings.resumeJobs && kind === "rph.job",
         ended: (conversation, kind, earlier) =>
-          this.#log.warn(earlier ? "A run an earlier build left at work was ended as its database was opened; the job or turn it belonged to can go on from its record." : "A run a restart cut off was ended when its database was opened again: nothing takes it up after a restart.", { file, conversation, ...(kind !== undefined ? { owner: kind } : {}) }),
+          this.#log.warn(earlier ? "A run an earlier build left at work was ended as its database was opened; the turn, job, talk or standing session it was part of goes on from its record, where it can still be gone on with." : "A run a restart cut off was ended when its database was opened again: nothing takes it up after a restart.", { file, conversation, ...(kind !== undefined ? { owner: kind } : {}) }),
         report: (report) => {
           const error = report.error instanceof Error ? report.error.message : String(report.error);
           // A model call RPH's stop cut off while the model answered is no failure of the database: the call is ended there, and the work goes on from what it holds.

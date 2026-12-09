@@ -37,7 +37,7 @@ type Shape = "turn" | "talk" | "job" | "halted";
 const ONCE = "calls:\n  retryWaitSeconds: 0\n  refusalRetries: 0\n";
 const REFUSED = { pieces: [{ thinking: "Fixture thought." }], end: { error: "This request was blocked as it seems to violate the provider's Terms of Service. Fixture words.", stop: "refusal" } };
 /** The words the open logs a run an earlier build left at work with. */
-const EARLIER_ENDED = "A run an earlier build left at work was ended as its database was opened; the job or turn it belonged to can go on from its record.";
+const EARLIER_ENDED = "A run an earlier build left at work was ended as its database was opened; the turn, job, talk or standing session it was part of goes on from its record, where it can still be gone on with.";
 
 if (process.env.CRASH_CHILD !== undefined) {
   // The process that is killed: it starts the shape's run, which calls the tool that never finishes; `halted`: a turn refused once, which halts, and the process closes RPH and ends. `CRASH_EARLIER`: as the build before the seat ran on the real model.

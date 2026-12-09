@@ -248,7 +248,7 @@ if (process.env.STANDING_CHILD !== undefined) {
   test("a stretch an earlier build left at work is ended as its database is opened, in its own words, and settled `cut` as one this build left: the next stretch goes on from its record on the real model, and nothing the earlier build wrote is rewritten", async () => {
     const { sent, logged, file, before } = await cutAndGoneOn(true);
     expect(sent).toEqual(SENT);
-    expect(logged.filter((message) => message.startsWith("A run an earlier build left at work was ended"))).toHaveLength(1);
+    expect(logged.filter((message) => message === "A run an earlier build left at work was ended as its database was opened; the turn, job, talk or standing session it was part of goes on from its record, where it can still be gone on with.")).toHaveLength(1);
     expect(logged.filter((message) => message.startsWith("A run a restart cut off was ended"))).toEqual([]);
     await seats!.close();
     seats = undefined;

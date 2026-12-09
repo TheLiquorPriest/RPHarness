@@ -3,7 +3,7 @@
 // kit failing hosts wrapped to break the jail.
 
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
@@ -207,6 +207,14 @@ describe("folder host", () => {
     expect((await stat(join(place, "host", "user", createHash("sha256").update(scope.user).digest("hex"), "secrets"))).mode & 0o777).toBe(0o700);
     const anywhere = await host.files.find(scope, { by: "grep", pattern: "sk-kit", path: "@global/" });
     expect(hitsOf(anywhere)).toEqual([]);
+  });
+
+  test("a secrets folder that was there before, open to others, is its owner's alone after a save", async () => {
+    const folder = join(place, "host", "user", createHash("sha256").update(scope.user).digest("hex"), "secrets");
+    await mkdir(folder, { recursive: true });
+    await chmod(folder, 0o755);
+    await host.models.saveSecrets(scope, { v: 1 as const, keys: { "kit-conn": "sk-kit-0000000000000000" }, signins: {} });
+    expect([(await stat(folder)).mode & 0o777, (await stat(join(folder, "secrets.json"))).mode & 0o777]).toEqual([0o700, 0o600]);
   });
 
   test("lore is read as its reader may know it: a character reads what anyone may know, what it is named for, and what is behind a gate that holds", async () => {

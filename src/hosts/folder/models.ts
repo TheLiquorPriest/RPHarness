@@ -26,9 +26,10 @@ export function folderModels(site: Site): ModelsPort {
       disk.inOrder(async (place) => {
         const folder = await secretsFolderOf(scope);
         const file = join(folder, "secrets.json");
-        // The folder is made only its owner may enter, and the file only he may read, each from its making on (a file written whole is a new file each time).
+        // The folder is made only its owner may enter, and the file only he may read, each from its making on (a file written whole is a new file each time); a folder that was there before is made his alone too.
         await place.one(file, async () => {
           await disk.folder(folder, 0o700);
+          await disk.mode(folder, 0o700);
           await writeJson(disk, file, doc, 0o600);
         });
       }),

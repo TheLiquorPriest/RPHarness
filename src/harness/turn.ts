@@ -248,6 +248,12 @@ function changesText(layout: TemplatePart | undefined, changed: readonly { part:
 }
 
 /** What every turn of a harness shares. */
+/** The owner's stops of the turns a close left (`Turn.stop` while the close goes on): each is waited for before the session files are kept, and none after that counts (`open` false), so the close writes nothing after. */
+export interface LeftStops {
+  open: boolean;
+  pending: Set<Promise<unknown>>;
+}
+
 export interface TurnCore {
   env: Environment;
   ids(): string;
@@ -270,6 +276,8 @@ export interface TurnCore {
   fields: PartFields;
   /** The root sessions' seats (build 2): the turn's agents run on its session's, kept where the host gives it a place, else in memory. */
   seats: Seats;
+  /** The owner's stops of turns the harness's close left: what the close waits for, and whether one still counts. None: no close leaves a turn. */
+  leftStops?: LeftStops;
   /** The chat's standing sessions: the turn's run is the cause of the stretches its words wake, and its lead is the session `<its definition>` while it works. */
   standing: Standing;
   /** The process's shared windows, which every run of the harness reaches its windows through. None: the turn's have their own. */
@@ -537,8 +545,10 @@ export class Turn {
   #left = false;
   /** The conversation of the lead's run on the session's seat, once known. */
   #conversation: ConversationId | undefined;
-  /** The owner's stop of the run a close left, once it is being kept (`#stopLeft`). */
+  /** The owner's stop of the run a close left, once it is begun (`#stopLeft`): whether it won, the run kept to be ended at the next open or stopped in its database. */
   #stopKept: Promise<boolean> | undefined;
+  /** Its end was kept as a restart's, the run left parked: a stop of it that wins after says it was stopped. */
+  #keptAsLeft = false;
   /** The turn's work is over: nothing of it is kept warm after. */
   #played = false;
   /** Fires as the turn is stopped: what stops work the turn starts outside a tool call (a sub-agent made again as the run goes on). */
@@ -650,8 +660,8 @@ export class Turn {
       const notices = unopened ? lines(await this.#guidance?.part("tool-notices").catch(() => undefined)) : undefined;
       outcome = cut ? this.#outcome({ status: "stopped" }) : this.#outcome({ status: "failed", error: { code: "failed", detail: seatFailureWords(error, (name, fields) => notices?.line(name, fields)) ?? errorWords(error) } });
     }
-    // Left by RPH's orderly stop, its reply not out: the run is parked as it stood, and the host is told the application stopped and the turn can be gone on with. Stopped by the owner meanwhile, it ends stopped, its run kept to be ended at the next open (`#stopLeft`).
-    if (this.#left && !this.#desk.released) outcome = this.#stopped ? this.#outcome({ status: "stopped" }) : this.#outcome({ status: "failed", error: { code: "closed", ...(this.#lastText !== undefined ? { text: this.#lastText } : {}) } });
+    // Left by RPH's orderly stop, its reply not out: the run is parked as it stood, and the host is told the application stopped and the turn can be gone on with. Stopped by the owner meanwhile, it ends stopped once his stop won (`#stopLeft`); where it could not, it is told as it is, left parked.
+    if (this.#left && !this.#desk.released) outcome = (await this.#stopWon()) ? this.#outcome({ status: "stopped" }) : this.#outcome({ status: "failed", error: { code: "closed", ...(this.#lastText !== undefined ? { text: this.#lastText } : {}) } });
     this.#played = true;
     this.#keep?.stop();
     // A run with no reply whose session's lines could not be written says so to the chat: they are tried once more first.
@@ -675,9 +685,10 @@ export class Turn {
     const begun = this.#file?.log.turn(this.scope.turn);
     if (begun !== undefined && !this.#refusedResume) this.#file?.add({ type: "spent", parent: begun.id, turn: begun.turn, usage: { ...this.#budget.used }, rounds: this.#budget.rounds, limits: { usage: { ...this.#limits.used }, rounds: this.#limits.rounds }, ms: (this.#earlier?.ms ?? 0) + env.clock.now() - this.#startedAt });
     // A run that ended unfinished, its reply not released, is kept to be gone on with (`Harness.resumable`), as the settings say.
-    const cause = this.#desk.released ? undefined : this.#leftOnly() ? "restart" : haltCauseOf(outcome);
+    const cause = this.#desk.released ? undefined : this.#left && !(await this.#stopWon()) ? "restart" : haltCauseOf(outcome);
     if (begun !== undefined && !this.#refusedResume && cause !== undefined && this.#settings.resume.turns && this.#workFrom !== undefined && this.#leadOn !== undefined) {
       const shown = this.#channels.map((channel) => channel.shown).find((text) => text !== "") ?? "";
+      if (cause === "restart" && this.#left) this.#keptAsLeft = true;
       this.#file?.add({ type: "halted", parent: begun.id, turn: begun.turn, cause, ...(outcome.error !== undefined ? { error: outcome.error as unknown as JsonObject } : {}), ...(outcome.limit !== undefined ? { limit: outcome.limit as unknown as JsonObject } : {}), shown, lead: { definition: this.#req.lead, ...this.#leadOn }, from: this.#workFrom, whole: this.#seat?.seat.kept === true });
     }
     await this.#batches?.settled();
@@ -744,14 +755,57 @@ export class Turn {
   /**
    * The owner's stop of a run the close is leaving, or has left, parked: kept with the session's list
    * of runs, so that its database's next open ends it before anything can take it up (the database is
-   * shut, or shutting, under the close). Begun at once, so the close waits for it to be kept; once.
+   * shut, or shutting, under the close); where the store would not keep it, the run is stopped in its
+   * database, opened for it. Begun at once, and waited for by the close; once. One the close no longer
+   * takes (its session files kept) wins nothing: the run stays parked, as the close left it. A turn
+   * whose end was already kept as left parked is marked stopped once it won.
    */
-  #stopLeft(): Promise<unknown> {
+  #stopLeft(): Promise<boolean> {
+    if (this.#stopKept !== undefined) return this.#stopKept;
+    const left = this.#c.leftStops;
+    if (left !== undefined && !left.open) return (this.#stopKept = Promise.resolve(false));
+    const work = this.#stopWins();
+    this.#stopKept = work;
+    if (left !== undefined) {
+      left.pending.add(work);
+      void work.finally(() => left.pending.delete(work));
+    }
+    return work;
+  }
+
+  async #stopWins(): Promise<boolean> {
     const conversation = this.#conversation;
     const records = this.#c.seats.records;
-    if (conversation === undefined || records === undefined) return Promise.resolve();
-    this.#stopKept ??= records.stopAtOpen({ user: this.scope.user, ...(this.scope.chat !== undefined ? { chat: this.scope.chat } : {}), session: this.scope.session }, conversation, this.run);
-    return this.#stopKept;
+    if (conversation === undefined) return false;
+    const owner = { user: this.scope.user, ...(this.scope.chat !== undefined ? { chat: this.scope.chat } : {}), session: this.scope.session };
+    let won = (await records?.stopAtOpen(owner, conversation, this.run)) === true;
+    if (!won) {
+      try {
+        const held = await this.#c.seats.hold(owner, this.#settings.durable);
+        try {
+          won = await held.seat.stop(conversation, held.seat.own);
+        } finally {
+          held.release();
+        }
+      } catch (error) {
+        this.#c.env.log.warn("The owner's stop of a turn left at a close could be neither kept nor made in its session's database; its run stays parked.", { session: this.scope.session, turn: this.scope.turn, error: errorWords(error) });
+      }
+    }
+    if (won && this.#keptAsLeft) {
+      await this.#c.book.with(this.scope, async (file) => {
+        const last = file.log.lastWorked(this.scope.turn);
+        if (last?.type !== "halted" || last.cause !== "restart") return;
+        const { id: _id, at: _at, ...halted } = last;
+        file.add({ ...halted, cause: "stopped" });
+        await file.settled();
+      });
+    }
+    return won;
+  }
+
+  /** Whether the owner's stop of a run the close left won (false where he did not stop it). */
+  async #stopWon(): Promise<boolean> {
+    return this.#left && this.#stopped && (await (this.#stopKept ?? Promise.resolve(false)));
   }
 
   /** Whether the turn was stopped, or its own time ran out: nothing more of it starts. */

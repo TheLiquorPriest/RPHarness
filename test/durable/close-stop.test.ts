@@ -2,9 +2,11 @@
 // at work in a tool call or a model call, the harness's close begun, and the owner's stop asked 0 to 50 ms into it.
 // From the close's first step to its last his stop wins: started again, nothing waits to be taken up,
 // a turn is not offered parked, and a stop that answers true leaves no run parked. One asked once the
-// close is done comes after it, and the run stays parked, as the close left it. Every text is invented.
+// close is done comes after it, and the run stays parked, as the close left it. A stop the store
+// will not keep stops the run in its database instead, and a turn is told stopped only once one of the
+// two is done. Every text is invented.
 import { expect, test } from "bun:test";
-import type { RunScope, TurnOutcome } from "../../src/contract";
+import type { Environment, RunScope, StorePort, TurnOutcome } from "../../src/contract";
 import { CHAT, type HostToolFixture, request, stage, USER, WatchedSink } from "../harness/support";
 
 const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [lamp_check]\n---\nFixture keeper: you look after the lamp.\n";
@@ -59,6 +61,8 @@ for (const [what, point] of [["turn", "tool"], ["turn", "model"], ["talk", "tool
           // It ends stopped, or, where its answer had already said the application stopped, as that said: never failed for the closing.
           expect({ where, ended: outcome?.status === "stopped" ? "stopped" : outcome?.error?.code }).toEqual({ where, ended: outcome?.status === "stopped" ? "stopped" : "closed" });
           if (outcome?.status === "stopped") expect({ where, cause: resumable?.cause }).toEqual({ where, cause: "stopped" });
+          // A stop that won after the turn had answered that the application stopped: offered as he left it, stopped.
+          if (resumable !== undefined && waiting.length === 0) expect({ where, cause: resumable.cause }).toEqual({ where, cause: "stopped" });
         } else {
           if (during) expect({ where, answered }).toEqual({ where, answered: true });
           if (answered === true) expect({ where, waiting }).toEqual({ where, waiting: [] });
@@ -69,3 +73,57 @@ for (const [what, point] of [["turn", "tool"], ["turn", "model"], ["talk", "tool
     }
   }, 120_000);
 }
+
+test("the owner's stop of a turn's run, asked 0 to 50 ms into RPH's close while the store refuses every write of a stop, stops the run in its database instead: told stopped only where it is stopped, and what waits and what is offered agree", async () => {
+  for (const point of ["tool", "model"] as const) {
+    for (const delay of DELAYS) {
+      const asked = Promise.withResolvers<void>();
+      const hangs: HostToolFixture = {
+        tier: "read",
+        description: "Fixture: checks the lamp.",
+        run: () => {
+          asked.resolve();
+          return new Promise(() => undefined);
+        },
+      };
+      const silent = (): Promise<never> => {
+        asked.resolve();
+        return new Promise<never>(() => undefined);
+      };
+      const refusing = (store: StorePort): StorePort =>
+        new Proxy(store, {
+          get(target, prop, receiver) {
+            const inner = Reflect.get(target, prop, receiver);
+            if (typeof inner !== "function") return inner;
+            if (prop !== "set") return inner.bind(target);
+            return async (...args: unknown[]) => {
+              if (String(args[1]).startsWith("durable/stops/")) throw new Error("Fixture: the store is down.");
+              return (inner as (...a: unknown[]) => Promise<unknown>).apply(target, args);
+            };
+          },
+        });
+      const s = await stage({ durable: true, files: FILES, tools: { lamp_check: hangs }, around: (env: Environment) => ({ ...env, store: refusing(env.store) }), answers: [point === "tool" ? { pieces: [{ call: "lamp_check", args: {}, id: "l-1" }] } : silent] });
+      try {
+        const stop = new AbortController();
+        const going = s.harness.answer(request("t1", { lead: "keeper" }), new WatchedSink(), stop.signal);
+        await asked.promise;
+        const closing = s.harness.close();
+        if (delay > 0) await Bun.sleep(delay);
+        stop.abort();
+        await closing;
+        const outcome = await going;
+        await s.restart(true);
+        const waiting = await s.harness.live.waiting(USER, CHAT);
+        const resumable = await s.harness.resumable(request("t1").scope);
+        const where = `turn in its ${point} call, ${delay} ms`;
+        expect({ where, parked: resumable?.parked === true }).toEqual({ where, parked: waiting.length > 0 });
+        // Told stopped only where his stop won: nothing waits, and it is offered as stopped.
+        if (outcome.status === "stopped") expect({ where, waiting, cause: resumable?.cause }).toEqual({ where, waiting: [], cause: "stopped" });
+        else expect({ where, ended: outcome.error?.code }).toEqual({ where, ended: "closed" });
+        if (resumable !== undefined && waiting.length === 0) expect({ where, cause: resumable.cause }).toEqual({ where, cause: "stopped" });
+      } finally {
+        await s.close();
+      }
+    }
+  }
+}, 120_000);

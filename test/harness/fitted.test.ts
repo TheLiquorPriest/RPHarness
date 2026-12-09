@@ -16,7 +16,7 @@ import { DEFAULT_IMAGE_LIMITS } from "@earendil-works/pi-durable/tools";
 import type { JsonValue, Log } from "../../src/contract";
 import { Images } from "../../src/harness/images";
 import { LEAD_FILE } from "../lead-file";
-import { png, request, stage } from "./support";
+import { CHARACTER, CHAT, png, request, stage } from "./support";
 
 const QUIET: Log = { debug: () => undefined, info: () => undefined, warn: () => undefined, error: () => undefined };
 
@@ -189,6 +189,25 @@ test("on the real processor, a fit past calls.pictureFitSeconds is ended with it
     watching.mockRestore();
   }
 }, 30_000);
+
+test("a picture file_read gives back is fitted as any tool's answer is, on the worker, and the file's bytes are told a picture by the one module the harness found, at the place given", async () => {
+  const s = await stage({
+    files: { ".agents/keeper.md": KEEPER.replace("tools: [lamp_photo]", "tools: [file_read]") },
+    answers: [{ pieces: [{ call: "file_read", args: { path: "persistent-workspace/lamp.png" }, id: "r-1" }] }, { pieces: [{ text: "<reply>The lamp is lit.</reply>" }] }],
+  });
+  try {
+    const folder = join(s.dir, "files", "chats", CHARACTER, CHAT, "persistent-workspace");
+    await mkdir(folder, { recursive: true });
+    await writeFile(join(folder, "lamp.png"), png(2100, 1));
+    expect((await s.turn(request("t1", { lead: "keeper" }))).outcome.status).toBe("released");
+    const read = s.model.requests[1]!.messages.find((message) => message.role === "toolResult")?.content ?? [];
+    expect(Array.isArray(read) ? read.flatMap((part) => (part.type === "image" ? [widthOf(part.data)] : [])) : []).toEqual([2000]);
+    expect(Array.isArray(read) ? read.at(-1) : undefined).toEqual({ type: "text", text: "[The pictures in file_read's answer were fitted to what your model takes: made smaller, converted, or left out where one could not be made ready. Pictures it holds now: 1.]" });
+    expect(s.logged.filter((line) => line.message === "The picture processor was found.")).toHaveLength(1);
+  } finally {
+    await s.close();
+  }
+});
 
 test("where no worker can start, pictures are fitted on the harness's own thread, a host's and a tool's alike, and the log says so once", async () => {
   const s = await stage({

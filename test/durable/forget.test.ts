@@ -49,7 +49,7 @@ test("a plan takes nothing; a forget takes the session's conversations and nothi
   expect((planned as { bytes: number }).bytes).toBeGreaterThan(0);
   expect((await s.harness.sessions.get(at("s1", "t1")))?.turns).toBe(1);
   expect(await s.harness.sessions.forget(at("s1", "t1"))).toEqual({ ...planned, done: true });
-  expect(await s.harness.sessions.forget(at("s1", "t1"))).toEqual({ session: "s1", refused: "none" });
+  expect(await s.harness.sessions.forget(at("s1", "t1"))).toEqual({ session: "s1", refused: "none", earlier: [] });
   expect((await s.turn(request("t3", { lead: "lead", scope: at("s2", "t3"), parent: "t2", carry: "continuing" }))).outcome.status).toBe("released");
   expect((await s.harness.sessions.get(at("s2", "t3")))?.turns).toBe(2);
   await s.harness.close();
@@ -96,5 +96,22 @@ test("a forget of a session whose earlier database its chat's could not carry sa
   const standing = join(dir, "files", "chats", CHARACTER, CHAT, "sessions", "st-gm", "rph.sqlite");
   await writeFile(standing, "Fixture: not a database.");
   const s = (open = await stageAt(dir, { durable: true, config: "durable:\n  resumeJobs: false\n", answers: [] }));
-  expect(await s.harness.sessions.forget({ user: USER, chat: CHAT, session: "st-gm" }, { plan: true })).toEqual({ session: "st-gm", refused: "none", uncarried: { code: "seat_uncarried", path: standing, cause: expect.any(String) } });
+  expect(await s.harness.sessions.forget({ user: USER, chat: CHAT, session: "st-gm" }, { plan: true })).toEqual({ session: "st-gm", refused: "none", earlier: [standing], uncarried: { code: "seat_uncarried", path: standing, cause: expect.any(String) } });
+});
+
+test("a forget of a session whose earlier build's database stands names that database, which still holds the session's records, and once its file is gone names none", async () => {
+  dir = await mkdtemp(join(tmpdir(), "rph-forget-"));
+  await cp(join(import.meta.dir, "fixtures", "build-4-chat"), dir, { recursive: true });
+  const earlier = join(dir, "files", "chats", CHARACTER, CHAT, "sessions", "s2", "rph.sqlite");
+  const s = (open = await stageAt(dir, { durable: true, config: "durable:\n  resumeJobs: false\n", answers: [] }));
+  const scope = { user: USER, chat: CHAT, session: "s2" };
+  // The job the close cut off is the chat at work until it ends.
+  expect(await s.harness.sessions.forget(scope, { plan: true })).toEqual({ session: "s2", refused: "working", sessions: ["id-53"] });
+  await s.harness.jobs.cancel(USER, "id-54");
+  expect(await s.harness.sessions.forget(scope, { plan: true })).toMatchObject({ session: "s2", done: false, earlier: [earlier] });
+  expect(await s.harness.sessions.forget(scope)).toMatchObject({ session: "s2", done: true, earlier: [earlier] });
+  // Forgotten, the session's earlier database still stands, and is named.
+  expect(await s.harness.sessions.forget(scope)).toEqual({ session: "s2", refused: "none", earlier: [earlier] });
+  await rm(earlier);
+  expect(await s.harness.sessions.forget(scope)).toEqual({ session: "s2", refused: "none", earlier: [] });
 });

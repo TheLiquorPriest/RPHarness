@@ -296,7 +296,7 @@ export function sessionsApi(book: SessionBook, d: SessionsDeps): SessionsApi {
     copyStore: async (owner, to) => (d.copyStore !== undefined ? d.copyStore(owner, to) : { copied: false, reason: "none" }),
     standing: async (user, chat) => (await d.standing?.views(user, chat)) ?? [],
     earlier: async (user, chat) => (await d.earlier?.(user, chat)) ?? [],
-    forget: async (scope, how) => (d.forget !== undefined ? d.forget(scope, how?.plan === true) : { session: scope.session, refused: "none" }),
+    forget: async (scope, how) => (d.forget !== undefined ? d.forget(scope, how?.plan === true) : { session: scope.session, refused: "none", earlier: [] }),
     compactStore: async (user, chat) => (d.compactStore !== undefined ? d.compactStore(user, chat) : { refused: "none" }),
     stretches: async (user, chat, turn) => (await d.standing?.stretches(user, chat, turn)) ?? [],
   };

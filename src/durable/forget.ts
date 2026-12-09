@@ -224,6 +224,8 @@ export interface ForgetOptions {
   plan: boolean;
   owners: Owners;
   working: readonly string[];
+  /** The earlier builds' databases that still hold records of the session, by path. */
+  earlier: string[];
   uncarried?: SeatUnkept;
   now: () => number;
   log: Log;
@@ -240,15 +242,15 @@ export async function forgetSession(seat: Seat, options: ForgetOptions): Promise
   // Its earlier database carried: the record that it was forgotten takes the place of the carry's. One not carried keeps its record (its path and why), and is tried again.
   const earlier = typeof carried?.["path"] === "string" && carried["carried"] !== undefined ? { path: carried["path"], bytes: Number(carried["bytes"]), mtime: Number(carried["mtime"]) } : undefined;
   const documents = await recordsOf(seat, session, keys, options.owners, earlier !== undefined);
-  if (mine.length === 0 && documents.length === 0) return { session, refused: "none", ...extra };
+  if (mine.length === 0 && documents.length === 0) return { session, refused: "none", earlier: options.earlier, ...extra };
   const work = await atWork(seat, all);
   if (options.working.length > 0 || work.any) return { session, refused: "working", sessions: [...new Set([...options.working, ...work.sessions])].sort() };
   const ids = mine.map((one) => one.id);
   const planned = await seat.harness.forget(ids, { plan: true, documents }, seat.own);
   if (planned.status === "unsupported") return { session, refused: "unsupported" };
   if (planned.status === "busy") return { session, refused: "working", sessions: [...work.sessions] };
-  if (planned.status === "not_found") return { session, refused: "none", ...extra };
-  const view = (done: boolean): ForgetView => ({ session, conversations: planned.footprint.conversations, entries: planned.footprint.entries, bytes: planned.footprint.bytes, done, ...extra });
+  if (planned.status === "not_found") return { session, refused: "none", earlier: options.earlier, ...extra };
+  const view = (done: boolean): ForgetView => ({ session, conversations: planned.footprint.conversations, entries: planned.footprint.entries, bytes: planned.footprint.bytes, done, earlier: options.earlier, ...extra });
   if (options.plan) return view(false);
   const note: Note = { step: "taking", conversations: ids.map((id) => id as number), documents, ...(earlier !== undefined ? { earlier } : {}) };
   await seat.harness.commit(async (tx) => {

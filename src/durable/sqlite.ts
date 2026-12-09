@@ -307,7 +307,7 @@ export function openBunSqlite(path: string, options: SqliteOptions): BunSqliteDa
   }
   db.exec(`PRAGMA busy_timeout = ${options.busyTimeoutMs ?? 2_147_483_647}`);
   db.exec(`PRAGMA synchronous = ${options.synchronous === "full" ? "FULL" : "NORMAL"}`);
-  // What is deleted is overwritten with zeros, not only unlinked, from the first delete on (a page let go as well as a row), whatever the SQLite build's own default: a forget leaves no words of what it took in the file, nor what an earlier delete let go of.
+  // What is deleted is overwritten with zeros, not only unlinked, from the first delete on (a page let go as well as a row). Set here at every open, so no SQLite build's own default matters: a forget leaves no words of what it took in the file, nor what an earlier delete let go of.
   db.exec("PRAGMA secure_delete = ON");
   db.exec(`PRAGMA wal_autocheckpoint = ${options.checkpointPages ?? 0}`);
   return new BunSqliteDatabase(db);

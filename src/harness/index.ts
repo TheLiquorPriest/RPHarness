@@ -410,7 +410,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
             copyStore: (owner, to) => seats.copy(owner, to),
             earlier: (user, chat) => seats.earlier(user, chat, seats.latest),
             forget: async (scope, plan) => {
-              if (scope.chat === undefined) return { session: scope.session, refused: "none" as const };
+              if (scope.chat === undefined) return { session: scope.session, refused: "none" as const, earlier: [] };
               const uncarried = await book.unkept(scope);
               return seats.forget({ user: scope.user, chat: scope.chat, session: scope.session }, { plan, owners: await ownersOf(env.store, scope.user, scope.chat), ...(uncarried !== undefined ? { uncarried } : {}) });
             },

@@ -335,11 +335,14 @@ export class Seats {
   async forget(owner: SeatOwner & { chat: string }, how: { plan: boolean; owners: Owners; uncarried?: SeatUnkept }): Promise<ForgetView> {
     const port = this.#port;
     const extra = how.uncarried !== undefined ? { uncarried: how.uncarried } : {};
-    if (port === undefined || !isFile(await placeOf(port, owner))) return { session: owner.session, refused: "none", ...extra };
+    // The earlier build's database of the session, where it stands: it still holds the session's records, which the forget does not touch.
+    const earlierPath = port !== undefined ? await port.earlier(owner) : undefined;
+    const earlier = earlierPath !== undefined && isFile(earlierPath) ? [earlierPath] : [];
+    if (port === undefined || !isFile(await placeOf(port, owner))) return { session: owner.session, refused: "none", earlier, ...extra };
     if (port.readOnly === true) return { session: owner.session, refused: "unsupported" };
     const held = await this.#holding(port, owner, this.latest);
     try {
-      return await forgetSession(held.seat, { user: owner.user, chat: owner.chat, session: owner.session, plan: how.plan, owners: how.owners, working: this.working(owner.user, owner.chat), ...extra, now: this.now, log: this.#log });
+      return await forgetSession(held.seat, { user: owner.user, chat: owner.chat, session: owner.session, plan: how.plan, owners: how.owners, working: this.working(owner.user, owner.chat), earlier, ...extra, now: this.now, log: this.#log });
     } finally {
       held.release();
     }

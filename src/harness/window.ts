@@ -250,8 +250,8 @@ export interface WindowsDeps {
   /** Each write of a kept file, which the run's end waits for. */
   track(write: Promise<unknown>): void;
   log: Log;
-  /** The run's shared windows, which every agent's window opens and shows the changes of; none: none opens. */
-  shared?: Pick<SharedWindows, "read" | "since">;
+  /** The run's shared windows, which every agent's window opens, lays out by the role they give it, and shows the changes of; none: none opens. */
+  shared?: Pick<SharedWindows, "read" | "since" | "role">;
 }
 
 /** The windows of one run's agents, by the agent's handle. */

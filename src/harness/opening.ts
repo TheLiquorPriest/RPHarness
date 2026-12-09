@@ -14,7 +14,7 @@ import { createHash } from "node:crypto";
 import type { Wanted } from "../agents/attachments";
 import { attach, type Given, joined } from "../agents/attachments";
 import type { AgentRef, Environment, FilesPort, Log, RunScope, Scope, StackPart } from "../contract";
-import type { AgentDefinition, Fields, FrontPart, Guidance, LinesPart, PromptPart, SkillChoices, Stack, StackEntry, StackSnapshot, TemplatePart } from "../files/api";
+import type { AgentDefinition, Fields, FrontPart, Guidance, LinesPart, PromptPart, SkillChoices, Stack, StackEntry, StackSnapshot, TemplatePart, ToolStates } from "../files/api";
 import { skillStanding } from "../files/definitions";
 import { splitHeader } from "../files/header";
 import { changes, changesText, snapshot } from "../files/stack";
@@ -24,7 +24,7 @@ import { SKILL_LOAD, skillsIndex } from "../tools/base/other";
 import { WORKFLOW, WORKFLOWS_PART, workflowsIndex } from "../tools/base/workflow";
 import { type HeldTool, type Registry, worded } from "../tools/registry";
 import { toolTextOf } from "../tools/kit";
-import { TOOL_USE } from "../tools/search";
+import { TOOL_USE, toolState } from "../tools/search";
 import { lines, template } from "./means";
 import type { Opening } from "./sessions";
 import { formFor, type ReplyFormSetting, type Settings } from "./settings";
@@ -47,12 +47,13 @@ const FILE = "file:";
 
 /**
  * Whether an agent can call `skill_load`, and so is given the skills' index (§5.4): it holds it, or
- * it holds `tool_use` and the skills' family is not out of its reach (§6.8). The fixed list is not
- * touched (R-65).
+ * it holds `tool_use` and `skill_load` is not out of its reach (§6.8): its family kept out, or, where
+ * its definition says more (`states`), the tool set off. The fixed list is not touched (R-65).
  */
-export function canLoadSkills(tools: readonly { name: string }[], outOfReach: readonly string[]): boolean {
+export function canLoadSkills(tools: readonly { name: string }[], outOfReach: readonly string[], states?: ToolStates): boolean {
   const holds = (name: string): boolean => tools.some((tool) => tool.name === name);
-  return holds(SKILL_LOAD) || (holds(TOOL_USE) && !outOfReach.includes(SKILLS_FAMILY));
+  const out = states !== undefined ? toolState(states, { name: SKILL_LOAD, family: SKILLS_FAMILY }) === "off" : outOfReach.includes(SKILLS_FAMILY);
+  return holds(SKILL_LOAD) || (holds(TOOL_USE) && !out);
 }
 
 export interface OpeningOf {
@@ -164,7 +165,9 @@ export async function openingOf(o: OpeningOf): Promise<OpeningBlock> {
       fronted(partOf(entry, entry.text), entry.layered);
       continue;
     }
-    const rendered = definition.instructions.render(o.fields);
+    // Each part of its prompt is rendered alone, as the stack holds it (`4.01-definitions.md`, section 3.3): a whole file's body, or a part of its folder.
+    const template = definition.parts.find((one) => one.part === entry.part && one.source.path === entry.path)?.template ?? definition.instructions;
+    const rendered = template.render(o.fields);
     if (rendered.missing.length > 0) log?.warn("An agent's definition names fields nothing fills.", { agent: definition.name, fields: rendered.missing });
     fronted(partOf(entry, rendered.text), entry.layered);
   }
@@ -192,7 +195,7 @@ export async function openingOf(o: OpeningOf): Promise<OpeningBlock> {
     const file = await guidance.tool(tool.name);
     if (file !== undefined) fronted(filePart("description", `tools/${tool.name}`, file.source, toolTextOf(file)?.description ?? tool.description));
   }
-  const skills = await skillsIndex(guidance, canLoadSkills(o.tools, definition?.outOfReach ?? []), (skill) => skillStanding(skill, definition?.skills, o.skills).mode);
+  const skills = await skillsIndex(guidance, canLoadSkills(o.tools, definition?.outOfReach ?? [], definition?.toolStates), (skill) => skillStanding(skill, definition?.skills, o.skills).mode);
   const skillsPart = skills === "" ? undefined : await guidance.part(SKILLS_PART);
   if (skillsPart !== undefined) parts.push(filePart("skills", `prompts/${SKILLS_PART}`, skillsPart.source, skills));
   // The workflows that say when they fit, for an agent whose fixed list holds the tool that loads one: after the skills, as the session opens.
@@ -351,6 +354,7 @@ export async function leadOpening(o: LeadOpeningOf): Promise<Opening | "no-tags"
     given: [...definition.given],
     ...(opened.length > 0 ? { items: opened } : {}),
     outOfReach: [...definition.outOfReach],
+    ...(definition.toolStates !== undefined ? { states: definition.toolStates } : {}),
     declared: Object.fromEntries(held.map((tool) => [tool.name, { description: tool.description, parameters: tool.parameters, ...(tool.leftOut !== undefined ? { leftOut: [...tool.leftOut] } : {}) }])),
     form,
     stream,

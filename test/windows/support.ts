@@ -2,6 +2,7 @@
 // windows use (a write whole, an append, a read, a glob), a line of turns the test moves, and a run's
 // shared windows over them. Every text is invented.
 import type { AgentRef, FilesPort, FileQuery, Log, Places, Scope } from "../../src/contract";
+import type { Moves } from "../../src/files/moved";
 import { RunTrace } from "../../src/loop";
 import type { LineOf } from "../../src/standing/api";
 import { openWindows } from "../../src/windows";
@@ -66,11 +67,11 @@ export const LAYOUT: KeptLayout = (fields) => {
   return [`# ${window.name}`, ...window.parts.map((part) => `## ${part.name}\n\n${part.text}`), ...(window.said ?? []).map((line) => `${line.from}: ${line.text}`)].join("\n\n");
 };
 
-/** A run's shared windows in a turn of the chat, over `f`, on the line `turns` gives, with the trace it tells. */
-export function windows(f: Folder, turn: string, turns: () => readonly string[], extra: { draft?: { name: string; order: number; text: string }[] } = {}): { shared: SharedWindows; recorder: TraceRecorder; trace: RunTrace; scope: Scope } {
+/** A run's shared windows in a turn of the chat, over `f`, on the line `turns` gives, with the trace it tells; `extra.moves`, the names that moved as the run's opener read them. */
+export function windows(f: Folder, turn: string, turns: () => readonly string[], extra: { draft?: { name: string; order: number; text: string }[]; moves?: Moves } = {}): { shared: SharedWindows; recorder: TraceRecorder; trace: RunTrace; scope: Scope } {
   const scope: Scope = { user: "u1", chat: "c1", session: "s1", turn };
   const recorder = new TraceRecorder();
   const trace = new RunTrace(recorder, scope, `run-${turn}`, new FakeClock());
-  const shared = openWindows({ files: f.files, scope, turn: PLACES(turn).turn, places: async () => PLACES(turn), line: lineOf(turns), trace, track: f.track, log: QUIET, ...(extra.draft !== undefined ? { draft: extra.draft } : {}) }, async () => LAYOUT);
+  const shared = openWindows({ files: f.files, scope, turn: PLACES(turn).turn, places: async () => PLACES(turn), line: lineOf(turns), trace, track: f.track, log: QUIET, ...(extra.draft !== undefined ? { draft: extra.draft } : {}), ...(extra.moves !== undefined ? { moves: extra.moves } : {}) }, async () => LAYOUT);
   return { shared, recorder, trace, scope };
 }

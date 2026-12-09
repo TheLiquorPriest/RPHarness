@@ -8,6 +8,7 @@ import type { FileText } from "../contract/index";
 import type { Guidance, Problem, Replaced, Skill } from "./api";
 import { SKILL_FIELDS } from "./api";
 import { fieldLine, problemAt, splitHeader, unknownFields } from "./header";
+import type { Moves } from "./moved";
 
 /** The part that lists the skills in force and lays out a skill's whole text (`.prompts/skills.md`). */
 export const SKILLS_PART = "skills";
@@ -43,7 +44,8 @@ export function withSkills(body: string, loaded: string | undefined): string {
   return body.trim() === "" ? loaded : `${body.trimEnd()}\n\n${loaded}`;
 }
 
-export function parseSkill(file: FileText, name: string, replaces: Replaced[]): { skill?: Skill; problems: Problem[] } {
+/** A skill's file read under the name it goes by; `moves`: the names that moved, by which a header that names the skill by a name it bore before names this one. */
+export function parseSkill(file: FileText, name: string, replaces: Replaced[], moves?: Moves): { skill?: Skill; problems: Problem[] } {
   const at = { path: file.path, level: file.level };
   const split = splitHeader(file.text, at);
   const problems: Problem[] = [...split.problems];
@@ -54,7 +56,7 @@ export function parseSkill(file: FileText, name: string, replaces: Replaced[]): 
   const h = split.header;
   if (h === undefined) return { problems };
   problems.push(...unknownFields(split, SKILL_FIELDS, at, "a skill"));
-  if (h.name !== undefined && h.name !== name) {
+  if (h.name !== undefined && h.name !== name && !(moves !== undefined && typeof h.name === "string" && moves.skill(h.name) === name)) {
     problems.push(problemAt(at, fieldLine(split.lines, "name"), `The header names the skill ${JSON.stringify(h.name)} and its folder is ${name}: a skill goes by its folder's name, so this one is ${name}.`));
   }
   if (typeof h.description !== "string" || h.description.trim() === "") {

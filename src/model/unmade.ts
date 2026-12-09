@@ -1,6 +1,6 @@
-// A call a connection cannot sign (Q8 of 4.83's design): its key or its headers' values wait on the
-// host's switches at the place it now goes to, it has no key, or its sign-in is not there, could not
-// be renewed or could not be kept. The connection's provider asks its key of the book at each call
+// A call a connection cannot sign (Q8 of 4.83's design): the connection is gone, the user's secrets
+// document can't be read, its key or its headers' values wait on the host's switches at the place it
+// now goes to, it has no key, or its sign-in is not there, could not be renewed or could not be kept. The connection's provider asks its key of the book at each call
 // through pi-ai's own auth (`ApiKeyAuth.resolve`, provider.ts); where it has none to give, `resolve`
 // answers with no key and with what it found, a code with its data and the layer's words for it, in
 // the request's `env` (pi-ai's channel from a provider's auth to its own streams, `AuthResult.env`):
@@ -12,7 +12,7 @@
 import type { AssistantMessage, JsonObject } from "@earendil-works/pi-ai";
 
 /** Why a call could not be signed. A redirect refused is no failure of signing, and is known by the call's own fetch (call.ts), but is said with the same diagnostic. */
-export type UnmadeCode = "connection_waits" | "no_key" | "no_signin" | "signin_unrenewed" | "signin_store" | "redirected";
+export type UnmadeCode = "connection_gone" | "connection_waits" | "secrets_unread" | "no_key" | "no_signin" | "signin_unrenewed" | "signin_store" | "redirected";
 
 export interface Unmade {
   code: UnmadeCode;
@@ -21,7 +21,7 @@ export interface Unmade {
   words: string;
 }
 
-const CODES: Readonly<Record<UnmadeCode, true>> = { connection_waits: true, no_key: true, no_signin: true, signin_unrenewed: true, signin_store: true, redirected: true };
+const CODES: Readonly<Record<UnmadeCode, true>> = { connection_gone: true, connection_waits: true, secrets_unread: true, no_key: true, no_signin: true, signin_unrenewed: true, signin_store: true, redirected: true };
 
 /** The key of `env` the finding rides under: the layer's own, which no provider reads. */
 const UNMADE = "RPH_CALL_UNMADE";

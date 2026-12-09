@@ -545,3 +545,68 @@ describe("a call that ends on the model's own message", () => {
     expect(local).toEqual({ url: "http://127.0.0.1:8080/v1/chat/completions", last: { role: "assistant", content: "Wren looks up at the tower and" } });
   });
 });
+
+describe("a number of thinking tokens the user set, on Anthropic's API", () => {
+  /** What a call at high effort on a model that thinks to a number (its longest reply 64,000) sends of its room and its thinking, the room the call's own, under the settings `global`. */
+  const sentAt = async (room: number, global: string): Promise<{ max_tokens: unknown; thinking: unknown }> => {
+    const made = rig({ script: () => eventStream(anthropicStream(anthropicTurn({ text: "At the quay." }))), global });
+    r = made;
+    const saved = await made.layer.api.save(USER, claude("claude-haiku-4-5"), ANTHROPIC_KEY);
+    await call(await made.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "high" }), ASK, { reasoning: "high", maxTokens: room });
+    const body = bodyOf(made.sent[0]!) as { max_tokens: unknown; thinking: unknown };
+    await made.done();
+    r = undefined;
+    return { max_tokens: body.max_tokens, thinking: body.thinking };
+  };
+  const set = (high: number): string => `calls:\n  thinkingBudgets:\n    high: ${high}\n`;
+
+  test("is sent as set where the room holds it beside what a reply keeps, under the least a provider takes or not; held back to what the room holds; and where that is under the least, the call is made as with none set", async () => {
+    // 3,000 holds 1,976 beside the 1,024 a reply keeps: 6,000 is held back to it.
+    expect(await sentAt(3_000, set(6_000))).toEqual({ max_tokens: 3_000, thinking: { type: "enabled", budget_tokens: 1_976, display: "summarized" } });
+    // 900 is held: sent as set.
+    expect(await sentAt(3_000, set(900))).toEqual({ max_tokens: 3_000, thinking: { type: "enabled", budget_tokens: 900, display: "summarized" } });
+    // 1,500 holds 476, under the least: the request is the one with nothing set (pi-ai's own number for the level, on top of the room), for 6,000 and for 900 alike.
+    const unset = await sentAt(1_500, "");
+    expect(unset).toEqual({ max_tokens: 17_884, thinking: { type: "enabled", budget_tokens: 16_384, display: "summarized" } });
+    expect(await sentAt(1_500, set(6_000))).toEqual(unset);
+    expect(await sentAt(1_500, set(900))).toEqual(unset);
+  });
+});
+
+describe("the wait a refused call's response asked for", () => {
+  test("is handed on with the facts on every kind beside Anthropic's: Google's, read where the layer's own fetch sees its response, and a chat-completions server's", async () => {
+    const asked = (body: unknown): Script => () => new Response(JSON.stringify(body), { status: 429, headers: { "content-type": "application/json", "retry-after": "7" } });
+    const facts = async (connection: ConnectionInput, key: string, script: Script): Promise<LayerEvent[]> => {
+      const made = rig({ script });
+      r = made;
+      const saved = await made.layer.api.save(USER, connection, key);
+      const heard: LayerEvent[] = [];
+      await call(await made.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" }), ASK, { retries: 0, heard: (event) => heard.push(event) } as SimpleStreamOptions & LayerOptions);
+      await made.done();
+      r = undefined;
+      return heard.filter((event) => event.kind === "call_facts");
+    };
+    expect(await facts({ name: "Gemini", provider: "google", auth: "key", model: "gemini-2.5-flash" }, SERVER_KEY, asked({ error: { code: 429, message: "Resource has been exhausted.", status: "RESOURCE_EXHAUSTED" } }))).toEqual([{ kind: "call_facts", facts: { status: 429, asked: 7_000 } }]);
+    expect(await facts({ name: "Local", provider: "openai-compatible", auth: "key", baseUrl: "http://127.0.0.1:8080/v1", model: "served-model" }, SERVER_KEY, asked({ error: { message: "Rate limited" } }))).toEqual([{ kind: "call_facts", facts: { status: 429, asked: 7_000 } }]);
+  });
+});
+
+describe("Mistral's wait for a response's headers", () => {
+  test("is as long as a timer can be: pi-ai's own sixty seconds no longer end a call that waits on its model", async () => {
+    // pi-ai waits for Mistral's headers on a timer of the process's own (`AbortSignal.timeout`), which no clock of the test's moves: the wait it asks for is read where it is asked.
+    const waits: number[] = [];
+    const timeout = AbortSignal.timeout;
+    AbortSignal.timeout = (ms: number): AbortSignal => {
+      waits.push(ms);
+      return timeout.call(AbortSignal, ms);
+    };
+    try {
+      r = rig({ script: () => eventStream(chatStream([chunk({ role: "assistant", content: "Yes." }), chunk({}, "stop")])) });
+      const saved = await r.layer.api.save(USER, { name: "Mistral", provider: "mistral", auth: "key", model: "ministral-14b-latest" }, SERVER_KEY);
+      await call(await r.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" }), ASK);
+    } finally {
+      AbortSignal.timeout = timeout;
+    }
+    expect(waits).toEqual([2_147_483_647]);
+  });
+});

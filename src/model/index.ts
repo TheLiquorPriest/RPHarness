@@ -26,7 +26,7 @@
 // reads them at the levels every chat shares; an agent's call reads them at its chat's levels. A desk
 // is kept only for a user the host answered for: one whose documents the host refused leaves none.
 
-import type { Api, AuthResult, Model, Provider } from "@earendil-works/pi-ai";
+import type { Api, AuthResult, Model, Models, Provider } from "@earendil-works/pi-ai";
 import { cleanupSessionResources, getPromptCacheTtlMs, normalizeContext } from "@earendil-works/pi-ai";
 import { registerLazyOAuthFlows } from "@earendil-works/pi-ai/lazy-oauth";
 import { createModels } from "@earendil-works/pi-ai/models";
@@ -35,9 +35,9 @@ import type { ModelSettings } from "../harness/settings";
 import { MODELS } from "../harness/settings/models";
 import { promptMessages } from "../harness/prompt";
 import type { Connection } from "./book";
-import { Book } from "./book";
+import { Book, providerIdOf, withoutValues } from "./book";
 import type { CallDeps } from "./call";
-import { agentShapeOf, onConnection, providerIdOf, sessionKey, shapeOf, streamFunction, termsOf } from "./call";
+import { agentShapeOf, onConnection, sessionKey, shapeOf, streamFunction, termsOf } from "./call";
 import { type ConnectionProvider, type Listed, connectionProvider } from "./provider";
 import { unmadeIn } from "./unmade";
 import { embed } from "./embed";
@@ -117,6 +117,8 @@ export interface ModelLayer extends ModelSource {
   turnStarting(user: string): Promise<readonly string[]>;
   /** The value of a secret his tools and servers send (C4), for their calls alone: never a page's, a trace's or a model's. */
   toolSecret(user: string, name: string): Promise<string | undefined>;
+  /** The user's pi-ai models: pi-ai's providers, one for each of his connections among them (provider.ts), each holding no secret of his. */
+  models(user: string): Models;
   /** Ends open sign-ins and waits for the documents to be written. */
   close(): Promise<void>;
 }
@@ -224,10 +226,12 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
         const kind = kindOf(c.provider);
         if (kind === undefined) continue;
         now.add(c.id);
-        const as = JSON.stringify(c);
+        // A provider holds no secret: it is set for the connection without its headers' values, and a value changed alone replaces none (its auth reads them at each call).
+        const bare = withoutValues(c);
+        const as = JSON.stringify(bare);
         if (set.get(c.id) === as) continue;
         set.set(c.id, as);
-        pi.setProvider(connectionProvider(calls, c, kind, (listed, auth, signal) => serverModels(calls, listed, auth, signal)));
+        pi.setProvider(connectionProvider(calls, bare, kind, (listed, auth, signal) => serverModels(calls, listed, auth, signal)));
       }
       for (const id of set.keys()) {
         if (now.has(id)) continue;
@@ -421,6 +425,7 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
     },
     turnStarting: (user) => deskOf(user).book.refresh(),
     toolSecret: (user, name) => deskOf(user).book.toolSecret(name),
+    models: (user) => deskOf(user).calls.pi,
     async close() {
       for (const desk of desks.values()) {
         desk.signIn.close();

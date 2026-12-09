@@ -4,7 +4,10 @@
 import { afterEach, expect, test } from "bun:test";
 import type { Message } from "@earendil-works/pi-ai";
 import type { Rig } from "./support";
-import { call, chatStream, chunk, eventStream, json, rig, USER } from "./support";
+import type { UserScope } from "../../src/contract";
+import { providerIdOf } from "../../src/model/book";
+import { unmadeIn } from "../../src/model/unmade";
+import { call, chatStream, chunk, eventStream, json, MemoryStore, rig, USER } from "./support";
 
 const ASK: Message[] = [{ role: "user", content: "Is the ferry running?", timestamp: 1 }];
 
@@ -49,4 +52,64 @@ test("a compatible server that takes no key: on a connection with no key its lis
   expect((await call(await r.layer.agentModel({ user: USER, connectionId: unkeyed.id, model: null, effort: "off" }), ASK)).errorMessage).toBe(noKey);
   await expect(r.layer.api.models(USER, unkeyed.id)).rejects.toThrow(noKey);
   expect(r.sent).toHaveLength(2);
+});
+
+/** A store whose secrets document can't be read once `failing` is set. */
+class FailingSecrets extends MemoryStore {
+  failing = false;
+  override async loadSecrets(scope: UserScope): Promise<unknown> {
+    if (this.failing) throw new Error("The fixture vault is stuck.");
+    return super.loadSecrets(scope);
+  }
+}
+
+test("a secrets document that can't be read ends the call before it is sent, in the book's own words and by its code; a sign-in's, by the sign-in's code", async () => {
+  const store = new FailingSecrets();
+  const first = rig({ store });
+  const keyed = await first.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, "sk-ant-api03-fixture-0123456789abcdef");
+  const signedIn = await first.layer.api.save(USER, { name: "Claude sign-in", provider: "anthropic", auth: "signin", model: "claude-sonnet-4-5" });
+  await first.done();
+  store.failing = true;
+  r = rig({ store });
+  const answer = async (connectionId: string): Promise<[string | undefined, unknown]> => {
+    const ended = await call(await r!.layer.agentModel({ user: USER, connectionId, model: null, effort: "off" }), ASK);
+    return [ended.errorMessage, ended.diagnostics?.map((d) => [d.type, d.details])];
+  };
+  const unread = "The saved keys and sign-ins couldn't be read: fix what keeps them, then start again.";
+  expect(await answer(keyed.id)).toEqual([unread, [["secrets_unread", { connection: "Claude" }]]]);
+  expect(await answer(signedIn.id)).toEqual([`The Anthropic sign-in couldn't be read: ${unread}`, [["signin_store", { connection: "Claude sign-in", provider: "anthropic" }]]]);
+  expect(r.sent).toEqual([]);
+});
+
+test("a connection gone between a call's shape and its key is said by its own code, with its name", async () => {
+  r = rig();
+  const saved = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, "sk-ant-api03-fixture-0123456789abcdef");
+  // Its provider as the call found it, asked for the key once the connection has gone.
+  const provider = r.layer.models(USER).getProvider(providerIdOf(saved.id));
+  await r.layer.api.remove(USER, saved.id);
+  const resolved = await provider?.auth.apiKey?.resolve({ ctx: { env: async () => undefined, fileExists: async () => false }, signal: new AbortController().signal });
+  expect(unmadeIn(resolved?.env).unmade).toEqual({ code: "connection_gone", data: { connection: "Claude" }, words: "This call's connection is no longer there: pick another on the Connections page." });
+});
+
+/** Every value reachable from `value`: its own properties' and its items', and what its functions of no argument that read give (a provider's models, its list). */
+function reachable(value: unknown, seen = new Set<unknown>()): unknown[] {
+  if (value === null || (typeof value !== "object" && typeof value !== "function") || seen.has(value)) return [value];
+  seen.add(value);
+  const own = typeof value === "function" ? [] : Object.values(value as Record<string, unknown>);
+  const read = typeof value === "object" ? Object.entries(value as Record<string, unknown>).flatMap(([name, f]) => (typeof f === "function" && f.length === 0 && (name === "getModels" || name === "listed") ? [(f as () => unknown).call(value)] : [])) : [];
+  return [value, ...[...own, ...read].flatMap((child) => reachable(child, seen))];
+}
+
+test("a connection's provider holds no secret: its headers' values are nowhere in it, and a value changed alone replaces no provider", async () => {
+  r = rig({ script: () => json({ data: [{ id: "served-model" }] }) });
+  const fields = { name: "Harbour", provider: "openai-compatible", auth: "key", baseUrl: "http://127.0.0.1:8080/v1", model: "served-model" } as const;
+  const saved = await r.layer.api.save(USER, { ...fields, headers: { "x-gateway-token": "gateway-first-0123456789" } }, "sk-harbour-first-0123456789");
+  const provider = r.layer.models(USER).getProvider(providerIdOf(saved.id));
+  expect(provider).toBeDefined();
+  expect(reachable(provider).filter((v) => typeof v === "string" && (v.includes("gateway-first") || v.includes("sk-harbour")))).toEqual([]);
+  await r.layer.api.save(USER, { ...fields, id: saved.id, headers: { "x-gateway-token": "gateway-second-0123456789" } });
+  expect(r.layer.models(USER).getProvider(providerIdOf(saved.id))).toBe(provider);
+  // Its auth reads the value as it stands at the call.
+  await r.layer.api.models(USER, saved.id);
+  expect(r.sent.at(-1)?.headers["x-gateway-token"]).toBe("gateway-second-0123456789");
 });

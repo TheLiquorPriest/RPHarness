@@ -20,14 +20,16 @@ export function emptyUsage(): Usage {
 /**
  * Adds `usage` into `into`. What the calls cost is summed where they were priced; a usage with calls
  * and no cost is of calls no price was known for, so where the other side has a cost they are its
- * `unpriced` (and where neither has one, nothing is known of either's cost).
+ * `unpriced` (and where neither has one, nothing is known of either's cost). `ended` is how many of
+ * `into`'s calls had ended before this one (all of them unless a count holds calls still under way,
+ * as a budget's does: `Budget.begin`), the calls a first cost finds unpriced.
  */
-export function addUsage(into: Usage, usage: Usage): void {
+export function addUsage(into: Usage, usage: Usage, ended = into.calls): void {
   const { cost } = usage;
   if (cost !== undefined) {
     const was = into.cost;
-    const unpriced = (was === undefined ? into.calls : (was.unpriced ?? 0)) + (cost.unpriced ?? 0);
-    const billed = cost.totalFromProvider === true && (was === undefined ? into.calls === 0 : was.totalFromProvider === true);
+    const unpriced = (was === undefined ? ended : (was.unpriced ?? 0)) + (cost.unpriced ?? 0);
+    const billed = cost.totalFromProvider === true && (was === undefined ? ended === 0 : was.totalFromProvider === true);
     into.cost = {
       input: (was?.input ?? 0) + cost.input,
       output: (was?.output ?? 0) + cost.output,
@@ -44,6 +46,34 @@ export function addUsage(into: Usage, usage: Usage): void {
   into.cacheWrite += usage.cacheWrite;
   into.output += usage.output;
   if (usage.reasoning !== undefined) into.reasoning = (into.reasoning ?? 0) + usage.reasoning;
+}
+
+/**
+ * What a count holds beyond what it held before (`before`, an earlier state of the same count): its
+ * calls and tokens, and the cost of its calls since, where any of them was priced. Its calls with no
+ * price are those of `used`'s unpriced calls that came since (all of `before`'s calls were, where it
+ * had no cost); a total billed by the providers stays billed.
+ */
+export function usageSince(used: Usage, before: Usage): Usage {
+  const counts: Usage = { calls: used.calls - before.calls, input: used.input - before.input, cacheRead: used.cacheRead - before.cacheRead, cacheWrite: used.cacheWrite - before.cacheWrite, output: used.output - before.output, ...(used.reasoning !== undefined ? { reasoning: used.reasoning - (before.reasoning ?? 0) } : {}) };
+  const cost = used.cost;
+  if (cost === undefined) return counts;
+  const was = before.cost;
+  const unpriced = (cost.unpriced ?? 0) - (was === undefined ? before.calls : (was.unpriced ?? 0));
+  // None of the calls since was priced: nothing is known of what they cost.
+  if (counts.calls - unpriced <= 0 && cost.total === (was?.total ?? 0)) return counts;
+  return {
+    ...counts,
+    cost: {
+      input: cost.input - (was?.input ?? 0),
+      output: cost.output - (was?.output ?? 0),
+      cacheRead: cost.cacheRead - (was?.cacheRead ?? 0),
+      cacheWrite: cost.cacheWrite - (was?.cacheWrite ?? 0),
+      total: cost.total - (was?.total ?? 0),
+      ...(cost.totalFromProvider === true ? { totalFromProvider: true as const } : {}),
+      ...(unpriced > 0 ? { unpriced } : {}),
+    },
+  };
 }
 
 /**
@@ -93,6 +123,8 @@ export class Budget {
   readonly #cachedWeight: number;
   readonly #spent: (() => Usage) | undefined;
   #rounds: number;
+  /** The calls counted here as they began (`begin`) whose end is still to be counted. */
+  #flying = 0;
 
   /** Each limit absent is no limit. */
   constructor(per: LimitHit["per"], max: Readonly<Partial<Record<Counted, number>>>, over?: Budget, count: BudgetCount = {}) {
@@ -167,11 +199,30 @@ export class Budget {
     return { room: bounds.length > 0 ? Math.min(...bounds) : undefined };
   }
 
-  /** Counts a call's usage here, where this budget keeps its own count, and in every budget above: its calls and tokens, which the limits are on; not its cost. */
-  count(usage: Usage): void {
-    const { cost: _cost, ...counted } = usage;
-    if (this.#spent === undefined) addUsage(this.used, counted);
-    this.#over?.count(counted);
+  /** Counts a call as it begins, here and in every budget above, before anything of what it spent is known: its limits hold it from then on. */
+  begin(): void {
+    if (this.#spent === undefined) {
+      this.used.calls += 1;
+      this.#flying += 1;
+    }
+    this.#over?.begin();
+  }
+
+  /**
+   * Counts what a call spent here, where this budget keeps its own count, and in every budget above:
+   * its calls and tokens, which the limits are on, and its cost, summed beside them. With `begun`, the
+   * call counted as it began is this one: that count becomes the call's own (`usage.calls`, 0 for a
+   * call that was never made).
+   */
+  count(usage: Usage, begun = false): void {
+    if (this.#spent === undefined) {
+      if (begun) {
+        this.used.calls -= 1;
+        this.#flying -= 1;
+      }
+      addUsage(this.used, usage, this.used.calls - this.#flying);
+    }
+    this.#over?.count(usage, begun);
   }
 
   /** Counts an answer that called tools, here and in every budget above. */

@@ -194,8 +194,13 @@ afterEach(async () => {
 async function played(c: Case): Promise<Wired[]> {
   const turns = c.turns ?? [TURN, TURN];
   const { fetch, wired } = server(turns.flat());
-  // Google's client goes out through the process's own fetch alone.
-  globalThis.fetch = fetch;
+  // Every client goes out through the layer's own fetch: the process's own refuses, so a request that went another way fails the case.
+  globalThis.fetch = Object.assign(
+    async (): Promise<Response> => {
+      throw new Error("A request went out through the process's own fetch.");
+    },
+    { preconnect: (): void => undefined },
+  );
   const s = (open = await stage({ fetch, answers: [], ...(c.prefill !== undefined ? { drafted: true } : {}), ...(c.files !== undefined ? { files: c.files } : {}), ...(c.config !== undefined ? { config: c.config } : {}) }));
   if (c.signin !== undefined) await s.env.models.saveSecrets({ user: USER }, { v: 1, keys: {}, signins: { [c.signin.provider]: { type: "oauth", access: c.signin.access, refresh: "wire-refresh", expires: 4_102_444_800_000 } } });
   const saved = await s.harness.models.save(USER, c.connection, c.key);

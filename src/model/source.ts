@@ -5,7 +5,7 @@
 
 import type { StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, Message, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
-import type { CacheLifetime, CacheMark, ModelLimits, RunScope, ToolsAs, TraceEvent } from "../contract";
+import type { CacheLifetime, CacheMark, ModelLimits, RunScope, ToolsAs, TraceEvent, UsageCost } from "../contract";
 import type { FailureFacts } from "./failure";
 
 /**
@@ -78,7 +78,8 @@ export type LayerEvent =
   /** The call is priced: its model's price is known (`ModelLimits.cost`), so the cost pi-ai reckons of its answer is what it cost. */
   | { kind: "priced" }
   | { kind: "cache"; asked: CacheLifetime; marks: CacheMark[]; lifetime?: number }
-  | { kind: "warm"; model: string; usage: { input: number; cacheRead: number; cacheWrite: number; output: number }; ms: number; after: number; error?: string }
+  /** A warm read was made: its provider's counts (`input` without what the cache read and wrote), and where its model is priced or its provider billed it, what it cost as pi-ai reckoned it. */
+  | { kind: "warm"; model: string; usage: { input: number; cacheRead: number; cacheWrite: number; output: number }; cost?: UsageCost; ms: number; after: number; error?: string }
   | { kind: "warm_unmade"; why: "unreplayable" };
 
 /**

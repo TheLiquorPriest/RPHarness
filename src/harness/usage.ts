@@ -20,7 +20,7 @@
 // every agent, and the day's job tokens and counts of jobs, in each of their older forms. Read, they
 // leave the store.
 import type { AgentOperation, AgentRef, Clock, FilesPort, JsonObject, JsonValue, LimitHit, Log, RunScope, RunUsage, Scope, StorePort, TraceRecord, Usage, UsageApi, UsageCost, WindowGauge } from "../contract";
-import { addUsage, emptyUsage } from "../loop/budget";
+import { addUsage, emptyUsage, usageSince } from "../loop/budget";
 import { readSettingsOf } from "./settings";
 import { USAGE } from "./settings/usage";
 import { keySegment } from "../keys";
@@ -315,14 +315,16 @@ export class UsageBook implements UsageApi {
         book.operations.set(operation, counted);
       }
     }
-    // What its work spent beyond the calls that ended whole: a call a stop or a limit cut off.
+    // What its work spent beyond the calls that ended whole: a call a stop or a limit cut off, with what it cost where its work's calls were priced.
     const ended = stint?.ended ?? emptyUsage();
+    const since = usageSince(event.usage, ended);
     const rest: Usage = {
-      calls: Math.max(0, event.usage.calls - ended.calls),
-      input: Math.max(0, event.usage.input - ended.input),
-      cacheRead: Math.max(0, event.usage.cacheRead - ended.cacheRead),
-      cacheWrite: Math.max(0, event.usage.cacheWrite - ended.cacheWrite),
-      output: Math.max(0, event.usage.output - ended.output),
+      calls: Math.max(0, since.calls),
+      input: Math.max(0, since.input),
+      cacheRead: Math.max(0, since.cacheRead),
+      cacheWrite: Math.max(0, since.cacheWrite),
+      output: Math.max(0, since.output),
+      ...(since.cost !== undefined ? { cost: since.cost } : {}),
     };
     if (rest.calls + rest.input + rest.cacheRead + rest.cacheWrite + rest.output > 0) this.#spend(record.scope.user, { at: record.at, in: kind, usage: rest });
   }

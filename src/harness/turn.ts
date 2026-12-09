@@ -79,6 +79,7 @@ import { connectionNamed } from "../model/runs-on";
 import { keptWork, workPoints } from "../sessions/work";
 import { answerUnanswered, cutAt, type HaltedRun, haltedRun, holdsCutOff, tooOld, writesIn } from "./resume";
 import { PlaceLine } from "../loop/line";
+import { usageSince } from "../loop/budget";
 import type { CauseHandle, SessionKey, StretchInput, StretchTeam } from "../standing/api";
 import { heardEntry, INBOX_PART, inboxText } from "../standing/inbox";
 import type { Standing } from "../standing/standing";
@@ -2744,9 +2745,7 @@ export class Turn {
   #usage(): Usage {
     const used = this.#budget.used;
     const before = this.#earlier?.usage;
-    return before === undefined
-      ? { ...used }
-      : { calls: used.calls - before.calls, input: used.input - before.input, cacheRead: used.cacheRead - before.cacheRead, cacheWrite: used.cacheWrite - before.cacheWrite, output: used.output - before.output, ...(used.reasoning !== undefined ? { reasoning: used.reasoning - (before.reasoning ?? 0) } : {}) };
+    return before === undefined ? { ...used } : usageSince(used, before);
   }
 
   #outcome(ended: Pick<RunOutcome, "status"> & Partial<RunOutcome>): RunOutcome {

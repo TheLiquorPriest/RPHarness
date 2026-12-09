@@ -160,4 +160,18 @@ describe("limits, each found on its own", () => {
     expect(limitsOf(undefined, { contextWindow: 100_000, maxTokens: 8_192, pictures: true, cost: { input: 1, output: 1 } }, { maxTokens: 4_096 }, earlier)).toEqual({ contextWindow: { tokens: 150_000, from: "earlier" }, maxTokens: { tokens: 4_096, from: "user" }, pictures: { takes: false, from: "earlier" }, audio: null, video: null, cost: { ...earlier.cost, from: "earlier" }, asked: [] });
     expect(limitsOf(undefined, { cost: { input: 1, output: 2 } }, undefined, undefined).cost).toEqual({ input: 1, output: 2, cacheRead: 0, cacheWrite: 0, from: "connection" });
   });
+
+  test("a catalogue's price of 0 throughout is no price, and the next is asked; a 0 the user entered or the server listed is a price", () => {
+    const free = { contextWindow: 200_000, maxTokens: 64_000, input: ["text"] as ("text" | "image")[], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
+    // pi's 0s, then the earlier catalogue's 0s: the server's listing is asked; with none, no price.
+    expect(limitsOf(free, { cost: { input: 1, output: 2 } }, undefined, free).cost).toEqual({ input: 1, output: 2, cacheRead: 0, cacheWrite: 0, from: "connection" });
+    expect(limitsOf(free, undefined, undefined, undefined).cost).toBeNull();
+    // pi's 0s, the earlier catalogue's price.
+    expect(limitsOf(free, undefined, undefined, { ...free, cost: { input: 2, output: 8, cacheRead: 0, cacheWrite: 0 } }).cost).toEqual({ input: 2, output: 8, cacheRead: 0, cacheWrite: 0, from: "earlier" });
+    // A catalogue's 0 with a tier that prices is a price.
+    expect(limitsOf({ ...free, cost: { ...free.cost, tiers: [{ inputTokensAbove: 200_000, input: 6, output: 22.5, cacheRead: 0.6, cacheWrite: 7.5 }] } }, undefined, undefined, undefined).cost?.from).toBe("pi");
+    // The user's 0 and the server's 0 stand.
+    expect(limitsOf(free, undefined, { cost: { input: 0, output: 0 } }, undefined).cost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, from: "user" });
+    expect(limitsOf(free, { cost: { input: 0, output: 0 } }, undefined, undefined).cost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, from: "connection" });
+  });
 });

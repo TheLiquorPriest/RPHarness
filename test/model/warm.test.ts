@@ -83,7 +83,9 @@ test("a call that runs to within the margin of its cache's lifetime is read once
   expect(warm.max_tokens).toBe(1);
   const but: Record<string, unknown> = { ...warm, max_tokens: first.max_tokens };
   expect(but).toEqual(first);
-  expect(warms(heard)).toEqual([{ kind: "warm", model: "claude-sonnet-4-5", usage: { input: 3, cacheRead: 900, cacheWrite: 0, output: 1 }, ms: 0, after: DUE }]);
+  // Its model is priced (an earlier catalogue's 3, 15, 0.3 and 3.75 a million): the read is told what it cost, as pi-ai reckons it.
+  const cost = { input: (3 / 1e6) * 3, output: (15 * 1) / 1e6, cacheRead: (0.3 / 1e6) * 900, cacheWrite: 0 };
+  expect(warms(heard)).toEqual([{ kind: "warm", model: "claude-sonnet-4-5", usage: { input: 3, cacheRead: 900, cacheWrite: 0, output: 1 }, cost: { ...cost, total: cost.input + cost.output + cost.cacheRead + cost.cacheWrite }, ms: 0, after: DUE }]);
   // One read for the request: the lifetime passing again reads nothing more.
   r.clock.advance(SHORT);
   await settle();

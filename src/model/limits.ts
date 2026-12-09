@@ -38,12 +38,17 @@ function mediaOf(entered: boolean | undefined, reported: boolean | undefined): M
   return null;
 }
 
-/** A model's price: the user's entry, else pi's catalogue, else an earlier catalogue's, else the server's listing; null where none gives one. */
+/** Whether a catalogue prices its model: pi-ai writes 0 for a price it does not know, so an entry whose every price is 0 (its tiers' too) gives none. */
+function cataloguePrices(cost: Catalogued["cost"]): boolean {
+  return [cost, ...(cost.tiers ?? [])].some((rates) => rates.input > 0 || rates.output > 0 || rates.cacheRead > 0 || rates.cacheWrite > 0);
+}
+
+/** A model's price: the user's entry, else pi's catalogue, else an earlier catalogue's, else the server's listing; null where none gives one. A 0 the user entered or the server listed is a price; a catalogue's 0 throughout is none (`cataloguePrices`). */
 function costOf(entered: ModelLimitsEntry["cost"], listed: Catalogued | undefined, carried: Catalogued | undefined, reported: ModelLimitsEntry["cost"]): ModelCost | null {
   const given = (cost: NonNullable<ModelLimitsEntry["cost"]>, from: ModelFigureSource): ModelCost => ({ input: cost.input, output: cost.output, cacheRead: cost.cacheRead ?? 0, cacheWrite: cost.cacheWrite ?? 0, from });
   if (entered !== undefined) return given(entered, "user");
-  if (listed !== undefined) return given(listed.cost, "pi");
-  if (carried !== undefined) return given(carried.cost, "earlier");
+  if (listed !== undefined && cataloguePrices(listed.cost)) return given(listed.cost, "pi");
+  if (carried !== undefined && cataloguePrices(carried.cost)) return given(carried.cost, "earlier");
   if (reported !== undefined) return given(reported, "connection");
   return null;
 }

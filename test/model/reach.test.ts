@@ -214,14 +214,31 @@ describe("redirects", () => {
     });
     // Google's own address answers with the redirect: its requests are taken to the server that moved.
     const asked: string[] = [];
+    const real = globalThis.fetch;
     const toMover = (input: Parameters<typeof globalThis.fetch>[0], init?: Parameters<typeof globalThis.fetch>[1]): Promise<Response> => {
       const url = new URL(input instanceof Request ? input.url : String(input));
       asked.push(url.host);
-      return globalThis.fetch(`http://127.0.0.1:${mover.port}${url.pathname}${url.search}`, input instanceof Request ? new Request(input, init) : init);
+      return real(`http://127.0.0.1:${mover.port}${url.pathname}${url.search}`, input instanceof Request ? new Request(input, init) : init);
     };
-    r = rig({ fetch: Object.assign(toMover, { preconnect: globalThis.fetch.preconnect }) });
+    r = rig({ fetch: Object.assign(toMover, { preconnect: real.preconnect }) });
     const saved = await r.layer.api.save(USER, { name: "Gemini", provider: "google", auth: "key", model: "gemini-2.5-flash" }, SERVER_KEY);
-    const answer = await call(await r.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" }), ASK);
+    const agent = await r.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" });
+    // The process's own fetch refuses while the call is made: a request that went out another way fails here, and reaches no network.
+    const refused: string[] = [];
+    globalThis.fetch = Object.assign(
+      async (input: Parameters<typeof globalThis.fetch>[0]): Promise<Response> => {
+        refused.push(input instanceof Request ? input.url : String(input));
+        throw new Error("A request went out through the process's own fetch.");
+      },
+      { preconnect: real.preconnect },
+    );
+    let answer: Awaited<ReturnType<typeof call>>;
+    try {
+      answer = await call(agent, ASK);
+    } finally {
+      globalThis.fetch = real;
+    }
+    expect(refused).toEqual([]);
     expect([answer.stopReason, answer.diagnostics?.map((d) => d.type)]).toEqual(["error", ["redirected"]]);
     expect(asked).toEqual(["generativelanguage.googleapis.com"]);
     expect(reached).toEqual([]);

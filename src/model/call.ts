@@ -17,7 +17,8 @@
 // reached, that its answer went silent, that it was never sent, the provider's own stop reason, and
 // for a refusal on Anthropic's API the category its stream gave, which pi-ai's answer does not carry:
 // it is read from the provider's own events as pi-ai hands them over, `onProviderStreamEvent`; the
-// status and an asked wait come by pi-ai's `onResponse`). pi-ai's own retries stay off, and its
+// status and an asked wait come by pi-ai's `onResponse`, but for Google's asked wait, which pi-ai
+// hands over without its headers and the call's own fetch reads). pi-ai's own retries stay off, and its
 // clients' own wait for a response's headers is as long as a timer can be: a call is ended by its
 // watch for silence and its caller's signal. As each request goes out, the run is told what it asked
 // of the provider's cache (cache.ts).
@@ -69,6 +70,7 @@ import type { JsonObject, JsonValue, ModelLimits, Scope, ToolsAs, UserScope } fr
 import type { ModelSettings } from "../harness/settings";
 import { MODELS } from "../harness/settings/models";
 import type { Book, Connection } from "./book";
+import { providerIdOf } from "./book";
 import { isRecord } from "../contract/json";
 import { isTokenCount, own } from "./json";
 import { cacheAsked, fitMarks, type MarkFit } from "./cache";
@@ -90,10 +92,6 @@ import { REDIRECT_REFUSED, REDIRECT_WORDS, durationWords, errorWords, failureWor
 import type { Warmer } from "./warm";
 import { type Unmade, type UnmadeCode, UnmadeCall } from "./unmade";
 
-/** The id of a connection's provider among the user's pi-ai models (provider.ts). */
-export function providerIdOf(connectionId: string): string {
-  return `connection:${connectionId}`;
-}
 
 export interface CallDeps {
   /** The user's pi-ai models: pi-ai's providers, one for each of his connections among them (provider.ts). */
@@ -466,8 +464,9 @@ interface Wire {
 
 /**
  * Notes on `wire` the status of each response and the wait a failed one asked for, as pi-ai's
- * `onResponse` hands them over (Anthropic's, OpenAI's and Mistral's APIs; Google's client gives none),
- * before the caller's own hook hears them.
+ * `onResponse` hands them over, before the caller's own hook hears them. pi-ai hands Google's failed
+ * responses over with their status and no headers: their asked wait is read by the call's own fetch
+ * (`callFetch`).
  */
 function responseHook(wire: Wire, now: () => number, theirs: SimpleStreamOptions["onResponse"]): NonNullable<SimpleStreamOptions["onResponse"]> {
   return async (response, model) => {
@@ -492,8 +491,10 @@ function eventHook(wire: Wire, theirs: SimpleStreamOptions["onProviderStreamEven
 /**
  * The fetch a call's client goes out through: it follows no redirect, notes on `wire` a redirect
  * refused and a server never reached, and hands each piece of the response to `alive` as it passes.
+ * With `now`, it notes the wait a failed response asked for too, where pi-ai hands its headers over to
+ * no hook (Google's API).
  */
-function callFetch(fetch: typeof globalThis.fetch, wire: Wire, alive: () => void): typeof globalThis.fetch {
+function callFetch(fetch: typeof globalThis.fetch, wire: Wire, alive: () => void, now?: () => number): typeof globalThis.fetch {
   const watched = async (input: Parameters<typeof globalThis.fetch>[0], init?: Parameters<typeof globalThis.fetch>[1]): Promise<Response> => {
     let response: Response;
     try {
@@ -506,6 +507,8 @@ function callFetch(fetch: typeof globalThis.fetch, wire: Wire, alive: () => void
       wire.unreached = init?.signal?.aborted !== true && !redirected;
       throw error;
     }
+    const asked = now !== undefined && response.status >= 400 ? askedWait(response.headers, now()) : undefined;
+    if (asked !== undefined) wire.asked = asked;
     if (response.body === null) return response;
     const body = response.body.pipeThrough(
       new TransformStream<Uint8Array, Uint8Array>({
@@ -624,10 +627,11 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       const budgetLevel = clampReasoning(thinksAt);
       if (room !== undefined && thinksAt !== undefined && budgetLevel !== undefined && model.api === "anthropic-messages" && !compatSays(model, "forceAdaptiveThinking")) {
         const own = set[budgetLevel];
-        // A number the user set is sent as he set it, held back only as far as the room needs; a provider that refuses it fails the call.
+        // A number the user set is sent as he set it where the room holds it beside what a reply keeps, under the least a provider takes or not; where the room holds less of it, as much as it holds; where that is under the least, the call goes as with no number set.
         if (own !== undefined) {
-          const thinking = Math.max(0, Math.min(own, room - MIN_ANSWER_TOKENS));
-          return { maxTokens: room - thinking, thinkingBudgets: { [budgetLevel]: thinking } };
+          const holds = room - MIN_ANSWER_TOKENS;
+          if (own <= holds) return { maxTokens: room - own, thinkingBudgets: { [budgetLevel]: own } };
+          if (holds >= MIN_ANSWER_TOKENS) return { maxTokens: room - holds, thinkingBudgets: { [budgetLevel]: holds } };
         }
         const thinking = Math.min(ask.thinkingBudgets?.[budgetLevel] ?? DEFAULT_THINKING_BUDGETS[budgetLevel] ?? MIN_ANSWER_TOKENS, room - MIN_ANSWER_TOKENS);
         if (thinking >= MIN_ANSWER_TOKENS) return { maxTokens: room - thinking, thinkingBudgets: { [budgetLevel]: thinking } };
@@ -690,7 +694,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     const options: SimpleStreamOptions = {
       ...ask.carried,
       signal: ended,
-      fetch: callFetch(deps.fetch, wire, watching.alive),
+      fetch: callFetch(deps.fetch, wire, watching.alive, model.api === "google-generative-ai" ? deps.now : undefined),
       onResponse: responseHook(wire, deps.now, ask.carried.onResponse),
       // Anthropic's API names a refusal's category in its stream, which pi-ai's answer does not carry: its events are read for it.
       onProviderStreamEvent: eventHook(wire, ask.carried.onProviderStreamEvent),
@@ -730,6 +734,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
         soonest,
         ...(warm.margin !== undefined ? { margin: warm.margin } : {}),
         model: sentTo,
+        priced: limits.cost !== null,
         options,
         working: warm.working,
         heard,
@@ -889,7 +894,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       }
       // Pi's verdict on the answer the try ended with, as pi-ai gave it: a request too long for its model, whatever its status.
       judge(failed);
-      // Google's client hands over no response (`onResponse`): its status is the one its words lead with.
+      // Its status is the one its response gave (`Wire.status`), else the one its words lead with.
       const broke = failureOf(failureWords(failed.errorMessage ?? ""), factsOf(failed));
       // A refusal is made again here as `calls.refusalRetries` says, any other as its connection's count says, else `calls.retries`; a run that makes it again itself said 0.
       if (ended.aborted || !retried(again, broke, tried, ask.retries ?? retriesOf(again, broke, connection.retries))) {

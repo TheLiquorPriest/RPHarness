@@ -341,6 +341,19 @@ function withValues(connection: Connection, kept: Readonly<Record<string, string
   return connection.headers === undefined ? connection : { ...connection, headers: valuesOf(connection.headers, kept) };
 }
 
+/** A connection without its headers' values (their names kept): what is held of it where no secret may be, as its provider is (provider.ts). */
+export function withoutValues(connection: Connection): Connection {
+  return connection.headers === undefined ? connection : { ...connection, headers: Object.fromEntries(Object.keys(connection.headers).map((name) => [name, null])) };
+}
+
+/** The prefix of the id of a connection's provider among the user's pi-ai models. */
+const CONNECTION_PROVIDER = "connection:";
+
+/** The id of a connection's provider among the user's pi-ai models (provider.ts). */
+export function providerIdOf(connectionId: string): string {
+  return `${CONNECTION_PROVIDER}${connectionId}`;
+}
+
 /** The place of an entry of the connections document as it came, read well or not; undefined for one that names no provider or address as a connection does. */
 function givenPlaceOf(entry: Record<string, unknown>): string | undefined {
   const { provider, baseUrl } = entry;
@@ -904,7 +917,8 @@ export class Book {
 
   /** pi-ai's view of the sign-ins: read, list, change one at a time per provider, and forget. */
   readonly credentials: CredentialStore = {
-    read: async (providerId) => this.signin(providerId),
+    // A connection's provider keeps nothing here: its key is read by its own auth (provider.ts), where a document that can't be read is said in the book's words. Nothing is read for it.
+    read: async (providerId) => (providerId.startsWith(CONNECTION_PROVIDER) ? undefined : this.signin(providerId)),
     list: async () => Object.keys((await this.secretsNow()).signins).map((providerId) => ({ providerId, type: "oauth" as const })),
     modify: (providerId, fn, options) =>
       this.signinChange(

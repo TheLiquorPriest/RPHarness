@@ -16,9 +16,10 @@
 import type { Api, AssistantMessageEventStream, AuthResult, Model, Provider, RefreshModelsContext, SimpleStreamOptions, TranscriptContext } from "@earendil-works/pi-ai";
 import { ModelsError, createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import type { ModelLimitsEntry } from "../contract";
-import type { Connection } from "./book";
+import type { Connection, Signing } from "./book";
 import type { CallDeps, ConnectionCall, Given } from "./call";
-import { CONNECTION_CALL, NO_KEY, askOf, emptyAnswer, endWith, makeCall, modelOn, providerIdOf, shapeOf, termsOf } from "./call";
+import { providerIdOf } from "./book";
+import { CONNECTION_CALL, NO_KEY, askOf, emptyAnswer, endWith, makeCall, modelOn, shapeOf, termsOf } from "./call";
 import type { ProviderKind } from "./kinds";
 import { unmadeAuth, unmadeIn } from "./unmade";
 import { errorWords } from "./words";
@@ -40,10 +41,10 @@ export interface ConnectionProvider extends Provider {
 export type ListModels = (connection: Connection, auth: AuthResult, signal: AbortSignal) => Promise<Listed[]>;
 
 /** What a connection's auth answers for a call: its key (none where it signs with none, a sign-in's token where it signs in) and its headers' values, or what it found that keeps the call from being signed. */
-async function authOf(deps: Pick<CallDeps, "pi" | "book">, id: string, kind: ProviderKind, signal: AbortSignal | undefined): Promise<AuthResult> {
-  // The connection as the book holds it at the call: its place and its values may have changed since its provider was set.
-  const connection = await deps.book.connection(id);
-  if (connection === null) return unmadeAuth({ code: "connection_waits", data: { connection: id }, words: "This call's connection is no longer there: pick another on the Connections page." });
+async function authOf(deps: Pick<CallDeps, "pi" | "book">, set: Connection, kind: ProviderKind, signal: AbortSignal | undefined): Promise<AuthResult> {
+  // The connection as the book holds it at the call: its place and its values may have changed since its provider was set (`set`).
+  const connection = await deps.book.connection(set.id);
+  if (connection === null) return unmadeAuth({ code: "connection_gone", data: { connection: set.name }, words: "This call's connection is no longer there: pick another on the Connections page." });
   let signin: AuthResult | undefined;
   if (connection.auth === "signin") {
     try {
@@ -56,7 +57,13 @@ async function authOf(deps: Pick<CallDeps, "pi" | "book">, id: string, kind: Pro
     }
     if (signin === undefined) return unmadeAuth({ code: "no_signin", data: { connection: connection.name, provider: kind.id }, words: `There is no sign-in to ${kind.name}, which the connection "${connection.name}" uses: sign in on the Connections page.` });
   }
-  const signing = await deps.book.signing(connection);
+  let signing: Signing;
+  try {
+    signing = await deps.book.signing(connection);
+  } catch (error) {
+    // The user's secrets document couldn't be read: said in the book's own words.
+    return unmadeAuth({ code: "secrets_unread", data: { connection: connection.name }, words: errorWords(error) });
+  }
   if ("waits" in signing) return unmadeAuth({ code: "connection_waits", data: { connection: connection.name }, words: signing.waits });
   if (signin !== undefined) return { ...signin, auth: { ...signin.auth, ...(signing.headers !== undefined ? { headers: { ...signin.auth.headers, ...signing.headers } } : {}) } };
   if (connection.auth === "none") return { auth: { apiKey: NO_KEY, ...(signing.headers !== undefined ? { headers: signing.headers } : {}) } };
@@ -122,7 +129,7 @@ export function connectionProvider(deps: CallDeps, connection: Connection, kind:
   return {
     id,
     name: connection.name,
-    auth: { apiKey: { name: connection.name, resolve: ({ signal }) => authOf(deps, connection.id, kind, signal) } },
+    auth: { apiKey: { name: connection.name, resolve: ({ signal }) => authOf(deps, connection, kind, signal) } },
     getModels: modelsOf,
     ...(kind.needsBaseUrl
       ? {

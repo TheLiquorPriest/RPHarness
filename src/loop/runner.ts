@@ -31,8 +31,9 @@
 // the call is answered with the runner's texts or the gate's instead, which the harness reads from
 // files. A text the file does not have leaves the answer empty.
 import { Agent, runToolCall, type AfterToolCallContext, type AfterToolCallResult, type AgentEvent, type AgentMessage, type AgentOptions, type AgentRequestUpdate, type AgentTool, type AgentToolResult, type AgentTurnContext, type AgentTurnDecision, type BeforeToolCallContext, type BeforeToolCallResult, type StreamFn, type ThinkingLevel } from "@earendil-works/pi-agent-core";
+import { calculateCost } from "@earendil-works/pi-ai/models";
 import { contentText, createAssistantMessageEventStream, createInitialSystemMessage, getCurrentTools, isContextOverflow, toToolDeclaration, type Api, type AssistantMessage, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type SystemMessage, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
-import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, ReaderSource, RequestPart, RuleAction, SentItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
+import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, ReaderSource, RequestPart, RuleAction, SentItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage, UsageCost } from "../contract";
 import { askedWaitOf, failureOf, retried, retriesOf, retryWait, type CallFailure, type FailureFacts } from "../model/failure";
 import type { CacheShape, LayerEvent, LayerOptions } from "../model/source";
 import { estimateOf, promptChars, promptTokens, type ProviderCount, requestTokens, tokensOf } from "../model/tokens";
@@ -749,18 +750,27 @@ export class AgentRunner {
    * What a call spent, as its provider counted it. A call stopped part-way (a rule's cut, a stop, a
    * limit) or broken off by its provider most often has no count from its provider, which sends one at the answer's end: where
    * something of its answer came back, what it was sent and what it wrote are estimated as every
-   * request's tokens are, so the run, its limits and the user's day book what it spent.
+   * request's tokens are, so the run, its limits and the user's day book what it spent; and where
+   * its model is priced, what those tokens cost, by pi-ai's own reckoning on that price.
    */
   #spent(stint: Stint, message: AssistantMessage): Usage {
-    const used = usageOf(message, stint.priced && !stint.unmade);
+    const priced = stint.priced && !stint.unmade;
+    const used = usageOf(message, priced);
     if ((message.stopReason !== "aborted" && message.stopReason !== "error") || message.content.length === 0) return used;
     const ratio = this.#ratio();
-    if (used.input === 0) used.input = requestTokens(stint.callSent, ratio, this.#counted);
+    let estimated = false;
+    if (used.input === 0) {
+      used.input = requestTokens(stint.callSent, ratio, this.#counted);
+      estimated = true;
+    }
     if (used.output === 0) {
       const written = estimateOf([], message, ratio);
       used.output = written.out + written.reasoningOut;
       if (written.reasoningOut > 0) used.reasoning = written.reasoningOut;
+      estimated = true;
     }
+    // A cost its provider billed stands as it is.
+    if (estimated && priced && used.cost?.totalFromProvider !== true) used.cost = reckoned(this.#settings.model ?? this.#on.model, used);
     return used;
   }
 
@@ -1106,7 +1116,7 @@ export class AgentRunner {
     this.#calls += 1;
     // Counted as it begins, its cost not yet known: its end makes this count the call's own (`message_end`).
     stint.usage.calls += 1;
-    this.#budget.count({ ...emptyUsage(), calls: 1 });
+    this.#budget.begin();
     const sampling = this.#settings.sampling ?? this.#o.terms.sampling;
     const settings: CallSettings = { ...this.#settings, ...(sampling !== undefined ? { sampling } : {}), ...(room !== undefined ? { maxTokens: room } : {}) };
     stint.callText = "";
@@ -1280,7 +1290,7 @@ export class AgentRunner {
         // The count made as the call began becomes the call's own, with its tokens and its cost.
         stint.usage.calls -= 1;
         addUsage(stint.usage, used);
-        this.#budget.count({ ...used, calls: used.calls - 1 });
+        this.#budget.count(used, true);
         // An answer that calls tools is a tool round, the agent's and every budget's above it.
         if (stint.halt === undefined && stint.cut === undefined && message.stopReason !== "error" && message.stopReason !== "aborted" && message.content.some((part) => part.type === "toolCall")) this.#budget.round();
         // Pi's judge of the answer, with its model's window: a request too long, whether refused, cut to fit (a length stop with nothing written), or read past the window and answered.
@@ -1971,7 +1981,7 @@ export class AgentRunner {
     this.#warms += 1;
     // The provider's own counts, kept as a call's are (`usageOf`): what was sent holds what the cache answered and kept of it.
     const { input, cacheRead, cacheWrite, output } = event.usage;
-    const usage: Usage = { ...emptyUsage(), calls: 1, input: input + cacheRead + cacheWrite, cacheRead, cacheWrite, output };
+    const usage: Usage = { ...emptyUsage(), calls: 1, input: input + cacheRead + cacheWrite, cacheRead, cacheWrite, output, ...(event.cost !== undefined ? { cost: event.cost } : {}) };
     this.#budget.count({ ...usage, calls: 0 });
     const tell = (record: TraceEvent): void => this.#o.trace.event(ref, stint.parent, record);
     tell({ kind: "agent_started", definition: this.agent.definition, connection: this.#on.connection, model: event.model, session: this.#o.session, given: [], operation: "warm" });
@@ -2069,6 +2079,13 @@ function usageOf(message: AssistantMessage, priced: boolean): Usage {
   const billed = cost.totalFromProvider === true;
   const costs = priced || billed ? { cost: { input: cost.input, output: cost.output, cacheRead: cost.cacheRead, cacheWrite: cost.cacheWrite, total: cost.total, ...(billed ? { totalFromProvider: true as const } : {}) } } : {};
   return { calls: 0, input: input + cacheRead + cacheWrite, cacheRead, cacheWrite, output, ...(reasoning !== undefined ? { reasoning } : {}), ...costs };
+}
+
+/** What a call's tokens (the contract's count: what was sent holds what the cache read and wrote) cost on `model`'s price, by pi-ai's own reckoning. */
+function reckoned(model: Model<Api>, used: Usage): UsageCost {
+  const usage = { input: used.input - used.cacheRead - used.cacheWrite, output: used.output, cacheRead: used.cacheRead, cacheWrite: used.cacheWrite, totalTokens: used.input + used.output, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+  const { input, output, cacheRead, cacheWrite, total } = calculateCost(model, usage);
+  return { input, output, cacheRead, cacheWrite, total };
 }
 
 /** The call's settings in pi-ai's terms: temperature by name, the other sampling parameters as given, the longest answer as `maxTokens`. */

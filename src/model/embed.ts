@@ -15,7 +15,8 @@
 import type { Embedded, JsonValue } from "../contract";
 import { MODELS } from "../harness/settings/models";
 import type { Connection } from "./book";
-import { type CallDeps, providerIdOf, throttleOf } from "./call";
+import { providerIdOf } from "./book";
+import { type CallDeps, throttleOf } from "./call";
 import { unmadeIn } from "./unmade";
 import { askedWait, type FailureFacts, failureOf, retried, retriesOf, retryTermsOf, retryWait } from "./failure";
 import { isRecord } from "../contract/json";
@@ -149,7 +150,7 @@ export async function embed(deps: CallDeps, texts: readonly string[], signal?: A
   const resolved = await deps.pi.getAuth(providerIdOf(connection.id), signal !== undefined ? { signal } : {});
   if (resolved === undefined) return failed(`The connection "${connection.name}" names a provider that isn't offered.`);
   const { unmade } = unmadeIn(resolved.env);
-  if (unmade !== undefined && (connection.auth !== "signin" || unmade.code === "connection_waits")) return failed(unmade.words);
+  if (unmade !== undefined) return failed(unmade.words);
   const key = connection.auth === "key" ? resolved.auth.apiKey : undefined;
   const given = Object.fromEntries(Object.entries(resolved.auth.headers ?? {}).flatMap(([name, value]) => (value === null ? [] : [[name, value]])));
   const base = addressOf(deps, kind, connection);

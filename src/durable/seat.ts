@@ -59,12 +59,6 @@ interface SeatRunOptions {
   ended?(conversation: ConversationId, owner: string | undefined, earlier: boolean): void;
   /** Told the runs of the seat at work or waiting, each time that list changes, for the record a host's read of what waits finds after the seat has closed (`RunEntry`). */
   runs?(entries: RunEntry[]): void;
-  /**
-   * Told of a run the open left to be taken up that pi durable ended because the model it ran on
-   * (`provider/modelId`) is no longer among the user's (`no_model`): its conversation and the kind of
-   * the task that owns it. Told as its agent's loop goes on with a new run, once.
-   */
-  lost?(conversation: ConversationId, owner: string | undefined, model: string): void;
   /** Failures pi durable reports that fail no call of RPH's: a hook that threw, a task that faulted, the storage failing. */
   report(report: Report): void;
   /** The pi-ai models of the user whose root session it is (the model layer's `models`), which its conversations' models are found in. None: only as each agent's own loop holds its model. */
@@ -245,9 +239,6 @@ export class Seat {
   /** Settles once the open has ended what nothing can take up. */
   #recovered: Promise<void> = Promise.resolve();
   readonly #runs: ((entries: RunEntry[]) => void) | undefined;
-  /** The runs the open left to be taken up, by their conversations: the task of each, the kind of the task that owns it, and the model it was to be asked of (`SeatOptions.lost`). */
-  readonly #takenUp = new Map<ConversationId, { task: TaskId; owner: string | undefined; model: string | undefined }>();
-  #lost: SeatOptions["lost"];
 
   private constructor(harness: Harness, registry: Registry, report: (report: Report) => void, db: BunSqliteDatabase | undefined, own: { context: Context; cancel: () => void }, runs: ((entries: RunEntry[]) => void) | undefined) {
     this.harness = harness;
@@ -320,7 +311,6 @@ export class Seat {
       own.context,
     );
     const seat = new Seat(harness, registry, options.report, db, own, options.runs);
-    seat.#lost = options.lost;
     holder.loops = () => seat.#loops.values();
     holder.stream = (model, streamOptions) => seat.#stream(model, streamOptions);
     seat.#install();
@@ -359,13 +349,12 @@ export class Seat {
       const conversation = generation.record.conversationId;
       const owner = owners.get(conversation);
       const kind = owner !== undefined ? (await this.harness.getTask(owner, context))?.kind : undefined;
-      // A run an earlier build left, on its own model, is ended whoever would take it up: its work goes on from its record, its conversation configured to its real model when its loop is next made. Nothing of this build can take up a generation whose model is gone.
+      // A run an earlier build left, on its own model, is ended whoever would take it up: its work goes on from its record, its conversation configured to its real model when its loop is next made.
       const earlier = await this.#earlier(conversation, context);
       // A job's first agent, and a conversation nobody owns that a key of a session, a standing session or a thread names (not a side's): taken up by the next run of its own.
       if (!earlier && (owner !== undefined ? kind === "rph.job" : named.has(conversation) && (await this.harness.snapshot(SIDES, String(conversation), context)) === undefined)) {
         const about = await this.harness.snapshot(ABOUT, String(conversation), context);
         if (about !== undefined) this.#entries.set(conversation, { ...(about as unknown as RunAbout), conversation, since: now, wait: { on: "taken-up" } });
-        this.#takenUp.set(conversation, { task: generation.record.id, owner: kind, model: await this.#asked(conversation, generation.record.state, context) });
         continue;
       }
       await this.harness.abortTask(generation.record.id, context);
@@ -394,14 +383,6 @@ export class Seat {
       if (known !== undefined) named.add(known.id as ConversationId);
     }
     return named;
-  }
-
-  /** The model a run left under way is to be asked of (`provider/modelId`): the one its request in flight names, else its conversation's. */
-  async #asked(conversation: ConversationId, state: unknown, context: Context): Promise<string | undefined> {
-    const checkpoint = typeof state === "object" && state !== null && "checkpoint" in state ? state.checkpoint : undefined;
-    const inFlight = typeof checkpoint === "object" && checkpoint !== null && "model" in checkpoint ? checkpoint.model : undefined;
-    const model = typeof inFlight === "object" && inFlight !== null && "provider" in inFlight && "modelId" in inFlight && typeof inFlight.provider === "string" && typeof inFlight.modelId === "string" ? { provider: inFlight.provider, modelId: inFlight.modelId } : (await this.harness.snapshot(AgentDoc, conversation, context))?.model;
-    return model === undefined ? undefined : `${model.provider}/${model.modelId}`;
   }
 
   /** Whether a conversation names the model an earlier build gave every conversation (`EARLIER`): its root's, which pi durable copies into each it owns. */
@@ -758,13 +739,6 @@ export class Seat {
         await this.#takeUp(conversation, context);
         await handle.waitForIdle(context);
       }
-      // A run the open left to be taken up that pi durable ended for want of its model (a request a close cut, sent again at the open on the model it was in flight on): said, once, as this run goes on in its place.
-      const taken = this.#takenUp.get(conversation);
-      if (taken !== undefined) {
-        this.#takenUp.delete(conversation);
-        const failure = (await this.harness.snapshot(LiveDoc, conversation, context))?.runFailure;
-        if (failure?.reason === "no_model" && failure.taskId >= taken.task) this.#lost?.(conversation, taken.owner, taken.model ?? "");
-      }
       // The run a reopen found answered: its answer is the work's last. Work that is empty (a handoff put its window in place of all of it) or that ends in results goes on.
       if (live?.run !== undefined && loop.state.messages.at(-1)?.role === "assistant") {
         await this.record(loop);
@@ -1011,7 +985,7 @@ export class Seat {
               if (loop === undefined) return undefined;
               return (await loop.afterTools()) ? { tasks: [hookTask(END, null)] } : undefined;
             },
-            // A failed request of a run no run of this process works on (a request a close cut, sent again as the database opens), and a request the host died during (`interrupted`, from an earlier process), is made again at once: the attempt prepares from the top, where the run parks at its gate until it is taken up, and a run taken up meanwhile goes on on the model its conversation is configured to now. Any other failed attempt of a run of this process's is left to pi durable's own policy. An overflow too: compaction is off on a seat, so nothing is compacted ahead of this answer.
+            // A request the host stopped during (`interrupted`: a crash or a close of an earlier process cut it), and a failed request of a run no run of this process works on, are made again at once: the attempt prepares from the top, where the run parks at its gate until it is taken up, its conversation then configured to the model its agent has now; so no run found at an open asks a model before it is taken up. Any other failed attempt of a run of this process's is left to pi durable's own policy. An overflow too: compaction is off on a seat, so nothing is compacted ahead of this answer.
             onFailedAttempt: async (failure, api) => (failure.interrupted === true || !this.#taken.has(api.conversationId) ? { retry: true, delayMs: 0 } : undefined),
             onYield: async (answer, api) => {
               const loop = this.#loops.get(api.conversationId);
@@ -1151,10 +1125,10 @@ function seatModels(user: (() => Models) | undefined, loops: () => Iterable<Dura
 }
 
 /**
- * A request no loop makes (no agent of this process works on its conversation: a request a close cut,
- * sent again as the database opens): it ends at once, failed, and the seat's `onFailedAttempt` makes
- * the attempt again from the top, so the run parks at its gate. pi durable keeps the failed answer as
- * an entry; it is no answer of the agent's (`unclaimedAnswer`).
+ * A request no loop makes (no agent of this process works on its conversation now): it ends at once,
+ * failed, and the seat's `onFailedAttempt` makes the attempt again from the top, so the run parks at
+ * its gate. pi durable keeps the failed answer as an entry; it is no answer of the agent's
+ * (`unclaimedAnswer`).
  */
 function unclaimed(model: Model<Api>): AssistantMessageEventStream {
   const out = createAssistantMessageEventStream();

@@ -176,7 +176,6 @@ if (process.env.SEAT_CHILD !== undefined) {
     const seats = new Seats({ file: async () => file }, { debug: () => undefined, info: () => undefined, warn, error: () => undefined }, { progressMs: 100, persistWithinMs: 1000, resumeJobs: true, synchronous: "normal" });
     const held = await seats.hold({ user: "u-1", session: "s1" }, seats.latest);
     seat = held.seat;
-    const lost = () => logged.filter((line) => line.message === "A run taken up after a restart was ended: the model it ran on is no longer among its user's. What it was part of goes on in a new run, on the model its agent has now.").map((line) => line.fields);
     const conversation = await seat.conversation("lead-1", BACKGROUND_CONTEXT);
     // No loop of its agent yet, and no models given the seat: the run parks at its gate before any request, where its model is not asked for.
     expect(await seat.parked(conversation, BACKGROUND_CONTEXT)).toBe(true);
@@ -185,7 +184,7 @@ if (process.env.SEAT_CHILD !== undefined) {
     const rig = await killedAgent(await seat.loop(conversation, { fresh: false }, BACKGROUND_CONTEXT), [{ pieces: [{ text: "Nobody can say yet." }] }, { pieces: [{ text: "Still nobody." }] }], { count: 0 });
     expect(await rig.runner.start({ resume: true }).done).toMatchObject({ status: "done", text: "Nobody can say yet." });
     expect(await rig.runner.start({ messages: [user("And now?")] }).done).toMatchObject({ status: "done", text: "Still nobody." });
-    expect(lost()).toEqual([]);
+    expect(logged).toEqual([]);
     held.release();
     await seats.close();
     seat = undefined;

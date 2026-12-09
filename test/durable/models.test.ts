@@ -160,7 +160,7 @@ test("an agent on a model its connection's server has not listed has its convers
   expect(lead?.agent.model).toEqual({ provider: `connection:${saved.id}`, modelId: "second-model" });
 });
 
-test("a seat finds a conversation's model in the user's models where no loop of its holds it: the request is made, and fails as one no agent works on; a model nothing lists is no model", async () => {
+test("a run no run of this process works on parks before its request, whether or not the seat finds its conversation's model (in the user's models where no loop of its holds it, or nowhere): no request is made, and nothing ends for want of its model", async () => {
   const models = createModels();
   const unmade = (): never => {
     throw new Error("Fixture: the seat makes every request through its loops.");
@@ -175,14 +175,15 @@ test("a seat finds a conversation's model in the user's models where no loop of 
       const handle = await seat.harness.conversation(id, BACKGROUND_CONTEXT);
       await handle!.configure({ model: { provider: "connection:c-1", modelId: "harbour-7b" } }, BACKGROUND_CONTEXT);
       await handle!.submit({ type: "write", entry: { kind: INPUT, model: [{ role: "user", content: "Is the ferry running?", timestamp: 1 }] } }, BACKGROUND_CONTEXT);
-      await (await handle!.submit({ type: "continue" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
-      await handle!.waitForIdle(BACKGROUND_CONTEXT);
+      // Its run parks at its gate: the submission's wait would wait for the run's end.
+      await handle!.submit({ type: "continue" }, BACKGROUND_CONTEXT);
+      expect(await seat.parked(id, BACKGROUND_CONTEXT)).toBe(true);
       failures.push((await seat.harness.snapshot(LiveDoc, id, BACKGROUND_CONTEXT))?.runFailure?.reason);
     } finally {
       await seat.close();
     }
   }
-  expect(failures).toEqual(["model_error", "no_model"]);
+  expect(failures).toEqual([undefined, undefined]);
 });
 
 /** What the conversation of an agent holding `tool` is configured to now (`provider/modelId`), read from a copy of its database while the harness holds it. */

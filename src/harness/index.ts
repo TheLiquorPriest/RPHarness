@@ -35,6 +35,7 @@ import { rebuildRequest } from "./requests";
 import { switchRule, testRule } from "./ruletest";
 import { questionsCannot } from "./judge";
 import { agentConnection, agentLimits, DEFAULT_SETTINGS, formFor, isConnectionOwn, readModelSettings, readSettings } from "./settings";
+import { unreadProblems } from "./settings/carried";
 import { definitionSkills } from "./skills";
 import { Turn, type TurnCore } from "./turn";
 import { haltedRun, resumableOf, tooOld } from "./resume";
@@ -481,11 +482,12 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
 
     async problems(scope) {
       const guidance = loadGuidance(env.files, scope);
-      const [found, leaving, named] = await Promise.all([guidance.problems(), guidance.leavingOut(), guidance.toolsNamed()]);
-      if (leaving.length === 0 && named.length === 0) return found;
+      // A per-agent key a config file sets where it is no longer read, which the host did not carry, is a problem of that file.
+      const [found, leaving, named, unread] = await Promise.all([guidance.problems(), guidance.leavingOut(), guidance.toolsNamed(), unreadProblems(guidance, env, scope)]);
+      if (leaving.length === 0 && named.length === 0) return [...found, ...unread];
       // A tool file that leaves arguments out is judged against its tool as this scope's runs are given it, and a tool or a family an agent's folder names against those tools.
       const tools = (await registryOf(scope)).registry.all();
-      return [...found, ...leavingOutProblems(leaving, tools), ...namedToolsProblems(named, tools)];
+      return [...found, ...unread, ...leavingOutProblems(leaving, tools), ...namedToolsProblems(named, tools)];
     },
 
     async close() {

@@ -8,7 +8,9 @@ import type { AgentRef, FileOp, LayerLevel, Scope, UserScope, Writer } from "../
 import type { KitContext } from "./context";
 import { foundOf, hitsOf, KIT_OTHER_USER, landed, mountOf, sha256, unlessRefused, viewPicture } from "./context";
 import { definitionSkills } from "../../harness/skills";
+import { unreadProblems } from "../../harness/settings/carried";
 import { loadGuidance } from "../../files";
+import { caseNeeding } from "./play";
 
 const ORDER: LayerLevel[] = ["shipped", "global", "character", "chat"];
 
@@ -426,6 +428,27 @@ export function fileCases(ctx: KitContext<"files">): void {
     ]);
     expect((await guidance.definitions()).find((one) => one.name === "kit-pilot")).toMatchObject({ name: "kit-pilot", description: "Brings the boats of Vell in past the rocks." });
     expect((await guidance.problems()).filter((problem) => problem.path.includes("kit-pilot"))).toEqual([]);
+  });
+
+  caseNeeding(ctx.gives, ["carried"], "a per-agent key of a config file is reported where it is no longer read unless the host carried it: one the record holds with its value is not, one it holds with another value is, and one it does not hold is", async () => {
+    const layers = await ctx.env.files.layers(ctx.scope);
+    const global = layers.find((layer) => layer.level === "global");
+    if (global?.config === undefined) throw new Error("The host's global level has no config file.");
+    const path = `${global.mount}${global.config}`;
+    const before = await ctx.env.files.read(ctx.scope, path);
+    // The seed's record holds `limits.calls` with 3 and `effort` with "low"; nothing holds `model`.
+    await ctx.env.files.write(ctx.scope, path, { op: "write", text: 'agents:\n  kit-nobody:\n    limits:\n      calls: 3\n    effort: "high"\n    model: "kit-model"\n' }, "owner");
+    try {
+      const quiet = (): void => {};
+      const host = { files: ctx.env.files, log: { debug: quiet, info: quiet, warn: quiet, error: quiet } };
+      const problems = await unreadProblems(loadGuidance(ctx.env.files, ctx.scope), host, ctx.scope);
+      expect(problems.map((one) => [one.path, one.line, one.message])).toEqual([
+        [path, 5, "`agents.kit-nobody.effort` is set here, where it is no longer read. What an agent runs on is kept in the agents' own files now: this is `effort` in `kit-nobody/config.yml`, at this level."],
+        [path, 6, "`agents.kit-nobody.model` is set here, where it is no longer read. What an agent runs on is kept in the agents' own files now: this is `model` in `kit-nobody/config.yml`, at this level."],
+      ]);
+    } finally {
+      await ctx.env.files.write(ctx.scope, path, before.status === "read" ? { op: "write", text: before.text } : { op: "delete" }, "owner");
+    }
   });
 
   test("a workflow written at a level whose layer gives the folder is found by RPH, with what its header says and its body", async () => {

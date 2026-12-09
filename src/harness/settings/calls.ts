@@ -26,12 +26,12 @@ export const CALLS = worded(
     // A connection's ratio follows its last calls: enough that one odd call does not move it far.
     ratioCalls: { key: "tokens.ratioCalls", takes: { type: "whole", least: 1 }, default: 20, perConnection: false, at: "tokens.ratioCalls" },
     // Each unset by default: the provider's own. `~` lifts in a chat what the global file sets. A bound a provider keeps is advice: another provider may take more.
-    temperature: { key: `${SAMPLED}.temperature`, takes: { type: "number", least: 0 }, advise: { above: 2 }, default: null, orNone: true, none: PROVIDERS_OWN, perConnection: false, at: `${LANDED}.temperature` },
-    topP: { key: `${SAMPLED}.topP`, takes: { type: "number", least: 0, most: 1 }, default: null, orNone: true, none: PROVIDERS_OWN, perConnection: false, at: `${LANDED}.top_p` },
-    topK: { key: `${SAMPLED}.topK`, takes: { type: "whole", least: 0 }, default: null, orNone: true, none: PROVIDERS_OWN, perConnection: false, at: `${LANDED}.top_k` },
-    frequencyPenalty: { key: `${SAMPLED}.frequencyPenalty`, takes: { type: "number" }, advise: { below: -2, above: 2 }, default: null, orNone: true, none: PROVIDERS_OWN, perConnection: false, at: `${LANDED}.frequency_penalty` },
-    presencePenalty: { key: `${SAMPLED}.presencePenalty`, takes: { type: "number" }, advise: { below: -2, above: 2 }, default: null, orNone: true, none: PROVIDERS_OWN, perConnection: false, at: `${LANDED}.presence_penalty` },
-    repetitionPenalty: { key: `${SAMPLED}.repetitionPenalty`, takes: { type: "number", least: 0 }, default: null, orNone: true, none: PROVIDERS_OWN, perConnection: false, at: `${LANDED}.repetition_penalty` },
+    temperature: { key: `${SAMPLED}.temperature`, takes: { type: "number", least: 0 }, advise: { above: 2 }, default: null, orNone: true, none: PROVIDERS_OWN, perConnection: false, at: `${LANDED}.temperature`, file: { file: "config.yml", key: "sampling.temperature" } },
+    topP: { key: `${SAMPLED}.topP`, takes: { type: "number", least: 0, most: 1 }, default: null, orNone: true, none: PROVIDERS_OWN, perConnection: false, at: `${LANDED}.top_p`, file: { file: "config.yml", key: "sampling.topP" } },
+    topK: { key: `${SAMPLED}.topK`, takes: { type: "whole", least: 0 }, default: null, orNone: true, none: PROVIDERS_OWN, perConnection: false, at: `${LANDED}.top_k`, file: { file: "config.yml", key: "sampling.topK" } },
+    frequencyPenalty: { key: `${SAMPLED}.frequencyPenalty`, takes: { type: "number" }, advise: { below: -2, above: 2 }, default: null, orNone: true, none: PROVIDERS_OWN, perConnection: false, at: `${LANDED}.frequency_penalty`, file: { file: "config.yml", key: "sampling.frequencyPenalty" } },
+    presencePenalty: { key: `${SAMPLED}.presencePenalty`, takes: { type: "number" }, advise: { below: -2, above: 2 }, default: null, orNone: true, none: PROVIDERS_OWN, perConnection: false, at: `${LANDED}.presence_penalty`, file: { file: "config.yml", key: "sampling.presencePenalty" } },
+    repetitionPenalty: { key: `${SAMPLED}.repetitionPenalty`, takes: { type: "number", least: 0 }, default: null, orNone: true, none: PROVIDERS_OWN, perConnection: false, at: `${LANDED}.repetition_penalty`, file: { file: "config.yml", key: "sampling.repetitionPenalty" } },
   },
   CALLS_WORDS,
 );

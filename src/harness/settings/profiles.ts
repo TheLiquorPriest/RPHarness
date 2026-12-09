@@ -39,9 +39,9 @@ const OPEN = "as the profile's next row says";
 export const PROFILES = worded(
   {
     profile: { key: "profile", takes: { type: "text" }, default: null, orNone: true, none: "no profile", perConnection: false, at: "profile" },
-    connection: { key: `${ROW}.connection`, takes: { type: "text" }, default: null, orNone: true, none: OPEN, perConnection: false, levels: GLOBAL, at: `${ROW}.connection` },
-    model: { key: `${ROW}.model`, takes: { type: "text" }, default: null, orNone: true, none: OPEN, perConnection: false, levels: GLOBAL, at: `${ROW}.model` },
-    effort: { key: `${ROW}.effort`, takes: { type: "oneOf", values: Object.keys(EFFORTS) as Effort[] }, default: null, orNone: true, none: OPEN, perConnection: false, levels: GLOBAL, at: `${ROW}.effort` },
+    connection: { key: `${ROW}.connection`, takes: { type: "text" }, default: null, orNone: true, none: OPEN, perConnection: false, levels: GLOBAL, at: `${ROW}.connection`, file: { file: "profile", key: "connection" } },
+    model: { key: `${ROW}.model`, takes: { type: "text" }, default: null, orNone: true, none: OPEN, perConnection: false, levels: GLOBAL, at: `${ROW}.model`, file: { file: "profile", key: "model" } },
+    effort: { key: `${ROW}.effort`, takes: { type: "oneOf", values: Object.keys(EFFORTS) as Effort[] }, default: null, orNone: true, none: OPEN, perConnection: false, levels: GLOBAL, at: `${ROW}.effort`, file: { file: "profile", key: "effort" } },
   },
   PROFILES_WORDS,
 );

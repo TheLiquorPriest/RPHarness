@@ -24,12 +24,14 @@
 
 import type { Effort, Environment, FilesPort, JsonObject, JsonValue, LayerLevel, Log, MergeLevels, Scope, SettingTakes, UserScope } from "../../contract";
 import type { AgentDefinition, DefinitionLimits, Guidance } from "../../files/api";
+import { normalized } from "../../files/header";
 import type { CallTerms } from "../../loop/types";
 import { retryTermsOf } from "../../model/failure";
 import type { Ratios } from "../../model/ratio";
 import { AGENTS } from "./agents";
 import { checkSettingValue, valueWords } from "./check";
 import { CALLS } from "./calls";
+import { logUnread, unreadKeys } from "./carried";
 import { COMPACTION } from "./compaction";
 import { DURABLE } from "./durable";
 import { CONNECTION, DEFINITION, frozen, type Group, isNamed, KEY, keyParts, type ListedSetting, PROFILE, SELECTOR, type SettingEntry, TOOL } from "./entry";
@@ -127,11 +129,12 @@ type LevelSource = Pick<Guidance, "layers">;
 
 // ---------------------------------------------------------------- the levels
 
-/** One level's config file, as read: its level, its path in the agents' view, and what it holds. */
+/** One level's config file, as read: its level, its path in the agents' view, what it holds, and its lines as written, where a key's line is found. */
 export interface LevelConfig {
   readonly level: LayerLevel;
   readonly path: string;
   readonly config: JsonObject;
+  readonly lines: readonly string[];
 }
 
 function isMapping(value: unknown): value is JsonObject {
@@ -168,7 +171,7 @@ async function levelConfigs(source: LevelSource, files: FilesPort, scope: Scope 
       log.warn("A config file is not a mapping of keys; the harness's settings in it are passed over.", { path });
       continue;
     }
-    levels.push({ level: layer.level, path, config: parsed });
+    levels.push({ level: layer.level, path, config: parsed, lines: normalized(read.text).split("\n") });
   }
   return levels;
 }
@@ -463,11 +466,13 @@ export type SettingsHost = Pick<Environment, "files" | "log" | "settingKeys">;
 
 /**
  * The settings of a scope, as its config files set them over the defaults; a key the harness does not read, or reads no longer, in a section of its own is logged, but the host's own (`Environment.settingKeys`).
+ * A per-agent key a config file sets that the host did not carry (`FilesPort.carried`) is logged too (`carried.ts`).
  * The definitions `turn.lead` and `tools.reader` name by a name that moved are the new ones (`FilesPort.moved`).
  */
 export async function readSettings(guidance: Guidance, host: SettingsHost, scope: Scope | UserScope): Promise<Settings> {
-  const [levels, moves] = await Promise.all([levelConfigs(guidance, host.files, scope, host.log), guidance.moved()]);
+  const [levels, moves, carried] = await Promise.all([levelConfigs(guidance, host.files, scope, host.log), guidance.moved(), host.files.carried?.(scope) ?? []]);
   const settings = settingsFrom(GROUPS, levels, host.log, { gone: GONE, hostKeys: host.settingKeys ?? [] });
+  logUnread(host.log, unreadKeys(levels, carried, moves));
   if (moves.none) return settings;
   return { ...settings, ...(typeof settings.lead === "string" ? { lead: moves.definition(settings.lead) } : {}), ...(typeof settings.reader === "string" ? { reader: moves.definition(settings.reader) } : {}) };
 }

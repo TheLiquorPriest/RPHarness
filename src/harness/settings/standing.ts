@@ -18,7 +18,7 @@ const OWN = `standing.${KEY}` as const;
 
 export const STANDING = worded(
   {
-    profile: { key: `${OWN}.profile`, takes: { type: "text" }, default: null, orNone: true, none: "no profile of its own", perConnection: false, levels: LEVELS, at: `standing.${KEY}.profile` },
+    profile: { key: `${OWN}.profile`, takes: { type: "text" }, default: null, orNone: true, none: "no profile of its own", perConnection: false, levels: LEVELS, at: `standing.${KEY}.profile`, file: { file: "config.yml", key: `session.${KEY}.profile` } },
   },
   STANDING_WORDS,
 );

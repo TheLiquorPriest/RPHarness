@@ -322,8 +322,8 @@ export function namesNothing(mapping: string, name: string, what: "tool" | "fami
 
 // ---------------------------------------------------------------- the lines of its keys
 
-/** The file's line of each key, by its path: found by reading the lines as written, each indented key under the one above it, the keys of a mapping written on one line (`{ a: x }`) at that line. */
-class KeyLines {
+/** The file's line of each key, by its path: found by reading the lines as written, each indented key under the one above it, the keys of a mapping written on one line (`{ a: x }`) at that line. A config file's problems are said at them too. */
+export class KeyLines {
   readonly #at = new Map<string, number>();
 
   constructor(lines: readonly string[]) {

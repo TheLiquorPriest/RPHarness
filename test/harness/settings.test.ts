@@ -372,9 +372,9 @@ test("an entry is read from the levels it names alone: a chat's file sets nothin
   const read = recorder();
   const all = new SettingsRead(
     [
-      { level: "shipped", path: "@shipped/config.yml", config: { lantern: { wick: 3 } } },
-      { level: "global", path: GLOBAL_FILE, config: { lantern: { wick: 4, flame: "high" } } },
-      { level: "chat", path: CHAT_FILE, config: { lantern: { wick: 0, flame: "low" } } },
+      { level: "shipped", path: "@shipped/config.yml", config: { lantern: { wick: 3 } }, lines: [] },
+      { level: "global", path: GLOBAL_FILE, config: { lantern: { wick: 4, flame: "high" } }, lines: [] },
+      { level: "chat", path: CHAT_FILE, config: { lantern: { wick: 0, flame: "low" } }, lines: [] },
     ],
     read.log,
   );
@@ -385,13 +385,13 @@ test("an entry is read from the levels it names alone: a chat's file sets nothin
   expect(read.said.map(({ setting, file, why }) => ({ setting, file, why }))).toEqual([{ setting: "lantern.wick", file: CHAT_FILE, why: "lantern.wick is read from the shipped and global files alone, not from the chat file." }]);
   // A value it does not take, at a level it is read from, is passed over, and the line names that level's file.
   const passed = recorder();
-  const global = new SettingsRead([{ level: "global", path: GLOBAL_FILE, config: { lantern: { wick: 0 } } }], passed.log);
+  const global = new SettingsRead([{ level: "global", path: GLOBAL_FILE, config: { lantern: { wick: 0 } }, lines: [] }], passed.log);
   expect(global.value(wick)).toBe(2);
   expect(passed.logged).toEqual([{ setting: "lantern.wick", file: GLOBAL_FILE }]);
   // Read from one level, the line says so; set per connection, it names the connection's key, as the line's setting does.
   const glow: SettingEntry = { key: "lantern.glow.<connection>", takes: { type: "oneOf", values: ["dim", "bright"] }, default: null, orNone: true, none: "as the lantern burns", levels: ["global"], perConnection: true, at: "lantern.glow.<connection>" };
   const one = recorder();
-  const perConnection = new SettingsRead([{ level: "chat", path: CHAT_FILE, config: { lantern: { glow: { [CONNECTION]: "dim" } } } }], one.log);
+  const perConnection = new SettingsRead([{ level: "chat", path: CHAT_FILE, config: { lantern: { glow: { [CONNECTION]: "dim" } } }, lines: [] }], one.log);
   expect(perConnection.named(glow)).toEqual([]);
   expect(one.said.map(({ setting, why }) => ({ setting, why }))).toEqual([{ setting: "lantern.glow.Harbour model", why: "lantern.glow.Harbour model is read from the global file alone, not from the chat file." }]);
 });
@@ -434,7 +434,11 @@ test("an agent's skills are merged skill by skill across the levels, the nearest
   const global = { agents: { lantern: { skills: { "*": "off", tides: "always", ropes: "when" } } } };
   const read = await settingsOf({ global, chat: { agents: { lantern: { skills: { tides: "listed", knots: "always" } } } } });
   expect(read.settings.agents["lantern"]?.skills).toEqual({ "*": "off", tides: "listed", ropes: "when", knots: "always" });
-  expect(read.logged).toEqual([]);
+  // Carried by no record, each level's is logged as set where it is no longer read (`carried.ts`).
+  expect(read.logged).toEqual([
+    { setting: "agents.lantern.skills", file: GLOBAL_FILE },
+    { setting: "agents.lantern.skills", file: CHAT_FILE },
+  ]);
   // None set, the definition's own header holds.
   expect((await settingsOf({})).settings.agents["lantern"]?.skills).toBeUndefined();
 
@@ -443,7 +447,11 @@ test("an agent's skills are merged skill by skill across the levels, the nearest
   expect(passed.settings.agents["lantern"]?.skills).toEqual({ "*": "off", ropes: "when", knots: "always" });
   const check = checkSettingValue(SETTINGS.find((def) => def.key === "agents.<definition>.skills")!, wrong, "lantern");
   expect(check).toEqual({ ok: false, why: 'agents.lantern.skills takes a mapping of names, each one of off, listed, brief, always, when, and "tides": "sometimes", " ": "off" are not.', kept: { knots: "always" } });
-  expect(passed.said.map(({ message, setting, file, why }) => ({ message, setting, file, why }))).toEqual([{ message: "A setting's mapping has entries it does not take; they are passed over, and the rest is read.", setting: "agents.lantern.skills", file: CHAT_FILE, why: check.ok ? null : check.why }]);
+  expect(passed.said.map(({ message, setting, file, why }) => ({ message, setting, file, why }))).toEqual([
+    { message: "A setting's mapping has entries it does not take; they are passed over, and the rest is read.", setting: "agents.lantern.skills", file: CHAT_FILE, why: check.ok ? null : check.why },
+    { message: "A config file sets a key where it is no longer read.", setting: "agents.lantern.skills", file: GLOBAL_FILE, why: null },
+    { message: "A config file sets a key where it is no longer read.", setting: "agents.lantern.skills", file: CHAT_FILE, why: null },
+  ]);
 });
 
 test("a key with two named parts, a profile's and its row's, is read name by name and checked with both names in its reason; a profile that is no mapping is passed over whole", async () => {
@@ -455,6 +463,11 @@ test("a key with two named parts, a profile's and its row's, is read name by nam
   expect(read.said.map(({ setting, file, why }) => ({ setting, file, why }))).toEqual([
     { setting: "profiles.hushed", file: GLOBAL_FILE, why: 'profiles.hushed holds the settings under it as a mapping of keys, not "all".' },
     { setting: "profiles.quiet.tier:deck.effort", file: GLOBAL_FILE, why: check.ok ? null : check.why },
+    // Carried by no record, each row's key, and the profile that is no mapping, is logged as set where it is no longer read (`carried.ts`).
+    { setting: "profiles.quiet.*.effort", file: GLOBAL_FILE, why: null },
+    { setting: "profiles.quiet.tier:deck.effort", file: GLOBAL_FILE, why: null },
+    { setting: "profiles.quiet.tier:deck.connection", file: GLOBAL_FILE, why: null },
+    { setting: "profiles.hushed", file: GLOBAL_FILE, why: null },
   ]);
 });
 

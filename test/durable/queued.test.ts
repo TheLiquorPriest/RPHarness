@@ -8,6 +8,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Message } from "@earendil-works/pi-ai";
 import { Seat } from "../../src/durable/seat";
 import type { LoopMaker } from "../../src/loop";
@@ -40,8 +41,8 @@ if (process.env.QUEUED_CHILD !== undefined) {
   const file = process.env.QUEUED_CHILD;
   const before = process.env.QUEUED_AT === "before";
   const seat = await open(file);
-  const conversation = await seat.conversation("keeper-1");
-  const loop = await seat.loop(conversation, { fresh: true });
+  const conversation = await seat.conversation("keeper-1", BACKGROUND_CONTEXT);
+  const loop = await seat.loop(conversation, { fresh: true }, BACKGROUND_CONTEXT);
   const hang = (): Promise<never> => {
     process.stdout.write("asked\n");
     return new Promise(() => undefined);
@@ -49,7 +50,7 @@ if (process.env.QUEUED_CHILD !== undefined) {
   const rig = keeper(loop, [{ pieces: [{ call: "lamp_check", args: {}, id: "c-1" }] }, () => hang()], async () => {
     rig.runner.tell(MESSAGE);
     if (before) {
-      await seat.queued(conversation);
+      await seat.queued(conversation, BACKGROUND_CONTEXT);
       await hang();
     }
   });
@@ -85,7 +86,7 @@ if (process.env.QUEUED_CHILD !== undefined) {
       await killedAt(file, at);
 
       seat = await open(file);
-      const rig = keeper(await seat.loop(await seat.conversation("keeper-1"), { fresh: false }), [{ pieces: [{ text: "Lit, and the bell rung." }] }], async () => undefined);
+      const rig = keeper(await seat.loop(await seat.conversation("keeper-1", BACKGROUND_CONTEXT), { fresh: false }, BACKGROUND_CONTEXT), [{ pieces: [{ text: "Lit, and the bell rung." }] }], async () => undefined);
       const outcome = await rig.runner.start({ resume: true }).done;
 
       expect(outcome).toMatchObject({ status: "done", text: "Lit, and the bell rung." });

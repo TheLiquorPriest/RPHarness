@@ -12,6 +12,7 @@ import { onTestFinished } from "bun:test";
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { AgentRef, ApprovalsPort, AttachMoment, AttachmentRef, ConsentGrant, Environment, FilesPort, JsonValue, Log, Scope, StorePort, ToolResult, TurnEvents } from "../../src/contract";
 import { agentMessage, AGENT_TOOLS, askAuthor, delegate, listenTool, sayTool, task, Team, type TeamDeps } from "../../src/agents";
 import { createFacts, loadGuidance } from "../../src/files";
@@ -329,7 +330,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
     const connection = await connectionOf(leadDefinition);
     const model = await source.agentModel(connection.choice);
     const held = registry.hold(leadDefinition.tools);
-    const leadLoop = options.seat !== undefined ? await options.seat.loop(await options.seat.conversation(scope.session), { fresh: true }) : undefined;
+    const leadLoop = options.seat !== undefined ? await options.seat.loop(await options.seat.conversation(scope.session, BACKGROUND_CONTEXT), { fresh: true }, BACKGROUND_CONTEXT) : undefined;
     const runner = new AgentRunner({
       ...(leadLoop !== undefined ? { loop: leadLoop } : {}),
       agent: lead,

@@ -13,8 +13,11 @@
 // loop is rebuilt from what its conversation holds, and the run that was cut off goes on. A job the
 // process still works on (another harness of this process over the same storage) is never taken for
 // one a restart cut off.
+//
+// Every step here runs under the seat's own context (`Seat.own`): a job's steps on its seat (finding
+// it after a restart, making or stopping its task, waiting for its end) are its own, asked by no
+// caller that could stop waiting for them; the job's run is stopped by its task's abort.
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { defineDocFamily, defineTask, type ConversationId, type Task, type TaskId } from "@earendil-works/pi-durable";
 import type { DurablePort, Log } from "../contract";
 import type { Batches, KeptBatch, TeamLoops } from "../agents/team";
@@ -22,8 +25,6 @@ import type { LoopMaker } from "../loop/types";
 import { keptLoop } from "./kept";
 import type { Seat } from "./seat";
 import type { HeldSeat, SeatOwner, Seats, SeatSettings } from "./seats";
-
-const context: Context = BACKGROUND_CONTEXT;
 
 /** A batch as the job's task, or a turn's record of its batches, keeps it: which batch (`key`), the call it ended in, and how it ended. */
 export interface StoredBatch extends KeptBatch {
@@ -274,6 +275,7 @@ export async function liveJob(seats: Seats, port: DurablePort, owner: SeatOwner,
   if (!(await Bun.file(await port.file(owner)).exists())) return undefined;
   const held = await seats.hold(owner, settings);
   try {
+    const context = held.seat.own;
     const kept = await held.seat.harness.snapshot(JOBS, job, context);
     const record = kept === undefined ? undefined : await held.seat.harness.getTask(kept.task as TaskId, context);
     const state = record?.state;
@@ -321,6 +323,7 @@ export async function seatJob(seats: Seats, port: DurablePort | undefined, owner
   working.add(key);
   const { seat } = held;
   const harness = seat.harness;
+  const context = seat.own;
   try {
     const anchors = anchorsOf(seat);
     let task: number;
@@ -330,15 +333,15 @@ export async function seatJob(seats: Seats, port: DurablePort | undefined, owner
     let carried: StoredBatch[] = found?.batches ?? [];
     if (found !== undefined) {
       ({ task, conversation } = found);
-      loop = await seat.loop(conversation as ConversationId, { fresh: false });
+      loop = await seat.loop(conversation as ConversationId, { fresh: false }, context);
     } else {
       const earlier = await harness.snapshot(JOBS, job, context);
       // The job goes on with an earlier run of its own at the owner's press: that run's work and the batches its task kept, read before anything of this run is made.
-      const before = goesOn?.work === true && earlier !== undefined ? await seat.work(earlier.conversation as ConversationId).catch((error: unknown) => void log.warn("A job's earlier work could not be read from its database; it goes on from its session file.", { job, error: error instanceof Error ? error.message : String(error) })) : undefined;
+      const before = goesOn?.work === true && earlier !== undefined ? await seat.work(earlier.conversation as ConversationId, context).catch((error: unknown) => void log.warn("A job's earlier work could not be read from its database; it goes on from its session file.", { job, error: error instanceof Error ? error.message : String(error) })) : undefined;
       if (before !== undefined) priorWork = before;
       if (goesOn !== undefined && earlier !== undefined) carried = await keptBatches(seat, earlier.task, job, log);
       if (earlier !== undefined) await stop(seat, earlier.task, log);
-      const anchor = await harness.conversation(await seat.conversation(`job:${job}`), context);
+      const anchor = await harness.conversation(await seat.conversation(`job:${job}`, context), context);
       if (anchor === undefined) throw new Error(`The seat holds no conversation for job ${job}.`);
       ({ task, conversation } = await anchor.commit(async (tx) => {
         const made = await tx.createTask(anchors.task, { job }, { ownership: { kind: "conversation" } });
@@ -348,7 +351,7 @@ export async function seatJob(seats: Seats, port: DurablePort | undefined, owner
         doc.conversation = owned.id;
         return { task: made as number, conversation: owned.id as number };
       }, context));
-      loop = await seat.loop(conversation as ConversationId, { fresh: true });
+      loop = await seat.loop(conversation as ConversationId, { fresh: true }, context);
     }
     const anchor = new Anchor(log);
     const batches = new JobBatches(carried, anchor);
@@ -406,6 +409,7 @@ export async function seatJob(seats: Seats, port: DurablePort | undefined, owner
 /** Stops a job's task that is still live, and everything it owns, and waits for it to end; one that ended already is left as it is. */
 async function stop(seat: Seat, task: number, log: Log): Promise<void> {
   try {
+    const context = seat.own;
     const record = await seat.harness.getTask(task as TaskId, context);
     if (record === undefined || record.state.status === "terminal") return;
     await seat.harness.abortTask(task as TaskId, context);
@@ -418,7 +422,7 @@ async function stop(seat: Seat, task: number, log: Log): Promise<void> {
 /** The batches a job's task keeps: its checkpoint's while it is live, those it ended with once it has ended; none where it cannot be read. */
 async function keptBatches(seat: Seat, task: number, job: string, log: Log): Promise<StoredBatch[]> {
   try {
-    const state = (await seat.harness.getTask(task as TaskId, context))?.state;
+    const state = (await seat.harness.getTask(task as TaskId, seat.own))?.state;
     if (state === undefined) return [];
     return batchesOf(state.status === "terminal" || state.status === "completing" ? state.outcome.result : state.checkpoint);
   } catch (error) {

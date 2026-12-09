@@ -106,7 +106,7 @@ test("a session whose root the host's store lost is found in its own database: i
 async function piecesOf(s: Stage): Promise<string[]> {
   const seat = await Seat.open({ file: join(folderOf(s), "rph.sqlite"), restartLimit: 5, progressMs: 100, persistWithinMs: 1000, report: () => undefined });
   try {
-    const conversation = (await seat.harness.conversation(await seat.conversation("session:s1"), BACKGROUND_CONTEXT))!;
+    const conversation = (await seat.harness.conversation(await seat.conversation("session:s1", BACKGROUND_CONTEXT), BACKGROUND_CONTEXT))!;
     return (await entriesOf(conversation, BACKGROUND_CONTEXT)).flatMap((entry) => (entry.kind === SESSION_LINES && typeof entry.data === "object" && entry.data !== null && "lines" in entry.data && typeof entry.data.lines === "string" ? [entry.data.lines] : []));
   } finally {
     await seat.close();

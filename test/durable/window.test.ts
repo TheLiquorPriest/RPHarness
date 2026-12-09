@@ -8,6 +8,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Message } from "@earendil-works/pi-ai";
 import type { JsonObject } from "../../src/contract";
@@ -76,7 +77,7 @@ if (process.env.WINDOW_CHILD !== undefined) {
   // The process that is killed: it lets go of the weather, hands off keeping the tides, and waits in the request after, having written what its window kept and that request.
   const file = process.env.WINDOW_CHILD;
   const seat = await open(file);
-  const loop = await seat.loop(await seat.conversation(agent.id), { fresh: true });
+  const loop = await seat.loop(await seat.conversation(agent.id, BACKGROUND_CONTEXT), { fresh: true }, BACKGROUND_CONTEXT);
   let kept: KeptWindow | undefined;
   const rig = scout(
     loop,
@@ -128,7 +129,7 @@ if (process.env.WINDOW_CHILD !== undefined) {
     expect(cutOff.some(([, text]) => text.includes(NOTE) && text.includes(TIDES))).toBe(true);
 
     seat = await open(file);
-    const rig = scout(await seat.loop(await seat.conversation(agent.id), { fresh: false }), [{ pieces: [{ text: "The boat came at six." }] }], kept, () => undefined);
+    const rig = scout(await seat.loop(await seat.conversation(agent.id, BACKGROUND_CONTEXT), { fresh: false }, BACKGROUND_CONTEXT), [{ pieces: [{ text: "The boat came at six." }] }], kept, () => undefined);
     const outcome = await rig.runner.start({ resume: true }).done;
 
     expect(outcome).toMatchObject({ status: "done", text: "The boat came at six." });

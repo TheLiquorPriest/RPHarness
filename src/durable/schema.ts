@@ -56,6 +56,7 @@ export async function keepBeforeMigration(db: BunSqliteDatabase, file: string, r
   if (readOnly) throw new SeatBehind(file, version, CURRENT_SQLITE_SCHEMA_VERSION);
   const to = keptAs(file, version);
   const files = new NodeExecutionEnv({ cwd: dirname(file) });
+  // Under no caller's context: the copy is made before the seat opens, whole, and nothing that asked for the open waits on it alone.
   const context = BACKGROUND_CONTEXT;
   const making = `${to}.copying`;
   /** Whether this open writes under the other name: what it writes there is its own to take away. */

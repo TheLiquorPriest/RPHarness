@@ -15,6 +15,7 @@
 // Blocks 2 to 4 are placed when the lead's definition is given them (`prompt:*`, `session:carry`,
 // `briefing`). Anything else it is given by name is found as a sub-agent's is, and placed after the
 // briefing, laid out by the given part.
+import { type Context, withAbortSignal } from "@earendil-works/chord/context";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ThinkingContent } from "@earendil-works/pi-ai";
 import { attach, fieldsOf, laneOf, Team, type TeamDeps, type TeamWork } from "../agents";
@@ -620,14 +621,16 @@ export class Turn {
     try {
       outcome = await this.#play();
     } catch (error) {
-      env.log.error("A turn failed in the harness.", { turn: this.scope.turn, run: this.run, error: errorWords(error) });
+      // A wait of the turn on its seat that its stop cut short ends it stopped, as a stop does: the work it waited for goes on to its end under the seat's own context.
+      const cut = this.#stopped && this.#halt.signal.aborted && error instanceof Error && error.name === "AbortError";
+      if (!cut) env.log.error("A turn failed in the harness.", { turn: this.scope.turn, run: this.run, error: errorWords(error) });
       // A run that broke before it began says it began, its end after it.
       this.#begin();
       // One that broke because its session's database could not be opened (the session's lines are read from it first) says so, not hidden; for a copy not made, a record behind or one pi durable would not move on, in its line.
-      const unopened = failedOpen(error) !== undefined;
+      const unopened = !cut && failedOpen(error) !== undefined;
       if (unopened) this.#tellUnkept(unkeptOf(error));
       const notices = unopened ? lines(await this.#guidance?.part("tool-notices").catch(() => undefined)) : undefined;
-      outcome = this.#outcome({ status: "failed", error: { code: "failed", detail: seatFailureWords(error, (name, fields) => notices?.line(name, fields)) ?? errorWords(error) } });
+      outcome = cut ? this.#outcome({ status: "stopped" }) : this.#outcome({ status: "failed", error: { code: "failed", detail: seatFailureWords(error, (name, fields) => notices?.line(name, fields)) ?? errorWords(error) } });
     }
     this.#played = true;
     this.#keep?.stop();
@@ -1373,10 +1376,10 @@ export class Turn {
 
     // On the session's seat the lead's work is the session's conversation's, from this run's start; a run that goes on with one that ended unfinished starts from that run's work, as the conversation, or else the session file, keeps it.
     const seat = this.#seat?.seat;
-    const conversation = seat !== undefined ? await seat.conversation(scope.session) : undefined;
+    const conversation = seat !== undefined ? await seat.conversation(scope.session, this.#waits(seat)) : undefined;
     let loop: LoopMaker | undefined;
     let first: AgentMessage[] = [];
-    if (resuming === undefined || req.resume === undefined) loop = seat !== undefined && conversation !== undefined ? await seat.loop(conversation, { fresh: true }) : undefined;
+    if (resuming === undefined || req.resume === undefined) loop = seat !== undefined && conversation !== undefined ? await seat.loop(conversation, { fresh: true }, this.#waits(seat)) : undefined;
     else ({ loop, messages: first } = await this.#goingOn(resuming, req.resume, { seat, conversation, log: file.log, model: model.model, notices: lines(notices), connection: leadOn.label, channel }));
     const runner = new AgentRunner({ ...leadOptions, point, ...(loop !== undefined ? { loop } : {}) });
     this.#leadRunner = runner;
@@ -1578,7 +1581,7 @@ export class Turn {
     const thoughts = whole || turnFolder === undefined ? undefined : await this.#c.env.files.read(this.scope, `${turnFolder}${THINKING_FILE}`).catch(() => undefined);
     const thinking = thoughts?.status === "read" ? thinkingKept(thoughts.text) : new Map<string, ThinkingContent[]>();
     const lossy = !whole && thinking.size === 0;
-    const work = whole && onSeat !== undefined ? await onSeat.seat.work(onSeat.conversation) : keptWork(d.log, run.turn, d.model, unfinished, run.from, thinking);
+    const work = whole && onSeat !== undefined ? await onSeat.seat.work(onSeat.conversation, this.#waits(onSeat.seat)) : keptWork(d.log, run.turn, d.model, unfinished, run.from, thinking);
     let kept = work;
     let back: { call: number; writes: number } | undefined;
     let stood: { tool: string; receipt?: string }[] = [];
@@ -1625,9 +1628,14 @@ export class Turn {
     }
     this.#resumed = { after: run.cause, ...(back !== undefined ? { back } : {}), ...(from !== undefined ? { from } : {}) };
     // On a seat that keeps it the work begins afresh from what the conversation holds, cut where the run went back, its messages known by their places there, so nothing of it is copied; else the session file's work goes in as the run's first messages.
-    if (whole && onSeat !== undefined) return { loop: await onSeat.seat.loop(onSeat.conversation, { fresh: true, view: kept }), messages: after };
-    const loop = onSeat !== undefined ? await onSeat.seat.loop(onSeat.conversation, { fresh: true }) : undefined;
+    if (whole && onSeat !== undefined) return { loop: await onSeat.seat.loop(onSeat.conversation, { fresh: true, view: kept }, this.#waits(onSeat.seat)), messages: after };
+    const loop = onSeat !== undefined ? await onSeat.seat.loop(onSeat.conversation, { fresh: true }, this.#waits(onSeat.seat)) : undefined;
     return { ...(loop !== undefined ? { loop } : {}), messages: [...kept, ...after] };
+  }
+
+  /** The context the turn waits on its seat under: the seat's own, cut short by the turn's stop. */
+  #waits(seat: Seat): Context {
+    return withAbortSignal(this.#halt.signal, seat.own);
   }
 
   /**

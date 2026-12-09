@@ -20,7 +20,7 @@ test("a seat with no port is in memory, shared while held, gone once let go, and
   const two = await seats.hold(OWNER, SETTINGS);
   expect(one.seat).toBe(two.seat);
   expect(one.seat.kept).toBe(false);
-  const conversation = (await one.seat.harness.conversation(await one.seat.conversation("notes"), BACKGROUND_CONTEXT))!;
+  const conversation = (await one.seat.harness.conversation(await one.seat.conversation("notes", BACKGROUND_CONTEXT), BACKGROUND_CONTEXT))!;
   await (await conversation.submit({ type: "write", entry: { kind: "rph.fixture", data: { text: "Fixture: the tide turned." } } }, BACKGROUND_CONTEXT)).status(BACKGROUND_CONTEXT);
   one.release();
   expect(seats.inMemory).toBe(1);
@@ -30,8 +30,8 @@ test("a seat with no port is in memory, shared while held, gone once let go, and
 
   const again = await seats.hold(OWNER, SETTINGS);
   expect(again.seat).not.toBe(one.seat);
-  expect(await again.seat.find("notes")).toBeUndefined();
-  const fresh = (await again.seat.harness.conversation(await again.seat.conversation("notes"), BACKGROUND_CONTEXT))!;
+  expect(await again.seat.find("notes", BACKGROUND_CONTEXT)).toBeUndefined();
+  const fresh = (await again.seat.harness.conversation(await again.seat.conversation("notes", BACKGROUND_CONTEXT), BACKGROUND_CONTEXT))!;
   expect((await entriesOf(fresh, BACKGROUND_CONTEXT)).filter((entry) => entry.kind === "rph.fixture")).toEqual([]);
   expect(await seats.copy(OWNER, "never.sqlite")).toEqual({ copied: false, reason: "none" });
   again.release();

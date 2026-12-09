@@ -7,15 +7,13 @@
 // A job keeps its batches in its task's checkpoint instead (`jobs.ts`); a turn has no task that
 // outlives its run, so its record is a document of the database's own, which a stop and a restart
 // both leave as it was last written. A turn with no seat keeps the same record as a file of its own
-// folder (`cache/batches.json`), which its run writes as each batch ends.
-import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+// folder (`cache/batches.json`), which its run writes as each batch ends. Its reads and writes run
+// under the seat's own context (`Seat.own`): a batch's record is kept whoever stops waiting for it.
 import { defineDocFamily, type JsonObject } from "@earendil-works/pi-durable";
 import type { FilesPort, Log, Scope } from "../contract";
 import type { Batches } from "../agents/team";
 import { batchesOf, JobBatches, type StoredBatch } from "./jobs";
 import type { Seat } from "./seat";
-
-const context: Context = BACKGROUND_CONTEXT;
 
 /** Each turn's batches, by its turn's id: `{ batches: StoredBatch[] }`, as JSON. */
 const TURNS = defineDocFamily<JsonObject, null>({
@@ -38,6 +36,7 @@ export interface TurnBatches {
  * kept, where this run goes on with it (`goesOn`); else none, and the record is emptied first.
  */
 export async function turnBatches(seat: Seat, turn: string, goesOn: boolean, log: Log): Promise<TurnBatches> {
+  const context = seat.own;
   const kept = goesOn ? batchesOf(await seat.harness.snapshot(TURNS, turn, context)) : [];
   let chain: Promise<void> = Promise.resolve();
   const write = (batches: StoredBatch[]): void => {

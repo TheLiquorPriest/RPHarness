@@ -4,12 +4,11 @@
 // end, and a stop of its caller, do not reach it, and its caller is not kept busy by it. The task
 // ends with the turn or the job that kept the agent (`end`). A restart ends it too: it is created
 // to be abandoned on a restart, since a turn cut off does not go on and nothing awaits it then.
-import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+// The task is made under the context of the call that keeps the agent; its end is waited for under
+// the seat's own (`Seat.own`): the turn or job that ends it is over, and nothing stops waiting for it.
 import { defineTask, type ConversationId, type Task, type TaskId } from "@earendil-works/pi-durable";
 import type { KeptLoop } from "../agents/team";
 import type { Seat } from "./seat";
-
-const context: Context = BACKGROUND_CONTEXT;
 
 /** The kept agents' tasks of one seat: each holds until its agent's turn or job is over. */
 class Kept {
@@ -53,8 +52,8 @@ const KEPT = new WeakMap<Seat, Kept>();
  * work is over, and waits for it.
  */
 export async function keptLoop(seat: Seat): Promise<KeptLoop | undefined> {
-  const api = seat.current();
-  if (api === undefined) return undefined;
+  const call = seat.current();
+  if (call === undefined) return undefined;
   let kept = KEPT.get(seat);
   if (kept === undefined) {
     kept = new Kept();
@@ -62,14 +61,14 @@ export async function keptLoop(seat: Seat): Promise<KeptLoop | undefined> {
     seat.addTasks([kept.task]);
   }
   const anchor = kept;
-  const made = await api.commit(async (tx) => {
+  const made = await call.api.commit(async (tx) => {
     const task = await tx.createTask(anchor.task, null, { ownership: { kind: "conversation" }, background: true, abandonOnRestart: true });
     const owned = await tx.createConversation({ ownership: { kind: "task", taskId: task } });
     return { task: task as number, conversation: owned.id };
-  }, context);
+  }, call.context);
   const over = Promise.withResolvers<void>();
   anchor.holds(made.task, over.promise);
-  const loop = await seat.loop(made.conversation as ConversationId, { fresh: true });
+  const loop = await seat.loop(made.conversation as ConversationId, { fresh: true }, call.context);
   let ended: Promise<void> | undefined;
   return {
     loop,
@@ -77,7 +76,7 @@ export async function keptLoop(seat: Seat): Promise<KeptLoop | undefined> {
       (ended ??= (async () => {
         over.resolve();
         try {
-          await seat.harness.waitForTask(made.task as TaskId, context);
+          await seat.harness.waitForTask(made.task as TaskId, seat.own);
         } finally {
           anchor.forget(made.task);
         }

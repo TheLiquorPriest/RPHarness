@@ -31,7 +31,7 @@ import { AgentDoc, createRegistry, defineDocFamily, defineExtension, defineTask,
 import { CURRENT_SQLITE_SCHEMA_VERSION, SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import type { TeamLoops } from "../agents/team";
 import type { AgentSpan } from "../loop/telemetry";
-import { isEmptyAnswer, type LoopMaker } from "../loop/types";
+import { isEmptyAnswer, type LoopMaker, type SpentAside } from "../loop/types";
 import { DurableLoop } from "./loop";
 import { type BunSqliteDatabase, openBunSqlite, SeatMigrationRefused } from "./sqlite";
 import { keepBeforeMigration } from "./schema";
@@ -69,8 +69,8 @@ interface SeatRunOptions {
    * the task that owns it. Told as its agent's loop goes on with a new run, once.
    */
   lost?(conversation: ConversationId, owner: string | undefined, model: string): void;
-  /** Told of a warm read's spend that could not be kept with its conversation (`warmed`): the run's and the day's records still count it. */
-  unkept?(conversation: ConversationId, error: unknown): void;
+  /** Told of a warm read's or a picture's spend that could not be kept with its conversation (`spent`): the run's and the day's records still count it. */
+  unkept?(conversation: ConversationId, of: SpentAside["of"], error: unknown): void;
   /** Failures pi durable reports that fail no call of RPH's: a hook that threw, a task that faulted, the storage failing. */
   report(report: Report): void;
   /** Pi's telemetry it opens Pi with, made once its store is open (`SeatTelemetry`); none, or none made: Pi's own no-op. */
@@ -710,13 +710,15 @@ export class Seat {
   }
 
   /**
-   * A warm read of a loop's last request spent `usage`: kept in its conversation's ledger
-   * (`pi.usage`), under the model its conversation is configured to, as the requests of its runs are,
-   * in a commit of its own under the seat's own context.
+   * A call outside a loop's runs' requests spent `usage` (a warm read of its last request, a picture a
+   * tool of its drew): kept in its conversation's ledger (`pi.usage`) in the models' part, as the
+   * requests of its runs are, under the model it was asked of (a warm read's, the one its
+   * conversation is configured to), in a commit of its own under the seat's own context.
    */
-  warmed(loop: DurableLoop, usage: PiUsage): void {
+  spent(loop: DurableLoop, usage: PiUsage, aside: SpentAside): void {
     const { provider, id } = loop.configuredModel;
-    void this.harness.commit((tx) => recordUsage(tx, loop.conversation, "models", `${provider}/${id}`, usage), this.own).catch((error: unknown) => this.#unkept?.(loop.conversation, error));
+    const key = aside.of === "picture" ? aside.model : `${provider}/${id}`;
+    void this.harness.commit((tx) => recordUsage(tx, loop.conversation, "models", key, usage), this.own).catch((error: unknown) => this.#unkept?.(loop.conversation, aside.of, error));
   }
 
   /** Notes an answer of a loop's that ended whole: pi durable keeps it as an entry, which a record finds it by. */
@@ -834,8 +836,8 @@ export class Seat {
 
   /**
    * The tool of one name: its call runs in the loop of the conversation that made it. pi durable bounds no output of it: what the model reads of a
-   * result is RPH's to bound (`results.clipChars`). What the call itself spent (a picture drawn) is its result's `usage`, which pi durable keeps
-   * on the result and in the conversation's ledger (`pi.usage.tools`).
+   * result is RPH's to bound (`results.clipChars`). What a call of RPH's tools spends on a model (a picture drawn) is kept with the
+   * conversation's requests under the model it was asked of (`spent`); a result's `usage` passes on what another tool says it spent.
    */
   #tool(name: string): ToolRegistration {
     return defineTool({

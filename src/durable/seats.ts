@@ -196,6 +196,13 @@ export class Seats {
     };
   }
 
+  /** A warm read's or a picture's spend that could not be kept with its conversation, in the log. */
+  #unkept(conversation: number, of: "warm" | "picture", error: unknown): void {
+    const fields = { conversation, error: error instanceof Error ? error.message : String(error) };
+    if (of === "warm") this.#log.error("A warm read's spend could not be kept with its conversation; the run's and the day's records still count it.", fields);
+    else this.#log.error("A picture's spend could not be kept with its conversation; the run's and the day's records still count it.", fields);
+  }
+
   /** The user's models, for a seat of his. */
   #modelsOf(user: string): { models?: () => Models } {
     const models = this.#models;
@@ -250,7 +257,7 @@ export class Seats {
         progressMs: settings.progressMs,
         persistWithinMs: settings.persistWithinMs,
         ...this.#modelsOf(owner.user),
-        unkept: (conversation, error) => this.#log.error("A warm read's spend could not be kept with its conversation; the run's and the day's records still count it.", { conversation, error: error instanceof Error ? error.message : String(error) }),
+        unkept: (conversation, of, error) => this.#unkept(conversation, of, error),
         report: (report) => this.#log.warn("pi durable reported a failure in a session's seat in memory.", { session: owner.session, kind: report.kind, error: report.error instanceof Error ? report.error.message : String(report.error) }),
       });
       open = opening;
@@ -315,7 +322,7 @@ export class Seats {
         ...(readOnly ? { readOnly: true } : {}),
         ...this.#modelsOf(owner.user),
         takenUp: (kind) => settings.resumeJobs && kind === "rph.job",
-        unkept: (conversation, error) => this.#log.error("A warm read's spend could not be kept with its conversation; the run's and the day's records still count it.", { conversation, error: error instanceof Error ? error.message : String(error) }),
+        unkept: (conversation, of, error) => this.#unkept(conversation, of, error),
         lost: (conversation, kind, model) => this.#log.warn("A run taken up after a restart was ended: the model it ran on is no longer among its user's. What it was part of goes on in a new run, on the model its agent has now.", { file, conversation, ...(kind !== undefined ? { owner: kind } : {}), model }),
         ended: (conversation, kind, earlier) =>
           this.#log.warn(earlier ? "A run an earlier build left at work was ended as its database was opened; the turn, job, talk or standing session it was part of goes on from its record, where it can still be gone on with." : "A run a restart cut off was ended when its database was opened again: nothing takes it up after a restart.", { file, conversation, ...(kind !== undefined ? { owner: kind } : {}) }),

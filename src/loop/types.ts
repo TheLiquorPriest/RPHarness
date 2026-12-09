@@ -43,9 +43,17 @@ export interface AgentLoop {
   configure(model: Model<Api>, thinkingLevel: ThinkingLevel | null): Promise<void>;
   /** The span the tool call being run here is made in, where its loop's seat keeps telemetry (Pi's phase of the call): what a model call the tool makes is observed under. */
   callTelemetry?(): TelemetrySpan | undefined;
-  /** A warm read of its last request spent `usage` (pi-ai's form, an unpriced read marked): kept with its conversation's spend, where its seat keeps one. */
-  warmed?(usage: PiUsage): void;
+  /**
+   * A call outside its runs' requests spent `usage` (pi-ai's form, an unpriced one marked): a warm
+   * read of its last request, or a picture a tool of its drew. Kept with its conversation's spend,
+   * where its seat keeps one, under the model it was asked of (`provider/modelId`; a warm read's, its
+   * conversation's own).
+   */
+  spent?(usage: PiUsage, aside: SpentAside): void;
 }
+
+/** What spent outside an agent's runs' requests, and the model it was asked of where that is not its conversation's (`AgentLoop.spent`). */
+export type SpentAside = { of: "warm" } | { of: "picture"; model: string };
 
 /**
  * Makes the loop an agent runs on, from the options the runner makes for its work (pi-agent-core's
@@ -100,6 +108,8 @@ export interface LoopToolCtx extends ToolCtx {
   spend?: CallSpend;
   /** The span the call is made in (`AgentLoop.callTelemetry`), for a model call the tool makes. */
   telemetry?: TelemetrySpan;
+  /** A picture the tool drew spent `usage` (pi-ai's form), asked of `model` (`provider/modelId`): kept with the agent's conversation's spend under that model (`AgentLoop.spent`). */
+  pictured?(usage: PiUsage, model: string): void;
   record?(event: TraceEvent): void;
   model?: Model<Api>;
 }
@@ -147,9 +157,10 @@ export interface LoopToolResult extends ToolResult {
    */
   refused?: CallRefusal;
   /**
-   * What the call itself spent on a model (a picture drawn), in pi-ai's own report: handed to pi as the
-   * tool result's usage, which Pi keeps in the conversation's ledger (`pi.usage.tools`). Never sent to
-   * the model. The harness's own counts of it are the tool's to make, as it spends.
+   * What the call itself spent, in pi-ai's own report, where it has no model it was asked of: handed to
+   * pi as the tool result's usage, which Pi keeps in the conversation's ledger (`pi.usage.tools`). A
+   * picture's is kept under the model that drew it instead (`LoopToolCtx.pictured`). Never sent to the
+   * model. The harness's own counts of it are the tool's to make, as it spends.
    */
   usage?: PiUsage;
 }

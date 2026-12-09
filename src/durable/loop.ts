@@ -11,7 +11,7 @@
 // stores is the record it is rebuilt from after the storage is opened again (`view.ts`).
 import { runToolCall, type AgentEvent, type AgentMessage, type AgentOptions, type AgentTool, type AgentToolResult, type AgentTurnDecision, type ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { createAssistantMessageEventStream, normalizeContext, type Api, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type Usage as PiUsage, type UserMessage } from "@earendil-works/pi-ai";
-import { type AgentLoop, CUT_OFF, type Joins } from "../loop/types";
+import { type AgentLoop, CUT_OFF, type Joins, type SpentAside } from "../loop/types";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
 import type { AgentSpan } from "../loop/telemetry";
@@ -283,8 +283,8 @@ export class DurableLoop implements AgentLoop {
   }
 
   /** The request pi durable makes (the seat's `Models`): the runner's own model call, with what its request hook chose, its events heard as pi-agent-core's loop hears them. */
-  warmed(usage: PiUsage): void {
-    this.#seat.warmed(this, usage);
+  spent(usage: PiUsage, aside: SpentAside): void {
+    this.#seat.spent(this, usage, aside);
   }
 
   callTelemetry(): TelemetrySpan | undefined {

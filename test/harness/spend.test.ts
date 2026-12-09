@@ -373,6 +373,49 @@ function memoryStore(): StorePort {
 const LOG = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} };
 const START = Date.parse("2026-05-01T12:30:00Z");
 
+test("a picture drawn at its second try is kept in Pi's ledger under the connection and model that drew it, not as the tool's, and the books still agree", async () => {
+  // A lead whose own folder lets it draw.
+  const PAINTER = { ".agents/chief/agent.yml": 'description: "Fixture chief who draws."\n', ".agents/chief/config.yml": 'connection: "default"\n', ".agents/chief/tools.yml": 'tools:\n  picture_draw: "held"\n', ".agents/chief/permissions.yml": 'draw: "yes"\n', ".agents/chief/system-prompt.md": "Fixture chief: answer between <reply> and </reply>.\n" };
+  const B64 = Buffer.from(new Uint8Array([0x89, 0x50, 0x4e, 0x47])).toString("base64");
+  const json = (body: unknown): Response => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+  let tries = 0;
+  let chief = 0;
+  const fetch = Object.assign(
+    async (url: unknown) => {
+      if (String(url).includes("openrouter")) {
+        tries += 1;
+        if (tries === 1) return json({ id: "gen-1", choices: [{ finish_reason: "error", message: { content: "" } }], usage: { prompt_tokens: 9, completion_tokens: 7 } });
+        return json({ id: "gen-2", choices: [{ finish_reason: "stop", message: { content: "", images: [{ type: "image_url", image_url: { url: `data:image/png;base64,${B64}` } }] } }], usage: { prompt_tokens: 9, completion_tokens: 1_290 } });
+      }
+      chief += 1;
+      return streamed(anthropicStream(anthropicTurn(chief === 1 ? { tool: { id: "toolu_p", name: "picture_draw", input: { prompt: "a quay at dusk" } }, usage: { input: 1_000, output: 30 } } : { text: "<reply>Drawn.</reply>", usage: { input: 1_100, output: 10 } })));
+    },
+    { preconnect: (): void => undefined },
+  );
+  const s = (open = await stage({ fetch, answers: [], durable: true, config: "calls:\n  retryWaitSeconds: 0\npictures:\n  connection: Shelf\n  model: google/gemini-2.5-flash-image\n", files: PAINTER }));
+  await connect(s);
+  const shelf = await s.harness.models.save(USER, { name: "Shelf", provider: "openrouter", auth: "key", model: "openai/gpt-4o" }, "sk-or-shelf-0123456789abcdefghij");
+  const turn = s.turn(request("t1", { lead: "chief" }));
+  let done = false;
+  void turn.finally(() => (done = true));
+  // The wait before the picture's second try is on the harness's clock.
+  while (!done) {
+    await Bun.sleep(5);
+    s.clock.advance(5_000);
+  }
+  expect((await turn).outcome.status).toBe("released");
+  expect(tries).toBe(2);
+  const all = emptyUsage();
+  for (const record of s.trace.records) {
+    const event = record.event as { kind: string; usage?: Usage };
+    if ((event.kind === "call_ended" || event.kind === "picture_drawn" || event.kind === "picture_failed") && event.usage !== undefined) addUsage(all, event.usage);
+  }
+  const { total } = await ledgers(s);
+  expect(Object.keys(total.tools)).toEqual([]);
+  expect(Object.keys(total.models)).toContain(`connection:${shelf.id}/google/gemini-2.5-flash-image`);
+  close(ledgerSum(total), asLedger(all));
+});
+
 test("a kept run keeps its pictures' output tokens", async () => {
   const clock = new FakeClock(START);
   const store = memoryStore();

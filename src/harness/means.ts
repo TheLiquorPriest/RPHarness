@@ -1,17 +1,20 @@
 // What a turn's run and a job's run (§13.5) both make their agents with: a part of a given
 // format, the texts the runners send a model from the tool answers' file, as each definition reads
-// them, the connection, model and effort an agent of a definition runs on (the profiles of where it
-// runs, its settings, the profile in force, its header, as `settings/profiles.ts` orders them), and
-// the connection an agent of it goes on once a call of its was refused under its provider's policy.
+// them, what an agent runs on and is held to in its run (its connection, model and effort, its
+// limits, sampling and skills, how many of its jobs run at once), read from its files for that run
+// by the one order (`runs-on.ts`), and the connection an agent goes on once a call of its was
+// refused under its provider's policy.
 import { joined } from "../agents/attachments";
-import type { ConnectionList, DefinitionRun, Log, ModelsApi, RunScope } from "../contract";
-import type { AgentDefinition, Guidance, LinesPart, PromptPart, TemplatePart } from "../files/api";
+import type { DefinitionRun, Log, ModelsApi, RunAs, RunScope, RunsOnResolved, Sampling } from "../contract";
+import type { DefinitionLimits, Guidance, LinesPart, PromptPart, SkillChoices, TemplatePart } from "../files/api";
 import type { RunnerTexts, RunsOn } from "../loop";
 import { connectionNamed } from "../model/runs-on";
 import type { ModelSource, UserChoice } from "../model/source";
 import { errorWords } from "../model/words";
 import { invalidFields, type Words } from "../tools";
-import { agentConnection, agentEffort, agentModel, isConnectionOwn, profileInForce, type RunAt, type RunOf, type Settings } from "./settings";
+import { readOrder, runsOn } from "./runs-on";
+import { isConnectionOwn, type Settings } from "./settings";
+import { CALLS } from "./settings/calls";
 
 export function template(part: PromptPart | undefined): TemplatePart | undefined {
   return part?.format === "template" ? part : undefined;
@@ -53,7 +56,7 @@ export async function runnerTextsOf(guidance: Guidance, schemaShown: number): Pr
   return runnerTexts((name, fields) => answers?.line(name, fields), template(goOn), template(broke), schemaShown);
 }
 
-/** A definition's connection, as the settings and its header name it among the user's connections: the choice for the model layer, and the connection's id and name where they are known. */
+/** An agent's connection among the user's connections: the choice for the model layer, and the connection's id and name where they are known. */
 export interface Connection {
   choice: UserChoice;
   id: string | null;
@@ -62,97 +65,126 @@ export interface Connection {
   label: string;
 }
 
-/** What of the settings an agent's connection, model and effort are resolved by. */
-type RunSettings = Pick<Settings, "agents" | "efforts" | "profile" | "profiles" | "standing">;
-
-/** Marks a definition whose `model:` is the connection it runs on, given outright (`onConnection`). */
-const GIVEN = Symbol("connection given outright");
-
 /**
- * A definition to run on `connection` outright, over its settings and the profile in force: where a
- * run goes on on a connection named for it (a resume's), or on the one for refused calls. Its model
- * is that connection's own; its effort the one the settings give an agent of the definition on it.
+ * What resolves what an agent runs on in its runs: the user's connections, the run's scope (its
+ * calls read the model layer's settings at its chat's levels), the log, the files as the run's
+ * guidance reads them, and of the settings the profile in force and each connection's effort.
  */
-export function onConnection<D extends object>(definition: D, connection: string): D & { model: string } {
-  return { ...definition, model: connection, [GIVEN]: true };
+export interface RunsOnDeps {
+  connections: Pick<ModelsApi, "list">;
+  scope: RunScope;
+  log: Log;
+  guidance: Guidance;
+  settings: Pick<Settings, "profile" | "efforts">;
 }
 
-/**
- * The connection an agent of a definition (or a rule's `judge:`) runs on among the scope's user's
- * connections (`connectionNamed`), as the settings resolve it (`agentConnection`): where it runs
- * (`at`: a standing session's stretch by its key, a job's first agent), the profile set for that
- * (`standing.<key>.profile`, then `agents.<definition>.jobs.profile`); its own setting, the profile
- * in force, its header's `model:`, else his default connection; `default` is his default, any other
- * name a connection's name or id. The choice carries the run's scope, so its calls read the model
- * layer's settings at its chat's levels. The model is the one those profiles, its setting or the
- * profile in force names (`agentModel`), the effort the one they, the settings and its header give
- * (`agentEffort`); where they give none, the connection's own. How long its prompts are kept is the
- * definition's own setting where it has one (`agents.<definition>.cacheRetention`); else the model
- * layer reads its connection's, then every call's. A judging call is no agent's (`settings`
- * undefined): the connection it names and its effort alone. A connection given outright
- * (`onConnection`) stands over the settings, with its own model.
- */
-export async function connectionOf(connections: ModelsApi, scope: RunScope, definition: Pick<AgentDefinition, "model" | "effort" | "toolsAs"> & RunOf, log: Log, settings: RunSettings | undefined, at?: RunAt): Promise<Connection> {
-  const outright = settings === undefined || GIVEN in definition;
-  const named = outright ? (definition.model === undefined || definition.model === "default" ? null : definition.model) : agentConnection(settings, definition, at).value;
-  const list = await connections.list(scope.user).catch((error: unknown) => {
-    log.warn("The connections could not be listed.", { error: error instanceof Error ? error.message : String(error) });
+/** What one run of an agent runs on and is held to, by the one order. */
+export interface RunMeans {
+  connection: Connection;
+  /** Its limits, `time` and `callTime` in milliseconds; none where nothing sets one. */
+  limits: DefinitionLimits | undefined;
+  /** Its own sampling, each by the name providers take it by; none where nothing sets any. */
+  sampling: Sampling | undefined;
+  /** How skills stand before it; none where its files say nothing, and every skill is listed. */
+  skills: SkillChoices | undefined;
+  /** How many jobs whose first agent it is run at once; none where nothing sets it: no limit of its own. */
+  jobsAtOnce: number | undefined;
+}
+
+/** Each sampling key as an agent's files write it (`topP`), with the name providers take it by (`top_p`). */
+const SAMPLED: ReadonlyMap<string, keyof Sampling> = new Map(Object.values(CALLS).flatMap((def) => ("file" in def ? [[def.file.key.slice("sampling.".length), def.at.split(".").at(-1) as keyof Sampling] as const] : [])));
+
+/** The user's connections, or none where they could not be listed (logged). */
+function listed(d: Pick<RunsOnDeps, "connections" | "scope" | "log">) {
+  return d.connections.list(d.scope.user).catch((error: unknown) => {
+    d.log.warn("The connections could not be listed.", { error: error instanceof Error ? error.message : String(error) });
     return undefined;
   });
-  const view = list === undefined ? undefined : connectionNamed(list, named);
-  const id = view?.id ?? named;
-  const name = view?.name ?? named;
-  const effort = settings === undefined ? { value: definition.effort ?? null, from: { by: "definition" } as const } : agentEffort(settings, definition, { id, name, ...(view?.effort !== undefined ? { effort: view.effort } : {}) }, at);
-  const model = outright ? undefined : agentModel(settings, definition, view, at);
-  const kept = settings !== undefined && definition.name !== undefined && Object.hasOwn(settings.agents, definition.name) ? settings.agents[definition.name]?.cacheRetention : undefined;
+}
+
+/**
+ * What an agent runs on and is held to in `run`, by the one order (`runs-on.ts`): its files as the
+ * run's guidance reads them for that run, among the scope's user's connections (`connectionNamed`).
+ * `default` names his default connection, any other name a connection's name or id. A connection
+ * given outright (`RunAs.connection`: a resumed run's, `calls.refusalFallback`'s) stands with its
+ * own model, its effort found by the rest of the order on it. Where the order gives the connection's
+ * or the provider's own model or effort, the choice names none and the model layer gives it; how
+ * long its prompts are kept, where its files set none, is the connection's, then every call's.
+ */
+export async function runMeans(d: RunsOnDeps, agent: string, run: RunAs): Promise<RunMeans & { resolved: RunsOnResolved }> {
+  const [read, list] = await Promise.all([readOrder(d.guidance, agent, run, d.settings), listed(d)]);
+  const resolved = runsOn(read.order, list);
+  const { connection, model, effort, cacheRetention } = resolved;
+  const id = connection.value?.id ?? connection.named;
+  const name = connection.value?.name ?? connection.named;
+  const sampling: Record<string, number> = {};
+  for (const [key, value] of Object.entries(resolved.sampling)) {
+    const as = SAMPLED.get(key);
+    if (as !== undefined) sampling[as] = value.value;
+  }
+  const limits = read.definition?.limits;
+  const toolsAs = read.definition?.toolsAs;
   return {
-    choice: {
-      user: scope.user,
-      scope,
-      connectionId: named === null ? null : id,
-      // The connection's own model and effort are the model layer's to give where the choice names none.
-      model: model === undefined || isConnectionOwn(model.from) ? null : model.value,
-      ...(effort.value !== null && !isConnectionOwn(effort.from) ? { effort: effort.value } : {}),
-      ...(definition.toolsAs !== undefined ? { toolsAs: definition.toolsAs } : {}),
-      ...(kept !== undefined && kept !== null ? { cacheRetention: kept } : {}),
+    connection: {
+      choice: {
+        user: d.scope.user,
+        scope: d.scope,
+        connectionId: connection.named === null ? null : id,
+        model: isConnectionOwn(model.from) ? null : model.value,
+        ...(effort.value !== null && !isConnectionOwn(effort.from) ? { effort: effort.value } : {}),
+        ...(toolsAs !== undefined ? { toolsAs } : {}),
+        ...(cacheRetention !== undefined ? { cacheRetention: cacheRetention.value } : {}),
+      },
+      id,
+      name,
+      label: name ?? "default",
     },
-    id,
-    name,
-    label: name ?? "default",
+    limits: limits !== undefined && Object.keys(limits).length > 0 ? limits : undefined,
+    sampling: Object.keys(sampling).length > 0 ? (sampling as Sampling) : undefined,
+    skills: read.definition?.skills,
+    jobsAtOnce: resolved.jobsAtOnce?.value,
+    resolved,
   };
 }
 
-/**
- * What a definition runs on among the user's connections, as `definitions.list` gives it: its
- * connection, model and effort, each resolved as `connectionOf` resolves them, with where each comes
- * from, and the profile in force. The level its model is sent is the model layer's to say.
- */
-export function definitionRun(list: ConnectionList, settings: RunSettings, definition: RunOf): Omit<DefinitionRun, "sent" | "limits"> {
-  const connection = agentConnection(settings, definition);
-  const view = connectionNamed(list, connection.value);
-  const model = agentModel(settings, definition, view);
-  const effort = agentEffort(settings, definition, { id: view?.id ?? connection.value, name: view?.name ?? connection.value, ...(view?.effort !== undefined ? { effort: view.effort } : {}) });
+/** The connection an agent runs on in `run` (`runMeans`). */
+export async function connectionOf(d: RunsOnDeps, agent: string, run: RunAs): Promise<Connection> {
+  return (await runMeans(d, agent, run)).connection;
+}
+
+/** The connection a rule's `judge:` names, outright (`default`: the user's default), among the scope's user's connections: no agent's run, so it is sent on the connection's own model and effort. */
+export async function judgeConnection(d: Pick<RunsOnDeps, "connections" | "scope" | "log">, named: string): Promise<Connection> {
+  const value = named === "default" ? null : named;
+  const list = await listed(d);
+  const view = list === undefined ? undefined : connectionNamed(list, value);
+  const id = view?.id ?? value;
+  const name = view?.name ?? value;
+  return { choice: { user: d.scope.user, scope: d.scope, connectionId: value === null ? null : id, model: null }, id, name, label: name ?? "default" };
+}
+
+/** What an agent runs on, as `definitions.list` gives it: its connection, model and effort, each with where it comes from, and the profile in force. The level its model is sent is the model layer's to say. */
+export function definitionRun(resolved: RunsOnResolved): Omit<DefinitionRun, "sent" | "limits"> {
   return {
-    connection: view === undefined ? null : { id: view.id, name: view.name },
-    model: model.value,
-    effort: effort.value,
-    from: { connection: connection.from, model: model.from, effort: effort.from },
-    profile: profileInForce(settings),
+    connection: resolved.connection.value,
+    model: resolved.model.value,
+    effort: resolved.effort.value,
+    from: { connection: resolved.connection.from, model: resolved.model.from, effort: resolved.effort.from },
+    profile: resolved.profile,
   };
 }
 
 /**
- * Where an agent of `definition` goes on once a call of its was refused under its provider's policy
- * and its retries are spent (`calls.refusalFallback`, `named`): that connection, given outright over
- * the settings and the profile (`onConnection`), so the effort is the one the settings give an agent of the
- * definition on it, with that connection's own model; or the model layer's words for why it could
- * not be had. None where the setting names none.
+ * Where an agent goes on once a call of its was refused under its provider's policy and its retries
+ * are spent (`calls.refusalFallback`, `named`): that connection, given outright in the general run
+ * (`connect`), so its model is that connection's own and its effort the one the rest of the order
+ * gives the agent on it; or the model layer's words for why it could not be had. None where the
+ * setting names none.
  */
-export function refusalFallback(named: string | null | undefined, definition: AgentDefinition, connect: (definition: AgentDefinition) => Promise<Pick<Connection, "choice" | "label">>, models: Pick<ModelSource, "agentModel">): (() => Promise<RunsOn | { error: string }>) | undefined {
+export function refusalFallback(named: string | null | undefined, connect: (run: RunAs) => Promise<Pick<Connection, "choice" | "label">>, models: Pick<ModelSource, "agentModel">): (() => Promise<RunsOn | { error: string }>) | undefined {
   if (named === null || named === undefined || named.trim() === "") return undefined;
   return async () => {
     try {
-      const connection = await connect(onConnection(definition, named));
+      const connection = await connect({ connection: named });
       const model = await models.agentModel({ ...connection.choice, model: null });
       return { model: model.model, streamFn: model.streamFn, connection: connection.label, thinkingLevel: model.thinkingLevel, ...(model.asked !== undefined ? { effortSet: model.asked } : {}) };
     } catch (error) {

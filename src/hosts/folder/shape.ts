@@ -4,6 +4,7 @@
 import type {
   ActivatedLore,
   AgentRef,
+  CarriedKey,
   ChatRole,
   FactDef,
   FactValue,
@@ -377,6 +378,23 @@ export function movedDoc(where: string, value: unknown): Moved {
     out.added = { ...(added.tools !== undefined ? { tools: texts(where, added.tools, "added.tools") } : {}), ...(added.families !== undefined ? { families: texts(where, added.families, "added.families") } : {}) };
   }
   return out;
+}
+
+/** The levels a carried key may be of. */
+const LEVELS = ["shipped", "global", "character", "chat"] as const;
+
+/** `host/carried.json`: the keys of the config files that were carried into the agents' files (`FilesPort.carried`), `{ "carried": [{ "level", "key": [...], "value" }] }`. */
+export function carriedDoc(where: string, value: unknown): CarriedKey[] {
+  const v = object(where, value, "carried");
+  if (!Array.isArray(v.carried)) throw new ShapeError(where, `"carried" must be a list`);
+  return v.carried.map((one: unknown, i): CarriedKey => {
+    const record = object(where, one, `carried[${i}]`);
+    const level = record.level;
+    if (typeof level !== "string" || !(LEVELS as readonly string[]).includes(level)) throw new ShapeError(where, `"carried[${i}].level" must be one of ${LEVELS.join(", ")}`);
+    const key = texts(where, record.key, `carried[${i}].key`);
+    if (!isJson(record.value)) throw new ShapeError(where, `"carried[${i}].value" must be JSON`);
+    return { level: level as CarriedKey["level"], key, value: record.value };
+  });
 }
 
 // ---------------------------------------------------------------- tools

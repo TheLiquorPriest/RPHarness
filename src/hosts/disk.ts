@@ -7,8 +7,8 @@
 // Built on Pi: every read, write, listing, flush, rename and watch is Pi's. The harness's own are only compositions Pi
 // has no one call for, each Pi's own pattern: a whole file replaced so that a reader meets the old or the new and never
 // half (a file written beside it, flushed, renamed over it, its folder flushed, as Pi's JSONL storage replaces one); a
-// path walked from a root with no link followed (Pi's `fileInfo` at each part); and a folder's identity by its
-// canonical path (Pi's `FileInfo` carries no device and inode). One change of a file at a time is Pi's own queue
+// path walked from a root with no link followed (Pi's `fileInfo` at each part). A folder's identity is Pi's own
+// (`FileInfo.dev` and `ino`), and its canonical path only where an environment cannot tell its identity. One change of a file at a time is Pi's own queue
 // (`withFileMutationQueue`), the one its `write` and `edit` tools take turns in.
 
 import { randomUUID } from "node:crypto";
@@ -45,7 +45,7 @@ export interface HostDisk {
   readonly env: ExecutionEnv;
   /** What `parts` below `root` is, each part that exists looked at itself (never through a link); `root` itself is not looked at. */
   look(root: string, parts: readonly string[]): Promise<Looked>;
-  /** A folder's identity on disk (its canonical path), not following a link; none where nothing is there or it is no folder. */
+  /** A folder's identity on its disk (its device and number, Pi's `FileInfo.dev` and `ino`; its canonical path where the environment cannot tell them), not following a link; none where nothing is there or it is no folder. */
   folderIdentity(path: string): Promise<string | undefined>;
   /** What is at a path, not following a link; none where nothing is there. */
   info(path: string): Promise<FileInfo | undefined>;
@@ -96,6 +96,7 @@ export function hostDisk(env: ExecutionEnv, options: HostDiskOptions): HostDisk 
     async folderIdentity(path) {
       const found = await info(path);
       if (found?.kind !== "directory") return undefined;
+      if (found.dev !== undefined && found.ino !== undefined) return `${found.dev}:${found.ino}`;
       return present(await env.canonicalPath(path, context));
     },
     info,

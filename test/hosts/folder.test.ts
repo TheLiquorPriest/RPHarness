@@ -11,7 +11,7 @@ import type { AgentRef, Scope, ToolCtx, TraceRecord } from "../../src/contract/i
 import { createFolderHost, type FolderHost } from "../../src/hosts/folder/index";
 import { hitsOf } from "../../src/testing/kit/context";
 import { KIT_SEED, runContractKit, runKitEnv } from "../../src/testing/kit/index";
-import { machineEnv } from "../../src/hosts/disk";
+import { type ExecutionEnv, machineEnv } from "../../src/hosts/disk";
 import { FOLDER_GIVES, folderKitFactory, KIT_MANIFEST, levelDir, makeFolderHost } from "./folder-kit";
 
 runContractKit("folder host", folderKitFactory, FOLDER_GIVES);
@@ -80,6 +80,27 @@ describe("folder host", () => {
   });
 
   test("a folder hidden from the view stays hidden under any spelling of its name, for read, list, glob and grep", async () => {
+    await hiddenUnderAnySpelling(host);
+  });
+
+  // Linux's realpath keeps the spelling it is given on a disk that folds case (a folder with `chattr +F`), which this machine cannot make: an environment whose canonical path keeps the spelling given stands in for it, so that only the folders' identity on the disk (device and number) can tell the spellings for one folder.
+  const byIdentity = "a folder hidden from the view stays hidden under any spelling where the disk folds case and the canonical path keeps the spelling given: it is told by its identity on the disk";
+  test.skipIf(!IGNORES_CASE)(IGNORES_CASE ? byIdentity : `${byIdentity} (skipped: this disk tells case apart)`, async () => {
+    const machine = machineEnv();
+    const spelled: ExecutionEnv = new Proxy(machine, {
+      get(target, key, receiver) {
+        if (key === "canonicalPath") return async (path: string) => ({ ok: true, value: path });
+        const value = Reflect.get(target, key, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    await host.close();
+    host = await createFolderHost({ dir: place, user: KIT_SEED.scope.user, env: spelled });
+    await hiddenUnderAnySpelling(host);
+  });
+
+  /** The case of a folder hidden from the view, on `host` over `place`. */
+  async function hiddenUnderAnySpelling(host: FolderHost): Promise<void> {
     const notes = join(levelDir(place, KIT_SEED, "character"), "other-chat", "persistent-workspace");
     await mkdir(notes, { recursive: true });
     await writeFile(join(notes, "vault.md"), "The vault opens to the word quillfeather.\n");
@@ -98,7 +119,7 @@ describe("folder host", () => {
       expect({ defaults, text: read.status === "read" ? read.text : null }).toEqual({ defaults, text: null });
     }
     expect(hitsOf(await host.files.find(scope, { by: "grep", pattern: "quillfeather", path: "@global/" }))).toEqual([]);
-  });
+  }
 
   test("dropping an agent's writes puts back what it wrote this turn, and keeps a file someone changed after it", async () => {
     const threads = "persistent-workspace/story/threads.md";

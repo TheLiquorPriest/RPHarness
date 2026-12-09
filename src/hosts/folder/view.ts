@@ -3,7 +3,7 @@
 // (§5.1). Every path is normalized here before anything acts on it; a path that leaves the view or
 // passes through a link is refused.
 
-import { basename, dirname, join } from "node:path";
+import { join } from "node:path";
 import type { AgentRef, FileKind, Layer, LayerLevel, Places, RefusalReason, RunScope, Writer } from "../../contract/index";
 import type { HostDisk } from "../disk";
 
@@ -43,8 +43,8 @@ const TURN_FOLDERS = ["queries", "scratch", "output", "cache"] as const;
 /**
  * The global level's folders that are not part of it in the view: other chats, and the shipped
  * level, mounted on its own. They are hidden by what they are on disk, not by how a path spells
- * them: on a file system that ignores case, `CHATS` and `chatſ` are `chats`, which the disk keeps
- * under one name, its canonical path's.
+ * them (their identity on the disk, `HostDisk.folderIdentity`): on a file system that ignores case,
+ * `CHATS` and `chatſ` are `chats`.
  */
 const GLOBAL_HIDDEN = ["chats", "defaults", "jobs"] as const;
 /** Where a user's jobs of no chat keep their notes and sessions, under the tree's folder: `jobs/<user's hash>/`, its notes folder and `sessions/` all that is in view there. */
@@ -134,20 +134,6 @@ export function viewPath(level: LayerLevel, rest: readonly string[]): string {
   return level === "chat" ? rest.join("/") : `${MOUNTS[level]}${rest.join("/")}`;
 }
 
-/** The tree's folder's identity (`HostDisk.folderIdentity`), by its path: found once, since the tree's folder stays where it is while a host runs. */
-const TREES = new Map<string, Promise<string | undefined>>();
-
-function treeIdentity(d: HostDisk, files: string): Promise<string | undefined> {
-  let found = TREES.get(files);
-  if (found === undefined) {
-    found = d.folderIdentity(files);
-    TREES.set(files, found);
-    // A tree that is not there yet is looked for again.
-    void found.then((at) => at === undefined && TREES.delete(files), () => TREES.delete(files));
-  }
-  return found;
-}
-
 /** Whether an entry right under a level's own folder, by its name as given, is part of the view. */
 export type TopView = (name: string) => Promise<boolean>;
 
@@ -160,11 +146,14 @@ export type TopView = (name: string) => Promise<boolean>;
 export async function topView(d: HostDisk, loc: TreeLocation, level: LayerLevel): Promise<TopView> {
   const folder = levelFolder(loc, level);
   if (level === "global") {
-    // The global level's folder is the tree's: a folder right under it is hidden where its identity, its canonical path (the name the disk keeps it under), is the tree's own folder's and a hidden name.
-    const tree = await treeIdentity(d, loc.files);
+    const hidden = new Set<string>();
+    for (const name of GLOBAL_HIDDEN) {
+      const at = await d.folderIdentity(join(loc.files, name));
+      if (at !== undefined) hidden.add(at);
+    }
     return async (name) => {
       const at = await d.folderIdentity(join(folder, name));
-      return at === undefined || tree === undefined || dirname(at) !== tree || !(GLOBAL_HIDDEN as readonly string[]).includes(basename(at));
+      return at === undefined || !hidden.has(at);
     };
   }
   if (level === "character") return async (name) => CHARACTER_FOLDER_NAMES[name] === true || (await d.folderIdentity(join(folder, name))) === undefined;

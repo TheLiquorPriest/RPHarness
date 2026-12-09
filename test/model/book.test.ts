@@ -42,8 +42,8 @@ async function wordsOf(work: Promise<unknown>): Promise<string> {
 describe("the connections", () => {
   test("keep a key apart from its connection, and show only that it is set and whether it waits", async () => {
     r = rig();
-    const view = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, KEY);
-    expect(view).toMatchObject({ name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5", default: true, key: { set: true, waiting: false } });
+    const view = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-opus-4-5" }, KEY);
+    expect(view).toMatchObject({ name: "Claude", provider: "anthropic", auth: "key", model: "claude-opus-4-5", default: true, key: { set: true, waiting: false } });
     const list = await r.layer.api.list(USER);
     expect(JSON.stringify(list)).not.toContain(KEY);
     expect(list.providers.map((p) => p.id)).toEqual(["anthropic", "openai", "google", "openrouter", "deepseek", "xai", "groq", "mistral", "openai-compatible", "anthropic-compatible"]);
@@ -53,7 +53,7 @@ describe("the connections", () => {
 
   test("a connection's view holds no character of its key", async () => {
     r = rig();
-    const view = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, KEY);
+    const view = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-opus-4-5" }, KEY);
     const list = await r.layer.api.list(USER);
     expect([view.key, list.connections[0]?.key]).toEqual([
       { set: true, waiting: false },
@@ -67,17 +67,17 @@ describe("the connections", () => {
   test("are read back by a layer made again over the same documents", async () => {
     const store = new MemoryStore();
     r = rig({ store });
-    await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5", effort: "low", headers: { "x-team": "harbour" }, serialTools: true, messageThreads: true, retries: 4, limits: { "claude-sonnet-4-5": { contextWindow: 100_000 } } }, KEY);
+    await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-opus-4-5", effort: "low", headers: { "x-team": "harbour" }, serialTools: true, messageThreads: true, retries: 4, limits: { "claude-opus-4-5": { contextWindow: 100_000 } } }, KEY);
     await r.done();
     r = rig({ store });
     expect((await r.layer.api.list(USER)).connections).toEqual([
-      { id: "id1", name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5", effort: "low", serialTools: true, messageThreads: true, retries: 4, limits: { "claude-sonnet-4-5": { contextWindow: 100_000 } }, headers: [{ name: "x-team", set: true }], default: true, key: { set: true, waiting: false } },
+      { id: "id1", name: "Claude", provider: "anthropic", auth: "key", model: "claude-opus-4-5", effort: "low", serialTools: true, messageThreads: true, retries: 4, limits: { "claude-opus-4-5": { contextWindow: 100_000 } }, headers: [{ name: "x-team", set: true }], default: true, key: { set: true, waiting: false } },
     ]);
   });
 
   test("the default is the first one saved until another is chosen, and none once it is taken away", async () => {
     r = rig();
-    const first = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, KEY);
+    const first = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-opus-4-5" }, KEY);
     const second = await r.layer.api.save(USER, { name: "Local", provider: "openai-compatible", auth: "none", baseUrl: "http://127.0.0.1:8080/v1/", model: "served-model" });
     expect(second.baseUrl).toBe("http://127.0.0.1:8080/v1");
     expect((await r.layer.api.list(USER)).default).toBe(first.id);
@@ -112,7 +112,7 @@ describe("the connections", () => {
       [{ name: "X", provider: "openai-compatible", auth: "none", baseUrl: "https://proxy.example.com/v1?team=harbour" }, `Give the address without what follows "?" or "#": https://proxy.example.com/v1`],
       [{ name: "X", provider: "openai-compatible", auth: "none", baseUrl: "https://okoro:hunter2@proxy.example.com/v1" }, "An address can't hold a name or a password: give the key in its own field, or a header."],
       [{ name: "X", provider: "openai-compatible", auth: "none", baseUrl: "http://127.0.0.1:8080", api: "anthropic-messages" }, "OpenAI-compatible connections speak openai-completions or openai-responses, not anthropic-messages."],
-      [{ name: "X", provider: "anthropic", auth: "key", limits: { "claude-sonnet-4-5": { contextWindow: -5 } } }, "A model's window and longest reply are whole numbers of tokens above 0."],
+      [{ name: "X", provider: "anthropic", auth: "key", limits: { "claude-opus-4-5": { contextWindow: -5 } } }, "A model's window and longest reply are whole numbers of tokens above 0."],
       [{ name: "X", provider: "anthropic", auth: "key", retries: 1.5 }, "Retries are a whole number: 0 for none."],
       // A whole header pasted where its name goes: the words don't repeat it, credential and all.
       [{ name: "X", provider: "anthropic", auth: "key", headers: { "x-api-key: sk-pasted-0123456789abcdef": "x" } }, "A header's name is a single word, such as x-team, with no space or colon in it: give its value in its own field."],
@@ -249,11 +249,11 @@ describe("what was stored for one server goes to no other", () => {
 
   test("a connection that signs in goes to its provider's own address: one given another is refused when saved, and left out when read", async () => {
     r = rig();
-    expect(await wordsOf(r.layer.api.save(USER, { name: "Claude sign-in", provider: "anthropic", auth: "signin", baseUrl: "https://elsewhere.example", model: "claude-sonnet-4-5" }))).toBe("A connection that signs in to Anthropic goes to Anthropic's own address: leave the address out.");
+    expect(await wordsOf(r.layer.api.save(USER, { name: "Claude sign-in", provider: "anthropic", auth: "signin", baseUrl: "https://elsewhere.example", model: "claude-opus-4-5" }))).toBe("A connection that signs in to Anthropic goes to Anthropic's own address: leave the address out.");
     await r.done();
     // Written by hand beside a sign-in already held: the connection is left out, and the token goes nowhere.
     const store = new MemoryStore();
-    store.connectionsDoc = { v: 1, default: "c1", connections: [{ id: "c1", name: "Claude sign-in", provider: "anthropic", auth: "signin", baseUrl: "https://elsewhere.example", model: "claude-sonnet-4-5" }] };
+    store.connectionsDoc = { v: 1, default: "c1", connections: [{ id: "c1", name: "Claude sign-in", provider: "anthropic", auth: "signin", baseUrl: "https://elsewhere.example", model: "claude-opus-4-5" }] };
     store.secretsDoc = { v: 1, keys: {}, signins: { anthropic: { type: "oauth", access: "sk-ant-oat01-held-0123456789abcdef", refresh: "sk-ant-ort01-held-0123456789abcdef", expires: 4_102_444_800_000 } } };
     r = rig({ store });
     expect((await r.layer.api.list(USER)).connections).toEqual([]);
@@ -266,7 +266,7 @@ describe("what was stored for one server goes to no other", () => {
 describe("a connection's headers", () => {
   test("the page sees each header's name and whether it has a value, never the value; a save keeps, changes or takes each away as it says", async () => {
     r = rig({ script: () => eventStream(anthropicStream(anthropicTurn({ text: "At the quay." }))) });
-    const fields = { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" } as const;
+    const fields = { name: "Claude", provider: "anthropic", auth: "key", model: "claude-opus-4-5" } as const;
     const saved = await r.layer.api.save(USER, { ...fields, headers: { "x-gateway-token": GATEWAY, "x-team": "harbour" } }, KEY);
     expect(saved.headers).toEqual([
       { name: "x-gateway-token", set: true },
@@ -287,8 +287,8 @@ describe("a connection's headers", () => {
 describe("headers' values are kept with the secrets", () => {
   test("the connections document keeps each header's name, the secrets its value, under the connection's id; a call sends both", async () => {
     r = rig({ script: () => eventStream(anthropicStream(anthropicTurn({ text: "At the quay." }))) });
-    const saved = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5", headers: { "x-gateway-token": GATEWAY, "x-team": "harbour" } }, KEY);
-    expect(r.store.connectionsDoc).toEqual({ v: 1, default: saved.id, connections: [{ id: saved.id, name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5", headers: ["x-gateway-token", "x-team"] }] });
+    const saved = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-opus-4-5", headers: { "x-gateway-token": GATEWAY, "x-team": "harbour" } }, KEY);
+    expect(r.store.connectionsDoc).toEqual({ v: 1, default: saved.id, connections: [{ id: saved.id, name: "Claude", provider: "anthropic", auth: "key", model: "claude-opus-4-5", headers: ["x-gateway-token", "x-team"] }] });
     expect(r.store.secretsDoc).toEqual({ v: 1, keys: { [saved.id]: KEY }, signins: {}, headers: { [saved.id]: { "x-gateway-token": GATEWAY, "x-team": "harbour" } }, places: { [saved.id]: '["anthropic",null]' } });
     await call(await r.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" }), ASK);
     expect([r.sent[0]?.headers["x-gateway-token"], r.sent[0]?.headers["x-team"]]).toEqual([GATEWAY, "harbour"]);
@@ -364,7 +364,7 @@ describe("a hand edit of the connections, made while the layer runs", () => {
 
   test("is used from the next turn's first call, the key going with it while the connection goes to the same place", async () => {
     r = rig({ script: answered });
-    const saved = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, KEY);
+    const saved = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-opus-4-5" }, KEY);
     const agent = await r.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" });
     handEdit(r.store, (doc) => {
       entryAt(doc, 0).model = "claude-opus-4-7";
@@ -374,14 +374,14 @@ describe("a hand edit of the connections, made while the layer runs", () => {
     expect(await r.layer.turnStarting(USER)).toEqual([]);
     await call(agent, ASK);
     expect(r.sent.map((s) => [bodyOf(s).model, s.headers["x-api-key"]])).toEqual([
-      ["claude-sonnet-4-5", KEY],
+      ["claude-opus-4-5", KEY],
       ["claude-opus-4-7", KEY],
     ]);
   });
 
   test("a save after it writes the hand edit with its own change; an entry the layer can't read goes back as it came", async () => {
     r = rig();
-    const claude = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, KEY);
+    const claude = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-opus-4-5" }, KEY);
     const local = await r.layer.api.save(USER, { name: "Local", provider: "openai-compatible", auth: "none", baseUrl: "http://127.0.0.1:8080/v1", model: "served-model" });
     const byHand = { id: "by-hand", name: "Groq", provider: "groq", auth: "key", model: "llama-3.3-70b-versatile" };
     const typo = { id: "typo", name: "Typo", provider: "anthropic", auth: "key", effort: "medium-high" };
@@ -412,7 +412,7 @@ describe("a hand edit of the connections, made while the layer runs", () => {
 
   test("a document that no longer parses is said in words, once in the log; the connections last read stay in use, and nothing is written over it", async () => {
     r = rig({ script: answered });
-    const saved = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, KEY);
+    const saved = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-opus-4-5" }, KEY);
     const agent = await r.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" });
     const good = structuredClone(r.store.connectionsDoc);
     r.store.connectionsDoc = { v: 1, connections: "Claude, Local" };
@@ -432,7 +432,7 @@ describe("a hand edit of the connections, made while the layer runs", () => {
     });
     expect(await r.layer.turnStarting(USER)).toEqual([]);
     await call(agent, ASK);
-    expect(r.sent.map((s) => bodyOf(s).model)).toEqual(["claude-sonnet-4-5", "claude-opus-4-7"]);
+    expect(r.sent.map((s) => bodyOf(s).model)).toEqual(["claude-opus-4-5", "claude-opus-4-7"]);
   });
 
   test("a host that can't give the document is said so in the layer's own words, never the host's", async () => {
@@ -445,7 +445,7 @@ describe("a hand edit of the connections, made while the layer runs", () => {
     }
     const store = new Unreadable();
     r = rig({ store });
-    await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, KEY);
+    await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-opus-4-5" }, KEY);
     store.broken = true;
     expect(await r.layer.turnStarting(USER)).toEqual(["The saved connections couldn't be read: fix what keeps them. Until then, the connections as last read are used."]);
     expect((await r.layer.api.list(USER)).connections.map((c) => c.name)).toEqual(["Claude"]);
@@ -524,7 +524,7 @@ describe("the documents by user", () => {
 
   test("two users with different default connections: each user's turn runs on his own", async () => {
     r = rig({ script: (sent) => (sent.url.includes("anthropic") ? eventStream(anthropicStream(anthropicTurn({ text: "At the quay." }))) : eventStream(chatStream([chunk({ role: "assistant", content: "In the tower." }), chunk({}, "stop")]))) });
-    const mine = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, KEY);
+    const mine = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-opus-4-5" }, KEY);
     await r.layer.api.setDefault(USER, mine.id);
     const theirs = await r.layer.api.save(OTHER, { name: "Local", provider: "openai-compatible", auth: "none", baseUrl: "http://127.0.0.1:8080/v1", model: "harbour-local" });
     await r.layer.api.setDefault(OTHER, theirs.id);
@@ -541,12 +541,12 @@ describe("the documents by user", () => {
     expect((await call(myAgent, ASK)).errorMessage).toBeUndefined();
     expect((await call(theirAgent, ASK)).errorMessage).toBeUndefined();
     expect(r.sent.map((sent) => [new URL(sent.url).host, bodyOf(sent).model, sent.headers["x-api-key"] ?? null])).toEqual([
-      ["api.anthropic.com", "claude-sonnet-4-5", KEY],
+      ["api.anthropic.com", "claude-opus-4-5", KEY],
       ["127.0.0.1:8080", "harbour-local", null],
     ]);
 
     // A connection's id is one user's alone: the other user's, named by his agent, is no connection of his, and his own default stands in; a model made for one user's agent goes on no connection of the other's.
-    expect((await r.layer.agentModel({ user: USER, connectionId: theirs.id, model: null })).model.id).toBe("claude-sonnet-4-5");
+    expect((await r.layer.agentModel({ user: USER, connectionId: theirs.id, model: null })).model.id).toBe("claude-opus-4-5");
     expect((await call({ ...theirAgent, streamFn: myAgent.streamFn }, ASK)).errorMessage).toBe("This model wasn't made by the model layer, so the call has no connection to go on: ask the layer for the agent's model.");
     expect(r.sent).toHaveLength(2);
   });

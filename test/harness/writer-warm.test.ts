@@ -80,7 +80,7 @@ async function until(holds: () => boolean): Promise<void> {
 /** A stage on one Anthropic connection, the user's default, over `provider`'s fetch. */
 async function staged(served: Provider, config?: string, scribe = SCRIBE): Promise<Stage> {
   const s = (open = await stage({ files: { ".agents/chief.md": CHIEF, ".agents/scribe.md": scribe }, fetch: served.fetch, answers: [], ...(config !== undefined ? { config } : {}) }));
-  const saved = await s.harness.models.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, KEY);
+  const saved = await s.harness.models.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-opus-4-5" }, KEY);
   await s.harness.models.setDefault(USER, saved.id);
   return s;
 }
@@ -186,7 +186,7 @@ test("a live writer that stands, its reply released in the middle of its stretch
     return answered ? text("Done.") : tool("toolu_1", "write_reply", { brief: "Fixture brief: Wren reaches the quay.", live: true });
   });
   const s = (open = await stage({ files: { ".agents/chief.md": CHIEF, ".agents/scribe.md": standing }, fetch, answers: [] }));
-  const saved = await s.harness.models.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, KEY);
+  const saved = await s.harness.models.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-opus-4-5" }, KEY);
   await s.harness.models.setDefault(USER, saved.id);
   expect((await s.turn(request("t1", { lead: "chief" }))).outcome).toMatchObject({ status: "released", form: "narrator-live", reply: "Wren reaches the quay." });
   s.clock.advance(2 * SHORT);

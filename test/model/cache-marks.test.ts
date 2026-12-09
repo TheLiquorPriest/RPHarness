@@ -20,7 +20,7 @@ const LOOKUP: Tool = { name: "lookup", description: "Looks a thing up.", paramet
 const LORE = "The lore of the harbour: three wardens keep it, and the reeve keeps them.";
 const EARLIER = "Ilse came down the quay at dusk.";
 const NEWEST = "Where is Ilse now?";
-const SAID: AssistantMessage = { role: "assistant", content: [{ type: "text", text: "She waits by the nets." }], api: "anthropic-messages", provider: "anthropic", model: "claude-sonnet-4-5", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: 1 };
+const SAID: AssistantMessage = { role: "assistant", content: [{ type: "text", text: "She waits by the nets." }], api: "anthropic-messages", provider: "anthropic", model: "claude-opus-4-5", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: 1 };
 /** A turn's request: the opening block with its tool, the lore, an earlier exchange, and this turn's message. */
 const ASK: Message[] = [
   { role: "system", content: "You narrate a harbour town.", toolsAdded: [LOOKUP], timestamp: 1 },
@@ -37,7 +37,7 @@ afterEach(async () => {
 });
 
 const answer: Script = () => eventStream(anthropicStream(anthropicTurn({ text: "At the quay." })));
-const claude: ConnectionInput = { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" };
+const claude: ConnectionInput = { name: "Claude", provider: "anthropic", auth: "key", model: "claude-opus-4-5" };
 
 /** The body a call sent, the run knowing `cache` of its request, the settings as `global` sets them, the definition's own retention `own`. */
 async function bodyFor(cache: LayerOptions["cache"], global?: string, own?: CacheSetting): Promise<Record<string, unknown>> {

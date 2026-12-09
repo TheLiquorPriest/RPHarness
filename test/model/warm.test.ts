@@ -18,7 +18,7 @@ const ASK: Message[] = [
   { role: "system", content: "You narrate a harbour town.", timestamp: 1 },
   { role: "user", content: "Where is Ilse?", timestamp: 1 },
 ];
-const claude: ConnectionInput = { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" };
+const claude: ConnectionInput = { name: "Claude", provider: "anthropic", auth: "key", model: "claude-opus-4-5" };
 /** The short lifetime Anthropic keeps a mark for, and when pi-ai's rule reads it again: nine tenths of it. */
 const SHORT = 300_000;
 const DUE = 270_000;
@@ -83,7 +83,7 @@ test("a call that runs to within the margin of its cache's lifetime is read once
   expect(warm.max_tokens).toBe(1);
   const but: Record<string, unknown> = { ...warm, max_tokens: first.max_tokens };
   expect(but).toEqual(first);
-  expect(warms(heard)).toEqual([{ kind: "warm", model: "claude-sonnet-4-5", usage: { input: 3, cacheRead: 900, cacheWrite: 0, output: 1 }, ms: 0, after: DUE }]);
+  expect(warms(heard)).toEqual([{ kind: "warm", model: "claude-opus-4-5", usage: { input: 3, cacheRead: 900, cacheWrite: 0, output: 1 }, ms: 0, after: DUE }]);
   // One read for the request: the lifetime passing again reads nothing more.
   r.clock.advance(SHORT);
   await settle();

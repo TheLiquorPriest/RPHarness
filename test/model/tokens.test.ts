@@ -38,7 +38,7 @@ function chatWithUsage(usage: Record<string, unknown>): Script {
 
 describe("a call's tokens, from what its provider reported", () => {
   test("Anthropic: everything sent, the cache's reads and writes, and what was written; a model with a published price is given no cost", async () => {
-    const { answer, model } = await answered(() => eventStream(anthropicStream(anthropicTurn({ text: "At the quay.", usage: { input: 100, output: 40, cacheRead: 900, cacheWrite: 50 } }))), { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, "sk-ant-api03-0123456789abcdef");
+    const { answer, model } = await answered(() => eventStream(anthropicStream(anthropicTurn({ text: "At the quay.", usage: { input: 100, output: 40, cacheRead: 900, cacheWrite: 50 } }))), { name: "Claude", provider: "anthropic", auth: "key", model: "claude-opus-4-5" }, "sk-ant-api03-0123456789abcdef");
     // Anthropic reported no reasoning count, so that one is the estimate.
     expect(callUsage(answer, model, GUESS)).toEqual({ in: 1050, cachedIn: 900, cacheWrite: 50, out: 40, reasoningOut: 1, estimated: ["reasoningOut"] });
   });

@@ -128,7 +128,7 @@ describe("a request passed through", () => {
     const { model: _asked, stream: _once, ...asSent } = body;
     expect([model, stream, rest]).toEqual(["served-model", true, asSent]);
 
-    const claude = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, ANTHROPIC_KEY);
+    const claude = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-opus-4-5" }, ANTHROPIC_KEY);
     const heard = await pass(r, { ...CARRIED, messages: [{ role: "user", content: "Hello", name: "Okoro" }] }, claude.id);
     expect(heard.error).toEqual({ code: "not-carried", detail: refused("message 1 names its speaker (`name`), which model calls have no place for: put the name in the message's text, or leave it out") });
     expect(r.sent).toHaveLength(1);
@@ -154,7 +154,7 @@ describe("a request passed through", () => {
 
   test("gives a provider with another API what it has a place for, refuses by name each field it has none for, and continues a prefix where Anthropic can", async () => {
     r = rig({ script: () => eventStream(anthropicStream(anthropicTurn({ text: " broke at dawn." }))) });
-    await r.layer.api.save(USER, { name: "Writer", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, ANTHROPIC_KEY);
+    await r.layer.api.save(USER, { name: "Writer", provider: "anthropic", auth: "key", model: "claude-opus-4-5" }, ANTHROPIC_KEY);
     const messages = [...(BODY.messages as JsonObject[]), { role: "assistant", content: "The wheel", prefix: true }];
     expect((await pass(r, { ...CARRIED, messages, reasoning_effort: "none" })).result?.content).toBe(" broke at dawn.");
     const body = bodyOf(r.sent[0]);
@@ -163,14 +163,14 @@ describe("a request passed through", () => {
     expect((body.messages as { role: string; content: unknown }[]).at(-1)).toMatchObject({ role: "assistant", content: [{ type: "text", text: "The wheel" }] });
     // What Anthropic's API has no place for, sampling it doesn't take among it, is named, never dropped, and nothing of the request goes.
     for (const [field, value] of [["response_format", { type: "json_object" }], ["user", "harbour-reader"], ["frequency_penalty", 0.3], ["reasoning", { effort: "low", max_tokens: 900 }]] as const) {
-      expect((await pass(r, { ...CARRIED, [field]: value })).error).toEqual({ code: "not-carried", detail: refused(`it has the field \`${field}\`, which the connection "Writer" (Anthropic, claude-sonnet-4-5) has no place for: leave it out, or send the request on a connection that speaks OpenAI's chat completions, where it goes as it came`) });
+      expect((await pass(r, { ...CARRIED, [field]: value })).error).toEqual({ code: "not-carried", detail: refused(`it has the field \`${field}\`, which the connection "Writer" (Anthropic, claude-opus-4-5) has no place for: leave it out, or send the request on a connection that speaks OpenAI's chat completions, where it goes as it came`) });
     }
     expect(r.sent).toHaveLength(1);
   });
 
   test("continues a prefix after the tools' results where Anthropic can: the results go back as the user's turn, and the prefix last", async () => {
     r = rig({ script: () => eventStream(anthropicStream(anthropicTurn({ text: " since last spring." }))) });
-    await r.layer.api.save(USER, { name: "Writer", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, ANTHROPIC_KEY);
+    await r.layer.api.save(USER, { name: "Writer", provider: "anthropic", auth: "key", model: "claude-opus-4-5" }, ANTHROPIC_KEY);
     expect((await pass(r, { ...CARRIED, messages: [...LOOKED_UP, PREFIX], reasoning_effort: "none" })).result?.content).toBe(" since last spring.");
     const sent = bodyOf(r.sent[0]).messages as { role: string; content: string | { type: string }[] }[];
     expect(sent.map((m) => [m.role, typeof m.content === "string" ? ["text"] : m.content.map((b) => b.type)])).toEqual([
@@ -185,7 +185,7 @@ describe("a request passed through", () => {
   test("through another API, refuses what it has no place for, in words that name it by its place in the body and say what to do, and sends nothing", async () => {
     const made = rig();
     r = made;
-    await made.layer.api.save(USER, { name: "Writer", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, ANTHROPIC_KEY);
+    await made.layer.api.save(USER, { name: "Writer", provider: "anthropic", auth: "key", model: "claude-opus-4-5" }, ANTHROPIC_KEY);
     const user = (content: unknown, more: JsonObject = {}): JsonObject => ({ ...CARRIED, messages: [{ role: "user", content, ...more }] as JsonObject[] });
     const refusals: [JsonObject, string][] = [
       [user("Hello", { name: "Okoro" }), "message 1 names its speaker (`name`), which model calls have no place for: put the name in the message's text, or leave it out"],
@@ -214,7 +214,7 @@ describe("a request passed through", () => {
     const address = `https://images.example.com/${"reef-".repeat(30)}.png`;
     const made = rig({ global: "calls:\n  quotedChars: 20\n" });
     r = made;
-    await made.layer.api.save(USER, { name: "Writer", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, ANTHROPIC_KEY);
+    await made.layer.api.save(USER, { name: "Writer", provider: "anthropic", auth: "key", model: "claude-opus-4-5" }, ANTHROPIC_KEY);
     const body = { ...CARRIED, messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: address } }] }] as JsonObject[] };
     expect(await refusal(made, body)).toContain(`is given by its address (${address.slice(0, 20)}…), and model calls`);
     made.configs.global = "";
@@ -239,7 +239,7 @@ describe("a request passed through", () => {
   test("refuses a prefix Anthropic itself would: to Claude 4.6 and later whatever they are asked, and to an earlier model asked to think, by the request or by its connection", async () => {
     const made = rig({ script: () => eventStream(anthropicStream(anthropicTurn({ text: " since last spring." }))) });
     r = made;
-    const saved = await made.layer.api.save(USER, { name: "Writer", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, ANTHROPIC_KEY);
+    const saved = await made.layer.api.save(USER, { name: "Writer", provider: "anthropic", auth: "key", model: "claude-opus-4-5" }, ANTHROPIC_KEY);
     const writer = async (model: string, effort?: "medium"): Promise<void> => {
       await made.layer.api.save(USER, { id: saved.id, name: "Writer", provider: "anthropic", auth: "key", model, effort: effort ?? null });
     };
@@ -249,12 +249,12 @@ describe("a request passed through", () => {
       await writer(model);
       expect(await refusal(made, prefixed())).toBe(refused(`the last message is a prefix to continue (\`prefix\`), and the connection "Writer" (Anthropic, ${model}) can't continue one: Anthropic refuses a prefix to Claude 4.6 and later. Leave the message out, or use a connection to an earlier Claude model`));
     }
-    await writer("claude-sonnet-4-5");
-    expect(await refusal(made, prefixed({ reasoning_effort: "high" }))).toBe(refused('the last message is a prefix to continue (`prefix`), and the connection "Writer" (Anthropic, claude-sonnet-4-5) can\'t continue one while its model thinks, as the request asks it to (`reasoning_effort`: "high"): send "none" there instead'));
+    await writer("claude-opus-4-5");
+    expect(await refusal(made, prefixed({ reasoning_effort: "high" }))).toBe(refused('the last message is a prefix to continue (`prefix`), and the connection "Writer" (Anthropic, claude-opus-4-5) can\'t continue one while its model thinks, as the request asks it to (`reasoning_effort`: "high"): send "none" there instead'));
     const { reasoning_effort: _none, ...asksNone } = prefixed();
     expect(await refusal(made, { ...asksNone, reasoning: { effort: "low" } })).toContain('as the request asks it to (`reasoning.effort`: "low")');
-    await writer("claude-sonnet-4-5", "medium");
-    expect(await refusal(made, asksNone)).toBe(refused('the last message is a prefix to continue (`prefix`), and the connection "Writer" (Anthropic, claude-sonnet-4-5) can\'t continue one while its model thinks, as the connection\'s effort (medium) has it do: send `reasoning_effort`: "none" with the request, or set the connection\'s effort to off'));
+    await writer("claude-opus-4-5", "medium");
+    expect(await refusal(made, asksNone)).toBe(refused('the last message is a prefix to continue (`prefix`), and the connection "Writer" (Anthropic, claude-opus-4-5) can\'t continue one while its model thinks, as the connection\'s effort (medium) has it do: send `reasoning_effort`: "none" with the request, or set the connection\'s effort to off'));
     expect(made.sent).toEqual([]);
     // Asked not to think, the same model on the same connection continues it.
     expect((await pass(made, prefixed())).result?.content).toBe(" since last spring.");

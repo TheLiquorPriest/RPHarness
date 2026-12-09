@@ -34,7 +34,7 @@ function clock() {
   };
 }
 
-const MODEL = { id: "claude-sonnet-4-5", api: "anthropic-messages", provider: "anthropic" } as Model<Api>;
+const MODEL = { id: "claude-opus-4-5", api: "anthropic-messages", provider: "anthropic" } as Model<Api>;
 const ANSWER = { role: "assistant", content: [], stopReason: "stop", usage: { input: 3, cacheRead: 900, cacheWrite: 0, output: 1 } } as unknown as AssistantMessage;
 const MINUTES = 60_000;
 

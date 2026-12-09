@@ -46,14 +46,14 @@ const claude = (model: string, more: Partial<ConnectionInput> = {}): ConnectionI
 
 describe("an Anthropic call", () => {
   test("with reasoning off takes the sampling Anthropic has, in its names, and none it hasn't; one tool per answer where the connection asks it", async () => {
-    const body = await bodyFor(anthropicAnswer, claude("claude-sonnet-4-5", { serialTools: true }), ANTHROPIC_KEY, "off", { ...EVERY, maxTokens: 3000 });
-    expect(body).toMatchObject({ model: "claude-sonnet-4-5", max_tokens: 3000, temperature: 0.7, top_p: 0.9, top_k: 40, stop_sequences: ["THE END"], thinking: { type: "disabled" }, tool_choice: { type: "auto", disable_parallel_tool_use: true } });
+    const body = await bodyFor(anthropicAnswer, claude("claude-opus-4-5", { serialTools: true }), ANTHROPIC_KEY, "off", { ...EVERY, maxTokens: 3000 });
+    expect(body).toMatchObject({ model: "claude-opus-4-5", max_tokens: 3000, temperature: 0.7, top_p: 0.9, top_k: 40, stop_sequences: ["THE END"], thinking: { type: "disabled" }, tool_choice: { type: "auto", disable_parallel_tool_use: true } });
     for (const refused of ["min_p", "frequency_penalty", "presence_penalty", "repetition_penalty", "seed", "stop"]) expect(Object.keys(body)).not.toContain(refused);
     expect((body.tools as { name: string }[]).map((t) => t.name)).toEqual(["lookup"]);
   });
 
   test("that thinks to a budget keeps its thinking within the room it was given, and drops what thinking refuses", async () => {
-    const body = await bodyFor(anthropicAnswer, claude("claude-sonnet-4-5"), ANTHROPIC_KEY, "high", { ...EVERY, maxTokens: 20_000 });
+    const body = await bodyFor(anthropicAnswer, claude("claude-opus-4-5"), ANTHROPIC_KEY, "high", { ...EVERY, maxTokens: 20_000 });
     expect(body.max_tokens).toBe(20_000);
     expect(body.thinking).toEqual({ type: "enabled", budget_tokens: 16_384, display: "summarized" });
     for (const refused of ["temperature", "top_p", "top_k"]) expect(Object.keys(body)).not.toContain(refused);
@@ -80,17 +80,17 @@ describe("an Anthropic call", () => {
   test("a call and a passed request carry the retention the setting gives, whatever the loop asks", async () => {
     const marks = (body: Record<string, unknown>): unknown => (body.system as { cache_control?: unknown }[])[0]?.cache_control;
     // Short where nothing is set, pi-ai's own default, even where the loop asks for another.
-    expect(marks(await bodyFor(anthropicAnswer, claude("claude-sonnet-4-5"), ANTHROPIC_KEY, "off", { cacheRetention: "long" }))).toEqual({ type: "ephemeral" });
+    expect(marks(await bodyFor(anthropicAnswer, claude("claude-opus-4-5"), ANTHROPIC_KEY, "off", { cacheRetention: "long" }))).toEqual({ type: "ephemeral" });
     await r?.done();
-    expect(marks(await bodyFor(anthropicAnswer, claude("claude-sonnet-4-5"), ANTHROPIC_KEY, "off", {}, "calls:\n  cacheRetention: long\n"))).toEqual({ type: "ephemeral", ttl: "1h" });
+    expect(marks(await bodyFor(anthropicAnswer, claude("claude-opus-4-5"), ANTHROPIC_KEY, "off", {}, "calls:\n  cacheRetention: long\n"))).toEqual({ type: "ephemeral", ttl: "1h" });
     await r?.done();
-    const none = await bodyFor(anthropicAnswer, claude("claude-sonnet-4-5"), ANTHROPIC_KEY, "off", { cacheRetention: "long" }, "calls:\n  cacheRetention: none\n");
+    const none = await bodyFor(anthropicAnswer, claude("claude-opus-4-5"), ANTHROPIC_KEY, "off", { cacheRetention: "long" }, "calls:\n  cacheRetention: none\n");
     expect(JSON.stringify(none)).not.toContain("cache_control");
     await r?.done();
     // A request passed through keeps a prompt as the setting says, and as it says from the next request on.
     const made = rig({ script: anthropicAnswer, global: "calls:\n  cacheRetention: long\n" });
     r = made;
-    const saved = await made.layer.api.save(USER, claude("claude-sonnet-4-5"), ANTHROPIC_KEY);
+    const saved = await made.layer.api.save(USER, claude("claude-opus-4-5"), ANTHROPIC_KEY);
     const passed = async (): Promise<Record<string, unknown>> => {
       let ended = "";
       await made.layer.api.pass(USER, { connection: saved.id, body: { messages: [{ role: "system", content: "You summarize harbour gossip." }, { role: "user", content: "What happened at the mill?" }], max_tokens: 64 } }, { content: () => undefined, reasoning: () => undefined, finish: () => (ended = "finished"), error: (e) => (ended = e.code) }, new AbortController().signal);
@@ -148,7 +148,7 @@ describe("a chat-completions call", () => {
 async function anthropicFailure(script: Script, global?: string): Promise<string> {
   const made = rig({ script, ...(global !== undefined ? { global } : {}) });
   r = made;
-  const saved = await made.layer.api.save(USER, claude("claude-sonnet-4-5"), ANTHROPIC_KEY);
+  const saved = await made.layer.api.save(USER, claude("claude-opus-4-5"), ANTHROPIC_KEY);
   const answer = await made.clock.settle(call(await made.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" }), ASK));
   expect(answer.stopReason).toBe("error");
   return answer.errorMessage ?? "";
@@ -200,7 +200,7 @@ describe("a call that failed before any piece of its answer came", () => {
   test("a 429, then a good answer: one answer, begun once, from the second request, a second after the first", async () => {
     const made = rig({ script: (_sent, index) => (index === 0 ? rateLimited() : eventStream(anthropicStream(anthropicTurn({ text: "At the quay." })))) });
     r = made;
-    const saved = await made.layer.api.save(USER, claude("claude-sonnet-4-5"), ANTHROPIC_KEY);
+    const saved = await made.layer.api.save(USER, claude("claude-opus-4-5"), ANTHROPIC_KEY);
     const agent = await made.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" });
     const began = made.clock.now();
     const { kinds, answer } = await made.clock.settle(
@@ -228,8 +228,8 @@ describe("a call that failed before any piece of its answer came", () => {
     await r?.done();
     const made = rig({ script: rateLimited });
     r = made;
-    const once = await made.layer.api.save(USER, claude("claude-sonnet-4-5", { retries: 1 }), ANTHROPIC_KEY);
-    const never = await made.layer.api.save(USER, claude("claude-sonnet-4-5", { retries: 0 }), ANTHROPIC_KEY);
+    const once = await made.layer.api.save(USER, claude("claude-opus-4-5", { retries: 1 }), ANTHROPIC_KEY);
+    const never = await made.layer.api.save(USER, claude("claude-opus-4-5", { retries: 0 }), ANTHROPIC_KEY);
     for (const id of [once.id, never.id]) await made.clock.settle(call(await made.layer.agentModel({ user: USER, connectionId: id, model: null, effort: "off" }), ASK));
     expect(made.sent.length).toBe(2 + 1);
   });
@@ -244,13 +244,13 @@ describe("a call that failed before any piece of its answer came", () => {
       global: "calls:\n  retryWaitSeconds: 3\n  retries: 3\n",
     });
     r = made;
-    const unsaid = await made.layer.api.save(USER, claude("claude-sonnet-4-5"), ANTHROPIC_KEY);
+    const unsaid = await made.layer.api.save(USER, claude("claude-opus-4-5"), ANTHROPIC_KEY);
     await made.clock.settle(call(await made.layer.agentModel({ user: USER, connectionId: unsaid.id, model: null, effort: "off" }), ASK));
     // Three tries again, after 3, 6 and 12 seconds.
     expect(at.map((t) => t - at[0]!)).toEqual([0, 3_000, 9_000, 21_000]);
     // A connection's own count stands over the setting.
     at.length = 0;
-    const once = await made.layer.api.save(USER, claude("claude-sonnet-4-5", { name: "Claude once", retries: 1 }), ANTHROPIC_KEY);
+    const once = await made.layer.api.save(USER, claude("claude-opus-4-5", { name: "Claude once", retries: 1 }), ANTHROPIC_KEY);
     await made.clock.settle(call(await made.layer.agentModel({ user: USER, connectionId: once.id, model: null, effort: "off" }), ASK));
     expect(at.map((t) => t - at[0]!)).toEqual([0, 3_000]);
     // Changed in the file, the setting holds from the next call.
@@ -266,7 +266,7 @@ describe("a call that failed before any piece of its answer came", () => {
     await r?.done();
     const made = rig({ script: rateLimited });
     r = made;
-    const saved = await made.layer.api.save(USER, claude("claude-sonnet-4-5"), ANTHROPIC_KEY);
+    const saved = await made.layer.api.save(USER, claude("claude-opus-4-5"), ANTHROPIC_KEY);
     const stop = new AbortController();
     const calling = call(await made.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" }), ASK, { signal: stop.signal });
     await made.clock.idle();
@@ -289,7 +289,7 @@ describe("a call that failed before any piece of its answer came", () => {
       },
     });
     r = made;
-    const saved = await made.layer.api.save(USER, claude("claude-sonnet-4-5"), ANTHROPIC_KEY);
+    const saved = await made.layer.api.save(USER, claude("claude-opus-4-5"), ANTHROPIC_KEY);
     const agent = await made.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" });
     const sent = async (options: SimpleStreamOptions = {}): Promise<number[]> => {
       at.length = 0;
@@ -315,7 +315,7 @@ describe("a call that failed before any piece of its answer came", () => {
   test("a call stopped before its request went out tells its run it was no call; one whose request went out does not", async () => {
     const made = rig({ script: () => eventStream(anthropicStream(anthropicTurn({ text: "At the quay." }))) });
     r = made;
-    const saved = await made.layer.api.save(USER, claude("claude-sonnet-4-5"), ANTHROPIC_KEY);
+    const saved = await made.layer.api.save(USER, claude("claude-opus-4-5"), ANTHROPIC_KEY);
     const agent = await made.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" });
     const heard: LayerEvent[] = [];
     const stop = new AbortController();
@@ -346,7 +346,7 @@ describe("each size is its setting", () => {
   test("a set value changes the test's room, the list read and the words' length", async () => {
     const made = rig({ script: anthropicAnswer, global: "calls:\n  testRoomTokens: 32\n" });
     r = made;
-    const saved = await made.layer.api.save(USER, claude("claude-sonnet-4-5"), ANTHROPIC_KEY);
+    const saved = await made.layer.api.save(USER, claude("claude-opus-4-5"), ANTHROPIC_KEY);
     expect((await made.layer.api.test(USER, saved.id)).ok).toBe(true);
     made.configs.global = "calls:\n  testRoomTokens: 48\n";
     expect((await made.layer.api.test(USER, saved.id)).ok).toBe(true);
@@ -372,18 +372,18 @@ describe("a call its connection can't make", () => {
   test("says what to do, and sends nothing", async () => {
     const made = rig();
     r = made;
-    const keyless = await made.layer.api.save(USER, claude("claude-sonnet-4-5"));
+    const keyless = await made.layer.api.save(USER, claude("claude-opus-4-5"));
     const unnamed = await made.layer.api.save(USER, { name: "No model", provider: "anthropic", auth: "key" }, ANTHROPIC_KEY);
     const answer = async (connectionId: string): Promise<string | undefined> => (await call(await made.layer.agentModel({ user: USER, connectionId, model: null, effort: "off" }), ASK)).errorMessage;
     expect(await answer(keyless.id)).toBe('The connection "Claude" has no key: add one on the Connections page.');
     await expect(made.layer.agentModel({ user: USER, connectionId: unnamed.id, model: null })).rejects.toThrow('The connection "No model" names no model');
     // A connection named that is no longer there: the default stands in, with its own model.
-    expect((await made.layer.agentModel({ user: USER, connectionId: "gone", model: null })).model.id).toBe("claude-sonnet-4-5");
+    expect((await made.layer.agentModel({ user: USER, connectionId: "gone", model: null })).model.id).toBe("claude-opus-4-5");
     await made.layer.api.setDefault(USER, null);
     await expect(made.layer.agentModel({ user: USER, connectionId: null, model: null })).rejects.toThrow("There is no default connection");
     await expect(made.layer.agentModel({ user: USER, connectionId: "gone", model: null })).rejects.toThrow('The connection "gone" this agent runs on is no longer there, and there is no default connection to run it on instead');
     // A connection taken away after its agent's model was made, with no default to stand in: the call says so.
-    const agent = await made.layer.agentModel({ user: USER, connectionId: unnamed.id, model: "claude-sonnet-4-5" });
+    const agent = await made.layer.agentModel({ user: USER, connectionId: unnamed.id, model: "claude-opus-4-5" });
     await made.layer.api.remove(USER, unnamed.id);
     expect((await call(agent, ASK)).errorMessage).toBe(`The connection "${unnamed.id}" this agent runs on is no longer there, and there is no default connection to run it on instead: add one, or pick another for this agent, on the Connections page.`);
     expect(made.sent).toEqual([]);
@@ -391,7 +391,7 @@ describe("a call its connection can't make", () => {
 
   test("a definition naming a removed connection runs on the default's model, and the trace names the stand-in", async () => {
     r = rig({ script: anthropicAnswer });
-    const standIn = await r.layer.api.save(USER, claude("claude-sonnet-4-5"), ANTHROPIC_KEY);
+    const standIn = await r.layer.api.save(USER, claude("claude-opus-4-5"), ANTHROPIC_KEY);
     await r.layer.api.setDefault(USER, standIn.id);
     const named = await r.layer.api.save(USER, { name: "Harbour", provider: "openai-compatible", auth: "none", baseUrl: "http://127.0.0.1:8080/v1", model: "harbour-local" });
     const agent = await r.layer.agentModel({ user: USER, connectionId: named.id, model: null, effort: "off" });
@@ -400,12 +400,12 @@ describe("a call its connection can't make", () => {
     const options: SimpleStreamOptions & LayerOptions = { heard: (event) => heard.push(event) };
     expect((await call(agent, ASK, options)).errorMessage).toBeUndefined();
     expect(heard.filter((event) => event.kind !== "cache")).toEqual([{ kind: "connection_stand_in", named: named.id, used: "Claude" }]);
-    expect(r.sent.map((sent) => [new URL(sent.url).host, bodyOf(sent).model])).toEqual([["api.anthropic.com", "claude-sonnet-4-5"]]);
+    expect(r.sent.map((sent) => [new URL(sent.url).host, bodyOf(sent).model])).toEqual([["api.anthropic.com", "claude-opus-4-5"]]);
   });
 
   test("stopped before it began ends as stopped, and sends nothing", async () => {
     r = rig({ script: anthropicAnswer });
-    const saved = await r.layer.api.save(USER, claude("claude-sonnet-4-5"), ANTHROPIC_KEY);
+    const saved = await r.layer.api.save(USER, claude("claude-opus-4-5"), ANTHROPIC_KEY);
     const stop = new AbortController();
     stop.abort(new Error("The reply was stopped."));
     const answer = await call(await r.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" }), ASK, { signal: stop.signal });
@@ -424,7 +424,7 @@ describe("a tool's answer that holds no words", () => {
       { role: "toolResult", toolCallId: "call_2", toolName: "lookup", content: [{ type: "image", data: "Zml4dHVyZQ==", mimeType: "image/png" }], isError: false, timestamp: 1 },
     ];
     const connections: [ConnectionInput, string][] = [
-      [claude("claude-sonnet-4-5"), ANTHROPIC_KEY],
+      [claude("claude-opus-4-5"), ANTHROPIC_KEY],
       [{ name: "Local", provider: "openai-compatible", auth: "key", baseUrl: "http://127.0.0.1:8080/v1", model: "served-model" }, SERVER_KEY],
       [{ name: "OpenAI", provider: "openai", auth: "key", model: "gpt-5" }, "sk-proj-0123456789abcdefghijklmn"],
     ];
@@ -493,7 +493,7 @@ describe("a call that ends on the model's own message", () => {
       r = undefined;
       return { url: made.sent[0]?.url ?? "", last };
     };
-    const anthropic = await sentFor(anthropicAnswer, claude("claude-sonnet-4-5"), ANTHROPIC_KEY);
+    const anthropic = await sentFor(anthropicAnswer, claude("claude-opus-4-5"), ANTHROPIC_KEY);
     expect([anthropic.last.role, textOf(anthropic.last.content)]).toEqual(["assistant", "Wren looks up at the tower and"]);
     const deepseek = await sentFor(chatAnswer, { name: "DeepSeek", provider: "deepseek", auth: "key", model: "deepseek-chat" }, "sk-0123456789abcdefghijklmn");
     expect(deepseek).toEqual({ url: "https://api.deepseek.com/beta/chat/completions", last: { role: "assistant", content: "Wren looks up at the tower and", prefix: true } });

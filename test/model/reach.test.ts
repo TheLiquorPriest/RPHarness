@@ -69,7 +69,7 @@ const PING = event({ type: "ping" });
 
 /** An Anthropic connection's agent model, its API answering with `held`; with `scope`, an agent of that run. */
 async function heldClaude(made: Rig, scope?: Scope): Promise<AgentModel> {
-  const saved = await made.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, KEY);
+  const saved = await made.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-opus-4-5" }, KEY);
   return made.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off", ...(scope !== undefined ? { scope } : {}) });
 }
 
@@ -317,7 +317,7 @@ describe("each wait is its setting", () => {
 describe("a provider that never answers", () => {
   test("a connection's test says so after the provider wait, naming that setting", async () => {
     r = rig({ script: () => new Promise<Response>(() => undefined), global: "calls:\n  providerWaitSeconds: 90\n" });
-    const saved = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, KEY);
+    const saved = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-opus-4-5" }, KEY);
     const testing = r.layer.api.test(USER, saved.id);
     await r.clock.idle();
     r.clock.advance(90_000);
@@ -325,13 +325,13 @@ describe("a provider that never answers", () => {
   });
 
   test("a test that is answered says by which model, and sends the text it was given", async () => {
-    r = rig({ script: () => new Response(anthropicStream(anthropicTurn({ model: "claude-sonnet-4-5-20250929", text: "Ready." })), { status: 200, headers: { "content-type": "text/event-stream" } }) });
-    const saved = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, KEY);
-    expect(await r.layer.api.test(USER, saved.id)).toMatchObject({ ok: true, model: "claude-sonnet-4-5-20250929" });
+    r = rig({ script: () => new Response(anthropicStream(anthropicTurn({ model: "claude-opus-4-5-20251101", text: "Ready." })), { status: 200, headers: { "content-type": "text/event-stream" } }) });
+    const saved = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-opus-4-5" }, KEY);
+    expect(await r.layer.api.test(USER, saved.id)).toMatchObject({ ok: true, model: "claude-opus-4-5-20251101" });
     expect(JSON.stringify(r.sent[0]?.body)).toContain("Answer with one word.");
     await r.done();
     r = rig({ script: () => failed(401, { type: "error", error: { type: "authentication_error", message: "invalid x-api-key" } }) });
-    const refused = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, KEY);
+    const refused = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-opus-4-5" }, KEY);
     expect(await r.layer.api.test(USER, refused.id)).toMatchObject({ ok: false, error: "401: invalid x-api-key (authentication_error)" });
   });
 });

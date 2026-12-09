@@ -44,7 +44,7 @@ function anthropicTokens(seconds: number): (sent: Sent) => Response {
 async function signInRig(options: Parameters<typeof rig>[0] = {}): Promise<{ r: Rig; connection: string }> {
   const made = rig({ script: () => eventStream(anthropicStream(anthropicTurn({ text: "At the quay." }))), ...options });
   r = made;
-  const saved = await made.layer.api.save(USER, { name: "Claude sign-in", provider: "anthropic", auth: "signin", model: "claude-sonnet-4-5" });
+  const saved = await made.layer.api.save(USER, { name: "Claude sign-in", provider: "anthropic", auth: "signin", model: "claude-opus-4-5" });
   return { r: made, connection: saved.id };
 }
 

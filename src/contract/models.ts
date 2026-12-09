@@ -479,7 +479,7 @@ export interface ModelsApi {
   setDefault(user: string, id: string | null): Promise<void>;
   /** One tiny call on the user's connection. */
   test(user: string, id: string, signal?: AbortSignal): Promise<ConnectionTest>;
-  /** The models a connection of the user's offers (null: his default connection): its chat models (a connection whose provider writes nothing: its classifier models); with `of: "picture"` the image models pi's catalogue lists for its provider, with `of: "classifier"` its classifier models. */
+  /** The models a connection of the user's offers (null: his default connection): its chat models, with no `of` as with `of: "chat"` (none, for a connection whose provider writes nothing); with `of: "picture"` the image models pi's catalogue lists for its provider, with `of: "classifier"` its classifier models. */
   models(user: string, connection: string | null, of?: "chat" | "picture" | "classifier"): Promise<ModelChoice[]>;
   /** A model's limits as RPH uses them; the connection's own model when `model` is absent. */
   limits(user: string, connection: string | null, model?: string): Promise<ModelLimits>;

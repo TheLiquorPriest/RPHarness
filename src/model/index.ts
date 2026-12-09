@@ -462,9 +462,9 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
       if (c === null) throw new Error(connectionId === null ? "There is no default connection to list models for." : "That connection is no longer there: reload the page.");
       const kind = kindOf(c.provider);
       if (kind === undefined) throw new Error(`The connection "${c.name}" names a provider that isn't offered.`);
-      // Its kind's image models, or its classifier models, as pi's catalogue lists them: none for a provider pi draws nothing on, or classifies nothing on. A connection whose provider writes nothing lists its classifiers as its models.
+      // Its kind's image models, or its classifier models, as pi's catalogue lists them: none for a provider pi draws nothing on, or classifies nothing on. Its chat models are the same with no sense given: none, for a connection whose provider writes nothing.
       if (of === "picture") return calls.pi.getModelsOfType("image", kind.id).map((m) => ({ id: m.id, name: m.name }));
-      if (of === "classifier" || (of === undefined && !kind.writes)) return calls.pi.getModelsOfType("classifier", kind.id).map((m) => ({ id: m.id, name: m.name }));
+      if (of === "classifier") return calls.pi.getModelsOfType("classifier", kind.id).map((m) => ({ id: m.id, name: m.name }));
       if (kind.compatible === undefined) {
         // A connection by a key, and one that signs in before any sign-in is there, list the whole catalogue.
         if (c.auth !== "signin" || (await book.signin(kind.id)) === undefined) return calls.pi.getModels(kind.id).map((m) => ({ id: m.id, name: m.name }));

@@ -112,11 +112,13 @@ describe("classify", () => {
     await r.done();
   });
 
-  test("a provider of classifiers alone is offered as a kind that classifies and writes nothing: its models are its classifiers, no agent runs on it, and its test is a classification", async () => {
+  test("a provider of classifiers alone is offered as a kind that classifies and writes nothing: its classifier models are its classifiers and it has no chat models, no agent runs on it, and its test is a classification", async () => {
     const r = rig({ script: () => json({ answers: { fixture_question: { type: "noul", noul: 0.6 } }, usage: { input_tokens: 12, output_tokens: 0 } }) });
     expect((await r.layer.api.list(USER)).providers.find((p) => p.id === "typesafe")).toMatchObject({ classifies: true, writes: false, draws: false });
     const saved = await r.layer.api.save(USER, { name: "Safe", provider: "typesafe", auth: "key", model: "jev-latest" }, "ts-fixture-0123456789");
-    expect((await r.layer.api.models(USER, saved.id)).map((m) => m.id)).toEqual(["jev-latest"]);
+    // Its classifiers are its models under that sense alone: as chat models, with no sense given or with "chat", it has none.
+    expect((await r.layer.api.models(USER, saved.id, "classifier")).map((m) => m.id)).toEqual(["jev-latest"]);
+    expect({ none: await r.layer.api.models(USER, saved.id), chat: await r.layer.api.models(USER, saved.id, "chat") }).toEqual({ none: [], chat: [] });
     // Named where an agent's connection is asked, it is refused by its code.
     const refused = await r.layer.agentModel({ user: USER, connectionId: saved.id, model: null }).catch((error: unknown) => error);
     expect(refused instanceof UnmadeCall ? refused.unmade.code : refused).toBe("writes_none");

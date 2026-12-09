@@ -9,6 +9,7 @@
         "@earendil-works/pi-agent-core": "1.8.0",
         "@earendil-works/pi-ai": "1.8.0",
         "@earendil-works/pi-durable": "1.8.0",
+        "@earendil-works/pi-images": "0.1.1",
         "@earendil-works/pi-mcp": "1.8.0",
         "@earendil-works/pi-schema": "1.8.0",
       },

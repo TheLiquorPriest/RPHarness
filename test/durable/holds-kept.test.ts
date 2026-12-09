@@ -1,7 +1,8 @@
 // The owner's hold and his letting go answer once the store keeps them (task 4.89, the reader's N2 and
-// N6): a pause of a job's run, a letting go of it, and a letting go of a standing session's hold, each
-// followed at once by a kill, stand after the restart as he pressed them; and a job that ends lets go
-// of his pause of it, whatever its end. The process killed is this file run again (`HOLDS_CHILD`).
+// N6, N11): a pause of a job's run, a letting go of it, and a letting go of a standing session's hold,
+// each followed at once by a kill, stand after the restart as he pressed them, and what waits names
+// them so; a job he paused that a close leaves is named held; and a job that ends lets go of his
+// pause of it, whatever its end. The process killed is this file run again (`HOLDS_CHILD`).
 // Every text is invented.
 import { expect, test } from "bun:test";
 import { mkdtemp } from "node:fs/promises";
@@ -87,6 +88,8 @@ if (process.env.HOLDS_CHILD !== undefined) {
   test("the owner's letting go of a job's run, answered and then cut off at once by a kill, stands after the restart: the job goes on and ends without his letting it go again", async () => {
     const s = await stageAt(await killed("let-go"), { durable: true, files: FILES, tools: { lamp_check: lamp }, answers });
     try {
+      // What waits names it to be taken up, not held: his letting go was written there too.
+      expect(await s.harness.live.waiting(USER, CHAT)).toEqual([expect.objectContaining({ what: "job", wait: { on: "taken-up" } })]);
       await s.harness.jobs.list({ user: USER });
       await s.trace.seen(() => s.trace.of("job").some((record) => record.event.job.state === "done"));
       expect((await s.harness.jobs.list({ user: USER })).jobs[0]).toMatchObject({ state: "done", report: "Fixture: the lamp is lit." });
@@ -128,5 +131,23 @@ if (process.env.HOLDS_CHILD !== undefined) {
     await s.trace.seen(() => s!.trace.of("job").some((record) => record.event.job.state === "cancelled"));
     await s.harness.close();
     expect(await s.env.store.list({ user: USER }, "holds/")).toEqual([]);
+  });
+
+  test("a job the owner paused that RPH's close leaves is named held by his pause in what waits after the restart, before the job is gone on with", async () => {
+    let s: Awaited<ReturnType<typeof stage>> | undefined;
+    const pausing: HostToolFixture = {
+      tier: "read",
+      description: "Fixture: checks the lamp.",
+      run: async () => {
+        const run = s!.harness.live.running(USER).find((one) => one.what === "job")?.run;
+        if (run === undefined || !(await s!.harness.live.pause(USER, run))) throw new Error("The job could not be paused.");
+        return { content: [{ type: "text", text: "Fixture: checked." }] };
+      },
+    };
+    s = await stage({ durable: true, files: FILES, tools: { lamp_check: pausing }, answers });
+    await s.harness.jobs.start(SCOPE, { agent: "keeper", brief: "Fixture: check the lamp." });
+    await s.trace.seen((record) => record.event.kind === "paused");
+    await s.restart(true);
+    expect(await s.harness.live.waiting(USER, CHAT)).toEqual([expect.objectContaining({ what: "job", wait: { on: "hold", reason: "paused" } })]);
   });
 }

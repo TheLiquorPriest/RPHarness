@@ -535,6 +535,10 @@ export class Turn {
   #stopped = false;
   /** RPH stopped in order and left the run where it stood, parked in its database (`leave`): its end is told as `closed`, never as stopped. */
   #left = false;
+  /** The conversation of the lead's run on the session's seat, once known. */
+  #conversation: ConversationId | undefined;
+  /** The owner's stop of the run a close left, once it is being kept (`#stopLeft`). */
+  #stopKept: Promise<boolean> | undefined;
   /** The turn's work is over: nothing of it is kept warm after. */
   #played = false;
   /** Fires as the turn is stopped: what stops work the turn starts outside a tool call (a sub-agent made again as the run goes on). */
@@ -635,8 +639,9 @@ export class Turn {
       outcome = await this.#play();
     } catch (error) {
       // A wait of the turn on its seat that its stop cut short ends it stopped, as a stop does: the work it waited for goes on to its end under the seat's own context.
-      const cut = this.#stopped && this.#halt.signal.aborted && error instanceof Error && error.name === "AbortError";
-      if (!cut && !this.#leftOnly()) env.log.error("A turn failed in the harness.", { turn: this.scope.turn, run: this.run, error: errorWords(error) });
+      // So does one the owner stopped while RPH's close left it, whatever the closing seat answered.
+      const cut = this.#stopped && this.#halt.signal.aborted && ((error instanceof Error && error.name === "AbortError") || this.#left);
+      if (!cut && !this.#left) env.log.error("A turn failed in the harness.", { turn: this.scope.turn, run: this.run, error: errorWords(error) });
       // A run that broke before it began says it began, its end after it.
       this.#begin();
       // One that broke because its session's database could not be opened (the session's lines are read from it first) says so, not hidden; for a copy not made, a record behind or one pi durable would not move on, in its line.
@@ -645,8 +650,8 @@ export class Turn {
       const notices = unopened ? lines(await this.#guidance?.part("tool-notices").catch(() => undefined)) : undefined;
       outcome = cut ? this.#outcome({ status: "stopped" }) : this.#outcome({ status: "failed", error: { code: "failed", detail: seatFailureWords(error, (name, fields) => notices?.line(name, fields)) ?? errorWords(error) } });
     }
-    // Left by RPH's orderly stop, its reply not out: the run is parked as it stood, and the host is told the application stopped and the turn can be gone on with.
-    if (this.#leftOnly() && !this.#desk.released) outcome = this.#outcome({ status: "failed", error: { code: "closed", ...(this.#lastText !== undefined ? { text: this.#lastText } : {}) } });
+    // Left by RPH's orderly stop, its reply not out: the run is parked as it stood, and the host is told the application stopped and the turn can be gone on with. Stopped by the owner meanwhile, it ends stopped, its run kept to be ended at the next open (`#stopLeft`).
+    if (this.#left && !this.#desk.released) outcome = this.#stopped ? this.#outcome({ status: "stopped" }) : this.#outcome({ status: "failed", error: { code: "closed", ...(this.#lastText !== undefined ? { text: this.#lastText } : {}) } });
     this.#played = true;
     this.#keep?.stop();
     // A run with no reply whose session's lines could not be written says so to the chat: they are tried once more first.
@@ -659,7 +664,8 @@ export class Turn {
     await this.#team?.over();
     // The pieces of work its words woke are runs of their own and go on: the turn ends without them. The writer that stands, kept warm between its stretches, has its session ended with the turn, or with its piece still at work.
     this.#coldStanding();
-    signal.removeEventListener("abort", onAbort);
+    // Left by RPH's close, it still hears the owner's stop until the close is done: his stop of its parked run is kept for the next open.
+    if (!this.#leftOnly()) signal.removeEventListener("abort", onAbort);
     if (this.#timer !== undefined) env.clock.clearTimeout(this.#timer);
     // Its run is over for the pieces tagged with it: what they spent from here is their own alone; one of its own work that begins after is held to how it ended; and nothing they hold reaches the turn.
     this.#open = false;
@@ -707,6 +713,8 @@ export class Turn {
     this.#stopped = true;
     this.#halt.abort();
     for (const { work } of this.#working) work.stop();
+    // Stopped while RPH's close leaves it: his stop wins, kept for the next open.
+    if (this.#left) void this.#stopLeft();
   }
 
   /**
@@ -733,17 +741,17 @@ export class Turn {
     return this.#left && !this.#stopped;
   }
 
-  /** Stops in its database the run a close left parked: the session's database opened again for it, while the close waits. */
-  async #stopLeft(): Promise<void> {
-    const seats = this.#c.seats;
-    const owner = { user: this.scope.user, ...(this.scope.chat !== undefined ? { chat: this.scope.chat } : {}), session: this.scope.session };
-    const held = await seats.hold(owner, this.#settings.durable);
-    try {
-      const conversation = await held.seat.find(this.scope.session, held.seat.own);
-      if (conversation !== undefined) await held.seat.stop(conversation, held.seat.own);
-    } finally {
-      held.release();
-    }
+  /**
+   * The owner's stop of a run the close is leaving, or has left, parked: kept with the session's list
+   * of runs, so that its database's next open ends it before anything can take it up (the database is
+   * shut, or shutting, under the close). Begun at once, so the close waits for it to be kept; once.
+   */
+  #stopLeft(): Promise<unknown> {
+    const conversation = this.#conversation;
+    const records = this.#c.seats.records;
+    if (conversation === undefined || records === undefined) return Promise.resolve();
+    this.#stopKept ??= records.stopAtOpen({ user: this.scope.user, ...(this.scope.chat !== undefined ? { chat: this.scope.chat } : {}), session: this.scope.session }, conversation);
+    return this.#stopKept;
   }
 
   /** Whether the turn was stopped, or its own time ran out: nothing more of it starts. */
@@ -1433,6 +1441,7 @@ export class Turn {
     // On the session's seat the lead's work is the session's conversation's, from this run's start; a run that goes on with one that ended unfinished starts from that run's work, as the conversation, or else the session file, keeps it.
     const { seat } = this.#held();
     const conversation = await seat.conversation(scope.session, this.#waits(seat));
+    this.#conversation = conversation;
     let loop: LoopMaker;
     let first: AgentMessage[] = [];
     if (resuming === undefined || req.resume === undefined) {

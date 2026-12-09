@@ -1,19 +1,21 @@
 // RPH's orderly stop racing the owner's stop of a run (task 4.89): a turn's, a talk's or a piece's run
-// at work in a tool call, the owner's stop and the harness's close asked at the same moment, in either
-// order. His stop stands: started again, nothing waits to be taken up, and a turn is offered to go on
-// as one he stopped, its run not parked. Every text is invented.
+// at work in a tool call or a model call, the harness's close begun, and the owner's stop asked 0 to 50 ms into it.
+// From the close's first step to its last his stop wins: started again, nothing waits to be taken up,
+// a turn is not offered parked, and a stop that answers true leaves no run parked. One asked once the
+// close is done comes after it, and the run stays parked, as the close left it. Every text is invented.
 import { expect, test } from "bun:test";
-import type { RunScope } from "../../src/contract";
+import type { RunScope, TurnOutcome } from "../../src/contract";
 import { CHAT, type HostToolFixture, request, stage, USER, WatchedSink } from "../harness/support";
 
 const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [lamp_check]\n---\nFixture keeper: you look after the lamp.\n";
 const WARDEN = "---\nname: warden\ndescription: Fixture warden.\nmodel: default\nstanding: true\ntools: [lamp_check]\n---\nFixture warden: you keep the gate.\n";
 const FILES = { ".agents/keeper.md": KEEPER, ".agents/warden.md": WARDEN };
 const THREAD: RunScope = { user: USER, chat: CHAT, session: "talk-1" };
+const DELAYS = [0, 1, 2, 3, 5, 8, 12, 20, 35, 50];
 
-for (const what of ["turn", "talk", "piece"] as const) {
-  for (const first of ["stop", "close"] as const) {
-    test(`the owner's stop of a ${what}'s run and RPH's close, asked at the same moment (${first} first), leave it stopped: started again, nothing waits${what === "turn" ? ", and the turn is offered to go on as one he stopped" : ""}`, async () => {
+for (const [what, point] of [["turn", "tool"], ["turn", "model"], ["talk", "tool"], ["talk", "model"], ["piece", "tool"], ["piece", "model"]] as const) {
+  test(`the owner's stop of a ${what}'s run in its ${point} call, asked 0 to 50 ms into RPH's close, wins while the close goes on: started again, nothing waits${what === "turn" ? " and the turn is not offered parked" : ", and a stop that answered true left nothing parked"}`, async () => {
+    for (const delay of DELAYS) {
       const asked = Promise.withResolvers<void>();
       const hangs: HostToolFixture = {
         tier: "read",
@@ -23,27 +25,47 @@ for (const what of ["turn", "talk", "piece"] as const) {
           return new Promise(() => undefined);
         },
       };
-      const s = await stage({ durable: true, files: FILES, tools: { lamp_check: hangs }, answers: [{ pieces: [{ call: "lamp_check", args: {}, id: "l-1" }] }] });
-      const stop = new AbortController();
-      let going: Promise<unknown> = Promise.resolve();
-      if (what === "turn") going = s.harness.answer(request("t1", { lead: "keeper" }), new WatchedSink(), stop.signal);
-      else if (what === "talk") going = s.harness.talk!(THREAD, "keeper", "Fixture: is the lamp lit?", new WatchedSink());
-      else await s.harness.live.tell(USER, CHAT, "@warden", "Fixture words: is the gate shut?");
-      await asked.promise;
-      const stopping = (): Promise<unknown> => {
-        if (what === "turn") {
-          stop.abort();
-          return Promise.resolve();
-        }
-        return what === "talk" ? s.harness.talks!.stop(THREAD) : s.harness.live.stopSession(USER, CHAT, "warden");
+      const silent = (): Promise<never> => {
+        asked.resolve();
+        return new Promise<never>(() => undefined);
       };
-      const both = first === "stop" ? [stopping(), s.harness.close()] : [s.harness.close(), stopping()];
-      expect((await Promise.allSettled(both)).map((one) => one.status)).toEqual(["fulfilled", "fulfilled"]);
-      await going;
-      await s.restart(true);
-      expect(await s.harness.live.waiting(USER, CHAT)).toEqual([]);
-      if (what === "turn") expect(await s.harness.resumable(request("t1").scope)).toMatchObject({ cause: "stopped", parked: false });
-      expect(await s.harness.live.waiting(USER, CHAT)).toEqual([]);
-    });
-  }
+      const s = await stage({ durable: true, files: FILES, tools: { lamp_check: hangs }, answers: [point === "tool" ? { pieces: [{ call: "lamp_check", args: {}, id: "l-1" }] } : silent] });
+      try {
+        const stop = new AbortController();
+        let going: Promise<TurnOutcome> | undefined;
+        if (what === "turn") going = s.harness.answer(request("t1", { lead: "keeper" }), new WatchedSink(), stop.signal);
+        else if (what === "talk") void s.harness.talk!(THREAD, "keeper", "Fixture: is the lamp lit?", new WatchedSink());
+        else await s.harness.live.tell(USER, CHAT, "@warden", "Fixture words: is the gate shut?");
+        await asked.promise;
+        let closed = false;
+        const closing = s.harness.close().then(() => {
+          closed = true;
+        });
+        if (delay > 0) await Bun.sleep(delay);
+        const during = !closed;
+        let answered: boolean | undefined;
+        if (what === "turn") stop.abort();
+        else answered = what === "talk" ? await s.harness.talks!.stop(THREAD) : await s.harness.live.stopSession(USER, CHAT, "warden");
+        await closing;
+        const outcome = await going;
+        await s.restart(true);
+        const waiting = await s.harness.live.waiting(USER, CHAT);
+        const where = `${what} in its ${point} call, ${delay} ms, ${during ? "during" : "after"} the close`;
+        if (what === "turn") {
+          const resumable = await s.harness.resumable(request("t1").scope);
+          // What waits and what is offered agree, whenever the stop came.
+          expect({ where, parked: resumable?.parked === true }).toEqual({ where, parked: waiting.length > 0 });
+          if (during) expect({ where, waiting, parked: resumable?.parked === true }).toEqual({ where, waiting: [], parked: false });
+          // It ends stopped, or, where its answer had already said the application stopped, as that said: never failed for the closing.
+          expect({ where, ended: outcome?.status === "stopped" ? "stopped" : outcome?.error?.code }).toEqual({ where, ended: outcome?.status === "stopped" ? "stopped" : "closed" });
+          if (outcome?.status === "stopped") expect({ where, cause: resumable?.cause }).toEqual({ where, cause: "stopped" });
+        } else {
+          if (during) expect({ where, answered }).toEqual({ where, answered: true });
+          if (answered === true) expect({ where, waiting }).toEqual({ where, waiting: [] });
+        }
+      } finally {
+        await s.close();
+      }
+    }
+  }, 120_000);
 }

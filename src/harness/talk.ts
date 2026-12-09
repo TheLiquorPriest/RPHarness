@@ -67,6 +67,8 @@ interface Thread {
   leave?(): Promise<void>;
   /** It was left so: nothing more of it runs here. */
   left?: boolean;
+  /** Its agent's conversation on the thread's seat, once known: what a stop of a run a close left keeps to be ended. */
+  conversation?: number;
 }
 
 /** What the store keeps of a thread. */
@@ -130,6 +132,8 @@ function firstLine(message: string): string {
 export class Talks {
   readonly #d: TalksDeps;
   readonly #threads = new Map<string, Thread>();
+  /** The threads RPH's close left, by their keys: a stop of one during the close is kept for the next open. */
+  readonly #leftThreads = new Map<string, Thread>();
   readonly #running = new Set<Promise<void>>();
 
   constructor(deps: TalksDeps) {
@@ -249,6 +253,7 @@ export class Talks {
     }
     thread.leave = async () => {
       thread.left = true;
+      this.#leftThreads.set(threadKey(scope), thread);
       await held.close();
     };
     try {
@@ -257,6 +262,7 @@ export class Talks {
       const context = seat.own;
       // Its agent's one conversation in the thread, its work as the conversation keeps it.
       const conversation = await seat.conversation(talkKey(agent), context);
+      thread.conversation = conversation;
       thread.stored = () => seat.queued(conversation, context);
       // The message is the thread's before anything runs: a stop, a failure or a crash before a run takes it leaves it there, read as unanswered, and the thread's next run takes it first.
       await seat.give(conversation, userMessage(message, env.clock.now()), context);
@@ -423,17 +429,21 @@ export class Talks {
     },
 
     stop: async (scope) => {
-      const thread = this.#threads.get(threadKey(scope));
-      if (thread !== undefined) {
+      const owner = { user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session };
+      const thread = this.#threads.get(threadKey(scope)) ?? this.#leftThreads.get(threadKey(scope));
+      // One RPH's close is leaving, or left, parked: the stop is kept for the next open, which ends the run before anything can take it up. One whose agent never got to its conversation had no run to keep; one the close is done with is stopped in its database, below.
+      const kept = thread?.left === true && thread.conversation !== undefined && (await this.#d.seats.records?.stopAtOpen(owner, thread.conversation)) === true;
+      if (thread !== undefined && (thread.left !== true || kept)) {
         thread.stop.abort(new Error("Stopped."));
         await thread.done;
         return true;
       }
+      if (thread?.left === true && thread.conversation === undefined) return false;
       // No run of it in this process: one a restart left parked is stopped where its database keeps it, and so is one going on there.
       const record = await this.#record(scope);
       if (record === undefined) return false;
       const settings = await this.#settings(scope);
-      const held = await this.#d.seats.hold({ user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session }, settings.durable);
+      const held = await this.#d.seats.hold(owner, settings.durable);
       try {
         let stopped = false;
         for (const agent of record.agents) {

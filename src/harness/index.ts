@@ -120,7 +120,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   // Each database is opened with its owner's settings, read at the open, whoever holds it first.
   const seats = new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable, undefined, {
     models: (user) => (options.models ?? layer).models?.(user) ?? layer.models(user),
-    ...(env.durable !== undefined ? { records: new RunRecords(env.store, env.log) } : {}),
+    ...(env.durable !== undefined ? { records: new RunRecords(env.store, env.log, env.durable) } : {}),
     settings: async (owner) => {
       const scope: Scope | UserScope = owner.chat !== undefined ? { user: owner.user, chat: owner.chat, session: owner.session } : { user: owner.user };
       return (await readSettings(loadGuidance(env.files, scope), env, scope)).durable;
@@ -231,9 +231,16 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   const talks = env.durable !== undefined ? new Talks({ core: { env, ids, models: options.models ?? layer, pictures, connections: layer.api, hub, usage, book, jobs, external, fields, seats, standing, sharedWindows: windowsAt, ratios }, seats, starting: (user) => layer.turnStarting(user) }) : undefined;
   const turns = new Map<string, Turn>();
   // The owner's hand on the chat's standing sessions and its shared windows: those of its turn at work, else those at its head.
+  // The lists of what waits name the owner's holds as the hub holds them: his pause of a run, or of its session.
+  seats.records?.holds(async (user, entry) => {
+    await hub.holds.ready(user);
+    if (entry.what === "stretch") return entry.scope.chat !== undefined && entry.agent.key !== undefined && hub.holds.sessionHeld(user, entry.scope.chat, entry.agent.key);
+    return hub.holds.reasonOf(entry.run) === "paused";
+  });
   hub.connect({
     standing,
     waiting: async (user, chat) => (await seats.records?.waiting(user, chat, (owner) => seats.live(owner))) ?? [],
+    holdsChanged: async (user) => seats.records?.holdsChanged(user),
     windows: async (user, chat, at = {}) => {
       for (const turn of turns.values()) if (turn.scope.user === user && turn.scope.chat === chat && (at.session === undefined || turn.scope.session === at.session) && turn.windows !== undefined) return turn.windows;
       const scope = await ownerAt(user, chat, at);
@@ -268,7 +275,12 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   const endParkedTurn = async (scope: Scope): Promise<void> => {
     const turn = scope.turn;
     if (turn === undefined || env.durable === undefined || !seats.kept) return;
-    if (!existsSync(await env.durable.file({ user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session }))) return;
+    const owner = { user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session };
+    // A database the host has removed holds nothing: the list that names its runs is let go.
+    if (!existsSync(await env.durable.file(owner))) {
+      await seats.records?.forget(owner);
+      return;
+    }
     await onSessionSeat(scope, async (seat) => {
       const conversation = await seat.find(scope.session, seat.own);
       if (conversation === undefined) return;
@@ -625,6 +637,8 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       await listing.settled();
       await env.trace.flush();
       await layer.close();
+      // An owner's stop that landed while the close went on is kept before it is done; one after it keeps nothing.
+      await seats.records?.close();
     },
   };
 }

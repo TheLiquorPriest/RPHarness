@@ -3,13 +3,17 @@
 // submitted, and let go only once the database holds the run no more, so a kill leaves a list that
 // says more than the database, which its next open sets right, never one that says less; and a turn
 // that leaves the path ends its lead's parked run by what the database holds, whatever the list says.
+// A list the store refuses is written again at each round of the run until one is kept; and a list
+// whose database the host has removed is let go by a read of what waits, and by the turn's leaving.
 // The process killed is this file run again (`RECORDS_CHILD`). Every text is invented.
 import { expect, test } from "bun:test";
-import { mkdtemp } from "node:fs/promises";
+import { appendFileSync, readFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RunRecords } from "../../src/durable/runs";
 import { forgetRunRecords, runsUnderWay } from "./earlier";
+import type { Environment } from "../../src/contract";
 import { CHAT, type HostToolFixture, request, type Stage, stageAt, USER } from "../harness/support";
 
 const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [lamp_check]\n---\nFixture keeper: you look after the lamp.\n";
@@ -25,25 +29,54 @@ const HANGS: HostToolFixture = {
   },
 };
 
-type Shape = "tool" | "ahead";
+type Shape = "tool" | "ahead" | "refused";
 
 if (process.env.RECORDS_CHILD !== undefined) {
   // The process that is killed: its turn's lead calls the tool that never finishes (`tool`), or it kills itself as soon as the list of what is at work first names a run (`ahead`), before that run is submitted.
   if ((process.env.RECORDS_SHAPE as Shape) === "ahead") {
     const keep = RunRecords.prototype.keep;
     RunRecords.prototype.keep = async function (owner, entries) {
-      await keep.call(this, owner, entries);
+      const kept = await keep.call(this, owner, entries);
       if (entries.length > 0) process.kill(process.pid, "SIGKILL");
+      return kept;
     };
   }
-  const s = await stageAt(process.env.RECORDS_CHILD, { durable: true, files: { ".agents/keeper.md": KEEPER }, tools: { lamp_check: HANGS }, answers: [{ pieces: [{ call: "lamp_check", args: {}, id: "l-1" }] }] });
-  void s.turn(request("t1", { lead: "keeper" }));
+  const dir = process.env.RECORDS_CHILD;
+  if ((process.env.RECORDS_SHAPE as Shape) === "refused") {
+    // The store refuses the list's first two writes, then keeps; the lead's tool answers, and its second request never does.
+    let refusals = 2;
+    const store = (env: Environment): Environment => ({
+      ...env,
+      store: new Proxy(env.store, {
+        get(target, prop, receiver) {
+          const inner = Reflect.get(target, prop, receiver);
+          if (prop !== "set" || typeof inner !== "function") return typeof inner === "function" ? inner.bind(target) : inner;
+          return async (...args: unknown[]) => {
+            if (String(args[1]).startsWith("durable/runs/")) {
+              appendFileSync(join(dir, "writes.txt"), refusals > 0 ? "refused\n" : "kept\n");
+              if (refusals > 0) {
+                refusals -= 1;
+                throw new Error("Fixture: the store is down.");
+              }
+            }
+            return (inner as (...a: unknown[]) => Promise<unknown>).apply(target, args);
+          };
+        },
+      }),
+    });
+    const answers = [{ pieces: [{ call: "lamp_check", args: {}, id: "l-1" }] }, () => (process.stdout.write("asked\n"), new Promise<never>(() => undefined))];
+    const s = await stageAt(dir, { durable: true, files: { ".agents/keeper.md": KEEPER }, tools: { lamp_check: { tier: "read", description: "Fixture: checks the lamp.", run: async () => ({ content: [{ type: "text", text: "Fixture: lit." }] }) } }, answers, around: store });
+    void s.turn(request("t1", { lead: "keeper" }));
+  } else {
+    const s = await stageAt(dir, { durable: true, files: { ".agents/keeper.md": KEEPER }, tools: { lamp_check: HANGS }, answers: [{ pieces: [{ call: "lamp_check", args: {}, id: "l-1" }] }] });
+    void s.turn(request("t1", { lead: "keeper" }));
+  }
 } else {
   /** Runs the shape in a process of its own until it is killed, and gives the folder it left. */
   async function killed(shape: Shape): Promise<string> {
     const dir = await mkdtemp(join(tmpdir(), "rph-records-"));
     const child = Bun.spawn([process.execPath, import.meta.path], { env: { ...process.env, RECORDS_CHILD: dir, RECORDS_SHAPE: shape }, stdout: "pipe", stderr: "inherit" });
-    if (shape === "tool") {
+    if (shape !== "ahead") {
       const reader = child.stdout.getReader();
       let heard = "";
       while (!heard.includes("asked")) {
@@ -95,6 +128,46 @@ if (process.env.RECORDS_CHILD !== undefined) {
       expect(await s.harness.live.waiting(USER, CHAT)).toEqual([]);
       const { outcome } = await s.turn(request("t1", { lead: "keeper", resume: {} }));
       expect(outcome).toMatchObject({ status: "released", resumed: { after: "restart" } });
+      expect(await s.harness.live.waiting(USER, CHAT)).toEqual([]);
+    } finally {
+      await s.close();
+    }
+  });
+
+  test("a list the store refuses is written again at each round of the run until it is kept: the run goes out meanwhile, and once kept, a kill leaves the turn listed as waiting", async () => {
+    const dir = await killed("refused");
+    expect(readFileSync(join(dir, "writes.txt"), "utf8").trim().split("\n").slice(0, 3)).toEqual(["refused", "refused", "kept"]);
+    const s = await after(dir);
+    try {
+      expect(await s.harness.live.waiting(USER, CHAT)).toEqual([expect.objectContaining({ what: "turn", wait: { on: "taken-up" } })]);
+    } finally {
+      await s.close();
+    }
+  });
+
+  for (const how of ["a read of what waits", "the turn's leaving"] as const) {
+    test(`a list whose database the host removed is let go by ${how}: nothing of it waits, and the store keeps no list of it`, async () => {
+      const dir = await killed("tool");
+      await rm(join(databaseOf(dir), ".."), { recursive: true, force: true });
+      const s = await after(dir);
+      try {
+        if (how === "the turn's leaving") {
+          await s.harness.turnLeft(request("t1").scope);
+          expect(await s.env.store.list({ user: USER }, "durable/runs/")).toEqual([]);
+        }
+        expect(await s.harness.live.waiting(USER, CHAT)).toEqual([]);
+        expect(await s.env.store.list({ user: USER }, "durable/runs/")).toEqual([]);
+      } finally {
+        await s.close();
+      }
+    });
+  }
+
+  test("two leavings of one turn at once end its parked run once, and say so once", async () => {
+    const s = await after(await killed("tool"));
+    try {
+      await Promise.all([s.harness.turnLeft(request("t1").scope), s.harness.turnLeft(request("t1").scope)]);
+      expect(s.logged.filter((line) => line.message === LEFT)).toHaveLength(1);
       expect(await s.harness.live.waiting(USER, CHAT)).toEqual([]);
     } finally {
       await s.close();

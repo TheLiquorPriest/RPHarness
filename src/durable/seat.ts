@@ -68,11 +68,17 @@ interface SeatRunOptions {
   cutOff?(conversation: ConversationId, about: RunAbout, times: number): void;
   /**
    * Told the runs of the seat at work or waiting, each time that list changes, for the record a host's
-   * read of what waits finds after the seat has closed (`RunEntry`); settles once that list is kept. A
-   * run is listed, and its list kept, before it is submitted, and let go once the database holds it
-   * no more: a kill leaves a record that says more than the database, never less.
+   * read of what waits finds after the seat has closed (`RunEntry`); answers, once the store has
+   * answered, whether it kept the list. A run is listed, and its list written, before it is submitted,
+   * and let go once the database holds it no more: a kill leaves a record that says more than the
+   * database, never less. A list the store refused is written again at each round of a run, until
+   * one is kept: the run still goes out, since a store that fails does not stop play.
    */
-  runs?(entries: RunEntry[]): Promise<void>;
+  runs?(entries: RunEntry[]): Promise<boolean>;
+  /** The runs the owner stopped while RPH's close left them, by their conversations (`RunRecords.stopAtOpen`): the open ends each first, before anything can take it up. */
+  stopsAtOpen?: ReadonlySet<number>;
+  /** Told of each run the open ended because the owner stopped it while RPH's close left it. */
+  stopped?(conversation: ConversationId, owner: string | undefined): void;
   /** Failures pi durable reports that fail no call of RPH's: a hook that threw, a task that faulted, the storage failing. */
   report(report: Report): void;
   /** The pi-ai models of the user whose root session it is (the model layer's `models`), which its conversations' models are found in. None: only as each agent's own loop holds its model. */
@@ -262,13 +268,19 @@ export class Seat {
   readonly #abouts = new WeakMap<DurableLoop, () => RunAbout | undefined>();
   /** Settles once the open has ended what nothing can take up. */
   #recovered: Promise<void> = Promise.resolve();
-  readonly #runs: ((entries: RunEntry[]) => Promise<void>) | undefined;
+  readonly #runs: ((entries: RunEntry[]) => Promise<boolean>) | undefined;
+  /** The store refused the list's last write: it is written again at the next round of any run. */
+  #listUnkept = false;
+  /** How many lists were told: only the latest one's answer says whether the list is kept. */
+  #listed = 0;
   /** How many times in a row RPH stopping may cut a run off before the open ends it (`durable.restartLimit`). */
   #restartLimit = Number.POSITIVE_INFINITY;
+  /** The stops under way, by their conversations: a second stop of one waits for the first. */
+  readonly #stopping = new Map<ConversationId, Promise<void>>();
   /** The conversations whose run an open found cut off and counted, until it takes an answer. */
   readonly #cut = new Set<ConversationId>();
 
-  private constructor(harness: Harness, registry: Registry, report: (report: Report) => void, db: BunSqliteDatabase | undefined, own: { context: Context; cancel: () => void }, runs: ((entries: RunEntry[]) => Promise<void>) | undefined) {
+  private constructor(harness: Harness, registry: Registry, report: (report: Report) => void, db: BunSqliteDatabase | undefined, own: { context: Context; cancel: () => void }, runs: ((entries: RunEntry[]) => Promise<boolean>) | undefined) {
     this.harness = harness;
     this.#registry = registry;
     this.#report = report;
@@ -344,7 +356,7 @@ export class Seat {
     holder.stream = (model, streamOptions) => seat.#stream(model, streamOptions);
     seat.#install();
     if (!readOnly) {
-      seat.#recovered = seat.#recover(storage, options.ended, options.cutOff);
+      seat.#recovered = seat.#recover(storage, options);
       await seat.#recovered;
     }
     return seat;
@@ -356,7 +368,8 @@ export class Seat {
    * each other is left as pi durable keeps it, and listed as waiting to be taken up. The scheduler is
    * then started, so each cut call is answered, and each run left reaches its gate and parks there.
    */
-  async #recover(storage: Storage, ended: SeatOptions["ended"], cutOff: SeatOptions["cutOff"]): Promise<void> {
+  async #recover(storage: Storage, options: Pick<SeatOptions, "ended" | "cutOff" | "stopsAtOpen" | "stopped">): Promise<void> {
+    const { ended, cutOff, stopsAtOpen, stopped } = options;
     const context = this.own;
     const tasks = (await this.harness.inspect(context)).tasks;
     const generations = tasks.filter((task) => task.record.kind === "pi.generation");
@@ -379,6 +392,13 @@ export class Seat {
       const conversation = generation.record.conversationId;
       const owner = owners.get(conversation);
       const kind = owner !== undefined ? (await this.harness.getTask(owner, context))?.kind : undefined;
+      // One the owner stopped while RPH's close left it is ended first: his stop stands.
+      if (stopsAtOpen?.has(conversation) === true) {
+        await this.harness.abortTask(generation.record.id, context);
+        aborted.push(generation.record.id);
+        stopped?.(conversation, kind);
+        continue;
+      }
       // A run an earlier build left, on its own model, is ended whoever would take it up: its work goes on from its record, its conversation configured to its real model when its loop is next made.
       const earlier = await this.#earlier(conversation, context);
       // A job's first agent, and a conversation nobody owns that a key of a session, a standing session or a thread names (not a side's): taken up by the next run of its own, where the work that began it said what it is.
@@ -704,15 +724,30 @@ export class Seat {
   /**
    * Stops the run of a conversation where one is under way, and waits for it to end: whether there
    * was one. A run a restart left parked is found in the database and stopped as one at work is. The
-   * stop is made under the seat's own context; `context` bounds the wait for its end.
+   * stop is made under the seat's own context; `context` bounds the wait for its end. Two stops of
+   * one run at once stop it once: the later waits for the earlier's end and answers that it found none.
    */
   async stop(conversation: ConversationId, context: Context): Promise<boolean> {
-    await this.#recovered;
-    const runs = (await this.harness.inspect(this.own)).tasks.filter((task) => task.record.kind === "pi.generation" && task.record.conversationId === conversation);
-    for (const run of runs) await this.harness.abortTask(run.record.id, this.own);
-    await Promise.all(runs.map((run) => this.harness.waitForTask(run.record.id, context)));
-    if (!this.#taken.has(conversation)) this.#ended(conversation);
-    return runs.length > 0;
+    const under = this.#stopping.get(conversation);
+    if (under !== undefined) {
+      await awaitWithContext(under, context);
+      return false;
+    }
+    const stopping = (async (): Promise<TaskId[]> => {
+      await this.#recovered;
+      const runs = (await this.harness.inspect(this.own)).tasks.filter((task) => task.record.kind === "pi.generation" && task.record.conversationId === conversation);
+      for (const run of runs) await this.harness.abortTask(run.record.id, this.own);
+      return runs.map((run) => run.record.id);
+    })();
+    this.#stopping.set(conversation, stopping.then(() => undefined, () => undefined));
+    try {
+      const runs = await stopping;
+      await Promise.all(runs.map((run) => this.harness.waitForTask(run, context)));
+      if (!this.#taken.has(conversation)) this.#ended(conversation);
+      return runs.length > 0;
+    } finally {
+      this.#stopping.delete(conversation);
+    }
   }
 
   /** What the conversation's run is, as the work that ran it last said (`loop`'s `about`), kept in the database: none where no work of this build ran it. */
@@ -900,7 +935,10 @@ export class Seat {
   /** The runs at work or waiting changed: their record is told, and settles once it is kept. */
   #changed(): Promise<void> {
     if (!this.kept || this.#runs === undefined) return Promise.resolve();
-    return this.#runs([...this.#entries.values()].map((entry) => ({ ...entry })));
+    const told = (this.#listed += 1);
+    return this.#runs([...this.#entries.values()].map((entry) => ({ ...entry }))).then((kept) => {
+      if (told === this.#listed) this.#listUnkept = !kept;
+    });
   }
 
   /**
@@ -1027,6 +1065,8 @@ export class Seat {
             beforeRequest: async (_request, api, hookContext) => {
               const loop = this.#loops.get(api.conversationId);
               if (loop === undefined) return undefined;
+              // A list of what is at work that the store refused is written again, round after round, until one is kept.
+              if (this.#listUnkept) await this.#changed();
               try {
                 // What waits before a request (an agent held while its job asks the owner) ends with its invocation, so a close of the seat is not held up by it: the run is left as the close leaves it.
                 const messages = await awaitWithContext(loop.beforeRequest(), hookContext);

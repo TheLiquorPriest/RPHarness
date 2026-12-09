@@ -242,10 +242,16 @@ export class Seats {
       this.latest = settings;
       while (OPEN.get(file) === undefined && CLOSING.has(file)) await CLOSING.get(file);
     }
+    // The runs the owner stopped while a close left them, which the open ends first.
+    let stops: ReadonlySet<number> = new Set();
+    if (OPEN.get(file) === undefined && !readOnly && this.records !== undefined) {
+      stops = await this.records.stopsOf(owner);
+      while (OPEN.get(file) === undefined && CLOSING.has(file)) await CLOSING.get(file);
+    }
     let open = OPEN.get(file);
     if (open === undefined) {
       const opening: Open = { seat: Promise.resolve(undefined as never), holds: 0, timer: undefined };
-      opening.seat = this.#open({
+      const opened = this.#open({
         file,
         restartLimit: settings.restartLimit ?? Number.POSITIVE_INFINITY,
         progressMs: settings.progressMs,
@@ -261,8 +267,10 @@ export class Seats {
           if (earlier) this.#log.warn("A run an earlier build left at work was ended as its database was opened; the turn, job, talk or standing session it was part of goes on from its record, where it can still be gone on with.", fields);
           else this.#log.info("A run a restart cut off was ended as its database was opened: it ran beneath a call, or apart from any call, and no such run is taken up again.", fields);
         },
+        ...(stops.size > 0 ? { stopsAtOpen: stops } : {}),
+        stopped: (conversation, kind) => this.#log.info("A run the owner stopped while RPH was closing was ended as its database was opened.", { file, conversation, ...(kind !== undefined ? { owner: kind } : {}) }),
         cutOff: (conversation, about, times) => this.#log.warn("A run was cut off by a restart as many times in a row as durable.restartLimit allows and was ended as its database was opened; the turn, talk or standing session it was part of goes on from its record.", { file, conversation, what: about.what, run: about.run, times }),
-        ...(this.records !== undefined ? { runs: (entries: RunEntry[]) => this.records?.keep(owner, entries) ?? Promise.resolve() } : {}),
+        ...(this.records !== undefined ? { runs: (entries: RunEntry[]) => this.records?.keep(owner, entries) ?? Promise.resolve(true) } : {}),
         report: (report) => {
           const error = report.error instanceof Error ? report.error.message : String(report.error);
           // A model call RPH's stop cut off while the model answered is no failure of the database: the call is ended there, and the work goes on from what it holds.
@@ -272,6 +280,8 @@ export class Seats {
           if (report.kind === "storage_failed") this.#drop(file, opening);
         },
       });
+      // Its stops ended, they are let go.
+      opening.seat = stops.size > 0 ? opened.then(async (seat) => (await this.records?.clearStops(owner), seat)) : opened;
       open = opening;
       OPEN.set(file, open);
       open.seat.catch(() => {

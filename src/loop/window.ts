@@ -46,7 +46,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ImageContent, Message, TextContent, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { AgentRef, JsonObject, JsonValue, RequestPartKind, SharedWindowView, TraceEvent, WindowItem } from "../contract";
 import { refusedTokens } from "../model/failure";
-import { messageText, promptTokens, scaledTokens, tokensOf } from "../model/tokens";
+import { messageText, promptTokens, refusedScale, scaledTokens, tokensOf } from "../model/tokens";
 import type { MemberRole, SharedWindows, WindowAnswer, WindowChange, WindowLife } from "../windows/api";
 import { laidOut, whoOf } from "../windows/kept";
 import { madeAs, madeOf } from "./runner";
@@ -816,7 +816,7 @@ export class Window {
     if (!refused && (room === undefined || request.tokens <= room)) return undefined;
     // The provider's count of what it refused, where it said: what this count falls short of it by holds for what is left.
     const counted = named.count;
-    const scale = counted !== undefined && request.tokens > 0 && counted > request.tokens ? counted / request.tokens : 1;
+    const scale = refusedScale(counted, request.tokens);
     const ratio = this.#d.ratio();
     let tokens = request.tokens;
     const within = this.#within();

@@ -44,6 +44,11 @@ export function contentTokens(content: readonly (TextContent | ImageContent)[], 
   return estimateTextAndImageContentTokens([...content], estimateAt(charsPerToken, pictureTokens));
 }
 
+/** How far a provider's own count of a request it refused (`counted`, where it said one) stands past this count of it (`tokens`): what `scaledTokens` corrects a count by. 1 where it said none, or no more than this count. */
+export function refusedScale(counted: number | undefined, tokens: number): number {
+  return counted !== undefined && tokens > 0 && counted > tokens ? counted / tokens : 1;
+}
+
 /** A count corrected by what a provider said of a request it refused as too long: it counted the request at `scale` times this count (a scale of 1 or less: no more than this count), so `tokens` of this count come to this many by its. */
 export function scaledTokens(tokens: number, scale: number): number {
   return Math.ceil(tokens * Math.max(1, scale));

@@ -203,12 +203,151 @@ export function olderWork(messages: readonly AgentMessage[], start: number, keep
   return { from, to, ...(prior !== undefined ? { prior } : {}) };
 }
 
+/** What a summarizer makes its calls with: the agent's own model, connection and terms, each call in a session of its own; and his hooks, asked before each summary. */
+export type SummarizerDeps = Pick<CompactorDeps, "agent" | "trace" | "model" | "connection" | "terms" | "texts" | "budget" | "ids" | "log" | "ended" | "keep" | "loop" | "track" | "stopped" | "hooks">;
+
+/** Where a summary made in pieces has got to: the summary written so far, and how many of its turns are still to be summarized. A summarizer given one goes on from it. */
+export interface SummaryMemo {
+  written: string | undefined;
+  left: number;
+}
+
+/** One summary to make: why, the parts as they stand, its material laid out by `layout` (`summary` the one it follows, `turns` what it stands for), and the room a call of it has. */
+export interface SummaryAsk {
+  reason: CompactReason;
+  parts: { compaction: TemplatePart | undefined; carried: TemplatePart | undefined };
+  layout: MaterialFields;
+  summary: string | undefined;
+  turns: readonly JsonObject[];
+  /** The model's window less the reserve: what one call of it may be sent. */
+  fits: number;
+  /** The request the summary is made for: its stop ends the summary's calls. */
+  signal?: AbortSignal;
+  /** Where a summary begun before has got to: its pieces done are not summarized again. */
+  memo?: SummaryMemo;
+  /** Told after each piece is written, where the summary has got to. */
+  kept?(memo: SummaryMemo): void;
+}
+
+/** The run's own work as a summary's material, laid out by the carried part's `run`: its calls and results as `workItems` lays them, after `prior`, a summary of its own written before, which it follows. What the run was started with is not in `work`: it is laid again as it is. */
+export function runMaterial(work: readonly AgentMessage[], prior: string | undefined): Pick<SummaryAsk, "layout" | "summary" | "turns"> {
+  return { layout: (before, turns) => ({ run: true, compacting: true, ...(before !== undefined ? { summary: before } : {}), turns: [...turns] }), summary: prior, turns: [{ items: workItems(work) }] };
+}
+
 /**
- * Compaction for one agent's run: its point before each request (`point`), and the summary calls,
- * which the lead's compaction of its session's earlier turns makes through it too.
+ * The summaries of an agent's compactions (§11): his hooks asked first, then the compaction part's
+ * instructions with the material the carried part lays out, on the agent's own model and connection,
+ * one call, or one a piece, oldest first, where the material is more than one call takes.
+ */
+export class Summarizer {
+  readonly #d: SummarizerDeps;
+
+  constructor(deps: SummarizerDeps) {
+    this.#d = deps;
+  }
+
+  #stopped(signal: AbortSignal | undefined): boolean {
+    return this.#d.stopped?.() === true || signal?.aborted === true;
+  }
+
+  /** The characters to a token its agent is counted at: as its runner counts it now (`RunTrace.ratioOf`), after a fallback or under a stand-in too; before its first call, its connection's. */
+  ratio(): number {
+    return this.#d.trace.ratioOf(this.#d.agent.id) ?? ratioOn(this.#d.terms, this.#d.connection);
+  }
+
+  /** A summary of `ask`'s material, or undefined when none was written: a hook blocked it, the run stopped, or a call gave none. */
+  async summarize(ask: SummaryAsk): Promise<string | undefined> {
+    const d = this.#d;
+    // His before-compaction hooks, with what is about to be summarized: a block keeps the carried block as it is; `summary` replaces the one written; what they add goes after it.
+    const hooked = await d.hooks?.run("before-compaction", { scope: scopeJson(d.trace.scope), agent: agentJson(d.agent), reason: ask.reason, ...(ask.summary !== undefined ? { summary: ask.summary } : {}), turns: [...ask.turns] }, { agent: d.agent }, ask.signal);
+    if (hooked?.blocked !== undefined) return undefined;
+    const made = hooked?.summary ?? (await this.#pieces(ask));
+    return made === undefined || hooked === undefined || hooked.added.length === 0 ? made : joined([made, ...hooked.added]);
+  }
+
+  /**
+   * Summarizes material from the compaction part: one call, or, where the material is more than the
+   * model's window less the reserve takes, one a piece, oldest first, each piece's summary handed to
+   * the next as the summary its material follows.
+   */
+  async #pieces(ask: SummaryAsk): Promise<string | undefined> {
+    const d = this.#d;
+    const ratio = this.ratio();
+    const instructions = ask.parts.compaction?.render().text.trim() ?? "";
+    if (instructions === "" || ask.turns.length === 0) {
+      d.log.warn("Nothing can be summarized: the compaction part, or what it would summarize, is empty. The run goes on as it is.", { agent: d.agent.id });
+      return undefined;
+    }
+    const laid = (before: string | undefined, piece: readonly JsonObject[]): string => {
+      const fields = ask.layout(before, piece);
+      return fields === undefined ? "" : (ask.parts.carried?.render(fields).text.trim() ?? "");
+    };
+    let written = ask.memo !== undefined ? ask.memo.written : ask.summary;
+    let left: readonly JsonObject[] = ask.memo !== undefined ? ask.turns.slice(ask.turns.length - ask.memo.left) : ask.turns;
+    while (left.length > 0) {
+      const { piece, rest } = nextPiece(left, ask.fits, (some) => tokensOf(instructions, ratio) + tokensOf(laid(written, some), ratio));
+      const next = await this.#call(instructions, laid(written, piece), ask.signal);
+      if (next === undefined) return undefined;
+      written = next;
+      left = rest;
+      ask.kept?.({ written, left: left.length });
+    }
+    return written;
+  }
+
+  /**
+   * One summary call: the compaction part's instructions, and one piece of what is summarized, in a
+   * session of its own for the call, let go when it ends, so it never takes the agent's cached front
+   * or thread (§10.2). Its summary, or undefined when the run stopped or the call gave none, which the
+   * log is told.
+   */
+  async #call(instructions: string, material: string, signal: AbortSignal | undefined): Promise<string | undefined> {
+    const d = this.#d;
+    if (this.#stopped(signal)) return undefined;
+    const session = d.ids();
+    const summarizing: AgentRef = { id: d.ids(), definition: d.agent.definition, ...(d.agent.job !== undefined ? { job: d.agent.job } : {}) };
+    const keep = d.keep?.(summarizing);
+    const loop = await d.loop(summarizing);
+    const runner = new AgentRunner({
+      agent: summarizing,
+      trace: d.trace,
+      model: d.model.model,
+      streamFn: d.model.streamFn,
+      connection: d.connection,
+      session,
+      thinkingLevel: d.model.thinkingLevel,
+      terms: d.terms,
+      instructions,
+      texts: d.texts,
+      ...(d.budget !== undefined ? { turn: d.budget } : {}),
+      ...(keep !== undefined ? { keep } : {}),
+      loop,
+      operation: "compaction",
+    });
+    const work = runner.start({ messages: [{ role: "user", content: material, timestamp: d.trace.clock.now() }] });
+    const untrack = d.track({ runner, work });
+    let outcome: AgentOutcome;
+    try {
+      outcome = await work.done;
+    } finally {
+      untrack();
+      d.ended(session);
+    }
+    if (this.#stopped(signal)) return undefined;
+    const summary = outcome.status === "done" ? outcome.text.trim() : "";
+    if (summary !== "") return summary;
+    d.log.warn("A compaction's summary could not be written; the run goes on as it is.", { agent: d.agent.id, status: outcome.status, ...(outcome.error !== undefined ? { error: outcome.error } : {}) });
+    return undefined;
+  }
+}
+
+/**
+ * Compaction for one agent's run: its point before each request (`point`), which has its summaries
+ * made by the agent's `Summarizer`, the lead's compaction of its session's earlier turns too.
  */
 export class Compactor {
   readonly #d: CompactorDeps;
+  readonly #summarizer: Summarizer;
   /** The summaries of the run's own work put in place, by the message that holds each. */
   readonly #summaries = new Map<AgentMessage, string>();
   /** Whether the run's first call is still to be checked for the reasons only it has. */
@@ -218,6 +357,7 @@ export class Compactor {
 
   constructor(deps: CompactorDeps) {
     this.#d = deps;
+    this.#summarizer = new Summarizer(deps);
   }
 
   #stopped(): boolean {
@@ -229,15 +369,10 @@ export class Compactor {
     return { ...(window !== undefined && window > 0 ? { window } : {}), reserve: this.#d.settings.reserveTokens, resend: this.#d.settings.overflowTries, check: (request) => this.check(request) };
   }
 
-  /** The characters to a token its agent is counted at: as its runner counts it now (`RunTrace.ratioOf`), after a fallback or under a stand-in too; before its first call, its connection's. */
-  #ratio(): number {
-    return this.#d.trace.ratioOf(this.#d.agent.id) ?? ratioOn(this.#d.terms, this.#d.connection);
-  }
-
   /** What to put in place before `request` goes out: nothing, or the spans the compaction gives. */
   async check(request: PendingRequest): Promise<readonly RequestSpan[] | undefined> {
     const d = this.#d;
-    const ratio = this.#ratio();
+    const ratio = this.#summarizer.ratio();
     const pictures = d.terms.pictureTokens;
     const window = request.window ?? 0;
     const fits = window > 0 ? window - request.reserve : Number.POSITIVE_INFINITY;
@@ -269,13 +404,7 @@ export class Compactor {
     let size = request.tokens;
     const told = (of: "turns" | "run", before: number, keptTurns?: number): void =>
       d.trace.event(d.agent, undefined, { kind: "compacted", session: d.session, reason, of, before, after: size, ...(keptTurns !== undefined ? { keptTurns } : {}) });
-    const summarize: Summarize = async (layout, summary, turns) => {
-      // His before-compaction hooks, with what is about to be summarized: a block keeps the carried block as it is; `summary` replaces the one written; what they add goes after it.
-      const hooked = await d.hooks?.run("before-compaction", { scope: scopeJson(d.trace.scope), agent: agentJson(d.agent), reason, ...(summary !== undefined ? { summary } : {}), turns: [...turns] }, { agent: d.agent }, request.signal);
-      if (hooked?.blocked !== undefined) return undefined;
-      const made = hooked?.summary ?? (await this.#summarize(parts, layout, summary, turns, fits));
-      return made === undefined || hooked === undefined || hooked.added.length === 0 ? made : joined([made, ...hooked.added]);
-    };
+    const summarize: Summarize = (layout, summary, turns) => this.#summarizer.summarize({ reason, parts, layout, summary, turns, fits, ...(request.signal !== undefined ? { signal: request.signal } : {}) });
     if (earlier) {
       const done = await d.earlier!.compact(summarize, { reason, before: size });
       if (done !== undefined) {
@@ -294,7 +423,8 @@ export class Compactor {
     if (tight && !this.#stopped() && (spans.length === 0 || (!refused && size > fits))) {
       const work = olderWork(messages, request.context.to, keep, ratio, pictures, this.#summaries);
       if (work !== undefined) {
-        const summary = await summarize((prior, turns) => ({ run: true, compacting: true, ...(prior !== undefined ? { summary: prior } : {}), turns: [...turns] }), work.prior, [{ items: workItems(messages.slice(work.prior !== undefined ? work.from + 1 : work.from, work.to)) }]);
+        const material = runMaterial(messages.slice(work.prior !== undefined ? work.from + 1 : work.from, work.to), work.prior);
+        const summary = await summarize(material.layout, material.summary, material.turns);
         if (summary !== undefined && !this.#stopped()) {
           const text = parts.carried?.render({ run: true, summary }).text.trim() || summary;
           const message: AgentMessage = { role: "user", content: text, timestamp: d.trace.clock.now() };
@@ -308,79 +438,5 @@ export class Compactor {
       }
     }
     return spans.length > 0 ? spans : undefined;
-  }
-
-  /**
-   * Summarizes material from the compaction part: one call, or, where the material is more than the
-   * model's window less the reserve takes, one a piece, oldest first, each piece's summary handed to
-   * the next as the summary its material follows.
-   */
-  async #summarize(parts: { compaction: TemplatePart | undefined; carried: TemplatePart | undefined }, layout: MaterialFields, summary: string | undefined, turns: readonly JsonObject[], fits: number): Promise<string | undefined> {
-    const d = this.#d;
-    const ratio = this.#ratio();
-    const instructions = parts.compaction?.render().text.trim() ?? "";
-    if (instructions === "" || turns.length === 0) {
-      d.log.warn("Nothing can be summarized: the compaction part, or what it would summarize, is empty. The run goes on as it is.", { agent: d.agent.id });
-      return undefined;
-    }
-    const laid = (before: string | undefined, piece: readonly JsonObject[]): string => {
-      const fields = layout(before, piece);
-      return fields === undefined ? "" : (parts.carried?.render(fields).text.trim() ?? "");
-    };
-    let written = summary;
-    let left: readonly JsonObject[] = turns;
-    while (left.length > 0) {
-      const { piece, rest } = nextPiece(left, fits, (some) => tokensOf(instructions, ratio) + tokensOf(laid(written, some), ratio));
-      const next = await this.#call(instructions, laid(written, piece));
-      if (next === undefined) return undefined;
-      written = next;
-      left = rest;
-    }
-    return written;
-  }
-
-  /**
-   * One summary call: the compaction part's instructions, and one piece of what is summarized, in a
-   * session of its own for the call, let go when it ends, so it never takes the agent's cached front
-   * or thread (§10.2). Its summary, or undefined when the run stopped or the call gave none, which the
-   * log is told.
-   */
-  async #call(instructions: string, material: string): Promise<string | undefined> {
-    const d = this.#d;
-    if (this.#stopped()) return undefined;
-    const session = d.ids();
-    const summarizing: AgentRef = { id: d.ids(), definition: d.agent.definition, ...(d.agent.job !== undefined ? { job: d.agent.job } : {}) };
-    const keep = d.keep?.(summarizing);
-    const loop = await d.loop(summarizing);
-    const runner = new AgentRunner({
-      agent: summarizing,
-      trace: d.trace,
-      model: d.model.model,
-      streamFn: d.model.streamFn,
-      connection: d.connection,
-      session,
-      thinkingLevel: d.model.thinkingLevel,
-      terms: d.terms,
-      instructions,
-      texts: d.texts,
-      ...(d.budget !== undefined ? { turn: d.budget } : {}),
-      ...(keep !== undefined ? { keep } : {}),
-      loop,
-      operation: "compaction",
-    });
-    const work = runner.start({ messages: [{ role: "user", content: material, timestamp: d.trace.clock.now() }] });
-    const untrack = d.track({ runner, work });
-    let outcome: AgentOutcome;
-    try {
-      outcome = await work.done;
-    } finally {
-      untrack();
-      d.ended(session);
-    }
-    if (this.#stopped()) return undefined;
-    const summary = outcome.status === "done" ? outcome.text.trim() : "";
-    if (summary !== "") return summary;
-    d.log.warn("A compaction's summary could not be written; the run goes on as it is.", { agent: d.agent.id, status: outcome.status, ...(outcome.error !== undefined ? { error: outcome.error } : {}) });
-    return undefined;
   }
 }

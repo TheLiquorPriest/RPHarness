@@ -1095,7 +1095,7 @@ export function unclaimedAnswer(message: { role: string; stopReason?: string; er
  * model is the one its conversation was last configured to (`DurableLoop.configuredModel`): a request
  * of its own may go on another (a setting's model for one call), which pi durable never asks for.
  */
-function seatModels(user: (() => Models) | undefined, loops: () => Iterable<DurableLoop>, stream: (model: Model<Api>, options: Pick<SimpleStreamOptions, "sessionId" | "signal"> | undefined) => AssistantMessageEventStream): Models {
+export function seatModels(user: (() => Models) | undefined, loops: () => Iterable<DurableLoop>, stream: (model: Model<Api>, options: Pick<SimpleStreamOptions, "sessionId" | "signal"> | undefined) => AssistantMessageEventStream): Models {
   const none = createModels();
   const inner = (): Models => user?.() ?? none;
   const held = (provider: string, id: string): Model<Api> | undefined => {

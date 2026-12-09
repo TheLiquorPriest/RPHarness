@@ -7,7 +7,7 @@
 // text and key is invented.
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
-import { copyFileSync, existsSync, mkdtempSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -15,13 +15,14 @@ import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { createModels, createProvider } from "@earendil-works/pi-ai/models";
 import { AgentDoc, type AgentState, type ConversationId, type Cursor, LiveDoc, UsageDoc, type UsageState } from "@earendil-works/pi-durable";
 import type { ConnectionInput } from "../../src/contract";
-import { Seat } from "../../src/durable/seat";
+import { Seat, seatModels } from "../../src/durable/seat";
+import type { DurableLoop } from "../../src/durable/loop";
 import { INPUT } from "../../src/durable/view";
 import { rigAgent, type Rigged, user } from "../loop/support";
 import { memorySeat } from "../../src/testing/rig";
 import { CHAT, request, type Stage, stage, USER } from "../harness/support";
 import { anthropicStream, anthropicTurn, chatStream, chunk } from "../model/support";
-import type { Api, Model } from "@earendil-works/pi-ai";
+import { type Api, type AssistantMessageEventStream, createAssistantMessageEventStream, type Model } from "@earendil-works/pi-ai";
 
 let open: Stage | undefined;
 afterEach(async () => {
@@ -186,9 +187,39 @@ test("a run no run of this process works on parks before its request, whether or
   expect(failures).toEqual([undefined, undefined]);
 });
 
+test("a seat's models find a model in the user's list first, else as a loop of the seat holds it, else none; and each request goes to the seat's stream", () => {
+  const models = createModels();
+  const unmade = (): never => {
+    throw new Error("Fixture: the seat makes every request through its loops.");
+  };
+  const listed = { id: "harbour-7b", name: "Harbour 7B", api: "openai-completions", provider: "connection:c-1", baseUrl: "http://127.0.0.1:8080/v1", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 8_000, maxTokens: 1_000 } as const;
+  models.setProvider(createProvider({ id: "connection:c-1", name: "Harbour", auth: { apiKey: { name: "Harbour", resolve: async () => ({ auth: {} }) } }, models: [{ ...listed, input: [...listed.input] }], api: { stream: unmade, streamSimple: unmade } }));
+  // A loop holds a model its user no longer lists (its connection removed while it works), and one holds a copy of a listed model under another name.
+  const held: Model<Api> = { ...listed, input: [...listed.input], id: "harbour-old", name: "Fixture: the removed connection's model.", provider: "connection:c-2" };
+  const copy: Model<Api> = { ...listed, input: [...listed.input], name: "Fixture: the loop's copy." };
+  const loops = [{ configuredModel: held }, { configuredModel: copy }] as unknown as DurableLoop[];
+  const handed: string[] = [];
+  const stream = (model: Model<Api>): AssistantMessageEventStream => {
+    handed.push(`${model.provider}/${model.id}`);
+    return createAssistantMessageEventStream();
+  };
+  const found = seatModels(() => models, () => loops, stream);
+  expect(found.getModel("connection:c-1", "harbour-7b")?.name).toBe("Harbour 7B");
+  expect(found.getModel("connection:c-2", "harbour-old")?.name).toBe(held.name);
+  expect(found.getModel("connection:c-3", "harbour-7b")).toBeUndefined();
+  // With no models of the user's, a model is found only as a loop holds it.
+  const loopsOnly = seatModels(undefined, () => loops, stream);
+  expect(loopsOnly.getModel("connection:c-1", "harbour-7b")?.name).toBe(copy.name);
+  expect(loopsOnly.getModel("connection:c-2", "harbour-7b")).toBeUndefined();
+  found.stream(held, { messages: [] }, { sessionId: "fixture-session" });
+  found.streamSimple(listed as unknown as Model<Api>, { messages: [] });
+  expect(handed).toEqual(["connection:c-2/harbour-old", "connection:c-1/harbour-7b"]);
+});
+
 /** What the conversation of an agent holding `tool` is configured to now (`provider/modelId`), read from a copy of its database while the harness holds it. */
 function configuredNow(file: string, tool: string): string[] {
-  const copy = join(mkdtempSync(join(tmpdir(), "rph-models-")), "copy.sqlite");
+  const folder = mkdtempSync(join(tmpdir(), "rph-models-"));
+  const copy = join(folder, "copy.sqlite");
   copyFileSync(file, copy);
   if (existsSync(`${file}-wal`)) copyFileSync(`${file}-wal`, `${copy}-wal`);
   const db = new Database(copy);
@@ -199,6 +230,7 @@ function configuredNow(file: string, tool: string): string[] {
     return [...newest.values()].filter((agent) => agent.tools?.includes(tool) === true && agent.model !== undefined).map((agent) => `${agent.model!.provider}/${agent.model!.modelId}`);
   } finally {
     db.close();
+    rmSync(folder, { recursive: true, force: true });
   }
 }
 

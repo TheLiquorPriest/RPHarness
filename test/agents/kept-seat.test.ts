@@ -52,7 +52,7 @@ test("a kept agent on a seat lives under a task of its own: it takes a message w
   dir = await mkdtemp(join(tmpdir(), "rph-kept-"));
   const own = (seat = await Seat.open({ file: join(dir, "sessions", "s1", "rph.sqlite"), restartLimit: 5, progressMs: 100, persistWithinMs: 1000, report: () => undefined }));
   // The seat's loops for a team, a kept agent's among them.
-  const loops = own.teamLoops();
+  const loops = own.teamLoops("s1");
   own.teamLoops = () => ({ ...loops, kept: loops.kept ?? (() => keptLoop(own)) });
   const s = (opened = await stage({
     seat: own,

@@ -252,7 +252,7 @@ export async function testRule(d: RuleTestDeps, scope: Scope, name: string, turn
         author: async (agent) => connectionOf({ connections: d.connections, scope: at, log: env.log, guidance, settings }, (await guidance.definition(leadRef.definition)) !== undefined ? leadRef.definition : agent.definition, {}),
         track: () => () => undefined,
         late: () => undefined,
-        loop: (agent) => seat.teamLoops().own(agent),
+        loop: (agent) => seat.teamLoops(at.session).own(agent),
       });
       const asked: Promise<{ agent: AgentRef; judged: Judged | undefined }>[] = [];
       for (const { agent, lines } of agents) {

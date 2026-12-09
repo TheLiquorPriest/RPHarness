@@ -211,7 +211,7 @@ export function durableCases(ctx: KitContext<"durable">): void {
         held.release();
       }
       const owner = { user: ctx.scope.user, chat: ctx.scope.chat, session: "kit-forget-one" };
-      expect(await seats.forget(owner, { plan: false, jobs: new Map() })).toMatchObject({ session: "kit-forget-one", done: true });
+      expect(await seats.forget(owner, { plan: false, owners: { roots: new Map(), jobs: new Map() } })).toMatchObject({ session: "kit-forget-one", done: true });
       const again = await seats.hold(owner, settings);
       try {
         expect(await again.seat.find("session:kit-forget-one", BACKGROUND_CONTEXT)).toBeUndefined();
@@ -255,16 +255,16 @@ export function durableCases(ctx: KitContext<"durable">): void {
     const log = { debug: quiet, info: quiet, warn: quiet, error: quiet };
     const batch: KeptBatch = { agent: "kit-piece", outcome: { agent: { id: "kit-piece", definition: "kit" }, status: "done", text: "Two lamps.", usage: KIT_USAGE_OUT }, result: { content: [{ type: "text", text: "Two lamps." }] } };
     const first = await seatAt(file);
-    const kept = await turnBatches(first, "kit-turn", false, log);
+    const kept = await turnBatches(first, "kit-session", "kit-turn", false, log);
     kept.batches.ended("kit-batch-1", "kit-call-1", batch);
     await kept.settled();
     await first.close();
     const again = await seatAt(file);
     try {
-      expect((await turnBatches(again, "kit-turn", true, log)).batches.take("kit-batch-1", "kit-call-2")).toEqual(batch);
-      const fresh = await turnBatches(again, "kit-turn", false, log);
+      expect((await turnBatches(again, "kit-session", "kit-turn", true, log)).batches.take("kit-batch-1", "kit-call-2")).toEqual(batch);
+      const fresh = await turnBatches(again, "kit-session", "kit-turn", false, log);
       await fresh.settled();
-      expect((await turnBatches(again, "kit-turn", true, log)).batches.take("kit-batch-1", "kit-call-2")).toBeUndefined();
+      expect((await turnBatches(again, "kit-session", "kit-turn", true, log)).batches.take("kit-batch-1", "kit-call-2")).toBeUndefined();
     } finally {
       await again.close();
     }

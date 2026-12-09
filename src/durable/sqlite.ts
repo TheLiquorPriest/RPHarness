@@ -277,6 +277,7 @@ export function copyDatabase(path: string, to: string): void {
  * made now has pages of `pageBytes`, where given, and gives back the room of what is taken out of it
  * (`auto_vacuum = INCREMENTAL`). It is held alone for as long as it is open
  * (`locking_mode = EXCLUSIVE`, taken at once): a second process's open is refused with `SeatHeld`.
+ * What it deletes is overwritten with zeros (`secure_delete`).
  * Opened `readOnly`, a database that is not there is not made; it is held alone the same, and one
  * another process holds is refused the same. Its opener makes it `queryOnly` once pi durable's
  * storage has opened it (which checks its schema in a transaction that changes nothing of a
@@ -306,6 +307,8 @@ export function openBunSqlite(path: string, options: SqliteOptions): BunSqliteDa
   }
   db.exec(`PRAGMA busy_timeout = ${options.busyTimeoutMs ?? 2_147_483_647}`);
   db.exec(`PRAGMA synchronous = ${options.synchronous === "full" ? "FULL" : "NORMAL"}`);
+  // What is deleted is overwritten with zeros, not only unlinked, from the first delete on (a page let go as well as a row), whatever the SQLite build's own default: a forget leaves no words of what it took in the file, nor what an earlier delete let go of.
+  db.exec("PRAGMA secure_delete = ON");
   db.exec(`PRAGMA wal_autocheckpoint = ${options.checkpointPages ?? 0}`);
   return new BunSqliteDatabase(db);
 }

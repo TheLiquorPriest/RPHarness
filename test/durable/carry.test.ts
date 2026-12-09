@@ -296,6 +296,27 @@ test("a talk that is the first run after the chat's database is opened tells on 
   ]);
 });
 
+test("a turn that is the first to open a chat whose earlier databases are carried says how far the carry is on its trace, before its first record, as the chat's own record of the carry tells it, root by root from its start to its end", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "rph-carry-"));
+  await cp(FIXTURE, dir, { recursive: true });
+  // No job goes on by itself, so the turn opens the chat first.
+  const s = await stageAt(dir, { durable: true, config: "durable:\n  resumeJobs: false\n", answers: [{ pieces: [{ text: "<reply>Fixture: she climbs back down.</reply>" }] }] });
+  open = { stage: s, dir };
+  expect((await s.turn(request("t5", { lead: "lead", scope: at("s1", "t5"), parent: "t2", carry: "continuing" }))).outcome.status).toBe("released");
+  const bytes = (root: string): number => Bun.file(join(dir, SESSIONS, root, "rph.sqlite")).size;
+  const steps = [...ROOTS.map((root, done) => ({ root, of: 5, done, bytes: bytes(root) })), { root: "talk-1", of: 5, done: 5, bytes: bytes("talk-1") }];
+  const carries = s.trace.records.filter((record) => record.event.kind === "carry");
+  const own = carries.filter((record) => record.agent === undefined);
+  expect(own.map((record) => [record.seq, record.scope.session, record.event])).toEqual(steps.map((step, n) => [n + 1, step.root, { kind: "carry", ...step }]));
+  expect(new Set(own.map((record) => record.run)).size).toBe(1);
+  const turn = s.trace.records.filter((record) => record.run !== own[0]!.run && record.scope.turn === "t5");
+  expect(turn.filter((record) => record.event.kind === "carry").map((record) => record.event)).toEqual(steps.map((step) => ({ kind: "carry", ...step })));
+  // Told before the turn's first record, which waited for the chat's database.
+  expect(turn.findIndex((record) => record.event.kind === "run_started")).toBe(steps.length);
+  // Nothing waits on it once it is done.
+  expect(s.harness.live.running(USER).every((view) => view.waiting === undefined)).toBe(true);
+});
+
 test("a host that reads alone, over a chat whose earlier databases are not carried yet, answers what it can read and says of each that it stands uncarried until a host that writes opens the chat", async () => {
   const dir = await mkdtemp(join(tmpdir(), "rph-carry-"));
   await cp(FIXTURE, dir, { recursive: true });

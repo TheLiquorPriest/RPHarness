@@ -1,6 +1,7 @@
 // A carry killed (task 4.112): a process carries the chat of the fixture `build-4-chat` and is
 // killed, once while a root's commit is under way in SQLite (its rows written, not committed), and
-// once between two roots. The next open, in another process, finds each root carried whole or not at
+// once between two roots; and, its carry in commits of one record each, between two commits of one
+// root and in one of them. The next open, in another process, finds each root carried whole or not at
 // all, carries the rest, leaves no copy of a carry behind (one a kill left is made again, never read
 // as it stands), and every earlier file is as it was, by its hash. The killed process is this file
 // run again. Every text is invented.
@@ -33,8 +34,8 @@ function portOf(dir: string): DurablePort {
 }
 
 /** Seats over a laid fixture, with its roots. */
-function seatsOf(dir: string, open?: ConstructorParameters<typeof Seats>[3]): Seats {
-  const seats = open !== undefined ? new Seats(portOf(dir), QUIET, SETTINGS, open) : new Seats(portOf(dir), QUIET, SETTINGS);
+function seatsOf(dir: string, open?: ConstructorParameters<typeof Seats>[3], settings: SeatSettings = SETTINGS): Seats {
+  const seats = open !== undefined ? new Seats(portOf(dir), QUIET, settings, open) : new Seats(portOf(dir), QUIET, settings);
   seats.roots = async () => ROOTS;
   return seats;
 }
@@ -42,8 +43,9 @@ function seatsOf(dir: string, open?: ConstructorParameters<typeof Seats>[3]): Se
 const never = new Promise<never>(() => undefined);
 
 if (process.env.CARRY_KILL_CHILD !== undefined) {
-  // The process to kill: it carries the chat and stops where it is told, saying so.
+  // The process to kill: it carries the chat, in commits of the size it is told (none: the setting's default), and stops where it is told, saying so.
   const dir = process.env.CARRY_KILL_CHILD;
+  const settings: SeatSettings = process.env.CARRY_KILL_BYTES !== undefined ? { ...SETTINGS, carryCommitBytes: Number(process.env.CARRY_KILL_BYTES) } : SETTINGS;
   const [where, nth] = (process.env.CARRY_KILL_AT ?? "").split(":") as ["commit" | "between", string];
   const at = Number(nth);
   const file = join(chatOf(dir), "rph.sqlite");
@@ -74,8 +76,8 @@ if (process.env.CARRY_KILL_CHILD !== undefined) {
       return result;
     }) as typeof commit;
     return seat;
-  });
-  await seats.hold(OWNER, SETTINGS);
+  }, settings);
+  await seats.hold(OWNER, settings);
   process.stdout.write("done\n");
   setInterval(() => undefined, 60_000);
 } else {
@@ -133,8 +135,8 @@ if (process.env.CARRY_KILL_CHILD !== undefined) {
   }
 
   /** This file run again over `dir`, killed where `at` says once it says it stands there. */
-  async function killed(dir: string, at: string): Promise<void> {
-    const child = Bun.spawn([process.execPath, import.meta.path], { env: { ...process.env, CARRY_KILL_CHILD: dir, CARRY_KILL_AT: at }, stdout: "pipe", stderr: "inherit" });
+  async function killed(dir: string, at: string, bytes?: number): Promise<void> {
+    const child = Bun.spawn([process.execPath, import.meta.path], { env: { ...process.env, CARRY_KILL_CHILD: dir, CARRY_KILL_AT: at, ...(bytes !== undefined ? { CARRY_KILL_BYTES: String(bytes) } : {}) }, stdout: "pipe", stderr: "inherit" });
     const reader = child.stdout.getReader();
     let heard = "";
     while (!heard.includes("cut") && !heard.includes("done")) {
@@ -162,4 +164,18 @@ if (process.env.CARRY_KILL_CHILD !== undefined) {
       expect([...before].filter(([path, hash]) => now.get(path) !== hash).map(([path]) => path)).toEqual([]);
     }
   }, 30_000);
+
+  test("a process killed between two commits of one root's carry, or in one of them, leaves that root not carried; the next open takes out what it left, carries it whole, and holds what an uncut carry holds", async () => {
+    const whole = await carried(await laid());
+    // In commits of one record each: the first root takes nine, the second twenty-six. The moment after the first root's third commit, after the second root's sixth (its fifteenth), and in the second root's tenth, written and not committed.
+    for (const at of ["between:3", "between:15", "commit:19"]) {
+      const dir = await laid();
+      const before = await hashes(dir);
+      await killed(dir, at, 0);
+      const after = await carried(dir);
+      expect(after).toEqual(whole);
+      const now = await hashes(dir);
+      expect([...before].filter(([path, hash]) => now.get(path) !== hash).map(([path]) => path)).toEqual([]);
+    }
+  }, 60_000);
 }

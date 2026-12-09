@@ -21,7 +21,7 @@ import type { AssistantMessage, ThinkingContent } from "@earendil-works/pi-ai";
 import { attach, fieldsOf, laneOf, Team, type TeamDeps, type TeamWork } from "../agents";
 import type { DelegateCall } from "../agents/tools";
 import { headed, type KindSlice, marksOff, type Wanted } from "../agents/attachments";
-import type { AgentRef, Effort, Environment, HaltCause, JsonObject, JsonValue, KeptMessage, LimitHit, LoreEntry, ModelsApi, Places, Release, ReleaseForm, ReplyError, ReplySink, ResumeOptions, ResumeRefusal, RuleFiring, RuleThen, RunAs, RunOutcome, SeatUnkept, SentItem, ToolCtx, TurnMore, TurnOutcome, TurnRequest, Usage, Writer } from "../contract";
+import type { CarryProgress, AgentRef, Effort, Environment, HaltCause, JsonObject, JsonValue, KeptMessage, LimitHit, LoreEntry, ModelsApi, Places, Release, ReleaseForm, ReplyError, ReplySink, ResumeOptions, ResumeRefusal, RuleFiring, RuleThen, RunAs, RunOutcome, SeatUnkept, SentItem, ToolCtx, TurnMore, TurnOutcome, TurnRequest, Usage, Writer } from "../contract";
 import { CACHE, type CacheDeps, cacheFiles, GUIDES_KEY, hostCached, keepCached, loreKey, PROMPT_MAP_KEY, readCached, standing } from "../sessions/cache";
 import { createFacts, loadGuidance, type PartFields } from "../files";
 import type { AgentDefinition, Facts, Fields, Guidance, LinesPart, OwnFactValues, PromptPart, RuleRun, TemplatePart } from "../files/api";
@@ -501,6 +501,8 @@ export class Turn {
   #refusedResume = false;
   /** What this run went on from, for its outcome. */
   #resumed: TurnOutcome["resumed"];
+  /** Stops telling how far the carry of the chat's earlier databases is: once the turn holds its seat, or ends. */
+  #unwatch: () => void = () => undefined;
   /** The run's `run_started` was traced. */
   #begun = false;
   /** The run told that its session's database could not be opened for it: once a run. */
@@ -684,6 +686,7 @@ export class Turn {
     this.#trace.event(this.#lead, undefined, { kind: "run_ended", outcome });
     await this.#tell(env.events.ended(this.scope, outcome));
     usage.end(this.run);
+    this.#unwatch();
     hub.ended(this.run);
     // Its cause keeps for the words that still carry it only what they need of it: nothing of the turn.
     this.#cause?.ended();
@@ -761,6 +764,18 @@ export class Turn {
   async #play(): Promise<RunOutcome> {
     const { env } = this.#c;
     const scope = this.scope;
+    // While the open of the chat's database carries its earlier databases (the turn's first read of its session's lines opens it), the turn says how far it is, on its trace (before its first record, which waits for the database) and in the live view; until it holds its seat.
+    if (scope.chat !== undefined) {
+      const waitedFrom = env.clock.now();
+      const unwatch = this.#c.seats.watch(scope.user, scope.chat, (progress: CarryProgress) => {
+        this.#trace.event(this.#lead, undefined, { kind: "carry", ...progress });
+        this.#c.hub.waits(this.run, progress.done < progress.of ? { on: "carry", since: waitedFrom, ...progress } : undefined);
+      });
+      this.#unwatch = () => {
+        unwatch();
+        this.#c.hub.waits(this.run, undefined);
+      };
+    }
     const guidance = loadGuidance(env.files, scope, { rendered: this.#c.fields.keeper(env.store, scope, env.log) });
     this.#guidance = guidance;
     // A lead its request names by a name that moved is the new one, from its ref on: its rules, its trace and its opening go by it.
@@ -792,7 +807,7 @@ export class Turn {
     /** Why the session's database could not be opened for this turn, told once the run has begun. */
     let unkept: SeatUnkept | undefined;
     const owner = { user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session };
-    this.#seat = await seats.hold(owner, settings.durable).catch((error: unknown) => {
+    this.#seat = await seats.hold(owner, settings.durable).finally(() => this.#unwatch()).catch((error: unknown) => {
       // Another process has the session's database open: the turn is not played beside it, and says so in the refusal's own words.
       if (error instanceof SeatHeld) throw error;
       if (scope.chat !== undefined) env.log.error("The chat's database could not be opened; the turn's agents run on a seat in memory.", { turn: scope.turn, chat: scope.chat, error: errorWords(error) });
@@ -968,11 +983,11 @@ export class Turn {
     // Each slice of a kind by itself, for `at-hand:prompt:kind(<kind>)`.
     const slices = promptSlices(async () => this.#prompt, guidance, this.#reading());
     // The turn's `task` batches, kept as each ends: in the session's database where its seat keeps it, else (a seat in memory) in the turn's folder; a run that goes on with one that ended unfinished is given those it kept.
-    if (this.#seat?.seat.kept === true) this.#batches = await turnBatches(this.#seat.seat, scope.turn, this.#resuming !== undefined, env.log);
+    if (this.#seat?.seat.kept === true) this.#batches = await turnBatches(this.#seat.seat, scope.session, scope.turn, this.#resuming !== undefined, env.log);
     else if (places.turn !== undefined) this.#batches = await folderBatches(env.files, scope, places.turn, env.log, this.#resuming !== undefined);
     // The pictures for its reply, kept on its seat alone, given back to a run that goes on with the turn.
     if (this.#seat !== undefined) {
-      this.#picturesKept = await turnPictures(this.#seat.seat, scope.turn, this.#resuming !== undefined, env.log);
+      this.#picturesKept = await turnPictures(this.#seat.seat, scope.session, scope.turn, this.#resuming !== undefined, env.log);
       this.#pictures = [...this.#picturesKept.pictures];
     }
     // One count of the agents the turn's runs start (`limits.turn.agents`), which its own team shares with the team of each piece tagged with it while its run is open, and one line of its own team's places (`limits.turn.agentsAtOnce`), beside the chat's line (`limits.chat.agentsAtOnce`).
@@ -1025,7 +1040,7 @@ export class Turn {
       answerReceiptTokens: () => this.#settings.answerReceiptTokens,
       reader: () => this.#settings.reader ?? undefined,
       cache: () => ({ inPlay: this.#inPlay }),
-      loops: this.#held().seat.teamLoops(),
+      loops: this.#held().seat.teamLoops(this.scope.session),
       ...(this.#batches !== undefined ? { batches: this.#batches.batches } : {}),
       standing,
       sharedWindows,
@@ -1656,7 +1671,7 @@ export class Turn {
 
   /** The loop of a run of the turn's apart from any call (the writer, a judge, a compaction's save or summary): a conversation of its own on the turn's seat. */
   #own(agent: AgentRef): Promise<LoopMaker> {
-    return this.#held().seat.teamLoops().own(agent);
+    return this.#held().seat.teamLoops(this.scope.session).own(agent);
   }
 
   /** The turn's seat, held from its open until its work is over: nothing of its agents runs before. */

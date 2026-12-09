@@ -97,6 +97,11 @@ export type SeatOptions = SqliteSeatOptions | MemorySeatOptions;
 /** The provider an earlier build's conversations name, the seat's own then: a run of one left under way at the open is ended, since nothing of this build answers for it. */
 const EARLIER = "rph";
 
+/** The key of a run apart from any call, for the root session `session` (an id with no ":"): `agent:<session>:<agent>`. */
+export function sideKey(session: string, agent: string): string {
+  return `agent:${session}:${agent}`;
+}
+
 /** Each RPH key's conversation (a session's, an agent's), so a key finds its conversation again after a reopen. */
 export const KEYS = defineDocFamily<{ id: number }, number>({
   kind: "rph.key",
@@ -579,24 +584,28 @@ export class Seat {
       .catch(() => undefined);
   }
 
-  /** The keys of a family of the documents of its database's own (scope `session`) that stand, in the order made; none for a seat in memory. */
-  async keysOf(kind: string): Promise<string[]> {
+  /** The keys of its database's own documents of `kind`, oldest first: those alive, or with `all`, every key any incarnation had, live or retired. None for a seat in memory. */
+  async keysOf(kind: string, all = false): Promise<string[]> {
     if (this.#db === undefined) return [];
-    return (await this.#db.all<{ key_value: string }>("SELECT key_value FROM documents WHERE kind = ? AND scope_kind = 'session' AND retired_at IS NULL ORDER BY id", kind)).map((row) => row.key_value);
+    const rows = await this.#db.all<{ key_value: string }>(`SELECT key_value FROM documents WHERE kind = ? AND scope_kind = 'session'${all ? "" : " AND retired_at IS NULL"} GROUP BY key_value ORDER BY MIN(id)`, kind);
+    return rows.map((row) => row.key_value);
   }
 
   /**
-   * Gives back the room of what was taken out of its database, between two of its commits: the free
-   * pages at once (`incremental_vacuum`, which a database made with `auto_vacuum = NONE` takes as
-   * nothing), or with `whole`, the database rewritten (`VACUUM`), its vacuum mode set incremental first,
-   * and its log folded in. Nothing for a seat in memory.
+   * Gives back the room of what was taken out of its database, between two of its commits, and folds
+   * its log into it, emptied: the free pages at once (`incremental_vacuum`, which a database made with
+   * `auto_vacuum = NONE` takes as nothing), or with `whole`, the database rewritten (`VACUUM`), its
+   * vacuum mode set incremental first. Answers whether the log was folded whole (a reader of another
+   * connection may hold it). Nothing for a seat in memory.
    */
-  async vacuum(whole: boolean): Promise<void> {
-    if (this.#db === undefined) return;
-    if (!whole) return this.#db.exec("PRAGMA incremental_vacuum");
-    await this.#db.exec("PRAGMA auto_vacuum = INCREMENTAL");
-    await this.#db.exec("VACUUM");
-    await this.#db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  async vacuum(whole: boolean): Promise<boolean> {
+    const db = this.#db;
+    if (db === undefined) return true;
+    if (whole) {
+      await db.exec("PRAGMA auto_vacuum = INCREMENTAL");
+      await db.exec("VACUUM");
+    } else await db.exec("PRAGMA incremental_vacuum");
+    return (await db.get<{ busy: number }>("PRAGMA wal_checkpoint(TRUNCATE)"))?.busy === 0;
   }
 
   /** A copy of its database as its last commit left it, written whole to `to`, between two of its commits (`BunSqliteDatabase.copyInto`). A seat in memory has none to copy. */
@@ -723,8 +732,8 @@ export class Seat {
     return CALLS.run({ seat: this, api, loop, context }, work);
   }
 
-  /** The loops of the agents a tool call of the seat starts, for its team (`TeamDeps.loops`). */
-  teamLoops(): TeamLoops {
+  /** The loops of the agents a tool call of the seat starts, for its team (`TeamDeps.loops`); `session`, the root session the work is for, which its runs apart from any call are keyed by. */
+  teamLoops(session: string): TeamLoops {
     return {
       child: async () => {
         const conversation = await this.child();
@@ -736,8 +745,8 @@ export class Seat {
       },
       // A kept agent's conversation is owned by a background task of its own, which ends with its turn's or job's work.
       kept: () => keptLoop(this),
-      // An agent of the run started apart from any call, and every other run of it apart from one: a conversation of its own, keyed by the agent's id.
-      own: async (agent) => this.loop(await this.side(`agent:${agent.id}`), { fresh: true }, this.own),
+      // An agent of the run started apart from any call, and every other run of it apart from one: a conversation of its own, keyed by the root session it is for and the agent's id, which a forget of that session finds it by.
+      own: async (agent) => this.loop(await this.side(sideKey(session, agent.id)), { fresh: true }, this.own),
     };
   }
 

@@ -370,7 +370,7 @@ export async function seatJob(seats: Seats, port: DurablePort | undefined, owner
       kept: seat.kept,
       untold: () => held.untold?.() ?? [],
       loop,
-      loops: { ...seat.teamLoops(), kept: () => keptLoop(seat) },
+      loops: { ...seat.teamLoops(owner.session), kept: () => keptLoop(seat) },
       batches,
       resumed: found !== undefined,
       ...(priorWork !== undefined ? { earlier: priorWork } : {}),

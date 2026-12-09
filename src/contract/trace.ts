@@ -508,6 +508,14 @@ export type TraceEvent =
    * `turn`: the turn the run is, where it is one; `key`: a standing session's key, where it is one.
    */
   | ({ kind: "session"; session: string; change: "unkept"; turn?: string; key?: string } & SeatUnkept)
+  /**
+   * The open of the chat's database carries an earlier build's databases of its root sessions into it
+   * (task 4.112), told at each root from the carry's start to its end (`CarryProgress`): on the chat's
+   * own record, a run of its own with no agent; and on the trace of each turn or job that waits on it
+   * (before its `run_started`, which waits for the chat's database), and of a talk's first run after
+   * it.
+   */
+  | ({ kind: "carry" } & CarryProgress)
   /** A job's state changed (§13.5). */
   | { kind: "job"; job: JobView }
   /** An agent's run ended. */
@@ -536,6 +544,18 @@ export type TraceEvent =
 
 /** Every kind of event. */
 export type TraceKind = TraceEvent["kind"];
+
+/**
+ * How far the carry of a chat's earlier databases is: `root`, the root session it carries now (at its
+ * end, the last it carried), `bytes`, the size of that root's earlier database, and `done` of the
+ * `of` roots it carries in all carried (or found uncarriable).
+ */
+export interface CarryProgress {
+  root: string;
+  of: number;
+  done: number;
+  bytes: number;
+}
 
 /** An event with who did it and where. */
 export interface TraceRecord {

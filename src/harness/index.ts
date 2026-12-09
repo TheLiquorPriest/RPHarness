@@ -26,7 +26,8 @@ import { closingOf, type SessionChange, sessionsApi, viewOf } from "../sessions/
 import { SessionListing } from "../sessions/listing";
 import { SessionBook } from "../sessions/book";
 import { Seats } from "../durable/seats";
-import { earlierRoots, sessionDatabase } from "../durable/sessions";
+import { earlierRoots, sessionDatabase, sessionRoots } from "../durable/sessions";
+import type { Owners } from "../durable/forget";
 import { LiveHub } from "./live";
 import { connectionOf, definitionRun, runMeans, template } from "./means";
 import { leadOpening, openingOf, ownFolderOf } from "./opening";
@@ -110,6 +111,17 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   const seats = new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable, undefined, (user) => (options.models ?? layer).models?.(user) ?? layer.models(user));
   seats.roots = (user, chat) => earlierRoots(env.store, user, chat);
   seats.now = () => env.clock.now();
+  // The carry of a chat's earlier databases at its open is a run of its own, with no agent, told at each root from its start to its end to the host's trace and the chat's live view (`carry`).
+  const carries = new Map<string, { run: string; seq: number }>();
+  seats.carrying = ({ user, chat }, progress) => {
+    const key = JSON.stringify([user, chat]);
+    let carry = carries.get(key);
+    if (carry === undefined || progress.done === 0) carries.set(key, (carry = { run: ids(), seq: 0 }));
+    carry.seq += 1;
+    const scope: Scope = { user, chat, session: progress.root };
+    hub.tee(env.trace, scope).event({ seq: carry.seq, run: carry.run, scope, at: env.clock.now(), event: { kind: "carry", ...progress } });
+    if (progress.done >= progress.of) carries.delete(key);
+  };
   seats.ancestors = async ({ user, chat, session }) => {
     const out: string[] = [];
     const source = env.chat.source;
@@ -400,9 +412,9 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
             forget: async (scope, plan) => {
               if (scope.chat === undefined) return { session: scope.session, refused: "none" as const };
               const uncarried = await book.unkept(scope);
-              return seats.forget({ user: scope.user, chat: scope.chat, session: scope.session }, { plan, jobs: await jobSessions(env.store, scope.user, scope.chat), ...(uncarried !== undefined ? { uncarried } : {}) });
+              return seats.forget({ user: scope.user, chat: scope.chat, session: scope.session }, { plan, owners: await ownersOf(env.store, scope.user, scope.chat), ...(uncarried !== undefined ? { uncarried } : {}) });
             },
-            compactStore: async (user, chat) => seats.compact(user, chat, await jobSessions(env.store, user, chat)),
+            compactStore: async (user, chat) => seats.compact(user, chat, await ownersOf(env.store, user, chat)),
           }
         : {}),
       standing,
@@ -586,14 +598,14 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   };
 }
 
-/** Each job of the chat's session, by the job's id: what a forget names a job's conversations by. */
-async function jobSessions(store: Environment["store"], user: string, chat: string): Promise<Map<string, string>> {
-  const out = new Map<string, string>();
+/** Each session of the chat's root, and each job of the chat's session by the job's id: what a forget finds a session's conversations and records by. */
+async function ownersOf(store: Environment["store"], user: string, chat: string): Promise<Owners> {
+  const jobs = new Map<string, string>();
   let cursor: string | undefined;
   do {
     const page = await store.jobs.list({ user }, { chat, ...(cursor !== undefined ? { cursor } : {}) });
-    for (const job of page.jobs) out.set(job.id, job.scope.session);
+    for (const job of page.jobs) jobs.set(job.id, job.scope.session);
     cursor = page.next;
   } while (cursor !== undefined);
-  return out;
+  return { roots: await sessionRoots(store, user, chat), jobs };
 }

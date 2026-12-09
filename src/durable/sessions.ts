@@ -45,6 +45,17 @@ export async function earlierRoots(store: StorePort, user: string, chat: string)
   return [...out].sort();
 }
 
+/** Each session of the chat whose lines are kept, by its id: its root session, as the host's store names it. */
+export async function sessionRoots(store: StorePort, user: string, chat: string): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  const prefix = `${ROOTS}/${chatSegment(chat)}/`;
+  for (const key of await store.list({ user }, prefix)) {
+    const root = await store.get({ user }, key);
+    if (typeof root === "string") out.set(idOfSegment(key.slice(prefix.length)), root);
+  }
+  return out;
+}
+
 /** The root session `root` of a session of `user`'s chat, as the seats name it. */
 function ownerOf(user: string, chat: string | undefined, root: string): SeatOwner {
   return { user, ...(chat !== undefined ? { chat } : {}), session: root };

@@ -7,7 +7,7 @@ import type { Environment } from "./environment";
 import type { RuleFiring } from "./events";
 import type { LayerLevel, SkillMode } from "./files";
 import type { ModelsApi, ToolsAs } from "./models";
-import type { AgentOperation, SeatUnkept, StretchBegan, TraceDelta, TraceRecord } from "./trace";
+import type { AgentOperation, CarryProgress, SeatUnkept, StretchBegan, TraceDelta, TraceRecord } from "./trace";
 import type { JobPage, JobQuery } from "./store";
 import type { Carry, LimitHit, ReplySink, ResumableTurn, ResumePoint, TurnOutcome, TurnRequest } from "./turn";
 import type { ListedFact } from "./facts";
@@ -438,9 +438,12 @@ export interface SessionsApi {
    */
   earlier(user: string, chat: string): Promise<EarlierStore[]>;
   /**
-   * Takes the session out of its chat's database (task 4.112): its conversations and everything they
-   * own, and its records, through pi durable; what a branch made from it stands on stays. Its folder
-   * is the host's to remove after. Refused while anything of the chat is at work (`working`, with the
+   * Takes the session out of its chat's database (task 4.112), and the sessions whose root it is: every
+   * conversation the harness made for their work and everything those own, and every record kept for
+   * them or a turn of theirs, through pi durable; what a branch made from it stands on stays. What is
+   * taken is overwritten, the room given back and the database's log folded, so neither the file nor
+   * its log holds it; an earlier build's database of it is recorded forgotten and never carried again
+   * (`EarlierStore.state`). Its folder, and that earlier database in it, are the host's to remove after. Refused while anything of the chat is at work (`working`, with the
    * chat's sessions at work); a prune tries again later. With `plan`, what it would take, and nothing
    * taken. Where an earlier build's database of it stands uncarried, the answer says so (`uncarried`),
    * whatever else it says. Owner's presses only, and his retention settings.
@@ -481,8 +484,8 @@ export interface EarlierStore {
   /** Its path, and its size when it was last read. */
   path: string;
   bytes: number;
-  /** Carried into the chat's database (when, in milliseconds since 1970), or not yet: why, as the code and its data; tried again the next time the chat's database is opened. */
-  state: { carried: number } | { uncarried: SeatUnkept };
+  /** Carried into the chat's database (when, in milliseconds since 1970), or not yet: why, as the code and its data; tried again the next time the chat's database is opened. Or its session was forgotten (when): it is never carried again. */
+  state: { carried: number } | { uncarried: SeatUnkept } | { forgotten: number };
 }
 
 /** What `SessionsApi.copyStore` did: the copy's size in bytes, or that there is no such store. */
@@ -740,7 +743,12 @@ export interface RunView {
   held: boolean;
   /** The standing sessions at work in this run now, each once: a piece's run lists its own session, a job's run the session its agent stands for; a turn's run lists none. Empty where none. */
   sessions: SessionAtWork[];
+  /** What it waits on now: the carry of its chat's earlier databases, as far as it is, and since when it waits. Absent where it waits on none. */
+  waiting?: CarryWait;
 }
+
+/** A run that waits on the carry of its chat's earlier databases (`CarryProgress`), since `since` (milliseconds since 1970): shaped as one more thing a run waits on. */
+export type CarryWait = { on: "carry"; since: number } & CarryProgress;
 
 /** Which runs to follow: a user's, one chat's, or one run. */
 export interface LiveFilter {

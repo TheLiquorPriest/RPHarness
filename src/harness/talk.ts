@@ -20,7 +20,7 @@
 // opening any thread's database. A thread is read from the work its database keeps, not from its
 // session's lines: the work holds the thinking, each call's arguments whole and how each message
 // given at work joined it, which the lines do not.
-import type { AgentRef, JsonObject, JsonValue, ReplySink, RunScope, TalkEntry, TalksApi, TalkView, Usage, UserScope } from "../contract";
+import type { CarryProgress, AgentRef, JsonObject, JsonValue, ReplySink, RunScope, TalkEntry, TalksApi, TalkView, Usage, UserScope } from "../contract";
 import type { Seat } from "../durable/seat";
 import { failedOpen, type HeldSeat, type Seats } from "../durable/seats";
 import { seatFailureWords, unkeptOf } from "../durable/unkept";
@@ -225,8 +225,11 @@ export class Talks {
     const guidance = loadGuidance(env.files, scope);
     const settings = await readSettings(guidance, env, scope);
     let held: HeldSeat;
+    // How far the carry of the chat's earlier databases was while the thread waited on it: its run has no record before it begins, so its first run tells it.
+    const carried: CarryProgress[] = [];
     try {
-      held = await seats.hold({ user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session }, settings.durable);
+      const unwatch = scope.chat !== undefined ? seats.watch(scope.user, scope.chat, (progress) => void carried.push(progress)) : () => undefined;
+      held = await seats.hold({ user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session }, settings.durable).finally(unwatch);
     } catch (error) {
       // A copy not made, a record behind or one pi durable would not move on: the talk fails in its line. Any other failure goes as it did.
       const notices = lines(await guidance.part("tool-notices").catch(() => undefined));
@@ -262,7 +265,7 @@ export class Talks {
       // What the open of the chat's database could not carry of its earlier databases, told by this talk's first run where it was the first to ask.
       const untold = held.untold?.() ?? [];
       while (answer !== undefined && !thread.stop.signal.aborted) {
-        const worked = await this.#once(scope, agent, answer, thread, seat, conversation, made, untold.splice(0));
+        const worked = await this.#once(scope, agent, answer, thread, seat, conversation, made, untold.splice(0), carried.splice(0));
         answer = worked && !thread.stop.signal.aborted && (await seat.owed(conversation, context)) ? (thread.late ?? answer) : undefined;
         thread.late = undefined;
       }
@@ -272,7 +275,7 @@ export class Talks {
   }
 
   /** One run of the thread, from what it was given that no run took; whether it got to work (made a call) and ended neither stopped nor failed. */
-  async #once(scope: RunScope, agent: string, sink: ReplySink, thread: Thread, seat: Seat, conversation: Awaited<ReturnType<Seat["conversation"]>>, made: () => void, untold: Uncarried[]): Promise<boolean> {
+  async #once(scope: RunScope, agent: string, sink: ReplySink, thread: Thread, seat: Seat, conversation: Awaited<ReturnType<Seat["conversation"]>>, made: () => void, untold: Uncarried[], carried: CarryProgress[]): Promise<boolean> {
     const { core } = this.#d;
     const loop = await seat.loop(conversation, { fresh: false }, seat.own);
     const id = core.ids();
@@ -289,7 +292,7 @@ export class Talks {
         opening.now = now;
       },
     };
-    const prepared = await prepareJob(core, { id, scope, call: { agent, brief: "", attach: [] }, spend: await core.usage.spend(scope.user), talk: { loop, loops: seat.teamLoops(), memory, opened, ...(untold.length > 0 ? { untold } : {}) } });
+    const prepared = await prepareJob(core, { id, scope, call: { agent, brief: "", attach: [] }, spend: await core.usage.spend(scope.user), talk: { loop, loops: seat.teamLoops(scope.session), memory, opened, ...(untold.length > 0 ? { untold } : {}), ...(carried.length > 0 ? { carried } : {}) } });
     if (!("run" in prepared)) {
       const said = "content" in prepared ? prepared.content.map((part) => (part.type === "text" ? part.text : "")).join("") : prepared.blocked.reason;
       sink.error({ code: "failed", detail: said });

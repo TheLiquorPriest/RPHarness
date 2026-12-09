@@ -315,7 +315,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
       receiptTokens: () => settings.taskReceiptTokens,
       answerReceiptTokens: () => settings.answerReceiptTokens,
       reader: () => settings.reader ?? undefined,
-      loops: seat.teamLoops(),
+      loops: seat.teamLoops(scope.session),
       ...options.team,
     });
     const own = new Map<string, ToolText>();

@@ -177,7 +177,7 @@ export async function prepareTagCheck(core: JobCore, ask: Pick<JobAsk, "id" | "s
       let held: HeldSeat | undefined;
       try {
         held = await core.seats.memory({ user, session: scope.session }, settings.durable);
-        const turns = held.seat.teamLoops();
+        const turns = held.seat.teamLoops(scope.session);
         const chosen = await core.models.agentModel({ user, scope, connectionId: connection.id, model: null });
         model = chosen.model.id;
         for (let i = 0; i < settings.checkTurns && !signal.aborted; i++) {

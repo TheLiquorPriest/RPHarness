@@ -392,7 +392,7 @@ class StandingRecord implements SessionRecord {
       return {
         record: stretchRecord(record),
         loop,
-        loops: seat.teamLoops(),
+        loops: seat.teamLoops(this.session),
         ...(window !== undefined ? { window } : {}),
         ...(base !== undefined ? { since: base.turn, sinceAt: base.began } : {}),
         first: base === undefined && replayed.length === 0,

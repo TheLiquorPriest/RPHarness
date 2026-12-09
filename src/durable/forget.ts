@@ -1,27 +1,49 @@
 // Forgetting a session in its chat's database, and the press that compacts it (task 4.112; RPH's
-// `.scratch/lead/4p-90/design.md`, section 5.4). A session's conversations are those its keys name
-// (its lines and what was carried of them, a scene's lead, a talk thread's agents, a standing
-// session's work, a job's anchor), and pi durable takes them out with everything owned beneath them
-// (`Harness.forget`, the patch of the pinned package); what a branch made from them still sees stays.
+// `.scratch/lead/4p-90/design.md`, section 5.4). A forget leaves nothing of the session behind: every
+// conversation the harness made for its work and every record it kept for it or for a turn of it.
+// The session is a root session, and with it go the sessions whose root it is (the host's store names
+// each session's root): their lines and what was carried of them (`session:<id>`,
+// `carried:session:<id>`), a scene's lead (keyed by its session), a talk thread's agents
+// (`talk:<thread>:<agent>`), a standing session's work (`standing:<key>`), a job's anchor
+// (`job:<id>`), the runs apart from any call (`agent:<session>:<agent>`: the writer, a judge, a tag
+// check, a compaction's save and summary); every conversation owned beneath them goes with them in
+// pi durable's removal, and what a branch made from one still sees stays. Its records go in the same
+// step, every incarnation, live or retired: the keys of its conversations, its turns' batches and
+// pictures (`<session>:<turn>`), its jobs' records, a standing session's index, stretches, inbox,
+// windows and the texts no other session's window or stretch names, and the record of its earlier
+// database's carry, which a record that it was forgotten replaces, so no carry brings it back. A
+// conversation an earlier commit of this build's line made apart from any call before its key named
+// its session (`agent:<agent>`) is not found by a forget; no build that made one was given out.
+//
+// What is deleted is overwritten with zeros, not only unlinked (SQLite's `secure_delete`, on for every
+// database the harness opens, so what an earlier delete let go of is gone too), its room is
+// given back at once (`incremental_vacuum`: every chat's database is made with `auto_vacuum =
+// INCREMENTAL`), and its log is folded into it and emptied (`wal_checkpoint(TRUNCATE)`), so neither
+// the database's file nor its log holds what was forgotten.
+//
 // Nothing is forgotten while anything of the chat is at work, in this process (a hold of its seat by
 // a run or a read) or in its database (a task not ended, a submission queued): the answer names the
 // chat's sessions at work, and a prune tries again later.
 //
-// A forget is three steps that a kill may cut: first, in one commit, its keys are retired (no read
-// finds the session again) and what is to be taken out is written down (`rph.forgetting`); then pi
-// durable takes it out, in one transaction of its own; then the note is retired. A note a kill left
-// is finished the next time the chat's database is opened. Afterwards the room is given back at once
-// (`PRAGMA incremental_vacuum`: every chat's database is made with `auto_vacuum = INCREMENTAL`).
+// A forget is steps a kill may cut, each finished at the chat's next open from a note
+// (`rph.forgetting`, by the session) that holds ids and keys alone: first, in one commit, the keys of
+// the session's conversations are retired (no read finds it again) and the note written, `taking`;
+// then pi durable takes everything out in one transaction of its own; then, in one commit, the note
+// is `folding` and the record that the session was forgotten written; then the room is given back and
+// the log folded; then the note is taken out.
 //
 // The press that compacts the chat's database (`VACUUM`, its vacuum mode set incremental first, which
 // converts a database made before) holds every agent of the chat while it runs, and is refused while
 // any of them works, as a forget is.
-import { defineDocFamily, type ConversationId, type Cursor, type JsonObject } from "@earendil-works/pi-durable";
+import { defineDocFamily, type ConversationId, type Cursor, type JsonObject, type SessionDocumentAddress } from "@earendil-works/pi-durable";
 import type { CompactView, ForgetView, Log, SeatUnkept } from "../contract";
+import { CARRIED, CARRYING, type CarriedRecord } from "./carry";
+import { JOBS } from "./jobs";
 import { KEYS, type Seat } from "./seat";
-import { INDEX, ITEM, STRETCH, WINDOW, standingSession } from "./standing";
+import { INDEX, ITEM, STRETCH, TEXT, WINDOW, standingSession } from "./standing";
+import { PICTURES, TURNS } from "./turns";
 
-/** What a forget under way is to take out, by its session: finished at the chat's next open where a kill cut it. */
+/** A forget under way, by its session: its step, and what it takes out. */
 const FORGETTING = defineDocFamily<JsonObject, null>({
   kind: "rph.forgetting",
   version: 1,
@@ -31,28 +53,48 @@ const FORGETTING = defineDocFamily<JsonObject, null>({
   checkpointWhen: () => true,
 });
 
-/** The session a conversation's key belongs to; none for one of no session's (an agent's run apart from any call). `jobs`: each job's session, by its id. */
-function sessionOfKey(key: string, jobs: ReadonlyMap<string, string>): string | undefined {
-  if (key.startsWith("carried:session:")) return key.slice("carried:session:".length);
-  if (key.startsWith("session:")) return key.slice("session:".length);
+/** A forget's note (`rph.forgetting`): ids and keys alone. `earlier`: the record of the session's earlier database's carry, as the record that it was forgotten keeps it. */
+interface Note {
+  step: "taking" | "folding";
+  conversations: number[];
+  documents: SessionDocumentAddress[];
+  earlier?: { path: string; bytes: number; mtime: number };
+}
+
+/** Each session's root, by the session (the host's store); each job's session, by the job's id. */
+export interface Owners {
+  roots: ReadonlyMap<string, string>;
+  jobs: ReadonlyMap<string, string>;
+}
+
+/** The root session a conversation's key belongs to; none for one of no session's. */
+function rootOfKey(key: string, owners: Owners): string | undefined {
+  const root = (session: string | undefined): string | undefined => (session === undefined ? undefined : (owners.roots.get(session) ?? session));
+  if (key.startsWith("carried:session:")) return root(key.slice("carried:session:".length));
+  if (key.startsWith("session:")) return root(key.slice("session:".length));
   if (key.startsWith("standing:")) return standingSession(key.slice("standing:".length));
   if (key.startsWith("talk:")) {
     const rest = key.slice("talk:".length);
     const at = rest.lastIndexOf(":");
-    return at > 0 ? rest.slice(0, at) : undefined;
+    return at > 0 ? root(rest.slice(0, at)) : undefined;
   }
-  if (key.startsWith("job:")) return jobs.get(key.slice("job:".length));
-  if (key.startsWith("agent:") || key.startsWith("rig:")) return undefined;
+  if (key.startsWith("job:")) return root(owners.jobs.get(key.slice("job:".length)));
+  if (key.startsWith("agent:")) {
+    const rest = key.slice("agent:".length);
+    const at = rest.indexOf(":");
+    return at > 0 ? root(rest.slice(0, at)) : undefined;
+  }
+  if (key.startsWith("rig:")) return undefined;
   // A scene's lead is keyed by its session.
-  return key;
+  return root(key);
 }
 
-/** Every keyed conversation of the chat's database: its key, its id, and its session. */
-async function keyed(seat: Seat, jobs: ReadonlyMap<string, string>): Promise<{ key: string; id: ConversationId; session: string | undefined }[]> {
+/** Every keyed conversation of the chat's database that stands: its key, its id, and its root session. */
+async function keyed(seat: Seat, owners: Owners): Promise<{ key: string; id: ConversationId; session: string | undefined }[]> {
   const out: { key: string; id: ConversationId; session: string | undefined }[] = [];
   for (const key of await seat.keysOf(KEYS.definition.kind)) {
     const id = await seat.find(key, seat.own);
-    if (id !== undefined) out.push({ key, id, session: sessionOfKey(key, jobs) });
+    if (id !== undefined) out.push({ key, id, session: rootOfKey(key, owners) });
   }
   return out;
 }
@@ -84,25 +126,106 @@ async function atWork(seat: Seat, conversations: readonly { id: ConversationId; 
   return { any: true, sessions: [...sessions].sort() };
 }
 
-/** Finishes each forget a kill cut, from its note: what it was to take out is taken out, and the note retired. */
-export async function finishForgets(seat: Seat): Promise<void> {
-  for (const session of await seat.keysOf("rph.forgetting")) {
+/** The texts a document names by their SHA-256 (a window's things, a stretch's handed items), as the hex it is kept under. */
+function hashesIn(value: unknown, into: Set<string>): void {
+  for (const hash of JSON.stringify(value ?? null).match(/\b[0-9a-f]{64}\b/g) ?? []) into.add(hash);
+}
+
+function strings(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((one): one is string => typeof one === "string") : [];
+}
+
+/** Every record of the chat's database kept for `session` or for a turn of it, at its address, live or retired: what a forget takes out beside its conversations. */
+async function recordsOf(seat: Seat, session: string, keys: readonly string[], owners: Owners, carried: boolean): Promise<SessionDocumentAddress[]> {
+  const out: SessionDocumentAddress[] = keys.map((key) => ({ kind: KEYS.definition.kind, key }));
+  const root = (one: string): string => owners.roots.get(one) ?? one;
+  for (const kind of [TURNS.definition.kind, PICTURES.definition.kind]) {
+    for (const key of await seat.keysOf(kind, true)) {
+      const at = key.indexOf(":");
+      if (at > 0 && root(key.slice(0, at)) === session) out.push({ kind, key });
+    }
+  }
+  for (const key of await seat.keysOf(JOBS.definition.kind, true)) {
+    const of = owners.jobs.get(key);
+    if (of !== undefined && root(of) === session) out.push({ kind: JOBS.definition.kind, key });
+  }
+  if (carried) out.push({ kind: CARRIED.definition.kind, key: session });
+  // The notes of its earlier database's carries, retired once each was whole.
+  if ((await seat.keysOf(CARRYING.definition.kind, true)).includes(session)) out.push({ kind: CARRYING.definition.kind, key: session });
+  // A standing session's records: its index, and what it names.
+  const standing = keys.filter((key) => key.startsWith("standing:")).map((key) => key.slice("standing:".length));
+  if (standing.length > 0) {
+    const stretches = new Set<string>();
+    const items = new Set<string>();
+    const mine = new Set<string>();
+    for (const key of standing) {
+      out.push({ kind: INDEX.definition.kind, key });
+      const index = await seat.harness.snapshot(INDEX, key, seat.own);
+      for (const one of index?.stretches ?? []) stretches.add(one);
+      for (const one of [...(index?.inbox ?? []), ...(index?.open ?? [])]) items.add(one);
+    }
+    for (const stretch of stretches) {
+      const record = await seat.harness.snapshot(STRETCH, stretch, seat.own);
+      for (const one of strings(record?.["took"])) items.add(one);
+      hashesIn(record?.["handed"], mine);
+      hashesIn(await seat.harness.snapshot(WINDOW, stretch, seat.own), mine);
+      out.push({ kind: STRETCH.definition.kind, key: stretch }, { kind: WINDOW.definition.kind, key: stretch });
+    }
+    for (const item of items) out.push({ kind: ITEM.definition.kind, key: item });
+    // A text is kept once for every window that names it: one another session's window or stretch names stays.
+    if (mine.size > 0) {
+      for (const stretch of await seat.keysOf(WINDOW.definition.kind)) {
+        if (stretches.has(stretch)) continue;
+        const others = new Set<string>();
+        hashesIn(await seat.harness.snapshot(WINDOW, stretch, seat.own), others);
+        hashesIn((await seat.harness.snapshot(STRETCH, stretch, seat.own))?.["handed"], others);
+        for (const hash of others) mine.delete(hash);
+      }
+      for (const hash of mine) out.push({ kind: TEXT.definition.kind, key: hash });
+    }
+  }
+  return out;
+}
+
+/** Takes out what the note names, gives the room back, folds the log, and takes the note out, from the step it stands at. */
+async function finish(seat: Seat, session: string, note: Note, now: () => number): Promise<void> {
+  if (note.step === "taking") {
+    // Those already gone (a forget a kill cut after its removal) are passed over: pi durable answers an unknown one as none to take.
+    const conversations: ConversationId[] = [];
+    for (const id of note.conversations) if ((await seat.harness.conversation(id as ConversationId, seat.own)) !== undefined) conversations.push(id as ConversationId);
+    const taken = await seat.harness.forget(conversations, { documents: note.documents }, seat.own);
+    if (taken.status !== "forgotten") throw new Error(`pi durable did not take the session's records out: ${taken.status}.`);
+    await seat.harness.commit(async (tx) => {
+      (await tx.doc(FORGETTING, session, null))["step"] = "folding";
+      if (note.earlier !== undefined) {
+        const forgotten: CarriedRecord = { ...note.earlier, at: now(), forgotten: now() };
+        const doc = await tx.doc(CARRIED, session, null);
+        for (const [key, value] of Object.entries(forgotten)) doc[key] = value;
+      }
+    }, seat.own);
+  }
+  if (!(await seat.vacuum(false))) throw new Error("Its database's log could not be folded: another connection reads it.");
+  await seat.harness.forget([], { documents: [{ kind: FORGETTING.definition.kind, key: session }] }, seat.own);
+}
+
+/** Finishes each forget a kill cut, from its note, at the step it stood at. */
+export async function finishForgets(seat: Seat, now: () => number): Promise<void> {
+  for (const session of await seat.keysOf(FORGETTING.definition.kind)) {
     const note = await seat.harness.snapshot(FORGETTING, session, seat.own);
-    const ids = Array.isArray(note?.["conversations"]) ? (note["conversations"] as number[]) : [];
-    if (ids.length > 0) await seat.harness.forget(ids as ConversationId[], undefined, seat.own);
-    await seat.harness.commit(async (tx) => tx.retireDoc(FORGETTING, session), seat.own);
+    if (note !== undefined) await finish(seat, session, note as unknown as Note, now);
   }
 }
 
-/** What a forget is told of the chat and the session: who and which, its jobs' sessions by their ids, its sessions at work in this process, an earlier store of it not carried yet, and where to log. */
+/** What a forget is told of the chat and the session: who and which, each session's root and each job's session, its sessions at work in this process, an earlier store of it not carried yet, the clock, and where to log. */
 export interface ForgetOptions {
   user: string;
   chat: string;
   session: string;
   plan: boolean;
-  jobs: ReadonlyMap<string, string>;
+  owners: Owners;
   working: readonly string[];
   uncarried?: SeatUnkept;
+  now: () => number;
   log: Log;
 }
 
@@ -110,45 +233,37 @@ export interface ForgetOptions {
 export async function forgetSession(seat: Seat, options: ForgetOptions): Promise<ForgetView> {
   const { session } = options;
   const extra = options.uncarried !== undefined ? { uncarried: options.uncarried } : {};
-  const all = await keyed(seat, options.jobs);
+  const all = await keyed(seat, options.owners);
   const mine = all.filter((one) => one.session === session);
-  if (mine.length === 0) return { session, refused: "none", ...extra };
+  const keys = (await seat.keysOf(KEYS.definition.kind, true)).filter((key) => rootOfKey(key, options.owners) === session);
+  const carried = await seat.harness.snapshot(CARRIED, session, seat.own);
+  // Its earlier database carried: the record that it was forgotten takes the place of the carry's. One not carried keeps its record (its path and why), and is tried again.
+  const earlier = typeof carried?.["path"] === "string" && carried["carried"] !== undefined ? { path: carried["path"], bytes: Number(carried["bytes"]), mtime: Number(carried["mtime"]) } : undefined;
+  const documents = await recordsOf(seat, session, keys, options.owners, earlier !== undefined);
+  if (mine.length === 0 && documents.length === 0) return { session, refused: "none", ...extra };
   const work = await atWork(seat, all);
   if (options.working.length > 0 || work.any) return { session, refused: "working", sessions: [...new Set([...options.working, ...work.sessions])].sort() };
   const ids = mine.map((one) => one.id);
-  const planned = await seat.harness.forget(ids, { plan: true }, seat.own);
+  const planned = await seat.harness.forget(ids, { plan: true, documents }, seat.own);
   if (planned.status === "unsupported") return { session, refused: "unsupported" };
   if (planned.status === "busy") return { session, refused: "working", sessions: [...work.sessions] };
   if (planned.status === "not_found") return { session, refused: "none", ...extra };
-  const view = (done: boolean, footprint: { conversations: number; entries: number; bytes: number }): ForgetView => ({ session, conversations: footprint.conversations, entries: footprint.entries, bytes: footprint.bytes, done, ...extra });
-  if (options.plan) return view(false, planned.footprint);
-  // A standing session's own records go with it, its window's texts, shared by content, stay.
-  const standing = mine.find((one) => one.key.startsWith("standing:"))?.key.slice("standing:".length);
-  const index = standing !== undefined ? await seat.harness.snapshot(INDEX, standing, seat.own) : undefined;
+  const view = (done: boolean): ForgetView => ({ session, conversations: planned.footprint.conversations, entries: planned.footprint.entries, bytes: planned.footprint.bytes, done, ...extra });
+  if (options.plan) return view(false);
+  const note: Note = { step: "taking", conversations: ids.map((id) => id as number), documents, ...(earlier !== undefined ? { earlier } : {}) };
   await seat.harness.commit(async (tx) => {
     for (const one of mine) await tx.retireDoc(KEYS, one.key);
-    if (standing !== undefined && index !== undefined) {
-      for (const stretch of index.stretches) {
-        await tx.retireDoc(STRETCH, stretch);
-        await tx.retireDoc(WINDOW, stretch);
-      }
-      for (const item of index.inbox) await tx.retireDoc(ITEM, item);
-      await tx.retireDoc(INDEX, standing);
-    }
-    const note = await tx.doc(FORGETTING, session, null);
-    note["conversations"] = ids.map((id) => id as number);
+    const doc = await tx.doc(FORGETTING, session, null);
+    for (const [key, value] of Object.entries(note)) doc[key] = JSON.parse(JSON.stringify(value)) as JsonObject;
   }, seat.own);
-  const done = await seat.harness.forget(ids, undefined, seat.own);
-  await seat.harness.commit(async (tx) => tx.retireDoc(FORGETTING, session), seat.own);
-  await seat.vacuum(false);
-  const footprint = done.status === "forgotten" ? done.footprint : planned.footprint;
-  options.log.info("A session was forgotten from its chat's database.", { user: options.user, chat: options.chat, session, conversations: footprint.conversations, entries: footprint.entries, bytes: footprint.bytes });
-  return view(true, footprint);
+  await finish(seat, session, note, options.now);
+  options.log.info("A session was forgotten from its chat's database.", { user: options.user, chat: options.chat, session, conversations: planned.footprint.conversations, entries: planned.footprint.entries, bytes: planned.footprint.bytes });
+  return view(true);
 }
 
 /** Compacts the chat's database whole on `seat`, unless anything of the chat is at work. */
-export async function compactChat(seat: Seat, options: { user: string; chat: string; working: readonly string[]; jobs: ReadonlyMap<string, string>; bytes: () => number; log: Log }): Promise<CompactView> {
-  const work = await atWork(seat, await keyed(seat, options.jobs));
+export async function compactChat(seat: Seat, options: { user: string; chat: string; working: readonly string[]; owners: Owners; bytes: () => number; log: Log }): Promise<CompactView> {
+  const work = await atWork(seat, await keyed(seat, options.owners));
   if (options.working.length > 0 || work.any) return { refused: "working", sessions: [...new Set([...options.working, ...work.sessions])].sort() };
   const before = options.bytes();
   await seat.vacuum(true);

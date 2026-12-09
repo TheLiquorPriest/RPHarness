@@ -39,7 +39,7 @@ function withViews(inner: TurnEvents): TurnEvents {
 
 async function newsStage(given: string[], answers: Parameters<typeof stage>[0]["answers"]) {
   const warden = `---\nname: warden\ndescription: Fixture warden.\nmodel: default\nstanding: true\ntools: [window]\ngiven: ${JSON.stringify(given)}\n---\nFixture warden: keep the door.\n`;
-  const s = (open = await stage({ files: { ".agents/chief.md": LEAD, ".agents/warden.md": warden }, events: withViews, answers }));
+  const s = (open = await stage({ durable: true, files: { ".agents/chief.md": LEAD, ".agents/warden.md": warden }, events: withViews, answers }));
   const play = async (turn: string, parent: string | null) => {
     const req = request(turn, { lead: "chief", ...(parent !== null ? { parent } : {}) });
     await s.host.givePrompt(req.scope, { messages: req.prompt }, parent);

@@ -64,6 +64,7 @@ test("once close resolves nothing of the harness writes again: a stretch under w
   const look: { closed: boolean; slow?: Promise<void> } = { closed: false };
   const after: string[] = [];
   const s = await stageAt(dir, {
+    durable: true,
     around: (env) => watched(env, look, after),
     files: FILES,
     answers: [
@@ -116,7 +117,7 @@ test("once close resolves nothing of the harness writes again: a stretch under w
   expect(s.logged.slice(logged)).toEqual([]);
   expect(held.isOpen).toBe(false);
 
-  const again = await stageAt(kept, { files: FILES, answers: [] });
+  const again = await stageAt(kept, { durable: true, files: FILES, answers: [] });
   open.push(again);
   const views = await again.harness.sessions.standing(USER, CHAT);
   expect(views.find((view) => view.key === "gm")).toMatchObject({ stretches: 2, state: "idle", waiting: { words: 0, payloads: 0 }, last: { turn: "t1", status: "done", words: "Fixture ruling: the harbor is quiet." } });

@@ -3,7 +3,7 @@
 // holding the kit's seed; the lead runs it in both suites (§18.2). A host whose ports are built
 // apart (each by its own lane) runs one area at a time against the one port it needs, with
 // `runKitPart`; the cases that need two ports at once run only for a whole host. The parts that
-// play the harness over a whole host (`standing`, `say`, `windows`, `approvals`) run with the areas, or one at a
+// play the harness over a whole host (`standing`, `say`, `windows`, `approvals`, `start`) run with the areas, or one at a
 // time with `runKitPlay`, each case on a host of its own over the play seed; the host declares what
 // it gives of the optional ports they need (`KitGives`), and a case that needs one it does not give
 // is not asked, and says so.
@@ -25,6 +25,7 @@ import { gaveCases, type KitGives } from "./play";
 import { promptCases } from "./prompt";
 import { sayCases } from "./say";
 import { KIT_SEED } from "./seed";
+import { startCases } from "./start";
 import { standingCases } from "./standing";
 import { storeCases, traceCases } from "./store";
 import { windowCases } from "./windows";
@@ -39,7 +40,7 @@ export type { KitFile, KitMessage, KitPrompt, KitPromptMessage, KitSeed } from "
 export { KIT_SEED } from "./seed";
 
 /** The parts that play the harness over a whole host, in the order a whole host runs them. */
-export const KIT_PLAY_PARTS = ["standing", "say", "windows", "approvals"] as const;
+export const KIT_PLAY_PARTS = ["standing", "say", "windows", "approvals", "start"] as const;
 
 export type KitPlayPart = (typeof KIT_PLAY_PARTS)[number];
 
@@ -63,6 +64,7 @@ const PLAY_CASES: Record<KitPlayPart, (make: KitFactory, gives: KitGives) => voi
   say: sayCases,
   windows: windowCases,
   approvals: approvalCases,
+  start: startCases,
 };
 
 /** The ports of a whole host that the areas run against. */

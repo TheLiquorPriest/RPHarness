@@ -15,6 +15,7 @@ import { Seat } from "../../src/durable/seat";
 import { SeatBehind, SeatCopyFailed, type SeatMigrationRefused } from "../../src/durable/sqlite";
 import { CHARACTER, CHAT, request, stageAt } from "../harness/support";
 import { FIXTURE_FILES, FIXTURE_REPLY } from "./fixtures/pi-schema-turn";
+import { modelsNamed, rewritten, rowsOf } from "./earlier";
 
 const FIXTURE = join(import.meta.dir, "fixtures", "pi-schema-2", "rph.sqlite");
 /** Pi durable's tables, every row of which a copy keeps as the database held it. */
@@ -58,6 +59,13 @@ function open(file: string, readOnly = false): Promise<Seat> {
 test("a database pi durable 1.7.0 wrote is kept beside itself as it stood, then opened on this pi durable, and its session goes on", async () => {
   const before = contents(await laid(join(dir, "before")));
   expect(before.version).toBe(2);
+  // The same database as this build opens it, moved to this pi durable's schema, before anything runs on it: every conversation on the seat's own model of that build.
+  const opened = await laid(join(dir, "opened"));
+  await (await open(opened)).close();
+  const rested = rowsOf(opened);
+  const named = await modelsNamed(opened);
+  expect(named.length).toBeGreaterThan(1);
+  expect(new Set(named)).toEqual(new Set(["rph/seat"]));
   // At the chat's place: a chat's database an earlier pi durable wrote.
   const folder = join(dir, "files", "chats", CHARACTER, CHAT);
   const file = await laid(folder);
@@ -87,6 +95,9 @@ test("a database pi durable 1.7.0 wrote is kept beside itself as it stood, then 
     } finally {
       await seat.close();
     }
+    // The scene's conversation went on on the real model; every other, at rest, names the model it ran on. Nothing the earlier build wrote is rewritten but the scene's run state, which its run moves on.
+    expect((await modelsNamed(file)).sort()).toEqual([...named.slice(1), `rig/${s.model.model.id}`].sort());
+    expect(rewritten(rested, rowsOf(file))).toEqual({ conversations: [], entries: [], documents: [], document_revisions: ["pi.live"], tasks: [], submissions: [] });
   } finally {
     await s.close();
   }

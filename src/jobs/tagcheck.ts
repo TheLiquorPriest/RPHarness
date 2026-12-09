@@ -185,7 +185,7 @@ export async function prepareTagCheck(core: JobCore, ask: Pick<JobAsk, "id" | "s
           const agent: AgentRef = { id: core.ids(), definition: TAG_CHECK, parent: ref.id, job: ask.id };
           const session = core.ids();
           const loop = await turns.own(agent);
-          const runner = new AgentRunner({ agent, trace, model: chosen.model, streamFn: chosen.streamFn, connection: connection.name, session, thinkingLevel: chosen.thinkingLevel, instructions, terms: callTerms(settings), texts: { continueAfterRule: () => "" }, turn: budget, operation: "tag-check", loop });
+          const runner = new AgentRunner({ agent, trace, model: chosen.model, streamFn: chosen.streamFn, ...(chosen.next !== undefined ? { next: chosen.next } : {}), connection: connection.name, session, thinkingLevel: chosen.thinkingLevel, instructions, terms: callTerms(settings), texts: { continueAfterRule: () => "" }, turn: budget, operation: "tag-check", loop });
           const work = runner.start({ messages: [userMessage(played[i % played.length] ?? "", env.clock.now())] });
           const stop = (): void => work.stop();
           signal.addEventListener("abort", stop, { once: true });

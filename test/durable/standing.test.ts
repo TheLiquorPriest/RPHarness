@@ -4,7 +4,8 @@
 // alone, and the swiped attempt shown again from its own; a stretch of an earlier turn that ran after
 // a later one laid after the later one's work on its line; a flipped earlier swipe; a stretch killed
 // in the middle, settled `cut` with its inbox whole when its database is opened again (this file run
-// again as the process that is killed, `STANDING_CHILD`); and a branch's first open, which copies the
+// again as the process that is killed, `STANDING_CHILD`), and the same left by the build before the
+// seat ran on the real model (`STANDING_EARLIER`); and a branch's first open, which copies the
 // source's database and starts as it stood at the branch point. What a stretch was handed is held
 // only while the work holds the input that carried it: a compaction's summary in its place, or a
 // stop before it was laid, holds none of it, and a stretch stopped so gives its words back. Every text is invented.
@@ -21,6 +22,7 @@ import type { RequestPoint } from "../../src/loop/types";
 import type { KeptWindow } from "../../src/loop/window";
 import type { HandedItems, LineOf, SessionRecord } from "../../src/standing/api";
 import { rigAgent, said, textOf, tool, user } from "../loop/support";
+import { asEarlierBuild, modelsNamed, rewritten, type Rows, rowsOf } from "./earlier";
 
 const KEY = "keeper:c-7";
 const SETTINGS: SeatSettings = { progressMs: 100, persistWithinMs: 1000, resumeJobs: false, synchronous: "normal" };
@@ -53,7 +55,8 @@ async function stretch(record: SessionRecord, turn: string, on: LineOf, words: s
 }
 
 if (process.env.STANDING_CHILD !== undefined) {
-  // The process that is killed: two items given, a stretch that takes the first, a call that ran, and its next request, where it says so and waits.
+  // The process that is killed: two items given, a stretch that takes the first, a call that ran, and its next request, where it says so and waits. `STANDING_EARLIER`: as the build before the seat ran on the real model.
+  if (process.env.STANDING_EARLIER !== undefined) asEarlierBuild();
   const port = portOver(process.env.STANDING_CHILD);
   const records = new StandingRecords(new Seats(port, LOG, SETTINGS), port, () => SETTINGS, LOG, machineClock);
   const record = await records.open(scopeOf("c-1"), KEY);
@@ -77,10 +80,10 @@ if (process.env.STANDING_CHILD !== undefined) {
     dir = undefined;
   });
 
-  async function made(): Promise<{ records: StandingRecords; port: DurablePort }> {
+  async function made(log: Log = LOG): Promise<{ records: StandingRecords; port: DurablePort }> {
     dir = await mkdtemp(join(tmpdir(), "rph-standing-"));
     const port = portOver(dir);
-    seats = new Seats(port, LOG, SETTINGS);
+    seats = new Seats(port, log, SETTINGS);
     return { records: new StandingRecords(seats, port, () => SETTINGS, LOG, machineClock), port };
   }
 
@@ -199,9 +202,11 @@ if (process.env.STANDING_CHILD !== undefined) {
     expect(four.sent.filter((one) => one === "user:The dog is loose.")).toHaveLength(1);
   });
 
-  test("a stretch killed in the middle is settled `cut` when its database is opened again: its work and the item it took stand, the other waits, its window is kept", async () => {
-    const { records } = await made();
-    const child = Bun.spawn([process.execPath, import.meta.path], { env: { ...process.env, STANDING_CHILD: dir! }, stdout: "pipe", stderr: "inherit" });
+  /** A stretch killed in the middle, by this build or (`earlier`) the one before the seat ran on the real model, its database opened again: what the stretch after it is sent, and the words logged. */
+  async function cutAndGoneOn(earlier: boolean): Promise<{ sent: string[]; logged: string[]; file: string; before: Rows | undefined }> {
+    const logged: string[] = [];
+    const { records, port } = await made({ ...LOG, warn: (message) => void logged.push(message) });
+    const child = Bun.spawn([process.execPath, import.meta.path], { env: { ...process.env, STANDING_CHILD: dir!, ...(earlier ? { STANDING_EARLIER: "1" } : {}) }, stdout: "pipe", stderr: "inherit" });
     const reader = child.stdout.getReader();
     let heard = "";
     while (!heard.includes("asked")) {
@@ -212,6 +217,9 @@ if (process.env.STANDING_CHILD !== undefined) {
     child.kill(9);
     await child.exited;
     expect(heard).toContain("asked");
+    const file = await port.file({ user: "u-1", chat: "c-1", session: "st-keeper-c-7" });
+    const before = earlier ? rowsOf(file) : undefined;
+    if (earlier) expect(await modelsNamed(file)).toEqual(["rph/seat"]);
 
     const record = await records.open(scopeOf("c-1"), KEY);
     const [cut] = await record.settle();
@@ -227,8 +235,28 @@ if (process.env.STANDING_CHILD !== undefined) {
     const rig = await rigAgent({ id: "keeper-1", definition: "keeper" }, [{ pieces: [{ text: "Trimmed." }] }], { loop: begun.loop, tools: [tool("note_read", async () => said("The oil is low."))] });
     await rig.runner.start({ messages: [user("And trim the wick.")] }).done;
     await record.end(begun.record.id, "done", { usage: USAGE, words: "Trimmed." });
-    expect(rig.scripted.requests[0]!.messages.filter((message) => message.role !== "system").map((message) => `${message.role}:${textOf(message)}`)).toEqual(["user:Light the lamp.", "assistant:", "toolResult:The oil is low.", "user:And trim the wick."]);
     expect(await record.waiting(line("t1"))).toEqual([]);
+    return { sent: rig.scripted.requests[0]!.messages.filter((message) => message.role !== "system").map((message) => `${message.role}:${textOf(message)}`), logged, file, before };
+  }
+
+  const SENT = ["user:Light the lamp.", "assistant:", "toolResult:The oil is low.", "user:And trim the wick."];
+
+  test("a stretch killed in the middle is settled `cut` when its database is opened again: its work and the item it took stand, the other waits, its window is kept", async () => {
+    expect((await cutAndGoneOn(false)).sent).toEqual(SENT);
+  });
+
+  test("a stretch an earlier build left at work is ended as its database is opened, in its own words, and settled `cut` as one this build left: the next stretch goes on from its record on the real model, and nothing the earlier build wrote is rewritten", async () => {
+    const { sent, logged, file, before } = await cutAndGoneOn(true);
+    expect(sent).toEqual(SENT);
+    expect(logged.filter((message) => message === "A run an earlier build left at work was ended as its database was opened; the turn, job, talk or standing session it was part of goes on from its record, where it can still be gone on with.")).toHaveLength(1);
+    expect(logged.filter((message) => message.startsWith("A run a restart cut off was ended"))).toEqual([]);
+    await seats!.close();
+    seats = undefined;
+    expect(await modelsNamed(file)).toEqual(["rig/model-of-keeper-1"]);
+    const changed = rewritten(before!, rowsOf(file));
+    expect({ conversations: changed.conversations, entries: changed.entries, documents: changed.documents }).toEqual({ conversations: [], entries: [], documents: [] });
+    // What moved is pi durable's control of the run the open ended, and the session's own record as it settles a stretch cut and the next takes its item, as for one this build left.
+    expect(new Set([...changed.document_revisions, ...changed.tasks])).toEqual(new Set(["pi.live", "pi.generation", "rph.inbox", "rph.stretch", "rph.standing"]));
   });
 
   test("a branch's first open copies the source chat's database, and its stretch starts as the source stood at the branch point", async () => {

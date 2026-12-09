@@ -32,10 +32,10 @@
 // files. A text the file does not have leaves the answer empty.
 import { runToolCall, type AfterToolCallContext, type AfterToolCallResult, type AgentEvent, type AgentMessage, type AgentOptions, type AgentRequestUpdate, type AgentTool, type AgentToolResult, type AgentTurnContext, type AgentTurnDecision, type BeforeToolCallContext, type BeforeToolCallResult, type StreamFn, type ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { calculateCost } from "@earendil-works/pi-ai/models";
-import { contentText, createAssistantMessageEventStream, createInitialSystemMessage, getCurrentTools, isContextOverflow, toToolDeclaration, type Api, type AssistantMessage, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type SystemMessage, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
+import { contentText, createAssistantMessageEventStream, createInitialSystemMessage, getCurrentTools, isContextOverflow, toToolDeclaration, type Api, type AssistantMessage, type AssistantMessageEventStream, type Message, type Model, type ModelThinkingLevel, type SimpleStreamOptions, type SystemMessage, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
 import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, LimitName, ReaderSource, RequestPart, RuleAction, SentItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage, UsageCost } from "../contract";
 import { askedWaitOf, failureOf, retried, retriesOf, retryWait, type CallFailure, type FailureFacts } from "../model/failure";
-import type { CacheShape, LayerEvent, LayerOptions } from "../model/source";
+import type { CacheShape, LayerEvent, LayerOptions, NextModel } from "../model/source";
 import { estimateOf, promptChars, promptTokens, type ProviderCount, requestTokens, tokensOf } from "../model/tokens";
 import { ratioOn } from "../model/ratio";
 import { addUsage, Budget, countLimit, emptyUsage, type Left, type Room, usageOf } from "./budget";
@@ -101,6 +101,8 @@ export interface RunnerOptions {
   model: Model<Api>;
   /** The model call: the model layer's, or a scripted model's. */
   streamFn: StreamFn;
+  /** The model its next call goes on as its connection stands now (`AgentModel.next`): what its loop's conversation is configured to before that call. Absent: always `model`. */
+  next?: () => Promise<NextModel>;
   /** The connection the model is reached through, for the trace. */
   connection: string;
   /**
@@ -451,7 +453,7 @@ export class AgentRunner {
   constructor(options: RunnerOptions) {
     this.agent = options.agent;
     this.#o = options;
-    this.#on = { model: options.model, streamFn: options.streamFn, connection: options.connection, ...(options.thinkingLevel !== undefined ? { thinkingLevel: options.thinkingLevel } : {}), ...(options.effortSet !== undefined ? { effortSet: options.effortSet } : {}) };
+    this.#on = { model: options.model, streamFn: options.streamFn, ...(options.next !== undefined ? { next: options.next } : {}), connection: options.connection, ...(options.thinkingLevel !== undefined ? { thinkingLevel: options.thinkingLevel } : {}), ...(options.effortSet !== undefined ? { effortSet: options.effortSet } : {}) };
     this.#clock = options.trace.clock;
     this.#count = { terms: options.terms, connection: options.connection };
     options.trace.counts(options.agent.id, this.#count);
@@ -484,6 +486,9 @@ export class AgentRunner {
     };
     this.#pi = options.loop(made, [...this.#tools.values()], (tool) => options.texts.unfinished?.({ tool }));
     this.#pi.subscribe((event) => this.#onEvent(event));
+    // Its loop's conversation is configured to its model at the level its calls are sent at; its runs wait on it (a seat's).
+    // A configuration that failed fails the run that waits on it, with its cause.
+    this.#configure(options.model, levelOf(this.#on.thinkingLevel, this.#on.effortSet)).catch(() => undefined);
   }
 
   /** What is left under its own limits on calls, tool rounds and tokens (the fact `limits.left`): none where it has none. */
@@ -675,6 +680,7 @@ export class AgentRunner {
     let failure: string | undefined;
     while (next !== undefined) {
       try {
+        await this.#follow();
         await next();
       } catch (error) {
         failure = error instanceof Error ? error.message : String(error);
@@ -1008,6 +1014,43 @@ export class AgentRunner {
     return this.#pi.state.messages.length === 0 ? () => this.#pi.prompt([]) : () => this.#pi.continue();
   }
 
+  /** What its loop's conversation was last configured to (`#configure`). */
+  #configured: { provider: string; id: string; level: ThinkingLevel | null } | undefined;
+
+  /** Configures its loop's conversation to `model` at `level`, where it is not configured so already: no change, no write. */
+  #configure(model: Model<Api>, level: ThinkingLevel | null): Promise<void> {
+    const was = this.#configured;
+    if (was !== undefined && was.provider === model.provider && was.id === model.id && was.level === level) return Promise.resolve();
+    this.#configured = { provider: model.provider, id: model.id, level };
+    return this.#pi.configure(model, level);
+  }
+
+  /**
+   * Before its next call (the end of a round, an answer the work goes on after, a run's start), its
+   * loop's conversation is configured to the model that call goes on, where that is not the one it is
+   * configured to: a setting's model for that call; else the one its connection gives now (a stand-in
+   * for a connection removed, its model changed), where the model layer can say (`RunsOn.next`); else
+   * its own. pi durable looks the model up before the request hook, so it is done here, not there.
+   * Where the model layer cannot say (no connection to run on), the call says why itself.
+   */
+  async #follow(): Promise<void> {
+    const on = this.#on;
+    const setting = this.#o.settings?.({ agent: this.agent, call: this.#calls + 1, model: on.model.id });
+    let model = setting?.model;
+    let level: ThinkingLevel | null = setting?.effort ?? levelOf(on.thinkingLevel, on.effortSet);
+    if (model === undefined) {
+      let next: NextModel | undefined;
+      try {
+        next = await on.next?.();
+      } catch {
+        next = undefined;
+      }
+      model = next?.model ?? on.model;
+      if (next !== undefined && setting?.effort === undefined) level = levelOf(next.thinkingLevel, next.asked);
+    }
+    await this.#configure(model, level);
+  }
+
   /**
    * A refused call whose tries are spent, on an agent given a connection for refusals: once in its
    * life it is moved there (`RunnerOptions.fallback`), and every call of its goes there from then on;
@@ -1031,6 +1074,8 @@ export class AgentRunner {
     }
     this.#on = found;
     this.#count.connection = found.connection;
+    // Its conversation is configured to the connection it moved to before the call goes again.
+    await this.#configure(found.model, levelOf(found.thinkingLevel, found.effortSet));
     this.#emit(stint, { kind: "call_fallback", call: this.#calls, failure: failure.kind, from, to: { connection: found.connection, model: found.model.id } });
     return true;
   }
@@ -1710,7 +1755,15 @@ export class AgentRunner {
     return { terminate: true };
   }
 
+  /** pi's `finishTurn`: what the work does after a message (`#turnDecision`); where it goes on, its conversation follows the model its next call goes on first (`#follow`). */
   async #finishTurn(turn: AgentTurnContext): Promise<AgentTurnDecision | undefined> {
+    const decision = await this.#turnDecision(turn);
+    const stint = this.#stint;
+    if (decision?.action !== "end" && turn.message.stopReason !== "error" && turn.message.stopReason !== "aborted" && stint !== undefined && stint.halt === undefined) await this.#follow();
+    return decision;
+  }
+
+  async #turnDecision(turn: AgentTurnContext): Promise<AgentTurnDecision | undefined> {
     const stint = this.#stint;
     if (stint === undefined) return undefined;
     await this.#boundReworded(stint);
@@ -2209,4 +2262,10 @@ function partsCall(messages: readonly AgentMessage[], from: number, to: number):
     if (message.role === "assistant") for (const part of message.content) if (part.type === "toolCall") calls.add(part.id);
   }
   return messages.some((message, at) => message.role === "toolResult" && calls.has(message.toolCallId) !== (at >= from && at < to));
+}
+
+/** The level an agent's conversation is configured to: the one its calls are sent at, or none (the provider's own default) where nothing was set and nothing is sent. */
+function levelOf(sent: ThinkingLevel | undefined, set: Effort | ModelThinkingLevel | undefined): ThinkingLevel | null {
+  const level = sent ?? "off";
+  return set === undefined && level === "off" ? null : level;
 }

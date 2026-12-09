@@ -20,8 +20,9 @@
 //   (`jobs.start`, `live.pause`, ...), which both repositories' call-site tests read, so a member
 //   renamed in the contract or called by anything but a press fails them loudly (C-24).
 // - `placeOf`: the form of the place a connection's key and headers' values were given for (its
-//   provider and its address's origin and path), so a host that writes keys for the layer (the
-//   migration) writes their places as the layer records them (C22, R-53).
+//   provider, its address's origin and path, and the settings its key setup asks beside the key
+//   that the address does not hold), so a host that writes keys for the layer (the migration)
+//   writes their places as the layer records them (C22, R-53).
 // - `runPattern`: the one pattern facility (R-55): a pattern's first match in a text, run where it
 //   is stopped after the time given, so a host's own searches (RPE's grep) never refuse a pattern
 //   for being slow and never stall its process.

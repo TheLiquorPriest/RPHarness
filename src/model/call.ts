@@ -776,7 +776,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       const unsaid = placed === undefined ? [] : (Object.keys(ask.sampling) as SamplingName[]).filter((name) => ask.sampling[name] !== undefined && !placed.has(name) && !deps.dropped.has(JSON.stringify([connection.id, name])));
       if (unsaid.length > 0) {
         for (const name of unsaid) deps.dropped.add(JSON.stringify([connection.id, name]));
-        deps.warn("A sampling value is set that its connection's API does not take; it is not sent.", { connection: connection.name, api: model.api, names: unsaid });
+        deps.warn("A sampling value is set that its connection's API or its model does not take; it is not sent.", { connection: connection.name, api: model.api, names: unsaid });
       }
       return going;
     };

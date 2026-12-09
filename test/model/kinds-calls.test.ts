@@ -9,6 +9,7 @@ import type { Message } from "@earendil-works/pi-ai";
 import type { ConnectionsDoc, SecretsDoc } from "../../src/contract";
 import type { Rig } from "./support";
 import { Switches, anthropicStream, anthropicTurn, bodyOf, call, chatStream, chunk, eventStream, rig, textOf, USER } from "./support";
+import { waitingConnections } from "../../src/hosts/folder/cli";
 import { placeOf } from "../../src/model/place";
 
 const KEY = "cf-invented-0123456789abcdefghij";
@@ -82,10 +83,25 @@ describe("a key held to its place", () => {
     expect(r.sent).toEqual([]);
     const there = { kind: "connection" as const, name: "Gateway", target: placeOf("cloudflare-ai-gateway", "https://gateway.ai.cloudflare.com/v1/acct-elsewhere-0002/quay-gateway") };
     expect(switches.asked).toContainEqual(there);
+    // The command line shows the waiting key at the place the layer keeps, the one its switch is set on.
+    expect(waitingConnections((await r.layer.api.list(USER)).connections)).toEqual([{ kind: "connection", name: "Gateway", runs: there.target, state: "waiting", where: "connections" }]);
     switches.switchOn(USER, there);
     expect((await call(agent, ASK)).stopReason).toBe("stop");
     expect(r.sent[0]?.url).toBe("https://gateway.ai.cloudflare.com/v1/acct-elsewhere-0002/quay-gateway/anthropic/v1/messages?beta=true");
     expect((r.store.secretsDoc as SecretsDoc).places).toEqual({ [saved.id]: there.target });
+  });
+
+  test("a place counts the settings a key's setup asks beside it that its address does not hold, by their values, and no setting nobody asks", () => {
+    const address = "https://harbour.example.net/v1";
+    const asked = ["HARBOUR_REGION", "HARBOUR_ZONE"];
+    const north = placeOf("harbour-cloud", address, asked, { HARBOUR_REGION: "north", HARBOUR_ZONE: "b" });
+    // Two connections whose asked settings differ have two places.
+    expect(placeOf("harbour-cloud", address, asked, { HARBOUR_REGION: "south", HARBOUR_ZONE: "b" })).not.toBe(north);
+    expect(placeOf("harbour-cloud", address, asked, { HARBOUR_REGION: "north" })).not.toBe(north);
+    // A setting nobody asks changes none, nor does the order the settings come in.
+    expect(placeOf("harbour-cloud", address, asked, { HARBOUR_ZONE: "b", HARBOUR_NOTE: "the quay", HARBOUR_REGION: "north" })).toBe(north);
+    expect(placeOf("harbour-cloud", address, [], { HARBOUR_REGION: "north", HARBOUR_ZONE: "b" })).toBe(placeOf("harbour-cloud", address));
+    expect(north).toBe('["harbour-cloud","https://harbour.example.net/v1",{"HARBOUR_REGION":"north","HARBOUR_ZONE":"b"}]');
   });
 
   test("a setting its provider does not ask, written into the document by hand, is never handed on: the key goes to the connection's own address with no switch asked, the setting is said once by its name, and it stays in the document", async () => {
@@ -120,6 +136,8 @@ describe("what a save refuses", () => {
   });
 });
 
+const UNSENT = "A sampling value is set that its connection's API or its model does not take; it is not sent.";
+
 describe("a sampling value its connection's API does not take", () => {
   test("is not sent, and is said once at warn, for the connection and the value's name, with the names and the API", async () => {
     r = rig({ script: () => eventStream(chatStream([chunk({ role: "assistant", content: "Old Bram." }), chunk({}, "stop")])) });
@@ -128,8 +146,8 @@ describe("a sampling value its connection's API does not take", () => {
     await call(agent, ASK, { temperature: 0.7, samplingParams: { top_p: 0.9, top_k: 40, min_p: 0.05 } });
     await call(agent, ASK, { temperature: 0.7, samplingParams: { top_p: 0.9, top_k: 40, min_p: 0.05, repetition_penalty: 1.1 } });
     expect(r.warnings).toEqual([
-      { text: "A sampling value is set that its connection's API does not take; it is not sent.", fields: { connection: "Together", api: "openai-completions", names: ["top_k", "min_p"] } },
-      { text: "A sampling value is set that its connection's API does not take; it is not sent.", fields: { connection: "Together", api: "openai-completions", names: ["repetition_penalty"] } },
+      { text: UNSENT, fields: { connection: "Together", api: "openai-completions", names: ["top_k", "min_p"] } },
+      { text: UNSENT, fields: { connection: "Together", api: "openai-completions", names: ["repetition_penalty"] } },
     ]);
     for (const sent of r.sent) expect([bodyOf(sent).top_k, bodyOf(sent).min_p, bodyOf(sent).repetition_penalty, bodyOf(sent).top_p]).toEqual([undefined, undefined, undefined, 0.9]);
   });
@@ -143,8 +161,8 @@ describe("a sampling value its connection's API does not take", () => {
     const router = await r.layer.api.save(USER, { name: "Router", provider: "openrouter", auth: "key", api: "anthropic-messages", model: "anthropic/claude-sonnet-4.6" }, KEY);
     for (const saved of [compatible, router]) await call(await r.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" }), ASK, { temperature: 0.7, samplingParams: ALL });
     expect(r.warnings).toEqual([
-      { text: "A sampling value is set that its connection's API does not take; it is not sent.", fields: { connection: "Own server", api: "anthropic-messages", names: UNSAID_ON_ANTHROPIC } },
-      { text: "A sampling value is set that its connection's API does not take; it is not sent.", fields: { connection: "Router", api: "anthropic-messages", names: UNSAID_ON_ANTHROPIC } },
+      { text: UNSENT, fields: { connection: "Own server", api: "anthropic-messages", names: UNSAID_ON_ANTHROPIC } },
+      { text: UNSENT, fields: { connection: "Router", api: "anthropic-messages", names: UNSAID_ON_ANTHROPIC } },
     ]);
     for (const sent of r.sent) expect([bodyOf(sent).temperature, bodyOf(sent).top_p, bodyOf(sent).top_k]).toEqual([0.7, 0.9, 40]);
   });
@@ -157,6 +175,6 @@ describe("a sampling value its connection's API does not take", () => {
     const { top_p: _refused, ...rest } = ALL;
     expect(bodyOf(r.sent[0])).toMatchObject(rest);
     expect([bodyOf(r.sent[0]).temperature, bodyOf(r.sent[0]).top_p]).toEqual([undefined, undefined]);
-    expect(r.warnings).toEqual([{ text: "A sampling value is set that its connection's API does not take; it is not sent.", fields: { connection: "Own server", api: "openai-responses", names: ["temperature", "top_p"] } }]);
+    expect(r.warnings).toEqual([{ text: UNSENT, fields: { connection: "Own server", api: "openai-responses", names: ["temperature", "top_p"] } }]);
   });
 });

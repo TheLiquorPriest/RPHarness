@@ -35,6 +35,29 @@ function tokenEndpoint(answer: (sent: Sent) => Response): Sent[] {
   return sent;
 }
 
+/** The one port pi-ai's OpenAI sign-in comes back to; other runs on this machine may hold it for a while. */
+const OPENAI_PORT = 1455;
+
+/** Whether a failure is the port `OPENAI_PORT` in use, as pi-ai, the layer's words or the server says it. */
+function portHeld(error: unknown): boolean {
+  const words = error instanceof Error ? error.message : String(error);
+  return new RegExp(`\\bport ${OPENAI_PORT}\\b.*\\bin use\\b`, "i").test(words) || (error as { code?: unknown } | null)?.code === "EADDRINUSE";
+}
+
+/** Does what needs the port `OPENAI_PORT`, again while another holds it, for up to a minute; then fails naming the port. */
+async function onOpenAIPort<T>(attempt: () => Promise<T>): Promise<T> {
+  const until = Date.now() + 60_000;
+  for (;;) {
+    try {
+      return await attempt();
+    } catch (error) {
+      if (!portHeld(error)) throw error;
+      if (Date.now() >= until) throw new Error(`Port ${OPENAI_PORT}, where OpenAI's sign-in comes back to, was in use for a minute: another run on this machine holds it.`);
+      await Bun.sleep(250);
+    }
+  }
+}
+
 /** The tokens Anthropic's endpoint hands out, a new pair on each request, each pair good for `seconds`. */
 function anthropicTokens(seconds: number): (sent: Sent) => Response {
   let issued = 0;
@@ -240,8 +263,8 @@ describe("signing in to OpenAI", () => {
     const { r, connection } = await openaiRig();
     const signin = r.layer.api.signIn(USER);
 
-    // The address the browser was sent to, pasted.
-    const pasted = await signin.start("openai");
+    // The address the browser was sent to, pasted. Each step that needs the port waits while another run holds it.
+    const pasted = await onOpenAIPort(() => signin.start("openai"));
     expect(new URL(pasted.url).searchParams.get("redirect_uri")).toBe("http://127.0.0.1:1455/auth/callback");
     expect(pasted.note).toContain("copy the whole address");
     expect((await signin.finish(pasted.flow, callbackFor(pasted.url, "pasted-code"))).signedIn).toBe(true);
@@ -252,7 +275,7 @@ describe("signing in to OpenAI", () => {
 
     // The browser on this machine reaches pi-ai's listener, and the flow finishes with nothing pasted.
     await signin.out("openai");
-    const caught = await signin.start("openai");
+    const caught = await onOpenAIPort(() => signin.start("openai"));
     const page = await (realFetch ?? fetch)(callbackFor(caught.url, "caught-code"));
     expect(page.status).toBe(200);
     // The flow ends on pi-ai's own listener, a real server, and gives no promise to wait on: how the sign-in stands is asked until it says.
@@ -265,7 +288,7 @@ describe("signing in to OpenAI", () => {
     expect(r.sent[0]?.headers.authorization).toBe("Bearer oai-access-harbour-1");
 
     // Another program holds the port the sign-in comes back to.
-    const holder = Bun.serve({ hostname: "127.0.0.1", port: 1455, fetch: () => new Response("held") });
+    const holder = await onOpenAIPort(async () => Bun.serve({ hostname: "127.0.0.1", port: OPENAI_PORT, fetch: () => new Response("held") }));
     try {
       const words = "The OpenAI sign-in didn't finish: port 1455 on this machine, where OpenAI's sign-in comes back to, is in use by another sign-in still open or by another program: close that. Start it again.";
       await expect(signin.start("openai")).rejects.toThrow(words);
@@ -273,7 +296,7 @@ describe("signing in to OpenAI", () => {
     } finally {
       await holder.stop(true);
     }
-  });
+  }, 200_000);
 });
 
 /** OpenAI's Responses API streaming one short answer, as its server (xAI's among them) sends it. */
@@ -394,40 +417,50 @@ describe("the ways of pi-ai's sign-ins as pinned", () => {
     for (const provider of oauthProviders) {
       const oauth = provider.auth.oauth;
       if (oauth === undefined) continue;
-      const stop = new AbortController();
-      const opened = Promise.withResolvers<void>();
-      let asked = false;
-      const interaction: AuthInteraction & { signal: AbortSignal } = {
-        signal: stop.signal,
-        // As the layer answers (signin.ts): a choice by a way a page can finish, GitHub Copilot's one question empty; anything else fails the flow here.
-        async prompt(p) {
-          const before = answered.length;
-          if (p.type === "select") {
-            const ways = p.options.map((o) => o.id);
-            const way = PAGE_WAYS.find((w) => ways.includes(w));
-            if (way === undefined) seen.push({ provider: provider.id, ways, question: null, requestsBefore: before });
-            if (way === undefined) throw new Error("No way a page can finish.");
-            return way;
-          }
-          if (p.type === "manual_code") return new Promise<string>((_, reject) => p.signal?.addEventListener("abort", () => reject(new Error("Stopped.")), { once: true }) ?? stop.signal.addEventListener("abort", () => reject(new Error("Stopped.")), { once: true }));
-          seen.push({ provider: provider.id, ways: null, question: p.type, requestsBefore: before });
-          if (p.type === "text" && !asked && ASKED_BEFORE.includes(provider.id)) {
-            asked = true;
-            return "";
-          }
-          throw new Error("A question the layer does not know.");
-        },
-        notify(event) {
-          if (event.type === "auth_url" || event.type === "device_code") opened.resolve();
-        },
+      /** Drives the flow once, to its address or code or its end, and stops it there. */
+      const drive = async (): Promise<string> => {
+        const stop = new AbortController();
+        const opened = Promise.withResolvers<void>();
+        let asked = false;
+        const interaction: AuthInteraction & { signal: AbortSignal } = {
+          signal: stop.signal,
+          // As the layer answers (signin.ts): a choice by a way a page can finish, GitHub Copilot's one question empty; anything else fails the flow here.
+          async prompt(p) {
+            const before = answered.length;
+            if (p.type === "select") {
+              const ways = p.options.map((o) => o.id);
+              const way = PAGE_WAYS.find((w) => ways.includes(w));
+              if (way === undefined) seen.push({ provider: provider.id, ways, question: null, requestsBefore: before });
+              if (way === undefined) throw new Error("No way a page can finish.");
+              return way;
+            }
+            if (p.type === "manual_code") return new Promise<string>((_, reject) => p.signal?.addEventListener("abort", () => reject(new Error("Stopped.")), { once: true }) ?? stop.signal.addEventListener("abort", () => reject(new Error("Stopped.")), { once: true }));
+            seen.push({ provider: provider.id, ways: null, question: p.type, requestsBefore: before });
+            if (p.type === "text" && !asked && ASKED_BEFORE.includes(provider.id)) {
+              asked = true;
+              return "";
+            }
+            throw new Error("A question the layer does not know.");
+          },
+          notify(event) {
+            if (event.type === "auth_url" || event.type === "device_code") opened.resolve();
+          },
+        };
+        // The provider's own flow, never `Models.login`: nothing is stored.
+        const done = oauth.login(interaction, { getDeviceId: () => "00000000-0000-4000-8000-000000000001", agentName: "Harbour" });
+        const ended = await Promise.race([opened.promise.then(() => "opened"), done.then(() => "signed in", (error: unknown) => `failed: ${error instanceof Error ? error.message : String(error)}`)]);
+        stop.abort();
+        await Promise.race([done.catch(() => undefined), Bun.sleep(2_000)]);
+        return ended;
       };
-      // The provider's own flow, never `Models.login`: nothing is stored.
-      const done = oauth.login(interaction, { getDeviceId: () => "00000000-0000-4000-8000-000000000001", agentName: "Harbour" });
-      const ended = await Promise.race([opened.promise.then(() => "opened"), done.then(() => "signed in", (error: unknown) => `failed: ${error instanceof Error ? error.message : String(error)}`)]);
+      // OpenAI's flow listens on its one port, which another run may hold: it is driven again while it is so.
+      const ended = await onOpenAIPort(async () => {
+        const once = await drive();
+        if (portHeld(new Error(once))) throw new Error(once);
+        return once;
+      });
       if (ended === "opened") reached.push(provider.id);
       else failures.push({ provider: provider.id, error: ended });
-      stop.abort();
-      await Promise.race([done.catch(() => undefined), Bun.sleep(2_000)]);
     }
     // The flows that call out before they give a code were answered here past that first request.
     expect(answered.map((a) => a.url)).toEqual(
@@ -436,5 +469,5 @@ describe("the ways of pi-ai's sign-ins as pinned", () => {
     expect(failures).toEqual([]);
     expect(reached).toEqual(oauthProviders.map((p) => p.id));
     expect(seen).toEqual([{ provider: "github-copilot", ways: null, question: "text", requestsBefore: 0 }]);
-  });
+  }, 90_000);
 });

@@ -2,7 +2,7 @@
 // wherever a real one does, the clock their waits run on, and a seat in memory for agents a test makes.
 
 export { FakeClock } from "./clock";
-export { gate, scriptedModel, scriptedSource } from "./scripted";
+export { gate, rigModels, scriptedModel, scriptedSource } from "./scripted";
 export { memoryJobs } from "./jobs";
 export { type MemorySeat, memorySeat } from "./seat";
 export type { Answer, Gate, Piece, PushedPiece, RecordedOptions, RecordedRequest, Reply, ReplyUsage, ScriptedModel, ScriptedOptions, ScriptedSource } from "./scripted";

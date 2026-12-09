@@ -3,9 +3,14 @@
 // the job's own, and everything owned beneath it (a sub-agent, an instance of `task`, a reader, a
 // fork). Its registry holds one extension of RPH's own, `rph`: a tool for each name an agent on the
 // seat holds, whose call runs in the agent's loop (`loop.ts`), and hooks that hand pi durable's
-// generation to that loop at each request, at the end of each round and at each answer. Its model
-// access is RPH's own: one model of no limits of its own (pi durable compacts nothing by it), whose
-// requests the seat hands to the loop of the conversation that makes them.
+// generation to that loop at each request, at the end of each round and at each answer. Each
+// conversation is configured to the model its agent runs on as the user's pi-ai models list it
+// (`connection:<id>` and the model, the rig's in tests), at the level its calls are sent at, and pi
+// durable finds it in the user's models (`SeatOptions.models`) or, where they no longer list it (a
+// connection removed while its agent works), as the agent's own loop holds it. The seat's models
+// hand each request to the loop of the conversation that makes it, whose runner makes the call: the
+// runner's call (its limits, its trace, what it hears) is on the path until task 4.85 moves it into
+// pi durable's hooks, and this hand-over goes with it.
 //
 // Its store is one of pi durable's two a seat opens: its SQLite storage over the database the host's
 // `durable` port places (kept), or its memory storage (`MemoryStorage`), where the host gives no
@@ -17,11 +22,11 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { awaitWithContext, BACKGROUND_CONTEXT, type Context, withCancel } from "@earendil-works/chord/context";
 import type { AgentMessage, AgentOptions, AgentTool } from "@earendil-works/pi-agent-core";
-import type { Api, AssistantMessage, AssistantMessageEventStream, Message, Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, AssistantMessageEventStream, Context as PiContext, Message, Model, Models, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { MemoryStorage, type Cursor, type Storage, type TaskId } from "@earendil-works/pi-durable";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
-import { createModels, createProvider } from "@earendil-works/pi-ai/models";
-import { configure, createRegistry, defineDocFamily, defineExtension, defineTask, defineTool, GenerationTask, Harness, hook, hookTask, LiveDoc, ProviderDoc, ToolTask, type AfterToolsDecision, type AgentChange, type AnyTask, type Conversation, type ConversationId, type EntryRecord, type JsonObject, type Registry, type Report, type ToolExecutionApi, type ToolExecutionResult, type ToolRegistration } from "@earendil-works/pi-durable";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { AgentDoc, createRegistry, defineDocFamily, defineExtension, defineTask, defineTool, GenerationTask, Harness, hook, hookTask, LiveDoc, ProviderDoc, ToolTask, type AfterToolsDecision, type AgentChange, type AnyTask, type Conversation, type ConversationId, type EntryRecord, type JsonObject, type Registry, type Report, type ToolExecutionApi, type ToolExecutionResult, type ToolRegistration } from "@earendil-works/pi-durable";
 import { CURRENT_SQLITE_SCHEMA_VERSION, SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import type { TeamLoops } from "../agents/team";
 import type { LoopMaker } from "../loop/types";
@@ -47,10 +52,18 @@ interface SeatRunOptions {
    * take it up. None: every such run is ended. The harness keeps a job's where `durable.resumeJobs` is on.
    */
   takenUp?(owner: string | undefined): boolean;
-  /** Told of each run the open ended so: its conversation and the kind of the task that owns it (none for a turn's or a talk's). */
-  ended?(conversation: ConversationId, owner: string | undefined): void;
+  /** Told of each run the open ended so: its conversation, the kind of the task that owns it (none for a turn's or a talk's), and whether an earlier build left it, on the seat's own model then (ended whoever would take it up). */
+  ended?(conversation: ConversationId, owner: string | undefined, earlier: boolean): void;
+  /**
+   * Told of a run the open left to be taken up that pi durable ended because the model it ran on
+   * (`provider/modelId`) is no longer among the user's (`no_model`): its conversation and the kind of
+   * the task that owns it. Told as its agent's loop goes on with a new run, once.
+   */
+  lost?(conversation: ConversationId, owner: string | undefined, model: string): void;
   /** Failures pi durable reports that fail no call of RPH's: a hook that threw, a task that faulted, the storage failing. */
   report(report: Report): void;
+  /** The pi-ai models of the user whose root session it is (the model layer's `models`), which its conversations' models are found in. None: only as each agent's own loop holds its model. */
+  models?(): Models;
 }
 
 /** A seat over the root session's database, which the host's `DurablePort` places: kept. */
@@ -77,19 +90,8 @@ export interface MemorySeatOptions extends SeatRunOptions {
 /** What a seat is opened with: its store, and the user's settings for pi durable's own pacing and limits. */
 export type SeatOptions = SqliteSeatOptions | MemorySeatOptions;
 
-/** The model every conversation of a seat names: the request goes to its agent's loop, which makes it with its own model. */
-const SEAT_MODEL: Model<Api> = {
-  id: "seat",
-  name: "seat",
-  api: "rph",
-  provider: "rph",
-  baseUrl: "",
-  reasoning: true,
-  input: ["text", "image"],
-  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-  contextWindow: 0,
-  maxTokens: 0,
-};
+/** The provider an earlier build's conversations name, the seat's own then: a run of one left under way at the open is ended, since nothing of this build answers for it. */
+const EARLIER = "rph";
 
 /** Each RPH key's conversation (a session's, an agent's), so a key finds its conversation again after a reopen. */
 const KEYS = defineDocFamily<{ id: number }, number>({
@@ -181,6 +183,9 @@ export class Seat {
   readonly kept: boolean;
   /** The conversations whose run a restart cut off and this seat's open ended, until a run of theirs begins again: what a stop after the restart stopped. */
   readonly #endedAtOpen = new Set<ConversationId>();
+  /** The runs the open left to be taken up, by their conversations: the task of each, the kind of the task that owns it, and the model it was to be asked of (`SeatOptions.lost`). */
+  readonly #takenUp = new Map<ConversationId, { task: TaskId; owner: string | undefined; model: string | undefined }>();
+  #lost: SeatOptions["lost"];
 
   private constructor(harness: Harness, registry: Registry, report: (report: Report) => void, db: BunSqliteDatabase | undefined, own: { context: Context; cancel: () => void }) {
     this.harness = harness;
@@ -229,21 +234,8 @@ export class Seat {
     } else storage = new MemoryStorage();
     const own = withCancel(BACKGROUND_CONTEXT);
     const registry = createRegistry();
-    const holder: { stream?: (options: SimpleStreamOptions | undefined) => AssistantMessageEventStream } = {};
-    const models = createModels();
-    models.setProvider(
-      createProvider({
-        id: "rph",
-        name: "RPH",
-        auth: { apiKey: { name: "RPH", resolve: async () => ({ auth: {} }) } },
-        models: [SEAT_MODEL],
-        api: {
-          stream: (_model, _context, streamOptions) => holder.stream?.(streamOptions) ?? unclaimed(),
-          streamSimple: (_model, _context, streamOptions) => holder.stream?.(streamOptions) ?? unclaimed(),
-        },
-      }),
-    );
-    const agent: AgentChange = { model: { provider: "rph", modelId: "seat" }, thinkingLevel: "off" };
+    const holder: { loops?: () => Iterable<DurableLoop>; stream?: (model: Model<Api>, options: Pick<SimpleStreamOptions, "sessionId" | "signal"> | undefined) => AssistantMessageEventStream } = {};
+    const models = seatModels(options.models, () => holder.loops?.() ?? [], (model, streamOptions) => holder.stream?.(model, streamOptions) ?? unclaimed(model));
     const harness = await Harness.open(
       storage,
       {
@@ -259,16 +251,15 @@ export class Seat {
           followUpMode: "all",
           afterFailedRun: "keep",
         },
-        conversationCreated: async (tx, conversation) => {
-          if (conversation.parent === undefined && conversation.owner === undefined) await configure(tx, conversation.id, agent);
-        },
         onReport: (report) => options.report(report),
         ...(readOnly ? { readOnly: true } : {}),
       },
       own.context,
     );
     const seat = new Seat(harness, registry, options.report, db, own);
-    holder.stream = (streamOptions) => seat.#stream(streamOptions);
+    seat.#lost = options.lost;
+    holder.loops = () => seat.#loops.values();
+    holder.stream = (model, streamOptions) => seat.#stream(model, streamOptions);
     seat.#install();
     if (!readOnly) await seat.#settle(options.takenUp, options.ended);
     return seat;
@@ -296,13 +287,31 @@ export class Seat {
     for (const generation of generations) {
       const owner = owners.get(generation.record.conversationId);
       const kind = owner !== undefined ? (await this.harness.getTask(owner, context))?.kind : undefined;
-      if (takenUp?.(kind) === true) continue;
+      // A run an earlier build left, on its own model, is ended whoever would take it up: its work goes on from its record, its conversation configured to its real model when its loop is next made.
+      const earlier = await this.#earlier(generation.record.conversationId, context);
+      if (takenUp?.(kind) === true && !earlier) {
+        this.#takenUp.set(generation.record.conversationId, { task: generation.record.id, owner: kind, model: await this.#asked(generation.record.conversationId, generation.record.state, context) });
+        continue;
+      }
       await this.harness.abortTask(generation.record.id, context);
       aborted.push(generation.record.id);
-      ended?.(generation.record.conversationId, kind);
+      ended?.(generation.record.conversationId, kind, earlier);
       this.#endedAtOpen.add(generation.record.conversationId);
     }
     await Promise.all(aborted.map((id) => this.harness.waitForTask(id, context)));
+  }
+
+  /** The model a run left under way is to be asked of (`provider/modelId`): the one its request in flight names, else its conversation's. */
+  async #asked(conversation: ConversationId, state: unknown, context: Context): Promise<string | undefined> {
+    const checkpoint = typeof state === "object" && state !== null && "checkpoint" in state ? state.checkpoint : undefined;
+    const inFlight = typeof checkpoint === "object" && checkpoint !== null && "model" in checkpoint ? checkpoint.model : undefined;
+    const model = typeof inFlight === "object" && inFlight !== null && "provider" in inFlight && "modelId" in inFlight && typeof inFlight.provider === "string" && typeof inFlight.modelId === "string" ? { provider: inFlight.provider, modelId: inFlight.modelId } : (await this.harness.snapshot(AgentDoc, conversation, context))?.model;
+    return model === undefined ? undefined : `${model.provider}/${model.modelId}`;
+  }
+
+  /** Whether a conversation names the model an earlier build gave every conversation (`EARLIER`): its root's, which pi durable copies into each it owns. */
+  async #earlier(conversation: ConversationId, context: Context): Promise<boolean> {
+    return (await this.harness.snapshot(AgentDoc, conversation, context))?.model?.provider === EARLIER;
   }
 
   /** The conversation of an RPH key (a session's, an agent's), ownerless, made with the key's first use: looked for under `context`, made under the seat's own, whole. */
@@ -593,6 +602,7 @@ export class Seat {
   async run(loop: DurableLoop, messages: AgentMessage[] | undefined, given = false): Promise<void> {
     const context = this.own;
     await this.#ready.get(loop);
+    await loop.configured;
     this.#endedAtOpen.delete(loop.conversation);
     const handle = await this.#conversation(loop.conversation, context);
     const written = (messages ?? []).filter(isMessage);
@@ -601,8 +611,15 @@ export class Seat {
       await handle.submit({ type: "write", entry: { kind: INPUT, model: written } }, context);
     }
     const live = await this.harness.snapshot(LiveDoc, loop.conversation, context);
+    if (live?.run !== undefined) await handle.waitForIdle(context);
+    // A run the open left to be taken up that pi durable ended for want of its model: said, once, as this run goes on in its place.
+    const taken = this.#takenUp.get(loop.conversation);
+    if (taken !== undefined) {
+      this.#takenUp.delete(loop.conversation);
+      const failure = (await this.harness.snapshot(LiveDoc, loop.conversation, context))?.runFailure;
+      if (failure?.reason === "no_model" && failure.taskId >= taken.task) this.#lost?.(loop.conversation, taken.owner, taken.model ?? "");
+    }
     if (live?.run !== undefined) {
-      await handle.waitForIdle(context);
       // The run a reopen found answered: its answer is the work's last. Work that is empty (a handoff put its window in place of all of it) or that ends in results goes on.
       if (loop.state.messages.at(-1)?.role === "assistant") {
         await this.record(loop);
@@ -792,11 +809,21 @@ export class Seat {
     });
   }
 
-  /** A request of the seat's model: the loop of the conversation whose provider session it names makes it. */
-  #stream(options: SimpleStreamOptions | undefined): AssistantMessageEventStream {
+  /**
+   * Configures a loop's conversation to the model its agent runs on and the level its calls are sent at
+   * (null: the provider's own default), once its tools are offered: a change applies from its next request.
+   */
+  async configure(loop: DurableLoop, change: Pick<AgentChange, "model" | "thinkingLevel">): Promise<void> {
+    await this.#ready.get(loop);
+    const handle = await this.#conversation(loop.conversation, this.own);
+    await handle.configure(change, this.own);
+  }
+
+  /** A request pi durable makes on a conversation's model: the loop of the conversation whose provider session it names makes it (task 4.85 moves this into pi durable's hooks). */
+  #stream(model: Model<Api>, options: Pick<SimpleStreamOptions, "sessionId" | "signal"> | undefined): AssistantMessageEventStream {
     const session = options?.sessionId;
     for (const loop of this.#loops.values()) if (loop.provider === session) return loop.stream(options);
-    return unclaimed();
+    return unclaimed(model);
   }
 }
 
@@ -823,12 +850,49 @@ function json(value: { items: Item[]; placed: string[]; fresh?: true }): JsonObj
 }
 
 /**
+ * The models a seat's pi durable is given: the user's (`user`), every read of them his, but that a
+ * model a conversation is configured to that they do not list is found as a loop of the seat holds
+ * it (its agent's model, under a connection removed while it works, or the rig's in a test); and every
+ * request handed to `stream`, which gives it to the loop of the conversation that makes it. A loop's
+ * model is the one its conversation was last configured to (`DurableLoop.configuredModel`): a request
+ * of its own may go on another (a setting's model for one call), which pi durable never asks for.
+ */
+function seatModels(user: (() => Models) | undefined, loops: () => Iterable<DurableLoop>, stream: (model: Model<Api>, options: Pick<SimpleStreamOptions, "sessionId" | "signal"> | undefined) => AssistantMessageEventStream): Models {
+  const none = createModels();
+  const inner = (): Models => user?.() ?? none;
+  const held = (provider: string, id: string): Model<Api> | undefined => {
+    for (const loop of loops()) {
+      const model = loop.configuredModel;
+      if (model.provider === provider && model.id === id) return model;
+    }
+    return undefined;
+  };
+  // Of a request's options, the loop reads its provider session and its signal alone: everything else of the call is its runner's.
+  const handed = (model: Model<Api>, _context: PiContext, options?: Pick<SimpleStreamOptions, "sessionId" | "signal">): AssistantMessageEventStream => stream(model, options);
+  const own: Partial<Models> = {
+    getModel: (provider, id) => inner().getModel(provider, id) ?? held(provider, id),
+    stream: handed,
+    streamSimple: handed,
+    complete: (model, context, options) => handed(model, context, options).result(),
+    completeSimple: (model, context, options) => handed(model, context, options).result(),
+  };
+  return new Proxy(none, {
+    get: (_target, key) => {
+      if (Object.hasOwn(own, key)) return own[key as keyof Models];
+      const models = inner();
+      const value: unknown = Reflect.get(models, key);
+      return typeof value === "function" ? value.bind(models) : value;
+    },
+  });
+}
+
+/**
  * A request no loop makes (its work was ended at the open, or no agent of this process works on its
  * conversation): it ends at once, failed, so pi durable ends the run rather than waiting on it.
  */
-function unclaimed(): AssistantMessageEventStream {
+function unclaimed(model: Model<Api>): AssistantMessageEventStream {
   const out = createAssistantMessageEventStream();
-  const message: AssistantMessage = { role: "assistant", content: [], api: SEAT_MODEL.api, provider: SEAT_MODEL.provider, model: SEAT_MODEL.id, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "error", errorMessage: "No agent of this process works on this conversation.", timestamp: Date.now() };
+  const message: AssistantMessage = { role: "assistant", content: [], api: model.api, provider: model.provider, model: model.id, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "error", errorMessage: "No agent of this process works on this conversation.", timestamp: Date.now() };
   out.push({ type: "error", reason: "error", error: message });
   out.end(message);
   return out;

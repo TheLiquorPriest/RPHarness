@@ -1171,6 +1171,7 @@ export class Team implements TeamWork {
       trace: d.trace,
       model: model.model,
       streamFn: model.streamFn,
+      ...(model.next !== undefined ? { next: model.next } : {}),
       connection: connection.label,
       session,
       thinkingLevel: model.thinkingLevel,

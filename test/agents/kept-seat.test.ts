@@ -1,8 +1,8 @@
 // A kept agent on a seat (build 2): `delegate` with `keep: true` makes its agent's conversation
-// owned by a background task `rph.kept` its call creates, not by the call. It answers, is then sent
-// two messages at once: one continues it, and the other reaches it while it works, goes in with its
-// work, and is answered as taken; what it says comes back to the call that set it going. The task
-// holds while the turn goes on and ends with the turn's work. Every text is invented.
+// owned by a background task `rph.kept` its call creates, not by the call. It answers, and is then
+// sent two messages in one answer, which name it both and so reach it in the answer's order: each
+// continues it, the second once the first has its answer. The task holds while the turn goes on and
+// ends with the turn's work. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -48,7 +48,7 @@ async function keptTasks(on: Seat): Promise<number> {
   return (await on.harness.inspect(BACKGROUND_CONTEXT)).tasks.filter((task) => task.record.kind === "rph.kept").length;
 }
 
-test("a kept agent on a seat lives under a task of its own: it takes a message while it works and one after it has answered, and its task ends with its turn", async () => {
+test("a kept agent on a seat lives under a task of its own: two messages of one answer continue it in the answer's order, and its task ends with its turn", async () => {
   dir = await mkdtemp(join(tmpdir(), "rph-kept-"));
   const own = (seat = await Seat.open({ file: join(dir, "sessions", "s1", "rph.sqlite"), restartLimit: 5, progressMs: 100, persistWithinMs: 1000, report: () => undefined }));
   // The seat's loops for a team, a kept agent's among them.
@@ -75,15 +75,13 @@ test("a kept agent on a seat lives under a task of its own: it takes a message w
   const played = await s.play("She eyes the far ledge.");
   expect(await played.done).toMatchObject({ status: "done", text: "Settled." });
 
-  // It answered the call that made it; then one message continued it, and the other reached it while it worked, answered as taken.
+  // It answered the call that made it; then the first message continued it, and the second, once the first had its answer.
   const results = s.models["lead-model"]!.requests[2]!.messages.flatMap((message) => (message.role === "toolResult" ? [{ id: message.toolCallId, text: textOf(message), error: message.isError }] : []));
   expect(results.find((one) => one.id === "d-1")?.text).toContain("Ruled: too far.");
-  const messaged = results.filter((one) => one.id === "m-1" || one.id === "m-2");
-  expect(messaged.map((one) => one.text.includes("Twenty feet, and wet.")).sort()).toEqual([false, true]);
-  const taken = messaged.find((one) => !one.text.includes("Twenty feet"))!;
-  expect(taken).toMatchObject({ text: "gm-1 is still at work. What it says comes back to the call that set it going.", error: false });
-  // Both messages went in with its work.
-  expect(s.models["gm-model"]!.requests.some((request) => sent(request).includes("How wide is the gap?") && sent(request).includes("Is the ledge wet?"))).toBe(true);
+  expect(results.filter((one) => one.id === "m-1" || one.id === "m-2").map((one) => [one.id, one.text.includes("Twenty feet, and wet.") ? "both" : one.text.includes("Twenty feet.") ? "wide" : one.text])).toEqual([
+    ["m-1", "wide"],
+    ["m-2", "both"],
+  ]);
 
   // Its conversation is owned by a background task of its own, which holds while the turn goes on.
   const conversations: readonly ConversationRecord[] = await own.harness.commit(async (tx) => (await tx.scanConversations({}, 100)).items, BACKGROUND_CONTEXT);

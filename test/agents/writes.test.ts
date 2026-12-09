@@ -22,10 +22,11 @@ test("a sub-agent's writes pass the lead's gate as the sub-agent, with what it p
     },
     approvals: {
       permission: async (_scope, lane) => (lane === "story" ? "confirm" : "auto"),
-      ask: async (_scope, ask) => {
+      asked: async (_scope, ask) => {
         asked.push(ask);
         return { go: true };
       },
+      settled: async () => undefined,
     },
     models: {
       "lead-model": [{ pieces: [{ call: "delegate", args: { agent: "character", brief: "Take in the jump.", plays: "wren-hale" }, id: "d-1" }] }, { pieces: [{ text: "Settled." }] }],
@@ -44,7 +45,7 @@ test("a sub-agent's writes pass the lead's gate as the sub-agent, with what it p
   // The host's record of the turn's writes names the sub-agent, and only it.
   expect(await s.kept({ writes: "t1" })).toEqual([{ agent: character, path: "persistent-workspace/wren.md", before: null, after: expect.any(String) }]);
   // The player's word was asked for the sub-agent's write, as the sub-agent's.
-  expect(asked).toEqual([{ agent: character, callId: "b-1", tool: "record_beat", lane: "story", args: { what: "the jump failed" }, at: expect.any(Number) }]);
+  expect(asked).toEqual([{ id: expect.any(String), agent: character, callId: "b-1", tool: "record_beat", lane: "story", args: { what: "the jump failed" }, at: expect.any(Number) }]);
   const approval = s.trace.of("approval_asked")[0];
   expect(approval?.agent).toEqual(character);
   expect(approval?.parent).toEqual({ agent: turn.lead.id, run: "t1", call: "d-1" });

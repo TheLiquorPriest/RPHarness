@@ -158,6 +158,7 @@ export class AgentRuns {
       attached: (name, text, atHand, ratio) => gate.attached(name, text, atHand, ratio),
       permissionOf: (call) => gate.permissionOf(call),
       writes: () => this.#writes,
+      writing: (tool) => tools.get(tool)?.tier === "write",
     };
   }
 

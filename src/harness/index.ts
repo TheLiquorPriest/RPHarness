@@ -26,6 +26,7 @@ import { closingOf, type SessionChange, sessionsApi, viewOf } from "../sessions/
 import { SessionListing } from "../sessions/listing";
 import { SessionBook } from "../sessions/book";
 import { Seats } from "../durable/seats";
+import { approvalsApi } from "../durable/approvals";
 import { earlierRoots, sessionDatabase, sessionRoots } from "../durable/sessions";
 import type { Owners } from "../durable/forget";
 import { LiveHub } from "./live";
@@ -108,7 +109,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   // Each chat's index of its sessions, brought up to date whenever a session's file changes, so the Sessions page lists without reading them.
   const listing = new SessionListing(env.store, env.log);
   // Every agent runs on pi durable, on a seat for each chat at work (task 4.112): over the chat's database where the host gives each a place (its `durable` port), the sessions' lines kept there, and each earlier build's database of the chat's root sessions carried into it at its open; in memory where it gives none, which keeps nothing.
-  const seats = new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable, undefined, (user) => (options.models ?? layer).models?.(user) ?? layer.models(user));
+  const seats = new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable, undefined, (user) => (options.models ?? layer).models?.(user) ?? layer.models(user), env.approvals);
   // A chat's earlier databases: those the host's port finds where they lie, and those its store names, each once.
   const durablePort = env.durable;
   seats.roots = async (user, chat) => [...new Set([...(await earlierRoots(env.store, user, chat)), ...(durablePort !== undefined ? await durablePort.earlierSessions({ user, chat }) : [])])].sort();
@@ -312,6 +313,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     },
     external: { list: (scope) => external.list(scope), signIn: external.signIn.bind(external) },
     parts: partsApi(env),
+    approvals: approvalsApi(seats, env.durable),
     ...(talks !== undefined ? { talk: (scope: RunScope, agent: string, message: string, sink: ReplySink, signal?: AbortSignal) => talks.talk(scope, agent, message, sink, signal), talks: talks.api } : {}),
 
     async answer(req, sink, signal) {

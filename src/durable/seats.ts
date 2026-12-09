@@ -22,7 +22,7 @@
 import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { Models } from "@earendil-works/pi-ai";
-import type { CarryProgress, CompactView, DurablePort, EarlierStore, ForgetView, Log, SeatUnkept, StoreCopy } from "../contract";
+import type { ApprovalSettled, ApprovalsPort, CarryProgress, CompactView, DurablePort, EarlierStore, ForgetView, Log, RunScope, SeatUnkept, StoreCopy } from "../contract";
 import { compactChat, finishForgets, forgetSession, type Owners } from "./forget";
 import { Seat, type SeatOptions } from "./seat";
 import { carriedRecords, carryEarlier, type CarriedRecord, type Uncarried } from "./carry";
@@ -172,7 +172,7 @@ export class Seats {
   readonly #models: ((user: string) => Models) | undefined;
 
   /** `port`: the host's place for each chat's database and each root session's of no chat; none, and every seat is in memory. `models`: each user's pi-ai models (the model source's `models`). */
-  constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options), models?: (user: string) => Models) {
+  constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options), models?: (user: string) => Models, approvals?: ApprovalsPort) {
     this.#port = port;
     this.#log = log;
     this.latest = settings;
@@ -181,6 +181,25 @@ export class Seats {
     this.ancestors = undefined;
     this.carrying = undefined;
     this.#models = models;
+    this.#approvals = approvals;
+  }
+
+  /** The host's questions' port: what a question taken down is told to. */
+  readonly #approvals: ApprovalsPort | undefined;
+
+  /** What a seat of a root session is given for the questions its calls wait on: the session its questions' ids name, and the host's word that one was taken down, whose failure is logged. */
+  #questionsOf(owner: SeatOwner): Pick<SeatOptions, "owner" | "settled"> {
+    const settled = this.#approvals?.settled.bind(this.#approvals);
+    return {
+      owner: { ...(owner.chat !== undefined ? { chat: owner.chat } : {}), session: owner.session },
+      ...(settled !== undefined
+        ? {
+            settled: async (scope: RunScope, id: string, how: ApprovalSettled) => {
+              await settled(scope, id, how).catch((error: unknown) => this.#log.warn("The host could not be told a question was taken down.", { question: id, error: error instanceof Error ? error.message : String(error) }));
+            },
+          }
+        : {}),
+    };
   }
 
   /** The user's models, for a seat of his. */
@@ -447,6 +466,7 @@ export class Seats {
       opening.seat = this.#open({
         memory: true,
         ...(owner.chat !== undefined ? { chat: owner.chat } : {}),
+        ...this.#questionsOf(owner),
         restartLimit: settings.restartLimit ?? Number.POSITIVE_INFINITY,
         progressMs: settings.progressMs,
         persistWithinMs: settings.persistWithinMs,
@@ -517,6 +537,7 @@ export class Seats {
       opening.seat = begun.then(() => this.#open({
         file,
         ...(owner.chat !== undefined ? { chat: owner.chat } : {}),
+        ...this.#questionsOf(owner),
         restartLimit: settings.restartLimit ?? Number.POSITIVE_INFINITY,
         progressMs: settings.progressMs,
         persistWithinMs: settings.persistWithinMs,

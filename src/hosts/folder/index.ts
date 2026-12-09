@@ -41,7 +41,7 @@ import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { join } from "node:path";
 import { existsSync } from "node:fs";
 import { readdir } from "node:fs/promises";
-import type { Clock, Environment, Log, Scope } from "../../contract/index";
+import type { Clock, Environment, Harness, Log, Scope } from "../../contract/index";
 import { folderApprovals } from "./approvals";
 import packageJson from "../../../package.json";
 import { fileLog, machineClock } from "./basics";
@@ -93,6 +93,8 @@ export interface FolderHost extends Environment {
   givePrompt(scope: Scope, prompt: GivenPrompt, parent?: string | null): Promise<void>;
   /** A turn left the path (a swipe, a delete): the notes agents wrote in it read as they stood before it, save one changed since. The host tells RPH too (`Harness.turnLeft`). */
   turnLeft(scope: Scope): Promise<{ restored: string[]; kept: string[] }>;
+  /** Hands each answer found beside a question this host keeps (`answers/<name>.json`) to `harness`: the harness made over this host. */
+  answering(harness: Pick<Harness, "approvals">): void;
   /** Waits for every trace event and log line given so far to be written. */
   close(): Promise<void>;
 }
@@ -107,6 +109,7 @@ export async function createFolderHost(options: FolderHostOptions): Promise<Fold
   const files = folderFiles(site, fileSerial, log);
   const switches = folderSwitches(site);
   const turns = folderTurns(site, () => clock.now());
+  const approvals = folderApprovals(site, log);
 
   return {
     id: "folder",
@@ -121,7 +124,8 @@ export async function createFolderHost(options: FolderHostOptions): Promise<Fold
     tools: folderTools(site, files, options.manifest ?? join(site.host, "tools.json"), options.tools ?? {}, log, switches, new NodeExecutionEnv({ cwd: process.cwd() })),
     searchers: await folderSearchers(site),
     web: folderWeb(site),
-    approvals: folderApprovals(site),
+    approvals,
+    answering: (harness) => approvals.answering(harness),
     switches,
     facts: await folderFacts(site),
     models: folderModels(site),

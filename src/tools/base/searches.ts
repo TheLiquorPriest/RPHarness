@@ -56,6 +56,8 @@ export function archiveSearch(deps: BaseToolsDeps, stores: StoresPort | undefine
     name: "archive_search",
     family: "stores",
     tier: "read",
+    // It searches the host's stores: run again after a crash cut it off, it does so again and changes nothing anyone keeps.
+    replay: "safe",
     reading: true,
     description: own?.description ?? "",
     parameters: argumentsOf({ query: { type: "string" }, stores: { type: "array", items: { type: "string" } }, limit: { type: "integer", minimum: 1 }, ref: { type: "string" }, ...PULL_PROPERTIES }, [], own),

@@ -370,6 +370,19 @@ Going on with a turn whose run ended unfinished (`harness.resumable`, `TurnReque
 | `resume.keepHours` | whole ≥ 1, or `~` | none | all | **Keep a turn to go on with for.** Hours a turn's run that ended unfinished can still be gone on with. Without it, until the session's next run, or until the turn is swiped away or deleted. Letting it go deletes nothing. `~`: until the session's next run, or the turn leaves the path. |
 | `resume.fromRebuilt` | yes or no | yes | all | **Go on without the thinking.** Where no session database holds a run's work, it can still be gone on with from the session file: its calls, their answers and its text as they were, its thinking lost. Off: such a run can only be played again. |
 
+## `files`
+
+Whether RPH watches the files guidance is loaded from, through the host's watch (`FilesPort.watch`),
+so that an agent's check before each request reads nothing where nothing changed. Where the host
+gives no watch, or the watch is off, the files are read again before each request. One watch serves
+every chat of a user, so only the shipped and global levels set these.
+
+| Key | Takes | Default | Levels | What it is |
+|---|---|---|---|---|
+| `files.watch` | yes or no | yes | shipped, global | **Watch the guidance files.** Whether RPH watches the files guidance is loaded from, so that a change is noticed as it is made. Off, they are read again before each of an agent's requests. |
+| `files.watchIdleSeconds` | whole ≥ 0, or `~` | 600 | shipped, global | **A chat's watch kept after its last run.** Seconds a chat's watch on its files is kept after its last run ends, so that its next run sets none again. None keeps it while RPH runs. |
+| `files.watchPolling` | yes or no | no | shipped, global | **Watch where the disk can only be looked at.** Whether a watch is kept where it can only look at the files again and again, as on a network disk or on Windows, which costs a look at every file it covers each time. Off, such files are read again before each of an agent's requests. |
+
 ## `talk`
 
 How the user talks with an agent outside a turn (`harness.talk`, `harness.talks`): the Assistant's threads. A thread of no chat reads the shipped and global levels.

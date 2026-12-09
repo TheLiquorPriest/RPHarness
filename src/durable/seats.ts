@@ -22,6 +22,7 @@
 import { createSqliteTelemetry } from "@earendil-works/chord/telemetry-sqlite";
 import { openTelemetryStore } from "@earendil-works/chord/telemetry-sqlite/node";
 import { InMemoryTelemetryContext, type TelemetryContext, type TelemetryStore } from "@earendil-works/pi-telemetry";
+import { FileSink, guardedFile, guardedLive } from "../loop/telemetry-guard";
 import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { Models } from "@earendil-works/pi-ai";
@@ -131,7 +132,8 @@ export class Seats {
   /** `port`: the host's place for each root session's database; none, and every seat is in memory. `models`: each user's pi-ai models (the model source's `models`). */
   constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options), models?: (user: string) => Models, telemetry?: TelemetryContext) {
     this.#port = port;
-    this.#telemetry = telemetry;
+    // Nothing reaches the host's telemetry but through the harness's own context (`telemetry-guard.ts`).
+    this.#telemetry = telemetry !== undefined ? guardedLive(telemetry, (text, fields) => log.warn(text, fields)) : undefined;
     this.#log = log;
     this.latest = settings;
     this.#open = open;
@@ -155,7 +157,7 @@ export class Seats {
       if (kept === undefined || kept.keepDays === 0 || readOnly) return undefined;
       if (file === undefined) {
         const memory = new InMemoryTelemetryContext();
-        return { context: memory, store: memory };
+        return { context: guardedLive(memory, (text, fields) => this.#log.warn(text, fields)), store: memory };
       }
       const path = telemetryFile(file);
       const log = this.#log;
@@ -165,16 +167,22 @@ export class Seats {
         db = openBunSqlite(path, { synchronous: settings.synchronous, shared: true, ...(settings.checkpointPages !== undefined ? { checkpointPages: settings.checkpointPages } : {}), ...(settings.busyTimeout !== undefined ? { busyTimeoutMs: settings.busyTimeout } : {}) });
         const recorder = await createSqliteTelemetry(db, { retentionMs: kept.keepDays * DAY, maxQueuedSpans: kept.queuedSpans });
         const opened = db;
+        // Said once, when it fails: nothing more is stored in the file until the harness starts again.
+        const sink = new FileSink(recorder, kept.queuedSpans, (error) => log.warn("Telemetry could not be stored in the file beside a database; none is kept there until the harness starts again.", { file: path, error: error instanceof Error ? error.message : String(error) }));
+        // A read sees what was recorded: what waits is stored first.
+        const read = async <T>(reading: () => Promise<T>): Promise<T> => {
+          await sink.flush();
+          return reading();
+        };
+        const store: TelemetryStore = { getTrace: (traceId) => read(() => recorder.getTrace(traceId)), findTraces: (query) => read(() => recorder.findTraces(query)), findMetrics: (query) => read(() => recorder.findMetrics(query)) };
         return {
-          context: recorder,
-          store: recorder,
+          context: guardedFile(sink),
+          store,
           close: async () => {
-            try {
-              await recorder.close();
-            } catch (error) {
-              log.warn("Telemetry could not be stored in the file beside a database; none is kept there until the harness starts again.", { file: path, error: error instanceof Error ? error.message : String(error) });
-            }
-            if (recorder.droppedSpans > 0 || recorder.droppedMeasurements > 0) log.info("Telemetry records were dropped before they could be stored.", { file: path, spans: recorder.droppedSpans, measurements: recorder.droppedMeasurements });
+            await sink.close();
+            // What the queue's bound dropped, and what a failed store lost.
+            const dropped = sink.dropped;
+            if (dropped.spans > 0 || dropped.measurements > 0) log.info("Telemetry records were dropped before they could be stored.", { file: path, spans: dropped.spans, measurements: dropped.measurements });
             // Left as one file, which a reader that may not write opens (SQLite opens a WAL file read-only only while its `-shm` is there); its next writer takes WAL up again.
             await opened.exec("PRAGMA journal_mode = DELETE").catch(() => undefined);
             await opened.close().catch(() => undefined);

@@ -31,6 +31,7 @@ import type { Api, AuthResult, Model, Models, Provider } from "@earendil-works/p
 import { cleanupSessionResources, getPromptCacheTtlMs, normalizeContext } from "@earendil-works/pi-ai";
 import type { TelemetryContext } from "@earendil-works/pi-telemetry";
 import { outsideRuns } from "../loop/telemetry";
+import { guardedLive } from "../loop/telemetry-guard";
 import { registerLazyOAuthFlows } from "@earendil-works/pi-ai/lazy-oauth";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { setProviderEnvFallback } from "@earendil-works/pi-ai/utils/provider-env";
@@ -257,6 +258,9 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
   // pi-ai loads its sign-in flows by a path a single-file bundle can't follow; these load them from the bundle. pi-ai registers all its flows at once (its other providers' too): it has no way to register two alone.
   registerLazyOAuthFlows();
 
+  // Nothing reaches the host's telemetry but through the harness's own context (`telemetry-guard.ts`).
+  const telemetry = deps.telemetry !== undefined ? guardedLive(deps.telemetry, deps.warn) : undefined;
+
   /** Each user's desk, by the user, made the first time the layer acts for him. */
   const desks = new Map<string, Desk>();
 
@@ -303,7 +307,7 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
       unsteer();
       return provider.streamSimple(model, normalizeContext(context), options);
     };
-    const calls: CallDeps = { pi, request, book, user, fetch, now: deps.now, id: deps.id, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, log: deps.log, warn: deps.warn, dropped: new Set(), unsteer, settings: deps.settings, texts: deps.texts, refusals: new Refusals(), throttles: new Throttles({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }), warmer: new Warmer({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }), ...(deps.embedded !== undefined ? { embedded: (usage: Usage) => deps.embedded?.(user, usage) } : {}), ...(deps.telemetry !== undefined ? { telemetry: deps.telemetry } : {}) };
+    const calls: CallDeps = { pi, request, book, user, fetch, now: deps.now, id: deps.id, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, log: deps.log, warn: deps.warn, dropped: new Set(), unsteer, settings: deps.settings, texts: deps.texts, refusals: new Refusals(), throttles: new Throttles({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }), warmer: new Warmer({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }), ...(deps.embedded !== undefined ? { embedded: (usage: Usage) => deps.embedded?.(user, usage) } : {}), ...(telemetry !== undefined ? { telemetry } : {}) };
     // A sign-in has no chat in view: its settings are the levels every chat shares.
     const signIn = createSignIn({ pi, book, id: deps.id, uuid: deps.uuid, now: deps.now, log: deps.log, unsteer, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, settings: () => deps.settings({ user }), appName: deps.appName });
     const desk: Desk = { book, calls, signIn };

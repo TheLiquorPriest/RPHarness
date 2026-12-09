@@ -66,6 +66,7 @@ import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { AnthropicMessagesCompat, Api, AssistantMessage, Context, ModelsSimpleStreamOptions, AssistantMessageEvent, AssistantMessageEventStream, CacheRetention, Message, Model, ModelThinkingLevel, MutableModels, OpenAICompletionsCompat, OpenAIResponsesCompat, SimpleStreamOptions, ThinkingBudgets, ThinkingLevel, ToolChoice, TranscriptContext } from "@earendil-works/pi-ai";
 import { createAssistantMessageEventStream, getCurrentTools, isContextOverflow } from "@earendil-works/pi-ai";
 import type { TelemetryContext } from "@earendil-works/pi-telemetry";
+import { judged } from "../loop/telemetry-guard";
 import { DEFAULT_THINKING_BUDGETS, MIN_ANSWER_TOKENS, clampReasoning } from "@earendil-works/pi-ai/api/simple-options";
 import { clampThinkingLevel } from "@earendil-works/pi-ai/models";
 import { retryAssistantCall } from "@earendil-works/pi-ai/utils/retry";
@@ -1214,8 +1215,18 @@ export function streamFunction(deps: CallDeps, choice: UserChoice): StreamFn {
  * observed by pi-ai under `telemetry` (`pi.ai.request`, the connection as its provider), where the call is made in a span.
  */
 export function onConnection(deps: Pick<CallDeps, "pi" | "now">, shape: CallShape, context: TranscriptContext, ask: CallAsk, terms: CallTerms, signal: AbortSignal | undefined, telemetry?: SimpleStreamOptions["telemetry"]): AssistantMessageEventStream {
-  const call: ConnectionCall = { shape, ask, terms };
-  const options: ModelsSimpleStreamOptions & Record<string, unknown> = { ...(signal !== undefined ? { signal } : {}), ...(telemetry !== undefined ? { telemetry } : {}), [CONNECTION_CALL]: call };
+  // The kind of the failure its last try ended in, as the layer judged it: what pi-ai's span of the call carries for its failure, never its words.
+  let failed: CallFailureKind | undefined;
+  const judgedAsk: CallAsk = {
+    ...ask,
+    tried: (told) => {
+      failed = told.failure;
+      ask.tried?.(told);
+    },
+  };
+  const call: ConnectionCall = { shape, ask: judgedAsk, terms };
+  const observed = judged(telemetry, () => failed ?? "other");
+  const options: ModelsSimpleStreamOptions & Record<string, unknown> = { ...(signal !== undefined ? { signal } : {}), ...(observed !== undefined ? { telemetry: observed } : {}), [CONNECTION_CALL]: call };
   const answer = deps.pi.streamSimple({ ...shape.model, provider: providerIdOf(shape.connection.id) }, context, options);
   const out = createAssistantMessageEventStream();
   void (async () => {

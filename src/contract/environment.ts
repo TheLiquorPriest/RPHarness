@@ -75,10 +75,13 @@ export interface Environment {
    */
   readonly settingKeys?: readonly string[];
   /**
-   * The host's own telemetry, Pi's context: every seat opens Pi with it, and the harness's own spans
-   * (`rph.run` for each run, `rph.agent` for each run of an agent's work, ids alone) are made on it,
+   * The host's own telemetry, Pi's context: every seat opens Pi with a context of the harness's own
+   * over it, on which the harness's own spans (`rph.run` for each run, `rph.agent` for each run of an
+   * agent's work, `rph.call` for a call of no run, ids alone) are made too,
    * Pi's traces of each agent's work linked to them and every model call a span of pi-ai's beneath,
-   * with its tokens and cost and no text of anything. Without it, the harness keeps the same in a file
+   * with its tokens and cost and no text of anything: only what Pi's schemas and the harness's declare
+   * reaches it, a failure as its code and its kind in the harness's terms, and no work waits on it (a
+   * throw, a rejection or a silence of its loses that record alone). Without it, the harness keeps the same in a file
    * beside each database (`<database>.telemetry`, `telemetry.keepDays`), read by `Harness.telemetry`,
    * and for a seat in memory in memory while it is open.
    */

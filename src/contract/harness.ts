@@ -1389,7 +1389,7 @@ export interface Harness {
   /**
    * The telemetry the harness keeps of the scope's session (`scope.session`), as Pi's reader of it: its
    * runs, agents, Pi's phases and every model call, with their times, tokens and cost and no text, kept
-   * `telemetry.keepDays`. What a seat still holds to be stored is stored within a second. None where
+   * `telemetry.keepDays`. What a seat still holds to be stored is stored before each read. None where
    * the host gave its own (`Environment.telemetry`), and where nothing of the session is kept (at
    * `telemetry.keepDays` 0 none is). A read: it changes nothing.
    */

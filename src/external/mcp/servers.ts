@@ -25,11 +25,13 @@ import { type CallToolResult, createMcpToolName, McpAuthRequiredError, McpClient
 import { McpOAuthAuthorizationRequiredError } from "@earendil-works/pi-mcp/oauth";
 import type { HostTool, JsonObject, JsonValue, Log, SwitchesPort, ToolContent, ToolCtx, ToolResult } from "../../contract";
 import type { Guidance, PromptPart } from "../../files/api";
-import { type McpServer, toolMovesOf } from "../../files/mcp";
+import { formerToolName, type McpServer } from "../../files/mcp";
 import { DEFAULT_SETTINGS } from "../../harness/settings";
 import type { ServerSignIns } from "../../model";
 import { redact, type SecretTerms } from "../../model/words";
 import { answer, toolTextOf, type Words } from "../../tools/kit";
+import type { OwnerTool } from "../../tools/registry";
+import { LONGEST_TIMER_MS } from "../run";
 import type { ExternalTerms } from "../tools";
 import { SignIns, SignInWaits, signsIn } from "./signin";
 
@@ -51,6 +53,14 @@ function errorText(error: unknown): string {
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** A value as JSON with every text in it, keys and values, cleaned: what a server says of a tool's arguments. */
+export function cleanedJson(value: unknown, clean: (text: string) => string): unknown {
+  if (typeof value === "string") return clean(value);
+  if (Array.isArray(value)) return value.map((one) => cleanedJson(one, clean));
+  if (isObject(value)) return Object.fromEntries(Object.entries(value).map(([key, one]) => [clean(key), cleanedJson(one, clean)]));
+  return value;
 }
 
 /** A fetch that refuses every redirect: an address is reached as it is switched on, never where it sends the request on to. */
@@ -123,8 +133,9 @@ export class McpServers {
     await kept.running.then((running) => running.client.close()).catch(() => undefined);
   }
 
+  /** A running server is kept by exactly what its switch allows: the same line in another folder is another server. */
   static key(user: string, server: McpServer): string {
-    return JSON.stringify([user, server.name, "command" in server.runs ? server.runs.command : server.runs.address]);
+    return JSON.stringify([user, server.name, McpServers.target(server)]);
   }
 
   /** What exactly the server runs or calls: what its switch is for. */
@@ -134,9 +145,17 @@ export class McpServers {
     return server.runs.cwd !== undefined ? `${server.runs.command} (in ${server.runs.cwd})` : server.runs.command;
   }
 
-  /** How long a request of the server may go without a word from it: its file's own `timeout`, else `mcp.callTimeoutSeconds`. */
+  /**
+   * How long a request of the server may go without a word from it: its file's own `timeout`, else
+   * `mcp.callTimeoutSeconds`; held to the longest a timer can wait, as every time handed to pi-mcp is.
+   */
   static callMs(server: McpServer, terms: McpTerms): number {
-    return server.timeout !== undefined ? server.timeout * 1000 : terms.callMs;
+    return Math.min(server.timeout !== undefined ? server.timeout * 1000 : terms.callMs, LONGEST_TIMER_MS);
+  }
+
+  /** How long a server may take to start and list its tools (`mcp.startTimeoutSeconds`), held to the longest a timer can wait. */
+  static startMs(terms: McpTerms): number {
+    return Math.min(terms.startMs, LONGEST_TIMER_MS);
   }
 
   /** Why the server could not be started or reached when it was last tried, if it could not. */
@@ -163,19 +182,20 @@ export class McpServers {
       const auth = signsIn(server) ? { fetch: this.signIns.fetchFor(user, server), authProvider: await this.signIns.providerFor(user, server) } : { fetch: refusingRedirects };
       transport = new StreamableHttpTransport({ url: runs.address, headers: values, maxMessageBytes: terms.answerMax, ...auth });
     }
-    const client = new McpClient({ name: "rp-harness", version: "1", capabilities: {}, connectTimeoutMs: terms.startMs, requestTimeoutMs: McpServers.callMs(server, terms), ...(server.protocol === STATELESS_PROTOCOL_VERSION ? { protocol: server.protocol } : {}) });
+    const startMs = McpServers.startMs(terms);
+    const client = new McpClient({ name: "rp-harness", version: "1", capabilities: {}, connectTimeoutMs: startMs, requestTimeoutMs: McpServers.callMs(server, terms), ...(server.protocol === STATELESS_PROTOCOL_VERSION ? { protocol: server.protocol } : {}) });
     const why = (error: unknown): string => {
       const said = stderr().trim();
       return error instanceof McpConnectionClosedError && said !== "" ? `it ended: ${said.slice(-STDERR_KEPT)}` : errorText(error);
     };
-    const timeout = AbortSignal.timeout(terms.startMs);
+    const timeout = AbortSignal.timeout(startMs);
     const { promise: late, reject } = Promise.withResolvers<never>();
-    timeout.addEventListener("abort", () => reject(new Error(`it did not start within ${terms.startMs / 1000} seconds (the setting "mcp.startTimeoutSeconds")`)), { once: true });
+    timeout.addEventListener("abort", () => reject(new Error(`it did not start within ${startMs / 1000} seconds (the setting "mcp.startTimeoutSeconds")`)), { once: true });
     // An origin the sign-in refused before this start is not this start's.
     this.signIns.takeRefused(user, server);
     try {
       await Promise.race([client.connect(transport), late]);
-      const tools = await Promise.race([client.listTools({ signal: timeout, timeoutMs: terms.startMs }), late]);
+      const tools = await Promise.race([client.listTools({ signal: timeout, timeoutMs: startMs }), late]);
       const running: Running = { client, tools, stderr };
       // A tool list it says changed is read again, for the next run's registry.
       client.onNotification("notifications/tools/list_changed", () => {
@@ -196,7 +216,7 @@ export class McpServers {
     } catch (error) {
       await client.close().catch(() => undefined);
       if (signsIn(server) && needsSignIn(error)) throw new NeedsSignIn(error instanceof SignInWaits ? error.origin : this.signIns.takeRefused(user, server));
-      throw new Error(timeout.aborted ? `it did not start within ${terms.startMs / 1000} seconds (the setting "mcp.startTimeoutSeconds")` : why(error));
+      throw new Error(timeout.aborted ? `it did not start within ${startMs / 1000} seconds (the setting "mcp.startTimeoutSeconds")` : why(error));
     } finally {
       late.catch(() => undefined);
     }
@@ -280,12 +300,12 @@ export class McpServers {
    * where there is one, else the server's own. A server that waits, is off, or could not start gives
    * none, and the last is logged.
    */
-  async tools(user: string, servers: readonly McpServer[], guidance: Guidance, terms: McpTerms, words: Words, taken: (name: string) => boolean = () => false): Promise<HostTool[]> {
+  async tools(user: string, servers: readonly McpServer[], guidance: Guidance, terms: McpTerms, words: Words, taken: (name: string) => boolean = () => false): Promise<OwnerTool[]> {
     const reached = await Promise.all(servers.map(async (server) => ({ server, running: await this.#running(user, server, terms) })));
     // Named one server after another, in his file's order, so a name Pi's naming makes twice (or one already held) is the later tool's with Pi's hash.
     const named = new Set<string>();
     const isTaken = (name: string): boolean => named.has(name) || taken(name);
-    const out: HostTool[] = [];
+    const out: OwnerTool[] = [];
     for (const { server, running } of reached) {
       if ("failed" in running) this.#log.warn("An MCP server could not be started or reached; its tools are not offered this time.", { server: server.name, why: running.failed });
       // A server that waits is never started, so its tools are not known: it stands in the registry as itself, under the namespace its tools will be named in, so a search finds it waiting, and a call of it is refused as one.
@@ -293,13 +313,14 @@ export class McpServers {
       const thing = { kind: "mcp-server" as const, name: server.name, target: McpServers.target(server) };
       if ("not" in running && running.not === "waiting") {
         named.add(standIn);
-        out.push({ name: standIn, family: server.name, tier: "external", description: server.description ?? "", parameters: { type: "object", properties: {} }, switchable: thing, run: async () => answer(words("not_switched_on", { tool: standIn, name: server.name, kind: "mcp-server", waiting: true }), true) });
+        // Before Pi's naming it stood under the server's own name.
+        out.push({ name: standIn, formerly: [server.name], family: server.name, tier: "external", description: server.description ?? "", parameters: { type: "object", properties: {} }, switchable: thing, run: async () => answer(words("not_switched_on", { tool: standIn, name: server.name, kind: "mcp-server", waiting: true }), true) });
         continue;
       }
       // A server that waits for the player to sign in to it lists no tools either: it stands as itself, and a call of it says so.
       if ("signIn" in running) {
         named.add(standIn);
-        out.push({ name: standIn, family: server.name, tier: "external", description: server.description ?? "", parameters: { type: "object", properties: {} }, switchable: thing, run: async () => answer(words("server_sign_in", { tool: standIn, server: server.name, ...running.signIn }), true) });
+        out.push({ name: standIn, formerly: [server.name], family: server.name, tier: "external", description: server.description ?? "", parameters: { type: "object", properties: {} }, switchable: thing, run: async () => answer(words("server_sign_in", { tool: standIn, server: server.name, ...running.signIn }), true) });
         continue;
       }
       if (!("running" in running)) continue;
@@ -308,10 +329,11 @@ export class McpServers {
         named.add(name);
         return name;
       });
-      // Its guide under the name it bore before, where no tool bears that name: a name that is a tool's own stands for that tool alone.
-      const before = toolMovesOf([server.name]);
-      const guide = async (name: string): Promise<PromptPart | undefined> => {
-        for (const one of [name, ...before.formerly(name).filter((was) => !isTaken(was))]) {
+      // What the server says of its tools is cleaned of its secrets as all it says is.
+      const clean = (text: string): string => redact(text, running.secrets, { ...terms.secrets, wordsMost: Number.MAX_SAFE_INTEGER });
+      // Its guide under its name, else under the name it bore before, where no tool bears that name: a name that is a tool's own stands for that tool alone.
+      const guide = async (names: readonly string[]): Promise<PromptPart | undefined> => {
+        for (const one of names) {
           const file = await guidance.tool(one);
           if (file !== undefined) return file;
         }
@@ -319,15 +341,19 @@ export class McpServers {
       };
       out.push(
         ...(await Promise.all(
-          running.running.tools.map(async (tool, at): Promise<HostTool> => {
+          running.running.tools.map(async (tool, at): Promise<OwnerTool> => {
             const name = names[at] ?? tool.name;
-            const text = toolTextOf(await guide(name));
+            // Its name before Pi's naming, made from its own name as the server gives it: exactly, cut and all.
+            const was = formerToolName(server.name, tool.name);
+            const formerly = was === name ? [] : [was];
+            const text = toolTextOf(await guide([name, ...formerly.filter((one) => !isTaken(one))]));
             return {
               name,
+              ...(formerly.length > 0 ? { formerly } : {}),
               family: server.name,
               tier: "external",
-              description: text?.description ?? tool.description ?? "",
-              parameters: normalizeMcpInputSchema(tool.inputSchema) as JsonObject,
+              description: text?.description ?? clean(tool.description ?? ""),
+              parameters: cleanedJson(normalizeMcpInputSchema(tool.inputSchema), clean) as JsonObject,
               switchable: { kind: "mcp-server", name: server.name, target: McpServers.target(server) },
               // One its server marks as reading only is a reading tool: the harness gives it `whole` and `into`.
               ...(tool.annotations?.readOnlyHint === true ? { reading: true as const } : {}),

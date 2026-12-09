@@ -69,7 +69,7 @@ function environment(): Record<string, string> {
 }
 
 /** The longest a timer can wait (2³¹ − 1 milliseconds); Pi's `exec` refuses a timeout past it. A time limit longer than that is no limit at all. */
-const LONGEST_TIMER_MS = 2_147_483_647;
+export const LONGEST_TIMER_MS = 2_147_483_647;
 
 /** What a command runs through: the environment of this machine, and the host's switches. */
 export interface RunnerDeps {

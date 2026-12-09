@@ -13,6 +13,7 @@ import { loadGuidance } from "../files";
 import type { Guidance, RuleRunOptions } from "../files/api";
 import type { McpServer } from "../files/mcp";
 import type { Settings } from "../harness/settings";
+import type { OwnerTool } from "../tools/registry";
 import type { ServerSignIns } from "../model";
 import type { Words } from "../tools/kit";
 import { askRuleCommand } from "./command";
@@ -58,7 +59,7 @@ export class External implements ExternalApi {
    * registry holds before them (RPH's own tools', the host's): a server's tool Pi's naming would give
    * one of them, or one of his manifests', is named with Pi's hash.
    */
-  async tools(guidance: Guidance, settings: ExternalSettings, words: Words, taken: readonly string[] = []): Promise<HostTool[]> {
+  async tools(guidance: Guidance, settings: ExternalSettings, words: Words, taken: readonly string[] = []): Promise<OwnerTool[]> {
     const terms = { commandTimeout: settings.commandTimeout, httpTimeout: settings.httpTimeout, answerMax: settings.answerMax, secrets: { wordsMost: settings.model.wordsMost, secretFloor: settings.model.secretFloor } };
     // A server his file switches off (`enabled: false`) is listed, and neither started nor offered.
     const servers = (await guidance.mcpServers()).flatMap((read) => (read.server !== undefined && read.server.off !== true ? [read.server] : []));

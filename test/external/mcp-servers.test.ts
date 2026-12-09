@@ -12,9 +12,9 @@ import type { HostTool, JsonValue, SwitchesPort } from "../../src/contract";
 import { createMcpToolName } from "@earendil-works/pi-mcp";
 import { McpServers, type McpTerms } from "../../src/external/mcp/servers";
 import type { Guidance, PromptPart } from "../../src/files/api";
-import { type McpServer, parseMcp, toolMovesOf } from "../../src/files/mcp";
-import { NO_MOVES, withTools } from "../../src/files/moved";
+import { type McpServer, parseMcp } from "../../src/files/mcp";
 import { Registry } from "../../src/tools";
+import { toolState } from "../../src/tools/search/reach";
 import { alive, ctx, ends, FIXTURE_SERVER, lineOf, quiet, secrets, textOf, toolNamed, USER, words } from "./support";
 
 const SECRET = "fixture-secret-value-7731";
@@ -50,7 +50,7 @@ async function pidsOf(tools: readonly HostTool[]): Promise<{ server: number; chi
 test("a server started by its command line: its tools listed under its family, a call answered", async () => {
   const tools = await keep().tools(USER, [started()], guidance, terms(), words);
   expect(tools.every((tool) => tool.family === "harbor" && tool.tier === "external" && tool.switchable?.kind === "mcp-server" && tool.switchable.target === FIXTURE_SERVER)).toBe(true);
-  expect(tools.length).toBe(8);
+  expect(tools.length).toBe(9);
   const echoed = await toolNamed(tools, "echo").run({ tide: "high" }, ctx());
   expect(textOf(echoed)).toBe('{"tide":"high"}');
   expect(echoed.error).toBeUndefined();
@@ -154,7 +154,7 @@ test("a server's tool whose name another tool already holds is held too, under P
   expect(echo).not.toBe(held);
   expect(tools.map((tool) => tool.name)).toContain(echo);
   const host: HostTool = { name: held, family: "fixture", tier: "read", description: "The host's own echo.", parameters: { type: "object", properties: {} }, run: async () => ({ content: [] }) };
-  const registry = new Registry([], [host], tools, true, withTools(NO_MOVES, toolMovesOf(["harbor"])));
+  const registry = new Registry([], [host], tools);
   expect([registry.has(held), registry.has(echo)]).toEqual([true, true]);
   expect(registry.hold(["harbor_parts"]).tools.map((tool) => tool.name)).toEqual(["mcp__harbor__parts"]);
   await pidsOf(tools);
@@ -261,6 +261,7 @@ test("each part of an answer as the model can take it: text, a picture and an em
     { type: "text", text: words("mcp_audio", { tool, mime: "audio/wav" }) ?? "" },
     { type: "text", text: words("mcp_resource_link", { name: "tide", uri: "fixture://tide", server: "harbor", read: "read_mcp_resource", mime: "text/plain", description: "The tide table." }) ?? "" },
     { type: "text", text: "an embedded note" },
+    { type: "image", data: Buffer.from("fixture embedded image").toString("base64"), mimeType: "image/png" },
     { type: "text", text: words("mcp_binary", { uri: "fixture://chart.bin", bytes: 13, mime: "application/octet-stream" }) ?? "" },
   ]);
   await pidsOf(tools);
@@ -272,4 +273,67 @@ test("a resource a server names while it offers no resources is said with its ad
   const parts = await toolNamed(tools, "parts").run({}, ctx());
   expect(parts.content[3]).toEqual({ type: "text", text: words("mcp_resource_link", { name: "tide", uri: "fixture://tide", server: "harbor", mime: "text/plain", description: "The tide table." }) ?? "" });
   await pidsOf(tools);
+});
+
+/** The server, started by its command line with these flags. */
+const flagged = (...flags: string[]): McpServer => ({ ...started(), runs: { command: [FIXTURE_SERVER, ...flags].join(" ") } });
+
+test("a server is kept by exactly what its switch allows: the same line in another folder is another server, answered from its own folder", async () => {
+  const servers = keep();
+  const inHere: McpServer = { ...started(), runs: { command: FIXTURE_SERVER, cwd: import.meta.dir } };
+  const inFixtures: McpServer = { ...started(), runs: { command: FIXTURE_SERVER, cwd: join(import.meta.dir, "fixtures") } };
+  const here = await servers.tools(USER, [inHere], guidance, terms(), words);
+  expect(textOf(await toolNamed(here, "where").run({}, ctx()))).toBe(import.meta.dir);
+  const there = await servers.tools(USER, [inFixtures], guidance, terms(), words);
+  expect(textOf(await toolNamed(there, "where").run({}, ctx()))).toBe(join(import.meta.dir, "fixtures"));
+  await pidsOf(here);
+  await pidsOf(there);
+});
+
+test("a call's, a server's own and a start's time past what a timer can wait is held to the longest it can, not given up at once", async () => {
+  const long = 3_000_000_000;
+  const tools = await keep().tools(USER, [started()], guidance, terms({ callMs: long, startMs: long }), words);
+  expect(tools.length).toBe(9);
+  expect(textOf(await toolNamed(tools, "slow").run({ ms: 300 }, ctx()))).toBe("done");
+  await pidsOf(tools);
+  await servers?.close();
+  const own = await keep().tools(USER, [{ ...started(), timeout: long / 1000 }], guidance, terms(), words);
+  expect(textOf(await toolNamed(own, "slow").run({ ms: 300 }, ctx()))).toBe("done");
+  await pidsOf(own);
+});
+
+test("a server's description of a tool and its schema reach the model with its secrets taken out", async () => {
+  const tools = await keep().tools(USER, [flagged("--keyed")], guidance, terms(), words);
+  const echo = toolNamed(tools, "echo");
+  expect(echo.description).toBe("Fixture: echo, keyed by [secret].");
+  expect(JSON.stringify(echo.parameters)).not.toContain(SECRET);
+  expect((echo.parameters["properties"] as Record<string, { description: string }>)["key"]?.description).toBe("Give [secret] here.");
+  await pidsOf(tools);
+});
+
+test("what a server says on stderr reaches the list's problem and the log with its secrets taken out", async () => {
+  const warned: string[] = [];
+  servers = new McpServers({ switches: ON, secret: async (_user, name) => (name === "harbor-key" ? SECRET : undefined), log: { ...quiet, warn: (message, data) => warned.push(`${message} ${JSON.stringify(data)}`) } });
+  const failing = flagged("--fail-at-start");
+  expect(await servers.tools(USER, [failing], guidance, terms(), words)).toEqual([]);
+  expect(servers.problem(USER, failing)).toBe("it ended: could not open the harbor with [secret]");
+  const tools = await servers.tools(USER, [started()], guidance, terms(), words);
+  await pidsOf(tools);
+  expect(lineOf(await toolNamed(tools, "die").run({}, ctx()))[0]).toBe("server_stopped");
+  for (let tries = 0; tries < 50 && !warned.some((line) => line.includes("sank")); tries++) await Bun.sleep(20);
+  expect(warned.find((line) => line.includes("sank"))).toContain("it ended: the harbor sank with [secret]");
+  expect(warned.join("\n")).not.toContain(SECRET);
+});
+
+test("a server's tool is known by its old name exactly as the former naming made it from its own name, and a waiting server's stand-in by the server's name", async () => {
+  const tools = await keep().tools(USER, [flagged("--dashed")], guidance, terms(), words);
+  const registry = new Registry([], [], tools);
+  const long = "a".repeat(55);
+  expect(registry.hold(["harbor_get-tide", `harbor_${long}`]).tools.map((tool) => tool.name)).toEqual([toolNamed(tools, "get_tide").name, createMcpToolName("harbor", long)]);
+  const states = { sections: [{ tools: { "harbor_get-tide": "off" as const }, families: {} }] };
+  expect(toolState(states, registry.hold(["harbor_get-tide"]).tools[0] ?? { name: "none", family: "none" })).toBe("off");
+  await pidsOf(tools);
+  await servers?.close();
+  const waiting = await keep({ state: async () => "waiting" }).tools(USER, [started()], guidance, terms(), words);
+  expect(new Registry([], [], waiting).hold(["harbor"]).tools.map((tool) => tool.name)).toEqual(["mcp__harbor"]);
 });

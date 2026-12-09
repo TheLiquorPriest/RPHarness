@@ -15,8 +15,8 @@ import { ALL_FOLDER, FOLDER_FILES, type FolderFile, type FolderFileKind, isShare
 import { normalized, problemAt, splitHeader, WrittenItems } from "./header";
 import { HOOKS_FILE, parseHooks } from "./hooks";
 import { parseManifest } from "./manifest";
-import { type McpRead, namespaceOf, parseMcp, sameNamespace, toolMovesOf } from "./mcp";
-import { type Moves, withTools } from "./moved";
+import { type McpRead, namespaceOf, parseMcp, sameNamespace } from "./mcp";
+import type { Moves } from "./moved";
 import { type Chain, Keys, type Place } from "./order";
 import { mergedLines, parsePart } from "./parts";
 import { ownName, wordingOf } from "./worded";
@@ -226,7 +226,7 @@ class TreeGuidance implements Guidance {
   /** One YAML file of a folder, read once, its problems among the tree's. */
   #folderFile(ref: FileRef, kind: FolderFileKind, shared: boolean): Promise<FolderFile | undefined> {
     return this.#once(`folder file ${ref.path}`, async () => {
-      const [file, moves, agents, skills] = await Promise.all([this.#tree.read(ref.path), this.moved(), this.#agentNames(), this.#tree.found("skills")]);
+      const [file, moves, agents, skills] = await Promise.all([this.#tree.read(ref.path), this.#tree.moves(), this.#agentNames(), this.#tree.found("skills")]);
       if (file === undefined) return undefined;
       const { read, problems } = readFolderFile(file, kind, { shared, moves, skills, agents });
       this.#problems.push(...problems);
@@ -279,7 +279,7 @@ class TreeGuidance implements Guidance {
 
   /** A whole file of an agent's name, the nearest, read by the header's reader once; a name it gives that moved, read as the new one, and a header that names the agent by its old name no other name. */
   async #whole(name: string): Promise<Found<AgentDefinition> | undefined> {
-    const [agents, moves] = await Promise.all([this.#agentNames(), this.moved()]);
+    const [agents, moves] = await Promise.all([this.#agentNames(), this.#tree.moves()]);
     // Every definition's name, at any level, against which the reader checks what a `writer:` and a `starts:` name (§10.6).
     const known = { has: (one: string) => agents.has(moves.definition(one)) };
     return this.#found("agents", name, (file, replaces) => {
@@ -289,7 +289,7 @@ class TreeGuidance implements Guidance {
   }
 
   async #definition(name: string, run: RunAs = GENERAL): Promise<Found<AgentDefinition> | undefined> {
-    const moves = await this.moved();
+    const moves = await this.#tree.moves();
     const agent = moves.definition(name);
     return this.#once(`definition ${agent} ${runKey(run)}`, async () => {
       const files = (await this.#agents()).get(agent);
@@ -541,12 +541,8 @@ class TreeGuidance implements Guidance {
     return found === undefined || found.off ? undefined : found.item;
   }
 
-  /** The host's table of names that moved, with the MCP servers' tools' names that moved to Pi's naming, for the servers his files name. */
   moved(): Promise<Moves> {
-    return this.#once("moved", async () => {
-      const [moves, servers] = await Promise.all([this.#tree.moves(), this.#mcp()]);
-      return withTools(moves, toolMovesOf(servers.map((read) => read.name)));
-    });
+    return this.#tree.moves();
   }
 
   async toolsNamed(): Promise<{ name: string; what: "tool" | "family"; mapping: string; path: string; level: LayerLevel; line?: number }[]> {

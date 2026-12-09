@@ -12,7 +12,6 @@
 // one file is read under neither. A server that cannot be read whole is a problem on the Files page, and
 // left out; nothing is guessed.
 
-import { mcpNamespace } from "@earendil-works/pi-mcp";
 import { McpHttpServerSchema, McpStdioServerSchema } from "@earendil-works/pi-mcp/config-schema";
 import { compile } from "@earendil-works/pi-schema";
 import type { FileText, LayerLevel } from "../contract/index";
@@ -64,32 +63,6 @@ export interface McpServer {
  */
 export function formerToolName(server: string, tool: string): string {
   return `${server}_${tool}`.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64);
-}
-
-/** The names of the former form the servers his files name gave their tools (`Moves.toolFormerly`). */
-export interface ToolMoves {
-  /** The name of the former form (`<server>_<tool>`) a name of Pi's (`mcp__<server>__<tool>`) had, where it is a server's tool's and had another. */
-  formerly(name: string): string[];
-  /** Whether his files name no server, so that no name moves. */
-  readonly none: boolean;
-}
-
-/**
- * The tools' names before Pi's naming, by the servers' names alone: a name of Pi's form, read by the
- * longest server's namespace it begins with, had its server's name, `_`, and the rest. Save where the
- * former form cut a name at 64, or Pi's added a hash to a name already held: those are not found.
- */
-export function toolMovesOf(servers: readonly string[]): ToolMoves {
-  const longestFirst = [...new Set(servers)].sort((a, b) => b.length - a.length);
-  return {
-    formerly: (name) => {
-      const server = longestFirst.find((one) => name.startsWith(`${mcpNamespace(one)}__`));
-      if (server === undefined) return [];
-      const was = formerToolName(server, name.slice(mcpNamespace(server).length + 2));
-      return was === name ? [] : [was];
-    },
-    none: longestFirst.length === 0,
-  };
 }
 
 /** A server of a file as read: the server where it reads whole, what it runs or calls as far as it says, and why it is left out. */
@@ -192,10 +165,14 @@ function readOld(name: string, given: unknown, file: FileText, read: Read): void
   let written: string | undefined;
   let env: Record<string, SecretValue> = {};
   let description: string | undefined;
+  let off = false;
   if (!isObject(given)) problem("A server is an object: a `command` it is started by, or an `address` it is reached at.");
   else {
     if (typeof given.description === "string" && given.description.trim() !== "") description = given.description.trim();
     else if (given.description !== undefined) problem("`description` is one line of text: what the server is for.");
+    // `enabled` is read as in Pi's shape: false keeps the server listed and never started.
+    if (given.enabled === false) off = true;
+    else if (given.enabled !== undefined && given.enabled !== true) problem("`enabled` is true or false.");
     const command = typeof given.command === "string" && given.command.trim() !== "" ? given.command.trim() : undefined;
     const address = typeof given.address === "string" && given.address.trim() !== "" ? given.address.trim() : undefined;
     if ((command === undefined) === (address === undefined)) problem("A server is started by a `command` or reached at an `address`: one of the two.");
@@ -213,7 +190,7 @@ function readOld(name: string, given: unknown, file: FileText, read: Read): void
       runs = { address, headers: secretNames(given.headers, "headers", problem) };
     }
   }
-  read(name, own, { ...(own.length === 0 && runs !== undefined ? { server: { name, runs, env, ...(description !== undefined ? { description } : {}), path: file.path, level: file.level } } : {}), ...(written !== undefined ? { written } : {}) });
+  read(name, own, { ...(own.length === 0 && runs !== undefined ? { server: { name, runs, env, ...(description !== undefined ? { description } : {}), ...(off ? { off: true as const } : {}), path: file.path, level: file.level } } : {}), ...(written !== undefined ? { written } : {}) });
 }
 
 const BAD_NAME = "A server's name is letters, digits, `_` and `-`, at most 32 long.";
@@ -241,6 +218,13 @@ const checks = { stdio: compile(McpStdioServerSchema), http: compile(McpHttpServ
 /** What a secret's name is made of; `${…}` in a value of Pi's shape names one. */
 const SECRET_NAME = /^[A-Za-z0-9_.-]+$/;
 const REFERENCE = /\$\{([^}]*)\}/g;
+/** Whether a text names a secret (`${…}`), as a value of Pi's shape names one. */
+const NAMES_A_SECRET = /\$\{[^}]*\}/;
+
+/** What is said of a secret named on a server's command line. */
+function secretOnLine(field: string): string {
+  return `\`${field}\` names a secret on the command line, where any program on this machine could read it. Give it to the server as a variable under \`env\`, which the server reads for itself.`;
+}
 /** Pi's shape's `clientRegistration` also takes `cimd`, a client's own document, which RPH does not publish. */
 const NOT_OFFERED = new Set<unknown>(["cimd"]);
 
@@ -297,23 +281,29 @@ function secretValues(value: unknown, field: string, problem: (message: string) 
 }
 
 /** A server of Pi's shape, `mcpServers`, read by Pi's schema of an entry. */
-function readPi(name: string, given: unknown, file: FileText, read: Read): void {
+function readPi(name: string, written: unknown, file: FileText, read: Read): void {
   const own: string[] = [];
   const problem = (message: string) => {
     if (!own.includes(message)) own.push(message);
   };
   if (!SERVER_NAME.test(name)) problem(BAD_NAME);
-  if (!isObject(given)) {
+  if (!isObject(written)) {
     problem("A server is an object: a `command` it is started by, or a `url` it is reached at.");
     return read(name, own, {});
   }
-  const written = typeof given.command === "string" ? [given.command, ...(Array.isArray(given.args) && given.args.every((a) => typeof a === "string") ? given.args : [])].map(quoted).join(" ") : typeof given.url === "string" ? given.url : undefined;
+  // A blank `command` or `url` is none.
+  const given = Object.fromEntries(Object.entries(written).filter(([field, value]) => !((field === "command" || field === "url") && typeof value === "string" && value.trim() === "")));
+  const line = typeof given.command === "string" ? [given.command, ...(Array.isArray(given.args) && given.args.every((a) => typeof a === "string") ? given.args : [])].map(quoted).join(" ") : typeof given.url === "string" ? given.url : undefined;
   if (given.type === "sse") problem("`type` is `sse`, the older way of reaching a server, which is not spoken: a server reached at a `url` speaks streamable HTTP.");
   if ((given.command === undefined) === (given.url === undefined)) {
     problem("A server is started by a `command` or reached at a `url`: one of the two.");
-    return read(name, own, written !== undefined ? { written } : {});
+    return read(name, own, line !== undefined ? { written: line } : {});
   }
   const kind = given.command !== undefined ? "stdio" : "http";
+  // A secret is never put on a command line, which any program on this machine can read, and which the switch shows.
+  const onLine = (value: unknown): boolean => typeof value === "string" && NAMES_A_SECRET.test(value);
+  if (kind === "stdio" && onLine(given.command)) problem(secretOnLine("command"));
+  if (kind === "stdio" && Array.isArray(given.args) && given.args.some(onLine)) problem(secretOnLine("args"));
   const [mine, other] = kind === "stdio" ? [STDIO, HTTP] : [HTTP, STDIO];
   const fields = Object.keys(mine.properties ?? {});
   // What is no field of this kind of server is left out before the schema reads the rest, said once each.
@@ -371,12 +361,12 @@ function readPi(name: string, given: unknown, file: FileText, read: Read): void 
   const env = kind === "stdio" ? secretValues(entry.env, "env", problem) : {};
   const headers = kind === "http" ? secretValues(entry.headers, "headers", problem) : {};
   const clientSecret = typeof oauth?.clientSecret === "string" ? secretValue(oauth.clientSecret, "oauth.clientSecret", problem) : undefined;
-  if (own.length > 0 || written === undefined) return read(name, own, written !== undefined ? { written } : {});
+  if (own.length > 0 || line === undefined) return read(name, own, line !== undefined ? { written: line } : {});
   const runs: McpServer["runs"] =
     kind === "stdio"
-      ? { command: written, ...(typeof entry.cwd === "string" ? { cwd: entry.cwd } : {}) }
+      ? { command: line, ...(typeof entry.cwd === "string" ? { cwd: entry.cwd } : {}) }
       : {
-          address: written,
+          address: line,
           headers,
           ...(oauth !== undefined
             ? {
@@ -406,7 +396,7 @@ function readPi(name: string, given: unknown, file: FileText, read: Read): void 
     level: file.level,
   };
   // The switch's target holds the folder a command starts in, after its line (`McpServers.target`).
-  read(name, own, { server, written: "command" in runs && runs.cwd !== undefined ? `${written} (in ${runs.cwd})` : written });
+  read(name, own, { server, written: "command" in runs && runs.cwd !== undefined ? `${line} (in ${runs.cwd})` : line });
 }
 
 /** The part of a schema at a path of an entry: a property, a map's value, or a list's item. */

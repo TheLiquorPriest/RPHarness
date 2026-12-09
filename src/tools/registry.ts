@@ -8,7 +8,6 @@
 // out is a problem of the file (`leavingOutProblems`).
 import type { HostTool, JsonObject, JsonSchema, LayerLevel, Switchable, ToolTier } from "../contract";
 import type { Guidance, Problem, PromptPart } from "../files/api";
-import type { Moves } from "../files/moved";
 import { namesNothing } from "../files/folder";
 import { problemAt } from "../files/header";
 import type { LoopTool, LoopToolResult } from "../loop/types";
@@ -31,6 +30,15 @@ export interface HeldTool extends LoopTool {
   formerly?: readonly string[];
 }
 
+/**
+ * One of his own tools as the harness gives it to a registry: the host's contract's tool, with the
+ * names it bore before (an MCP server's tool, by the former naming of its own name; a waiting server's
+ * stand-in, by the server's name). The harness's own; never the host's.
+ */
+export interface OwnerTool extends HostTool {
+  formerly?: readonly string[];
+}
+
 export interface Held {
   /** The tools, in the order the definition lists them. */
   tools: HeldTool[];
@@ -49,10 +57,10 @@ export class Registry {
    * RPH's own tools, the host's, and his own from manifests (C3), in that order; a later one of a name
    * already taken is left out. A reading tool holds the arguments the harness adds
    * (`withDoorArguments`): `into` only where the run has shared windows to put an answer in (`windows`).
-   * A name that is no tool's own, and is one a tool bore before (`moves`, an MCP server's tool named in
-   * the former form), finds that tool; a name that is a tool's own stands for that tool alone.
+   * A name that is no tool's own, and is one a tool of his bore before (`OwnerTool.formerly`), finds
+   * that tool; a name that is a tool's own stands for that tool alone.
    */
-  constructor(own: readonly OwnTool[], host: readonly HostTool[], owner: readonly HostTool[] = [], windows = true, moves?: Pick<Moves, "toolFormerly" | "toolsMoved">) {
+  constructor(own: readonly OwnTool[], host: readonly HostTool[], owner: readonly OwnerTool[] = [], windows = true) {
     for (const tool of own) this.#tools.set(tool.name, withDoorArguments({ ...tool, from: "rph" as const }, windows));
     for (const [tools, from] of [
       [host, "host"],
@@ -67,9 +75,10 @@ export class Registry {
         this.#tools.set(tool.name, withDoorArguments({ name: tool.name, description: tool.description, parameters: tool.parameters, run: (args, ctx) => tool.run(args, ctx), family: tool.family, tier: tool.tier, ...(tool.lane !== undefined ? { lane: tool.lane } : {}), ...(tool.switchable !== undefined ? { switchable: tool.switchable } : {}), ...(tool.reading === true ? { reading: true as const } : {}), from }, windows));
       }
     }
-    if (moves === undefined || !moves.toolsMoved) return;
-    for (const tool of this.#tools.values()) {
-      const formerly = moves.toolFormerly(tool.name).filter((was) => !this.#tools.has(was));
+    for (const given of owner) {
+      const tool = this.#tools.get(given.name);
+      if (tool === undefined || tool.from !== "owner" || given.formerly === undefined) continue;
+      const formerly = given.formerly.filter((was) => !this.#tools.has(was) && !this.#former.has(was));
       if (formerly.length === 0) continue;
       tool.formerly = formerly;
       for (const was of formerly) this.#former.set(was, tool);

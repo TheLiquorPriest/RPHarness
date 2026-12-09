@@ -27,13 +27,16 @@ afterEach(async () => {
   for (const pid of children.splice(0)) if (alive(pid)) process.kill(pid, "SIGKILL");
 });
 
-async function offered(): Promise<{ resources: HostTool[]; tools: HostTool[] }> {
+async function offered(server: McpServer = harbor, given: McpTerms = terms): Promise<{ resources: HostTool[]; tools: HostTool[] }> {
   const switches: SwitchesPort = { state: async () => state };
   servers = new McpServers({ switches, secret: async (_user, name) => (name === "harbor-key" ? SECRET : undefined), log: quiet });
-  const tools = await servers.tools(USER, [harbor], guidance, terms, words);
+  const tools = await servers.tools(USER, [server], guidance, given, words);
   if (state === "on") children.push((JSON.parse(textOf(await toolNamed(tools, "pids").run({}, ctx()))) as { child: number }).child);
-  return { resources: await resourceTools({ servers, user: USER, list: [harbor], guidance, terms, words }), tools };
+  return { resources: await resourceTools({ servers, user: USER, list: [server], guidance, terms: given, words }), tools };
 }
+
+/** The harbor, started with these flags. */
+const flagged = (...flags: string[]): McpServer => ({ ...harbor, runs: { command: [FIXTURE_SERVER, ...flags].join(" ") } });
 
 test("the three tools are offered while a server of his offers resources, as reading tools of the family mcp; none while it waits", async () => {
   const { resources } = await offered();
@@ -74,4 +77,22 @@ test("a server that is not his is refused, naming those that offer resources; on
   expect(lineOf(await read.run({ server: "lighthouse", uri: "fixture://tide" }, ctx()))).toEqual(["no_server", { tool: "read_mcp_resource", server: "lighthouse", servers: "harbor" }]);
   state = "off";
   expect(lineOf(await read.run({ server: "harbor", uri: "fixture://tide" }, ctx()))).toEqual(["not_switched_on", { tool: "read_mcp_resource", name: "harbor", kind: "mcp-server" }]);
+});
+
+test("one server's resources are listed a page at a time, the next page by its cursor; every server's whole", async () => {
+  const { resources } = await offered(flagged("--paged"));
+  const list = toolNamed(resources, "list_mcp_resources");
+  const first = JSON.parse(textOf(await list.run({ server: "harbor" }, ctx())));
+  expect(first).toEqual({ server: "harbor", resources: [{ server: "harbor", uri: "fixture://tide", name: "tide", mimeType: "text/plain" }], nextCursor: "page-2" });
+  const second = JSON.parse(textOf(await list.run({ server: "harbor", cursor: first.nextCursor }, ctx())));
+  expect(second).toEqual({ server: "harbor", resources: [{ server: "harbor", uri: "fixture://chart", name: "chart", mimeType: "application/octet-stream" }] });
+  expect(JSON.parse(textOf(await list.run({}, ctx()))).resources.map((one: { name: string }) => one.name)).toEqual(["tide", "chart"]);
+});
+
+test("in a list of every server's resources, a server's failure is said as a call's is: silence by its line, its own error by its own words cleaned", async () => {
+  const silent = await offered(flagged("--hush-resources"), { ...terms, callMs: 300 });
+  expect(JSON.parse(textOf(await toolNamed(silent.resources, "list_mcp_resources").run({}, ctx())))).toEqual({ resources: [], errors: [{ server: "harbor", error: words("server_silent", { tool: "list_mcp_resources", seconds: 0.3 }) }] });
+  await servers?.close();
+  const refusing = await offered(flagged("--refuse-resources"));
+  expect(JSON.parse(textOf(await toolNamed(refusing.resources, "list_mcp_resources").run({}, ctx())))).toEqual({ resources: [], errors: [{ server: "harbor", error: "the harbor's list is closed to [secret]" }] });
 });

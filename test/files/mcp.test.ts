@@ -3,10 +3,10 @@
 // and value is invented.
 import { expect, test } from "bun:test";
 import { createFacts, loadGuidance } from "../../src/files/index";
-import { parseMcp, toolMovesOf } from "../../src/files/mcp";
-import type { HostTool, JsonValue } from "../../src/contract/index";
+import { parseMcp } from "../../src/files/mcp";
+import type { JsonValue } from "../../src/contract/index";
 import { Registry } from "../../src/tools";
-import { leavingOutProblems, worded } from "../../src/tools/registry";
+import { leavingOutProblems, type OwnerTool, worded } from "../../src/tools/registry";
 import { toolState } from "../../src/tools/search/reach";
 import { author, bench, scope } from "./support";
 
@@ -104,16 +104,8 @@ test("an unknown field of a sign-in names the fields a sign-in takes", () => {
   expect(said).toEqual(["Server harbor: `oauth.colour` is no field of a server, and is not read. A server takes `oauth.clientId`, `oauth.clientSecret`, `oauth.callbackPort`, `oauth.callbackUrl`, `oauth.scope`, `oauth.clientName`, `oauth.clientRegistration` or `oauth.authServerMetadataUrl`."]);
 });
 
-test("a server's tool named as Pi names it had the former name, by the longest server's namespace it begins with", () => {
-  const moves = toolMovesOf(["harbor", "harbor-east"]);
-  expect(moves.formerly("mcp__harbor__tide")).toEqual(["harbor_tide"]);
-  expect(moves.formerly("mcp__harbor_east__bell")).toEqual(["harbor-east_bell"]);
-  expect(moves.formerly("file_read")).toEqual([]);
-  expect(toolMovesOf([]).none).toBe(true);
-});
-
 /** A tool of the test's own, as the host or a server gives it. */
-const toolOf = (name: string, family: string, properties: Record<string, JsonValue> = {}): HostTool => ({ name, family, tier: "read", description: `The ${name} of the fixture.`, parameters: { type: "object", properties }, run: async () => ({ content: [] }) });
+const toolOf = (name: string, family: string, properties: Record<string, JsonValue> = {}, formerly?: string[]): OwnerTool => ({ name, family, tier: "read", description: `The ${name} of the fixture.`, parameters: { type: "object", properties }, run: async () => ({ content: [] }), ...(formerly !== undefined ? { formerly } : {}) });
 
 /** A harbor server beside a host's tool that begins with the server's name and `_`, read as a run is given them. */
 async function harbor(files: Record<string, string>) {
@@ -122,7 +114,8 @@ async function harbor(files: Record<string, string>) {
     chat: { "rules/tide-watch.md": "---\ndescription: Fixture.\nagents: all\nscope: [arguments:harbor_*]\ncondition: 'spring'\n---\nA spring tide was asked of {{tool}}.\n" },
   });
   const guidance = loadGuidance(b.host.files, scope);
-  const registry = new Registry([], [toolOf("harbor_x", "fixture")], [toolOf("mcp__harbor__x", "harbor"), toolOf("mcp__harbor__tide", "harbor", { tide: { type: "string" }, hour: { type: "string" } })], true, await guidance.moved());
+  // The server's tools as the harness names them, each with the name the former naming gave it.
+  const registry = new Registry([], [toolOf("harbor_x", "fixture")], [toolOf("mcp__harbor__x", "harbor", {}, ["harbor_x"]), toolOf("mcp__harbor__tide", "harbor", { tide: { type: "string" }, hour: { type: "string" } }, ["harbor_tide"])]);
   return { b, guidance, registry };
 }
 
@@ -194,4 +187,25 @@ test("of two servers of two levels whose names differ only in `-` and `_`, the n
   } finally {
     await b.close();
   }
+});
+
+test("a blank `command` or `url` in Pi's shape is none, and is said as one", () => {
+  const said = "Server harbor: A server is started by a `command` or reached at a `url`: one of the two.";
+  expect(problemsOf({ command: "" })).toEqual([said]);
+  expect(problemsOf({ command: "  " })).toEqual([said]);
+  expect(problemsOf({ url: "" })).toEqual([said]);
+  expect(read({ mcpServers: { harbor: { command: "" } } }).servers[0]?.server).toBeUndefined();
+});
+
+test("a secret named on the command line in Pi's shape is said at its server, and the server is not read", () => {
+  const said = (field: string) => `Server harbor: \`${field}\` names a secret on the command line, where any program on this machine could read it. Give it to the server as a variable under \`env\`, which the server reads for itself.`;
+  expect(problemsOf({ command: "harbor-${harbor-key}" })).toEqual([said("command")]);
+  expect(problemsOf({ command: "harbor", args: ["--key", "${harbor-key}"] })).toEqual([said("args")]);
+  expect(read({ mcpServers: { harbor: { command: "harbor", args: ["--key", "${harbor-key}"] } } }).servers[0]?.server).toBeUndefined();
+});
+
+test("`enabled` is read in the older shape too: false keeps the server listed and never started, and a value neither true nor false is said", () => {
+  expect(read({ servers: { harbor: { command: "harbor", enabled: false } } }).servers[0]?.server?.off).toBe(true);
+  expect(read({ servers: { harbor: { command: "harbor", enabled: true } } }).servers[0]?.server?.off).toBeUndefined();
+  expect(read({ servers: { harbor: { command: "harbor", enabled: "no" } } }).problems.map((problem) => problem.message)).toEqual(["Server harbor: `enabled` is true or false."]);
 });

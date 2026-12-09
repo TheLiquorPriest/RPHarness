@@ -15,7 +15,7 @@
 // its own extension with its own words; Pi Durable has nothing of them, so the harness's own tools
 // stand on its names and shapes.
 
-import { McpConnectionClosedError, McpError, McpTimeoutError, type Resource, type ResourceTemplate } from "@earendil-works/pi-mcp";
+import { JSON_RPC_ERROR_CODES, McpConnectionClosedError, McpError, McpTimeoutError, type Resource, type ResourceTemplate } from "@earendil-works/pi-mcp";
 import type { HostTool, JsonObject, JsonValue, ToolContent, ToolCtx, ToolResult } from "../../contract";
 import type { Guidance } from "../../files/api";
 import type { McpServer } from "../../files/mcp";
@@ -94,6 +94,19 @@ export async function resourceTools(d: ResourceToolsDeps): Promise<HostTool[]> {
     }
   };
 
+  /**
+   * A server's failure in a list of every server's, said as a call's is: silence and an end by their
+   * lines, the server's own error (a JSON-RPC error it sent) by its own words cleaned, anything else by
+   * the line `failed`. pi-mcp's own sentences never reach the model; its own errors of a result it could
+   * not read bear the code `invalidRequest`, which is taken as its.
+   */
+  const failureOf = (tool: string, server: McpServer, clean: (text: string) => string, error: unknown): string => {
+    if (error instanceof McpTimeoutError) return d.words("server_silent", { tool, seconds: McpServers.callMs(server, d.terms) / 1000 }) ?? "";
+    if (error instanceof McpConnectionClosedError) return d.words("server_stopped", { tool, server: server.name }) ?? "";
+    if (error instanceof McpError && error.code !== JSON_RPC_ERROR_CODES.invalidRequest) return clean(error.message);
+    return d.words("failed", { tool }) ?? "";
+  };
+
   const options = (ctx: ToolCtx, server: McpServer) => ({ signal: ctx.signal, timeoutMs: McpServers.callMs(server, d.terms) });
 
   /** A list of the resources, or of their templates: one page of one server, or every page of every server. */
@@ -138,7 +151,7 @@ export async function resourceTools(d: ResourceToolsDeps): Promise<HostTool[]> {
             for (const item of items) if (!isAppResource(item)) all.push(listed(server.name, item, reached.clean));
           } catch (error) {
             if (ctx.signal.aborted) throw new Error("The call was stopped with its run.");
-            errors.push({ server: server.name, error: reached.clean(errorText(error)) });
+            errors.push({ server: server.name, error: failureOf(tool, server, reached.clean, error) });
           }
         }
         const data: JsonObject = { [key]: all, ...(errors.length > 0 ? { errors } : {}) };

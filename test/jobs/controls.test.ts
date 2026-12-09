@@ -292,6 +292,8 @@ describe("a job started again", () => {
     const s = (open = await stage({ files: FILES, answers: [{ pieces: [{ hold: stuck }, { text: "Never written." }] }, { pieces: [{ text: "Counted seven." }] }] }));
     const first = jobOf(await s.harness.jobs!.start(request("t1").scope, { agent: "keeper", brief: BRIEF }));
     await s.trace.seen((record) => record.run === first.id && record.event.kind === "call_started");
+    // The call reaches the model through pi-ai's models a few turns after it starts: the cancel comes once the model has it.
+    await s.model.received(1);
     await s.harness.jobs!.cancel(USER, first.id);
     stuck.open();
     expect((await s.harness.jobs!.get(USER, first.id))?.state).toBe("cancelled");
@@ -349,6 +351,7 @@ describe("the limits of the owner's own start", () => {
     }));
     const owners = jobOf(await s.harness.jobs!.start(request("t1").scope, { agent: "keeper", brief: BRIEF, limits: { calls: 5, time: 3_600 } }));
     await s.trace.seen((record) => record.run === owners.id && record.event.kind === "call_started" && record.event.call === 2);
+    await s.model.received(2);
     s.clock.advance(10_000);
     await jobIn(s, "done");
     expect(await s.harness.jobs!.get(USER, owners.id)).toMatchObject({ state: "done", report: "Counted seven.", usage: { calls: 3 } });

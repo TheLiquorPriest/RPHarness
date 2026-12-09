@@ -405,6 +405,8 @@ interface Stint {
   price: Model<Api>["cost"] | undefined;
   /** What the call under way spent was estimated, in whole or in part, where its provider counted nothing (`#complete`): no count of its provider's for the next estimate or the ratio to hear. */
   estimated: boolean;
+  /** The call under way ended whole and its provider reported no usage: the harness's own estimate of what it sent and wrote (`Usage.estimated`). */
+  unreported: { input: number; output: number } | undefined;
   /** The budgets the call under way was counted into as it began (`Budget.begin`): where its end makes that count its own, or gives it back if it was no call. */
   countedIn: readonly Budget[];
   /** Its hooks at the work's end were asked this stretch. */
@@ -678,6 +680,7 @@ export class AgentRunner {
       countedIn: [],
       hooked: false,
       estimated: false,
+      unreported: undefined,
     };
     this.#stint = stint;
     // A run taken up after a restart goes on with the answer under way as the engine's record keeps it, and the loop's count as that record left it.
@@ -872,11 +875,18 @@ export class AgentRunner {
       }
     }
     if (stint.price === undefined && !billed) usage.cost.unpriced = 1;
+    // A whole answer its provider reported no usage for: its counts stay what the provider said (nothing), and the harness's estimate is kept beside them (`Usage.estimated`).
+    if (message.stopReason !== "error" && message.stopReason !== "aborted" && usage.input + usage.output + usage.cacheRead + usage.cacheWrite === 0) {
+      const ratio = this.#ratio();
+      const written = estimateOf([], message, ratio);
+      stint.unreported = { input: requestTokens(stint.callSent, ratio, this.#counted), output: written.out + written.reasoningOut };
+    }
   }
 
   /** What a call spent, as the contract counts it: its answer's own report (`#complete`), with its cost where it was priced or billed. */
   #spent(stint: Stint, message: AssistantMessage): Usage {
-    return usageOf(message.usage, stint.price !== undefined && !stint.unmade);
+    const unreported = stint.unreported;
+    return { ...usageOf(message.usage, stint.price !== undefined && !stint.unmade), ...(unreported !== undefined ? { estimated: { calls: 1, ...unreported } } : {}) };
   }
 
   /**
@@ -1278,6 +1288,7 @@ export class AgentRunner {
     stint.unmade = false;
     stint.price = undefined;
     stint.estimated = false;
+    stint.unreported = undefined;
     stint.callCache = undefined;
     stint.callLayout = undefined;
     // The front this request sends: its model, and the run's fixed context as it stands (its opening block and its tools never change).
@@ -1563,6 +1574,8 @@ export class AgentRunner {
           ...(message.errorMessage !== undefined ? { error: message.errorMessage } : {}),
           ...(cache !== undefined ? { cache } : {}),
           ...(parts !== undefined ? { parts } : {}),
+          // The answer's share of what the call cost, in the parts' terms: with theirs it adds up to its cost, its bill where it was billed.
+          ...(parts !== undefined && used.cost !== undefined ? { answerCost: answerShare(used) } : {}),
           // Its provider read the request past the model's window and answered: the answer stands, and the trace says so.
           ...(overflow && message.stopReason === "stop" ? { pastWindow: true as const } : {}),
           ...(cutToFit ? { cutToFit: true as const } : {}),
@@ -2545,10 +2558,7 @@ function partsSpent(layout: Layout, used: Usage): PartSpend[] | undefined {
   // What each kind of token sent cost the request: its own cost of it; on a billed call, the bill laid
   // over the kinds in the proportions pi-ai's reckoning gives them (over every token alike where it
   // gives none), so the parts' shares are the bill's.
-  const listed = cost === undefined ? 0 : cost.input + cost.output + cost.cacheRead + cost.cacheWrite;
-  const billed = cost?.totalFromProvider === true;
-  const scale = billed && listed > 0 ? cost.total / listed : 1;
-  const perToken = billed && listed === 0 && used.input + used.output > 0 ? cost.total / (used.input + used.output) : undefined;
+  const { scale, perToken } = billOf(used);
   const sums = new Map<string, PartSpend>();
   let at = 0;
   layout.stretches.forEach((stretch, i) => {
@@ -2568,6 +2578,25 @@ function partsSpent(layout: Layout, used: Usage): PartSpend[] | undefined {
     sums.set(key, sum);
   });
   return [...sums.values()];
+}
+
+/**
+ * How a call's bill is laid over what it sent and wrote: in the proportions pi-ai's reckoning of its
+ * tokens gives them (`scale`, the bill over that reckoning), or over every token alike where the model
+ * has no price (`perToken`). A call not billed is at its own cost: a scale of 1.
+ */
+function billOf(used: Usage): { scale: number; perToken?: number } {
+  const cost = used.cost;
+  if (cost?.totalFromProvider !== true) return { scale: 1 };
+  const listed = cost.input + cost.output + cost.cacheRead + cost.cacheWrite;
+  if (listed > 0) return { scale: cost.total / listed };
+  return used.input + used.output > 0 ? { scale: 1, perToken: cost.total / (used.input + used.output) } : { scale: 1 };
+}
+
+/** The answer's share of what a call cost, in the terms its parts' shares are (`partsSpent`). */
+function answerShare(used: Usage): number {
+  const { scale, perToken } = billOf(used);
+  return perToken !== undefined ? used.output * perToken : (used.cost?.output ?? 0) * scale;
 }
 
 /** What the provider's cache holds of a request after it, by part. */

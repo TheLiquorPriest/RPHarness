@@ -115,7 +115,10 @@ function storedUsage(value: JsonValue | undefined): Usage {
   const cost = storedCost(fields["cost"]);
   const calls = number("calls");
   const billed = cost?.totalFromProvider === true && cost.billed === undefined ? { ...cost, billed: calls } : cost;
-  return { calls, input: number("input"), cacheRead: number("cacheRead"), cacheWrite: number("cacheWrite"), output: number("output"), ...(typeof reasoning === "number" ? { reasoning } : {}), ...(typeof imageOutput === "number" ? { imageOutput } : {}), ...(billed !== undefined ? { cost: billed } : {}) };
+  // The harness's estimate of calls no provider reported, kept apart (absent in a record of an earlier build).
+  const kept = fields["estimated"];
+  const estimated = isObject(kept) && typeof kept["calls"] === "number" && typeof kept["input"] === "number" && typeof kept["output"] === "number" ? { calls: kept["calls"], input: kept["input"], output: kept["output"] } : undefined;
+  return { calls, input: number("input"), cacheRead: number("cacheRead"), cacheWrite: number("cacheWrite"), output: number("output"), ...(typeof reasoning === "number" ? { reasoning } : {}), ...(typeof imageOutput === "number" ? { imageOutput } : {}), ...(billed !== undefined ? { cost: billed } : {}), ...(estimated !== undefined ? { estimated } : {}) };
 }
 
 /** What a stored usage says its calls cost; none where it says nothing that reads as a cost (a record written before costs were kept). */

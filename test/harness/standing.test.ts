@@ -319,6 +319,8 @@ test("a stretch stopped after its input was laid keeps the words it took: they a
   const { s, ended } = await heldAtModel([{ pieces: [{ hold: held }, { text: "Fixture ruling: never reached." }] }, { pieces: [{ text: "Fixture ruling: the south gate is barred." }] }]);
   expect(await s.harness.live.tell(USER, CHAT, "@gm", "Fixture words: bar the north gate.")).toBe("woken");
   await s.trace.seen((record) => record.agent?.key === "gm" && record.event.kind === "call_started");
+  // The call reaches the model through pi-ai's models a few turns after it starts: the stop comes once the model has it.
+  await s.model.received(2);
   expect(await s.harness.live.stopSession(USER, CHAT, "gm")).toBe(true);
   await s.trace.seen(() => s.trace.of("run_ended").length === ended + 1);
   expect((await s.harness.sessions.standing(USER, CHAT))[0]).toMatchObject({ stretches: 1, waiting: { words: 0, payloads: 0 }, last: { status: "stopped" } });
@@ -450,7 +452,11 @@ test("a stop of the session frees a stretch whose model never answers and does n
     { pieces: [{ text: "Fixture ruling: the gate is barred." }] },
     { ignoreAbort: true, pieces: [{ hold: never }, { text: "Fixture ruling: never said either." }] },
   ]);
-  const atWork = (n: number) => s.trace.seen(() => s.trace.records.filter((record) => record.agent?.key === "gm" && record.event.kind === "call_started").length === n);
+  // The gm's `n`th call, after the turn's one, once the model has it: a call reaches it through pi-ai's models a few turns after it starts.
+  const atWork = async (n: number): Promise<void> => {
+    await s.trace.seen(() => s.trace.records.filter((record) => record.agent?.key === "gm" && record.event.kind === "call_started").length === n);
+    await s.model.received(1 + n);
+  };
   expect(await s.harness.live.tell(USER, CHAT, "@gm", "Fixture words: bar the gate.")).toBe("woken");
   await atWork(1);
   expect(await s.harness.live.stopSession(USER, CHAT, "gm")).toBe(true);

@@ -33,7 +33,7 @@ import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync } fro
 import { basename, dirname, join } from "node:path";
 import type { Models } from "@earendil-works/pi-ai";
 import type { ApprovalSettled, ApprovalsPort, CarryProgress, CompactView, DurablePort, EarlierStore, ForgetView, Log, RunScope, SeatUnkept, StoreCopy } from "../contract";
-import { compactChat, finishForgets, forgetSession, type Owners } from "./forget";
+import { compactChat, finishForgets, forgetSession, type Owners, takenBy } from "./forget";
 import { Seat, type SeatOptions, type SeatTelemetry } from "./seat";
 import { carriedRecords, carryEarlier, type CarriedRecord, type Uncarried } from "./carry";
 import { copyDatabase, copyEarlier, copyShared, openBunSqlite, SeatHeld } from "./sqlite";
@@ -481,22 +481,29 @@ export class Seats {
   }
 
   /**
-   * Forgets a session in its chat's database (`SessionsApi.forget`, `forget.ts`); `owners`, each
-   * session's root and each job's session; `uncarried`, an earlier store of it not carried yet. The forget's own
-   * hold of the chat's seat counts for no session's `live`. None where the chat has no database (none
-   * is made), and none a host that reads alone can forget.
+   * Forgets a session in its chat's database (`SessionsApi.forget`, `forget.ts`), with every session
+   * and job it takes (`takenBy`); `owners`, each session's root and each job's sessions;
+   * `uncarried`, an earlier store of it not carried yet. The forget's own hold of the chat's seat
+   * counts for no session's `live`. None where the chat has no database (none is made), and none a
+   * host that reads alone can forget.
    */
   async forget(owner: SeatOwner & { chat: string }, how: { plan: boolean; owners: Owners; uncarried?: SeatUnkept }): Promise<ForgetView> {
     const port = this.#port;
     const extra = how.uncarried !== undefined ? { uncarried: how.uncarried } : {};
-    // The earlier build's database of the session, where it stands: it still holds the session's records, which the forget does not touch.
-    const earlierPath = port !== undefined ? await port.earlier(owner) : undefined;
-    const earlier = earlierPath !== undefined && isFile(earlierPath) ? [earlierPath] : [];
+    const taken = takenBy(owner.session, how.owners);
+    // The earlier builds' databases of the sessions it takes, where they stand: they still hold those sessions' records, which the forget does not touch.
+    const earlier: string[] = [];
+    if (port !== undefined) {
+      for (const session of taken.sessions) {
+        const path = await port.earlier({ user: owner.user, chat: owner.chat, session });
+        if (isFile(path)) earlier.push(path);
+      }
+    }
     if (port === undefined || !isFile(await placeOf(port, owner))) return { session: owner.session, refused: "none", earlier, ...extra };
     if (port.readOnly === true) return { session: owner.session, refused: "unsupported" };
     const held = await this.#holding(port, owner, this.latest);
     try {
-      return await forgetSession(held.seat, { user: owner.user, chat: owner.chat, session: owner.session, plan: how.plan, owners: how.owners, working: this.working(owner.user, owner.chat), earlier, ...extra, now: this.now, log: this.#log });
+      return await forgetSession(held.seat, { user: owner.user, chat: owner.chat, session: owner.session, plan: how.plan, owners: how.owners, taken, working: this.working(owner.user, owner.chat), earlier, ...extra, now: this.now, log: this.#log });
     } finally {
       held.release();
     }

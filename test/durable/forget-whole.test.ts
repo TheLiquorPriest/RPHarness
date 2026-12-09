@@ -133,7 +133,7 @@ function heldOf(bytes: Buffer, session: string): string[] {
 }
 
 /** Each session's root and each job's session, as the host's store names them. */
-const OWNERS: Owners = { roots: new Map([["s1", "s1"], ["s1-sub", "s1"], ["s2", "s2"], ["s2-sub", "s2"]]), jobs: new Map([["s1-job", "s1"], ["s2-job", "s2"]]) };
+const OWNERS: Owners = { roots: new Map([["s1", "s1"], ["s1-sub", "s1"], ["s2", "s2"], ["s2-sub", "s2"]]), jobs: new Map([["s1-job", "s1"], ["s2-job", "s2"]]), started: new Map() };
 
 /** The chat's database under `at`, and the host's place of it. */
 const fileOf = (at: string): string => join(at, "chats", CHAT, "rph.sqlite");

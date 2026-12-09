@@ -228,7 +228,7 @@ export function durableCases(ctx: KitContext<"durable">): void {
         held.release();
       }
       const owner = { user: ctx.scope.user, chat: ctx.scope.chat, session: "kit-forget-one" };
-      expect(await seats.forget(owner, { plan: false, owners: { roots: new Map(), jobs: new Map() } })).toMatchObject({ session: "kit-forget-one", done: true });
+      expect(await seats.forget(owner, { plan: false, owners: { roots: new Map(), jobs: new Map(), started: new Map() } })).toMatchObject({ session: "kit-forget-one", done: true });
       const again = await seats.hold(owner, settings);
       try {
         expect(await again.seat.find("session:kit-forget-one", BACKGROUND_CONTEXT)).toBeUndefined();

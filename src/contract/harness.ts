@@ -60,6 +60,8 @@ export interface JobView {
   scope: RunScope;
   /** Nothing starts a job but an agent's `job_start` or the user (§13.5). */
   startedBy: AgentRef | "user";
+  /** WORDS: the session it was started in: the session of the agent that started it (a job's own session, for a job a job started), or the one the user's start named. A forget of that session takes the job with it. Absent from a record an earlier build kept, and from a job the user started for no session. */
+  startedIn?: string;
   started: number;
   ended?: number;
   /** What it has spent so far, its own agents' alone, kept at the end of each of its calls, so an interrupted job shows what it spent. */
@@ -482,17 +484,24 @@ export interface SessionsApi {
 /**
  * What `SessionsApi.forget` took, or with `plan` would take (`done: false`): how many conversations
  * and entries, and the bytes they held in the chat's database. Or refused: the chat at work
- * (`working`, its sessions at work), nothing of the session in the chat's database (`none`), or a
+ * (`working`, its sessions at work), nothing of the session anywhere (`none`), or a
  * store that cannot forget (`unsupported`). `earlier`: the paths of the earlier builds' databases that
  * still hold records of the session, which the forget does not touch (none once they are gone).
  * `uncarried`: an earlier build's database of the session
  * stands uncarried, which a host's prune shows before it removes the session's folder.
  */
-export type ForgetView =
-  | { session: string; conversations: number; entries: number; bytes: number; done: boolean; earlier: string[]; uncarried?: SeatUnkept }
-  | { session: string; refused: "working"; sessions: string[] }
-  | { session: string; refused: "none"; earlier: string[]; uncarried?: SeatUnkept }
-  | { session: string; refused: "unsupported" };
+export type ForgetView = ForgetTaken | { session: string; refused: "working"; sessions: string[] } | { session: string; refused: "none"; earlier: string[]; uncarried?: SeatUnkept } | { session: string; refused: "unsupported" };
+
+/** What a forget took, or with `plan` would take (`done: false`). */
+export interface ForgetTaken {
+  session: string;
+  conversations: number;
+  entries: number;
+  bytes: number;
+  done: boolean;
+  earlier: string[];
+  uncarried?: SeatUnkept;
+}
 
 /** What `SessionsApi.compactStore` did: the chat's database's size before and after; or refused, the chat at work, or no database. */
 export type CompactView = { bytes: { before: number; after: number } } | { refused: "working"; sessions: string[] } | { refused: "none" };

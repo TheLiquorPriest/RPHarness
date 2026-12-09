@@ -3,15 +3,15 @@
 // with what goes with them by name. Described by `.tools/say.md`; what it does is the team's
 // (`TeamWork.say`).
 import type { JsonValue } from "../contract";
-import { argumentsOf, fieldsOf, type OwnTool, text, type ToolText } from "../tools/kit";
+import { argumentsOf, fieldsOf, type OwnTool, text, type ToolText, touchedBy } from "../tools/kit";
 import { filled, namesOf, type SayCall, type TeamWork, yesNo } from "./tools";
 
 export function sayTool(work: TeamWork, own: ToolText | undefined): OwnTool {
   const names = { type: "array", items: { type: "string" } };
   return {
     name: "say",
-    // It says words to others: it runs alone, so that what two calls of one answer do to the same thing happens in the answer's order.
-    sequential: true,
+    // It says words to whom its `to` names: calls of one answer to the same one take effect in the answer's order.
+    touches: (args) => touchedBy("agent", args, "to"),
     family: "agents",
     tier: "read",
     description: own?.description ?? "",

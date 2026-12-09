@@ -217,8 +217,12 @@ export function toolUse(deps: ToolSearchDeps): OwnTool {
   const own = deps.texts.get(TOOL_USE);
   return {
     name: TOOL_USE,
-    // It runs the tool it found, which may change things: it runs alone, so that what two calls of one answer do to the same thing happens in the answer's order.
-    sequential: true,
+    // What a call of it names is what its found tool's call names: so it is ordered with the calls of its answer as that tool's own would be.
+    touches: async (args, agent) => {
+      const given = fieldsOf(args);
+      const found = (await deps.reach.of(agent)).tools.find((one) => one.name === (text(given, "name") ?? "").trim());
+      return (await found?.touches?.(given["args"] ?? {}, agent)) ?? [];
+    },
     family: FAMILY,
     carrier: true,
     tier: "read",

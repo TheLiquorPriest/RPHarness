@@ -1,16 +1,21 @@
 // What two calls of one answer do to the same thing happens in the answer's order, now that Pi
-// starts every call of an answer at once: a tool that changes things runs alone (RPH's own by their
-// declarations, a host's unless it says it may run beside the others, `HostTool.parallel`), so an
-// answer that holds one runs its calls one after another, in the order it made them. Two writes of
-// one path leave the second's text; a write and a read of one path give the read what the order
-// says, either way round; two changes of one record of the host's apply in order. Everything here
-// is invented.
+// starts every call of an answer at once: each tool says in its own declaration what a call of it
+// reads or changes (`LoopTool.touches`: a path, the agent's list, its windows), and a call waits,
+// before it runs, for the earlier calls of its answer that name the same thing; a host's tool that
+// says nothing of it names one thing every such tool names (`HostTool.parallel` lets one run beside
+// anything). Calls that name different things, or nothing, run beside each other. Two writes of one
+// path leave the second's text; a write and a read of one path give the read what the order says,
+// either way round; two changes of one record of the host's apply in order; a write, a read of
+// another path and a read of the same path in one answer; two writes to two paths at work at the
+// same time; a `todo` beside two `delegate` calls, the two helpers at work at the same time.
+// Everything here is invented.
 import { expect, test } from "bun:test";
 import type { JsonValue } from "../../src/contract";
-import type { Piece } from "../../src/testing/rig";
+import type { Answer, Piece } from "../../src/testing/rig";
 import { gate, type RecordedRequest, request, said, stage, textOf } from "./support";
 
-const LEAD = "---\nname: lead\ndescription: Fixture lead.\nmodel: default\ntools: [file_write, file_read, stock_add]\ngiven: [prompt:*]\n---\nFixture lead: you keep the stores.\n";
+const LEAD = "---\nname: lead\ndescription: Fixture lead.\nmodel: default\ntools: [file_write, file_read, stock_add, todo, delegate]\ngiven: [prompt:*]\n---\nFixture lead: you keep the stores.\n";
+const HELPER = "---\nname: helper\ndescription: Fixture helper.\nmodel: default\ntools: []\n---\nFixture helper: you count what you are sent to count.\n";
 const PATH = "persistent-workspace/stores.md";
 const REPLY = { pieces: [{ text: "<reply>The stores are counted.</reply>" }] };
 
@@ -60,9 +65,11 @@ test("a write and a read of one path in one answer give the read what the answer
   }
 });
 
-test("two calls of one answer that each change the same record of the host's, of a tool that says nothing of running beside others, apply in the answer's order: the second begins only once the first has ended", async () => {
+test("two calls of one answer that each change the same record of the host's, of a tool that says nothing of running beside others, apply in the answer's order: the second's tool runs only once the first's has ended", async () => {
   const record: { items: string[] } = { items: [] };
+  const ran: string[] = [];
   const first = gate();
+  const roped = gate();
   const s = await stage({
     files: { ".agents/lead.md": LEAD },
     tools: {
@@ -74,9 +81,14 @@ test("two calls of one answer that each change the same record of the host's, of
         // It reads the record, waits (the first call, until the test lets it go on), and writes it back with the item added: two at once would lose one.
         run: async (args: JsonValue) => {
           const item = typeof args === "object" && args !== null && !Array.isArray(args) ? String(args["item"]) : "";
+          ran.push(`began ${item}`);
           const read = [...record.items];
-          if (item === "rope") await first.opened;
+          if (item === "rope") {
+            roped.open();
+            await first.opened;
+          }
           record.items = [...read, item];
+          ran.push(`ended ${item}`);
           return said("Added.");
         },
       },
@@ -92,11 +104,113 @@ test("two calls of one answer that each change the same record of the host's, of
     ],
   });
   const turn = s.turn(request("t1", { lead: "lead" }));
-  await s.trace.seen((one) => one.event.kind === "tool_started" && one.event.callId === "a-1");
-  // Everything that can happen while the first runs has happened: the second has not begun.
+  await roped.opened;
+  await s.trace.seen((one) => one.event.kind === "tool_started" && one.event.callId === "a-2");
+  // Everything that can happen while the first's tool runs has happened: both calls have begun, and the second's tool has not run.
   await s.clock.idle();
-  expect(s.trace.of("tool_started").map((one) => one.event.callId)).toEqual(["a-1"]);
+  expect(ran).toEqual(["began rope"]);
   first.open();
   expect((await turn).outcome.status).toBe("released");
+  expect(ran).toEqual(["began rope", "ended rope", "began lamp oil", "ended lamp oil"]);
   expect(record.items).toEqual(["rope", "lamp oil"]);
+});
+
+test("two file_write calls of one answer to two paths are at work at the same time", async () => {
+  const both = gate();
+  const writing: string[] = [];
+  const s = await stage({
+    files: { ".agents/lead.md": LEAD },
+    // The files themselves, as the host keeps them: a write waits until both are at work.
+    filesPort: (inner) => ({
+      ...inner,
+      write: async (scope, path, op, by) => {
+        if (by !== "harness" && path.startsWith("persistent-workspace/")) {
+          writing.push(path);
+          if (writing.length === 2) both.open();
+          await both.opened;
+        }
+        return inner.write(scope, path, op, by);
+      },
+    }),
+    answers: [
+      {
+        pieces: [
+          { call: "file_write", args: { path: "persistent-workspace/rope.md", op: "write", text: "Fixture rope: four coils.\n" }, id: "w-1" },
+          { call: "file_write", args: { path: "persistent-workspace/oil.md", op: "write", text: "Fixture oil: two casks.\n" }, id: "w-2" },
+        ],
+      },
+      REPLY,
+    ],
+  });
+  expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
+  expect(writing.toSorted()).toEqual(["persistent-workspace/oil.md", "persistent-workspace/rope.md"]);
+});
+
+test("a write, a read of another path and a read of the same path in one answer: the read of the other path does not wait for the write, and the read of the same path reads what was written", async () => {
+  const written = gate();
+  const read: string[] = [];
+  const s = await stage({
+    files: { ".agents/lead.md": LEAD },
+    filesPort: (inner) => ({
+      ...inner,
+      write: async (scope, path, op, by) => {
+        // The write waits until the read of the other path has been made.
+        if (by !== "harness" && path === PATH) await written.opened;
+        return inner.write(scope, path, op, by);
+      },
+      read: async (scope, path, range) => {
+        if (path === "persistent-workspace/oil.md") {
+          read.push(path);
+          written.open();
+        }
+        return inner.read(scope, path, range);
+      },
+    }),
+    answers: [
+      {
+        pieces: [
+          { call: "file_write", args: { path: PATH, op: "write", text: "Fixture stores: thirty barrels.\n" }, id: "w-1" },
+          { call: "file_read", args: { path: "persistent-workspace/oil.md" }, id: "r-1" },
+          { call: "file_read", args: { path: PATH }, id: "r-2" },
+        ],
+      },
+      REPLY,
+    ],
+  });
+  await s.host.files.write(request("t1").scope, "persistent-workspace/oil.md", { op: "write", text: "Fixture oil: two casks.\n" }, "harness");
+  await s.host.files.write(request("t1").scope, PATH, { op: "write", text: "Fixture stores: forty barrels.\n" }, "harness");
+  expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
+  expect(read).toEqual(["persistent-workspace/oil.md"]);
+  expect(answerTo(s.model.requests, "r-1")).toContain("Fixture oil: two casks.");
+  expect(answerTo(s.model.requests, "r-2")).toContain("Fixture stores: thirty barrels.");
+});
+
+test("a todo beside two delegate calls in one answer: the two helpers are at work at the same time", async () => {
+  const both = gate();
+  let helping = 0;
+  // A helper's request is answered once both helpers have asked: two at work at once, or neither answers. The lead's last request is answered with the reply.
+  const answer: Answer = async (req) => {
+    if (!req.messages.some((message) => textOf(message).includes("Fixture brief:"))) return REPLY;
+    helping += 1;
+    if (helping === 2) both.open();
+    await both.opened;
+    return { pieces: [{ text: "Fixture count: done." }] };
+  };
+  const s = await stage({
+    files: { ".agents/lead.md": LEAD, ".agents/helper.md": HELPER },
+    answers: [
+      {
+        pieces: [
+          { call: "todo", args: { items: [{ text: "Count the rope" }, { text: "Count the oil" }] }, id: "t-1" },
+          { call: "delegate", args: { agent: "helper", brief: "Fixture brief: count the rope." }, id: "d-1" },
+          { call: "delegate", args: { agent: "helper", brief: "Fixture brief: count the oil." }, id: "d-2" },
+        ],
+      },
+      answer,
+      answer,
+      answer,
+    ],
+  });
+  expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
+  expect(helping).toBe(2);
 });

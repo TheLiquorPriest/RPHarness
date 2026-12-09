@@ -350,6 +350,10 @@ interface Stint {
    * calls in one answer (`limits.toolsPerAnswer`). Its found tools are not counted again.
    */
   readonly counts: Map<string, { repeats?: LimitHit; past?: number }>;
+  /** What each call of the answer under way names (`LoopTool.touches`), by call id, taken for the whole answer once (`#namesOf`). */
+  names: Promise<ReadonlyMap<string, readonly string[]>> | undefined;
+  /** Each call of the answer under way that a later call naming the same thing waits for, by call id: settled once the call has ended. */
+  readonly ends: Map<string, PromiseWithResolvers<void>>;
   /** Calls whose result ended the agent's work: a question. */
   readonly ended: Set<string>;
   /** Calls that finished before any stop. */
@@ -610,6 +614,8 @@ export class AgentRunner {
       read: new Map(),
       unclean: new Set(),
       counts: new Map(),
+      names: undefined,
+      ends: new Map(),
       ended: new Set(),
       finished: new Set(),
       reminders: [],
@@ -1313,6 +1319,8 @@ export class AgentRunner {
         if (message.role !== "assistant" || !stint.calling) return;
         stint.calling = false;
         stint.counts.clear();
+        stint.names = undefined;
+        stint.ends.clear();
         if (stint.callTimer !== undefined) {
           this.#clock.clearTimeout(stint.callTimer);
           stint.callTimer = undefined;
@@ -1610,6 +1618,51 @@ export class AgentRunner {
   }
 
   /**
+   * What each call of the answer under way names (`LoopTool.touches`), taken once for the whole
+   * answer: a carrier's is what its found tool's call names. A tool whose naming fails names nothing.
+   */
+  #namesOf(stint: Stint): Promise<ReadonlyMap<string, readonly string[]>> {
+    stint.names ??= (async () => {
+      const named = new Map<string, readonly string[]>();
+      const calls = (stint.last?.content ?? []).filter((part): part is ToolCall => part.type === "toolCall");
+      await Promise.all(
+        calls.map(async (call) => {
+          const touches = this.#own.get(call.name)?.touches;
+          named.set(call.id, touches === undefined ? [] : await Promise.resolve(touches(call.arguments as JsonValue, this.agent)).catch(() => []));
+        }),
+      );
+      return named;
+    })();
+    return stint.names;
+  }
+
+  /** The end of a call of the answer under way, which later calls naming the same thing wait for. */
+  #endOf(stint: Stint, id: string): PromiseWithResolvers<void> {
+    let end = stint.ends.get(id);
+    if (end === undefined) {
+      end = Promise.withResolvers<void>();
+      stint.ends.set(id, end);
+    }
+    return end;
+  }
+
+  /**
+   * Waits, before a call runs, for the earlier calls of its answer that name something it names to
+   * end, so what they do to the same thing takes effect in the answer's order; one whose answer the
+   * work already holds (ended before a restart) is not waited for. A stop ends the wait.
+   */
+  async #inTurn(stint: Stint, id: string, signal: AbortSignal | undefined): Promise<void> {
+    const named = await this.#namesOf(stint);
+    const own = named.get(id) ?? [];
+    if (own.length === 0) return;
+    const calls = (stint.last?.content ?? []).filter((part): part is ToolCall => part.type === "toolCall");
+    const answered = new Set(this.#pi.state.messages.flatMap((message) => (message.role === "toolResult" ? [message.toolCallId] : [])));
+    const earlier = calls.slice(0, Math.max(0, calls.findIndex((call) => call.id === id))).filter((call) => !answered.has(call.id) && (named.get(call.id) ?? []).some((name) => own.includes(name)));
+    if (earlier.length === 0) return;
+    await untilAborted(Promise.race([Promise.all(earlier.map((call) => this.#endOf(stint, call.id).promise)), stint.halted.promise]), signal);
+  }
+
+  /**
    * What the counts say of a call of the answer under way (`Stint.counts`), taken for the whole answer
    * in its order at the first call of it asked about, since its calls are asked about at once: each
    * call of the answer counts once, in its place, whenever and however often it is asked about. A
@@ -1703,6 +1756,8 @@ export class AgentRunner {
   async #after(id: string, name: string, given: JsonValue, ending: CallEnding, signal: AbortSignal | undefined): Promise<CallAnswer> {
     const stint = this.#stint;
     const args = this.#argsOf(id, name, given);
+    // The call has ended (a found tool's, once its carrier's has): the later calls of its answer that name what it names go on.
+    if (stint !== undefined && (this.#carriers.has(name) || !stint.carried.has(id))) this.#endOf(stint, id).resolve();
     const own = "ran" in ending ? stint?.ran.get(id) : undefined;
     // A tool that answered after the work stopped: nothing more goes around its late answer.
     if (stint === undefined || stint.halt !== undefined || ("ran" in ending && own === undefined)) return { content: "ran" in ending ? ending.ran : [], isError: "ran" in ending ? ending.isError : true, terminate: false };
@@ -1944,6 +1999,9 @@ export class AgentRunner {
     // A question a tool is asked with is a reader's to answer; a reader's own calls hand none on.
     const reader = this.#o.operation === "reader" ? undefined : this.#o.reader;
     if (reader !== undefined) ctx.reader = (question, sources) => reader(ctx, question, sources);
+    // Calls of its answer that name what it names take effect in the answer's order: it waits for the earlier ones to end. A carrier waits in its found tool's place, which names what the carrier does.
+    if (!this.#carriers.has(tool.name)) await this.#inTurn(stint, callId, signal);
+    if (stint.halt !== undefined) return { content: [] };
     // One past the agent's tool calls at once waits for a place, in line; a found tool runs in its carrier's place.
     const free = own ? await this.#place(stint, callId, tool.name, signal) : () => {};
     if (free === undefined) return { content: [] };

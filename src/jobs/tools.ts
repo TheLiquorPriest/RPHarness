@@ -3,7 +3,7 @@
 // agent sees the jobs of its own chat: lists them, reads one whole (its brief and its report), and
 // cancels one an agent started. What each does and says is the harness's jobs' (`JobsWork`), in the
 // words of `.prompts/jobs.md`.
-import { argumentsOf, fieldsOf, type OwnTool, text, type ToolText } from "../tools/kit";
+import { argumentsOf, fieldsOf, type OwnTool, text, type ToolText, touchedBy } from "../tools/kit";
 import type { JobsWork } from "./tool";
 
 export const JOB_LIST = "job_list";
@@ -39,8 +39,8 @@ export function jobTools(work: JobsWork, texts: ReadonlyMap<string, ToolText>, m
     },
     {
       name: JOB_CANCEL,
-      // It cancels a job: it runs alone, so that what two calls of one answer do to the same thing happens in the answer's order.
-      sequential: true,
+      // It cancels the job it names: calls of one answer that name that job take effect in the answer's order.
+      touches: (args) => touchedBy("job", args, "job"),
       family: "jobs",
       tier: "read",
       description: texts.get(JOB_CANCEL)?.description ?? "",

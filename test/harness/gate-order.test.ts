@@ -5,10 +5,10 @@
 // as the model wrote it where it does not; the calls of one answer past its agent's count of them
 // are answered and not run, counted in their places in the answer. Between the calls of one answer
 // the order is Pi's: each is asked about at once, so every question of an answer is put to the
-// player without waiting on his answer to another, unless a call of it runs alone (a host's tool
-// that does not say it may run beside the others): then its calls run one after another in the
-// answer's order, and the next is asked about only once the one before it ended. Everything here
-// is invented.
+// player without waiting on his answer to another; and calls that name the same thing (a host's
+// tool that says nothing of running beside others names what every such tool names) take effect in
+// the answer's order, each waiting for the one before it to end before it runs. Everything here is
+// invented.
 import { expect, test } from "bun:test";
 import type { ApprovalAnswer, ApprovalsPort, SwitchesPort } from "../../src/contract";
 import { gate, type HostToolFixture, request, said, stage, textOf } from "./support";
@@ -117,7 +117,7 @@ test("two writes of one answer that both wait on the player, of a tool its host 
   ]);
 });
 
-test("two writes of one answer that both wait on the player, of a tool that says nothing of running beside others: it runs alone, so he is asked about the second only once he answered the first, in the answer's order", async () => {
+test("two writes of one answer that both wait on the player, of a tool that says nothing of running beside others: he is asked about both at once, and they take effect in the answer's order", async () => {
   const ran: string[] = [];
   const order: string[] = [];
   const answered = gate();
@@ -129,10 +129,10 @@ test("two writes of one answer that both wait on the player, of a tool that says
   });
   const turn = s.turn(request("t1", { lead: "lead" }));
   await s.trace.seen((record) => record.event.kind === "approval_asked" && record.event.callId === "w-1");
-  await s.clock.idle();
-  expect(order).toEqual(["asked"]);
+  await s.trace.seen((record) => record.event.kind === "approval_asked" && record.event.callId === "w-2");
+  expect(ran).toEqual([]);
   answered.open();
   expect((await turn).outcome.status).toBe("released");
-  expect(order).toEqual(["asked", "asked:w-2"]);
+  expect(order.toSorted()).toEqual(["asked", "asked:w-2"]);
   expect(ran).toEqual(['{"holder":"Mira"}', '{"holder":"Okoro"}']);
 });

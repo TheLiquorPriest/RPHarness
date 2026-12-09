@@ -108,6 +108,12 @@ export function fieldsOf(args: JsonValue): Readonly<Record<string, JsonValue>> {
   return typeof args === "object" && args !== null && !Array.isArray(args) ? args : {};
 }
 
+/** What a call names by one of its text arguments, as a thing the calls of one answer are ordered by (`LoopTool.touches`): `<kind>:<the argument>`; nothing where it sends none. */
+export function touchedBy(kind: string, args: JsonValue, field: string): string[] {
+  const value = text(fieldsOf(args), field)?.trim();
+  return value === undefined || value === "" ? [] : [`${kind}:${value}`];
+}
+
 /** A text argument, when the model sent one. */
 export function text(args: Readonly<Record<string, JsonValue>>, name: string): string | undefined {
   const value = args[name];

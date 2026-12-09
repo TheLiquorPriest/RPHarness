@@ -25,8 +25,8 @@ export interface WindowWriteDeps {
 export function windowWriteTool(deps: WindowWriteDeps): OwnTool {
   return {
     name: WINDOW_WRITE,
-    // It writes a window: it runs alone, so that what two calls of one answer do to the same thing happens in the answer's order.
-    sequential: true,
+    // It writes a window of the agent's: calls of one answer that change its windows take effect in the answer's order.
+    touches: () => ["windows"],
     family: WINDOW,
     tier: "read",
     description: deps.text?.description ?? "",

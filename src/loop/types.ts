@@ -157,8 +157,17 @@ export interface LoopTool {
   /** Its arguments, as an object schema: the model is told them as they are, and the tool is called with them. */
   parameters: JsonSchema;
   run(args: JsonValue, ctx: LoopToolCtx): Promise<LoopToolResult>;
-  /** Runs alone: a message that calls it runs its calls one after another. */
+  /**
+   * Runs alone, with nothing beside it (Pi's `executionMode: "sequential"`): an answer that calls it
+   * runs all its calls one after another. Only for a tool that must have nothing beside it at all.
+   */
   sequential?: boolean;
+  /**
+   * What a call of it reads or changes, named from its arguments (`file:<path>`, `todo`): the calls
+   * of one answer that name the same thing take effect in the answer's order, each waiting, before
+   * it runs, for the earlier ones of that answer to end. None, or nothing named: it runs beside the others.
+   */
+  touches?(args: JsonValue, agent: AgentRef): readonly string[] | Promise<readonly string[]>;
   /**
    * A call of it a crash cut off may simply run again (Pi's `replay: "safe"`): it only reads, and a
    * second run of it changes nothing anyone keeps. Declared by the tool's maker, never derived. None:

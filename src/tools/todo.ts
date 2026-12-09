@@ -28,8 +28,8 @@ export interface TodoDeps {
 export function todo(deps: TodoDeps): OwnTool {
   return {
     name: "todo",
-    // It changes the agent's list: it runs alone, so that what two calls of one answer do to the same thing happens in the answer's order.
-    sequential: true,
+    // It changes the agent's own list: calls of one answer that change it take effect in the answer's order.
+    touches: () => ["todo"],
     family: "todo",
     tier: "read",
     description: deps.text?.description ?? "",

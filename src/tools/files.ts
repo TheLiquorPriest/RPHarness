@@ -6,7 +6,7 @@
 // there, by every way in.
 import { posix } from "node:path";
 import type { FileHit, FileOp, FileQuery, FileRead, FilesPort, FindStopped, Found, Places, Refused, RunScope, Scope, ToolCtx, Written } from "../contract";
-import { answer, argumentsOf, fieldsOf, type OwnTool, text, type ToolText, whole, type Words } from "./kit";
+import { answer, argumentsOf, fieldsOf, type OwnTool, text, type ToolText, touchedBy, whole, type Words } from "./kit";
 import { firstLine, gistLine, partLine, type PartOf, partWithLine, PULL_PROPERTIES, pullOf, type SizesOf, QUESTION_PROPERTY, questionOf, readerAnswer, tokensOf } from "./pull";
 
 /** What the file tools are made with. */
@@ -85,6 +85,8 @@ export function fileRead(deps: FileToolsDeps): OwnTool {
     name: "file_read",
     family: "files",
     tier: "read",
+    // It reads what its path names: a call of one answer after a write of that path reads what was written.
+    touches: (args) => touchedBy("file", args, "path"),
     // It reads a file, or asks a reader a question of it (a model call, asked again): run again after a crash cut it off, it does so again and changes nothing anyone keeps.
     replay: "safe",
     reading: true,
@@ -140,6 +142,8 @@ export function fileFind(deps: FileToolsDeps): OwnTool {
     name: "file_find",
     family: "files",
     tier: "read",
+    // It reads what its path names: a call of one answer after a write of that path reads what was written.
+    touches: (args) => touchedBy("file", args, "path"),
     // It lists files: run again after a crash cut it off, it does so again and changes nothing anyone keeps.
     replay: "safe",
     reading: true,
@@ -235,8 +239,8 @@ export function fileWrite(deps: FileToolsDeps): OwnTool {
     name: "file_write",
     family: "files",
     tier: "write",
-    // It writes files: it runs alone, so that what two calls of one answer do to the same thing happens in the answer's order.
-    sequential: true,
+    // It writes the file its path names: calls of one answer that name that path take effect in the answer's order.
+    touches: (args) => touchedBy("file", args, "path"),
     description: own?.description ?? "",
     parameters: argumentsOf(
       {

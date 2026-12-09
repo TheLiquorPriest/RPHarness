@@ -10,7 +10,7 @@
 // `.tools/`; what they do is the turn's team's (`TeamWork`).
 import type { JsonValue, ToolCtx } from "../contract";
 import type { LoopToolResult } from "../loop/types";
-import { argumentsOf, fieldsOf, type OwnTool, text, type ToolText } from "../tools/kit";
+import { argumentsOf, fieldsOf, type OwnTool, text, type ToolText, touchedBy } from "../tools/kit";
 
 /** The names of these tools, whose files the harness reads with its other tools' (`.tools/<name>.md`). */
 export const AGENT_TOOLS = ["delegate", "task", "ask_author", "agent_message", "agent_drop", "say", "listen"] as const;
@@ -305,8 +305,8 @@ export function agentMessage(work: TeamWork, own: ToolText | undefined): OwnTool
 export function agentDrop(work: TeamWork, own: ToolText | undefined): OwnTool {
   return {
     name: "agent_drop",
-    // It lets an agent go: it runs alone, so that what two calls of one answer do to the same thing happens in the answer's order.
-    sequential: true,
+    // It lets go of the agent it names: calls of one answer that name that agent take effect in the answer's order.
+    touches: (args) => touchedBy("agent", args, "agent"),
     family: "agents",
     tier: "read",
     description: own?.description ?? "",

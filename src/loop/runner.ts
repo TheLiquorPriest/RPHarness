@@ -610,9 +610,9 @@ export class AgentRunner {
    * `window.resultTokens`): the whole, in tokens by the model layer's own estimate, the tools its
    * opening block declares included; and the results of its own tool calls in it.
    */
-  /** Its agent's `todo` list for this run, as the document of its conversation holds it (`KeptDocs.todo`). */
+  /** Its agent's `todo` list for its work (its turn, whatever run of it, or its run), as the document of its conversation holds it (`KeptDocs.todo`). */
   todo(): readonly TodoItem[] {
-    return this.#pi.kept.todo.now(this.#o.trace.run);
+    return this.#pi.kept.todo.now({ scope: this.#o.trace.scope, run: this.#o.trace.run });
   }
 
   windowSize(): { tokens: number; results: number } {

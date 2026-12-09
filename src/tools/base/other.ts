@@ -59,7 +59,7 @@ export function skillLoad(deps: BaseToolsDeps): OwnTool {
       // A skill that is off for this agent is not given it.
       if (mode === "off") return answer((await noticesOf(deps.guidance))("skill_off", { name: skill.name }), true);
       // A skill whose whole text already stands before the agent is not given again: it is always before it, laid out in its opening by the skills part, or a rule or a workflow's phase put it there in this run.
-      const before = (mode === "always" && (await deps.guidance.part(SKILLS_PART))?.format === "template") || deps.skillsGiven?.(ctx.agent).includes(skill.name) === true || ctx.kept?.workflow.now(ctx.run).skills.includes(skill.name) === true;
+      const before = (mode === "always" && (await deps.guidance.part(SKILLS_PART))?.format === "template") || deps.skillsGiven?.(ctx.agent).includes(skill.name) === true || ctx.kept?.workflow.now(ctx).skills.includes(skill.name) === true;
       if (before) return answer((await noticesOf(deps.guidance))("skill_before", { name: skill.name }));
       return answer(skill.body);
     },

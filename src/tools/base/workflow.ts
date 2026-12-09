@@ -67,7 +67,7 @@ export function workflowTool(deps: BaseToolsDeps, own: WorkflowDeps): OwnTool {
       const words = await linesOf(guidance, WORKFLOW_PART);
       const names = async (): Promise<string[]> => (await guidance.workflows()).map((workflow) => workflow.name);
       // What it keeps of the agent's run, a document of its conversation (`KeptDocs.workflow`), written once at the end of the call.
-      const kept = ctx.kept?.workflow.now(ctx.run) ?? { loaded: [], skills: [] };
+      const kept = ctx.kept?.workflow.now(ctx) ?? { loaded: [], skills: [] };
       const next = { ...(kept.chosen !== undefined ? { chosen: kept.chosen } : {}), loaded: [...kept.loaded], skills: [...kept.skills] };
       const chosen = kept.chosen;
       const target = named ?? chosen;
@@ -109,7 +109,7 @@ export function workflowTool(deps: BaseToolsDeps, own: WorkflowDeps): OwnTool {
         out.push(words("phase", { name: workflow.name, phase: entered.name, line: entered.line, ...(gave.length > 0 ? { skills: gave } : {}), ...(before.length > 0 ? { before } : {}) }));
         if (whole.length > 0) out.push(await skillsLaidOut(guidance, { loaded: whole }));
       }
-      await ctx.kept?.workflow.write(ctx.run, next);
+      await ctx.kept?.workflow.write(ctx, next);
       const said = joined(out.flatMap((line) => (line === undefined ? [] : [line])));
       return answer(said === "" ? undefined : said);
     },

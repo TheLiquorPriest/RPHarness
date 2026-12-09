@@ -23,7 +23,7 @@ export type Joins = "steer" | "follow-up";
  * holds in memory, with the same hooks and events.
  */
 export interface AgentLoop {
-  /** What its agent keeps for its run in documents of its conversation: `todo`'s list and `workflow`'s choices. */
+  /** What its agent keeps for its work in documents of its conversation: `todo`'s list and `workflow`'s choices. */
   readonly kept: KeptDocs;
   readonly state: {
     messages: AgentMessage[];
@@ -215,7 +215,7 @@ export interface LoopToolCtx extends ToolCtx {
   model?: Model<Api>;
   /** Where the agent's model loads the tools `tool_search` finds: those it loaded, and its hand on them. Absent on any other model. */
   loads?: LoadedTools;
-  /** What the agent keeps for its run in documents of its conversation (`AgentLoop.kept`). Absent where a tool is run apart from any agent's loop. */
+  /** What the agent keeps for its work in documents of its conversation (`AgentLoop.kept`). Absent where a tool is run apart from any agent's loop. */
   kept?: KeptDocs;
 }
 
@@ -353,16 +353,21 @@ export interface RepeatsRow {
  * side leaves it saying no more and no less than happened.
  */
 /**
- * What an agent keeps for a run in a document of its conversation, so that a restart finds it as it
+ * What an agent keeps for its work in a document of its conversation, so that a restart finds it as it
  * stood, a fork of the conversation has it as it stood at the fork, and a handoff or a compaction
- * leaves it be. It holds one run's at a time: read for another run, it is as nothing was written.
+ * leaves it be. Its work is the turn it is part of, whatever run of the turn (a turn gone on with is the
+ * same turn under a new run), or else its run (a job's, a talk's): read for other work, it is as
+ * nothing was written.
  */
 export interface Kept<T> {
-  /** As it stands for `run` (the run a call is part of, `ToolCtx.run`). */
-  now(run: string): T;
-  /** Written for `run`, in the call being run where there is one. */
-  write(run: string, value: T): Promise<void>;
+  /** As it stands for the work of `at` (a call's `ToolCtx`, or a runner's scope and run). */
+  now(at: KeptAt): T;
+  /** Written for the work of `at`, in the call being run where there is one. */
+  write(at: KeptAt, value: T): Promise<void>;
 }
+
+/** Whose work a kept document is read or written for: the scope (its turn, where it has one) and the run. */
+export type KeptAt = { scope: RunScope; run: string };
 
 /** What `workflow` keeps of an agent's run: the workflow it follows now, those whose body it was given, and the skills their phases gave it whole. */
 export interface WorkflowKept {

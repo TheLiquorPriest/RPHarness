@@ -210,6 +210,10 @@ export interface DefinitionKeys {
   entries(file: FolderFileKind, mapping: string): readonly SettledEntry[];
   /** A tool's own settings for its agents (`tools.yml`'s `settings`), by their names. */
   own(tool: string): ReadonlyMap<string, Settled>;
+  /** Every section any place sets in a file of this kind (`as.job`, `for.table`, `session.<key>`), whatever this run reads. */
+  sections(file: FolderFileKind): readonly string[];
+  /** The same places' ours alone (the shipped level, or a whole file read in its place), for the general run: what a header said, as the order of today reads it. */
+  ours(): DefinitionKeys;
 }
 
 /** One part of an agent's prompt (section 3.3), each its own entry of the stack: a whole file's body, or a part of its folder. */

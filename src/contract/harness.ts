@@ -1130,6 +1130,22 @@ export interface DefinitionsApi {
   workflows(scope: Scope): Promise<WorkflowView[]>;
   /** What `agent` is handed before it does anything, for a scope, counted. A read. */
   handed(scope: Scope, agent: string): Promise<Handed>;
+  /**
+   * What `agent` runs on in one run (`run`; the general run where absent), its skills and its limits,
+   * by the order of today (`agents.<definition>.*`, the profiles' tables and `standing.<key>.profile`
+   * of the scope's config files, over the agent's files as they stand now) and by the one order of its
+   * files (`4.01-definitions.md`, sections 3.1, 3.2 and 8.1), and where the two differ. A read.
+   */
+  compare(scope: Scope, agent: string, run?: RunAs): Promise<RunsOnCompared>;
+  /**
+   * `compare` for every agent of the scope, in every run in which either order reads a source of its
+   * own: the general run; each way; each session key a config file's `standing.<key>.profile` or a
+   * `session.<key>` section names, alone and as a job's; each purpose and `playing.user` a section of
+   * the agent's `config.yml` or `skills.yml` names, and a purpose's run that is weighty where its
+   * section names a `weightyProfile`; and each of those on the connection `calls.refusalFallback`
+   * names, where it names one. How many runs were compared, and each that differs. A read.
+   */
+  compareAll(scope: Scope | UserScope): Promise<{ compared: number; differing: RunsOnCompared[] }>;
 }
 
 /** How one skill stands before one definition's agents at a scope, as a run reads it. */

@@ -370,6 +370,18 @@ export class Keys implements DefinitionKeys {
     return { sections: sections.filter((one) => Object.keys(one.tools).length > 0 || Object.keys(one.families).length > 0 || one.every !== undefined) };
   }
 
+  /** Every section any place sets in a file of this kind (`as.job`, `for.table`, `session.<key>`), whatever this run reads: the runs in which the files read a source of their own. */
+  sections(kind: FolderFileKind): string[] {
+    const out = new Set<string>();
+    for (const place of this.#chain.places) for (const section of place.files[kind]?.sections.keys() ?? []) if (section !== "") out.add(section);
+    return [...out];
+  }
+
+  /** These places' ours alone (the shipped level, or a whole file read in its place), for the general run: what an agent's header said, as the order of today reads it. */
+  ours(): Keys {
+    return new Keys({ places: this.#chain.places.filter((place) => !isUsers(place)), ...(this.#chain.whole !== undefined ? { whole: this.#chain.whole } : {}) }, {});
+  }
+
   /** Each key the user set that a whole file keeps from standing (section 8.2), with where it is set: listed, not in force. */
   held(): DefinitionKeySource[] {
     const whole = this.#chain.whole;

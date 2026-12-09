@@ -404,7 +404,7 @@ interface Judged {
 }
 
 /** The settings some groups read from a scope's config files: each entry's value, read through it, where it lands; with `judged`, each key a file sets that is none of theirs, nor the host's, in a section of theirs, and each key of `gone` a file still sets, is logged. */
-function settingsFrom<const G extends readonly Group[]>(groups: G, levels: readonly LevelConfig[], log?: Log, judged?: Judged): SettingsOf<G> {
+export function settingsFrom<const G extends readonly Group[]>(groups: G, levels: readonly LevelConfig[], log?: Log, judged?: Judged): SettingsOf<G> {
   const read = new SettingsRead(levels, log);
   const out: Record<string, unknown> = {};
   /** The mapping at `path` of what is put together, made empty where it is not there yet, so a group of fields is there with none of its fields set; one that holds names (its part in `shape` is followed by a named part) is made with nothing inherited. */

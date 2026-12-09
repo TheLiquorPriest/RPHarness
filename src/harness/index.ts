@@ -36,6 +36,7 @@ import { switchRule, testRule } from "./ruletest";
 import { questionsCannot } from "./judge";
 import { agentConnection, agentLimits, DEFAULT_SETTINGS, formFor, isConnectionOwn, readModelSettings, readSettings } from "./settings";
 import { unreadProblems } from "./settings/carried";
+import { comparing } from "./compare";
 import { definitionSkills } from "./skills";
 import { Turn, type TurnCore } from "./turn";
 import { haltedRun, resumableOf, tooOld } from "./resume";
@@ -470,6 +471,15 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
         const whole = sized(JSON.stringify(declarations));
         const kept = opened === undefined ? undefined : { opening: tokensOf(opened.text, per), tools: tokensOf(JSON.stringify(registry.opened(opened.tools, opened.declared, async () => ({ content: [], error: true })).tools.map(declarationOf)), per) };
         return { agent, opening, tools: { list, ...whole, most: settings.fixedTokens }, total: opening.tokens + whole.tokens, ...(kept !== undefined ? { kept } : {}) };
+      },
+      // The order of today against the one order of the agent's files (`compare.ts`), as a host runs it at install.
+      compare: async (scope, agent, run) => {
+        const guidance = loadGuidance(env.files, scope);
+        return (await comparing(guidance, env, scope, await layer.api.list(scope.user).catch(() => undefined))).one(agent, run);
+      },
+      compareAll: async (scope) => {
+        const guidance = loadGuidance(env.files, scope);
+        return (await comparing(guidance, env, scope, await layer.api.list(scope.user).catch(() => undefined))).all();
       },
     },
 

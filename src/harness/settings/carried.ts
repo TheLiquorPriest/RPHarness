@@ -16,7 +16,7 @@ import { ALL_FOLDER, KeyLines, LANE_FOLDER, TIER_FOLDER } from "../../files/fold
 import type { Moves } from "../../files/moved";
 import { AGENTS } from "./agents";
 import { CALLS } from "./calls";
-import { DEFINITION, isNamed, PROFILE, SELECTOR } from "./entry";
+import { DEFINITION, isNamed, KEY, PROFILE, SELECTOR } from "./entry";
 import { type LevelConfig, settingLevels, type SettingsHost } from "./index";
 import { PROFILES } from "./profiles";
 import { STANDING } from "./standing";
@@ -53,6 +53,11 @@ function matches(parts: readonly string[], path: readonly string[]): boolean {
   return path.every((part, i) => i < parts.length && (isNamed(parts[i]) || parts[i] === part));
 }
 
+/** A standing session's key as it is now: one that is a definition's name (`gm`), where that name moved, the new one; one that names who it plays (`character:<id>`) as it is. */
+export function movedSession(key: string, moves: Pick<Moves, "definition">): string {
+  return key.includes(":") ? key : moves.definition(key);
+}
+
 /** The folder of a profile's row, from its selector as a profile's table wrote it. */
 function folderOf(selector: string, moves: Pick<Moves, "definition">): string {
   if (selector === "*") return ALL_FOLDER;
@@ -65,7 +70,8 @@ function folderOf(selector: string, moves: Pick<Moves, "definition">): string {
 function placeOf(parts: readonly string[], file: NonNullable<SettingDef["file"]>, key: readonly string[], path: readonly string[], moves: Moves): Unread["now"] {
   const names = new Map<string, string>();
   parts.forEach((part, i) => {
-    if (isNamed(part) && path[i] !== undefined) names.set(part, path[i]);
+    const written = path[i];
+    if (isNamed(part) && written !== undefined) names.set(part, part === KEY ? movedSession(written, moves) : written);
   });
   const filled = key.map((part) => names.get(part) ?? part).join(".");
   if (file.file === "profile") return { profile: names.get(PROFILE) ?? "", file: `${folderOf(names.get(SELECTOR) ?? "*", moves)}/config.yml`, key: filled };

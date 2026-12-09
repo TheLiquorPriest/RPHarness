@@ -139,6 +139,8 @@ export interface StageOptions {
   answers: Answer[];
   /** How long the model's provider keeps a prompt asked the long lifetime, in milliseconds; unknown when not given. */
   cacheLong?: number;
+  /** Where pi-images' module lies, as a host that ships the harness in one built file says it (`CreateHarnessOptions.picturesModule`). */
+  picturesModule?: string;
   /** The API the scripted model says it speaks, with its compat (`ScriptedOptions.speaks`). */
   speaks?: ScriptedOptions["speaks"];
   /** Model calls go through the model layer, on the connections the host keeps, over this fetch, in place of the scripted model. */
@@ -332,7 +334,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
     ended: (_user: string, session: string) => options.ended?.(session),
     models: () => listed,
   };
-  const harnessOf = (over: Environment) => createHarness(options.around?.(over) ?? over, { ...(options.fetch !== undefined ? { fetch: options.fetch } : { models: scripted }), ids: () => `id-${(next += 1)}`, ...(options.ratios !== undefined ? { ratios: options.ratios } : {}) });
+  const harnessOf = (over: Environment) => createHarness(options.around?.(over) ?? over, { ...(options.fetch !== undefined ? { fetch: options.fetch } : { models: scripted }), ids: () => `id-${(next += 1)}`, ...(options.ratios !== undefined ? { ratios: options.ratios } : {}), ...(options.picturesModule !== undefined ? { picturesModule: options.picturesModule } : {}) });
   // The folder host hands the answers written beside its questions to the harness made over it.
   const made = (over: Environment) => {
     const fresh = harnessOf(over);

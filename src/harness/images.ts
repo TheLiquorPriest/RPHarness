@@ -41,7 +41,7 @@ export class Images {
   #module: Promise<WebAssembly.Module | undefined> | undefined;
   #processor: ImageProcessor | undefined;
 
-  /** `at`: the path in `RPH_IMAGES_WASM`, where the host's build put one. */
+  /** `at`: where the host's build put the module (`CreateHarnessOptions.picturesModule`, else `RPH_IMAGES_WASM`): a path, or one relative to the built file. */
   constructor(log: Log, at: string | undefined = process.env.RPH_IMAGES_WASM) {
     this.#log = log;
     this.#at = at;
@@ -56,7 +56,9 @@ export class Images {
         let path: string | undefined;
         try {
           path = place();
-          return await compileImages(new Uint8Array(await readFile(path)));
+          const compiled = await compileImages(new Uint8Array(await readFile(path)));
+          this.#log.debug("The picture processor was found.", { at: path });
+          return compiled;
         } catch (error) {
           looked.push(path !== undefined ? `${path}: ${String(error)}` : `${WASM}: ${String(error)}`);
         }

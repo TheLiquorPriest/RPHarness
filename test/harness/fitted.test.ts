@@ -8,6 +8,9 @@
 // the provider's cached start holds without keeping the fitted picture anywhere (the ruling on
 // commit 8). Every text and picture is invented.
 import { expect, spyOn, test } from "bun:test";
+import { copyFile, mkdtemp } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { join } from "node:path";
 import { fitImage } from "@earendil-works/pi-durable/images/fit";
 import { DEFAULT_IMAGE_LIMITS } from "@earendil-works/pi-durable/tools";
 import type { Log } from "../../src/contract";
@@ -156,6 +159,30 @@ test("a picture of the host's prompt is fitted once in a turn: every agent hande
     }
   } finally {
     counting.mockRestore();
+  }
+});
+
+test("a host that ships the harness in one built file says where pi-images' module lies through the harness's options, which stand over RPH_IMAGES_WASM", async () => {
+  const module = join(await mkdtemp(join(process.env.TMPDIR ?? ".", "rph-module-")), "pi-images.wasm");
+  await copyFile(createRequire(import.meta.url).resolve("@earendil-works/pi-images/pi-images.wasm"), module);
+  const was = process.env.RPH_IMAGES_WASM;
+  process.env.RPH_IMAGES_WASM = "./nowhere/pi-images.wasm";
+  try {
+    const s = await stage({
+      picturesModule: module,
+      files: { ".agents/keeper.md": KEEPER },
+      tools: { lamp_photo: { tier: "read", description: "Fixture: a picture of the lamp room.", run: async () => ({ content: [{ type: "text", text: "The lamp room." }, picture(2100, 1)] }) } },
+      answers: [{ pieces: [{ call: "lamp_photo", args: {}, id: "p-1" }] }, { pieces: [{ text: "<reply>The lamp is lit.</reply>" }] }],
+    });
+    try {
+      expect((await s.turn(request("t1", { lead: "keeper" }))).outcome.status).toBe("released");
+      expect(s.logged.filter((line) => line.message === "The picture processor was found.").map((line) => line.fields?.["at"])).toEqual([module]);
+    } finally {
+      await s.close();
+    }
+  } finally {
+    if (was === undefined) delete process.env.RPH_IMAGES_WASM;
+    else process.env.RPH_IMAGES_WASM = was;
   }
 });
 

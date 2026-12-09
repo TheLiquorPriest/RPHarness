@@ -737,9 +737,10 @@ export interface LiveApi {
  * What one run spent, in all and by agent; and `operations`, the same counts split by what the
  * agents' calls were for (`agent_started.operation`), each in the order its first agent's work ended.
  * An agent whose start named none counts in no operation. Absent for a run kept before RPH split
- * them. `connections`: its calls' spend by the connection (its name, as `call_started.connection`
- * names it) and the model that served each, a warm read's and a picture's among them, in the order
- * each first ended; absent for a run kept before RPH split it so.
+ * them. `connections`: its calls' spend by the connection that carried each (its name: the one
+ * `call_started.connection` names, or the stand-in `connection_stand_in` names where one carried it)
+ * and the model that served it, a warm read's and a picture's among them, in the order each first
+ * ended; absent for a run kept before RPH split it so.
  */
 export interface RunUsage {
   run: string;

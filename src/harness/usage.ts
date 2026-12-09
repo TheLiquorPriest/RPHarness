@@ -321,6 +321,12 @@ export class UsageBook implements UsageApi {
       this.#calling.set(working, { connection: event.connection, model: event.model });
       return;
     }
+    // A connection stood in for the one the call was asked of, which is gone: the call is filed under the one that carried it.
+    if (event.kind === "connection_stand_in") {
+      const on = this.#calling.get(working);
+      if (on !== undefined) on.connection = event.used;
+      return;
+    }
     if (event.kind === "call_ended") {
       const on = this.#calling.get(working);
       if (on !== undefined) served(book, on.connection, event.model, event.usage);

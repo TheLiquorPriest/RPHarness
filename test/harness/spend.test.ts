@@ -416,6 +416,34 @@ test("a picture drawn at its second try is kept in Pi's ledger under the connect
   close(ledgerSum(total), asLedger(all));
 });
 
+test("a call a stand-in carried for a connection that went is filed under the stand-in and the model it served", async () => {
+  let removed: Promise<void> | undefined;
+  let gone = "";
+  let s: Stage | undefined;
+  let n = 0;
+  const fetch = Object.assign(
+    async () => {
+      n += 1;
+      // The lead's connection is removed while its first call answers.
+      if (n === 1) removed = s!.harness.models.remove(USER, gone);
+      return streamed(anthropicStream(anthropicTurn(n === 1 ? { tool: TODO, usage: { input: 1_000, output: 200 } } : { text: "<reply>Seven.</reply>", usage: { input: 1_200, output: 20 } })));
+    },
+    { preconnect: (): void => undefined },
+  );
+  const LEAD = { ".agents/chief/agent.yml": 'description: "Fixture chief."\n', ".agents/chief/config.yml": 'connection: "Gull"\n', ".agents/chief/tools.yml": 'tools:\n  todo: "held"\n', ".agents/chief/system-prompt.md": "Fixture chief: answer between <reply> and </reply>.\n" };
+  s = open = await stage({ fetch, answers: [], durable: true, files: LEAD });
+  await connect(s);
+  gone = (await s.harness.models.save(USER, { name: "Gull", provider: "anthropic", auth: "key", model: "claude-opus-4-6" }, KEY)).id;
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  await removed;
+  expect(s.trace.of("connection_stand_in").length).toBeGreaterThan(0);
+  const run = await s.harness.usage.run(USER, s.trace.records[0]!.run);
+  expect(run?.connections?.map(({ connection, model, usage }) => [connection, model, usage.calls])).toEqual([
+    ["Gull", "claude-opus-4-6", 1],
+    ["Harbour", "claude-sonnet-4-6", 1],
+  ]);
+});
+
 test("a kept run keeps its pictures' output tokens", async () => {
   const clock = new FakeClock(START);
   const store = memoryStore();

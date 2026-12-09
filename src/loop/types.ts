@@ -46,6 +46,14 @@ export interface AgentLoop {
    * carrier's call while this process lasts, and with the call's own record after a restart).
    */
   found(callId: string, tool: LoopHeldTool, args: JsonObject): Promise<FoundCall>;
+  /**
+   * Makes `tools`, loaded by a search, tools of the agent's own besides its list: each registered and
+   * enabled for its conversation (`offer` offers them to its model). Gives each as its request
+   * declares it, in order.
+   */
+  load(tools: readonly LoopHeldTool[]): Promise<Tool[]>;
+  /** The tools loaded by search its model is offered now besides its own, by name, in order: every other is let go. */
+  offer(names: readonly string[]): Promise<void>;
   /** Where the loop's count of the same call in a row (`limits.repeats`) is kept for `agent` of `run`, so a restart finds it as it stood. */
   repeats(run: string, agent: string): RepeatsKept;
   /**
@@ -118,7 +126,8 @@ export type CallBefore = { block: true } | { sleep: string[] } | { args: JsonObj
  * agent holds no tool of its name (`unavailable`), its arguments did not fit (`invalid`), the steps
  * before it blocked it (`blocked`), or its tool failed in a way the engine answered itself (`failed`).
  */
-export type CallEnding = { ran: ToolContent[]; isError: boolean } | { not: "unavailable" | "invalid" | "blocked" | "failed" };
+/** How a call ended: its tool ran, with what it gave (`pictures`: its pictures were fitted to what the agent's model takes, how many it holds now and how many were left out), or it did not run, and why. */
+export type CallEnding = { ran: ToolContent[]; isError: boolean; pictures?: { fitted: number; left: number } } | { not: "unavailable" | "invalid" | "blocked" | "failed" };
 
 /** What the model reads of a call, whether it failed, what the tool gave beside it, and whether the call ends the agent's work (a question, `ask_author`). */
 export interface CallAnswer {
@@ -200,6 +209,46 @@ export interface LoopToolCtx extends ToolCtx {
   pictured?(usage: PiUsage, model: string): void;
   record?(event: TraceEvent): void;
   model?: Model<Api>;
+  /** Where the agent's model loads the tools `tool_search` finds: those it loaded, and its hand on them. Absent on any other model. */
+  loads?: LoadedTools;
+}
+
+/** A tool a search loaded for an agent (`LoadedTools`). */
+export interface LoadedTool {
+  name: string;
+  /** Its declaration's size, in tokens at the agent's ratio. */
+  tokens: number;
+  /** How many of the agent's calls have gone since it was loaded. */
+  age: number;
+  /** Offered to its model now; else let go. */
+  offered: boolean;
+  /** The agent's note, where it let it go with one. */
+  note?: string;
+}
+
+/**
+ * An agent's tools loaded by search, on a model that takes tools added in the middle of a
+ * conversation (`toolChangesOf`): what `tool_search` loads beside and `window` lists, lets go of and
+ * brings back. Each change stands from the agent's next request, a system message after its work.
+ */
+export interface LoadedTools {
+  /** How its model takes the change: in its place in the conversation, where the cache reads it (`native`), or folded into the list its requests open with (`additions`). */
+  readonly changes: "native" | "additions";
+  /** Each tool loaded, in the order loaded. */
+  list(): LoadedTool[];
+  /**
+   * Of `names`, a search's finds, those it loads: each not offered now and not claimed by another
+   * search already, claimed by this one at once, so that two searches of one answer that show the
+   * same tool load it once and the second says it is loaded already.
+   */
+  claim(names: readonly string[]): string[];
+  /**
+   * Lets go of `name` (`offered` false), with the agent's note and the line it stands as where it
+   * gave one (`noted`), or offers it again: what the change spares each later call (less than 0 where
+   * it adds), what the next call writes again from the first message it moves on, the block the
+   * change is sent in, and the note's line, each in tokens at the agent's ratio, as its work stands.
+   */
+  offer(name: string, offered: boolean, noted?: { note: string; line: string }): Promise<{ spared: number; following: number; block: number; line: number }>;
 }
 
 /**
@@ -209,6 +258,14 @@ export interface LoopToolCtx extends ToolCtx {
 export interface LoopTool {
   name: string;
   description: string;
+  /** Its description for an agent whose model loads the tools `tool_search` finds, where its file says something else then (`ToolText.describedWith`). */
+  describedWith?(fields: { loads: boolean }): string;
+  /**
+   * A searcher's (`tool_search`): the tool of `name` within its agent's reach now, as a search finds
+   * it, to load (none where it reaches none of that name). A tool it loaded is the agent's own from
+   * then on, and is found again by its name when the agent's work is taken up.
+   */
+  finds?(name: string, agent: AgentRef, scope: RunScope): Promise<LoopTool | undefined>;
   /** Its arguments, as an object schema: the model is told them as they are, and the tool is called with them. */
   parameters: JsonSchema;
   run(args: JsonValue, ctx: LoopToolCtx): Promise<LoopToolResult>;
@@ -299,6 +356,8 @@ export interface RepeatsKept {
 export interface LoopToolResult extends ToolResult {
   /** The call waits on this task of its engine's (a found tool's call it started) and is run again once that has ended: it has no answer yet. */
   parked?: number;
+  /** The tools a search found to load for its agent (`tool_search`, on a model that loads them): from its next call each is one of its own. */
+  load?: readonly LoopTool[];
   /**
    * Ends the agent's work with this question for whoever started it (`ask_author`, §10.5): the
    * outcome is `asked`, and the next message the agent is given becomes this call's answer. A

@@ -5,11 +5,15 @@
 // kept, broken by every write of the run it kept: a write its tool made before the kill, one of a
 // tool found and called through `tool_use`, a helper's. The process is killed at a point of its run
 // by itself (`TAKEN_UP_CHILD`), and each job ends as the same job run whole in one process ends.
-// Every text is invented.
+// What the session's database keeps of it does not only grow: the count is let go as the job ends,
+// and the tools the session offered are cut, at each open, to those of the calls still live. Every
+// text is invented.
 import { afterEach, expect, test } from "bun:test";
 import type { Message } from "@earendil-works/pi-ai";
 import type { JsonValue } from "../../src/contract";
 import { loadGuidance } from "../../src/files";
+import { Seat } from "../../src/durable/seat";
+import { rowsOf } from "../durable/earlier";
 import { createFolderHost } from "../../src/hosts/folder";
 import { createHarness } from "../../src/index";
 import { type Answer, FakeClock, type RecordedRequest, scriptedModel } from "../../src/testing/rig";
@@ -190,4 +194,22 @@ if (process.env.TAKEN_UP_CHILD !== undefined) {
       expect(await ended(s)).toEqual(one);
     });
   }
+
+  test("a job's run that ends lets go of its count of the same call in a row, and an open of its session's database keeps no tool past the calls still live", async () => {
+    const s = await staged("carried", []);
+    await s.harness.jobs.start({ user: USER, chat: CHAT, session: "s1" }, { agent: "keeper", brief: "Fixture brief: the ledgers." });
+    await ended(s);
+    const [job] = (await s.harness.jobs.list({ user: USER })).jobs;
+    const file = await s.env.durable!.file({ user: USER, chat: CHAT, session: job!.scope.session });
+    await s.harness.close();
+    // The database opened again, as a later start opens it, with nothing of its work in flight.
+    const seat = await Seat.open({ file, restartLimit: 5, progressMs: 100, persistWithinMs: 1000, report: () => undefined });
+    await seat.close();
+    const { rows } = rowsOf(file);
+    const documents = [...rows.documents].map((row) => JSON.parse(row) as { id: number; kind: string; retired_at: number | null });
+    expect(documents.filter((one) => one.kind === "rph.job-repeats" && one.retired_at === null)).toEqual([]);
+    const tools = documents.find((one) => one.kind === "rph.tools");
+    const revisions = [...rows.document_revisions].map((row) => JSON.parse(row) as { document_id: number; seq: number; content: string }).filter((one) => one.document_id === tools?.id);
+    expect(JSON.parse(revisions.toSorted((a, b) => a.seq - b.seq).at(-1)!.content)).toEqual({ tools: {} });
+  });
 }

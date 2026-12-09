@@ -5,7 +5,7 @@
 import { afterEach, expect, test } from "bun:test";
 import type { Message } from "@earendil-works/pi-ai";
 import type { SwitchesPort } from "../../src/contract";
-import { request, said, type Stage, stage } from "../harness/support";
+import { request, said, type Stage, stage, textOf } from "../harness/support";
 
 let open: Stage | undefined;
 afterEach(async () => {
@@ -84,4 +84,61 @@ test("a tool that gives data and declares no shape for it answers a script's cal
   };
   expect(await run({})).toMatch(/Output:\n"echoed"$/);
   expect(await run({ dataSchema: { type: "object", properties: { got: { type: "string" } } } })).toMatch(/Output:\n\{"got":"ok"\}$/);
+}, 30_000);
+
+test("the user's bounds of one kept value and of all that is kept each hold at their bound: a value as large as the bound is kept, one character more is refused in the shipped words", async () => {
+  const s = (open = await stage({
+    files: { ".agents/lead.md": LEAD },
+    switches: ON,
+    config: "codemode:\n  storeValueChars: 12\n  storeChars: 20\n",
+    tools: { echo_tool: { tier: "read", description: "Fixture: echoes.", run: async () => said("echoed") } },
+    answers: [
+      {
+        pieces: [
+          {
+            call: "codemode",
+            // "a" ten times is 12 characters of JSON; with its key "k", 13 of the store's 20; "b" five times and its key "j", 8 more: 21.
+            args: { code: 'const tried = (what) => { try { what(); return "kept"; } catch (error) { return error.message; } };\ntext(tried(() => store("k", "a".repeat(11))));\ntext(tried(() => store("k", "a".repeat(10))));\ntext(tried(() => store("j", "b".repeat(4))));\ntext(tried(() => store("j", "b".repeat(5))));\ntext(JSON.stringify([load("k"), load("j")]));' },
+            id: "cm-1",
+          },
+        ],
+      },
+      { pieces: [{ text: "<reply>Fixture.</reply>" }] },
+    ],
+  }));
+  await s.turn(request("t1", { lead: "lead" }));
+  const hint = "store() is for small things such as ids and sums. Show a picture with image(), keep large data in a variable, or write it to a file with a tool of yours.";
+  expect(lastResult(s.model.requests[1]?.messages).split("Output:\n")[1]?.split("\n").filter((line) => !line.startsWith("==>"))).toEqual([
+    `The value given to store("k") is 13 characters of JSON, and one value may be 12. ${hint}`,
+    "kept",
+    "kept",
+    `The store is full: with this value it would pass 20 characters of JSON. store(key, undefined) removes a key. ${hint}`,
+    '["aaaaaaaaaa","bbbb"]',
+  ]);
+}, 30_000);
+
+test("the user's bound of the declarations an agent is told for its scripts holds at its bound, counted at the agent's ratio: a declaration as large as the bound is told, one token less names it in the line", async () => {
+  const TABLE = { tide_table: { tier: "read" as const, description: "Fixture: the tide table.", dataSchema: { type: "object", properties: { high: { type: "string" }, low: { type: "string" } }, required: ["high", "low"] }, run: async () => ({ ...said("table"), data: { high: "nine", low: "three" } }) } };
+  const LISTER = "---\nname: lead\ndescription: Fixture lead.\nmodel: default\ntools: [codemode, tide_table]\ngiven: [prompt:*]\n---\nFixture lead: you run the turn.\n";
+  /** The opening the lead was sent, under `config`. */
+  const opening = async (config: string): Promise<string> => {
+    const s = (open = await stage({ files: { ".agents/lead.md": LISTER }, switches: ON, config, tools: TABLE, answers: [{ pieces: [{ text: "<reply>Fixture.</reply>" }] }] }));
+    await s.turn(request("t1", { lead: "lead" }));
+    const sent = (s.model.requests[0]?.messages ?? []).map((message) => textOf(message)).join("\n");
+    await s.close();
+    open = undefined;
+    return sent;
+  };
+  const whole = await opening("tokens:\n  charsPerToken: 2\n");
+  const declaration = /```ts\n(declare const tools: \{ tide_table[^\n]*)\n```/.exec(whole)?.[1] ?? "";
+  expect(declaration).not.toBe("");
+  const told = (sent: string) => sent.includes(declaration);
+  const named = (sent: string) => sent.includes("These give data too and are not listed here: tide_table.");
+  for (const ratio of [2, 4]) {
+    const cost = Math.ceil(declaration.length / ratio);
+    const at = await opening(`tokens:\n  charsPerToken: ${ratio}\ncodemode:\n  listedTokens: ${cost}\n`);
+    expect([told(at), named(at)]).toEqual([true, false]);
+    const below = await opening(`tokens:\n  charsPerToken: ${ratio}\ncodemode:\n  listedTokens: ${cost - 1}\n`);
+    expect([told(below), named(below)]).toEqual([false, true]);
+  }
 }, 30_000);

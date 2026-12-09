@@ -6,10 +6,13 @@
 // that may draw, on the connection named for pictures, counted, traced and kept as the agent's own.
 // Every name, text and picture is invented.
 import { afterEach, expect, test } from "bun:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { type Cursor, UsageDoc, type UsageState } from "@earendil-works/pi-durable";
 import type { Message } from "@earendil-works/pi-ai";
 import type { ApprovalsPort, SwitchesPort, TraceRecord } from "../../src/contract";
 import { CHAT, png, request, said, type Stage, stage, USER, WatchedSink } from "../harness/support";
 import { jobOf } from "../jobs/support";
+import { Seat } from "../../src/durable/seat";
 import { anthropicStream, anthropicTurn } from "../model/support";
 
 let open: Stage | undefined;
@@ -199,6 +202,29 @@ const PICTURE = png(64, 48);
 const B64 = Buffer.from(PICTURE).toString("base64");
 const DRAWS = 'const [model] = await models.getAvailableOfType("image");\nlet said;\ntry { const drawn = await models.generateImages(model, { input: [{ type: "text", text: "the harbour at dusk" }] }); image(drawn.output[0]); said = drawn.stopReason; } catch (error) { said = error.message; }\ntext(said);';
 
+/** Pi's ledger of every conversation of the stage's session, read once the harness let it go. */
+async function ledgers(s: Stage): Promise<UsageState[]> {
+  const file = await s.env.durable!.file({ user: USER, chat: CHAT, session: "s1" });
+  await s.restart(true);
+  const seat = await Seat.open({ file, restartLimit: 5, progressMs: 100, persistWithinMs: 1000, readOnly: true, report: () => undefined });
+  try {
+    const found: UsageState[] = [];
+    let cursor: Cursor | undefined;
+    for (;;) {
+      const page = await seat.harness.commit((tx) => tx.scanConversations({}, 500, cursor), BACKGROUND_CONTEXT);
+      for (const record of page.items) {
+        const usage = await seat.harness.snapshot(UsageDoc, record.id, BACKGROUND_CONTEXT);
+        if (usage !== undefined) found.push(usage);
+      }
+      if (page.next === undefined) break;
+      cursor = page.next;
+    }
+    return found;
+  } finally {
+    await seat.close();
+  }
+}
+
 /** A painter folder holding code mode, with the right to draw where `right` is given. */
 function painter(right: "yes" | undefined): Record<string, string> {
   return {
@@ -225,14 +251,14 @@ async function drawing(right: "yes" | undefined): Promise<{ s: Stage; chats: Rec
     const events = chats.length === 1 ? anthropicTurn({ tool: { id: "toolu_1", name: "codemode", input: { code: DRAWS } } }) : anthropicTurn({ text: "<reply>Fixture.</reply>" });
     return new Response(anthropicStream(events), { status: 200, headers: { "content-type": "text/event-stream" } });
   };
-  const s = (open = await stage({ fetch: Object.assign(fetch, { preconnect: (): void => undefined }), answers: [], switches: ON, files: painter(right), config: `pictures:\n  connection: Easel\n  model: ${FLUX}\n` }));
+  const s = (open = await stage({ fetch: Object.assign(fetch, { preconnect: (): void => undefined }), answers: [], switches: ON, files: painter(right), config: `pictures:\n  connection: Easel\n  model: ${FLUX}\n`, durable: true }));
   const claude = await s.harness.models.save(USER, CLAUDE, "sk-ant-api03-fixture-0123456789abcdef");
   await s.harness.models.setDefault(USER, claude.id);
   await s.harness.models.save(USER, EASEL, "sk-or-fixture-easel-0123456789");
   return { s, chats, images };
 }
 
-test("a script draws only for an agent that may draw: on the connection named for pictures, counted, traced and kept as its own call, and shown to it", async () => {
+test("a script draws only for an agent that may draw: on the connection named for pictures, counted once in the run's usage, the day's record and Pi's ledger, traced and kept as its own call, and shown to it", async () => {
   const { s, chats, images } = await drawing("yes");
   const { outcome } = await s.turn(request("t1", { lead: "painter" }));
   expect(outcome.status).toBe("released");
@@ -249,6 +275,18 @@ test("a script draws only for an agent that may draw: on the connection named fo
   // Counted once, as the agent's: the two chat calls and the drawing.
   expect(outcome.usage.calls).toBe(3);
   expect(outcome.usage.cost?.total).toBeGreaterThanOrEqual(0.03);
+  // The day's record holds it once, beside the chat's two calls.
+  const day = await s.harness.usage.day(USER);
+  expect(day.calls).toBe(3);
+  expect(day.imageOutput).toBe(1024);
+  expect(day.cost?.total).toBeCloseTo(outcome.usage.cost?.total ?? 0, 12);
+  // Pi's ledger holds it once, under the pictures' model alone: no tool's bucket counts it again, and the chat's connection served only the chat.
+  expect(chats).toHaveLength(2);
+  const ledger = await ledgers(s);
+  expect(ledger.flatMap((usage) => Object.keys(usage.tools))).toEqual([]);
+  const drawings = ledger.flatMap((usage) => Object.entries(usage.models).filter(([model]) => model.endsWith(`/${FLUX}`)).map(([, spent]) => spent));
+  expect(drawings).toHaveLength(1);
+  expect(drawings[0]).toMatchObject({ imageOutput: 1024, cost: { total: 0.03 } });
   // What the script showed reaches the painter, and what it said after.
   const answer = JSON.stringify(chats[1]);
   expect(answer).toContain(B64);

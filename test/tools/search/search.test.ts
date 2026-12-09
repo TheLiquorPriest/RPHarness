@@ -84,7 +84,7 @@ describe("tool_search", () => {
   });
 
   test("on a model that loads them, the tools it shows are loaded, and named so: those loaded now, those loaded earlier and still the agent's, or both; on any other, nothing is loaded or said of it", async () => {
-    const loads = (offered: readonly string[]): LoadedTools => ({ changes: "additions", list: () => offered.map((name) => ({ name, tokens: 10, age: 0, offered: true })), offer: async () => ({ spared: 0, following: 0, block: 0, line: 0 }) });
+    const loads = (offered: readonly string[]): LoadedTools => ({ changes: "additions", list: () => offered.map((name) => ({ name, tokens: 10, age: 0, offered: true })), claim: (names) => names.filter((name) => !offered.includes(name)), offer: async () => ({ spared: 0, following: 0, block: 0, line: 0 }) });
     const loading = (offered: readonly string[]) => toolSearch(b.deps(standIn(fixtureTools([]), { fixed: FIXED }))).run({ words: "weather" }, { ...ctxOf(), loads: loads(offered) });
     const loadedOf = (result: LoopToolResult) => (result.load ?? []).map((tool) => tool.name);
     const last = (result: LoopToolResult) => textOf(result).split("\n").at(-1);

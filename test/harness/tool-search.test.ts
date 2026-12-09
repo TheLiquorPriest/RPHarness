@@ -164,6 +164,21 @@ test("on a model that loads them, a search's finds are loaded: declared once, af
   expect(declared.find((tool) => tool.name === "tool_search")?.description).toStartWith("Finds the tools you can use beyond your own, by words in their names, families and descriptions, and loads each one it shows: from your next call it is a tool of your own, called by its own name. Each tool found");
 });
 
+test("two searches in one answer that show the same tool: the first loads it, the second says it is loaded already, and it is declared once", async () => {
+  const ran: JsonValue[] = [];
+  const s = (open = await stage({
+    speaks: LOADS,
+    tools: { weather_set: weatherSet(ran) },
+    answers: [{ pieces: [{ call: "tool_search", args: { words: "weather" }, id: "search-1" }, { call: "tool_search", args: { words: "weather" }, id: "search-2" }] }, { pieces: [{ text: "<reply>The glass is falling.</reply>" }] }],
+  }));
+
+  expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
+
+  expect(answerTo(s, "search-1").split("\n")).toContain("Loaded for you: weather_set. From your next call, call a loaded tool by its own name, as one of your own.");
+  expect(answerTo(s, "search-2").split("\n")).toContain("Loaded earlier and still yours: weather_set.");
+  expect(s.model.requests.map(added)).toEqual([[], ["weather_set"]]);
+});
+
 test("a tool loaded in a thread before a restart is the agent's own after it, declared where it was loaded and nowhere else", async () => {
   const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [tool_search, tool_use]\n---\nFixture keeper: you keep the weather of the rock.\n";
   const THREAD: RunScope = { user: USER, chat: CHAT, session: "talk-weather" };

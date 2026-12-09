@@ -443,6 +443,8 @@ export class AgentRunner {
   readonly #loaded = new Map<string, { declared: Tool; since: number }>();
   /** Those of them it let go (`window`): no longer offered to its model; each with its note and the line that stands for it at the request that takes it away, where it gave one. */
   readonly #letGo = new Map<string, { note: string; line: string } | undefined>();
+  /** The tools a search of the answer under way claimed to load (`LoadedTools.claim`), until they are loaded. */
+  readonly #claimed = new Set<string>();
   /** Whether the tools its work holds as loaded were found again in this process (`#reload`). */
   #reloaded = false;
   /** Whether the row of the same call kept for it (`RepeatsKept`) was read in this process: a run taken up goes on from it. */
@@ -896,6 +898,7 @@ export class AgentRunner {
    * its model is declared it, its declaration carried by its next request after its work so far.
    */
   async #load(tools: readonly LoopTool[]): Promise<void> {
+    for (const tool of tools) this.#claimed.delete(tool.name);
     const fresh = tools.filter((tool) => !this.#loaded.has(tool.name) && !this.#own.has(tool.name));
     // One let go and found again is offered again.
     const back = tools.filter((tool) => this.#letGo.delete(tool.name));
@@ -973,6 +976,12 @@ export class AgentRunner {
           const noted = this.#letGo.get(name);
           return { name, tokens: declaredTokens(declared), age: Math.max(0, this.#calls - since), offered: !this.#letGo.has(name), ...(noted !== undefined ? { note: noted.note } : {}) };
         }),
+      claim: (names) => {
+        const offered = new Set(this.#offered());
+        const claimed = names.filter((name) => !offered.has(name) && !this.#claimed.has(name));
+        for (const name of claimed) this.#claimed.add(name);
+        return claimed;
+      },
       offer: async (name, offered, noted) => {
         const loaded = this.#loaded.get(name);
         if (loaded === undefined) return { spared: 0, following: 0, block: 0, line: 0 };

@@ -231,6 +231,12 @@ export interface LoadedTools {
   /** Each tool loaded, in the order loaded. */
   list(): LoadedTool[];
   /**
+   * Of `names`, a search's finds, those it loads: each not offered now and not claimed by another
+   * search already, claimed by this one at once, so that two searches of one answer that show the
+   * same tool load it once and the second says it is loaded already.
+   */
+  claim(names: readonly string[]): string[];
+  /**
    * Lets go of `name` (`offered` false), with the agent's note and the line it stands as where it
    * gave one (`noted`), or offers it again: what the change spares each later call (less than 0 where
    * it adds), what the next call writes again from the first message it moves on, the block the

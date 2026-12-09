@@ -22,8 +22,10 @@
 // given at work joined it, which the lines do not.
 import type { AgentRef, JsonObject, JsonValue, ReplySink, RunScope, TalkEntry, TalksApi, TalkView, Usage, UserScope } from "../contract";
 import type { Seat } from "../durable/seat";
-import type { HeldSeat, Seats } from "../durable/seats";
-import { seatFailureWords } from "../durable/unkept";
+import { failedOpen, type HeldSeat, type Seats } from "../durable/seats";
+import { seatFailureWords, unkeptOf } from "../durable/unkept";
+import { errorWords } from "../model/words";
+import { emptyUsage, RunTrace } from "../loop";
 import { CUT_RESULTS, entriesOf, INPUT, QUEUED, resultOf, VIEW } from "../durable/view";
 import { loadGuidance } from "../files";
 import { type JobCore, prepareJob } from "../jobs/run";
@@ -229,6 +231,15 @@ export class Talks {
       // A copy not made, a record behind or one pi durable would not move on: the talk fails in its line. Any other failure goes as it did.
       const notices = lines(await guidance.part("tool-notices").catch(() => undefined));
       const said = seatFailureWords(error, (name, fields) => notices?.line(name, fields));
+      // Its session's database could not be opened, so no run of the talk began: one is told on its own trace, which began, said why and ended so.
+      if (failedOpen(error) !== undefined) {
+        const run = core.ids();
+        const trace = new RunTrace(core.hub.tee(env.trace, scope, () => settings.liveBacklog), scope, run, env.clock);
+        const as: AgentRef = { id: agent, definition: agent };
+        trace.event(as, undefined, { kind: "run_started", run: "talk", lead: agent });
+        trace.event(as, undefined, { kind: "session", session: scope.session, change: "unkept", ...(scope.turn !== undefined ? { turn: scope.turn } : {}), ...unkeptOf(error) });
+        trace.event(as, undefined, { kind: "run_ended", outcome: { status: "failed", released: false, error: { code: "failed", detail: said ?? errorWords(error) }, usage: emptyUsage() } });
+      }
       if (said === undefined) throw error;
       sink.error({ code: "failed", detail: said });
       return;

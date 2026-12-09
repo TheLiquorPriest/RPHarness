@@ -16,7 +16,7 @@ import { SHIPPED_GUIDANCE } from "../../src/helpers";
 import { createHarness } from "../../src/index";
 import { emptyUsage } from "../../src/loop/budget";
 import { scriptedModel } from "../../src/testing/rig";
-import { CHARACTER, CHAT, request, type Stage, stage, USER } from "../harness/support";
+import { CHARACTER, CHAT, request, type Stage, stage, USER, WatchedSink } from "../harness/support";
 import { FIXTURE_FILES } from "./fixtures/pi-schema-turn";
 
 const FIXTURE = join(import.meta.dir, "fixtures", "pi-schema-2", "rph.sqlite");
@@ -167,5 +167,21 @@ test("a job a restart cut off that cannot be gone on with because its database c
   } finally {
     await again.close();
   }
+  expect(versionOf(file)).toBe(2);
+});
+
+test("a talk whose session's database is behind on a host that reads alone fails in its line, and its own trace says why", async () => {
+  const s = await stage({ durable: true, files: { ".agents/keeper.md": KEEPER }, answers: [] });
+  const file = await laid(s, "talk-1");
+  await s.restart("read");
+  const sink = new WatchedSink(s.clock);
+
+  await s.harness.talk!({ user: USER, chat: CHAT, session: "talk-1" }, "keeper", "Fixture: was the lamp lit?", sink);
+
+  expect(sink.errors).toEqual([{ code: "failed", detail: filled(await shipped("session_behind"), { path: file, version: "2", current: String(CURRENT_SQLITE_SCHEMA_VERSION) }) }]);
+  expect(unkept(s)).toEqual([{ session: "talk-1", code: "seat_behind", path: file, version: 2, current: CURRENT_SQLITE_SCHEMA_VERSION }]);
+  // The talk's run that could not begin: begun, told why, and ended failed.
+  const run = s.trace.of("session")[0]!.run;
+  expect(s.trace.records.filter((record) => record.run === run).map((record) => record.event.kind)).toEqual(["run_started", "session", "run_ended"]);
   expect(versionOf(file)).toBe(2);
 });

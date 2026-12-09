@@ -2312,7 +2312,8 @@ export class Turn {
     const terms = callTerms(this.#settings, undefined, { ratios: this.#c.ratios, user: this.scope.user });
     const counted = (): number => this.#trace.ratioOf(ref.id) ?? ratioOn(terms, connection.label);
     const ratio = counted();
-    const reachable = reachableName(tools, definition.outOfReach, (tool) => this.#registry?.hold([tool]).tools[0]);
+    // What it reaches through tool_use, judged as a sub-agent's is: by its fixed list, what is out of its reach, and its definition's tool states.
+    const reachable = reachableName(tools, definition.outOfReach, (tool) => this.#registry?.hold([tool]).tools[0], definition.toolStates);
     const gate = this.#agentRuns().gate(ref, parent, ownOf(counted, tools, reachable, (tool) => this.#registry?.hold([tool]).tools[0], (tool) => leavesOf(guidance.as(name), tool)));
     // The prompt's messages by their places in it, for each request's parts.
     const promptAt = new Map<AgentMessage, number>();

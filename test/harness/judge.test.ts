@@ -3,10 +3,15 @@
 // `.prompts/judge.md`; a yes puts the rule's text in front of the lead as every rule's text gets
 // there. With `interrupt: always` the lead waits for the answer before its next call; without, it
 // goes on, and an answer that comes once its work has ended is held for the next briefing. The
-// judge's model is the rule's own, then the setting's. Everything here is invented.
+// judge's model is the rule's own, then the setting's. Where a classifier is named for rules' questions, it
+// answers them first, against the rule's bar, and where it cannot, the judging model does. Everything here is invented.
 import { afterEach, expect, test } from "bun:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { UsageDoc } from "@earendil-works/pi-durable";
+import { Seat } from "../../src/durable/seat";
 import type { Answer, Reply } from "../../src/testing/rig";
-import { gate, request, type Stage, stage, textOf } from "./support";
+import { scriptedClassifier } from "../../src/testing/rig";
+import { CHAT, gate, request, type Stage, stage, textOf, USER } from "./support";
 
 let open: Stage | undefined;
 afterEach(async () => {
@@ -113,4 +118,137 @@ test("a turn stopped while a judge is being set up stops the judge too: no call 
   await turn;
   expect(s.model.requests.length).toBe(made);
   expect(s.model.requests.some((request) => request.messages.some((message) => textOf(message).includes(QUESTION)))).toBe(false);
+});
+
+// A classifier named for rules' questions (4.94): the question is put to it first, and fires where how likely yes is
+// reaches the rule's bar; where it cannot answer, the question goes to the judging model as with none named.
+
+/** The settings that name the scripted classifier for rules' questions. */
+const CLASSIFIED = "rules:\n  classifier:\n    connection: fixture-classifier\n    model: scripted-classifier\n";
+/** The scripted classifier's price, in dollars a million tokens read. */
+const CLASSIFIER_COST = { input: 0.1, output: 0, cacheRead: 0, cacheWrite: 0 };
+
+/** Whether any of the model's requests put the question: the judging model was asked. */
+function judged(s: Stage): number {
+  return s.model.requests.filter((request) => request.messages.some((message) => textOf(message).includes(QUESTION))).length;
+}
+
+test("a question is answered by the classifier named for it: the lead waits for it, the rule fires where yes is likely enough, no chat model is asked, and its call is told and counted as a judge's", async () => {
+  const classifier = scriptedClassifier([{ probability: 0.8, input: 40 }], { cost: CLASSIFIER_COST });
+  const s = (open = await stage({
+    config: CLASSIFIED,
+    classifier,
+    files: { ".agents/lead.md": LEAD, ".rules/fixture-reward.md": rule("interrupt: always\n") },
+    answers: [{ pieces: [{ text: "A reward awaits whoever climbs." }, { call: "todo", args: { items: [{ text: "climb the tower" }] } }] }, { pieces: [{ text: "<reply>The tower waits.</reply>" }] }],
+  }));
+  const { outcome } = await s.turn(request("t1", { lead: "lead" }));
+  expect(outcome.status).toBe("released");
+  expect(judged(s)).toBe(0);
+  // The lead's second call carries the rule's text.
+  expect(sent(s, 1)).toContain(TEXT);
+  // The classifier is handed the question as the shipped part puts it, and what was written under its key.
+  expect(classifier.requests).toHaveLength(1);
+  const [asked] = classifier.requests;
+  expect(asked?.context.questions).toEqual({ rule_question: { type: "bool", instructions: `${QUESTION}\n\nIt is asked of what was written.`, criteria: { true: "Yes - what the question asks is so in the text.", false: "No - it is not so in the text." } } });
+  expect(String(asked?.context.state["text"])).toContain("A reward awaits whoever climbs.");
+  expect(s.trace.of("rule_classified").map((record) => record.event)).toEqual([{ kind: "rule_classified", rule: "fixture-reward", path: "@global/.rules/fixture-reward.md", probability: 0.8, bar: 0.5, fired: true }]);
+  expect(s.trace.of("rule_fired").map((record) => record.event.firing.rule)).toEqual(["fixture-reward"]);
+  const started = s.trace.of("agent_started").find((record) => record.event.operation === "judge");
+  expect(started?.event).toMatchObject({ connection: "fixture-classifier", model: "scripted-classifier", judges: { rule: "fixture-reward" } });
+  const ended = s.trace.of("call_ended").find((record) => record.agent?.id === started?.agent?.id);
+  expect(ended?.event.usage).toMatchObject({ calls: 1, input: 40 });
+  expect(ended?.event.usage.cost?.total).toBeCloseTo(0.000004, 12);
+  // Two calls of the lead's and the classifier's one.
+  expect(outcome.usage.calls).toBe(3);
+});
+
+test("a rule's own bar stands over the setting's, and a likelihood that reaches the bar fires while one below it does not", async () => {
+  const fires = async (likely: number, extra: string): Promise<boolean> => {
+    const s = await stage({
+      config: CLASSIFIED,
+      classifier: scriptedClassifier([{ probability: likely }]),
+      files: { ".agents/lead.md": LEAD, ".rules/fixture-reward.md": rule(extra) },
+      answers: [{ pieces: [{ text: "<reply>A reward awaits whoever climbs.</reply>" }] }, { pieces: [{ text: "Noted." }] }],
+    });
+    try {
+      await s.turn(request("t1", { lead: "lead" }));
+      return s.trace.of("rule_classified").map((record) => record.event.fired)[0] ?? false;
+    } finally {
+      await s.close();
+    }
+  };
+  expect(await fires(0.3, "bar: 0.2\n")).toBe(true);
+  expect(await fires(0.3, "")).toBe(false);
+  expect(await fires(0.5, "")).toBe(true);
+});
+
+test("where the classifier fails, each question goes to the judging model as with none named, said once for each question in the trace and once in the run's log", async () => {
+  const failure = { code: "failed", connection: "fixture-classifier", model: "scripted-classifier", kind: "overloaded", status: 429, tries: 3 } as const;
+  const s = (open = await stage({
+    config: CLASSIFIED,
+    classifier: scriptedClassifier([{ failure }, { failure }]),
+    files: { ".agents/lead.md": LEAD, ".rules/fixture-reward.md": rule("interrupt: always\nrepeat: always\n") },
+    answers: routed([{ pieces: [{ text: "A reward awaits whoever climbs." }, { call: "todo", args: { items: [{ text: "climb the tower" }] } }] }, { pieces: [{ text: "<reply>The tower waits.</reply>" }] }], [{ pieces: [{ text: "No." }] }, { pieces: [{ text: "No." }] }]),
+  }));
+  const { outcome } = await s.turn(request("t1", { lead: "lead" }));
+  expect(outcome.status).toBe("released");
+  expect(judged(s)).toBe(2);
+  expect(s.trace.of("rule_unclassified").map((record) => [record.agent?.parent, record.event.failure])).toEqual([[undefined, failure], [undefined, failure]]);
+  expect(s.logged.filter((line) => line.message.startsWith("A rule's question was put to the judging model"))).toEqual([{ level: "warn", message: "A rule's question was put to the judging model: the classifier named for rules' questions could not answer it.", fields: { rule: "fixture-reward", path: "@global/.rules/fixture-reward.md", code: "failed", connection: "fixture-classifier" } }]);
+});
+
+test("a rule that names its own judge is asked of that judge though a classifier is named", async () => {
+  const classifier = scriptedClassifier([]);
+  const s = (open = await stage({
+    config: CLASSIFIED,
+    classifier,
+    files: { ".agents/lead.md": LEAD, ".rules/fixture-reward.md": rule("judge: fixture-judge\n") },
+    answers: routed([{ pieces: [{ text: "<reply>A reward awaits whoever climbs.</reply>" }] }, { pieces: [{ text: "Noted." }] }], [{ pieces: [{ text: "yes" }] }]),
+  }));
+  await s.turn(request("t1", { lead: "lead" }));
+  expect(classifier.requests).toHaveLength(0);
+  expect(judged(s)).toBe(1);
+  expect(s.trace.of("rule_fired").map((record) => record.event.firing.rule)).toEqual(["fixture-reward"]);
+});
+
+test("a classifier whose connection is gone is shown on the Rules page with the rule still in force, and its questions go to the judging model", async () => {
+  const s = (open = await stage({
+    config: CLASSIFIED,
+    classifier: scriptedClassifier([], { cannot: { code: "connection_gone", connection: "fixture-classifier" } }),
+    files: { ".agents/lead.md": LEAD, ".rules/fixture-reward.md": rule("") },
+    answers: routed([{ pieces: [{ text: "<reply>A reward awaits whoever climbs.</reply>" }] }], [{ pieces: [{ text: "No." }] }]),
+  }));
+  const views = await s.harness.rules.list(request("t0").scope);
+  expect(views.find((view) => view.name === "fixture-reward")).toMatchObject({ inForce: true, classifier: "connection" });
+  await s.turn(request("t1", { lead: "lead" }));
+  expect(s.trace.of("rule_unclassified").map((record) => record.event.failure.code)).toEqual(["connection_gone"]);
+  expect(judged(s)).toBe(1);
+});
+
+test("what the classifier spent is kept in Pi's ledger of the asking agent's conversation, under the classifier's model, and no conversation is made for it", async () => {
+  const classifier = scriptedClassifier([{ probability: 0.8, input: 40 }], { cost: CLASSIFIER_COST });
+  const s = (open = await stage({
+    durable: true,
+    config: CLASSIFIED,
+    classifier,
+    files: { ".agents/lead.md": LEAD, ".rules/fixture-reward.md": rule("interrupt: always\n") },
+    answers: [{ pieces: [{ text: "A reward awaits whoever climbs." }, { call: "todo", args: { items: [{ text: "climb the tower" }] } }] }, { pieces: [{ text: "<reply>The tower waits.</reply>" }] }],
+  }));
+  await s.turn(request("t1", { lead: "lead" }));
+  const file = await s.env.durable!.file({ user: USER, chat: CHAT, session: "s1" });
+  await s.restart(true);
+  const seat = await Seat.open({ file, restartLimit: 5, progressMs: 100, persistWithinMs: 1000, readOnly: true, report: () => undefined });
+  try {
+    const conversations = await seat.harness.commit((tx) => tx.scanConversations({}, 500), BACKGROUND_CONTEXT);
+    const ledgers = await Promise.all(conversations.items.map((record) => seat.harness.snapshot(UsageDoc, record.id, BACKGROUND_CONTEXT)));
+    // One conversation spent anything, the lead's: its own calls and the classifier's beside them.
+    const spent = ledgers.filter((ledger) => ledger !== undefined && Object.keys(ledger.models).length > 0);
+    expect(spent).toHaveLength(1);
+    const ledger = spent[0]!;
+    expect(Object.keys(ledger.models).sort()).toEqual(["rig-classifier/scripted-classifier", "rig/scripted"]);
+    expect(ledger.models["rig-classifier/scripted-classifier"]).toMatchObject({ input: 40, output: 0 });
+    expect(ledger.models["rig-classifier/scripted-classifier"]?.cost.total).toBeCloseTo(0.000004, 12);
+  } finally {
+    await seat.close();
+  }
 });

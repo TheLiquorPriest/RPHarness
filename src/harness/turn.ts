@@ -1063,6 +1063,9 @@ export class Turn {
       late: (agent, judged) => this.#late(agent, judged),
       keep: (agent) => this.#agentRuns().keep(agent),
       loop: (agent) => this.#own(agent),
+      // A classifier's spend on a question about what an agent wrote is kept with that agent's conversation, while it is at work; it stops with the turn.
+      runner: (agent) => [...this.#working].find((entry) => entry.runner.agent.id === agent.id)?.runner,
+      signal: () => this.#halt.signal,
     });
     this.#judges = judges;
     // The block the session opened with: as memory holds it, or, after a restart or once the session is open again after a close, as its file keeps it. Made afresh, it is kept in the file.

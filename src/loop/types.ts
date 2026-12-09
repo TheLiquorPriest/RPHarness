@@ -72,9 +72,9 @@ export interface AgentLoop {
   callTelemetry?(): TelemetrySpan | undefined;
   /**
    * A call outside its runs' requests spent `usage` (pi-ai's form, an unpriced one marked): a warm
-   * read of its last request, or a picture a tool of its drew. Kept with its conversation's spend,
-   * where its seat keeps one, under the model it was asked of (`provider/modelId`; a warm read's, its
-   * conversation's own).
+   * read of its last request, a picture a tool of its drew, or a classifier's answer to a question about
+   * what it wrote. Kept with its conversation's spend, where its seat keeps one, under the model it was
+   * asked of (`provider/modelId`; a warm read's, its conversation's own).
    */
   spent?(usage: PiUsage, aside: SpentAside): void;
 }
@@ -83,7 +83,7 @@ export interface AgentLoop {
 export type LoopOptions = AgentOptions & { estimate?(): EstimateOptions };
 
 /** What spent outside an agent's runs' requests, and the model it was asked of where that is not its conversation's (`AgentLoop.spent`). */
-export type SpentAside = { of: "warm" } | { of: "picture"; model: string };
+export type SpentAside = { of: "warm" } | { of: "picture"; model: string } | { of: "classify"; model: string };
 
 /**
  * Makes the loop an agent runs on, from the options the runner makes for its work (`LoopOptions`:

@@ -29,6 +29,7 @@ import type { Models } from "@earendil-works/pi-ai";
 import type { ImageProcessor } from "@earendil-works/pi-durable/tools";
 import type { ApprovalSettled, ApprovalsPort, DurablePort, Log, RunScope, StoreCopy } from "../contract";
 import { Seat, type SeatOptions, type SeatTelemetry } from "./seat";
+import type { SpentAside } from "../loop/types";
 import { copyDatabase, copyShared, openBunSqlite } from "./sqlite";
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -220,11 +221,12 @@ export class Seats {
     };
   }
 
-  /** A warm read's or a picture's spend that could not be kept with its conversation, in the log. */
-  #unkept(conversation: number, of: "warm" | "picture", error: unknown): void {
+  /** A warm read's, a picture's or a classifier's spend that could not be kept with its conversation, in the log. */
+  #unkept(conversation: number, of: SpentAside["of"], error: unknown): void {
     const fields = { conversation, error: error instanceof Error ? error.message : String(error) };
     if (of === "warm") this.#log.error("A warm read's spend could not be kept with its conversation; the run's and the day's records still count it.", fields);
-    else this.#log.error("A picture's spend could not be kept with its conversation; the run's and the day's records still count it.", fields);
+    else if (of === "picture") this.#log.error("A picture's spend could not be kept with its conversation; the run's and the day's records still count it.", fields);
+    else this.#log.error("A classifier's spend could not be kept with its conversation; the run's and the day's records still count it.", fields);
   }
 
   /** The user's models, for a seat of his. */

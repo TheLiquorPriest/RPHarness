@@ -473,6 +473,9 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     track,
     keep: (agent) => runs.keep(agent),
     loop: (agent) => loops().own(agent),
+    // A classifier's spend on a question about what an agent wrote is kept with that agent's conversation, while it is at work; it stops with the job.
+    runner: (agent) => [...working].find((entry) => entry.runner.agent.id === agent.id)?.runner,
+    signal: () => halt.signal,
     // A job has no briefing to hold a rule's text for.
     late: (agent, judged) => env.log.info("A rule's question was answered yes after its agent's work had ended; its text went to no agent.", { job: ask.id, agent: agent.id, rule: judged.fired.firing.rule }),
   });

@@ -82,9 +82,27 @@ export function resultOf(entry: EntryRecord): ToolResultMessage | undefined {
   return read;
 }
 
+/**
+ * The places in an input of the results pi durable had ended itself as cut off, where the input holds
+ * work rebuilt elsewhere (the carry's, `cut` in its data): a rebuild marks them again (`CUT_RESULTS`),
+ * as it marks those it reads from their own entries.
+ */
+export function cutPlaces(work: readonly AgentMessage[]): number[] {
+  return work.flatMap((message, i) => (CUT_RESULTS.has(message) ? [i] : []));
+}
+
+/** An input's message at its place, marked as cut off where the input says so. */
+function inputMessage(entry: EntryRecord, i: number): Message | undefined {
+  const message = entry.model?.[i];
+  const data = entry.data;
+  const cut = typeof data === "object" && data !== null && !Array.isArray(data) && Array.isArray((data as { cut?: unknown }).cut) ? (data as { cut: unknown[] }).cut : [];
+  if (message !== undefined && cut.includes(i)) CUT_RESULTS.add(message);
+  return message;
+}
+
 /** An entry's message at its place, as RPH's agent reads it. */
 export function messageOf(entry: EntryRecord, i: number): Message | undefined {
-  return entry.kind === "pi.tool-result" && i === 0 ? resultOf(entry) : entry.model?.[i];
+  return entry.kind === "pi.tool-result" && i === 0 ? resultOf(entry) : entry.kind === INPUT ? inputMessage(entry, i) : entry.model?.[i];
 }
 
 /**
@@ -130,7 +148,10 @@ export function natural(entries: readonly EntryRecord[]): { message: Message; it
   for (const entry of entries) {
     const model = entry.model ?? [];
     if (entry.kind === INPUT) {
-      model.forEach((message, i) => out.push({ message, item: { e: entry.id, i } }));
+      model.forEach((_, i) => {
+        const message = inputMessage(entry, i);
+        if (message !== undefined) out.push({ message, item: { e: entry.id, i } });
+      });
     } else if (entry.kind === "pi.assistant") {
       const message = model[0];
       if (message?.role !== "assistant" || message.stopReason === "error" || message.stopReason === "aborted" || wroteNothing(message)) continue;

@@ -54,7 +54,7 @@ import { KEYS, Seat } from "./seat";
 import { copyEarlier, BunSqliteDatabase } from "./sqlite";
 import { INDEX, ITEM, STRETCH, TEXT, WINDOW } from "./standing";
 import { PICTURES, TURNS, turnKey } from "./turns";
-import { entriesOf, INPUT, QUEUED, rebuilt, unplaced, VIEW, type Item } from "./view";
+import { cutPlaces, entriesOf, INPUT, QUEUED, rebuilt, unplaced, VIEW, type Item } from "./view";
 
 /** What the chat's database keeps of each earlier root, by the root: carried, or why not yet. */
 export const CARRIED = defineDocFamily<JsonObject, null>({
@@ -341,12 +341,14 @@ async function copyEntries(tx: Tx, to: ConversationId, entries: readonly EntryRe
 
 /**
  * An agent's work as its conversation rebuilds it, written as one input of its messages, which both
- * its rebuild and pi durable's own context read as that work; then what was given to it that no
- * request carried.
+ * its rebuild and pi durable's own context read as that work, with the places of the results pi
+ * durable had ended as cut off (`cut`), so that its rebuild answers them in the runner's words as
+ * the earlier build would; then what was given to it that no request carried.
  */
 async function copyWork(tx: Tx, to: ConversationId, entries: readonly EntryRecord[]): Promise<void> {
   const work = rebuilt(entries);
-  if (work.length > 0) await tx.appendEntry(to, { kind: INPUT, model: work as EntryRecord["model"] & object });
+  const cut = cutPlaces(work);
+  if (work.length > 0) await tx.appendEntry(to, { kind: INPUT, model: work as EntryRecord["model"] & object, ...(cut.length > 0 ? { data: { cut } } : {}) });
   const waiting = new Set(unplaced(entries).map(({ id }) => id));
   for (const entry of entries) {
     const id = isObject(entry.data) ? entry.data["id"] : undefined;

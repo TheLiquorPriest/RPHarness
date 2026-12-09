@@ -259,7 +259,8 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
   registerLazyOAuthFlows();
 
   // Nothing reaches the host's telemetry but through the harness's own context (`telemetry-guard.ts`).
-  const telemetry = deps.telemetry !== undefined ? guardedLive(deps.telemetry, deps.warn) : undefined;
+  // The harness hands it a context already of its own (wrapped once); one given raw, as by a test of the layer alone, waits on its sink.
+  const telemetry = deps.telemetry !== undefined ? guardedLive(deps.telemetry, deps.warn, () => undefined) : undefined;
 
   /** Each user's desk, by the user, made the first time the layer acts for him. */
   const desks = new Map<string, Desk>();

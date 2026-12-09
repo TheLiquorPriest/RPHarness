@@ -148,8 +148,10 @@ export class Seats {
   /** Where what is at work or waits on each database is kept, for a read of what waits with the database closed; none: nowhere. */
   readonly records: RunRecords | undefined;
 
-  /** The harness is closing: a seat is closed at its last hold's release, never kept idle, and no seat is held for new work. */
+  /** The harness is closing: a seat is closed at its last hold's release, never kept idle. */
   #closing = false;
+  /** The harness's close has begun (`begin`): no seat is held for new work. */
+  #begun = false;
   /** The harness has closed: no database is opened again. */
   #ended = false;
   /** What a hold is refused with once the harness is closing (new work) or closed (anything): the harness's own error for it. */
@@ -319,7 +321,7 @@ export class Seats {
   async hold(owner: SeatOwner, settings: SeatSettings, holdFor: HoldFor = "step"): Promise<HeldSeat> {
     if (this.#port === undefined) return this.memory(owner, settings);
     // Once the harness is closing no seat is held for new work, and once it has closed no database is opened at all.
-    if (this.#ended || (this.#closing && holdFor === "work")) throw this.#refused !== undefined ? await this.#refused(owner) : new Error("The harness is closed.");
+    if (this.#ended || (this.#begun && holdFor === "work")) throw this.#refused !== undefined ? await this.#refused(owner) : new Error("The harness is closed.");
     try {
       return await this.#holding(this.#port, owner, settings, holdFor);
     } catch (error) {
@@ -623,6 +625,7 @@ export class Seats {
   /** The harness's close begins: from now a seat is closed at its last hold's release, a step's `letGo` answers once its database is closed, and no seat is held for new work. */
   begin(): void {
     this.#closing = true;
+    this.#begun = true;
   }
 
   /** Whether the harness has closed: nothing opens a database now. */

@@ -668,7 +668,7 @@ export class Book {
       if (place === null) delete places[id];
       else places[id] = place;
     }
-    // The secrets are written first and held with the connections, after both are written, with nothing awaited between: a call made while they are written finds the connections and their keys as they stood.
+    // The secrets are written first and held with the connections, after both are written, with nothing awaited between: a call made while they are written finds the connections and their keys as they stood. Where the connections could not be written, the book goes on holding the keys it had, as it holds the connections it had; the secrets written stay on the disk until the book next writes its own (a read again takes the connections, never the secrets).
     let held: (() => void) | undefined;
     if (secrets !== undefined) {
       const keys = change.keys ?? secrets.keys;

@@ -196,7 +196,7 @@ export async function openingOf(o: OpeningOf): Promise<OpeningBlock> {
   for (const tool of o.tools) {
     if (tool.from !== "rph") continue;
     const file = await guidance.tool(tool.name);
-    if (file !== undefined) fronted(filePart("description", `tools/${tool.name}`, file.source, toolTextOf(file)?.description ?? tool.description));
+    if (file !== undefined) fronted(filePart("description", `tools/${tool.name}`, file.source, toolTextOf(file, (await tool.fieldsFor?.(guidance)) ?? {})?.description ?? tool.description));
   }
   // What a holder of code mode's scripts can call: the declarations of the tools that give data, and a line for the rest.
   const scripted = o.tools.find((tool) => tool.name === CODEMODE && tool.from === "rph");

@@ -229,6 +229,10 @@ export interface LoopToolCtx extends ToolCtx {
   telemetry?: TelemetrySpan;
   /** A picture the tool drew spent `usage` (pi-ai's form), asked of `model` (`provider/modelId`): kept with the agent's conversation's spend under that model (`AgentLoop.spent`). */
   pictured?(usage: PiUsage, model: string): void;
+  /** A question the tool put to a classifier spent `usage`, asked of `model`: kept with the agent's conversation's spend under that model, as a rule's question is. */
+  classified?(usage: PiUsage, model: string): void;
+  /** Whether the agent holds a tool of `name` in its run: what a program it runs (a script) may call. */
+  holds?(name: string): boolean;
   record?(event: TraceEvent): void;
   model?: Model<Api>;
   /** Where the agent's model loads the tools `tool_search` finds: those it loaded, and its hand on them. Absent on any other model. */
@@ -334,6 +338,11 @@ export interface LoopTool {
    * takes one, so a script under a bound of one does not wait on itself.
    */
   takesNoPlace?: true;
+  /**
+   * Tools that come with it, a program's alone (`callers: ["tools"]`): code mode's model calls. Held wherever it
+   * is, each run as a call of the agent's own, never declared to its model.
+   */
+  alongside?: readonly LoopTool[];
   /** The schema of the data every answer of it not marked an error gives a program that calls it (`ToolResult.data`): Pi's `structuredOutputSchema`. */
   dataSchema?: JsonSchema;
   /**

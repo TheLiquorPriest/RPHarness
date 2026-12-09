@@ -321,7 +321,9 @@ export class DurableLoop implements AgentLoop {
     } else answer = await this.#calls.after(callId, tool, args, endingOf(result, code), signal);
     this.#scriptBegun.delete(callId);
     this.#emit({ type: "tool_execution_end", toolCallId: callId, toolName: tool, result: { content: [...answer.content], details: answer.details }, isError: answer.isError });
-    return { output: answer.content, isError: answer.isError, ...dataOf(result, answer.isError), ...(answer.details !== undefined ? { details: answer.details } : {}), ...(result.usage !== undefined ? { usage: result.usage } : {}) };
+    // A failure's words are what the script's call rejects with: Pi reads a tool that gives data by its diagnostics, never its text.
+    const said = answer.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
+    return { output: answer.content, isError: answer.isError, ...dataOf(result, answer.isError), ...(answer.details !== undefined ? { details: answer.details } : {}), ...(result.usage !== undefined ? { usage: result.usage } : {}), ...(answer.isError && said !== "" ? { diagnostics: [{ severity: "error" as const, code: SCRIPT_FAILED, message: said }] } : {}) };
   }
 
   /** The runner's words for the arguments a call sent that its tool was handed without (`left_out`); none says nothing. */
@@ -665,6 +667,8 @@ export const FOUND_READ = "rph.read";
 /** Whether a found tool's call failed as the steps after it answered it, kept beside its read: what its carrier gives the model. */
 export const FOUND_FAILED = "rph.failed";
 export const FOUND_DETAILS = "rph.details";
+/** The code of the diagnostic a script's call that failed carries its answer's words under, which the script's call rejects with (`afterScript`). */
+export const SCRIPT_FAILED = "rph.scriptFailed";
 
 /** The code of the diagnostic Pi's `fit-images` says a result's pictures were fitted with: its words are Pi's, and the runner says it in its own (`pictures_fitted`). */
 export const FITTED = "image";

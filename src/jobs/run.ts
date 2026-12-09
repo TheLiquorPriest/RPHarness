@@ -37,8 +37,8 @@ import { pullSizes } from "../harness/door";
 import { SEARCH_TOOLS, searchTools } from "../tools/search";
 import { WINDOW, windowTool } from "../tools/window";
 import { WINDOW_WRITE, windowWriteTool } from "../tools/window-write";
-import { type PictureMeans, pictureDraw, picturesNamed } from "../tools/picture";
-import { CODEMODE, codemodeAllowed, codemodeTool } from "../tools/codemode";
+import { type PictureMeans, pictureDraw, picturesNamed, type PictureToolDeps } from "../tools/picture";
+import { CODEMODE, codemodeAllowed, codemodeTool, scriptModels } from "../tools/codemode";
 import type { Scripts } from "../harness/scripts";
 import { DRAW_TOOL } from "../files/api";
 import { HeldPlace, PlaceLine } from "../loop/line";
@@ -654,6 +654,22 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   const sizes = (agent: AgentRef, tool: string): PullSizes => pullSizes(settings, tool, trace.ratioOf(agent.id) ?? settings.tokens.charsPerToken);
   // Code mode runs code: held only where the owner has switched it on for this user, as the run starts.
   const scripts = core.scripts !== undefined && (await codemodeAllowed(env.switches, scope.user)) ? core.scripts : undefined;
+  // What `picture_draw` and a script draw with, where a connection and a model are named for pictures.
+  const drawing: PictureToolDeps | undefined = picturesNamed(settings.model.pictures)
+    ? {
+        files: env.files,
+        guidance,
+        text: own.get(DRAW_TOOL),
+        notices: words,
+        pictures: settings.model.pictures,
+        means: core.pictures,
+        replyOpen: () => turn()?.reply.open?.(),
+        withReply: (path, agent) => turn()?.reply.picture?.(path, agent),
+        ...(env.events.picture !== undefined ? { kept: (at, picture) => env.events.picture?.(at, picture) ?? Promise.resolve() } : {}),
+        log: env.log,
+        now: () => env.clock.now(),
+      }
+    : undefined;
   const tools: OwnTool[] = [
     fileRead({ files: env.files, words, texts: own, most: settings.perCall, sizes, pictures: core.pictures.images }),
     fileFind({ files: env.files, words, texts: own, most: settings.perCall, sizes }),
@@ -715,24 +731,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     windowTool({ of: (agent) => windows.of(agent), words: async () => (await windows.words()).lines, text: own.get(WINDOW), weights: () => ({ cached: settings.cachedWeight, write: settings.cacheWriteWeight }), ...(shared !== undefined ? { shared } : {}), ...(standing !== undefined && chat !== undefined ? { member: (who: string) => standing.member({ ...scope, chat }, who) } : {}) }),
     windowWriteTool({ ...(shared !== undefined ? { shared } : {}), words: async () => (await windows.words()).lines, notices: words, text: own.get(WINDOW_WRITE) }),
     // Held only where a connection and a model are named for pictures. A picture goes with a reply only from a stretch's own run, while the turn it is tagged with is open.
-    ...(picturesNamed(settings.model.pictures)
-      ? [
-          pictureDraw({
-            files: env.files,
-            guidance,
-            text: own.get(DRAW_TOOL),
-            notices: words,
-            pictures: settings.model.pictures,
-            means: core.pictures,
-            replyOpen: () => turn()?.reply.open?.(),
-            withReply: (path, agent) => turn()?.reply.picture?.(path, agent),
-            ...(env.events.picture !== undefined ? { kept: (at, picture) => env.events.picture?.(at, picture) ?? Promise.resolve() } : {}),
-            log: env.log,
-            now: () => env.clock.now(),
-          }),
-        ]
-      : []),
-    ...(scripts !== undefined ? [codemodeTool({ scripts, guidance, text: own.get(CODEMODE), terms: settings.codemode, searchHits: settings.searchHits, ratioOf: (agent) => trace.ratioOf(agent.id) ?? settings.tokens.charsPerToken })] : []),
+    ...(drawing !== undefined ? [pictureDraw(drawing)] : []),
+    ...(scripts !== undefined ? [codemodeTool({ scripts, guidance, text: own.get(CODEMODE), terms: settings.codemode, searchHits: settings.searchHits, ratioOf: (agent) => trace.ratioOf(agent.id) ?? settings.tokens.charsPerToken, models: scriptModels(settings, drawing, core.models.classifyWhole) })] : []),
   ];
   // His own tools from the manifests are the registry's third source, after RPH's own and the host's. A run with no shared windows (a job of no chat) offers its reading tools no `into`.
   // His servers' tools are named clear of the names RPH's own and the host's hold; a name one of his tools bore before that no tool bears now finds that tool.

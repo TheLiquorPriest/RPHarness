@@ -566,10 +566,17 @@ export class AgentRunner {
     this.#line = atOnce !== undefined ? new PlaceLine(atOnce) : undefined;
     this.#changes = toolChangesOf(options.model);
     this.#loads = this.#changes !== "none";
+    // The tools that come with one it holds (code mode's model calls) are its own to run and its loop's to hold, never declared to its model.
+    const alongside: LoopHeldTool[] = [];
     for (const tool of options.tools ?? []) {
       this.#own.set(tool.name, tool);
       this.#tools.set(tool.name, heldOf(tool, this.#loads));
       if (tool.carrier === true) this.#carriers.add(tool.name);
+      for (const more of tool.alongside ?? []) {
+        if (this.#own.has(more.name)) continue;
+        this.#own.set(more.name, more);
+        alongside.push(heldOf(more));
+      }
     }
     this.#opening = openingBlock(options.instructions, options.tools ?? []);
     this.#context = [...(options.context ?? [])];
@@ -600,7 +607,7 @@ export class AgentRunner {
       unfinished: (tool) => options.texts.unfinished?.({ tool }),
       leftOut: (tool, names) => options.texts.leftOut?.({ tool, arguments: names.join(", ") }),
     };
-    this.#pi = options.loop(made, [...this.#tools.values()], calls, (telemetry, conversation, work) => options.trace.agentSpan(telemetry, this.agent, options.operation, conversation, work));
+    this.#pi = options.loop(made, [...this.#tools.values(), ...alongside], calls, (telemetry, conversation, work) => options.trace.agentSpan(telemetry, this.agent, options.operation, conversation, work));
     this.#pi.subscribe((event) => this.#onEvent(event));
     // Its loop's conversation is configured to its model at the level its calls are sent at; its runs wait on it (a seat's).
     // A configuration that failed fails the run that waits on it, with its cause.
@@ -2490,6 +2497,8 @@ export class AgentRunner {
       ...(telemetry !== undefined ? { telemetry } : {}),
       ...(pi !== undefined ? { pi } : {}),
       pictured: (usage, model) => this.#pi.spent?.(usage, { of: "picture", model }),
+      classified: (usage, model) => this.#pi.spent?.(usage, { of: "classify", model }),
+      holds: (held) => this.#own.has(held),
       scope: this.#o.trace.scope,
       agent: this.agent,
       run: this.#o.trace.run,

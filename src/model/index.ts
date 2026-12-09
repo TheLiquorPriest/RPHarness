@@ -47,7 +47,7 @@ import { type ConnectionProvider, type Listed, NOWHERE, connectionProvider } fro
 import { unmadeIn } from "./unmade";
 import { embed } from "./embed";
 import { type DrawCall, draw, kindDraws } from "./draw";
-import { classifierCannot, classify, kindClassifies } from "./classify";
+import { classifierCannot, classify, classifyWhole, kindClassifies } from "./classify";
 import { isRecord } from "../contract/json";
 import { builtInProviders, kindOf, kinds, offerOf } from "./kinds";
 import { reportedOf } from "./limits";
@@ -550,6 +550,7 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
     models: (user) => deskOf(user).calls.pi,
     draw: (ask, call, signal) => draw(deskOf(call.scope.user).calls, ask, call, signal),
     classify: (ask, call, signal) => classify(deskOf(call.scope.user).calls, ask, call, signal),
+    classifyWhole: (ask, call, signal) => classifyWhole(deskOf(call.scope.user).calls, ask, call, signal),
     classifierCannot: (user, ask) => classifierCannot(deskOf(user).calls, ask),
     async close() {
       for (const desk of desks.values()) {

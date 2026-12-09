@@ -32,6 +32,8 @@ export interface HeldTool extends LoopTool {
   lanes?: HostTool["lanes"];
   /** Code mode's (`OwnTool.listing`): how much of the declarations scripts can call its holder's opening lists. */
   listing?: OwnTool["listing"];
+  /** One of RPH's own whose text is rendered with fields for the agent that reads it (`OwnTool.fieldsFor`). */
+  fieldsFor?: OwnTool["fieldsFor"];
 }
 
 /**
@@ -188,7 +190,7 @@ export async function worded(tools: readonly HeldTool[], guidance: Guidance): Pr
     tools.map(async (tool) => {
       const file = await toolFile(tool, guidance);
       const leaves = file?.format === "template" ? file.leavesOut?.names : undefined;
-      const text = file?.of === undefined ? undefined : toolTextOf(file);
+      const text = file?.of === undefined ? undefined : toolTextOf(file, (await tool.fieldsFor?.(guidance)) ?? {});
       const added = tool.added ?? [];
       if (text === undefined && added.length === 0) return withoutLeftOut(tool, leaves);
       const properties = tool.parameters["properties"];

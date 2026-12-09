@@ -6,7 +6,7 @@
 import type { StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, Message, Model, Models, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { CacheLifetime, CacheMark, ClassifyFailure, ModelLimits, RunScope, ToolsAs, TraceEvent, UsageCost } from "../contract";
-import type { Classified, ClassifyAsk, ClassifyCall } from "./classify";
+import type { Classified, ClassifiedWhole, ClassifyAsk, ClassifyCall, ClassifyWholeAsk } from "./classify";
 import type { FailureFacts } from "./failure";
 
 /**
@@ -136,6 +136,8 @@ export interface ModelSource {
   models?(user: string): Models;
   /** A rule's question classified on the connection and model the ask names, under the scope its call names (classify.ts): how likely yes is, or why not. Absent: nothing classifies, and every question goes to the judging model. */
   classify?(ask: ClassifyAsk, call: ClassifyCall, signal?: AbortSignal): Promise<Classified>;
+  /** Questions put whole to the classifier the ask names (a script's in code mode), as `classify` puts one: pi-ai's result, or why not. Absent: nothing classifies a script's questions. */
+  classifyWhole?(ask: ClassifyWholeAsk, call: ClassifyCall, signal?: AbortSignal): Promise<ClassifiedWhole>;
   /** Why a question cannot be put to the classifier the ask names, its connection and its model looked up as `classify` does, before any call; none where it can. */
   classifierCannot?(user: string, ask: Pick<ClassifyAsk, "connection" | "model" | "api">): Promise<ClassifyFailure | undefined>;
 }

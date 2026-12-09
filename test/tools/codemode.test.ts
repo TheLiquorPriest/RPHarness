@@ -6,6 +6,7 @@
 import { afterEach, expect, test } from "bun:test";
 import type { Message } from "@earendil-works/pi-ai";
 import type { SwitchesPort } from "../../src/contract";
+import { scriptedClassifier } from "../../src/testing/rig/classifier";
 import { CODEMODE_SWITCH } from "../../src/tools/codemode";
 import { CHARACTER, CHAT, request, said, type Stage, stage } from "../harness/support";
 
@@ -158,4 +159,48 @@ test("under one tool call at once a script's calls each take the place and its c
   expect(output).not.toContain('"name":"tool_search"');
   expect(output).not.toContain('"name":"window"');
   expect(output).not.toContain('"name":"codemode"');
+}, 30_000);
+
+const CLASSIFIED = "rules:\n  classifier:\n    connection: fixture-classifier\n    model: scripted-classifier\n";
+
+test("a script asks the classifier the user named for rules' questions through the model layer, lists no other model, and draws nothing where its agent may not", async () => {
+  const classifier = scriptedClassifier([{ probability: 0.75, input: 30 }]);
+  const s = (open = await stage({
+    config: CLASSIFIED,
+    classifier,
+    files: { ".agents/lead.md": LEAD },
+    switches: switches("on"),
+    answers: [
+      {
+        pieces: [
+          {
+            call: "codemode",
+            args: {
+              code: [
+                'const [classifier] = await models.getAvailableOfType("classifier");',
+                'const images = await models.getAvailableOfType("image");',
+                'const asked = await models.classify(classifier, { state: { line: "The boat came in." }, questions: { arrived: { type: "bool", instructions: "Did the boat arrive?", criteria: { true: "it did", false: "it did not" } } } });',
+                "let drew;",
+                'try { await models.generateImages({ provider: "nobody", id: "none" }, { input: [{ type: "text", text: "a boat" }] }); drew = "drew"; } catch (error) { drew = error.message; }',
+                'text(`${classifier.provider}/${classifier.id} ${images.length} ${asked.stopReason} ${asked.answers.arrived.probability} | ${drew}`);',
+              ].join("\n"),
+            },
+            id: "cm-1",
+          },
+        ],
+      },
+      { pieces: [{ text: "<reply>Fixture.</reply>" }] },
+    ],
+  }));
+  expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
+  const output = lastResult(s.model.requests[1]?.messages ?? []);
+  expect(output).toMatch(/Output:\nfixture-classifier\/scripted-classifier 0 stop 0.75 \| /);
+  // The tools behind a script's model calls are never declared to the model.
+  expect(s.model.requests[0]?.tools.map((tool) => tool.name).filter((name) => name.startsWith("pi.codemode."))).toEqual([]);
+  expect(classifier.requests).toHaveLength(1);
+  expect(classifier.requests[0]?.context.state).toEqual({ line: "The boat came in." });
+  // The classifier's call is the agent's: counted in its usage.
+  const ended = s.trace.of("tool_ended").find((record) => record.event.tool === "pi.codemode.models.classify");
+  expect(ended?.event.callId).toMatch(/^cm-1\/c\d+$/);
+  expect(ended?.event.result.error).not.toBe(true);
 }, 30_000);

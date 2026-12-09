@@ -12,7 +12,7 @@ import type { ClassifierApi, ClassifierContext, ClassifierModel, ClassifierResul
 import { calculateCost, createModels, createProvider } from "@earendil-works/pi-ai/models";
 import type { ClassifyFailure } from "../../contract";
 import { usageOf } from "../../loop/budget";
-import type { Classified, ClassifyAsk, ClassifyCall } from "../../model/classify";
+import type { Classified, ClassifiedWhole, ClassifyAsk, ClassifyCall, ClassifyWholeAsk } from "../../model/classify";
 import type { ModelSource } from "../../model/source";
 
 /** One scripted answer: how likely yes is, with the tokens it read; or a failure, by its code (the question then goes to the judging model), with what it spent where it spent anything. */
@@ -41,8 +41,8 @@ export interface ScriptedClassifier {
   /** How many of the script's answers are still to be given. */
   readonly left: number;
   add(...answers: ClassifierAnswer[]): void;
-  /** `ModelSource.classify` and `classifierCannot`, as the model layer gives them: each question made through a pi-ai `Models` holding the classifier's provider. */
-  readonly source: Required<Pick<ModelSource, "classify" | "classifierCannot">>;
+  /** `ModelSource.classify`, `classifyWhole` and `classifierCannot`, as the model layer gives them: each question made through a pi-ai `Models` holding the classifier's provider. */
+  readonly source: Required<Pick<ModelSource, "classify" | "classifyWhole" | "classifierCannot">>;
 }
 
 const NO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
@@ -74,6 +74,17 @@ export function scriptedClassifier(answers: readonly ClassifierAnswer[], options
   const provider: Provider = createProvider({ id: model.provider, name: "Rig classifier", auth: { apiKey: { name: "Rig", resolve: async () => ({ auth: {} }) } }, models: [model], classifiers: { "scripted-classifier": { classify } } });
   const listed = createModels();
   listed.setProvider(provider);
+  const classifyWhole = async (ask: ClassifyWholeAsk, call: ClassifyCall, signal?: AbortSignal): Promise<ClassifiedWhole> => {
+    if (options.cannot !== undefined) return { status: "failed", failure: options.cannot, tries: 0 };
+    const result = await listed.classify(model, ask.context, { ...(signal !== undefined ? { signal } : {}), ...(call.sessionId !== undefined ? { sessionId: call.sessionId } : {}) });
+    if (result.usage !== undefined) call.spent?.(result.usage, `${model.provider}/${model.id}`);
+    const usage = { ...usageOf(result.usage ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, price !== undefined), calls: 1 };
+    // A failure the script did not give is a failed call, as a provider's is, but where the run's signal stopped it.
+    const unscripted = (): ClassifyFailure => (result.stopReason === "aborted" || signal?.aborted === true ? { code: "stopped" } : { code: "failed", connection: ask.connection, model: model.id, kind: "other", ...(result.errorMessage !== undefined ? { said: result.errorMessage } : {}), tries: 1 });
+    const failure = failures.get(result) ?? (result.stopReason !== "stop" ? unscripted() : undefined);
+    if (failure !== undefined) return { status: "failed", failure, usage, tries: 1 };
+    return { status: "answered", connection: ask.connection, model: model.id, result, usage, tries: 1 };
+  };
   return {
     model,
     requests,
@@ -83,20 +94,16 @@ export function scriptedClassifier(answers: readonly ClassifierAnswer[], options
     add: (...more) => void script.push(...more),
     source: {
       async classify(ask: ClassifyAsk, call: ClassifyCall, signal?: AbortSignal): Promise<Classified> {
-        if (options.cannot !== undefined) return { status: "failed", failure: options.cannot, tries: 0 };
         const context: ClassifierContext = { state: ask.state, questions: { [ask.name]: { type: "bool", instructions: ask.instructions, criteria: { true: ask.meansYes, false: ask.meansNo } } } };
-        const result = await listed.classify(model, context, { ...(signal !== undefined ? { signal } : {}), ...(call.sessionId !== undefined ? { sessionId: call.sessionId } : {}) });
-        if (result.usage !== undefined) call.spent?.(result.usage, `${model.provider}/${model.id}`);
-        const usage = { ...usageOf(result.usage ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, price !== undefined), calls: 1 };
-        // A failure the script did not give is a failed call, as a provider's is, but where the run's signal stopped it.
-        const unscripted = (): ClassifyFailure => (result.stopReason === "aborted" || signal?.aborted === true ? { code: "stopped" } : { code: "failed", connection: ask.connection, model: model.id, kind: "other", ...(result.errorMessage !== undefined ? { said: result.errorMessage } : {}), tries: 1 });
-        const failure = failures.get(result) ?? (result.stopReason !== "stop" ? unscripted() : undefined);
-        if (failure !== undefined) return { status: "failed", failure, usage, tries: 1 };
-        const answer = result.answers[ask.name];
+        const whole = await classifyWhole({ connection: ask.connection, model: ask.model, context }, call, signal);
+        if (whole.status === "failed") return whole;
+        const { usage } = whole;
+        const answer = whole.result.answers[ask.name];
         if (answer?.type !== "bool") return { status: "failed", failure: { code: "no_answer", connection: ask.connection, model: model.id, tries: 1 }, usage, tries: 1 };
         if (!(answer.probability >= 0 && answer.probability <= 1)) return { status: "failed", failure: { code: "no_answer", connection: ask.connection, model: model.id, tries: 1, probability: answer.probability }, usage, tries: 1 };
         return { status: "answered", connection: ask.connection, model: model.id, probability: answer.probability, usage, tries: 1 };
       },
+      classifyWhole,
       classifierCannot: async () => options.cannot,
     },
   };

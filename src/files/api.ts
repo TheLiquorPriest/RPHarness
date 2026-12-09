@@ -819,6 +819,8 @@ export interface Guidance {
    * run's rules give each definition its own (`stack`, `ruleRun`). It reads the same files once.
    */
   as(definition: string): Guidance;
+  /** The definition this read is as (`as`); none for the general read. */
+  readonly asDefinition?: string;
   /** The owner's own tools' manifests in force (`<tools>/<name>.json`, the nearest of each name, those `stack.off` names left out), by name. */
   manifests(): Promise<ToolManifest[]>;
   /** Each manifest file in force, broken ones too: what the list of what runs a command or calls out shows (C3). */

@@ -151,6 +151,10 @@ class TreeGuidance implements Guidance {
     return new TreeGuidance(this.#files, this.scope, this.#options, { tree: this.#tree, problems: this.#problems, memo: this.#memo }, definition);
   }
 
+  get asDefinition(): string | undefined {
+    return this.#as;
+  }
+
   /**
    * A prompt part or a tool's text as this read's definition has it, by the one rule (`worded.ts`):
    * its own file of the name where one is in force at any level (the nearest of its own), else the

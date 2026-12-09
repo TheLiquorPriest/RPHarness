@@ -1757,6 +1757,7 @@ export class Turn {
       settings: this.#settings,
       pictures: this.#c.pictures,
       ...(scripts !== undefined ? { scripts } : {}),
+      ...(this.#c.models.classifyWhole !== undefined ? { classifyWhole: this.#c.models.classifyWhole } : {}),
       // What a tool tells an agent of the turn is counted at that agent's own ratio.
       ratioOf: (agent) => this.#trace.ratioOf(agent.id),
       keptSessions: (scope) => this.#c.book.seatedSessions(scope),

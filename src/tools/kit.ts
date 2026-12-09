@@ -3,7 +3,7 @@
 // only what the tool does and what it takes), and its answers, each a line of a file. A tool never
 // says anything in words of its own: an answer whose line the file does not have is given empty.
 import type { JsonObject, JsonSchema, JsonValue, Switchable, ToolTier } from "../contract";
-import type { Fields, PromptPart } from "../files/api";
+import type { Fields, Guidance, PromptPart } from "../files/api";
 import type { Misfit } from "../loop/check";
 import type { LoopTool, LoopToolResult } from "../loop/types";
 
@@ -16,6 +16,8 @@ export interface OwnTool extends LoopTool {
   switchable?: Switchable;
   /** Code mode's: the most tokens of the declarations of its holder's tools that give data its opening lists (none: all of them), counted at the holder's own ratio. */
   listing?: { readonly tokens?: number };
+  /** The fields its file's text is rendered with for the agent that reads it (`guidance`, as that agent reads it): code mode's `draws` and `classifies`. */
+  fieldsFor?(guidance: Guidance): Promise<Fields>;
 }
 
 /**
@@ -37,8 +39,8 @@ export interface ToolFields {
   loads: boolean;
 }
 
-/** A tool's file as the tool takes it: its body for the model, its header's `arguments`, and its header's `doing` for a person. None for a part of lines. */
-export function toolTextOf(part: PromptPart | undefined): ToolText | undefined {
+/** A tool's file as the tool takes it: its body for the model, rendered with `fields` (those of the agent that reads it, `OwnTool.fieldsFor`), its header's `arguments`, and its header's `doing` for a person. None for a part of lines. */
+export function toolTextOf(part: PromptPart | undefined, fields: Fields = {}): ToolText | undefined {
   if (part?.format !== "template") return undefined;
   const given = part.header["arguments"];
   const args: Record<string, string> = {};
@@ -46,9 +48,9 @@ export function toolTextOf(part: PromptPart | undefined): ToolText | undefined {
     for (const [name, text] of Object.entries(given)) if (typeof text === "string") args[name] = text;
   }
   const doing = part.header["doing"];
-  const body = part.render().text;
+  const body = part.render(fields).text;
   const said = (text: string): string => (text.trim() === "" ? "" : text.trimEnd());
-  return { description: said(body), describedWith: (fields) => said(part.render({ ...fields }).text), arguments: args, ...(typeof doing === "string" && doing.trim() !== "" ? { doing: doing.trim() } : {}), ...(part.leavesOut !== undefined ? { leavesOut: part.leavesOut.names } : {}) };
+  return { description: said(body), describedWith: (more) => said(part.render({ ...fields, ...more }).text), arguments: args, ...(typeof doing === "string" && doing.trim() !== "" ? { doing: doing.trim() } : {}), ...(part.leavesOut !== undefined ? { leavesOut: part.leavesOut.names } : {}) };
 }
 
 /** Of the arguments a tool's file leaves out (`leaves_out`), those it can: each an argument the tool's schema has and does not require. */

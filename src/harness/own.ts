@@ -15,8 +15,9 @@ import { pullSizes } from "./door";
 import type { GuidesGiven } from "../tools/search/tools";
 import { WINDOW, windowTool, type WindowToolDeps } from "../tools/window";
 import { WINDOW_WRITE, windowWriteTool } from "../tools/window-write";
-import { type PictureMeans, pictureDraw, picturesNamed } from "../tools/picture";
-import { CODEMODE, codemodeTool } from "../tools/codemode";
+import { type PictureMeans, pictureDraw, picturesNamed, type PictureToolDeps } from "../tools/picture";
+import { CODEMODE, codemodeTool, scriptModels } from "../tools/codemode";
+import type { ModelSource } from "../model/source";
 import type { Scripts } from "./scripts";
 import type { SharedWindows } from "../windows/api";
 import { Images } from "./images";
@@ -64,6 +65,8 @@ export interface OwnToolsDeps {
   pictures: PictureMeans;
   /** The harness's sandbox for scripts, given where the owner has switched code mode on for the user: then `codemode` is held by whoever lists it. */
   scripts?: Scripts;
+  /** The classifier named for rules' questions, by the model layer (`ModelSource.classifyWhole`), which a script's questions are put to; none: a script has none to ask. */
+  classifyWhole?: ModelSource["classifyWhole"];
   texts: ReadonlyMap<string, ToolText>;
   settings: Settings;
   /** The characters to a token an agent of the run is counted at (`RunTrace.ratioOf`), which the reading tools tell it sizes at; none, or a handle it does not count: `tokens.charsPerToken`, as a page lists them. */
@@ -109,6 +112,22 @@ export function ownTools(d: OwnToolsDeps): OwnTool[] {
   const { env, guidance, texts, settings } = d;
   // How much a part of a text holds, and the ratio the reading tools tell a size at: the calling agent's own.
   const sizes = (agent: AgentRef, tool: string): PullSizes => pullSizes(settings, tool, d.ratioOf?.(agent) ?? settings.tokens.charsPerToken);
+  // What `picture_draw` and a script draw with, where a connection and a model are named for pictures.
+  const drawing: PictureToolDeps | undefined = picturesNamed(settings.model.pictures)
+    ? {
+        files: env.files,
+        guidance,
+        text: texts.get(DRAW_TOOL),
+        notices: d.words,
+        pictures: settings.model.pictures,
+        means: d.pictures,
+        replyOpen: () => d.reply.open?.(),
+        withReply: (path, agent) => d.reply.picture?.(path, agent),
+        ...(env.events.picture !== undefined ? { kept: (scope, picture) => env.events.picture?.(scope, picture) ?? Promise.resolve() } : {}),
+        log: env.log,
+        now: () => env.clock.now(),
+      }
+    : undefined;
   // How the prompt tools read a name: the lore as the lead keeps it, each size at the reader's ratio.
   const reading = { sizes, ...(d.loreKept !== undefined ? { kept: d.loreKept } : {}) };
   const fileDeps: FileToolsDeps = { files: env.files, words: d.words, texts, most: settings.perCall, sizes, written: d.written, pictures: d.pictures.images };
@@ -153,25 +172,9 @@ export function ownTools(d: OwnToolsDeps): OwnTool[] {
     }),
     windowWriteTool({ ...(d.shared !== undefined ? { shared: d.shared } : {}), words: async () => (d.windows === undefined ? () => undefined : (await d.windows.words()).lines), notices: d.words, text: texts.get(WINDOW_WRITE) }),
     // The one tool held only where a setting is set: no connection and model named for pictures, and no run holds it.
-    ...(picturesNamed(settings.model.pictures)
-      ? [
-          pictureDraw({
-            files: env.files,
-            guidance,
-            text: texts.get(DRAW_TOOL),
-            notices: d.words,
-            pictures: settings.model.pictures,
-            means: d.pictures,
-            replyOpen: () => d.reply.open?.(),
-            withReply: (path, agent) => d.reply.picture?.(path, agent),
-            ...(env.events.picture !== undefined ? { kept: (scope, picture) => env.events.picture?.(scope, picture) ?? Promise.resolve() } : {}),
-            log: env.log,
-            now: () => env.clock.now(),
-          }),
-        ]
-      : []),
+    ...(drawing !== undefined ? [pictureDraw(drawing)] : []),
     // Held only where the owner has switched code mode on: it runs code.
-    ...(d.scripts !== undefined ? [codemodeTool({ scripts: d.scripts, guidance, text: texts.get(CODEMODE), terms: settings.codemode, searchHits: settings.searchHits, ratioOf: (agent) => d.ratioOf?.(agent) ?? settings.tokens.charsPerToken })] : []),
+    ...(d.scripts !== undefined ? [codemodeTool({ scripts: d.scripts, guidance, text: texts.get(CODEMODE), terms: settings.codemode, searchHits: settings.searchHits, ratioOf: (agent) => d.ratioOf?.(agent) ?? settings.tokens.charsPerToken, models: scriptModels(settings, drawing, d.classifyWhole) })] : []),
   ];
 }
 

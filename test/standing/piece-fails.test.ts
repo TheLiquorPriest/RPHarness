@@ -78,6 +78,7 @@ for (const wait of [true, false]) {
     const broken = { on: false };
     const asked: RecordedRequest[] = [];
     const s = await stage({
+      durable: true,
       files: { ".agents/chief.md": chief("say"), ".agents/keeper.md": KEEPER },
       around: brokenTools(broken),
       answers: by(
@@ -123,6 +124,7 @@ for (const wait of [true, false]) {
 test("a piece woken by a say that did not wait fails before its input is laid where its agent cannot be made: woken once more, it fails so again, and its words wait in its inbox", async () => {
   const failing = { on: false };
   const s = await stage({
+    durable: true,
     files: { ".agents/chief.md": chief("say"), ".agents/keeper.md": KEEPER },
     // The lead's model is found; the keeper's is not, each time its piece asks for it.
     modelAsked: () => {
@@ -153,6 +155,7 @@ const FAILED = "@keeper ended its stretch of work without an answer: its work fa
 test("the lead whose say waited on a piece whose run could not be made is told the line for a piece whose work failed, word for word, and nothing of its cause, which the piece's record keeps", async () => {
   const broken = { on: false };
   const s = await stage({
+    durable: true,
     files: { ".agents/chief.md": chief("say"), ".agents/keeper.md": KEEPER },
     around: brokenTools(broken),
     answers: by({
@@ -178,6 +181,7 @@ test("the lead whose say waited on a piece whose run could not be made is told t
 test("the lead whose say waited on a piece whose agent could not be made is told the line for a piece whose work failed, word for word; the refusal is the piece's record's cause and its run's", async () => {
   const failing = { on: false };
   const s = await stage({
+    durable: true,
     files: { ".agents/chief.md": chief("say"), ".agents/keeper.md": KEEPER },
     // The lead's model is found; the keeper's is not, each time its piece asks for it.
     modelAsked: () => {

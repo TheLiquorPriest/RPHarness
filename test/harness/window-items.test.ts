@@ -20,7 +20,7 @@ const LEAD = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntool
 
 /** A stage whose chief says each turn's words to the warden and waits, the warden working as `warden` scripts it. */
 async function wardenStage(warden: string, files: Record<string, string>, answers: Parameters<typeof stage>[0]["answers"], ratios?: Ratios) {
-  const s = (open = await stage({ files: { ".agents/chief.md": LEAD, ".agents/warden.md": warden, ...files }, answers, ...(ratios !== undefined ? { ratios } : {}) }));
+  const s = (open = await stage({ durable: true, files: { ".agents/chief.md": LEAD, ".agents/warden.md": warden, ...files }, answers, ...(ratios !== undefined ? { ratios } : {}) }));
   const play = async (turn: string, parent: string | null) => {
     const req = request(turn, { lead: "chief", ...(parent !== null ? { parent } : {}) });
     await s.host.givePrompt(req.scope, { messages: req.prompt }, parent);
@@ -224,6 +224,7 @@ test("a rule given once per session is given to each character's standing sessio
   const CHARACTER = "---\nname: character\ndescription: Fixture character.\nmodel: default\nstanding: true\ntools: []\n---\nFixture character: you are {{plays}}.\n";
   const people: Record<string, { id: string; name: string }> = { "Mara Venn": { id: "kc-1", name: "Mara Venn" }, "Tomas Reed": { id: "kc-2", name: "Tomas Reed" } };
   const s = (open = await stage({
+    durable: true,
     files: { ".agents/chief.md": CHIEF, ".agents/character.md": CHARACTER, ".rules/style.md": STYLE },
     names: { agent: () => ({}), played: async (_scope, plays) => Object.values(people).find((one) => one.name === plays || one.id === plays) },
     answers: [
@@ -318,6 +319,7 @@ test("an item given at hand is sized by its line in a stretch's start record and
   const CHIEF = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [say, delegate]\n---\nFixture chief: you run the turn.\n";
   const CLERK = `---\nname: clerk\ndescription: Fixture clerk.\nmodel: default\ntools: [window]\ngiven: ["${ARCHIVE}"]\n---\nFixture clerk: keep the books.\n`;
   const s = (open = await stage({
+    durable: true,
     files: { ".agents/chief.md": CHIEF, ".agents/warden.md": WARDEN, ".agents/clerk.md": CLERK, [`${PLACE}archive.md`]: BIG },
     answers: [
       { pieces: [{ call: "delegate", args: { agent: "clerk", brief: "Fixture brief: count the tides.", preview: true }, id: "p-1" }] },

@@ -22,6 +22,7 @@ async function played(helper: "delegate" | "task", waits: boolean) {
   const gm: RecordedRequest[] = [];
   let chief = 0;
   const s = await stage({
+    durable: true,
     files: { ".agents/chief.md": CHIEF, ".agents/gm.md": GM, ".agents/scribe.md": SCRIBE },
     answers: Array(16).fill((r: RecordedRequest) => {
       const system = whose(r);
@@ -83,6 +84,7 @@ test("a standing session's piece that asks for a fork by task gets a fork that m
   const fork: RecordedRequest[] = [];
   let chief = 0;
   const s = await stage({
+    durable: true,
     files: { ".agents/chief.md": CHIEF, ".agents/gm.md": GM },
     answers: Array(8).fill((r: RecordedRequest) => {
       if (whose(r).includes("Fixture GM")) {

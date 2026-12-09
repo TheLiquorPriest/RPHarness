@@ -674,7 +674,7 @@ async function carryRoot(seat: Seat, options: CarryOptions, root: string, path: 
     } finally {
       db.close();
     }
-    const earlier = await Seat.open({ file: copy, ownCopy: true, restartLimit: Number.POSITIVE_INFINITY, progressMs: options.progressMs, persistWithinMs: options.persistWithinMs, takenUp: () => true, report: () => undefined });
+    const earlier = await Seat.open({ file: copy, ownCopy: true, restartLimit: Number.POSITIVE_INFINITY, progressMs: options.progressMs, persistWithinMs: options.persistWithinMs, report: () => undefined });
     try {
       return await carryFrom(seat, earlier, options, root, keys, { path, ...mark, hash, ...(version !== undefined ? { version } : {}), ...(namedChat !== undefined ? { namedChat } : {}) }, before, appended);
     } finally {

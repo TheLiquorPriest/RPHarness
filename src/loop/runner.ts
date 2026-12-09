@@ -48,7 +48,7 @@ import { check, handedOnly, type Misfit } from "./check";
 import type { ChannelMarks, TextChannel } from "./channel";
 import type { Fired, Judged, Judgment, QuestionRules, RunEndRules, StreamFired, StreamRules } from "./rules";
 import type { Counting, ParentCall, RunTrace } from "./trace";
-import type { AgentLimits, AgentLoop, AgentOutcome, Bounded, CallAnswer, CallBefore, CallCounts, CallEnding, CallPass, LoopCalls, LoopHeldTool, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, Joins, KeepRequest, LoopClock, LoopMaker, LoadedTools, LoopOptions, LoopTool, LoopToolCtx, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, SpentAside, ToolGate } from "./types";
+import type { AgentLimits, AgentLoop, AgentOutcome, Bounded, CallAnswer, CallBefore, CallCounts, CallEnding, CallPass, LoopCalls, LoopHeldTool, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, GateHold, Joins, KeepRequest, LoopClock, LoopMaker, LoadedTools, LoopOptions, LoopTool, LoopToolCtx, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, SpentAside, ToolGate } from "./types";
 import { isCutOff, isEmptyAnswer } from "./types";
 
 /** The opening block a runner lays first in every request: its instructions and the tools it declares, as pi-ai lays them. Undefined where it has neither. */
@@ -620,9 +620,30 @@ export class AgentRunner {
     };
     this.#pi = options.loop(made, [...this.#tools.values(), ...alongside], calls, (telemetry, conversation, work) => options.trace.agentSpan(telemetry, this.agent, options.operation, conversation, work));
     this.#pi.subscribe((event) => this.#onEvent(event));
+    this.#pi.heldAt = () => this.#heldAt();
     // Its loop's conversation is configured to its model at the level its calls are sent at; its runs wait on it (a seat's).
     // A configuration that failed fails the run that waits on it, with its cause.
     this.#configure(options.model, levelOf(this.#on.thinkingLevel, this.#on.effortSet)).catch(() => undefined);
+  }
+
+  /**
+   * The owner's hand on the run at its gate (a seat's, before each request): where the run, or this
+   * agent apart, is held, `paused` is told and its hold given to wait out, `resumed` told once it is
+   * let go; none where nothing holds it, or it is stopped. What he said to it is taken at the request.
+   */
+  #heldAt(): GateHold | undefined {
+    const stint = this.#stint;
+    const run = this.#o.trace.hold;
+    if (stint === undefined || run === undefined || stint.halt !== undefined) return undefined;
+    const hold = run.held ? run : run.agent?.(this.agent, this.#o.trace.scope);
+    if (hold === undefined || !hold.held) return undefined;
+    const call = this.#calls + 1;
+    const since = this.#clock.now();
+    this.#emit(stint, { kind: "paused", call });
+    const until = hold.until(stint.stopped.signal).then(() => {
+      if (stint.halt === undefined) this.#emit(stint, { kind: "resumed", call, ms: this.#clock.now() - since });
+    });
+    return { reason: hold.reason ?? "paused", until };
   }
 
   /** What is left under its own limits on calls, tool rounds and tokens (the fact `limits.left`): none where it has none. */

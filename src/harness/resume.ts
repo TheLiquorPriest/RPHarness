@@ -56,8 +56,8 @@ export function tooOld(at: number, keepHours: number | undefined, now: number): 
   return keepHours !== undefined && now - at > keepHours * HOUR_MS;
 }
 
-/** What a host is shown of a run that can be gone on with. */
-export function resumableOf(log: SessionLog, scope: Scope, run: HaltedRun, lead: ResumableTurn["lead"], whole: boolean): ResumableTurn {
+/** What a host is shown of a run that can be gone on with; `parked`: a restart left its run parked as it stood, which going on takes up. */
+export function resumableOf(log: SessionLog, scope: Scope, run: HaltedRun, lead: ResumableTurn["lead"], whole: boolean, parked: boolean): ResumableTurn {
   const { points, calls } = workPoints(log, run.turn, run.from);
   const spent = log.spent(run.turn);
   const { halted } = run;
@@ -74,6 +74,7 @@ export function resumableOf(log: SessionLog, scope: Scope, run: HaltedRun, lead:
     lead,
     points,
     whole,
+    parked,
   };
 }
 
@@ -132,7 +133,7 @@ export function holdsCutOff(work: readonly AgentMessage[], unfinished: (tool: st
  * message has (a run stopped while a call was under way leaves it so on a seat). Each such answer is
  * a cut result (`CUT_RESULTS`), which the seat's loop words as the runner words one cut off.
  */
-export function answerUnanswered(work: readonly AgentMessage[]): AgentMessage[] {
+export function answerUnanswered(work: readonly AgentMessage[], underWay: ReadonlySet<string> = new Set()): AgentMessage[] {
   const answered = new Set(work.flatMap((message) => (message.role === "toolResult" ? [message.toolCallId] : [])));
   const out: AgentMessage[] = [];
   let at = 0;
@@ -142,7 +143,7 @@ export function answerUnanswered(work: readonly AgentMessage[]): AgentMessage[] 
     if (message.role !== "assistant") continue;
     while (at < work.length && work[at]!.role === "toolResult") out.push(work[at++]!);
     for (const part of message.content) {
-      if (part.type !== "toolCall" || answered.has(part.id)) continue;
+      if (part.type !== "toolCall" || answered.has(part.id) || underWay.has(part.id)) continue;
       const cut: AgentMessage = { role: "toolResult", toolCallId: part.id, toolName: part.name, content: [], isError: true, timestamp: message.timestamp };
       CUT_RESULTS.add(cut);
       out.push(cut);

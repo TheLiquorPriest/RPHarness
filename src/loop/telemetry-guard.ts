@@ -63,7 +63,7 @@ const CALL_KINDS: Record<CallFailureKind, true> = { connection: true, timeout: t
 /** The codes a status may carry, each with the kind it stands for where the status names none of the harness's. */
 const CODES: Record<string, string> = { provider_error: "other", task_failed: "failed", task_faulted: "faulted", task_orphaned: "orphaned", threw: "threw" };
 /** The kinds of a run's failure the harness names (`ReplyError.code`). */
-const RUN_KINDS: Record<ReplyError["code"], true> = { "no-reply": true, limit: true, provider: true, stopped: true, failed: true, "no-definition": true, "no-tags": true, hook: true, resume: true };
+const RUN_KINDS: Record<ReplyError["code"], true> = { "no-reply": true, limit: true, provider: true, stopped: true, failed: true, "no-definition": true, "no-tags": true, hook: true, resume: true, closed: true };
 const KINDS: ReadonlySet<string> = new Set([...Object.keys(CALL_KINDS), ...Object.keys(RUN_KINDS), ...Object.values(CODES)]);
 
 /** A status as it is let through: ok, or its code and the failure's kind in the harness's terms (`kind`, where the harness judged the failure), never its words. */

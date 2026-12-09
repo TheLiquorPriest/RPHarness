@@ -182,7 +182,7 @@ if (process.env.LOCK_RACE !== undefined) {
     const stop = new AbortController();
     stop.abort();
     try {
-      const error = await seats.hold({ user: USER, chat: CHAT, session: "s1" }, settings, stop.signal).then(() => undefined, (failed: unknown) => failed);
+      const error = await seats.hold({ user: USER, chat: CHAT, session: "s1" }, settings, "step", stop.signal).then(() => undefined, (failed: unknown) => failed);
       expect(error).toMatchObject({ name: "AbortError", code: "stopped", message: "" });
     } finally {
       await seats.close();

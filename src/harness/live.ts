@@ -12,7 +12,8 @@
 // agent, and every runner of the run asks the run's hold before each request. And his hand on the
 // chat's standing sessions (release 1.2.2): his words to one of them or into a shared window, his hold
 // of one session apart from its run, his stop of its stretch; and which of them work in each run.
-import type { AgentRef, JsonValue, LiveApi, LiveFilter, LiveItem, Log, RunScope, RunView, RunWait, TracePort } from "../contract";
+import type { AgentRef, JsonValue, LiveApi, LiveFilter, LiveItem, Log, RunScope, RunView, RunWait, StorePort, TracePort, WaitView } from "../contract";
+import { chatSegment, idOfSegment, keySegment } from "../keys";
 import { Holds } from "../jobs/hold";
 import type { RunHold } from "../loop";
 import type { OwnerWords } from "../standing/api";
@@ -23,6 +24,10 @@ import { TRACE } from "./settings/trace";
 /** What the hub reaches the chat's standing sessions and shared windows by (RPH 3.6 gives it, once they are made: `LiveHub.connect`). */
 export interface LiveDeps {
   standing: Standing;
+  /** What waits of the user's, of one chat where it is given, as each root session's database keeps it. */
+  waiting(user: string, chat?: string): Promise<WaitView[]>;
+  /** The owner's holds of the user's changed, of a run (its scope) or of a standing session of a chat: the list of what waits of the database it is on is written again with them, settled once kept. */
+  holdsChanged?(user: string, at: { chat?: string; session: string } | { chat: string; standing: string }): Promise<void>;
   /** The shared windows the chat holds now: those of its turn at work (in the session `at` names, where it names one), else its scenes' and its own in the session and on the line of the turn `at` names, else at its head; undefined where `at` names no session and none is known. */
   windows(user: string, chat: string, at?: Pick<OwnerWords, "session" | "turn">): Promise<SharedWindows | undefined>;
   /** The life of a window of the chat, for the record of the owner's words said into it; undefined where it is not known where `at` names, else at the chat's head (the window of a turn at work). */
@@ -32,6 +37,19 @@ export interface LiveDeps {
 export interface LiveHubOptions {
   /** Where a listener that throws, or that is cut off, is reported. */
   log?: Log;
+  /** Where the owner's pause of a session, and of a job's run, is kept past a restart; none: in memory alone. */
+  store?: StorePort;
+}
+
+/** Where the store keeps the owner's pauses that outlast a restart: of a session of a chat, of a job's run. */
+const HOLDS = "holds";
+
+function sessionHoldKey(chat: string, key: string): string {
+  return `${HOLDS}/session/${chatSegment(chat)}/${keySegment(key)}`;
+}
+
+function runHoldKey(run: string): string {
+  return `${HOLDS}/run/${keySegment(run)}`;
 }
 
 /** An item a listener has yet to take, and the run it is of. */
@@ -63,10 +81,49 @@ export class LiveHub implements LiveApi {
   readonly holds = new Holds();
   readonly #subscribers = new Set<Subscriber>();
   readonly #log: Log | undefined;
+  readonly #store: StorePort | undefined;
+  /** Each pause's writes to the store, one after another, by its key. */
+  readonly #writes = new Map<string, Promise<void>>();
   #live: LiveDeps | undefined;
 
   constructor(options: LiveHubOptions = {}) {
     this.#log = options.log;
+    this.#store = options.store;
+    const store = options.store;
+    if (store !== undefined) this.holds.loadWith((user) => this.#load(store, user));
+  }
+
+  /** The user's pauses the store kept, put back: each session he held, each job's run. */
+  async #load(store: StorePort, user: string): Promise<void> {
+    for (const key of await store.list({ user }, `${HOLDS}/`)) {
+      const parts = key.slice(`${HOLDS}/`.length).split("/");
+      if (parts[0] === "session" && parts[1] !== undefined && parts[2] !== undefined) this.holds.holdSession(user, idOfSegment(parts[1]), idOfSegment(parts[2]));
+      else if (parts[0] === "run" && parts[1] !== undefined) this.holds.add(idOfSegment(parts[1]), "paused");
+    }
+  }
+
+  /** Keeps a pause in the store, or lets it go there, after any write of the same before: settles once it is kept or gone (or could not be, which is logged). */
+  #keep(user: string, key: string, paused: boolean): Promise<void> {
+    const store = this.#store;
+    if (store === undefined) return Promise.resolve();
+    const written = (this.#writes.get(key) ?? Promise.resolve())
+      .then(() => (paused ? store.set({ user }, key, { paused: true }) : store.delete({ user }, key)))
+      .catch((error: unknown) => this.#log?.warn("The owner's pause, or his letting go of it, could not be written to the host's store; a restart may undo it.", { key, error: error instanceof Error ? error.message : String(error) }));
+    this.#writes.set(key, written);
+    void written.finally(() => {
+      if (this.#writes.get(key) === written) this.#writes.delete(key);
+    });
+    return written;
+  }
+
+  /** Settles once every pause told so far is kept or gone: what a close waits for, so nothing is written after it. */
+  async settled(): Promise<void> {
+    while (this.#writes.size > 0) await Promise.all(this.#writes.values());
+  }
+
+  /** A job ended (done, failed, cancelled, interrupted, off the path): a pause of its run kept in the store goes, settled once it is gone. */
+  forgetJob(user: string, run: string): Promise<void> {
+    return this.#keep(user, runHoldKey(run), false);
   }
 
   /** The chat's standing sessions and shared windows, made after the hub (they hold its `holds`): until then, the owner's words reach none. */
@@ -131,12 +188,20 @@ export class LiveHub implements LiveApi {
     return this.holds.of(run);
   }
 
-  pause(user: string, run: string): boolean {
-    return this.#owns(user, run) && this.holds.add(run, "paused");
+  async pause(user: string, run: string): Promise<boolean> {
+    const paused = this.#owns(user, run) && this.holds.add(run, "paused");
+    // A job's run keeps its id past a restart: its pause is kept for the run that goes on, and the press answers once it is.
+    if (paused && this.#runs.get(run)?.what === "job") await this.#keep(user, runHoldKey(run), true);
+    // What waits names his hold too.
+    if (paused) await this.#heldOn(user, run);
+    return paused;
   }
 
-  letGo(user: string, run: string): boolean {
-    return this.#owns(user, run) && this.holds.drop(run, "paused");
+  async letGo(user: string, run: string): Promise<boolean> {
+    const freed = this.#owns(user, run) && this.holds.drop(run, "paused");
+    if (freed) await this.#keep(user, runHoldKey(run), false);
+    if (freed) await this.#heldOn(user, run);
+    return freed;
   }
 
   say(user: string, run: string, words: string): boolean {
@@ -158,16 +223,32 @@ export class LiveHub implements LiveApi {
     return await live.standing.tellWindow(user, chat, to, life, said.hear, words, options);
   }
 
-  pauseSession(user: string, chat: string, key: string): boolean {
-    return this.#live?.standing.pause(user, chat, key) ?? false;
+  async pauseSession(user: string, chat: string, key: string): Promise<boolean> {
+    const paused = this.#live?.standing.pause(user, chat, key) ?? false;
+    if (paused) await this.#keep(user, sessionHoldKey(chat, key), true);
+    if (paused) await this.#live?.holdsChanged?.(user, { chat, standing: key });
+    return paused;
   }
 
-  letGoSession(user: string, chat: string, key: string): boolean {
-    return this.#live?.standing.letGo(user, chat, key) ?? false;
+  async letGoSession(user: string, chat: string, key: string): Promise<boolean> {
+    const freed = this.#live?.standing.letGo(user, chat, key) ?? false;
+    if (freed) await this.#keep(user, sessionHoldKey(chat, key), false);
+    if (freed) await this.#live?.holdsChanged?.(user, { chat, standing: key });
+    return freed;
   }
 
-  stopSession(user: string, chat: string, key: string): boolean {
-    return this.#live?.standing.stop(user, chat, key) ?? false;
+  /** A run's hold changed: what waits on its database names it so. */
+  async #heldOn(user: string, run: string): Promise<void> {
+    const scope = this.#runs.get(run)?.scope;
+    if (scope !== undefined) await this.#live?.holdsChanged?.(user, { ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session });
+  }
+
+  async stopSession(user: string, chat: string, key: string): Promise<boolean> {
+    return (await this.#live?.standing.stop(user, chat, key)) ?? false;
+  }
+
+  async waiting(user: string, chat?: string): Promise<WaitView[]> {
+    return (await this.#live?.waiting(user, chat)) ?? [];
   }
 
   #owns(user: string, run: string): boolean {

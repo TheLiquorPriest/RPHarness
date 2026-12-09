@@ -13,7 +13,7 @@
 import type { AgentEvent, AgentMessage, AgentToolResult, AgentTurnDecision, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { createAssistantMessageEventStream, normalizeContext, type Api, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type TextContent, type Tool, type ToolCall, type ToolResultMessage, type TranscriptContext, type Usage as PiUsage, type UserMessage } from "@earendil-works/pi-ai";
 import type { EstimateOptions } from "@earendil-works/pi-ai/utils/estimate";
-import { type AgentLoop, type FoundCall, type KeptDocs, type RepeatsKept, type CallBefore, type CallEnding, type CallPass, CUT_OFF, type Joins, type LoopCalls, type LoopHeldTool, type LoopOptions, type PiCall, type SpentAside } from "../loop/types";
+import { type AgentLoop, type FoundCall, type KeptDocs, type RepeatsKept, type CallBefore, type CallEnding, type CallPass, CUT_OFF, type GateHold, type Joins, type LoopCalls, type LoopHeldTool, type LoopOptions, type PiCall, type SpentAside } from "../loop/types";
 import type { ConversationId, JsonObject, TaskId, ToolExecutionResult, ToolPark } from "@earendil-works/pi-durable";
 import type { JsonValue, ToolContent } from "../contract";
 import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
@@ -38,6 +38,8 @@ export class DurableLoop implements AgentLoop {
   readonly kept: KeptDocs;
   /** Its conversation's provider session, by which the seat's model finds the loop a request is for. */
   provider: string | undefined;
+  /** The owner's hold on its run, as its runner answers it, asked by its seat's gate before each request. */
+  heldAt: (() => GateHold | undefined) | undefined;
   readonly #seat: Seat;
   readonly #o: LoopOptions;
   readonly #tools: LoopHeldTool[];
@@ -186,6 +188,11 @@ export class DurableLoop implements AgentLoop {
   /** How a question of a call the work's end cut off is taken down: `stopped` where the work was stopped, else `ended`. */
   takenDown(): "stopped" | "ended" {
     return this.#calls.takenDown();
+  }
+
+  /** Settles once a run of its work has begun in this process: what a call a restart left waits for, past its loop's making, before its steps are asked. */
+  begun(): Promise<void> {
+    return this.#running.promise;
   }
 
   /** A call's tool (Pi's `execute`), with its arguments as Pi hands them, once a run of its work has begun in this process (one a restart left to run again waits for it). */
@@ -382,16 +389,22 @@ export class DurableLoop implements AgentLoop {
   }
 
   /** One run of its conversation: `messages` written first where given, then a run on the context as it is; a run already under way (after a reopen) is waited for instead. */
-  async #run(messages: AgentMessage[] | undefined): Promise<void> {
+  async #run(given: AgentMessage[] | undefined): Promise<void> {
+    let messages = given;
+    // A run taken up whose calls still work (one a restart left waiting on the owner's word) is told what it starts with at its next request, after those calls' answers, as a steer is.
+    if (messages !== undefined && messages.length > 0 && (await this.#seat.callsUnderWay(this.conversation, this.#seat.own)).size > 0) {
+      for (const message of messages) this.steer(message);
+      messages = undefined;
+    }
     this.#aborted = false;
     this.#failed = undefined;
     this.#added = [];
     this.#running.resolve();
     this.#emit({ type: "agent_start" });
-    let given = 0;
+    let placed = 0;
     if (messages !== undefined) {
       // What was given to it before this loop was made and went into no request goes first, in the order it was given. What is given after (a steer or a follow-up while this run opens) follows what the run starts with: at its next request, or once it would end.
-      given = this.#place(this.#left).length;
+      placed = this.#place(this.#left).length;
       for (const message of messages) {
         this.#emit({ type: "message_start", message });
         this.#emit({ type: "message_end", message });
@@ -401,7 +414,7 @@ export class DurableLoop implements AgentLoop {
     }
     let thrown: { error: unknown } | undefined;
     try {
-      await this.#seat.run(this, messages, given > 0);
+      await this.#seat.run(this, messages, placed > 0);
     } catch (error) {
       thrown = { error };
     } finally {

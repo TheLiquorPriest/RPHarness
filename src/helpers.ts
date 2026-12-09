@@ -54,6 +54,9 @@
 // - `movesOf`: the one reader of a table of names that moved (`FilesPort.moved`), each name followed
 //   to its end and a circle moving none of its names, so a host that keeps what is kept under an old
 //   name (an agent's own folder, `Places.own`) finds it under the names RPH reads as that one.
+// - `HarnessClosed`: the error (its `code` `harness_closed`) a harness answers once its close began,
+//   to an entry of the host's that would start or change work and to a read of a session's
+//   database after the close, so a host tells a refusal of a closing harness from any other failure.
 
 export { mergedConfig, SETTINGS } from "./harness/settings";
 export { checkSettingValue } from "./harness/settings/check";
@@ -70,3 +73,4 @@ export { mergedLineSet, ownName, wordingOf, type LinesOf, type Wording, type Wor
 export { AT_HAND_MARK, FIRST_MARK, firstOff, marksOff } from "./agents/attachments";
 export { type Moves, movesOf } from "./files/moved";
 export { type ExecutionEnv, type FileChange, FileError, type FileInfo, type FileSystem, type FileWatcher, hostDisk, type HostDisk, type HostDiskOptions, type Looked, machineEnv, type NodeWatchOptions, type Place, sameFile, type Turn, type WatchTarget } from "./hosts/disk";
+export { HarnessClosed } from "./harness/closed";

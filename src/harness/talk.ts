@@ -21,7 +21,7 @@
 // session's lines: the work holds the thinking, each call's arguments whole and how each message
 // given at work joined it, which the lines do not.
 import type { CarryProgress, AgentRef, JsonObject, JsonValue, ReplySink, RunScope, StorePort, TalkEntry, TalksApi, TalkView, Usage, UserScope } from "../contract";
-import type { Seat } from "../durable/seat";
+import { type Seat, unclaimedAnswer } from "../durable/seat";
 import { failedOpen, type HeldSeat, type Seats } from "../durable/seats";
 import { seatFailureWords, unkeptOf } from "../durable/unkept";
 import type { Uncarried } from "../durable/carry";
@@ -64,6 +64,14 @@ interface Thread {
   run?: string;
   /** The sink of the newest message given to its agent at work: a run its work ended before taking is answered there. */
   late?: ReplySink;
+  /** RPH stopped in order: its run is left where it stands, parked in its database, and its message told `closed`. Set while its seat is held. */
+  leave?(): Promise<void>;
+  /** It was left so: nothing more of it runs here. */
+  left?: boolean;
+  /** Its agent's conversation on the thread's seat, once known: what a stop of a run a close left keeps to be ended. */
+  conversation?: number;
+  /** The newest run of it begun here, kept after it ends: the run a close left, which a stop then names. */
+  begun?: string;
 }
 
 /** What the store keeps of a thread. */
@@ -139,6 +147,8 @@ function firstLine(message: string): string {
 export class Talks {
   readonly #d: TalksDeps;
   readonly #threads = new Map<string, Thread>();
+  /** The threads RPH's close left, by their keys: a stop of one during the close is kept for the next open. */
+  readonly #leftThreads = new Map<string, Thread>();
   readonly #running = new Set<Promise<void>>();
 
   constructor(deps: TalksDeps) {
@@ -242,7 +252,7 @@ export class Talks {
     const carried: CarryProgress[] = [];
     try {
       const unwatch = scope.chat !== undefined ? seats.watch(scope.user, scope.chat, (progress) => void carried.push(progress)) : () => undefined;
-      held = await seats.hold({ user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session }, settings.durable).finally(unwatch);
+      held = await seats.hold({ user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session }, settings.durable, "work").finally(unwatch);
     } catch (error) {
       // A copy not made, a record behind or one pi durable would not move on: the talk fails in its line. Any other failure goes as it did.
       const notices = lines(await guidance.part("tool-notices").catch(() => undefined));
@@ -260,12 +270,18 @@ export class Talks {
       sink.error({ code: "failed", detail: said });
       return;
     }
+    thread.leave = async () => {
+      thread.left = true;
+      this.#leftThreads.set(threadKey(scope), thread);
+      await held.close();
+    };
     try {
       const { seat } = held;
       // The talk's own steps on its seat run under the seat's own context: each is owed whole (its message stored before anything runs, what it owes read), and a stop of the thread stops its run, which the runner's signal ends.
       const context = seat.own;
       // Its agent's one conversation in the thread, its work as the conversation keeps it.
       const conversation = await seat.conversation(talkKey(scope, agent), context);
+      thread.conversation = conversation;
       thread.stored = () => seat.queued(conversation, context);
       // The message is the thread's before anything runs: a stop, a failure or a crash before a run takes it leaves it there, read as unanswered, and the thread's next run takes it first.
       await seat.give(conversation, userMessage(message, env.clock.now()), context);
@@ -277,12 +293,14 @@ export class Talks {
       let answer: ReplySink | undefined = sink;
       // What the open of the chat's database could not carry of its earlier databases, told by this talk's first run where it was the first to ask.
       const untold = held.untold?.() ?? [];
-      while (answer !== undefined && !thread.stop.signal.aborted) {
+      const goesOn = (): boolean => !thread.stop.signal.aborted && thread.left !== true;
+      while (answer !== undefined && goesOn()) {
         const worked = await this.#once(scope, agent, answer, thread, seat, conversation, made, untold.splice(0), carried.splice(0));
-        answer = worked && !thread.stop.signal.aborted && (await seat.owed(conversation, context)) ? (thread.late ?? answer) : undefined;
+        answer = worked && goesOn() && (await seat.owed(conversation, context)) ? (thread.late ?? answer) : undefined;
         thread.late = undefined;
       }
     } finally {
+      thread.leave = undefined;
       held.release();
     }
   }
@@ -290,8 +308,8 @@ export class Talks {
   /** One run of the thread, from what it was given that no run took; whether it got to work (made a call) and ended neither stopped nor failed. */
   async #once(scope: RunScope, agent: string, sink: ReplySink, thread: Thread, seat: Seat, conversation: Awaited<ReturnType<Seat["conversation"]>>, made: () => void, untold: Uncarried[], carried: CarryProgress[]): Promise<boolean> {
     const { core } = this.#d;
-    const loop = await seat.loop(conversation, { fresh: false }, seat.own);
     const id = core.ids();
+    const loop = await seat.loop(conversation, { fresh: false }, seat.own, () => ({ run: id, what: "talk", scope, agent: { id: agent, definition: agent } }));
     // Its rules go on from what they remembered after the thread's last message, this message one more turn of it.
     const record = await this.#record(scope);
     const kept = record?.rules as unknown as RuleMemory | undefined;
@@ -319,6 +337,7 @@ export class Talks {
     }
     const lead = prepared.agent;
     thread.run = id;
+    thread.begun = id;
     thread.tell = (text, as) => prepared.tell?.(text, as) ?? false;
     // A message that comes before its agent is at work waits for it to start, then goes into its work.
     prepared.trace.watch((record) => {
@@ -344,7 +363,9 @@ export class Talks {
       // Refused for its size as its first request was about to go: the message it was to take stays the thread's as it was given, is passed over so that no later run takes it, and is read as not sent, with the sizes; the next message is weighed on its own.
       const refused = end.outcome.tooLarge;
       if (refused !== undefined) await seat.passOver(conversation, { size: refused.start, room: refused.room }, seat.own);
-      told(sink, lead, end.outcome, end.usage);
+      // Left by RPH's orderly stop: the host is told the application stopped and the thread's run goes on at its next message.
+      if (thread.left === true) sink.error({ code: "closed", agent: lead.definition });
+      else told(sink, lead, end.outcome, end.usage);
       called = end.usage.calls > 0;
       worked = called && end.outcome.status !== "failed" && end.outcome.status !== "stopped";
     } finally {
@@ -433,17 +454,23 @@ export class Talks {
     },
 
     stop: async (scope) => {
-      const thread = this.#threads.get(threadKey(scope));
-      if (thread !== undefined) {
+      const owner = { user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session };
+      const thread = this.#threads.get(threadKey(scope)) ?? this.#leftThreads.get(threadKey(scope));
+      // One RPH's close is leaving, or left, parked: the stop is kept for the next open, which ends the run before anything can take it up. One whose agent never got to its conversation had no run to keep; one the close is done with is stopped in its database, below.
+      const kept = thread?.left === true && thread.conversation !== undefined && thread.begun !== undefined && (await this.#d.seats.records?.stopAtOpen(owner, thread.conversation, thread.begun)) === true;
+      if (thread !== undefined && (thread.left !== true || kept)) {
         thread.stop.abort(new Error("Stopped."));
         await thread.done;
         return true;
       }
-      // No run of it in this process: one a restart cut off is ended at its database's open, and one going on there is stopped.
+      if (thread?.left === true && thread.conversation === undefined) return false;
+      // Once the harness has closed nothing is at work, and no database is opened to look.
+      if (this.#d.seats.ended) return false;
+      // No run of it in this process: one a restart left parked is stopped where its database keeps it, and so is one going on there.
       const record = await this.#record(scope);
       if (record === undefined) return false;
       const settings = await this.#settings(scope);
-      const held = await this.#d.seats.hold({ user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session }, settings.durable);
+      const held = await this.#d.seats.hold(owner, settings.durable);
       try {
         let stopped = false;
         for (const agent of record.agents) {
@@ -452,7 +479,7 @@ export class Talks {
         }
         return stopped;
       } finally {
-        held.release();
+        await held.letGo();
       }
     },
 
@@ -476,12 +503,17 @@ export class Talks {
   };
 
   /**
-   * RPH stops: every run going on is stopped where it stands, as `stop` stops one, and only its stop
-   * is waited for, never its answer. What it had done stays; its message, stored before it ran, reads
-   * as unanswered, and the thread's next message's run takes it up.
+   * RPH stops: every thread's run is left where it stands, as a restart leaves it, never stopped: its
+   * seat is closed, which cuts a model call under way and leaves its run parked in its database, and
+   * its message is told `closed`; the thread's next message takes the run up. One not yet seated is
+   * stopped. Only the leaving is waited for, never an answer.
    */
   async close(): Promise<void> {
-    for (const thread of this.#threads.values()) if (!thread.stop.signal.aborted) thread.stop.abort(new Error("RPH stopped."));
+    for (const thread of this.#threads.values()) {
+      if (thread.stop.signal.aborted) continue;
+      if (thread.leave !== undefined) void thread.leave();
+      else thread.stop.abort(new Error("RPH stopped."));
+    }
     while (this.#running.size > 0) await Promise.allSettled([...this.#running]);
   }
 }
@@ -561,7 +593,8 @@ export function talkEntries(records: readonly EntryRecord[], agent: string, name
       }
     } else if (entry.kind === "pi.assistant") {
       const message = entry.model?.[0];
-      if (message?.role !== "assistant") continue;
+      // The seat's own answer for a request no run made (one a close cut, sent again at the open) is no answer of the agent's.
+      if (message?.role !== "assistant" || unclaimedAnswer(message)) continue;
       const text = message.content.map((part) => (part.type === "text" ? part.text : "")).join("");
       const thinking = message.content.map((part) => (part.type === "thinking" ? part.thinking : "")).join("");
       // A call stopped before anything of its answer came wrote nothing and answered nothing: pi durable keeps it for what it spent, and the thread reads as though it was not made.

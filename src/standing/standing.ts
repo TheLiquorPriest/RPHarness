@@ -35,6 +35,7 @@ import type { AgentRef, ChatPort, JsonValue, LimitHit, Log, NamesPort, RunOutcom
 import type { RunTrace } from "../loop/trace";
 import type { WindowLife } from "../windows/api";
 import { chatSegment, keySegment } from "../keys";
+import type { RunAbout } from "../durable/seat";
 import { failedOpen } from "../durable/seats";
 import { unkeptOf } from "../durable/unkept";
 import { SeatCarryPending } from "../durable/carry";
@@ -154,6 +155,10 @@ interface Stretch {
   runner?: AgentRunner;
   work?: Work;
   stopped: boolean;
+  /** RPH stopped in order while its agent worked: its run is left parked in its session's database, as a restart leaves it. */
+  left?: boolean;
+  /** The run its run's record names (`RunAbout.run`), where one is kept: what a stop of it while the close leaves it names. */
+  about?: string;
   /** Its stop: what it waits for (a place) stops waiting. */
   readonly halt: AbortController;
   /** The items it took, in the order taken. */
@@ -921,7 +926,9 @@ export class Standing implements StandingApi {
     cause.nth.set(session.key, nth);
     const handle = nth > 1 ? `${safeKey(session.key)}-${nth}` : safeKey(session.key);
     const ranAt: { session: string; turn?: string } = job !== undefined ? wakerCause!.run.scope : where;
-    const begun = await record.begin({ turn, cause: wakerCause === undefined ? { owner: true } : wakerCause.run.ids, line, took: items.map((item) => item.id), ran: { session: ranAt.session, ...(ranAt.turn !== undefined ? { turn: ranAt.turn } : {}), handle } });
+    // What its run is, once its agent is made, for what a host is shown of it should a restart leave it to be taken up: a run of its own's, or the job's whose agent stands, which goes on with it; without it, the open ends the run as one no work of this build began.
+    let about: (() => RunAbout | undefined) | undefined;
+    const begun = await record.begin({ turn, cause: wakerCause === undefined ? { owner: true } : wakerCause.run.ids, line, took: items.map((item) => item.id), ran: { session: ranAt.session, ...(ranAt.turn !== undefined ? { turn: ranAt.turn } : {}), handle }, about: () => about?.() });
     await record.take(
       items.map((item) => item.id),
       begun.record.id,
@@ -995,6 +1002,9 @@ export class Standing implements StandingApi {
         return;
       }
       stretch.ref = made.ref;
+      if (own !== undefined) about = () => ({ run: ownId(), what: "stretch", scope: where, agent: made.ref });
+      else if (job !== undefined && wakerCause !== undefined) about = () => ({ run: wakerCause.run.ids.job ?? wakerCause.run.ids.run, what: "job", scope: wakerCause.run.scope, agent: made.ref });
+      stretch.about = about?.()?.run;
       stretch.runner = made.runner;
       warm = made.warmAfter === true;
       const { trace } = run;
@@ -1006,6 +1016,8 @@ export class Standing implements StandingApi {
       // It does not work where the run that binds it was stopped before its agent's first request: the job whose words woke it, or its turn, while that run is open; once its turn's run has ended, where that run ended on a stop and every word that woke it is a turn's own work. Those carry the turn's run's cause: its agents', and those of every piece its words woke, whose own words carry it on. The owner's words, and all they go on to wake, carry causes of their own: where they woke it, it works, whatever else it takes and however any turn ended; so does one a job's words woke.
       const ofTurn = wakerCause?.run.tags === true && [...wakings.values()].every((waking) => waking.cause?.run.tags === true);
       if (own !== undefined && this.#binding(chat, own, turn, ofTurn)?.stopped === true) this.#stopStretch(stretch);
+      // The owner's pause of the session that a restart came after is in before its agent's first request.
+      await this.#d.holds.ready(chat.user);
       const usage = emptyUsage();
       // What it is handed is part of its work: laid in its input, before its inbox's words, and recorded as handed, so the stretches after it on its line hold it there and are not handed it again. The record counts it held only while the work holds that input: a stop or a kill before the input is laid leaves it held by nothing, and the words it took go back to the inbox as it ends.
       const input = stretch.stopped ? undefined : joined([made.handed, inboxText(await this.#inboxPart(asked), items.map((item) => entryOf(item, this.#waited(chat, item.id))))]);
@@ -1027,6 +1039,8 @@ export class Standing implements StandingApi {
         const hit = own === undefined ? undefined : this.#binding(chat, own, turn, ofTurn)?.timeUp;
         if (hit !== undefined) made.runner.limit(hit);
         const done = await stretch.work.done;
+        // Left by RPH's orderly stop: its run stays parked in its session's database, its record at work, as a restart leaves it; nothing of its end is written or told here.
+        if (stretch.left === true) return;
         // Refused for its size as its first request was about to go: its input was taken out of its work, and what it took goes back to the inbox for its next piece.
         if (done.tooLarge !== undefined) givenBack = true;
         // As its work ended: a stop that reached it once its agent's work had ended whole stopped nothing of it.
@@ -1065,9 +1079,11 @@ export class Standing implements StandingApi {
       if (stretch.cold && !endedWithIt) this.#d.ended?.(chat.user, record.session);
       // A stretch that failed before its input was laid gave its words back: those that woke it wake the session again, once, and are answered by the stretch that takes them; never against a stop of it or a close.
       if ((ended ?? status) === "failed" && stretch.work === undefined && !stretch.stopped && !this.#closed) this.#again(session, stretch, wakings);
-      this.#answer(chat, session, stretch, ended ?? status, words);
-      this.#pulse();
-      if (own !== undefined) this.#hold(this.#ownerEnded(own, stretch.ref, outcome ?? { status: "failed", released: false, usage: emptyUsage() }));
+      if (stretch.left !== true) {
+        this.#answer(chat, session, stretch, ended ?? status, words);
+        this.#pulse();
+        if (own !== undefined) this.#hold(this.#ownerEnded(own, stretch.ref, outcome ?? { status: "failed", released: false, usage: emptyUsage() }));
+      }
     }
   }
 
@@ -1535,11 +1551,17 @@ export class Standing implements StandingApi {
     return this.#d.holds.letGoSession(user, chat, key);
   }
 
-  stop(user: string, chat: string, key: SessionKey): boolean {
-    const stretch = this.#chats.get(chatKey(user, chat))?.sessions.get(key)?.stretch;
-    if (stretch === undefined) return false;
-    this.#stopStretch(stretch);
-    return true;
+  async stop(user: string, chat: string, key: SessionKey): Promise<boolean> {
+    const session = this.#chats.get(chatKey(user, chat))?.sessions.get(key);
+    const stretch = session?.stretch;
+    if (session !== undefined && stretch !== undefined) {
+      // One RPH's close is leaving, or left, parked: his stop is kept for the next open, which ends its run before anything can take it up. One the close is done with is stopped in its database, below.
+      const kept = stretch.left !== true || (stretch.about !== undefined && (await (await session.record).stopLeft(stretch.id, stretch.about)));
+      this.#stopStretch(stretch);
+      if (kept) return true;
+    }
+    // None at work in this process: a piece a restart or a close left parked is found in its session's database, opened for it where it must be.
+    return (await this.#d.records?.stopParked(user, chat, key)) ?? false;
   }
 
   async turnLeft(scope: Scope): Promise<void> {
@@ -1669,20 +1691,35 @@ export class Standing implements StandingApi {
   }
 
   /**
-   * The harness closes: no stretch begins after; each at work is stopped where it stands, and ends
-   * as a stop ends it, recorded `stopped`; each say still waiting is answered as stopped, and each
-   * listen gives back what it has. Resolves once all of it, and everything begun here that no caller
-   * waits for, has ended. Asked again, it stops what began meanwhile and waits for that too (the
-   * harness asks again once its turns' and jobs' ends have given their last words).
+   * The harness closes: no stretch begins after. Each whose agent is at work is left where it stands,
+   * as a restart leaves it, never stopped: its session's seat is closed, which cuts a model call under
+   * way and leaves its run parked in the database, its record at work, for the session's next words to
+   * take up. One not yet at work (in line for a place) is stopped. Each say still waiting is answered
+   * as stopped, and each listen gives back what it has. Resolves once all of it, and everything begun
+   * here that no caller waits for, has ended. Asked again, it does the same to what began meanwhile and
+   * waits for that too (the harness asks again once its turns' and jobs' ends have given their last
+   * words).
    */
   async close(): Promise<void> {
     this.#closed = true;
     for (const chat of this.#chats.values()) {
-      for (const session of chat.sessions.values()) if (session.stretch !== undefined) this.#stopStretch(session.stretch);
+      for (const session of chat.sessions.values()) {
+        const stretch = session.stretch;
+        if (stretch === undefined) continue;
+        if (stretch.work !== undefined && !stretch.stopped) this.#leave(session, stretch);
+        else this.#stopStretch(stretch);
+      }
       for (const waiter of chat.waiters) this.#finish(waiter, { kind: "off", why: "stopped" });
     }
     this.#pulse();
     while (this.#going.size > 0) await Promise.allSettled([...this.#going]);
+  }
+
+  /** Leaves a stretch at work for the next start: its seat closed under it (`SessionRecord.leave`), waited for with the rest of the close. */
+  #leave(session: Session, stretch: Stretch): void {
+    if (stretch.left === true) return;
+    stretch.left = true;
+    this.#hold(session.record.then((record) => record.leave(stretch.id)));
   }
 
   /** Work begun here that no caller waits for: `close` waits for it. */

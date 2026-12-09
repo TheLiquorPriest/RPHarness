@@ -21,9 +21,9 @@ import { Seats } from "../../src/durable/seats";
 import { gate, rigAgent, said, scriptedModel, tool, user } from "../loop/support";
 import { CHARACTER, CHAT, definition, type Stage, stage, textOf } from "../agents/support";
 
-/** A seat over `file`, with pi durable's own defaults for its pacing and limits, whose cut-off runs are taken up, as a job's are. */
+/** A seat over `file`, with pi durable's own defaults for its pacing and limits: a cut-off run of a conversation a key names waits there to be taken up. */
 function open(file: string): Promise<Seat> {
-  return Seat.open({ file, restartLimit: 5, progressMs: 100, persistWithinMs: 1000, takenUp: () => true, report: () => undefined });
+  return Seat.open({ file, restartLimit: 5, progressMs: 100, persistWithinMs: 1000, report: () => undefined });
 }
 
 /** The agent of the run that is killed: a tool that counts its runs (and, where `hang`, never finishes; where `safe`, is declared safe to run again), its brief, and the answers it is given. */
@@ -42,7 +42,8 @@ async function killedAgent(seatLoop: LoopMaker, answers: Parameters<typeof rigAg
 if (process.env.SEAT_CHILD !== undefined) {
   // The process that is killed: it runs the agent until its second request (or, `SEAT_CHILD_IN=tool`, into its tool), says so, and waits there.
   const seat = await open(process.env.SEAT_CHILD);
-  const loop = await seat.loop(await seat.conversation("lead-1", BACKGROUND_CONTEXT), { fresh: true }, BACKGROUND_CONTEXT);
+  // It says what its run is, as a turn's does, so the next open keeps the run to be taken up.
+  const loop = await seat.loop(await seat.conversation("lead-1", BACKGROUND_CONTEXT), { fresh: true }, BACKGROUND_CONTEXT, () => ({ run: "run-1", what: "turn", scope: { user: "u-1", chat: CHAT, session: "s1", turn: "t1" }, agent: { id: "lead-1", definition: "lead" } }));
   const inTool = process.env.SEAT_CHILD_IN === "tool";
   const said = (): void => void process.stdout.write("asked\n");
   const rig = await killedAgent(loop, [{ pieces: [{ call: "note_read", args: { note: "lamp room" }, id: "n-1" }] }, () => {
@@ -184,29 +185,26 @@ if (process.env.SEAT_CHILD !== undefined) {
     expect(textOf(again!.messages.at(-1)!)).toContain("locked from the inside");
   });
 
-  test("a run taken up when its database is opened again that pi durable ends before its agent's loop is made, for its model is among no models the seat has, is told with that model as the agent's next run goes on, once", async () => {
+  test("a run left at work when its database is opened again, whose model is among no models the seat has, parks before its next request and is taken up by its agent's loop on the model it has now: nothing ends for want of its model", async () => {
     dir = await mkdtemp(join(tmpdir(), "rph-seat-"));
     const file = join(dir, "sessions", "s1", "rph.sqlite");
     expect(await killedAt(file, "tool")).toContain("asked");
 
-    // Held as the harness holds a root session's seat, its runs left to be taken up as a job's are.
+    // Held as the harness holds a root session's seat.
     const logged: { message: string; fields: unknown }[] = [];
     const warn = (message: string, fields?: unknown): void => void logged.push({ message, fields });
-    const seats = new Seats({ file: async () => file, earlierSessions: async () => [], earlier: async () => join(dir!, "earlier", "rph.sqlite") }, { debug: () => undefined, info: () => undefined, warn, error: () => undefined }, { progressMs: 100, persistWithinMs: 1000, resumeJobs: true, synchronous: "normal" }, (options) => Seat.open({ ...options, takenUp: () => true }));
+    const seats = new Seats({ file: async () => file, earlierSessions: async () => [], earlier: async () => join(dir!, "earlier", "rph.sqlite") }, { debug: () => undefined, info: () => undefined, warn, error: () => undefined }, { progressMs: 100, persistWithinMs: 1000, resumeJobs: true, synchronous: "normal" });
     const held = await seats.hold({ user: "u-1", session: "s1" }, seats.latest);
     seat = held.seat;
-    const lost = () => logged.filter((line) => line.message === "A run taken up after a restart was ended: the model it ran on is no longer among its user's. What it was part of goes on in a new run, on the model its agent has now.").map((line) => line.fields);
     const conversation = await seat.conversation("lead-1", BACKGROUND_CONTEXT);
-    // No loop of its agent yet, and no models given the seat: the run taken up ends for want of its model.
-    await (await seat.harness.conversation(conversation, BACKGROUND_CONTEXT))!.waitForIdle(BACKGROUND_CONTEXT);
-    expect((await seat.harness.snapshot(LiveDoc, conversation, BACKGROUND_CONTEXT))?.runFailure?.reason).toBe("no_model");
-    expect(lost()).toEqual([]);
+    // No loop of its agent yet, and no models given the seat: the run parks at its gate before any request, where its model is not asked for.
+    expect(await seat.parked(conversation, BACKGROUND_CONTEXT)).toBe(true);
+    expect((await seat.harness.snapshot(LiveDoc, conversation, BACKGROUND_CONTEXT))?.runFailure).toBeUndefined();
 
     const rig = await killedAgent(await seat.loop(conversation, { fresh: false }, BACKGROUND_CONTEXT), [{ pieces: [{ text: "Nobody can say yet." }] }, { pieces: [{ text: "Still nobody." }] }], { count: 0 });
     expect(await rig.runner.start({ resume: true }).done).toMatchObject({ status: "done", text: "Nobody can say yet." });
-    expect(lost()).toEqual([{ file, conversation, model: "rig/model-of-lead-1" }]);
     expect(await rig.runner.start({ messages: [user("And now?")] }).done).toMatchObject({ status: "done", text: "Still nobody." });
-    expect(lost()).toHaveLength(1);
+    expect(logged).toEqual([]);
     held.release();
     await seats.close();
     seat = undefined;

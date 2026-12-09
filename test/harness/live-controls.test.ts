@@ -31,9 +31,9 @@ describe("a run the owner holds", () => {
 
     expect(live.running(USER).map((view) => [view.run, view.what, view.held])).toEqual([[job.id, "job", false]]);
     // His pause, and no one else's: another user has no such run to hold.
-    expect(live.pause("second-reader", job.id)).toBe(false);
-    expect(live.pause(USER, job.id)).toBe(true);
-    expect(live.pause(USER, job.id)).toBe(false);
+    expect(await live.pause("second-reader", job.id)).toBe(false);
+    expect(await live.pause(USER, job.id)).toBe(true);
+    expect(await live.pause(USER, job.id)).toBe(false);
     expect(live.running(USER).map((view) => view.held)).toEqual([true]);
 
     // The call under way ends; the next one is not made.
@@ -42,9 +42,9 @@ describe("a run the owner holds", () => {
     expect(s.model.requests).toHaveLength(1);
     expect((await s.harness.jobs!.get(USER, job.id))?.state).toBe("running");
 
-    expect(live.letGo("second-reader", job.id)).toBe(false);
-    expect(live.letGo(USER, job.id)).toBe(true);
-    expect(live.letGo(USER, job.id)).toBe(false);
+    expect(await live.letGo("second-reader", job.id)).toBe(false);
+    expect(await live.letGo(USER, job.id)).toBe(true);
+    expect(await live.letGo(USER, job.id)).toBe(false);
     await s.trace.seen((record) => record.run === job.id && record.event.kind === "job" && record.event.job.state === "done");
     expect(s.model.requests).toHaveLength(2);
 

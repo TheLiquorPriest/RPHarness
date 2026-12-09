@@ -1,9 +1,10 @@
 // A job's run left at work by a crash, in its model call or in a tool call, taken up when RPH starts
 // again after the connection it ran on was removed (another the default) (the reader's probe of task
-// 4.83): cut off in its model call, the run taken up ends as a call RPH's stop cut off, and that is
-// said; cut off in a tool call, it goes on. Either way the job goes on, on the model its agent has
-// now, and ends, and nothing ends for want of its model. The process killed is this file run again
-// (`GONE_CHILD`). Every text and key is invented.
+// 4.83): either way the run parks before its next request, its cut model call made again from the top
+// (task 4.89), and the job's loop takes it up configured to the model its agent has now; the job goes
+// on and ends, and nothing ends for want of its model, nor as a call RPH's stop cut off. The process
+// killed is this file run again (`GONE_CHILD`). A close that cuts the model call is taken up so too.
+// Every text and key is invented.
 import { expect, test } from "bun:test";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -15,7 +16,6 @@ const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\
 const A = { name: "Harbour A", provider: "anthropic", auth: "key", model: "claude-sonnet-4-6" } as const;
 const B = { name: "Harbour B", provider: "anthropic", auth: "key", model: "claude-opus-4-6" } as const;
 const KEY = "sk-gone-0123456789abcdefghij";
-const LOST = "A run taken up after a restart was ended: the model it ran on is no longer among its user's. What it was part of goes on in a new run, on the model its agent has now.";
 const CUT = "A model call was cut off by RPH stopping while the model answered; the agent's work goes on from what its chat's database holds.";
 
 type Phase = "tool" | "model";
@@ -78,8 +78,34 @@ if (process.env.GONE_CHILD !== undefined) {
     return dir;
   }
 
+  test("a job's run a close cut in its model call, whose connection was removed before RPH started again, parks as the database opens and is taken up on the default's model: the job goes on and ends, and nothing of it ends on the way", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "rph-gone-"));
+    // The first request never answers, until the close cuts it; every other is answered.
+    const { fetch, bodies } = served((n) => (n === 1 ? new Promise<Response>(() => undefined) : eventStream(anthropicStream(anthropicTurn({ text: "The lamp is lit." })))));
+    const done: HostToolFixture = { tier: "read", description: "Fixture: checks the lamp.", run: async () => ({ content: [{ type: "text", text: "Lit." }] }) };
+    const s = await stageAt(dir, { durable: true, fetch, answers: [], files: { ".agents/keeper.md": KEEPER }, tools: { lamp_check: done } });
+    try {
+      const a = await s.harness.models.save(USER, A, KEY);
+      await s.harness.models.setDefault(USER, a.id);
+      const b = await s.harness.models.save(USER, B, KEY);
+      await s.harness.jobs.start({ user: USER, chat: CHAT, session: "s1" }, { agent: "keeper", brief: "Fixture: check the lamp." });
+      while (bodies.length === 0) await Bun.sleep(5);
+      await s.restart(true);
+      await s.harness.models.setDefault(USER, b.id);
+      await s.harness.models.remove(USER, a.id);
+
+      await s.harness.jobs.list({ user: USER });
+      await s.trace.seen(() => s.trace.of("job").some((record) => record.event.job.state === "done"));
+      expect((await s.harness.jobs.list({ user: USER })).jobs[0]).toMatchObject({ state: "done", report: "The lamp is lit." });
+      expect(bodies.map((body): unknown => JSON.parse(body).model)).toEqual(["claude-sonnet-4-6", "claude-opus-4-6"]);
+      expect(s.logged.filter((line) => line.message === CUT)).toEqual([]);
+    } finally {
+      await s.close();
+    }
+  }, 30_000);
+
   for (const phase of ["model", "tool"] as const) {
-    test(`a job's run cut off in its ${phase} call, taken up after a restart once its connection was removed, goes on on the default's model and ends, and what ended is said`, async () => {
+    test(`a job's run cut off in its ${phase} call, taken up after a restart once its connection was removed, parks and goes on on the default's model and ends, and nothing of it ends on the way`, async () => {
       const dir = await crashed(phase);
       const { fetch, bodies } = served(() => eventStream(anthropicStream(anthropicTurn({ text: "The lamp is lit." }))));
       const done: HostToolFixture = { tier: "read", description: "Fixture: checks the lamp.", run: async () => ({ content: [{ type: "text", text: "Lit." }] }) };
@@ -95,9 +121,8 @@ if (process.env.GONE_CHILD !== undefined) {
         await s.trace.seen(() => s.trace.of("job").some((record) => record.event.job.state === "done"));
         expect((await s.harness.jobs.list({ user: USER })).jobs[0]).toMatchObject({ state: "done", report: "The lamp is lit." });
         expect(bodies.map((body): unknown => JSON.parse(body).model)).toEqual(["claude-opus-4-6"]);
-        // Cut off in its model call, the run taken up ends as one RPH's stop cut off, and says so; cut off in a tool call, it goes on, on the model its agent has now. Neither ends for want of its model.
-        expect(s.logged.filter((line) => line.message === CUT).length).toBe(phase === "model" ? 1 : 0);
-        expect(s.logged.filter((line) => line.message === LOST)).toEqual([]);
+        // Cut off in its model call or in a tool call, the run parks and goes on, on the model its agent has now: it neither ends as a call RPH's stop cut off nor for want of its model.
+        expect(s.logged.filter((line) => line.message === CUT)).toEqual([]);
       } finally {
         await s.close();
       }

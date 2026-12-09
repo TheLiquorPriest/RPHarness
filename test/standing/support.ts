@@ -1,6 +1,7 @@
 // What the tests of a standing session's pieces of work read of a whole turn on the stage of
 // `test/harness/support.ts`: a request's words, whose request it is, what a tool call ended with,
-// and the shipped line that says there is nobody to ask. Everything here is invented.
+// the shipped line that says there is nobody to ask, and a wait for what the harness holds. Everything
+// here is invented.
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { SHIPPED_GUIDANCE } from "../../src/helpers";
@@ -45,4 +46,17 @@ export async function inboxHeadings(): Promise<{ words: string; payloads: string
   const [words, payloads] = file.split("\n").filter((line) => line.startsWith("## "));
   if (words === undefined || payloads === undefined) throw new Error("The shipped inbox has not its two headings.");
   return { words, payloads };
+}
+
+/**
+ * Waits until `holds` does, however long the harness's own writes take: between looks the event loop
+ * turns and real time passes, the clock standing. No count of rounds bounds it, so a busy machine
+ * cannot outrun it; the test's own time limit does.
+ */
+export async function until(s: Pick<Stage, "clock">, holds: () => Promise<boolean> | boolean): Promise<void> {
+  for (;;) {
+    if (await holds()) return;
+    await s.clock.idle();
+    await Bun.sleep(1);
+  }
 }

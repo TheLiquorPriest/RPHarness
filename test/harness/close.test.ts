@@ -1,8 +1,9 @@
 // A closed harness writes nothing more: a host closes it before it stops, moves or deletes a chat's
-// data, so once `close()` has resolved, every stretch of a standing session under way has ended as a
-// close ends work, every write it began has landed, and nothing waits to write later. Here the
-// host's folder is taken away the moment the close resolves; it must stay gone, and what was kept
-// of it, opened by a second harness, must be whole. Every text is invented.
+// data, so once `close()` has resolved, every stretch of a standing session under way has been left
+// as a close leaves work (its run parked in its database, as a restart leaves it, found `cut` by the
+// next open), every write it began has landed, and nothing waits to write later. Here the host's
+// folder is taken away the moment the close resolves; it must stay gone, and what was kept of it,
+// opened by a second harness, must be whole. Every text is invented.
 
 import { afterEach, expect, test } from "bun:test";
 import { cpSync, existsSync, rmSync } from "node:fs";
@@ -56,7 +57,7 @@ function watched(env: Environment, look: { closed: boolean; slow?: Promise<void>
   return { ...env, store: watch("store", env.store), files: watch("files", env.files), events: watch("events", env.events), trace: watch("trace", env.trace) };
 }
 
-test("once close resolves nothing of the harness writes again: a stretch under way ends stopped, one that just ended is wholly ended, and a harness opened on the kept data finds every record whole", async () => {
+test("once close resolves nothing of the harness writes again: a stretch under way is left as a restart leaves it, one that just ended is wholly ended, and a harness opened on the kept data finds every record whole", async () => {
   const dir = await folder();
   const kept = await folder();
   const held = gate();
@@ -121,11 +122,11 @@ test("once close resolves nothing of the harness writes again: a stretch under w
   open.push(again);
   const views = await again.harness.sessions.standing(USER, CHAT);
   expect(views.find((view) => view.key === "gm")).toMatchObject({ stretches: 2, state: "idle", waiting: { words: 0, payloads: 0 }, last: { turn: "t1", status: "done", words: "Fixture ruling: the harbor is quiet." } });
-  expect(views.find((view) => view.key === "watch")).toMatchObject({ stretches: 1, state: "idle", waiting: { words: 0, payloads: 1 }, last: { turn: "t1", status: "stopped" } });
+  expect(views.find((view) => view.key === "watch")).toMatchObject({ stretches: 1, state: "idle", waiting: { words: 0, payloads: 1 }, last: { turn: "t1", status: "cut" } });
   expect((await again.harness.sessions.stretches(USER, CHAT, "t1")).map((stretch) => [stretch.key, stretch.status]).sort()).toEqual([
     ["gm", "done"],
     ["gm", "done"],
-    ["watch", "stopped"],
+    ["watch", "cut"],
   ]);
   await again.harness.close();
 });

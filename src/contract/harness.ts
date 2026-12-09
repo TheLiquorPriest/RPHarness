@@ -18,8 +18,12 @@ import type { ApprovalAnswer } from "./approvals";
 
 // ---------------------------------------------------------------- approvals
 
-/** What an answer did: reached the question that waited (its call goes on), or found it `settled` (answered already, or taken down) or `unknown` (no such question). */
-export type ApprovalDelivery = { answered: true } | { answered: false; why: "settled" | "unknown" };
+/**
+ * What an answer did: reached the question that waited (its call goes on), or found it `settled` (answered already,
+ * or taken down) or `unknown` (no such question), or was refused as the harness has closed, or is closing (`closed`):
+ * the question still waits, and is told again once its run is taken up after the next open.
+ */
+export type ApprovalDelivery = { answered: true } | { answered: false; why: "settled" | "unknown" | "closed" };
 
 /** The user's word on a question a call waits on (`ApprovalsPort.asked`), from whichever client he gave it in. */
 export interface ApprovalsApi {
@@ -807,12 +811,36 @@ export interface RunView {
   what: "turn" | "job" | "talk" | "stretch";
   agents: AgentRef[];
   started: number;
-  /** Whether it is held now: by the owner's pause, by all jobs held, or by a job that asks. */
+  /** Whether it is held now: by the owner's pause, by all jobs held, or by a job that asks; after a restart too. */
   held: boolean;
   /** The standing sessions at work in this run now, each once: a piece's run lists its own session, a job's run the session its agent stands for; a turn's run lists none. Empty where none. */
   sessions: SessionAtWork[];
   /** What it waits on now: the carry of its chat's earlier databases, as far as it is, or a process that reads its chat's database alone (`HeldWait`), and since when it waits. Absent where it waits on none. */
   waiting?: RunWait;
+}
+
+/** What a run waits on before its next request, or what one of its calls waits on, as the chat's record keeps it. */
+export type WaitOn =
+  /** A restart cut it; it goes on when the host goes on with its turn (`TurnRequest.resume`), when its session is told words (`LiveApi.tell`), or, for a job's run and work owed, by itself. */
+  | { on: "taken-up" }
+  /** Held by the owner's pause, by every job held, or by a job at its ask point. */
+  | { on: "hold"; reason: "paused" | "all" | "asking" }
+  /** A place among the chat's agents at once (`limits.chat.agentsAtOnce`). */
+  | { on: "place" }
+  /** A call that waits for words: what it said, the helpers it started, or what it listens for. */
+  | { on: "answer"; call: string; tool: string; from: string[] }
+  /** A call that waits for the user's word on an approval (`ApprovalsPort.asked`). */
+  | { on: "approval"; call: string; id: string };
+
+/** A run, or a call of it, that waits; read from the chat's record, in any process, after a restart too. */
+export interface WaitView {
+  run: string;
+  scope: RunScope;
+  what: RunView["what"];
+  agent: AgentRef;
+  wait: WaitOn;
+  /** When it began to wait, in milliseconds since 1970. */
+  since: number;
 }
 
 /** A run that waits on the carry of its chat's earlier databases (`CarryProgress`), since `since` (milliseconds since 1970): shaped as one more thing a run waits on. */
@@ -844,10 +872,10 @@ export interface LiveApi {
   running(user: string): RunView[];
   /** Sends every item of the runs that match, as it happens. The returned function stops it. */
   subscribe(filter: LiveFilter, listener: (item: LiveItem) => void): () => void;
-  /** Holds the user's run, every agent of it at its next call (C-19). False: he has no such run going on, or it was held already by his pause. Owner's presses only, or the agent the owner talks with, on his word in a talk (C-24). */
-  pause(user: string, run: string): boolean;
-  /** Lets his pause of the run go; false where there was none. Owner's presses only, or the agent the owner talks with, on his word in a talk (C-24). */
-  letGo(user: string, run: string): boolean;
+  /** Holds the user's run, every agent of it at its next call (C-19). False: he has no such run going on, or it was held already by his pause. Settles once the pause is kept where it outlasts a restart (a job's run's). Owner's presses only, or the agent the owner talks with, on his word in a talk (C-24). */
+  pause(user: string, run: string): Promise<boolean>;
+  /** Lets his pause of the run go; false where there was none. Settles once a pause kept past a restart is gone. Owner's presses only, or the agent the owner talks with, on his word in a talk (C-24). */
+  letGo(user: string, run: string): Promise<boolean>;
   /** Says something to the run's main agent, which hears it at its next call as the owner's words and the trace shows it (C-19); false: he has no such run, or the words are empty. Owner's presses only, or the agent the owner talks with, on his word in a talk (C-24). */
   say(user: string, run: string, words: string): boolean;
   /**
@@ -865,12 +893,19 @@ export interface LiveApi {
    * names a session); settles once they are stored. Owner's presses only.
    */
   tell(user: string, chat: string, to: string, words: string, options?: { wake?: boolean; urgent?: boolean; session?: string; turn?: string }): Promise<"at-work" | "inbox" | "woken" | "window" | false>;
-  /** Holds one standing session: its agent waits before its next request, a stretch begun meanwhile before its first, each emitting `paused`, and the call-level `resumed` when let go. False where it was held already or there is no such session. Owner's presses only. */
-  pauseSession(user: string, chat: string, key: string): boolean;
-  /** Lets his hold of one standing session go; false where there was none. Owner's presses only. */
-  letGoSession(user: string, chat: string, key: string): boolean;
-  /** Stops the stretch of one session under way, and what it started; its inbox and its work so far stay. False where no stretch of it is at work. Owner's presses only. */
-  stopSession(user: string, chat: string, key: string): boolean;
+  /** Holds one standing session: its agent waits before its next request, a stretch begun meanwhile before its first, each emitting `paused`, and the call-level `resumed` when let go. False where it was held already or there is no such session. Settles once the hold is kept past a restart. Owner's presses only. */
+  pauseSession(user: string, chat: string, key: string): Promise<boolean>;
+  /** Lets his hold of one standing session go; false where there was none. Settles once the hold kept past a restart is gone. Owner's presses only. */
+  letGoSession(user: string, chat: string, key: string): Promise<boolean>;
+  /**
+   * Stops the stretch of one session under way, and what it started; and its piece that a restart or a
+   * close left parked in its database, opening the database where no seat of this process has it open.
+   * Its inbox and its work so far stay. Answers once the stop has reached each: false where nothing of
+   * the session was at work or parked. Owner's presses only.
+   */
+  stopSession(user: string, chat: string, key: string): Promise<boolean>;
+  /** Everything of the user's that waits now, of one chat where `chat` is given: what a host shows as waiting, and reads to learn whether anything of a chat is at work. A read: it changes nothing and takes nothing up. */
+  waiting(user: string, chat?: string): Promise<WaitView[]>;
 }
 
 // ---------------------------------------------------------------- usage
@@ -1542,17 +1577,31 @@ export interface Harness {
    */
   telemetry(scope: RunScope): Promise<TelemetryStore | undefined>;
   /**
-   * Stops every run and job and waits for what RPH keeps to be written. A turn under way is stopped
-   * (its outcome `stopped`, as at the host's signal). A talk's run going on is stopped where it stands,
-   * as `TalksApi.stop` stops it, never waited for to its answer: its sink is told `stopped`, what it
-   * had done stays, and its message reads `unanswered` until the thread's next message's run takes it
-   * up. A running or asking
+   * Stops RPH in order and waits for what it keeps to be written; an orderly stop loses no more than a
+   * crash. A turn's, a talk's and a standing session's piece's run under way on a database is left where
+   * it stands, as a restart leaves it, never stopped: a model call under way is cut, the run is kept
+   * parked in its database, and the next open lists it (`LiveApi.waiting`, `resumable` with `parked:
+   * true`) and takes it up whole (`TurnRequest.resume`, the thread's next message, the session's next
+   * words). A turn's caller is told `closed` (its outcome `failed`, `ReplyError.code` `closed`, with
+   * the lead's last text), and so is a talk's sink; never waited for to an answer. A run the owner
+   * stopped stays stopped; one on a seat in memory, or not yet at work, is stopped. A running or asking
    * job whose run is on its root session's database, with `durable.resumeJobs` on and its start not
    * saying `afterRestart: "interrupted"`, is left as a crash leaves it, cleanly: its run stopped where
    * it stands, its database closed, its record kept as it stood (running, or asking with its
    * question), nothing told; the next start takes it up (`JobsApi`). Any other running job is kept as
    * interrupted (§13.5), stopped by `stopping`. A job that only waited is kept queued, and queued again
    * at the next start.
+   *
+   * From the moment `close` is called nothing new starts. A turn asked (`answer`) and a talk asked
+   * (`talk`) start nothing and are told `closed`, as one the close left is. `live.tell`, and
+   * `jobs.start`, `again`, `carryOn`, `resume`, `answer` and `tagCheck`, start nothing and fail at once
+   * with `HarnessClosed` (from `rp-harness/helpers`; `code` `harness_closed`, `entry` the member's
+   * name as written here: `live.tell`, `jobs.start`). A read of the jobs takes up nothing a restart
+   * left: it answers as the host's store keeps them. His word to a question is refused as `closed`
+   * (`ApprovalDelivery`). Once its close has begun, no session's database is opened for new work;
+   * once it has resolved, none is opened at all and none is held: a read that would open one fails
+   * with `HarnessClosed` (`entry` `database`), and a stop (`talks.stop`, `live.stopSession`) answers
+   * false, as nothing is at work. Every other read answers as before.
    */
   close(): Promise<void>;
 }

@@ -298,16 +298,31 @@ that time takes the file as it was.
   database could not take the removal (`unwritten`, with the failure's own words; `kept` where the
   forget stands and is finished at the chat's next open). `harness.sessions.compactStore(user, chat)`
   rewrites the chat's database whole, giving back the room forgets left.
-- **At shutdown,** `harness.close()`: it stops every turn (its outcome `stopped`) and every talk's
-  run where it stands, never waiting for an answer (the talk's sink is told `stopped`, what the run
-  had done stays, and its message reads `unanswered` until the thread's next message takes it up),
-  and waits for what RPH keeps to be written. A running or asking job goes on at
-  the next start, as after a crash, where the host gives the `durable` port and `durable.resumeJobs`
-  is on (its start not saying `afterRestart: "interrupted"`): its run is stopped where it stands, its
-  database closed with its work in it, and its record left as it stood (`running`, or `asking` with
-  its question, no `ended`), with no `job` event; the next start tells it `queued`, then `running`,
-  and traces `resumed` with `after: "restart"`. Any other running job is kept as interrupted
-  (`stoppedBy` `stopping`). A job that only waited is queued again at the next start.
+- **At shutdown,** `harness.close()`: a turn's, a talk's and a standing session's run that is at work
+  on a database is left where it stands, as a restart leaves it, never stopped. Its model call is
+  cut, its run is kept parked in the database, and the next start lists it (`live.waiting`,
+  `resumable` with `parked: true`) and takes it up whole: the turn gone on with, the thread's next
+  message, the session's next words. A question its call waits on stays kept and is told again by
+  the same id. The turn's caller and the talk's sink are told `closed`, never waited for to an
+  answer. A run the owner stops while the close goes on stays stopped. A run on a seat in memory, or
+  not yet at work, is stopped. A running or asking job goes on at the next start, as after a crash,
+  where the host gives the `durable` port and `durable.resumeJobs` is on (its start not saying
+  `afterRestart: "interrupted"`): its run is stopped where it stands, its database closed with its
+  work in it, and its record left as it stood (`running`, or `asking` with its question, no
+  `ended`), with no `job` event; the next start tells it `queued`, then `running`, and traces
+  `resumed` with `after: "restart"`. Any other running job is kept as interrupted (`stoppedBy`
+  `stopping`). A job that only waited is queued again at the next start.
+  - **Nothing starts once the close has begun.** A turn asked then (`answer`) and a talk asked then
+    (`talk`) start nothing and are told `closed`. `live.tell`, and `jobs.start`, `again`,
+    `carryOn`, `resume`, `answer` and `tagCheck`, fail at once with `HarnessClosed` (from
+    `rp-harness/helpers`, `code` `harness_closed`, `entry` the member's name). A read of the jobs
+    takes up nothing a restart left. The owner's word to a question is answered `closed`. Tell the
+    error by its code; its words are the user's `.prompts/harness-closed.md`.
+  - **No database is held once `close()` has resolved,** and none is opened after it. A read that
+    would open one fails with `HarnessClosed` (`entry` `database`); `talks.stop` and
+    `live.stopSession` answer `false`. A read or a write of a database still under way when the
+    close comes is waited for up to `durable.closeStepSeconds`; past that the database is closed
+    under it, and the log says so.
 
 ## Standing sessions and shared windows
 

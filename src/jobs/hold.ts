@@ -41,6 +41,26 @@ function sessionHold(user: string, chat: string, key: string): string {
 
 export class Holds {
   readonly #runs = new Map<string, RunState>();
+  /** What loads a user's holds kept past a restart, where something keeps them (the live hub's store); each user's load, once. */
+  #load: ((user: string) => Promise<void>) | undefined;
+  readonly #loaded = new Map<string, Promise<void>>();
+
+  /** Gives what loads a user's holds kept past a restart (the owner's pause of a session, of a job). */
+  loadWith(load: (user: string) => Promise<void>): void {
+    this.#load = load;
+  }
+
+  /** Settles once the user's holds kept past a restart are in, loaded at the first ask: asked before an agent of his makes its first request. */
+  ready(user: string): Promise<void> {
+    const load = this.#load;
+    if (load === undefined) return Promise.resolve();
+    let loaded = this.#loaded.get(user);
+    if (loaded === undefined) {
+      loaded = load(user);
+      this.#loaded.set(user, loaded);
+    }
+    return loaded;
+  }
 
   /**
    * The hold of one run, for the runner that works in it: a run that is not held or has gone is simply
@@ -60,6 +80,13 @@ export class Holds {
       get held(): boolean {
         return ids().some((id) => holds.held(id));
       },
+      get reason(): HoldReason | undefined {
+        for (const id of ids()) {
+          const reason = holds.reasonOf(id);
+          if (reason !== undefined) return reason;
+        }
+        return undefined;
+      },
       until: (signal: AbortSignal) => holds.#untilNone(ids, signal),
       said: (who: AgentRef) => holds.#taken(run, who),
       agent,
@@ -72,10 +99,20 @@ export class Holds {
       get held(): boolean {
         return holds.held(id);
       },
+      get reason(): HoldReason | undefined {
+        return holds.reasonOf(id);
+      },
       until: (signal: AbortSignal) => holds.#until(id, signal),
       said: (who: AgentRef) => holds.#taken(id, who),
       ...(agent !== undefined ? { agent } : {}),
     };
+  }
+
+  /** Why the run is held, the owner's pause first, then every job held, then a job's ask; none where it is not held. */
+  reasonOf(run: string): HoldReason | undefined {
+    const reasons = this.#runs.get(run)?.reasons;
+    if (reasons === undefined) return undefined;
+    return (["paused", "all", "asking"] as const).find((reason) => reasons.has(reason));
   }
 
   /** Holds one standing session of a chat apart (`LiveApi.pauseSession`): false where it was held already. */

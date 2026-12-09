@@ -47,8 +47,8 @@ import type { Clock, DurablePort, JsonValue, Log, Scope, SeatUnkept } from "../c
 import { carriedRecords, SeatCarryPending } from "./carry";
 import type { KeptWindow } from "../loop/window";
 import type { BegunStretch, HandedItems, InboxItem, LineOf, SessionKey, SessionRecord, SessionRecords, StretchEnd, StretchRan, StretchRecord, StretchStatus } from "../standing/api";
-import { itemsOf, type Seat } from "./seat";
-import { type HeldSeat, placeOf, type SeatOwner, type SeatSettings, type Seats } from "./seats";
+import { itemsOf, type RunAbout, type Seat } from "./seat";
+import { type HeldSeat, type HoldFor, placeOf, type SeatOwner, type SeatSettings, type Seats } from "./seats";
 import type { Message } from "@earendil-works/pi-ai";
 import { entriesOf, INPUT, type Item, natural, QUEUED, VIEW } from "./view";
 
@@ -210,6 +210,11 @@ function stateOf(seat: Seat): SeatState {
   return state;
 }
 
+/** The key of a standing session's conversation on its chat's seat. */
+function conversationKey(key: SessionKey): string {
+  return `standing:${key}`;
+}
+
 /** The records of a process's standing sessions, each on its chat's seat, held through the harness's seats and the host's port; every time they stamp is the host's `clock`'s. */
 export class StandingRecords implements SessionRecords {
   readonly #seats: Seats;
@@ -256,6 +261,21 @@ export class StandingRecords implements SessionRecords {
     return record;
   }
 
+  async stopParked(user: string, chat: string, key: SessionKey): Promise<boolean> {
+    // Once the harness has closed nothing is at work, and no database is opened to look.
+    if (this.#seats.ended) return false;
+    const owner = this.#owner(user, chat, key);
+    // A chat with no database has nothing parked: none is made by looking.
+    if (!existsSync(await placeOf(this.#port, owner))) return false;
+    const held = await this.#seats.hold(owner, this.#settings());
+    try {
+      const conversation = await held.seat.find(conversationKey(key), held.seat.own);
+      return conversation !== undefined && (await held.seat.stop(conversation, held.seat.own));
+    } finally {
+      await held.letGo();
+    }
+  }
+
   /**
    * Each stretch of the standing sessions `keys` with where its agent ran and as whom, as its record
    * says (`StretchRecord.ran`; none on a stretch an earlier build recorded): read alone, settling
@@ -299,6 +319,8 @@ class StandingRecord implements SessionRecord {
   readonly #clock: Clock;
   /** The seat each stretch begun here holds until it ends. */
   readonly #held = new Map<string, HeldSeat>();
+  /** The conversation each stretch begun here runs on, until it ends: what an owner's stop of one a close left names. */
+  readonly #conversations = new Map<string, number>();
   /** Each stretch's window to keep, the newest only, and its writes one after another. */
   readonly #windows = new Map<string, { pending?: JsonObject; chain: Promise<void> }>();
 
@@ -357,8 +379,9 @@ class StandingRecord implements SessionRecord {
     await this.#onSeat(stretch, (seat) => seat.harness.commit((tx) => this.#taking(tx, ids, stretch), seat.own));
   }
 
-  async begin(start: { turn: string; cause: StretchRecord["cause"]; line: LineOf; took: readonly string[]; ran?: StretchRan }): Promise<BegunStretch> {
-    const held = await this.#hold();
+  async begin(start: { turn: string; cause: StretchRecord["cause"]; line: LineOf; took: readonly string[]; ran?: StretchRan; about?: () => RunAbout | undefined }): Promise<BegunStretch> {
+    // Held by the stretch's work until it ends or is left.
+    const held = await this.#hold("work");
     const id = crypto.randomUUID();
     const state = stateOf(held.seat);
     // Live before it is written, so no settle of this process takes it for one an earlier process left.
@@ -415,8 +438,9 @@ class StandingRecord implements SessionRecord {
       }, seat.own);
       record.opening = record.took.length;
       recorded = true;
-      const loop = await seat.loop(conversation, { fresh: true, view }, seat.own);
+      const loop = await seat.loop(conversation, { fresh: true, view }, seat.own, start.about);
       this.#held.set(id, held);
+      this.#conversations.set(id, conversation);
       return {
         record: stretchRecord(record),
         loop,
@@ -501,10 +525,25 @@ class StandingRecord implements SessionRecord {
     } finally {
       if (held !== undefined) {
         this.#held.delete(stretch);
+        this.#conversations.delete(stretch);
         stateOf(held.seat).live.delete(stretch);
         held.release();
       }
     }
+  }
+
+  async stopLeft(stretch: string, run: string): Promise<boolean> {
+    const conversation = this.#conversations.get(stretch);
+    return conversation !== undefined && (await this.#seats.records?.stopAtOpen(this.#owner, conversation, run)) === true;
+  }
+
+  async leave(stretch: string): Promise<void> {
+    const held = this.#held.get(stretch);
+    if (held === undefined) return;
+    this.#held.delete(stretch);
+    this.#windows.delete(stretch);
+    stateOf(held.seat).live.delete(stretch);
+    await held.close();
   }
 
   async stretches(): Promise<StretchRecord[]> {
@@ -529,8 +568,8 @@ class StandingRecord implements SessionRecord {
   }
 
   /** The seat held, settled at its open: a stretch an earlier process left `working` is marked `cut` before anything else reads the record. */
-  async #hold(): Promise<HeldSeat> {
-    const held = await this.#seats.hold(this.#owner, this.#settings());
+  async #hold(holdFor: HoldFor = "step"): Promise<HeldSeat> {
+    const held = await this.#seats.hold(this.#owner, this.#settings(), holdFor);
     try {
       const state = stateOf(held.seat);
       state.settled ??= this.#settleOn(held.seat).then((settled) => void state.unanswered.push(...settled));
@@ -709,7 +748,7 @@ class StandingRecord implements SessionRecord {
   }
 
   #conversationKey(): string {
-    return `standing:${this.key}`;
+    return conversationKey(this.key);
   }
 
   #index(value: Readonly<JsonObject> | undefined): IndexDoc {

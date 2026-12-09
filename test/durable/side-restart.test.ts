@@ -92,7 +92,7 @@ if (process.env.SIDE_CHILD !== undefined) {
       const files = [...new Bun.Glob("files/**/rph.sqlite").scanSync({ cwd: dir, absolute: true })];
       expect(files).toHaveLength(1);
       const ended: { conversation: ConversationId; owner: string | undefined }[] = [];
-      const seat = await Seat.open({ file: files[0]!, restartLimit: 5, progressMs: 100, persistWithinMs: 1000, takenUp: () => false, ended: (conversation, owner) => ended.push({ conversation, owner }), report: () => undefined });
+      const seat = await Seat.open({ file: files[0]!, restartLimit: 5, progressMs: 100, persistWithinMs: 1000, ended: (conversation, owner) => ended.push({ conversation, owner }), report: () => undefined });
       try {
         const lead = await seat.find("s1", BACKGROUND_CONTEXT);
         const own: { conversation: ConversationId; owner: string | undefined }[] = [];

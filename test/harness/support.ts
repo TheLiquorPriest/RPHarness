@@ -8,6 +8,7 @@
 // whatever fails: a set-up that throws removes it, and the stage is closed when the test that made
 // it ends, whether or not the test closed it.
 import { onTestFinished } from "bun:test";
+import { existsSync } from "node:fs";
 import type { Provider } from "@earendil-works/pi-ai";
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -276,6 +277,8 @@ export function stageAt(dir: string, options: StageOptions): Promise<Stage> {
 async function staged(dir: string, options: StageOptions, hosted: (host: FolderHost) => void): Promise<Stage> {
   const files = join(dir, "files");
   const shipped = join(files, "defaults");
+  // A folder a process laid before (one killed, or closed, and this the one after it): that process numbered its ids from one as well, so this one's are its own, as a real host's never repeat.
+  const again = existsSync(join(dir, "host"));
   await cp(SHIPPED_GUIDANCE, shipped, { recursive: true });
   await layLead(shipped);
   if (options.drafted === true) await cp(DRAFTED, shipped, { recursive: true });
@@ -372,7 +375,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
     models: () => listed,
     ...(options.classifier !== undefined ? options.classifier.source : {}),
   };
-  const harnessOf = (over: Environment) => createTestHarness(options.around?.(over) ?? over, { ...(options.fetch !== undefined ? { fetch: options.fetch, ...(options.providers !== undefined ? { providers: options.providers } : {}) } : { models: scripted }), ids: () => `id-${(next += 1)}`, ...(options.ratios !== undefined ? { ratios: options.ratios } : {}), ...(options.pictures !== undefined ? { pictures: options.pictures } : {}) });
+  const harnessOf = (over: Environment) => createTestHarness(options.around?.(over) ?? over, { ...(options.fetch !== undefined ? { fetch: options.fetch, ...(options.providers !== undefined ? { providers: options.providers } : {}) } : { models: scripted }), ids: () => (again ? `id-${process.pid}-${(next += 1)}` : `id-${(next += 1)}`), ...(options.ratios !== undefined ? { ratios: options.ratios } : {}), ...(options.pictures !== undefined ? { pictures: options.pictures } : {}) });
   // The folder host hands the answers written beside its questions to the harness made over it.
   const made = (over: Environment) => {
     const fresh = harnessOf(over);

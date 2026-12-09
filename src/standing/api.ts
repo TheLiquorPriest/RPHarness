@@ -19,6 +19,7 @@ import type { ParentCall, RunTrace } from "../loop/trace";
 import type { LoopMaker, LoopToolResult } from "../loop/types";
 import type { KeptWindow, Window, WindowDeps } from "../loop/window";
 import type { TurnPrompt } from "../prompt/prompt";
+import type { RunAbout } from "../durable/seat";
 
 export type { StretchStatus };
 
@@ -137,12 +138,16 @@ export interface SessionRecord {
   waiting(line: LineOf): Promise<InboxItem[]>;
   /** Marks items taken by a stretch (at its start, at a request, or by `listen`). */
   take(ids: readonly string[], stretch: string): Promise<void>;
-  /** Begins a stretch on the line: its start by the line rule, recorded `working`. */
-  begin(start: { turn: string; cause: StretchRecord["cause"]; line: LineOf; took: readonly string[]; ran?: StretchRan }): Promise<BegunStretch>;
+  /** Begins a stretch on the line: its start by the line rule, recorded `working`. `about`: what its run is, kept on its seat while it works, for what a host is shown of it should a restart leave it to be taken up. */
+  begin(start: { turn: string; cause: StretchRecord["cause"]; line: LineOf; took: readonly string[]; ran?: StretchRan; about?: () => RunAbout | undefined }): Promise<BegunStretch>;
   /** Keeps the stretch's window as it stands, for its successor and after a restart. */
   keepWindow(stretch: string, kept: KeptWindow): void;
   /** Ends a stretch; one whose input is not in its work gives back every item it took to the inbox, untaken, in the order given, and holds nothing it was handed. */
   end(stretch: string, status: StretchStatus, end: StretchEnd): Promise<void>;
+  /** RPH stops in order while the stretch works: the seat it holds is closed under it, its run left parked and its record at work, as a restart leaves them; nothing of its end is written. */
+  leave(stretch: string): Promise<void>;
+  /** The owner stopped the stretch of `run` while RPH's close was leaving it: kept so that the database's next open ends that run before anything can take it up. Whether it was kept (none is once the close is done). */
+  stopLeft(stretch: string, run: string): Promise<boolean>;
   /** What the stretch was handed in its input, by name with each text's hash: its successors on its line hold them while their work holds that input. */
   handed(stretch: string, items: HandedItems): Promise<void>;
   /** A rule `repeat: once per session` given to the session in the stretch, by `<rule> <definition>`: never again to it on that stretch's line. */
@@ -161,6 +166,8 @@ export interface SessionRecords {
   exists(scope: Scope, key: SessionKey): Promise<boolean>;
   /** Opens a key's record, its index made at the first (its chat's database too, which a branched chat begins as a copy of its nearest ancestor's). */
   open(scope: Scope, key: SessionKey): Promise<SessionRecord>;
+  /** Stops the key's piece that a restart or a close left parked in its chat's database, opening it where no seat of this process has it open: whether there was one. Settles once it has ended. */
+  stopParked(user: string, chat: string, key: SessionKey): Promise<boolean>;
 }
 
 /** Opens a stretch's own window, restored from what its start kept. */
@@ -381,7 +388,8 @@ export interface StandingApi {
   tell(user: string, chat: string, key: SessionKey, words: string, options?: OwnerWords): Promise<"at-work" | "inbox" | "woken" | false>;
   pause(user: string, chat: string, key: SessionKey): boolean;
   letGo(user: string, chat: string, key: SessionKey): boolean;
-  stop(user: string, chat: string, key: SessionKey): boolean;
+  /** Stops the session's stretch at work here, or its piece parked in its database (`LiveApi.stopSession`). */
+  stop(user: string, chat: string, key: SessionKey): Promise<boolean>;
   /** Stops what the turn caused; its words stay, off every line without it. */
   turnLeft(scope: Scope): Promise<void>;
 }

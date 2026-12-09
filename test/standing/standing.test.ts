@@ -78,6 +78,10 @@ class FakeRecord implements SessionRecord {
     record.words = end.words;
     record.ended = 99;
   }
+  async leave(): Promise<void> {}
+  async stopLeft(): Promise<boolean> {
+    return false;
+  }
   async stretches(): Promise<StretchRecord[]> {
     this.reading?.(this.key);
     return this.kept;
@@ -206,6 +210,7 @@ function rig(options: { line?: boolean; played?: (plays: string) => Promise<void
       if (record === undefined) records.set(key, (record = new FakeRecord(key, scope.session, options.giving, options.beginning, options.reading)));
       return record;
     },
+    stopParked: async () => false,
   };
   const standing = new Standing({
     chat: options.line === true ? { line: async (scope, turns) => turns.map((turn) => (turn === "t2" && scope.turn === "t2b" ? null : turn === "t1" ? 0 : turn === scope.turn ? 1 : null)) } : {},
@@ -601,11 +606,11 @@ describe("a standing session's life", () => {
     expect(r.holds.of("run1").agent?.({ id: "gm", definition: "gm", key: "gm" }, run.scope)?.held).toBe(true);
     expect(r.standing.letGo(USER, CHAT, "gm")).toBe(true);
     expect(r.standing.atWork(own)).toMatchObject([{ state: "working" }]);
-    expect(r.standing.stop(USER, CHAT, "gm")).toBe(true);
+    expect(await r.standing.stop(USER, CHAT, "gm")).toBe(true);
     hold.resolve("cut short");
     await cause.settled();
     expect(r.records.get("gm")!.kept[0]!.status).toBe("stopped");
-    expect(r.standing.stop(USER, CHAT, "gm")).toBe(false);
+    expect(await r.standing.stop(USER, CHAT, "gm")).toBe(false);
     // A turn that left the path stops what it caused; its words stay.
     const second = deferred<string>();
     r.scripts.set("gm", async () => await second.promise);
@@ -623,7 +628,10 @@ describe("a standing session's life", () => {
     const r = rig({
       // The owner's stop lands once the work has ended, before the stretch goes on to its record.
       ended: (key) => {
-        stopped = r.standing.stop(USER, CHAT, key);
+        // The stop reaches the stretch at once; its answer settles after.
+        void r.standing.stop(USER, CHAT, key).then((answer) => {
+          stopped = answer;
+        });
       },
     });
     expect(await r.standing.tell(USER, CHAT, "gm", "go", {})).toBe("woken");

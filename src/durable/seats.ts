@@ -35,8 +35,9 @@ import type { Models } from "@earendil-works/pi-ai";
 import type { ImageProcessor } from "@earendil-works/pi-durable/tools";
 import type { ApprovalSettled, ApprovalsPort, CarryProgress, CompactView, DurablePort, EarlierStore, ForgetView, Log, RunScope, SeatUnkept, StoreCopy } from "../contract";
 import type { DataMisfit } from "../loop/check";
+import type { RunRecords } from "./runs";
 import { compactChat, finishForgets, type ForgetHooks, forgetSession, type Owners, takenBy, type TakenOutside } from "./forget";
-import { Seat, type SeatOptions, type SeatTelemetry } from "./seat";
+import { type RunEntry, Seat, type SeatOptions, type SeatTelemetry } from "./seat";
 import type { SpentAside } from "../loop/types";
 import { carriedRecords, carryEarlier, type CarriedRecord, type Uncarried, writtenAt } from "./carry";
 import { copyDatabase, copyEarlier, copyShared, openBunSqlite, SeatHeld } from "./sqlite";
@@ -86,7 +87,7 @@ export interface SeatSettings {
   carryCommitBytes?: number;
   /** How much the process may grow by while a carry runs before the memory it no longer needs is given back; absent: 64 MiB. */
   carryRoomBytes?: number;
-  /** Whether a job's run a restart cut off is left for the job to take up; every other cut-off run is ended at the open. */
+  /** Whether a job's run a restart cut off goes on by itself at the next start (`durable.resumeJobs`); else the job is kept as interrupted, and its run ended. */
   resumeJobs: boolean;
   /** SQLite's `synchronous`. */
   synchronous: "normal" | "full";
@@ -96,6 +97,8 @@ export interface SeatSettings {
   heldWaitMs?: number;
   /** The WAL's pages before SQLite folds it into the file; absent: only at close. */
   checkpointPages?: number;
+  /** Milliseconds the harness's close waits for a step on a database (`durable.closeStepSeconds`) before it closes the database under it; absent: ten seconds. */
+  closeStepMs?: number;
   /** Pi's telemetry kept beside each database where the host keeps none (`telemetry.*`): days kept (0: none, and no file), and finished records that may wait to be stored. Absent: none kept. */
   telemetry?: { keepDays: number; queuedSpans: number; sinkWaitMs: number };
 }
@@ -119,6 +122,8 @@ export type CopyOwner = { user: string; chat: string } | { user: string; session
 export interface HeldSeat {
   seat: Seat;
   release(): void;
+  /** Lets it go, as `release`, and settles once nothing of this harness holds its database open where the harness is closing (its last hold's release closes it then); else at once. */
+  letGo(): Promise<void>;
   /**
    * The chat's earlier roots its database's last open could not carry, once: the first run that asks
    * after that open tells them on its trace, and every later ask answers none until the next open.
@@ -136,7 +141,11 @@ export interface HeldSeat {
 interface Open {
   seat: Promise<Seat>;
   holds: number;
+  /** Of its holds, those of work (`HoldFor` `work`): what the harness's close closes the seat under, once every other hold is let go. */
+  work: number;
   timer: Timer | undefined;
+  /** Settles once the seat is closed. */
+  closed: PromiseWithResolvers<void>;
   /** Whose it is: a chat's, or a root session's of no chat, as its log lines name it; its user; and whether it writes (a host that reads alone opens to read). */
   chat: boolean;
   user: string;
@@ -152,6 +161,14 @@ interface Carrying {
   progress?: CarryProgress;
   watchers: Set<(progress: CarryProgress) => void>;
 }
+
+/**
+ * What a hold is for: the work of a turn, a talk, a job or a piece of a standing session (`work`),
+ * which the harness's close stops or leaves where it stands, so its seat is closed under it once
+ * nothing else holds it; or a step that lets go of it once done (`step`: a read, a write, a stop
+ * that opens a database to stop a run there), which the close waits for.
+ */
+export type HoldFor = "work" | "step";
 
 /** Every seat of the process, by its database's real path. */
 const OPEN = new Map<string, Open>();
@@ -234,6 +251,28 @@ export class Seats {
 
   /** How a seat is opened: `Seat.open`, but for a test that must see what pi durable reports. */
   readonly #open: (options: SeatOptions) => Promise<Seat>;
+  /** Where what is at work or waits on each database is kept, for a read of what waits with the database closed; none: nowhere. */
+  readonly records: RunRecords | undefined;
+
+  /** The harness is closing: a seat is closed at its last hold's release, never kept idle. */
+  #closing = false;
+  /** The harness's close has begun (`begin`): no seat is held for new work. */
+  #begun = false;
+  /** The harness has closed: no database is opened again. */
+  #ended = false;
+  /** What a hold is refused with once the harness is closing (new work) or closed (anything): the harness's own error for it. */
+  readonly #refused: ((owner: SeatOwner) => Promise<Error>) | undefined;
+  /** Each database's root session, by its real path: what a close that leaves a step behind names. */
+  readonly #owners = new Map<string, SeatOwner>();
+  /** The databases a close closed under a step, said once each. */
+  readonly #leftUnder = new Set<string>();
+  /** Who waits for a hold to be let go while the harness closes. */
+  readonly #released = new Set<() => void>();
+
+  #wake(): void {
+    for (const resolve of this.#released) resolve();
+    this.#released.clear();
+  }
 
   /** The pi-ai models of each user, which his seats' conversations find their models in (`SeatOptions.models`); none: each as its agent's loop holds it. */
   readonly #models: ((user: string) => Models) | undefined;
@@ -243,25 +282,30 @@ export class Seats {
   /** The harness's picture processor for each user, which each of his seats fits its calls' pictures with (`SeatOptions.pictures`). */
   readonly #pictures: ((user: string) => ImageProcessor) | undefined;
 
-  /** `port`: the host's place for each chat's database and each root session's of no chat; none, and every seat is in memory. `models`: each user's pi-ai models (the model source's `models`). */
-  constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options), models?: (user: string) => Models, approvals?: ApprovalsPort, telemetry?: TelemetryContext, pictures?: (user: string) => ImageProcessor) {
-    this.#pictures = pictures;
+  /**
+   * `port`: the host's place for each chat's database and each root session's of no chat; none, and every seat is in memory.
+   * `models`: each user's pi-ai models (the model source's `models`). `refused`: the error a hold is refused with once the harness is closing (one for new work) or has closed (any). `records`: where what is at work
+   * or waits on each database is kept. `approvals`: the host's questions' port, told a question taken down. `pictures`: the harness's picture processor for each user, which each of his seats fits its calls' pictures with. `telemetry`: the host's own telemetry (`Environment.telemetry`); none, and the harness keeps its own.
+   */
+  constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options), means: { models?: (user: string) => Models; records?: RunRecords; approvals?: ApprovalsPort; telemetry?: TelemetryContext; pictures?: (user: string) => ImageProcessor; refused?: (owner: SeatOwner) => Promise<Error> } = {}) {
+    this.#pictures = means.pictures;
+    this.#refused = means.refused;
     this.#port = port;
     // Nothing reaches the host's telemetry but through the harness's own context (`telemetry-guard.ts`); one the harness made already is that context.
-    this.#telemetry = telemetry !== undefined ? guardedLive(telemetry, (text, fields) => log.warn(text, fields), () => this.latest.telemetry?.sinkWaitMs) : undefined;
+    this.#telemetry = means.telemetry !== undefined ? guardedLive(means.telemetry, (text, fields) => log.warn(text, fields), () => this.latest.telemetry?.sinkWaitMs) : undefined;
     this.#log = log;
     this.latest = settings;
     this.#open = open;
+    this.records = means.records;
     this.roots = undefined;
     this.named = undefined;
     this.outside = undefined;
     this.settingsOf = undefined;
     this.ancestors = undefined;
     this.carrying = undefined;
-    this.#models = models;
-    this.#approvals = approvals;
+    this.#models = means.models;
+    this.#approvals = means.approvals;
   }
-
   /** The host's questions' port: what a question taken down is told to. */
   readonly #approvals: ApprovalsPort | undefined;
 
@@ -370,6 +414,12 @@ export class Seats {
     return (this.#working.get(sessionKey(owner)) ?? 0) > 0;
   }
 
+  /** Whether the database of the root session's seat (its chat's) is open in this process: something works on it, or it waits out `durable.idleSeconds`. Asks the host nothing. */
+  opened(owner: SeatOwner): boolean {
+    const file = this.#files.get(seatKey(owner));
+    return file !== undefined && (OPEN.has(file) || CLOSING.has(file));
+  }
+
   /** The root sessions of the chat that something works on now in this process, as `live` answers for each. */
   working(user: string, chat: string): string[] {
     const out: string[] = [];
@@ -386,10 +436,12 @@ export class Seats {
    * else in memory. A hold that fails is known for one (`failedOpen`), with the database's path where
    * it was found.
    */
-  async hold(owner: SeatOwner, settings: SeatSettings, signal?: AbortSignal): Promise<HeldSeat> {
+  async hold(owner: SeatOwner, settings: SeatSettings, holdFor: HoldFor = "step", signal?: AbortSignal): Promise<HeldSeat> {
     if (this.#port === undefined) return this.memory(owner, settings);
+    // Once the harness is closing no seat is held for new work, and once it has closed no database is opened at all.
+    if (this.#ended || (this.#begun && holdFor === "work")) throw this.#refused !== undefined ? await this.#refused(owner) : new Error("The harness is closed.");
     let held: HeldSeat;
-    const holding = this.#holding(this.#port, owner, settings);
+    const holding = this.#holding(this.#port, owner, settings, holdFor);
     try {
       // A stop ends the wait at once (for another process, or a carry): the open goes on for whoever else waits on it, and what it holds for this one is let go.
       held = signal === undefined ? await holding : await Promise.race([holding, stoppedBy(signal)]);
@@ -653,6 +705,7 @@ export class Seats {
     const real = realFile(await placeOf(port, owner), false);
     let held: HeldSeat;
     try {
+      await this.#shut(owner);
       held = await this.#holding(port, owner, this.latest);
     } catch (error) {
       // Another process holds the chat's database past the wait for it: refused, nothing taken.
@@ -694,6 +747,7 @@ export class Seats {
     const owner = { user, chat, session: "" };
     const file = port !== undefined ? await placeOf(port, owner) : undefined;
     if (port === undefined || file === undefined || !isFile(file) || port.readOnly === true) return { refused: "none" };
+    await this.#shut(owner);
     const held = await this.#holding(port, owner, this.latest);
     try {
       const real = realFile(file, false);
@@ -701,6 +755,11 @@ export class Seats {
     } finally {
       held.release();
     }
+  }
+
+  /** Once the harness has closed no database is opened: what asks is refused as `hold` refuses it. */
+  async #shut(owner: SeatOwner): Promise<void> {
+    if (this.#ended) throw this.#refused !== undefined ? await this.#refused(owner) : new Error("The harness is closed.");
   }
 
   /** What finishing a forget of the chat is told (`ForgetHooks`). */
@@ -728,6 +787,10 @@ export class Seats {
         uncount();
         held.release();
       },
+      letGo: async () => {
+        uncount();
+        await held.letGo();
+      },
       close: async () => {
         uncount();
         await held.close();
@@ -740,7 +803,7 @@ export class Seats {
     const key = seatKey(owner);
     let open = this.#memory.get(key);
     if (open === undefined) {
-      const opening: Open = { seat: Promise.resolve(undefined as never), holds: 0, timer: undefined, chat: owner.chat !== undefined, user: owner.user, writes: false };
+      const opening: Open = { seat: Promise.resolve(undefined as never), holds: 0, work: 0, timer: undefined, closed: Promise.withResolvers<void>(), chat: owner.chat !== undefined, user: owner.user, writes: false };
       opening.seat = this.#open({
         memory: true,
         ...(owner.chat !== undefined ? { chat: owner.chat } : {}),
@@ -794,6 +857,12 @@ export class Seats {
         // Nothing works on it now, and nothing of it is kept: it is closed.
         if (held.holds === 0) void drop();
       },
+      letGo: async () => {
+        if (released) return;
+        released = true;
+        held.holds -= 1;
+        if (held.holds === 0) await drop();
+      },
       close: async () => {
         released = true;
         await drop();
@@ -801,24 +870,31 @@ export class Seats {
     };
   }
 
-  async #holding(port: DurablePort, owner: SeatOwner, given: SeatSettings): Promise<HeldSeat> {
+  async #holding(port: DurablePort, owner: SeatOwner, given: SeatSettings, holdFor: HoldFor = "step"): Promise<HeldSeat> {
     // The user's own settings, read each time: the first open of a process takes them as every later one does, whoever holds it.
     const settings = (await this.settingsOf?.(owner.user)) ?? given;
     this.latest = settings;
     const readOnly = port.readOnly === true;
     const file = realFile(await placeOf(port, owner), !readOnly);
     this.#files.set(seatKey(owner), file);
+    this.#owners.set(file, owner);
     this.#mine.add(file);
     // Checked again after each wait, and the seat made at once after the last check, so no copy or close begins between.
     while (OPEN.get(file) === undefined && CLOSING.has(file)) await CLOSING.get(file);
+    // The runs the owner stopped while a close left them, which the open ends first.
+    let stops: ReadonlyMap<number, ReadonlySet<string>> = new Map();
+    if (OPEN.get(file) === undefined && !readOnly && this.records !== undefined) {
+      stops = await this.records.stopsOf(owner);
+      while (OPEN.get(file) === undefined && CLOSING.has(file)) await CLOSING.get(file);
+    }
     let open = OPEN.get(file);
     if (open === undefined) {
-      const opening: Open = { seat: Promise.resolve(undefined as never), holds: 0, timer: undefined, chat: owner.chat !== undefined, user: owner.user, writes: !readOnly };
+      const opening: Open = { seat: Promise.resolve(undefined as never), holds: 0, work: 0, timer: undefined, closed: Promise.withResolvers<void>(), chat: owner.chat !== undefined, user: owner.user, writes: !readOnly };
       const roots = owner.chat !== undefined && !readOnly ? this.roots : undefined;
       const pageBytes = owner.chat !== undefined ? settings.pageBytes : settings.ownPageBytes;
       // A branched chat's database, the first time it is opened, begins as a copy of its nearest ancestor's, where it has no earlier build's of its own to carry.
       const begun = owner.chat !== undefined && !readOnly && !isFile(file) ? this.#branch(port, file, { ...owner, chat: owner.chat }, settings) : Promise.resolve();
-      opening.seat = begun.then(() => this.#pastReaders(file, owner, readOnly, settings, () => this.#open({
+      const opened = begun.then(() => this.#pastReaders(file, owner, readOnly, settings, () => this.#open({
         file,
         ...(owner.chat !== undefined ? { chat: owner.chat } : {}),
         telemetry: this.#telemetryOf(settings, file, readOnly),
@@ -833,12 +909,17 @@ export class Seats {
         ...(readOnly ? { readOnly: true } : {}),
         ...this.#modelsOf(owner.user),
         ...(this.#pictures !== undefined ? { pictures: this.#pictures(owner.user) } : {}),
-        takenUp: (kind) => settings.resumeJobs && kind === "rph.job",
+        ended: (conversation, kind, earlier) => {
+          const fields = { file, conversation, ...(kind !== undefined ? { owner: kind } : {}) };
+          if (earlier) this.#log.warn("A run an earlier build left at work was ended as its database was opened; the turn, job, talk or standing session it was part of goes on from its record, where it can still be gone on with.", fields);
+          else this.#log.info("A run a restart cut off was ended as its database was opened: it ran beneath a call, or apart from any call, and no such run is taken up again.", fields);
+        },
         unkept: (conversation, of, error) => this.#unkept(conversation, of, error),
         misfit: (tool, misfit) => this.#misfit(tool, misfit),
-        lost: (conversation, kind, model) => this.#log.warn("A run taken up after a restart was ended: the model it ran on is no longer among its user's. What it was part of goes on in a new run, on the model its agent has now.", { file, conversation, ...(kind !== undefined ? { owner: kind } : {}), model }),
-        ended: (conversation, kind, earlier) =>
-          this.#log.warn(earlier ? "A run an earlier build left at work was ended as its database was opened; the turn, job, talk or standing session it was part of goes on from its record, where it can still be gone on with." : "A run a restart cut off was ended when its database was opened again: nothing takes it up after a restart.", { file, conversation, ...(kind !== undefined ? { owner: kind } : {}) }),
+        ...(stops.size > 0 ? { stopsAtOpen: stops } : {}),
+        stopped: (conversation, kind) => this.#log.info("A run the owner stopped while the harness was closing was ended as its database was opened.", { file, conversation, ...(kind !== undefined ? { owner: kind } : {}) }),
+        cutOff: (conversation, about, times) => this.#log.warn("A run was cut off by a restart as many times in a row as durable.restartLimit allows and was ended as its database was opened; the turn, talk or standing session it was part of goes on from its record.", { file, conversation, what: about.what, run: about.run, times }),
+        ...(this.records !== undefined ? { runs: (entries: RunEntry[]) => this.records?.keep(owner, entries) ?? Promise.resolve(true) } : {}),
         report: (report) => {
           const error = report.error instanceof Error ? report.error.message : String(report.error);
           // A model call RPH's stop cut off while the model answered is no failure of the database: the call is ended there, and the work goes on from what it holds.
@@ -892,6 +973,8 @@ export class Seats {
         }
         return seat;
       });
+      // Its stops ended, they are let go.
+      opening.seat = stops.size > 0 ? opened.then(async (seat) => (await this.records?.clearStops(owner), seat)) : opened;
       open = opening;
       OPEN.set(file, open);
       open.seat.catch(() => {
@@ -902,14 +985,44 @@ export class Seats {
     clearTimeout(held.timer);
     held.timer = undefined;
     held.holds += 1;
+    if (holdFor === "work") held.work += 1;
     let seat: Seat;
     try {
       seat = await held.seat;
     } catch (error) {
       held.holds -= 1;
+      if (holdFor === "work") held.work -= 1;
       throw error;
     }
     let released = false;
+    const release = (): void => {
+      if (released) return;
+      released = true;
+      held.holds -= 1;
+      if (holdFor === "work") held.work -= 1;
+      // The close waits for every step's hold to be let go.
+      if (this.#closing && holdFor === "step") this.#wake();
+      if (held.holds > 0 || OPEN.get(file) !== held) return;
+      // While the harness closes, a seat nothing holds is closed at once: nothing of it stays open past the close, whenever its last hold began.
+      if (this.#closing) {
+        this.#drop(file, held);
+        this.#wake();
+        return;
+      }
+      // Nothing works on it now: the loops of the work that ended are let go, and the seat is closed once it has stayed idle.
+      seat.forget();
+      // One opened to be read alone holds the whole database while it is open: it is let go as soon as the read is done, so it keeps a writer waiting no longer than its read.
+      if (!held.writes) {
+        this.#drop(file, held);
+        return;
+      }
+      if (settings.idle === undefined) return;
+      held.timer = setTimeout(() => {
+        if (held.holds > 0 || OPEN.get(file) !== held) return;
+        this.#drop(file, held);
+      }, settings.idle);
+      held.timer.unref?.();
+    };
     return {
       seat,
       untold: () => {
@@ -917,24 +1030,11 @@ export class Seats {
         held.uncarried = undefined;
         return untold;
       },
-      release: () => {
-        if (released) return;
-        released = true;
-        held.holds -= 1;
-        if (held.holds > 0 || OPEN.get(file) !== held) return;
-        // Nothing works on it now: the loops of the work that ended are let go, and the seat is closed once it has stayed idle.
-        seat.forget();
-        // One opened to be read alone holds the whole database while it is open: it is let go as soon as the read is done, so it keeps a writer waiting no longer than its read.
-        if (!held.writes) {
-          this.#drop(file, held);
-          return;
-        }
-        if (settings.idle === undefined) return;
-        held.timer = setTimeout(() => {
-          if (held.holds > 0 || OPEN.get(file) !== held) return;
-          this.#drop(file, held);
-        }, settings.idle);
-        held.timer.unref?.();
+      release,
+      letGo: async () => {
+        release();
+        // While the harness closes, a step answers once its database is closed again, whoever let go of it last.
+        if (this.#closing) await held.closed.promise;
       },
       close: async () => {
         this.#drop(file, held);
@@ -1007,6 +1107,7 @@ export class Seats {
       .catch((error: unknown) => this.#log.error(open.chat ? "A chat's database could not be closed." : "A session's database could not be closed.", { file, error: error instanceof Error ? error.message : String(error) }))
       .finally(() => {
         if (CLOSING.get(file) === closed) CLOSING.delete(file);
+        open.closed.resolve();
       });
     CLOSING.set(file, closed);
   }
@@ -1102,15 +1203,68 @@ export class Seats {
   }
 
   /** The harness is closing: every seat it opened or held that nothing holds now is closed, and waited for. */
-  async close(): Promise<void> {
-    for (const file of this.#mine) {
-      const open = OPEN.get(file);
-      if (open !== undefined && open.holds === 0) this.#drop(file, open);
-    }
+  /** The harness's close begins: from now a seat is closed at its last hold's release, a step's `letGo` answers once its database is closed, and no seat is held for new work. */
+  begin(): void {
+    this.#closing = true;
+    this.#begun = true;
+  }
+
+  /** Whether the harness has closed: nothing opens a database now. */
+  get ended(): boolean {
+    return this.#ended;
+  }
+
+  /**
+   * Closes every seat over a database this harness opened, and waits until none is open. A seat a
+   * step holds (a read, an owner's stop that opens a database to stop a run there) is closed once the
+   * step lets it go, as is one a step opens while the close goes on; one only work holds (work the
+   * harness's close has already stopped or left where it stands) is closed under it, as a restart
+   * leaves it. A step not let go within `durable.closeStepSeconds` has its database closed under it,
+   * which the log says once for that database. So nothing of the harness holds a database once this
+   * resolves. Asked again, it does the same for what was opened since. `last`: the harness's close is
+   * done with it, and no database is opened again.
+   */
+  async close(last = false): Promise<void> {
+    this.#closing = true;
     const memory = [...this.#memory].filter(([, open]) => open.holds === 0);
     for (const [key] of memory) this.#memory.delete(key);
-    await Promise.allSettled([...[...this.#mine].map((file) => CLOSING.get(file)), ...memory.map(([, open]) => open.seat.then((seat) => seat.close()))]);
+    const memoryClosed = Promise.allSettled(memory.map(([, open]) => open.seat.then((seat) => seat.close())));
+    const waitMs = this.latest.closeStepMs ?? 10_000;
+    const until = Date.now() + waitMs;
+    for (;;) {
+      const late = Date.now() >= until;
+      for (const file of this.#mine) {
+        const open = OPEN.get(file);
+        if (open === undefined) continue;
+        if (open.holds === open.work) this.#drop(file, open);
+        else if (late) {
+          // A step past its time: its database is closed under it, and that is said once.
+          if (!this.#leftUnder.has(file)) {
+            this.#leftUnder.add(file);
+            const owner = this.#owners.get(file);
+            this.#log.warn("A close stopped waiting for a step on a chat's database and closed the database under it.", { user: owner?.user ?? "", chat: owner?.chat ?? "", seconds: waitMs / 1000 });
+          }
+          this.#drop(file, open);
+        }
+      }
+      const held = [...this.#mine].some((file) => OPEN.has(file));
+      let timer: Timer | undefined;
+      const released = held
+        ? new Promise<void>((resolve) => {
+            this.#released.add(resolve);
+            timer = setTimeout(resolve, Math.max(0, until - Date.now()));
+          })
+        : undefined;
+      await Promise.allSettled([...this.#mine].map((file) => CLOSING.get(file)));
+      if (released === undefined) break;
+      await released;
+      clearTimeout(timer);
+    }
+    await memoryClosed;
+    // What the seats told of their runs is kept before the close is done.
+    await this.records?.settled();
     this.#files.clear();
+    if (last) this.#ended = true;
   }
 }
 

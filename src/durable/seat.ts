@@ -53,13 +53,15 @@ import { createAssistantMessageEventStream, toToolDeclaration } from "@earendil-
 import { createModels } from "@earendil-works/pi-ai/models";
 import { AgentDoc, createRegistry, defineDoc, defineDocFamily, defineExtension, defineSignal, defineTask, defineTool, GenerationTask, Harness, hook, hookTask, LiveDoc, ProviderDoc, ToolTask, wrapTool, type AfterToolsDecision, type AgentChange, type HookApi, type AnyTask, type Conversation, type ConversationId, type EntryRecord, type Extension, type JsonObject, type Registry, type Report, type ToolExecutionApi, type ToolExecutionResult, type ToolPark, type ToolRegistration, type ToolTaskInput } from "@earendil-works/pi-durable";
 import { CURRENT_SQLITE_SCHEMA_VERSION, SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
+import { obj } from "@earendil-works/pi-schema";
+import type { AgentRef, RunScope, WaitOn } from "../contract";
 import type { TeamLoops } from "../agents/team";
 import type { AgentSpan } from "../loop/telemetry";
 import { type DataMisfit, dataMisfit, handedOnly, unreadSchema } from "../loop/check";
 import { ASKED, LANES as LANES_KEPT, QUESTION, questionId, SETTLED } from "../loop/questions";
-import { bool, obj, opt, str } from "@earendil-works/pi-schema";
-import type { ApprovalSettled, JsonValue, RunScope, ToolContent } from "../contract";
-import { isEmptyAnswer, type CallCounts, type CallPass, type FoundCall, type LoopCalls, type LoopHeldTool, type LoopMaker, type LoopOptions, type RepeatsKept, type RepeatsRow, type SpentAside } from "../loop/types";
+import { bool, opt, str } from "@earendil-works/pi-schema";
+import type { ApprovalSettled, JsonValue, ToolContent } from "../contract";
+import { isEmptyAnswer, type CallCounts, type CallPass, type FoundCall, type GateHold, type LoopCalls, type LoopHeldTool, type LoopMaker, type LoopOptions, type RepeatsKept, type RepeatsRow, type SpentAside } from "../loop/types";
 import { DurableLoop, FITTED, FOUND_DETAILS, FOUND_FAILED, FOUND_READ } from "./loop";
 import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit";
 import type { ImageProcessor } from "@earendil-works/pi-durable/tools";
@@ -94,20 +96,37 @@ interface SeatRunOptions {
   /** How long such pieces may wait in memory before they are stored (`durable.persistWithinMs`): what a crash may lose of an answer. */
   persistWithinMs: number;
   /**
-   * Whether a run a restart cut off is left for its owner to take up, by the kind of the task that
-   * owns its conversation (`rph.job` for a job's first agent; none for a turn's or a talk's). Every
-   * other run the open finds under way is ended at once, before anything else runs: nothing will
-   * take it up. None: every such run is ended. The harness keeps a job's where `durable.resumeJobs` is on.
+   * Told of each run the open ended because nothing can take it up: its conversation and the kind of
+   * the task that owns it (none for one nobody owns). Every other run the open finds under way is left
+   * as pi durable keeps it, and parks before its next request until a run of this process takes it
+   * up (`run`): a turn's, a piece's, a talk's, a job's first agent's. Those it ends are the runs
+   * beneath a call (a helper, a reader, a fork, a kept agent), whose call a restart answered as cut
+   * off, and the runs apart from any call (the writer, a judge, a tag check, a compaction's), whose
+   * next run is made in a conversation of its own. `earlier`: a run no work of this build began, which
+   * it ends whoever would take it up: one on the model an earlier build gave every conversation, and
+   * one whose conversation has no record of what its run is (a build before this one wrote none).
    */
-  takenUp?(owner: string | undefined): boolean;
-  /** Told of each run the open ended so: its conversation, the kind of the task that owns it (none for a turn's or a talk's), and whether an earlier build left it, on the seat's own model then (ended whoever would take it up). */
   ended?(conversation: ConversationId, owner: string | undefined, earlier: boolean): void;
   /**
-   * Told of a run the open left to be taken up that pi durable ended because the model it ran on
-   * (`provider/modelId`) is no longer among the user's (`no_model`): its conversation and the kind of
-   * the task that owns it. Told as its agent's loop goes on with a new run, once.
+   * Told of each run the open ended because RPH stopping cut it off `restartLimit` times in a row
+   * (`durable.restartLimit`), counted at each open that finds it cut and begun again from naught once it
+   * takes an answer: a turn's, a piece's or a talk's (a job's ends by pi durable's own count). What it
+   * is, and how many times. What it was part of goes on from its record, as after any run the open ends.
    */
-  lost?(conversation: ConversationId, owner: string | undefined, model: string): void;
+  cutOff?(conversation: ConversationId, about: RunAbout, times: number): void;
+  /**
+   * Told the runs of the seat at work or waiting, each time that list changes, for the record a host's
+   * read of what waits finds after the seat has closed (`RunEntry`); answers, once the store has
+   * answered, whether it kept the list. A run is listed, and its list written, before it is submitted,
+   * and let go once the database holds it no more: a kill leaves a record that says more than the
+   * database, never less. A list the store refused is written again at each round of a run, until
+   * one is kept: the run still goes out, since a store that fails does not stop play.
+   */
+  runs?(entries: RunEntry[]): Promise<boolean>;
+  /** The runs the owner stopped while RPH's close left them, by their ids, by their conversations (`RunRecords.stopAtOpen`): the open ends each first, before anything can take it up, and only while its conversation's run is that run. */
+  stopsAtOpen?: ReadonlyMap<number, ReadonlySet<string>>;
+  /** Told of each run the open ended because the owner stopped it while RPH's close left it. */
+  stopped?(conversation: ConversationId, owner: string | undefined): void;
   /** Told of a warm read's or a picture's spend that could not be kept with its conversation (`spent`): the run's and the day's records still count it. */
   unkept?(conversation: ConversationId, of: SpentAside["of"], error: unknown): void;
   /** Failures pi durable reports that fail no call of RPH's: a hook that threw, a task that faulted, the storage failing. */
@@ -142,7 +161,7 @@ export interface SqliteSeatOptions extends SeatRunOptions {
   checkpointPages?: number;
   /** Opened to read alone: nothing is made, written, taken up or stopped. */
   readOnly?: boolean;
-  /** A copy of the harness's own, which nothing keeps (a carry's): moved to pi durable's schema with no copy of it kept beside it first. */
+  /** A copy of the harness's own, which nothing keeps (a carry's): moved to pi durable's schema with no copy of it kept beside it first, and read as it lies: its open ends no run and starts none. */
   ownCopy?: true;
 }
 
@@ -246,6 +265,57 @@ export const KEYS = defineDocFamily<{ id: number }, number>({
   checkpointWhen: () => true,
 });
 
+/** What a run of the seat is, for what a host is shown of it while it waits: given by the work that runs it (`loop`'s `about`), and kept in the database. */
+export interface RunAbout {
+  run: string;
+  what: "turn" | "job" | "talk" | "stretch";
+  scope: RunScope;
+  agent: AgentRef;
+}
+
+/** A run of the seat at work or waiting: what it is, its conversation, since when it is so, and what it waits on, where it waits. */
+export interface RunEntry extends RunAbout {
+  conversation: number;
+  since: number;
+  wait?: WaitOn;
+}
+
+/** Each conversation's run, as the work that ran it last said what it is: what a run a restart left is shown as. */
+const ABOUT = defineDocFamily<JsonObject, JsonObject>({
+  kind: "rph.about",
+  version: 1,
+  scope: "session",
+  family: true,
+  initial: (about) => ({ ...about }),
+  checkpointWhen: () => true,
+});
+
+/** The conversations made for one run apart from any call (`side`): a restart ends their run, as nothing takes it up. */
+const SIDES = defineDocFamily<JsonObject, JsonObject>({
+  kind: "rph.side",
+  version: 1,
+  scope: "session",
+  family: true,
+  initial: () => ({ side: true }),
+  checkpointWhen: () => true,
+});
+
+/** How many opens in a row found a conversation's run cut off by RPH stopping (`SeatOptions.cutOff`), of which run: begun again once it takes an answer. */
+const CUTS = defineDocFamily<JsonObject, JsonObject>({
+  kind: "rph.cuts",
+  version: 1,
+  scope: "session",
+  family: true,
+  initial: (cuts) => ({ ...cuts }),
+  checkpointWhen: () => true,
+});
+
+/** Raised to a run's gate when a run of this process takes it up (`Seat.run`): until then it makes no request. */
+const TAKEN_UP = defineSignal({ name: "rph.taken-up", version: 1, schema: obj({}) });
+
+/** Raised to a run's gate when the owner lets go of what held it (his pause, every job held, a job's ask): it asks again. */
+const HOLD = defineSignal({ name: "rph.hold", version: 1, schema: obj({}) });
+
 /** Ends a round's run (the runner's `finishTurn` said "end": a question, a limit), as pi durable ends a run that a hook's task asks to. */
 const END = defineTask<null, { phase: "end" }, AfterToolsDecision>({
   name: "rph.end",
@@ -339,15 +409,40 @@ export class Seat {
   readonly #db: BunSqliteDatabase | undefined;
   /** Whether what it holds is kept past its close: a seat over a database is; one in memory is not. */
   readonly kept: boolean;
+  /** A name for this open of the database, which every gate a run parks on in it carries, so a park of an earlier process is never mistaken for one of this. */
+  readonly #openId = crypto.randomUUID();
+  /** The conversations a run of this process works on now (`run`), by how many: a run of any other parks before its next request. */
+  readonly #taken = new Map<ConversationId, number>();
+  /** How many times a run of each conversation was taken up in this open: the gate it parks on next is named by the count, so a take-up that came before its park still wakes it, and none after. */
+  readonly #epochs = new Map<ConversationId, number>();
+  /** How many times a run parked on the owner's hold in this open: each park's key is its own. */
+  #holds = 0;
+  /** The runs of the seat at work or waiting, of the work that said what each is (`loop`'s `about`), by their conversations. */
+  readonly #entries = new Map<ConversationId, RunEntry>();
+  /** The conversations whose run parked at its gate in this open and was not taken up since; and who waits for a park. */
+  readonly #parks = new Set<ConversationId>();
+  readonly #parked = new Map<ConversationId, PromiseWithResolvers<void>>();
+  /** What each loop's run is, as the work that made it says once it begins. */
+  readonly #abouts = new WeakMap<DurableLoop, () => RunAbout | undefined>();
+  /** Settles once the open has ended what nothing can take up. */
+  #recovered: Promise<void> = Promise.resolve();
+  readonly #runs: ((entries: RunEntry[]) => Promise<boolean>) | undefined;
+  /** The store refused the list's last write: it is written again at the next round of any run. */
+  #listUnkept = false;
+  /** How many lists were told: only the latest one's answer says whether the list is kept. */
+  #listed = 0;
+  /** How many times in a row RPH stopping may cut a run off before the open ends it (`durable.restartLimit`). */
+  #restartLimit = Number.POSITIVE_INFINITY;
+  /** The conversations whose run the open ended because the owner stopped it while a close left it: their questions are taken down as stopped. */
+  readonly #stoppedAtOpen = new Set<ConversationId>();
+  /** The stops under way, by their conversations: a second stop of one waits for the first. */
+  readonly #stopping = new Map<ConversationId, Promise<void>>();
+  /** The conversations whose run an open found cut off and counted, until it takes an answer. */
+  readonly #cut = new Set<ConversationId>();
   /** The chat whose seat it is; none for a root session's of no chat. */
   readonly chat: string | undefined;
   /** Pi's telemetry it opened Pi with; none: Pi's own no-op. */
   readonly telemetry: SeatTelemetry | undefined;
-  /** The conversations whose run a restart cut off and this seat's open ended, until a run of theirs begins again: what a stop after the restart stopped. */
-  readonly #endedAtOpen = new Set<ConversationId>();
-  /** The runs the open left to be taken up, by their conversations: the task of each, the kind of the task that owns it, and the model it was to be asked of (`SeatOptions.lost`). */
-  readonly #takenUp = new Map<ConversationId, { task: TaskId; owner: string | undefined; model: string | undefined }>();
-  #lost: SeatOptions["lost"];
   #unkept: SeatOptions["unkept"];
   #misfit: SeatOptions["misfit"];
   /** The schema of each tool's data, by its name, as it is declared (`LoopHeldTool.dataSchema`). */
@@ -359,7 +454,7 @@ export class Seat {
   /** Tells the host a question it kept was taken down (`SeatOptions.settled`). */
   #settled: SeatOptions["settled"];
 
-  private constructor(harness: Harness, registry: Registry, report: (report: Report) => void, db: BunSqliteDatabase | undefined, own: { context: Context; cancel: () => void }, chat: string | undefined, telemetry: SeatTelemetry | undefined) {
+  private constructor(harness: Harness, registry: Registry, report: (report: Report) => void, db: BunSqliteDatabase | undefined, own: { context: Context; cancel: () => void }, runs: ((entries: RunEntry[]) => Promise<boolean>) | undefined, chat: string | undefined, telemetry: SeatTelemetry | undefined) {
     this.harness = harness;
     this.telemetry = telemetry;
     this.#registry = registry;
@@ -369,15 +464,16 @@ export class Seat {
     this.chat = chat;
     this.own = own.context;
     this.#cancel = own.cancel;
+    this.#runs = runs;
   }
 
   /**
    * Opens the root session's store. A database is made where there is none, held alone while it is
    * open (`SeatHeld` where another process has it). One an earlier build wrote, below pi durable's
    * schema, is first kept beside itself as it stood (`schema.ts`; `SeatCopyFailed` where it
-   * cannot be, `SeatBehind` for a reader). A seat in memory begins empty. Before anything runs,
-   * every run a restart cut off that nothing will take up is ended (`SeatOptions.takenUp`, `ended`).
-   * Nothing else runs until an agent's work asks for it (`run`).
+   * cannot be, `SeatBehind` for a reader). A seat in memory begins empty. Before anything runs, every
+   * run a restart cut off that nothing can take up is ended (`SeatOptions.ended`); every other parks
+   * before its next request until a run of this process takes it up (`run`).
    */
   static async open(options: SeatOptions): Promise<Seat> {
     let storage: Storage;
@@ -447,8 +543,8 @@ export class Seat {
       await telemetry?.close?.();
       throw error;
     });
-    const seat = new Seat(harness, registry, options.report, db, own, options.chat, telemetry);
-    seat.#lost = options.lost;
+    const seat = new Seat(harness, registry, options.report, db, own, options.runs, options.chat, telemetry);
+    seat.#restartLimit = options.restartLimit;
     seat.#misfit = options.misfit;
     holder.dropped = (task) => seat.#dropped.delete(task);
     seat.#unkept = options.unkept;
@@ -460,20 +556,29 @@ export class Seat {
     const offered = await liveOffered(harness, await seat.keysOf(TOOLS.definition.kind), readOnly, own.context);
     for (const [name, kept] of Object.entries(offered)) seat.#tools.set(name, seat.#tool(heldFrom(name, kept)));
     seat.#install();
-    if (!readOnly) await seat.#settle(options.takenUp, options.ended);
+    // A copy a carry reads is read as it lies: nothing in it is ended, taken up or run.
+    if (!readOnly && !("ownCopy" in options && options.ownCopy === true)) {
+      seat.#recovered = seat.#recover(storage, options);
+      await seat.#recovered;
+    }
     return seat;
   }
 
   /**
-   * The runs a restart cut off that nothing will take up, ended before anything else runs: each
-   * whose owner `takenUp` does not keep (a turn's, a talk's, a sub-agent's, a kept agent's, a job's
-   * left to nobody) is aborted, and waited for, so the next work on its conversation begins from a
-   * run that ended.
+   * The runs a restart cut off, found at the open: each that nothing can take up (`SeatOptions.ended`)
+   * is aborted, and waited for, so the next work on its conversation begins from a run that ended;
+   * each other is left as pi durable keeps it, and listed as waiting to be taken up. The scheduler is
+   * then started, so each cut call is answered, and each run left reaches its gate and parks there.
    */
-  async #settle(takenUp: SeatOptions["takenUp"], ended: SeatOptions["ended"]): Promise<void> {
+  async #recover(storage: Storage, options: Pick<SeatOptions, "ended" | "cutOff" | "stopsAtOpen" | "stopped">): Promise<void> {
+    const { ended, cutOff, stopsAtOpen, stopped } = options;
     const context = this.own;
-    const generations = (await this.harness.inspect(context)).tasks.filter((task) => task.record.kind === "pi.generation");
-    if (generations.length === 0) return;
+    const tasks = (await this.harness.inspect(context)).tasks;
+    const generations = tasks.filter((task) => task.record.kind === "pi.generation");
+    if (generations.length === 0) {
+      if (this.kept) await this.#changed();
+      return;
+    }
     const owners = new Map<ConversationId, TaskId>();
     let cursor: Cursor | undefined;
     for (;;) {
@@ -482,30 +587,80 @@ export class Seat {
       if (page.next === undefined) break;
       cursor = page.next;
     }
+    const named = await this.#named(storage);
     const aborted: TaskId[] = [];
+    const now = Date.now();
     for (const generation of generations) {
-      const owner = owners.get(generation.record.conversationId);
+      const conversation = generation.record.conversationId;
+      const owner = owners.get(conversation);
       const kind = owner !== undefined ? (await this.harness.getTask(owner, context))?.kind : undefined;
+      // One the owner stopped while RPH's close left it is ended first: his stop stands. A stop names its run: one kept for a run the conversation holds no more ends nothing.
+      const stops = stopsAtOpen?.get(conversation);
+      const run = stops === undefined ? undefined : ((await this.harness.snapshot(ABOUT, String(conversation), context)) as unknown as RunAbout | undefined)?.run;
+      if (run !== undefined && stops?.has(run) === true) {
+        this.#stoppedAtOpen.add(conversation);
+        await this.harness.abortTask(generation.record.id, context);
+        aborted.push(generation.record.id);
+        stopped?.(conversation, kind);
+        continue;
+      }
       // A run an earlier build left, on its own model, is ended whoever would take it up: its work goes on from its record, its conversation configured to its real model when its loop is next made.
-      const earlier = await this.#earlier(generation.record.conversationId, context);
-      if (takenUp?.(kind) === true && !earlier) {
-        this.#takenUp.set(generation.record.conversationId, { task: generation.record.id, owner: kind, model: await this.#asked(generation.record.conversationId, generation.record.state, context) });
+      const earlier = await this.#earlier(conversation, context);
+      // A job's first agent, and a conversation nobody owns that a key of a session, a standing session or a thread names (not a side's): taken up by the next run of its own, where the work that began it said what it is.
+      const takeable = !earlier && (owner !== undefined ? kind === "rph.job" : named.has(conversation) && (await this.harness.snapshot(SIDES, String(conversation), context)) === undefined);
+      const about = takeable ? await this.harness.snapshot(ABOUT, String(conversation), context) : undefined;
+      if (about !== undefined) {
+        // Cut off by RPH stopping while it ran (pi durable counts that at its open, its model call or a tool call under way): counted with the run, and ended at the limit. A job's ends by pi durable's own count.
+        const cut = kind !== "rph.job" && tasks.some((task) => task.record.conversationId === conversation && task.record.restarts !== undefined);
+        const times = cut ? await this.#counted(conversation, generation.record.id, context) : 0;
+        if (times < this.#restartLimit) {
+          this.#entries.set(conversation, { ...(about as unknown as RunAbout), conversation, since: now, wait: { on: "taken-up" } });
+          continue;
+        }
+        await this.harness.abortTask(generation.record.id, context);
+        aborted.push(generation.record.id);
+        cutOff?.(conversation, about as unknown as RunAbout, times);
         continue;
       }
       await this.harness.abortTask(generation.record.id, context);
       aborted.push(generation.record.id);
-      ended?.(generation.record.conversationId, kind, earlier);
-      this.#endedAtOpen.add(generation.record.conversationId);
+      // One with no record of what it is was begun by no work of this build (a build before it wrote none): it is ended as an earlier build's is, and what it was part of goes on from its own record.
+      ended?.(conversation, kind, earlier || takeable);
     }
     await Promise.all(aborted.map((id) => this.harness.waitForTask(id, context)));
+    this.harness.resume();
+    await this.#changed();
   }
 
-  /** The model a run left under way is to be asked of (`provider/modelId`): the one its request in flight names, else its conversation's. */
-  async #asked(conversation: ConversationId, state: unknown, context: Context): Promise<string | undefined> {
-    const checkpoint = typeof state === "object" && state !== null && "checkpoint" in state ? state.checkpoint : undefined;
-    const inFlight = typeof checkpoint === "object" && checkpoint !== null && "model" in checkpoint ? checkpoint.model : undefined;
-    const model = typeof inFlight === "object" && inFlight !== null && "provider" in inFlight && "modelId" in inFlight && typeof inFlight.provider === "string" && typeof inFlight.modelId === "string" ? { provider: inFlight.provider, modelId: inFlight.modelId } : (await this.harness.snapshot(AgentDoc, conversation, context))?.model;
-    return model === undefined ? undefined : `${model.provider}/${model.modelId}`;
+  /** One more open found the conversation's run `task` cut off: how many in a row now, counted afresh for another run. */
+  async #counted(conversation: ConversationId, task: TaskId, context: Context): Promise<number> {
+    const kept = await this.harness.snapshot(CUTS, String(conversation), context);
+    const times = (kept !== undefined && kept["task"] === task && typeof kept["times"] === "number" ? kept["times"] : 0) + 1;
+    await this.harness.commit(async (tx) => {
+      const doc = await tx.doc(CUTS, String(conversation), { task, times });
+      Object.assign(doc, { task, times });
+    }, context);
+    this.#cut.add(conversation);
+    return times;
+  }
+
+  /** The conversations a key of RPH names. */
+  async #named(storage: Storage): Promise<Set<ConversationId>> {
+    const context = this.own;
+    const keys: string[] = [];
+    let cursor: Cursor | undefined;
+    for (;;) {
+      const page = await storage.scanDocuments({ scope: { kind: "session" }, at: "current", kind: "rph.key" }, 500, cursor, context);
+      for (const record of page.items) if (record.key !== undefined) keys.push(record.key);
+      if (page.next === undefined) break;
+      cursor = page.next;
+    }
+    const named = new Set<ConversationId>();
+    for (const key of keys) {
+      const known = await this.harness.snapshot(KEYS, key, context);
+      if (known !== undefined) named.add(known.id as ConversationId);
+    }
+    return named;
   }
 
   /** Whether a conversation names the model an earlier build gave every conversation (`EARLIER`): its root's, which pi durable copies into each it owns. */
@@ -541,13 +696,15 @@ export class Seat {
    * A conversation of its own for one run of an agent apart from any tool call (a writer, a judge, a
    * tag check, a compaction's save or summary, an agent started outside a call): ownerless, so it
    * holds no other run until it ends, and made anew each time, so it begins empty; its key names the
-   * newest made under it. Made under the seat's own context, whole: no caller waits on it alone.
+   * newest made under it. Made under the seat's own context, whole: no caller waits on it alone. It is
+   * marked a side's (`rph.side`), so a restart that cuts its run ends it: its next run is made anew.
    */
   async side(key: string): Promise<ConversationId> {
     const made = await this.harness.createConversation({ ownership: { kind: "ownerless" } }, this.own);
     await this.harness.commit(async (tx) => {
       const doc = await tx.doc(KEYS, key, made.id);
       doc.id = made.id;
+      await tx.doc(SIDES, String(made.id), {});
     }, this.own);
     return made.id;
   }
@@ -556,9 +713,11 @@ export class Seat {
    * The loop of an agent on `conversation`: fresh (`fresh`, a new agent's work begins here, from
    * `view`), or the work the conversation holds, as a reopen finds it, read under `context`. Give it
    * as the runner's `loop`. A fresh loop's `view` taken from `work` of the same conversation keeps its
-   * messages' places among the entries, so its first record names them and copies none.
+   * messages' places among the entries, so its first record names them and copies none. `about`: what
+   * its run is, asked as each run of it begins, where a restart may leave it to be taken up (a turn's,
+   * a piece's, a talk's, a job's first agent's); kept, so a host is shown it while it waits.
    */
-  async loop(conversation: ConversationId, start: { fresh: true; view?: AgentMessage[] } | { fresh: false }, context: Context): Promise<LoopMaker> {
+  async loop(conversation: ConversationId, start: { fresh: true; view?: AgentMessage[] } | { fresh: false }, context: Context, about?: () => RunAbout | undefined): Promise<LoopMaker> {
     let view: AgentMessage[];
     let record: Record;
     let queued: AgentMessage[] = [];
@@ -583,6 +742,7 @@ export class Seat {
       this.#made.get(conversation)?.resolve(loop);
       this.#made.delete(conversation);
       this.#records.set(loop, record);
+      if (about !== undefined) this.#abouts.set(loop, about);
       this.#unfound.set(loop, { inputs: [], answers: [], results: new Map() });
       const ready = this.#prepare(loop, start.fresh ? initial : undefined);
       // Its run awaits it and fails with what it failed with; a loop no run took (its work stopped before it began, its seat closed under it) leaves it to nobody.
@@ -737,6 +897,17 @@ export class Seat {
     return [...ids];
   }
 
+  /** The calls of `conversation` whose tasks a run of it still works on (one a restart left waiting on the owner's word): a run gone on with whole answers none of them as cut off, as each goes on to its own answer. */
+  async callsUnderWay(conversation: ConversationId, context: Context): Promise<Set<string>> {
+    const calls = new Set<string>();
+    for (const task of (await this.harness.inspect(context)).tasks) {
+      if (task.record.kind !== "pi.tool" || task.record.conversationId !== conversation) continue;
+      const input = task.record.input as { kind?: unknown; callId?: unknown };
+      if (input.kind === "model" && typeof input.callId === "string") calls.add(input.callId);
+    }
+    return calls;
+  }
+
   /** What a call of the tool being run starts beneath itself: a conversation of its own, owned by the call, so that a stop of the caller reaches it. None outside a seat's tool call. */
   async child(): Promise<ConversationId | undefined> {
     const call = this.#call();
@@ -840,17 +1011,75 @@ export class Seat {
 
   /**
    * Stops the run of a conversation where one is under way, and waits for it to end: whether there
-   * was one, or one a restart cut off that this seat's open ended (and none has begun since), so a
-   * stop after a restart, when no signal of the run is left, still stops it. The stop is made under
-   * the seat's own context; `context` bounds the wait for its end.
+   * was one. A run a restart left parked is found in the database and stopped as one at work is. The
+   * stop is made under the seat's own context; `context` bounds the wait for its end. Two stops of
+   * one run at once stop it once: the later waits for the earlier's end and answers that it found none.
    */
   async stop(conversation: ConversationId, context: Context): Promise<boolean> {
-    let stopped = this.#endedAtOpen.delete(conversation);
-    const runs = (await this.harness.inspect(this.own)).tasks.filter((task) => task.record.kind === "pi.generation" && task.record.conversationId === conversation);
-    for (const run of runs) await this.harness.abortTask(run.record.id, this.own);
-    await Promise.all(runs.map((run) => this.harness.waitForTask(run.record.id, context)));
-    if (runs.length > 0) stopped = true;
-    return stopped;
+    const under = this.#stopping.get(conversation);
+    if (under !== undefined) {
+      await awaitWithContext(under, context);
+      return false;
+    }
+    const stopping = (async (): Promise<TaskId[]> => {
+      await this.#recovered;
+      const runs = (await this.harness.inspect(this.own)).tasks.filter((task) => task.record.kind === "pi.generation" && task.record.conversationId === conversation);
+      for (const run of runs) await this.harness.abortTask(run.record.id, this.own);
+      return runs.map((run) => run.record.id);
+    })();
+    this.#stopping.set(conversation, stopping.then(() => undefined, () => undefined));
+    try {
+      const runs = await stopping;
+      await Promise.all(runs.map((run) => this.harness.waitForTask(run, context)));
+      if (!this.#taken.has(conversation)) this.#ended(conversation);
+      return runs.length > 0;
+    } finally {
+      this.#stopping.delete(conversation);
+    }
+  }
+
+  /** What the conversation's run is, as the work that ran it last said (`loop`'s `about`), kept in the database: none where no work of this build ran it. */
+  async about(conversation: ConversationId, context: Context): Promise<RunAbout | undefined> {
+    const kept = await this.harness.snapshot(ABOUT, String(conversation), context);
+    return kept === undefined ? undefined : (kept as unknown as RunAbout);
+  }
+
+  /**
+   * Ends the run of a conversation that a restart left parked, where one is and no run of this process
+   * works on it: a new run of the conversation's own work that does not go on with it (a turn of the
+   * session that is no resume of its last) lets it go first, its work kept. Whether there was one.
+   */
+  async endParked(conversation: ConversationId, context: Context): Promise<boolean> {
+    if (this.#taken.has(conversation)) return false;
+    return this.stop(conversation, context);
+  }
+
+  /**
+   * Whether the conversation's run is one a restart left parked before its next request, waiting to be
+   * taken up: once the open's own work on it is done (its cut calls answered), it has either parked
+   * at its gate or ended (a model call a restart cut ends, pi durable's retries being off on a seat).
+   * False where no run of it is under way, or a run of this process works on it.
+   */
+  async parked(conversation: ConversationId, context: Context): Promise<boolean> {
+    await awaitWithContext(this.#recovered, context);
+    for (;;) {
+      if (this.#taken.has(conversation)) return false;
+      if (this.#parks.has(conversation)) return true;
+      const runs = (await this.harness.inspect(context)).tasks.filter((task) => task.record.kind === "pi.generation" && task.record.conversationId === conversation);
+      if (runs.length === 0) return false;
+      let parked = this.#parked.get(conversation);
+      if (parked === undefined) {
+        parked = Promise.withResolvers<void>();
+        this.#parked.set(conversation, parked);
+      }
+      await awaitWithContext(Promise.race([parked.promise, ...runs.map((run) => this.harness.waitForTask(run.record.id, context))]), context);
+    }
+  }
+
+  /** The runs of the seat at work or waiting, as the work that ran each said what it is: after the open has ended what nothing can take up. */
+  async runs(context: Context): Promise<RunEntry[]> {
+    await awaitWithContext(this.#recovered, context);
+    return [...this.#entries.values()].map((entry) => ({ ...entry }));
   }
 
   /** Closes it under no caller's context, as pi durable's own application closes its harness: a close is owed whole. Every kept agent's hold still pending ends first, as its turn's end ends it. Its own context is cancelled after. */
@@ -874,44 +1103,138 @@ export class Seat {
    */
   async run(loop: DurableLoop, messages: AgentMessage[] | undefined, given = false): Promise<void> {
     const context = this.own;
+    const conversation = loop.conversation;
     await this.#ready.get(loop);
     await loop.configured;
-    this.#endedAtOpen.delete(loop.conversation);
-    const handle = await this.#conversation(loop.conversation, context);
-    const written = (messages ?? []).filter(isMessage);
-    if (written.length > 0) {
-      this.#unfound.get(loop)?.inputs.push(...written);
-      await handle.submit({ type: "write", entry: { kind: INPUT, model: written } }, context);
-    }
-    const live = await this.harness.snapshot(LiveDoc, loop.conversation, context);
-    if (live?.run !== undefined) await handle.waitForIdle(context);
-    // A run the open left to be taken up that pi durable ended for want of its model: said, once, as this run goes on in its place.
-    const taken = this.#takenUp.get(loop.conversation);
-    if (taken !== undefined) {
-      this.#takenUp.delete(loop.conversation);
-      const failure = (await this.harness.snapshot(LiveDoc, loop.conversation, context))?.runFailure;
-      if (failure?.reason === "no_model" && failure.taskId >= taken.task) this.#lost?.(loop.conversation, taken.owner, taken.model ?? "");
-    }
-    if (live?.run !== undefined) {
+    // Its run is this process's from now: its gate lets it make its requests.
+    this.#taken.set(conversation, (this.#taken.get(conversation) ?? 0) + 1);
+    try {
+      const handle = await this.#conversation(conversation, context);
+      const about = this.#abouts.get(loop)?.();
+      if (about !== undefined && this.kept) await this.#began(conversation, about);
+      const written = (messages ?? []).filter(isMessage);
+      if (written.length > 0) {
+        this.#unfound.get(loop)?.inputs.push(...written);
+        await handle.submit({ type: "write", entry: { kind: INPUT, model: written } }, context);
+      }
+      const live = await this.harness.snapshot(LiveDoc, conversation, context);
+      if (live?.run !== undefined) {
+        // The run a restart left, taken up: it goes on from its gate in this loop, its conversation configured to the model its agent has now.
+        await this.#takeUp(conversation, context);
+        await handle.waitForIdle(context);
+      }
       // The run a reopen found answered: its answer is the work's last. Work that is empty (a handoff put its window in place of all of it) or that ends in results goes on.
-      if (loop.state.messages.at(-1)?.role === "assistant") {
+      if (live?.run !== undefined && loop.state.messages.at(-1)?.role === "assistant") {
         await this.record(loop);
         return;
       }
+      const last = loop.state.messages.at(-1);
+      // pi durable answers a context that ends in a user message or results; an agent whose whole input is its fixed context has none of its own yet, and one that begins from what it was given has none in its context. A run that goes on with nothing written (no input, or an empty one) after the runner took its last answer out (cut to fit) has a context that still ends in it; so has one that goes on so after a restart from a context that ends in an answer cut to fit, which the rebuilt work leaves out.
+      if (last === undefined || last.role === "assistant" || (given && written.length === 0) || (written.length === 0 && (loop.answerTakenOut || (await endsInCut(handle, context))))) await handle.submit({ type: "write", entry: { kind: START, model: [{ role: "user", content: [], timestamp: Date.now() }] } }, context);
+      // The run is made in its agent's span where the seat keeps telemetry: Pi's trace of it is linked to that span.
+      const go = async (submitIn: Context): Promise<void> => {
+        const submitted = await handle.submit({ type: "continue" }, submitIn);
+        await submitted.wait(context);
+        await handle.waitForIdle(context);
+      };
+      const telemetry = this.telemetry?.context;
+      if (telemetry !== undefined && loop.span !== undefined) await loop.span(telemetry, loop.conversation, (span) => go(withTelemetry(span, context)));
+      else await go(context);
+      await this.record(loop);
+    } finally {
+      const left = (this.#taken.get(conversation) ?? 1) - 1;
+      if (left > 0) this.#taken.set(conversation, left);
+      else {
+        this.#taken.delete(conversation);
+        // Ended, unless a close cut it (the seat's own context cancelled), which leaves it at work for the next open to find.
+        if (this.own.abortSignal?.aborted !== true) this.#ended(conversation);
+      }
     }
-    const last = loop.state.messages.at(-1);
-    // pi durable answers a context that ends in a user message or results; an agent whose whole input is its fixed context has none of its own yet, and one that begins from what it was given has none in its context. A run that goes on with nothing written (no input, or an empty one) after the runner took its last answer out (cut to fit) has a context that still ends in it; so has one that goes on so after a restart from a context that ends in an answer cut to fit, which the rebuilt work leaves out.
-    if (last === undefined || last.role === "assistant" || (given && written.length === 0) || (written.length === 0 && (loop.answerTakenOut || (await endsInCut(handle, context))))) await handle.submit({ type: "write", entry: { kind: START, model: [{ role: "user", content: [], timestamp: Date.now() }] } }, context);
-    // The run is made in its agent's span where the seat keeps telemetry: Pi's trace of it is linked to that span.
-    const go = async (submitIn: Context): Promise<void> => {
-      const submitted = await handle.submit({ type: "continue" }, submitIn);
-      await submitted.wait(context);
-      await handle.waitForIdle(context);
-    };
-    const telemetry = this.telemetry?.context;
-    if (telemetry !== undefined && loop.span !== undefined) await loop.span(telemetry, loop.conversation, (span) => go(withTelemetry(span, context)));
-    else await go(context);
-    await this.record(loop);
+  }
+
+  /** A run of the conversation began in this process, of `about`: kept with its conversation, so a restart that cuts it finds what it was, and listed at work. */
+  async #began(conversation: ConversationId, about: RunAbout): Promise<void> {
+    const kept = await this.harness.snapshot(ABOUT, String(conversation), this.own);
+    if (kept === undefined || JSON.stringify(kept) !== JSON.stringify(about)) {
+      await this.harness.commit(async (tx) => {
+        const doc = await tx.doc(ABOUT, String(conversation), JSON.parse(JSON.stringify(about)) as JsonObject);
+        Object.assign(doc, JSON.parse(JSON.stringify(about)));
+      }, this.own);
+    }
+    this.#entries.set(conversation, { ...about, conversation, since: Date.now() });
+    await this.#changed();
+  }
+
+  /**
+   * Takes up the conversation's run that a restart left: its gate, parked or about to park on the
+   * count of take-ups so far, is raised on it, and the count moves on, so a park after this one waits
+   * for the next take-up. A gate that has not parked yet finds the run taken and passes.
+   */
+  async #takeUp(conversation: ConversationId, context: Context): Promise<void> {
+    const key = this.#gateKey(conversation);
+    this.#epochs.set(conversation, (this.#epochs.get(conversation) ?? 0) + 1);
+    this.#parks.delete(conversation);
+    const runs = (await this.harness.inspect(context)).tasks.filter((task) => task.record.kind === "pi.generation" && task.record.conversationId === conversation);
+    for (const run of runs) await this.harness.signal(run.record.id, TAKEN_UP, key, {}, context);
+    const entry = this.#entries.get(conversation);
+    if (entry?.wait !== undefined) {
+      delete entry.wait;
+      entry.since = Date.now();
+      void this.#changed();
+    }
+  }
+
+  /** The key of the gate a run of the conversation parks on now, until it is taken up. */
+  #gateKey(conversation: ConversationId): string {
+    return `${this.#openId}:${conversation}:${this.#epochs.get(conversation) ?? 0}`;
+  }
+
+  /** A run of the conversation held at its gate by the owner: listed so. */
+  #heldAt(conversation: ConversationId, reason: GateHold["reason"]): void {
+    const entry = this.#entries.get(conversation);
+    if (entry === undefined || (entry.wait?.on === "hold" && entry.wait.reason === reason)) return;
+    entry.wait = { on: "hold", reason };
+    entry.since = Date.now();
+    void this.#changed();
+  }
+
+  /** A run of the conversation went past its gate: listed at work. */
+  #unheld(conversation: ConversationId): void {
+    const entry = this.#entries.get(conversation);
+    if (entry?.wait === undefined) return;
+    delete entry.wait;
+    entry.since = Date.now();
+    void this.#changed();
+  }
+
+  /** A run of the conversation parked at its gate: listed as waiting to be taken up, and whoever waits for its park is told. */
+  #parkedAt(conversation: ConversationId): void {
+    this.#parks.add(conversation);
+    this.#parked.get(conversation)?.resolve();
+    this.#parked.delete(conversation);
+    const entry = this.#entries.get(conversation);
+    if (entry !== undefined && entry.wait?.on !== "taken-up") {
+      entry.wait = { on: "taken-up" };
+      entry.since = Date.now();
+      void this.#changed();
+    }
+  }
+
+  /** The conversation's run ended, or was stopped: it is listed no more. */
+  #ended(conversation: ConversationId): void {
+    this.#parks.delete(conversation);
+    this.#parked.get(conversation)?.resolve();
+    this.#parked.delete(conversation);
+    if (this.#entries.delete(conversation)) void this.#changed();
+  }
+
+  /** The runs at work or waiting changed: their record is told, and settles once it is kept. */
+  #changed(): Promise<void> {
+    if (!this.kept || this.#runs === undefined) return Promise.resolve();
+    const told = (this.#listed += 1);
+    return this.#runs([...this.#entries.values()].map((entry) => ({ ...entry }))).then((kept) => {
+      if (told === this.#listed) this.#listUnkept = !kept;
+    });
   }
 
   /**
@@ -1131,6 +1454,8 @@ export class Seat {
       made = Promise.withResolvers<DurableLoop>();
       this.#made.set(conversation, made);
     }
+    // Its run waits there, as it stood, for a run of this process to take it up: parked, as one at its gate is (its call's question, where it waits on one, told again once it is).
+    if (!this.#taken.has(conversation)) this.#parkedAt(conversation);
     return awaitWithContext(made.promise, context);
   }
 
@@ -1351,9 +1676,30 @@ export class Seat {
         tasks: [END, ...this.#tasks.values()],
         hooks: [
           hook(GenerationTask, {
+            // The gate before each request: a run no run of this process works on (one a restart left) parks here until one takes it up (`run`). The count is read before the run is, so a take-up between them still wakes the park.
+            beforeTurn: async (_turn, api) => {
+              const conversation = api.conversationId;
+              const key = this.#gateKey(conversation);
+              if (!this.#taken.has(conversation)) {
+                this.#parkedAt(conversation);
+                return { sleep: { signals: [TAKEN_UP.key(key)] } };
+              }
+              // Held by the owner: the run parks until he lets it go, its runner telling it paused and resumed. Each park has a key of its own, so a letting go that came before the park still wakes it.
+              const held = this.#loops.get(conversation)?.heldAt?.();
+              if (held === undefined) {
+                this.#unheld(conversation);
+                return undefined;
+              }
+              const holdKey = `${this.#openId}:${conversation}:hold:${(this.#holds += 1)}`;
+              this.#heldAt(conversation, held.reason);
+              void held.until.then(() => this.harness.signal(api.taskId, HOLD, holdKey, {}, this.own)).catch(() => undefined);
+              return { sleep: { signals: [HOLD.key(holdKey)] } };
+            },
             beforeRequest: async (_request, api, hookContext) => {
               const loop = this.#loops.get(api.conversationId);
               if (loop === undefined) return undefined;
+              // A list of what is at work that the store refused is written again, round after round, until one is kept.
+              if (this.#listUnkept) await this.#changed();
               try {
                 // What waits before a request (an agent held while its job asks the owner) ends with its invocation, so a close of the seat is not held up by it: the run is left as the close leaves it.
                 const messages = await awaitWithContext(loop.beforeRequest(), hookContext);
@@ -1366,11 +1712,23 @@ export class Seat {
                 return undefined;
               }
             },
+            // A run an open found cut off that takes an answer is counted from naught again.
+            afterResponse: async (message, api) => {
+              const conversation = api.conversationId;
+              if (!this.#cut.has(conversation) || message.stopReason === "error" || message.stopReason === "aborted") return;
+              this.#cut.delete(conversation);
+              await this.harness.commit(async (tx) => {
+                const doc = await tx.doc(CUTS, String(conversation), { times: 0 });
+                Object.assign(doc, { times: 0 });
+              }, this.own);
+            },
             afterTools: async (_assistant, _results, api) => {
               const loop = this.#loops.get(api.conversationId);
               if (loop === undefined) return undefined;
               return (await loop.afterTools()) ? { tasks: [hookTask(END, null)] } : undefined;
             },
+            // A request the host stopped during (`interrupted`: a crash or a close of an earlier process cut it), and a failed request of a run no run of this process works on, are made again at once: the attempt prepares from the top, where the run parks at its gate until it is taken up, its conversation then configured to the model its agent has now; so no run found at an open asks a model before it is taken up. Any other failed attempt of a run of this process's is left to pi durable's own policy. An overflow too: compaction is off on a seat, so nothing is compacted ahead of this answer.
+            onFailedAttempt: async (failure, api) => (failure.interrupted === true || !this.#taken.has(api.conversationId) ? { retry: true, delayMs: 0 } : undefined),
             onYield: async (answer, api) => {
               const loop = this.#loops.get(api.conversationId);
               if (loop === undefined) return undefined;
@@ -1383,6 +1741,8 @@ export class Seat {
             beforeTool: async (call, api, hookContext) => {
               // A call woken after a restart waits for its agent's loop to be made, as long as its task does.
               const loop = await this.#loopFor(api.conversationId, hookContext);
+              // And for a run of it to begin here, once the run a restart left parked is taken up: its steps are a run's.
+              await awaitWithContext(loop.begun(), hookContext);
               const pass = this.#pass(api, hookContext);
               // A found tool's call, nested under its carrier's, is asked about as itself, under the carrier's call; a call a script of code mode made, under its own id.
               const decided = call.parent === undefined ? await loop.before(call.id, call.name, argumentsOf(call.arguments), pass, hookContext.abortSignal) : call.parent.key !== FOUND ? await loop.beforeScript(call.id, call.parent.callId, call.name, argumentsOf(call.arguments), pass, hookContext.abortSignal) : await loop.beforeFound(call.parent.callId, call.name, argumentsOf(call.arguments), pass, hookContext.abortSignal);
@@ -1396,7 +1756,8 @@ export class Seat {
               // Pi's note that it fitted the pictures ends no call: the call ran, and the runner says it in its own words.
               const code = result.diagnostics?.find((diagnostic) => diagnostic.code !== FITTED)?.code;
               // A question of a call that ended without its answer, whatever ended it (a stop, the work's end, a restart that cut it off, its tool gone), no longer waits: its host is told so, from what the call's task kept alone (at an open, nothing else of its run is here). One answered is settled already.
-              await this.#takeDown(api, hookContext, loop?.takenDown() ?? "ended");
+              // One of a run no loop of this process works on was ended by the owner's stop of it (a parked run he stopped, or one he stopped while a close left it), or by the open, which takes its question down as ended.
+              await this.#takeDown(api, hookContext, loop?.takenDown() ?? (this.#stopping.has(api.conversationId) || this.#stoppedAtOpen.has(api.conversationId) ? "stopped" : "ended"));
               if (loop === undefined) return undefined;
               if (call.parent !== undefined) {
                 // A found tool's call, carried for the model's, is a model's call: data that does not fit is left out and told as a held call's is, and its carrier reads past Pi's failure of the nested call (`FOUND_FAILED`). A program's own call keeps its data for Pi to judge, unless its schema is none, which Pi is not given.
@@ -1498,6 +1859,14 @@ function json(value: { items: Item[]; placed: string[]; fresh?: true }): JsonObj
   return parsed;
 }
 
+/** What the seat's own answer to a request no loop makes says it is (`unclaimed`): pi durable keeps it as the failed answer's error. */
+const UNCLAIMED = "No agent of this process works on this conversation.";
+
+/** Whether an answer the conversation keeps is the seat's own for a request no loop made (`unclaimed`): no answer of the agent's, and no work of it. */
+export function unclaimedAnswer(message: { role: string; stopReason?: string; errorMessage?: string }): boolean {
+  return message.role === "assistant" && message.stopReason === "error" && message.errorMessage === UNCLAIMED;
+}
+
 /**
  * The models a seat's pi durable is given: the user's (`user`), every read of them his, but that a
  * model a conversation is configured to that they do not list is found as a loop of the seat holds
@@ -1548,12 +1917,14 @@ export function seatModels(user: (() => Models) | undefined, loops: () => Iterab
 }
 
 /**
- * A request no loop makes (its work was ended at the open, or no agent of this process works on its
- * conversation): it ends at once, failed, so pi durable ends the run rather than waiting on it.
+ * A request no loop makes (no agent of this process works on its conversation now): it ends at once,
+ * failed, and the seat's `onFailedAttempt` makes the attempt again from the top, so the run parks at
+ * its gate. pi durable keeps the failed answer as an entry; it is no answer of the agent's
+ * (`unclaimedAnswer`).
  */
 function unclaimed(model: Model<Api>): AssistantMessageEventStream {
   const out = createAssistantMessageEventStream();
-  const message: AssistantMessage = { role: "assistant", content: [], api: model.api, provider: model.provider, model: model.id, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "error", errorMessage: "No agent of this process works on this conversation.", timestamp: Date.now() };
+  const message: AssistantMessage = { role: "assistant", content: [], api: model.api, provider: model.provider, model: model.id, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "error", errorMessage: UNCLAIMED, timestamp: Date.now() };
   out.push({ type: "error", reason: "error", error: message });
   out.end(message);
   return out;

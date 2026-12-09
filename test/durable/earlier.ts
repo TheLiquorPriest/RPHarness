@@ -3,6 +3,7 @@
 // every request still goes to its agent's loop. For a test that leaves a database as that build left
 // it, in a process of its own, before this build opens it. Not a test the gate runs.
 import { constants, Database } from "bun:sqlite";
+import { rmSync } from "node:fs";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels, createProvider } from "@earendil-works/pi-ai/models";
 import { AgentDoc, type Cursor } from "@earendil-works/pi-durable";
@@ -85,5 +86,48 @@ export async function modelsNamed(file: string): Promise<string[]> {
     return named;
   } finally {
     await seat.close();
+  }
+}
+
+/**
+ * Leaves a folder this build left as the build before task 4.89 leaves it, whose conversations name
+ * their real model (the line since 4.83): no conversation's record of what its run is (`rph.about`),
+ * no mark of a run apart from any call (`rph.side`), and no list of runs in the host's store. Every
+ * session database of the folder, nothing holding it.
+ */
+export function asLineBefore(dir: string): void {
+  for (const file of new Bun.Glob("files/**/rph.sqlite").scanSync({ cwd: dir, absolute: true })) {
+    const db = new Database(file);
+    db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
+    try {
+      db.transaction(() => {
+        const ids = db.query<{ id: number }, []>("SELECT id FROM documents WHERE kind IN ('rph.about', 'rph.side')").all().map((row) => row.id);
+        for (const id of ids) {
+          db.run("DELETE FROM document_revisions WHERE document_id = ?", [id]);
+          db.run("DELETE FROM documents WHERE id = ?", [id]);
+          db.run("DELETE FROM record_ids WHERE id = ?", [id]);
+        }
+      })();
+    } finally {
+      db.close();
+    }
+  }
+  forgetRunRecords(dir);
+}
+
+/** Takes out of the host's store every root session's list of what is at work or waits on its database, as a write that never landed leaves it. */
+export function forgetRunRecords(dir: string): void {
+  for (const runs of new Bun.Glob("host/user/*/store/durable/runs").scanSync({ cwd: dir, absolute: true, onlyFiles: false })) rmSync(runs, { recursive: true, force: true });
+}
+
+/** The runs a session database holds under way (each `pi.generation` not ended), read once nothing holds it. */
+export function runsUnderWay(file: string): number {
+  const db = new Database(file);
+  // Its `-wal` and `-shm` go at the close, as the harness's own connections leave them.
+  db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
+  try {
+    return db.query<{ n: number }, []>("SELECT count(*) AS n FROM tasks WHERE kind = 'pi.generation' AND status != 'terminal'").get()?.n ?? 0;
+  } finally {
+    db.close();
   }
 }

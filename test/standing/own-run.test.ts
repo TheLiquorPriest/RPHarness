@@ -121,7 +121,7 @@ test("the turn's stop reaches a piece that the user's words woke under it, and t
   await calling(s, "watch");
   await calling(s, "keeper");
 
-  expect(s.harness.live.stopSession(USER, CHAT, "keeper")).toBe(true);
+  expect(await s.harness.live.stopSession(USER, CHAT, "keeper")).toBe(true);
   expect(await ended(s, "keeper")).toEqual({ status: "stopped" });
   expect(await atWork(s, "watch")).toBe(true);
   expect(s.trace.of("agent_ended").some((record) => record.agent?.key === "watch")).toBe(false);
@@ -154,14 +154,14 @@ test("the turn's pause holds a piece tagged with it before its next request, and
   const turn = s.turn(request("t1", { lead: "chief" }));
   await calling(s, "keeper");
   const run = turnRun(s, "t1");
-  expect(s.harness.live.pause(USER, run)).toBe(true);
+  expect(await s.harness.live.pause(USER, run)).toBe(true);
 
   held.open();
   // Held before its second request: the request is not made.
   await s.trace.seen((record) => record.agent?.key === "keeper" && record.event.kind === "paused");
   expect(asked.filter((r) => whom(r) === "keeper")).toHaveLength(1);
 
-  expect(s.harness.live.letGo(USER, run)).toBe(true);
+  expect(await s.harness.live.letGo(USER, run)).toBe(true);
   expect(await ended(s, "keeper")).toEqual({ status: "done" });
   expect(asked.filter((r) => whom(r) === "keeper")).toHaveLength(2);
   lead.open();

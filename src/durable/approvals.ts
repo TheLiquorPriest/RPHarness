@@ -1,16 +1,19 @@
 // The user's word on a question a call waits on (`ApprovalsApi.answer`), from whichever client he
 // gave it in: delivered to the call's task in the seat its id names (a chat's, or a session's own), under the
 // key the call waits on (Pi's `harness.signal`), where the call reads it at its next pass. A seat no
-// run holds is opened for it, so a question kept across a restart is answered the same way.
+// run holds is opened for it, so a question kept across a restart is answered the same way. Once the
+// harness's close has begun nothing is written: his word is refused as closed, and the question waits
+// for the next open, where it is told again.
 import type { TaskId } from "@earendil-works/pi-durable";
 import type { ApprovalsApi, DurablePort } from "../contract";
 import { questionOf } from "../loop/questions";
 import { APPROVAL } from "./seat";
 import type { Seats } from "./seats";
 
-export function approvalsApi(seats: Seats, port: DurablePort | undefined): ApprovalsApi {
+export function approvalsApi(seats: Seats, port: DurablePort | undefined, closing: () => boolean): ApprovalsApi {
   return {
     async answer(user, id, said) {
+      if (closing()) return { answered: false, why: "closed" };
       const at = questionOf(id);
       if (at === undefined) return { answered: false, why: "unknown" };
       // A chat's seat is held by any session of the chat: none is named.
@@ -23,7 +26,7 @@ export function approvalsApi(seats: Seats, port: DurablePort | undefined): Appro
         if (delivered === "delivered") return { answered: true };
         return { answered: false, why: delivered === "duplicate" || delivered === "closed" ? "settled" : "unknown" };
       } finally {
-        held.release();
+        await held.letGo();
       }
     },
   };

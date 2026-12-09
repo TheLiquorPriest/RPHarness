@@ -288,12 +288,13 @@ export interface SpentEntry extends EntryBase {
  * (`from`: the run's own start, or, for a run that went on with an earlier one, that one's), and
  * whether a session database held the work (`whole`). Written after the run's `spent`. A run that
  * ends with nothing after its entries but this mark can be gone on with; one a restart cut off has
- * neither. A mark: it is never the leaf, nor its turn's tip.
+ * neither. One RPH's orderly stop left parked (its `close`) has this mark with the cause `restart`,
+ * as a restart leaves it, and what it ran on with it. A mark: it is never the leaf, nor its turn's tip.
  */
 export interface HaltedEntry extends EntryBase {
   type: "halted";
   turn: string;
-  cause: Exclude<HaltCause, "restart">;
+  cause: HaltCause;
   error?: JsonObject;
   limit?: JsonObject;
   shown: string;
@@ -372,7 +373,7 @@ function isEntry(v: Record<string, unknown>): boolean {
     }
     case "halted": {
       const lead = v["lead"];
-      return str(v["turn"]) && (v["cause"] === "failed" || v["cause"] === "stopped" || v["cause"] === "limit") && str(v["shown"]) && str(v["from"]) && typeof v["whole"] === "boolean" && isMapping(lead) && str(lead["definition"]) && str(lead["connection"]) && str(lead["model"]) && optional(v["error"], isMapping) && optional(v["limit"], isMapping);
+      return str(v["turn"]) && (v["cause"] === "failed" || v["cause"] === "stopped" || v["cause"] === "limit" || v["cause"] === "restart") && str(v["shown"]) && str(v["from"]) && typeof v["whole"] === "boolean" && isMapping(lead) && str(lead["definition"]) && str(lead["connection"]) && str(lead["model"]) && optional(v["error"], isMapping) && optional(v["limit"], isMapping);
     }
     default:
       return false;

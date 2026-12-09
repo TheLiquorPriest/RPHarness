@@ -1,5 +1,6 @@
-// A talk thread's run when its host stops RPH (`harness.close()`): the run is stopped where it
-// stands, mid-call, and the close does not wait for its answer. At the next start the message, stored
+// A talk thread's run when its host stops RPH (`harness.close()`): the run is left where it stands,
+// mid-call, parked in its database as a restart leaves it, its message told the application stopped
+// (`closed`), and the close does not wait for its answer. At the next start the message, stored
 // before the run, reads as unanswered, and the thread's next message's run takes it up. Every text is
 // invented.
 import { afterEach, expect, test } from "bun:test";
@@ -17,7 +18,7 @@ afterEach(async () => {
 const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\n---\nFixture keeper: you answer about the lighthouse.\n";
 const THREAD: RunScope = { user: USER, chat: CHAT, session: "talk-1" };
 
-test("a talk's run mid-call when the host stops RPH is stopped, and the close returns without its answer: at the next start its message reads unanswered, and the next message's run takes it", async () => {
+test("a talk's run mid-call when the host stops RPH is left parked, its message told the application stopped, and the close returns without its answer: at the next start its message reads unanswered, and the next message's run takes it up", async () => {
   // The model never answers the first call: only a stop ends it.
   const s = (open = await stage({ durable: true, files: { ".agents/keeper.md": KEEPER }, answers: [{ pieces: [{ hold: gate() }, { text: "Never written." }] }] }));
   const first = new WatchedSink();
@@ -25,7 +26,7 @@ test("a talk's run mid-call when the host stops RPH is stopped, and the close re
   while (s.model.requests.length === 0) await new Promise((done) => setImmediate(done));
   await s.harness.close();
   await talking;
-  expect(first.errors.map((error) => error.code)).toEqual(["stopped"]);
+  expect(first.errors.map((error) => error.code)).toEqual(["closed"]);
 
   const model = scriptedModel([{ pieces: [{ text: "Both: the lamp is lit and the bell rang." }] }], { clock: s.clock });
   let next = 0;

@@ -817,7 +817,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     const goesOn = ask.goOn === undefined ? undefined : { work: ask.goOn.resume !== undefined };
     // While the open of the chat's database carries its earlier databases, the job says how far it is, on its trace.
     const unwatch = scope.chat !== undefined ? seats.watch(scope.user, scope.chat, (progress: CarryProgress) => trace.event(asJob, ask.parent, { kind: "carry", ...progress })) : () => undefined;
-    seated = await seatJob(seats, env.durable, owner, settings.durable, ask.id, env.log, ask.resume, goesOn).finally(unwatch).catch(async (error: unknown) => {
+    seated = await seatJob(seats, env.durable, owner, settings.durable, ask.id, env.log, ask.resume, goesOn, undefined, () => ({ run: ask.id, what: "job", scope, agent: asJob })).finally(unwatch).catch(async (error: unknown) => {
       if (env.durable === undefined) throw error;
       const words = error instanceof Error ? error.message : String(error);
       if (scope.chat !== undefined) env.log.error("The database of the job's chat could not be opened; the job's agents run on a seat in memory.", { job: ask.id, chat: scope.chat, error: words });
@@ -1024,6 +1024,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
         if (line !== undefined) firstPlace = new HeldPlace(line, AbortSignal.any([signal, halt.signal]), lined);
         if (firstPlace !== undefined && !(await firstPlace.take())) done = Promise.resolve({ agent: ref, status: "stopped", text: "", usage: { ...budget.used } });
         else {
+          // A pause of its run, or of its session apart, that the owner made before a restart is in before its first request.
+          await core.hub.holds.ready(scope.user);
           seated?.begin();
           if (resumed) trace.event(ref, ask.parent, { kind: "resumed", run: "job", agents: [ref.id], after: "restart" });
           // A job that goes on, or a talk's agent, starts from its earlier work: its first request is weighed as it is about to go, once its run's point did what it does; past its room it is not sent, the job ends failed with the words that say the sizes, and its work is left as it stood: a job's line it goes on under, or a talk's message, taken out again.

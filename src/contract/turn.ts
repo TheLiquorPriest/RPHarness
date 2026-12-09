@@ -156,6 +156,8 @@ export interface ResumableTurn {
   points: ResumePoint[];
   /** False: no session database holds the work, and it is rebuilt from the session file, without the lead's thinking. */
   whole: boolean;
+  /** True: the run is kept as it stood, its calls waiting where they waited, its helpers and its questions among them, and going on takes it up whole. False: it ended, and going on rebuilds its work (`whole` says from what). */
+  parked: boolean;
 }
 
 /** How a resumed run goes on. Each absent: as it stood. */
@@ -233,10 +235,14 @@ export interface LimitHit {
  * Why the reply failed, as facts: no reply was released (§10.7); a limit was reached; the model's
  * provider failed (`detail`: its own words); the signal stopped the turn; RPH itself failed; no
  * definition in force names the turn's lead (`no-definition`); or the connection's replies are marked
- * by tags and no reply contract in force names them (`no-tags`). The host says it in its own words.
+ * by tags and no reply contract in force names them (`no-tags`); or the application stopped in order
+ * (its `close`, as an update stops it) while the run worked (`closed`): the run is kept parked as it
+ * stood, as a restart keeps it, and going on with the turn takes it up whole (`Harness.resumable`
+ * lists it with `parked: true`); a talk's run goes on at the thread's next message. The host says
+ * it in its own words.
  */
 export interface ReplyError {
-  code: "no-reply" | "limit" | "provider" | "stopped" | "failed" | "no-definition" | "no-tags" | "hook" | "resume";
+  code: "no-reply" | "limit" | "provider" | "stopped" | "failed" | "no-definition" | "no-tags" | "hook" | "resume" | "closed";
   /** For `resume`: why the request's resume did not go on. Nothing of the turn ran. */
   resume?: ResumeRefusal;
   /** For `hook`: the turn-start hook that blocked the turn (§5.4 "Hooks"); `detail` is its reason, in its own words. */
@@ -254,7 +260,7 @@ export interface ReplyError {
    */
   agent?: string;
   /**
-   * For `no-reply`, `limit` and `stopped`: the lead's last plain text outside any mark, trimmed: in
+   * For `no-reply`, `limit`, `stopped` and `closed`: the lead's last plain text outside any mark, trimmed: in
    * the tag form, every tagged part (the intent record, a reply) and what it holds taken out; in the
    * two-step form, the message's text as is. It is the last of its messages in the run that ended
    * whole with any such text; absent when none had any. A host's setting may send it in place of its

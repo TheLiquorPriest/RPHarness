@@ -1,7 +1,7 @@
 // The seat on the real model (task 4.83): each conversation of a root session's database is
 // configured to the model its agent runs on as the user's pi-ai models list it (`connection:<id>` and
 // the model) at the level its calls are sent at, none where the provider's own default stands; pi
-// durable's ledger of each conversation (`pi.usage`) holds each call's tokens and cost; a call moved
+// durable's ledger of each conversation (`pi.usage`) holds each call's tokens and cost under the connection that served it; a call moved
 // to the connection for refusals is configured there before it goes again; and a connection removed
 // while its agent works leaves the work going on the default, the next run configured to it. Every
 // text and key is invented.
@@ -88,8 +88,8 @@ test("a lead's conversation names its connection's provider and model, with no l
   expect(others).toEqual([]);
   expect(lead?.agent.model).toEqual({ provider: `connection:${saved.id}`, modelId: "claude-sonnet-4-6" });
   expect(lead?.agent.thinkingLevel).toBeUndefined();
-  // pi durable keys its ledger by the model each answer names: the kind's, as pi-ai's provider made it.
-  const spent = lead?.usage?.models["anthropic/claude-sonnet-4-6"] as { input: number; output: number; cost: { total: number } } | undefined;
+  // pi durable keys its ledger by the model each attempt was requested on: the connection's, whatever names the answer gives.
+  const spent = lead?.usage?.models[`connection:${saved.id}/claude-sonnet-4-6`] as { input: number; output: number; cost: { total: number } } | undefined;
   const rate = anthropicProvider().getModels().find((m) => m.id === "claude-sonnet-4-6")!.cost;
   expect(spent?.input).toBe(3_000);
   expect(spent?.output).toBe(300);
@@ -123,8 +123,8 @@ test("a call refused on its connection is configured to the connection for refus
 
   const [lead] = await conversations(s);
   expect(lead?.agent.model).toEqual({ provider: `connection:${spare.id}`, modelId: "claude-opus-4-6" });
-  // The answer made there is pi durable's record of it, under its model.
-  expect(Object.keys(lead?.usage?.models ?? {})).toContain("anthropic/claude-opus-4-6");
+  // The answer made there is pi durable's record of it, under that connection's model; the refused tries under the first's.
+  expect(Object.keys(lead?.usage?.models ?? {}).sort()).toEqual([`connection:${first.id}/claude-sonnet-4-6`, `connection:${spare.id}/claude-opus-4-6`].sort());
 });
 
 test("a connection removed while its agent works leaves the work going on the default, and the next turn's conversation is configured to the default", async () => {

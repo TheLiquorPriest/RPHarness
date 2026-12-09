@@ -37,7 +37,7 @@ import type { ModelSettings } from "../harness/settings";
 import { addUsage, emptyUsage, usageOf } from "../loop/budget";
 import type { Connection } from "./book";
 import { providerIdOf } from "./book";
-import { type CallDeps, throttleOf } from "./call";
+import { type CallDeps, sleepOn, throttleOf } from "./call";
 import { askedWait, type CallFailure, failureOf, retried, retriesOf, retryTermsOf, retryWait } from "./failure";
 import { kindOf, type ProviderKind } from "./kinds";
 import { charsTokens } from "./tokens";
@@ -138,22 +138,6 @@ function seeingFetch(fetch: typeof globalThis.fetch, seen: Seen, now: () => numb
     return new Response(seen.body, { status: response.status, statusText: response.statusText, headers: response.headers });
   };
   return Object.assign(seeing, { preconnect: fetch.preconnect });
-}
-
-/** Waits `ms` on the layer's clock: true once they have passed, false the moment `signal` aborts. */
-function pause(deps: Pick<CallDeps, "setTimeout" | "clearTimeout">, ms: number, signal: AbortSignal | undefined): Promise<boolean> {
-  if (signal?.aborted === true) return Promise.resolve(false);
-  const { promise, resolve } = Promise.withResolvers<boolean>();
-  const abort = (): void => {
-    deps.clearTimeout(timer);
-    resolve(false);
-  };
-  const timer = deps.setTimeout(() => {
-    signal?.removeEventListener("abort", abort);
-    resolve(true);
-  }, ms);
-  signal?.addEventListener("abort", abort, { once: true });
-  return promise;
 }
 
 /** Whether a model has a price, so that a call on it with no bill of its provider's is reckoned and not unpriced. */
@@ -292,9 +276,7 @@ export function drawsOn(deps: CallDeps, connection: Connection, kind: ProviderKi
           tell(last, retries, wait);
           return wait;
         },
-        sleep: async (ms, stop) => {
-          if (!(await pause(deps, ms, stop))) throw new Error("stopped");
-        },
+        sleep: sleepOn(deps),
       });
       if (ended !== undefined) return ended;
       // A stop during a wait between tries: nothing more is sent.

@@ -8,10 +8,11 @@
 // A stream function's contract holds here: nothing throws. A call that can't be made, a failed one
 // and a stopped one each end the stream with an error event, in words: a failure in the provider's
 // own words with its status first, a stop with the reason "aborted", and never a secret the layer
-// holds. A call that failed before any piece of its answer came is made again here, as many times
-// as its connection says (`calls.retries` where it says nothing), after a wait that starts at
-// `calls.retryWaitSeconds` and doubles each time, unless its caller says it makes it again itself:
-// an agent's run (the runner) does, counting each try as a call against its limits and going on
+// holds. A call that failed before any piece of its answer came is made again by pi-ai's engine for a
+// whole call (`retryAssistantCall`, its decision and its wait the user's, the wait on the layer's
+// clock), as many times as its connection says (`calls.retries` where it says nothing), after a wait
+// that starts at `calls.retryWaitSeconds` and grows each time, unless its caller says it makes it
+// again itself: an agent's run (the runner) does, counting each try as a call against its limits and going on
 // from what of the reply was shown, whenever in the call it broke. For it the layer makes the call
 // once and tells the run what it knew of the failure (`call_facts`: the status, that no server was
 // reached, that its answer went silent, that it was never sent, the provider's own stop reason, and
@@ -66,7 +67,8 @@ import type { AnthropicMessagesCompat, Api, AssistantMessage, Context, ModelsSim
 import { createAssistantMessageEventStream, getCurrentTools, isContextOverflow } from "@earendil-works/pi-ai";
 import { DEFAULT_THINKING_BUDGETS, clampReasoning } from "@earendil-works/pi-ai/api/simple-options";
 import { clampThinkingLevel } from "@earendil-works/pi-ai/models";
-import type { JsonObject, JsonValue, ModelLimits, Scope, ToolsAs, UnmadeCode, UserScope } from "../contract";
+import { retryAssistantCall } from "@earendil-works/pi-ai/utils/retry";
+import type { CallFailureKind, JsonObject, JsonValue, ModelLimits, Scope, ToolsAs, UnmadeCode, UserScope } from "../contract";
 import type { ModelSettings } from "../harness/settings";
 import { MODELS } from "../harness/settings/models";
 import type { Book, Connection } from "./book";
@@ -81,7 +83,7 @@ import { limitsOf } from "./limits";
 import type { Refusals } from "./refusals";
 import type { AgentChoice, CacheSetting, LayerEvent, LayerOptions, ModelEffort, UserChoice } from "./source";
 import type { Hold, Throttle, Throttles } from "./throttle";
-import { askedWait, type FailureFacts, failureOf, retried, retriesOf, retryTermsOf, retryWait } from "./failure";
+import { askedWait, type CallFailure, type FailureFacts, failureOf, retried, retriesOf, retryTermsOf, retryWait } from "./failure";
 import { emptyStopFailure } from "./empty-stop";
 import { estimateAt, promptTokens } from "./tokens";
 import type { ModelTexts } from "./texts";
@@ -138,6 +140,27 @@ export interface CallTerms {
   texts: ModelTexts;
 }
 
+/**
+ * The sleep before a try, for pi-ai's engines of tries (`RetryCallbacks.sleep`, `ProviderRetry.sleep`):
+ * `ms` on the layer's clock, rejecting with the signal's reason the moment it aborts.
+ */
+export function sleepOn(deps: Pick<CallDeps, "setTimeout" | "clearTimeout">): (ms: number, signal: AbortSignal | undefined) => Promise<void> {
+  return (ms, signal) => {
+    if (signal?.aborted === true) return Promise.reject(signal.reason);
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    const abort = (): void => {
+      deps.clearTimeout(timer);
+      reject(signal?.reason);
+    };
+    const timer = deps.setTimeout(() => {
+      signal?.removeEventListener("abort", abort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", abort, { once: true });
+    return promise;
+  };
+}
+
 /** A call's terms at a scope's levels, as they stand now. */
 export async function termsOf(deps: Pick<CallDeps, "settings" | "texts">, scope: Scope | UserScope): Promise<CallTerms> {
   const [settings, texts] = await Promise.all([deps.settings(scope), deps.texts(scope)]);
@@ -164,6 +187,23 @@ export interface CallShape {
   providerDefault: boolean;
   /** The connection the agent named is no longer there, and the call goes on the default connection (`used`, by name) with that one's own model. */
   standIn?: { named: string; used: string };
+}
+
+/** A try of a call that failed, as it is told (`CallAsk.tried`): the facts of the line said for it, never a word of the provider's. */
+export interface FailedTry {
+  connection: string;
+  model: string;
+  failure: CallFailureKind;
+  status?: number;
+  /** The tries made, this one among them. */
+  tries: number;
+  /** The times the call is made again in all, for a failure of this kind. */
+  retries: number;
+  retried: boolean;
+  /** The wait before the next try, in milliseconds, where it is made again. */
+  wait?: number;
+  /** The wait its provider asked for, in milliseconds. */
+  asked?: number;
 }
 
 /** What a call asks of its model beyond its messages. */
@@ -193,6 +233,8 @@ export interface CallAsk {
   carried: Pick<SimpleStreamOptions, "identity" | "transport" | "maxRetryDelayMs" | "timeoutMs" | "metadata" | "onResponse" | "onProviderStreamEvent" | "onPayload">;
   /** Where the agent's run is told of a wait for the connection's throttle, or of the limit it cannot be made within; absent: nobody is told. */
   heard?(event: LayerEvent): void;
+  /** Where each try that failed is told as it fails, with its facts, the stop of the call left out; absent: nobody is told. */
+  tried?(failed: FailedTry): void;
   /** The characters to a token the agent's run counts its connection at, which the throttle's estimate is made at; absent: `tokens.charsPerToken`. */
   ratio?: number;
 }
@@ -967,16 +1009,15 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       return undefined;
     };
 
-    const again = retryTermsOf(settings);
-    sending = true;
-    for (let tried = 0; ; tried += 1) {
+    /** One go at the call, its resends at once with tools as text or at a lower effort inside it, which are no tries: `out` ended, or the failure of a go that received nothing. */
+    const go = async (): Promise<AssistantMessage | undefined> => {
       delete wire.status;
       delete wire.unreached;
       delete wire.asked;
       delete wire.redirected;
       delete wire.category;
       const failed = await attempt();
-      if (failed === undefined) return;
+      if (failed === undefined) return undefined;
       // The try ended: the wait for its answer to begin ends with it, so nothing waits on a request no longer out; the next try starts its own.
       watching.stop();
       // A provider that refuses native tools is sent the same call at once with them as text, and its model is offered them so until the set time has passed.
@@ -985,32 +1026,68 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
         toolsAsText = true;
         messages = sent(true);
         delete options.toolChoice;
-        tried -= 1;
-        continue;
+        return go();
       }
       // A provider that refuses the thinking level asked is sent the same call at once at the next level down its model has, `off` at the last; the refused level is passed over until the set time has passed.
       if (level !== undefined && level !== "off" && !ended.aborted && refusesEffort(failed.errorMessage)) {
         deps.refusals.note(refusedAt(level), deps.now());
         lowered(levelBelow(model, level));
-        tried -= 1;
-        continue;
+        return go();
       }
       // Pi's verdict on the answer the try ended with, as pi-ai gave it: a request too long for its model, whatever its status.
       judge(failed);
-      // Its status is the one its response gave (`Wire.status`), else the one its words lead with.
+      return failed;
+    };
+
+    const again = retryTermsOf(settings);
+    /** The failure the latest try ended in, where it did; pi-ai's engine is told only that it failed. */
+    let last: AssistantMessage | undefined;
+    /** The tries made, and whether the latest one that failed was told. */
+    let tries = 0;
+    let told = false;
+    const tell = (broke: CallFailure, retries: number, wait: number | undefined): void => {
+      told = true;
+      ask.tried?.({ connection: connection.name, model: model.id, failure: broke.kind, ...(broke.status !== undefined ? { status: broke.status } : {}), tries, retries, retried: wait !== undefined, ...(wait !== undefined ? { wait } : {}), ...(broke.asked !== undefined ? { asked: broke.asked } : {}) });
+    };
+    // Its status is the one its response gave (`Wire.status`), else the one its words lead with; a refusal is made again as `calls.refusalRetries` says, any other as its connection's count says, else `calls.retries`; a run that makes it again itself said 0.
+    const brokeOf = (failed: AssistantMessage): { broke: CallFailure; retries: number } => {
       const broke = failureOf(failureWords(failed.errorMessage ?? ""), factsOf(failed), again);
-      // A refusal is made again here as `calls.refusalRetries` says, any other as its connection's count says, else `calls.retries`; a run that makes it again itself said 0.
-      if (ended.aborted || !retried(again, broke, tried, ask.retries ?? retriesOf(again, broke, connection.retries))) {
-        const ending = await failure(failed);
-        report(ending);
-        return endWith(out, ending);
-      }
-      const { promise: waited, resolve: wake } = Promise.withResolvers<void>();
-      const timer = deps.setTimeout(wake, retryWait(again, tried, broke.asked));
-      const woke = await Promise.race([waited, stopped]);
-      deps.clearTimeout(timer);
-      if (woke === STOPPED) return endWith(out, await failure(emptyAnswer(model, "aborted", stopWords(signal), deps.now())));
+      return { broke, retries: ask.retries ?? retriesOf(again, broke, connection.retries) };
+    };
+    sending = true;
+    // pi-ai's engine of tries for a whole call, its decision the user's.
+    const settled = await retryAssistantCall<{ stopReason: "stop" | "error" | "aborted" }>(
+      async () => {
+        tries += 1;
+        told = false;
+        last = await go();
+        return { stopReason: last === undefined ? "stop" : "error" };
+      },
+      { enabled: true, maxRetries: ask.retries ?? Math.max(again.refusals, connection.retries ?? again.retries), baseDelayMs: again.wait },
+      ended,
+      {
+        decide: (_failed, attempt) => {
+          if (last === undefined || ended.aborted) return undefined;
+          const tried = attempt - 1;
+          const { broke, retries } = brokeOf(last);
+          const wait = retried(again, broke, tried, retries) ? retryWait(again, tried, broke.asked) : undefined;
+          tell(broke, retries, wait);
+          return wait;
+        },
+        sleep: sleepOn(deps),
+      },
+    );
+    if (settled.stopReason === "stop") return;
+    // A stop during the wait before a try.
+    if (settled.stopReason === "aborted" || last === undefined) return endWith(out, await failure(emptyAnswer(model, "aborted", stopWords(signal), deps.now())));
+    // The last try, where pi-ai's engine had no try left to ask about it.
+    if (!told && !ended.aborted) {
+      const { broke, retries } = brokeOf(last);
+      tell(broke, retries, undefined);
     }
+    const ending = await failure(last);
+    report(ending);
+    return endWith(out, ending);
   } catch (error) {
     if (signal?.aborted === true) return endWith(out, emptyAnswer(model, "aborted", stopWords(signal), deps.now()));
     // Whatever words leave here, no key, token or header's value the layer holds is in them; a connection that broke is said in plain words.

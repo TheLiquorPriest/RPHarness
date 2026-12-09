@@ -769,9 +769,8 @@ export class Seats {
         if (copied?.copied !== true) unmake();
       }
       if (!copied.copied) continue;
-      // The telemetry the source kept goes beside it, as a copy of a store takes it: moved first, so a kill between the two moves leaves no database without it; one standing there is never replaced.
-      if (existsSync(telemetryFile(making)) && !existsSync(telemetryFile(file))) renameSync(telemetryFile(making), telemetryFile(file));
-      rmSync(telemetryFile(making), { force: true });
+      // Telemetry is the record of work as it was done, in the chat it was done in: a branch begins its own at its first work, so the source's, which the copy brought beside it, is not kept. The ledger inside the database comes with it.
+      for (const suffix of ["", "-journal", "-wal", "-shm"]) rmSync(`${telemetryFile(making)}${suffix}`, { force: true });
       renameSync(making, file);
       this.#log.info("A chat's database was copied from the chat it was branched from.", { user, chat, from });
       return;

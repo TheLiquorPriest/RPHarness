@@ -7,7 +7,8 @@
 // opens it, begins as a copy of its nearest ancestor's, unless the chat has earlier databases of its
 // own to carry. The other process is this file run again. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
-import { existsSync } from "node:fs";
+import { Database } from "bun:sqlite";
+import { copyFileSync, existsSync, rmSync } from "node:fs";
 import { mkdir, readdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -170,10 +171,26 @@ if (process.env.CHAT_SEAT_CHILD !== undefined) {
     // c-2 and c-4 were branched from c-1; c-3's source is gone, so there is nothing to copy.
     seats.ancestors = async ({ chat }) => (chat === "c-2" || chat === "c-4" ? ["c-1"] : []);
     const listed = async (chat: string): Promise<string[]> => (await readdir(join(dir, chat))).sort();
+    /** Whether a chat's telemetry holds the source's mark, read from a copy of it. */
+    const marked = (chat: string): boolean => {
+      const copy = join(dir, `${chat}-telemetry-read.sqlite`);
+      copyFileSync(`${fileOf(chat)}.telemetry`, copy);
+      const db = new Database(copy);
+      try {
+        return db.query("SELECT name FROM sqlite_master WHERE name = 'fixture_source'").get() !== null;
+      } finally {
+        db.close();
+        rmSync(copy, { force: true });
+      }
+    };
     try {
       const source = await seats.hold({ user: USER, chat: "c-1", session: "s1" }, settings);
       await (await source.seat.harness.conversation(await source.seat.conversation("session:s1", BACKGROUND_CONTEXT), BACKGROUND_CONTEXT))!.submit({ type: "write", entry: { kind: "rph.session", data: { lines: "Fixture: before the branch.\n" } } }, BACKGROUND_CONTEXT);
       source.release();
+      // The source's telemetry, told apart from any other by a mark of the test's.
+      const mark = new Database(`${fileOf("c-1")}.telemetry`);
+      mark.exec("CREATE TABLE fixture_source (x)");
+      mark.close();
       // Killed in the copy: the copy as far as it went, and its journal.
       for (const chat of ["c-2", "c-3"]) await killedCopying(`${fileOf(chat)}.copying`);
       // Killed after the copy, before its move into place: the copy whole.
@@ -188,8 +205,10 @@ if (process.env.CHAT_SEAT_CHILD !== undefined) {
         }
       }
       await seats.close();
-      // Each branch's folder holds its database and the telemetry beside it (the source's, copied with it, or its own made at its open), and nothing of a copy.
+      // Each branch's folder holds its database and the telemetry beside it, its own, begun at its first work (none of the source's records), and nothing of a copy.
       for (const chat of ["c-2", "c-3", "c-4"]) expect(await listed(chat)).toEqual(["rph.sqlite", "rph.sqlite.telemetry"]);
+      expect(marked("c-1")).toBe(true);
+      for (const chat of ["c-2", "c-3", "c-4"]) expect(marked(chat)).toBe(false);
     } finally {
       await seats.close();
       await rm(dir, { recursive: true, force: true });

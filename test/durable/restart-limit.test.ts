@@ -18,7 +18,7 @@ const LEAD = "---\nname: lead\ndescription: Fixture lead.\nmodel: default\ntools
 const FILES = { ".agents/keeper.md": KEEPER, ".agents/lead.md": LEAD };
 const CONFIG = "durable:\n  restartLimit: 2\n";
 const THREAD: RunScope = { user: USER, chat: CHAT, session: "talk-1" };
-const CUT_OFF = "A run RPH stopping cut off as many times in a row as durable.restartLimit allows was ended as its database was opened; the turn, talk or standing session it was part of goes on from its record.";
+const CUT_OFF = "A run was cut off by a restart as many times in a row as durable.restartLimit allows and was ended as its database was opened; the turn, talk or standing session it was part of goes on from its record.";
 
 type Shape = "turn" | "talk" | "piece";
 

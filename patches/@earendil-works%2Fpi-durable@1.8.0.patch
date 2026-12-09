@@ -1,8 +1,52 @@
 diff --git a/dist/env/index.d.ts b/dist/env/index.d.ts
-index e30c237f1916874ff593c7f5fa70c0f5c86c046c..49f3b7a072f6c369157e8bf0dbfff3e19298828c 100644
+index e30c237f1916874ff593c7f5fa70c0f5c86c046c..eaec7b0b892a744c495c54c0fccb1919724e67f8 100644
 --- a/dist/env/index.d.ts
 +++ b/dist/env/index.d.ts
-@@ -263,6 +263,11 @@ export interface ShellExecOptions {
+@@ -32,6 +32,13 @@ export interface FileInfo {
+     kind: FileKind;
+     size: number;
+     mtimeMs: number;
++    /**
++     * The file's identity on its file system, where the environment knows it: the device it is on and its number there
++     * (`stat`'s `dev` and `ino`). Two paths whose `dev` and `ino` are equal name one file, however each is spelled, on a
++     * file system that folds case or through a second mount. An environment that cannot tell leaves both out.
++     */
++    dev?: number;
++    ino?: number;
+ }
+ export interface TextLine {
+     text: string;
+@@ -186,7 +193,14 @@ export interface FileSystem {
+     openBinaryReader(path: string, options: {
+         noFollow?: boolean;
+     } | undefined, context: Context): Promise<Result<BinaryReader, FileError>>;
+-    writeFile(path: string, content: string | Uint8Array, context: Context): Promise<Result<void, FileError>>;
++    /**
++     * Write a file whole, making it and its missing parent directories. With `mode`, a file this call makes is made
++     * with those permission bits (POSIX, less the umask) from its first byte on; a file that exists keeps its own.
++     * Windows honours only the read-only bit.
++     */
++    writeFile(path: string, content: string | Uint8Array, context: Context, options?: {
++        mode?: number;
++    }): Promise<Result<void, FileError>>;
+     appendFile(path: string, content: string | Uint8Array, context: Context): Promise<Result<void, FileError>>;
+     /** Truncate or extend a file to exactly `size` bytes. */
+     truncateFile(path: string, size: number, context: Context): Promise<Result<void, FileError>>;
+@@ -222,8 +236,13 @@ export interface FileSystem {
+     watch(targets: readonly WatchTarget[], onChange: (change: FileChange) => void, context: Context): Promise<Result<FileWatcher, FileError>>;
+     canonicalPath(path: string, context: Context): Promise<Result<string, FileError>>;
+     exists(path: string, context: Context): Promise<Result<boolean, FileError>>;
++    /**
++     * With `mode`, each directory this call makes is made with those permission bits (POSIX, less the umask); a
++     * directory that exists keeps its own. Windows ignores it.
++     */
+     createDir(path: string, options: {
+         recursive?: boolean;
++        mode?: number;
+     } | undefined, context: Context): Promise<Result<void, FileError>>;
+     remove(path: string, options: {
+         recursive?: boolean;
+@@ -263,6 +282,11 @@ export interface ShellExecOptions {
       * as `info.skipped`. Without it, every chunk is delivered.
       */
      window?: ShellOutputWindow;
@@ -15,10 +59,19 @@ index e30c237f1916874ff593c7f5fa70c0f5c86c046c..49f3b7a072f6c369157e8bf0dbfff3e1
  /**
   * The tail of the combined output a caller keeps, and how often it samples it. An environment that transfers output
 diff --git a/dist/env/node.js b/dist/env/node.js
-index 118ab7a8ef5ad4604ca2b9306c78c93f8ecdaaf7..6dc7e71df7c075acde675a8d8344865c838bb5b7 100644
+index 118ab7a8ef5ad4604ca2b9306c78c93f8ecdaaf7..2bbbed739cd85482344d4f54f8b552f9da49e0ca 100644
 --- a/dist/env/node.js
 +++ b/dist/env/node.js
-@@ -659,6 +659,9 @@ export class NodeExecutionEnv {
+@@ -64,6 +64,8 @@ function fileInfoFromStats(path, stats) {
+         kind,
+         size: stats.size,
+         mtimeMs: stats.mtimeMs,
++        dev: stats.dev,
++        ino: stats.ino,
+     });
+ }
+ function isNodeError(error) {
+@@ -659,6 +661,9 @@ export class NodeExecutionEnv {
              program = first;
              args = rest;
          }
@@ -28,7 +81,7 @@ index 118ab7a8ef5ad4604ca2b9306c78c93f8ecdaaf7..6dc7e71df7c075acde675a8d8344865c
          try {
              await access(cwd, constants.F_OK);
          }
-@@ -788,7 +791,7 @@ export class NodeExecutionEnv {
+@@ -788,7 +793,7 @@ export class NodeExecutionEnv {
                      cwd,
                      detached: process.platform !== "win32",
                      env: getShellEnv(this.shellEnv, envCommand === undefined ? options?.env : { ...options?.env, [SHELL_COMMAND_ENV_VAR]: envCommand }, options?.inheritEnv),
@@ -37,7 +90,7 @@ index 118ab7a8ef5ad4604ca2b9306c78c93f8ecdaaf7..6dc7e71df7c075acde675a8d8344865c
                      windowsHide: true,
                  });
                  if (child.pid)
-@@ -797,6 +800,11 @@ export class NodeExecutionEnv {
+@@ -797,6 +802,11 @@ export class NodeExecutionEnv {
                      child.stdin?.on("error", () => { });
                      child.stdin?.end(stdinCommand);
                  }
@@ -49,6 +102,33 @@ index 118ab7a8ef5ad4604ca2b9306c78c93f8ecdaaf7..6dc7e71df7c075acde675a8d8344865c
              }
              catch (error) {
                  const cause = toError(error);
+@@ -983,7 +993,7 @@ export class NodeExecutionEnv {
+             return err(toFileError(error, resolved));
+         }
+     }
+-    async writeFile(path, content, context) {
++    async writeFile(path, content, context, options) {
+         const resolved = resolvePath(this.cwd, path);
+         const signal = context.abortSignal;
+         const aborted = abortResult(signal, resolved);
+@@ -994,7 +1004,7 @@ export class NodeExecutionEnv {
+             const afterMkdirAbort = abortResult(signal, resolved);
+             if (afterMkdirAbort)
+                 return afterMkdirAbort;
+-            await writeFile(resolved, content, { signal });
++            await writeFile(resolved, content, options?.mode === undefined ? { signal } : { signal, mode: options.mode });
+             return ok(undefined);
+         }
+         catch (error) {
+@@ -1203,7 +1213,7 @@ export class NodeExecutionEnv {
+         if (aborted)
+             return aborted;
+         try {
+-            await mkdir(resolved, { recursive: options?.recursive ?? true });
++            await mkdir(resolved, options?.mode === undefined ? { recursive: options?.recursive ?? true } : { recursive: options?.recursive ?? true, mode: options.mode });
+             return ok(undefined);
+         }
+         catch (error) {
 diff --git a/package.json b/package.json
 index de3d8bc23f5ee29215b5126ac39fef0001951ada..1fed8e25da97a3d9ff191e3e4e0a3681d4bf4d76 100644
 --- a/package.json
@@ -2344,3 +2424,50 @@ index 117f75ef28403b6c78ee31dc87a0223746c70aa5..e56994afa005929017157e54f2735abc
      const parts = [tool.description];
      schemaText(tool.parameters, tool.parameters, parts, new Set([tool.parameters]));
      return parts.filter((part) => part.trim() !== "").join(" ");
+diff --git a/dist/env/node.d.ts b/dist/env/node.d.ts
+index b93f63ee6d0f7c02c3248b31dd2ba40e1e0baebd..b1f474a21170ea143da434beee14090eb46d04b6 100644
+--- a/dist/env/node.d.ts
++++ b/dist/env/node.d.ts
+@@ -28,7 +28,9 @@ export declare class NodeExecutionEnv implements ExecutionEnv {
+     openBinaryReader(path: string, options: {
+         noFollow?: boolean;
+     } | undefined, context: Context): Promise<Result<BinaryReader, FileError>>;
+-    writeFile(path: string, content: string | Uint8Array, context: Context): Promise<Result<void, FileError>>;
++    writeFile(path: string, content: string | Uint8Array, context: Context, options?: {
++        mode?: number;
++    }): Promise<Result<void, FileError>>;
+     appendFile(path: string, content: string | Uint8Array, context: Context): Promise<Result<void, FileError>>;
+     truncateFile(path: string, size: number, context: Context): Promise<Result<void, FileError>>;
+     flushFile(path: string, context: Context): Promise<Result<void, FileError>>;
+@@ -41,6 +43,7 @@ export declare class NodeExecutionEnv implements ExecutionEnv {
+     exists(path: string, context: Context): Promise<Result<boolean, FileError>>;
+     createDir(path: string, options: {
+         recursive?: boolean;
++        mode?: number;
+     } | undefined, context: Context): Promise<Result<void, FileError>>;
+     remove(path: string, options: {
+         recursive?: boolean;
+diff --git a/dist/tools/index.d.ts b/dist/tools/index.d.ts
+index 4f1294e2b296c824441264407edd77f8e4889c01..0d9791fd93ec038c12f1e36b7258e781cbc15dae 100644
+--- a/dist/tools/index.d.ts
++++ b/dist/tools/index.d.ts
+@@ -1,6 +1,7 @@
+ import { type ReadToolOptions } from "./read.ts";
+ export { type BashExecution, type BashPrepare, type BashToolInput, type BashToolOptions, createBashTool, createPowerShellTool, type PowerShellToolInput, type PowerShellToolOptions, } from "./bash.ts";
+ export { createEditTool, type EditToolDetails, type EditToolInput } from "./edit.ts";
++export { withFileMutationQueue } from "./file-mutation-queue.ts";
+ export { DEFAULT_IMAGE_LIMITS, type ImageLimits, type ImageProcessor, imageLimits, type PreparedImage, } from "./image-processor.ts";
+ export { createReadTool, type ReadToolDetails, type ReadToolInput, type ReadToolOptions } from "./read.ts";
+ export { createWriteTool, type WriteToolInput } from "./write.ts";
+diff --git a/dist/tools/index.js b/dist/tools/index.js
+index 82f975a763f2069281a68ab9a6039778215b5c7d..97141cbc8e07e9b03c92925932dcf7dd48cbb9c4 100644
+--- a/dist/tools/index.js
++++ b/dist/tools/index.js
+@@ -5,6 +5,7 @@ import { createReadTool } from "./read.js";
+ import { createWriteTool } from "./write.js";
+ export { createBashTool, createPowerShellTool, } from "./bash.js";
+ export { createEditTool } from "./edit.js";
++export { withFileMutationQueue } from "./file-mutation-queue.js";
+ export { DEFAULT_IMAGE_LIMITS, imageLimits, } from "./image-processor.js";
+ export { createReadTool } from "./read.js";
+ export { createWriteTool } from "./write.js";

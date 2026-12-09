@@ -20,7 +20,7 @@
 // not ended, once its tokens reach it: its agents wait at their next call, in the session they have,
 // until he answers.
 import type { DelegateCall } from "../agents/tools";
-import type { JobAnswer, JobDayCount, JobLimits, JobPage, JobQuery, JobRefusal, JobResumeOptions, JobsApi, JobStart, JobState, JobStopper, JobSwitches, JobView, JsonValue, LimitHit, ResumePoint, RunScope, Scope, TagCheck, ToolCtx, Usage, UserScope } from "../contract";
+import type { JobAnswer, JobDayCount, JobLimits, JobPage, JobQuery, JobRefusal, JobResumeOptions, JobsApi, JobStart, JobState, JobStopper, JobSwitches, JobView, JsonValue, LimitHit, ResumePoint, RunScope, Scope, SeatUnkept, TagCheck, ToolCtx, Usage, UserScope } from "../contract";
 import { givenFor, loadGuidance, purposeFields } from "../files";
 import type { Fields, LinesPart } from "../files/api";
 import { lines } from "../harness/means";
@@ -36,6 +36,8 @@ import { workPoints } from "../sessions/work";
 import { prepareTagCheck, TAG_CHECK, tagChecks } from "./tagcheck";
 import type { JobCall, JobsWork, RunJobs } from "./tool";
 import { endJob, liveJob } from "../durable/jobs";
+import { failedOpen } from "../durable/seats";
+import { unkeptOf } from "../durable/unkept";
 
 /** The lines `job_start` answers with (`.prompts/jobs.md`). */
 const LINES_PART = "jobs";
@@ -522,7 +524,7 @@ export class Jobs implements JobsApi, JobsWork {
       await prepared.release();
       return { refused: "day-tokens", max: hit.max, value: hit.value };
     }
-    const { ended: _ended, limit: _limit, asks: _asks, stoppedBy: _stopped, ...rest } = view;
+    const { ended: _ended, limit: _limit, asks: _asks, stoppedBy: _stopped, unkept: _was, ...rest } = view;
     return { ...this.#enqueue({ ...rest, state: "queued" }, prepared, jobCountsFor(prepared.settings, prepared.connection)).view };
   }
 
@@ -935,11 +937,16 @@ export class Jobs implements JobsApi, JobsWork {
       // A job whose start said so never goes on or waits again by itself (`JobStart.afterRestart`).
       const again = view.afterRestart !== "interrupted";
       if (again && (view.state === "queued" || view.state === "held") && (await this.#again(view))) continue;
-      if (again && (view.state === "running" || view.state === "asking") && (await this.#resumed(view))) continue;
+      let unkept: SeatUnkept | undefined;
+      if (again && (view.state === "running" || view.state === "asking")) {
+        const went = await this.#resumed(view);
+        if (went.going) continue;
+        unkept = went.unkept;
+      }
       // Its task in its database is ended, so nothing of it runs: a later Resume starts it afresh.
       await this.#endTask(view);
-      const { asks: _asked, ...cut } = view;
-      const interrupted: JobView = { ...cut, state: "interrupted", ended: clock.now(), stoppedBy: { by: "engine", reason: "restart" } };
+      const { asks: _asked, unkept: _was, ...cut } = view;
+      const interrupted: JobView = { ...cut, state: "interrupted", ended: clock.now(), stoppedBy: { by: "engine", reason: "restart" }, ...(unkept !== undefined ? { unkept } : {}) };
       done.push(this.#keep(interrupted), this.#tell(interrupted));
     }
     // Its own writes and words alone: other users' jobs may be running and writing meanwhile.
@@ -951,22 +958,22 @@ export class Jobs implements JobsApi, JobsWork {
    * a database (build 2): where its task is live in its database and `durable.resumeJobs` is on, it
    * goes on there as it stood, waiting for its place again, its spend counting on from what it had;
    * one that was asking still asks, its question kept, and makes no call until the owner answers.
-   * True once it is queued. False, and it is kept as interrupted with Resume as before: no database,
+   * Going on once it is queued. Not, and it is kept as interrupted with Resume as before: no database,
    * no live task of it there (a job of an earlier build), the setting off, or it could not be made
-   * again (logged).
+   * again (logged); where that was because its database could not be opened, with why (`unkept`).
    */
-  async #resumed(view: JobView): Promise<boolean> {
+  async #resumed(view: JobView): Promise<{ going: true } | { going: false; unkept?: SeatUnkept }> {
     const core = this.#core;
     const { env } = core;
-    if (core.seats === undefined || env.durable === undefined) return false;
+    if (core.seats === undefined || env.durable === undefined) return { going: false };
     const { scope } = view;
     try {
       const guidance = loadGuidance(env.files, scope);
       const settings = await readSettings(guidance, env, scope);
-      if (!settings.durable.resumeJobs) return false;
+      if (!settings.durable.resumeJobs) return { going: false };
       const owner = { user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session };
       const found = await liveJob(core.seats, env.durable, owner, settings.durable, view.id);
-      if (found === undefined) return false;
+      if (found === undefined) return { going: false };
       const spend = await core.usage.spend(scope.user);
       // Its agent's work goes on as its database keeps it; where that cannot be read, from its session, under the line a resumed job goes on under.
       const line = lines(await guidance.part(LINES_PART))?.line("resumed", {});
@@ -986,17 +993,17 @@ export class Jobs implements JobsApi, JobsWork {
       if (!("run" in prepared)) {
         found.release();
         env.log.warn("A job a restart cut off could not go on; it is kept as interrupted.", { job: view.id, agent: view.agent });
-        return false;
+        return { going: false };
       }
-      const { asks, ended: _ended, stoppedBy: _stopped, ...rest } = view;
+      const { asks, ended: _ended, stoppedBy: _stopped, unkept: _was, ...rest } = view;
       const asking = view.state === "asking" && asks !== undefined;
       // A job that asked still asks: its agents wait at their next call until he answers.
       if (asking) core.hub.holds.add(view.id, "asking");
       this.#enqueue({ ...rest, state: asking ? "asking" : "queued", ...(asking ? { asks } : {}) }, prepared, jobCountsFor(prepared.settings, prepared.connection));
-      return true;
+      return { going: true };
     } catch (error) {
       env.log.error("A job a restart cut off could not go on; it is kept as interrupted.", { job: view.id, error: errorWords(error) });
-      return false;
+      return { going: false, ...(failedOpen(error) !== undefined ? { unkept: unkeptOf(error) } : {}) };
     }
   }
 

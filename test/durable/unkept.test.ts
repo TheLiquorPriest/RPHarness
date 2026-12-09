@@ -13,7 +13,10 @@ import { join } from "node:path";
 import { CURRENT_SQLITE_SCHEMA_VERSION } from "@earendil-works/pi-durable/storage/sqlite";
 import type { JobView, SeatUnkept } from "../../src/contract";
 import { SHIPPED_GUIDANCE } from "../../src/helpers";
-import { CHARACTER, CHAT, request, type Stage, stage } from "../harness/support";
+import { createHarness } from "../../src/index";
+import { emptyUsage } from "../../src/loop/budget";
+import { scriptedModel } from "../../src/testing/rig";
+import { CHARACTER, CHAT, request, type Stage, stage, USER } from "../harness/support";
 import { FIXTURE_FILES } from "./fixtures/pi-schema-turn";
 
 const FIXTURE = join(import.meta.dir, "fixtures", "pi-schema-2", "rph.sqlite");
@@ -144,5 +147,25 @@ test("a job whose session's database cannot be opened runs unkept, and its trace
   await s.trace.seen(() => s.trace.of("job").some((record) => (record.event.job as JobView).state === "done"));
 
   expect(unkept(s)).toEqual([{ session: "id-1", code: "seat_copy_failed", path: file, to: join(folderOf(s, "id-1"), "rph.schema-2.sqlite"), cause: expect.any(String) }]);
+  expect(versionOf(file)).toBe(2);
+});
+
+test("a job a restart cut off that cannot be gone on with because its database cannot be opened is kept as interrupted, its view saying why", async () => {
+  const s = await stage({ durable: true, files: { ".agents/keeper.md": KEEPER }, answers: [] });
+  const file = await laid(s, "s9");
+  await blocked(join(folderOf(s, "s9"), "rph.schema-2.sqlite.copying"));
+  // A process that ended without closing left the job kept as running.
+  const cut: JobView = { id: "cut-1", agent: "keeper", brief: "Count the bells in the tower.", state: "running", scope: { user: USER, chat: CHAT, session: "s9" }, startedBy: "user", started: 0, usage: emptyUsage() };
+  await s.env.store.jobs.set(cut.scope, cut);
+  const again = createHarness(s.env, { models: { agentModel: async () => scriptedModel([], { clock: s.clock }).agentModel() }, ids: () => "again" });
+  try {
+    expect(await again.jobs!.get(USER, "cut-1")).toMatchObject({
+      state: "interrupted",
+      stoppedBy: { by: "engine", reason: "restart" },
+      unkept: { code: "seat_copy_failed", path: file, to: join(folderOf(s, "s9"), "rph.schema-2.sqlite"), cause: expect.any(String) },
+    });
+  } finally {
+    await again.close();
+  }
   expect(versionOf(file)).toBe(2);
 });

@@ -13,7 +13,7 @@ import { SETTINGS } from "rp-harness/helpers";
 import type { Scope } from "../../src/contract";
 import type { AgentModel } from "../../src/model";
 import { failureOf } from "../../src/model/failure";
-import { KINDS } from "../../src/model/kinds";
+import { kinds, offerOf } from "../../src/model/kinds";
 import type { FakeClock } from "../../src/testing/rig";
 import type { Rig } from "./support";
 import { anthropicStream, anthropicTurn, call, failed, rig, USER } from "./support";
@@ -157,11 +157,11 @@ async function untilText(events: AsyncIterator<AssistantMessageEvent>): Promise<
 }
 
 describe("the environment", () => {
-  test("what the SDKs would read in it for themselves is taken out as the layer is made, in one line of the log that names it and never its value", () => {
-    const env: Record<string, string | undefined> = { ANTHROPIC_CUSTOM_HEADERS: "x-api-key: sk-ant-env-0123456789abcdef", OPENAI_ORG_ID: "org-env-0123456789", PI_OAUTH_CALLBACK_HOST: "0.0.0.0", PATH: "/usr/bin", LANG: "en_GB.UTF-8" };
+  test("what the SDKs would read in it for themselves is taken out as the layer is made, in one line of the log that names it and never its value; what pi-ai reads itself stays, unread", () => {
+    const env: Record<string, string | undefined> = { ANTHROPIC_CUSTOM_HEADERS: "x-api-key: sk-ant-env-0123456789abcdef", OPENAI_ORG_ID: "org-env-0123456789", AWS_REGION: "eu-west-3", AWS_ENDPOINT_URL_BEDROCK_RUNTIME: "https://elsewhere.example.com", PI_OAUTH_CALLBACK_HOST: "0.0.0.0", PATH: "/usr/bin", LANG: "en_GB.UTF-8" };
     r = rig({ env });
-    expect(env).toEqual({ PATH: "/usr/bin", LANG: "en_GB.UTF-8" });
-    expect(r.logs).toEqual(["took out of the environment what would sign or steer model calls and sign-ins: ANTHROPIC_CUSTOM_HEADERS, OPENAI_ORG_ID, PI_OAUTH_CALLBACK_HOST"]);
+    expect(env).toEqual({ PI_OAUTH_CALLBACK_HOST: "0.0.0.0", PATH: "/usr/bin", LANG: "en_GB.UTF-8" });
+    expect(r.logs).toEqual(["took out of the environment what would sign or steer model calls and sign-ins: ANTHROPIC_CUSTOM_HEADERS, OPENAI_ORG_ID, AWS_ENDPOINT_URL_BEDROCK_RUNTIME, AWS_REGION"]);
   });
 });
 
@@ -184,10 +184,12 @@ describe("redirects", () => {
     await expect(made.layer.api.models(USER, listing.id)).rejects.toThrow(`The server didn't list its models: ${redirected}`);
     const refused = await call(await made.layer.agentModel({ user: USER, connectionId: listing.id, model: null, effort: "off" }), ASK);
     expect([refused.errorMessage, refused.diagnostics?.map((d) => d.type)]).toEqual([`The call wasn't made: ${redirected}`, ["redirected"]]);
-    const offered = KINDS.filter((kind) => kind.ownAddress !== true);
-    expect(offered.map((kind) => kind.id)).toEqual(["anthropic", "openai", "openrouter", "deepseek", "xai", "groq", "mistral", "openai-compatible", "anthropic-compatible"]);
-    for (const kind of offered) {
-      const saved = await made.layer.api.save(USER, { name: kind.name, provider: kind.id, auth: "key", ...moved }, SERVER_KEY);
+    // Every provider whose calls go through the layer's own fetch takes an address: all but Bedrock's, whose client takes none.
+    expect(kinds().filter((kind) => !kind.takesAddress).map((kind) => kind.id)).toEqual(["amazon-bedrock"]);
+    const offered = await Promise.all(kinds().filter((kind) => kind.takesAddress).map(offerOf));
+    for (const kind of offered.filter((offer) => offer.auth.includes("key"))) {
+      const settings = Object.fromEntries(kind.settings.map((s) => [s.name, "invented-id"]));
+      const saved = await made.layer.api.save(USER, { name: kind.name, provider: kind.id, auth: "key", ...moved, ...(kind.settings.length > 0 ? { settings } : {}) }, SERVER_KEY);
       const before = asked;
       const answer = await call(await made.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" }), ASK);
       // The call went out, met the redirect, and went no further.
@@ -196,12 +198,14 @@ describe("redirects", () => {
     expect(reached).toEqual([]);
   });
 
-  test("a Google connection takes no address but its provider's own", async () => {
+  test("a Bedrock connection takes no address but its catalogue's, and a Google connection takes one", async () => {
     r = rig();
-    await expect(r.layer.api.save(USER, { name: "Gemini", provider: "google", auth: "key", baseUrl: "https://proxy.example.com/v1beta", model: "gemini-2.5-flash" }, SERVER_KEY)).rejects.toThrow(
-      "A Google Gemini connection goes to its provider's own address. Leave the address out.",
+    await expect(r.layer.api.save(USER, { name: "Bedrock", provider: "amazon-bedrock", auth: "key", baseUrl: "https://proxy.example.com", model: "anthropic.claude-fable-5" }, SERVER_KEY)).rejects.toThrow(
+      "Amazon Bedrock connections go to Amazon Bedrock's own addresses. Leave the address out.",
     );
     expect(r.store.writes).toEqual([]);
+    const google = await r.layer.api.save(USER, { name: "Gemini", provider: "google", auth: "key", baseUrl: "https://proxy.example.com/v1beta", model: "gemini-2.5-flash" }, SERVER_KEY);
+    expect(google.baseUrl).toBe("https://proxy.example.com/v1beta");
   });
 
   test("a Google call goes out through the layer's own fetch: a redirect from Google's address is refused, the call ends on the code `redirected`, and its key goes nowhere else", async () => {

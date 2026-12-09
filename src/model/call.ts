@@ -35,8 +35,8 @@
 // its key and headers would go with it to an address nobody gave them for, and neither a key nor a
 // header the loop passes in its options is sent. A key and headers' values given for another place
 // than the connection now goes to wait for the host's switches (book.ts), and the call isn't made
-// until then. Every kind's calls go out through the layer's own fetch, Google's among them. A Google
-// connection takes no address but Google's own (book.ts).
+// until then. Every kind's calls go out through the layer's own fetch but Bedrock's, whose client
+// takes none: a Bedrock connection takes no address but its catalogue's (book.ts, kinds.ts).
 // A stream that goes silent once its answer has begun is ended after `calls.silentAfterSeconds`
 // (`silenceWatch`), in words that say so and name that setting. A call is made under its terms, read
 // as it is made at its agent's chat's levels, or, with no chat in view, at the levels every chat
@@ -75,7 +75,7 @@ import { isRecord } from "../contract/json";
 import { isTokenCount, own } from "./json";
 import { cacheAsked, fitMarks, type MarkFit } from "./cache";
 import type { ProviderKind, Sampling, SamplingName } from "./kinds";
-import { SAMPLING_NAMES, kindOf, unlistedModel } from "./kinds";
+import { SAMPLING_NAMES, addressFor, kindOf, samplingTaken, speaksResponses, unlistedModel } from "./kinds";
 import { carriedModel } from "./carried";
 import { limitsOf } from "./limits";
 import type { Refusals } from "./refusals";
@@ -110,6 +110,12 @@ export interface CallDeps {
   clearTimeout(handle: unknown): void;
   /** The layer's log, at info: what a call did that is no failure and should not run silent (a text cut where it is sent for its vectors, a batch or a text refused for its length made smaller). `fields` carry the facts of the line, never a text. */
   log(text: string, fields?: Record<string, JsonValue>): void;
+  /** The layer's log at warn: what the user set that a call does not do (a sampling value its connection's API does not take, a setting its provider does not ask). */
+  warn(text: string, fields?: Record<string, JsonValue>): void;
+  /** Each sampling value and setting already said not to reach its connection, by the connection's id and the name: each is said once for the life of the layer. */
+  dropped: Set<string>;
+  /** Takes out of the environment what the SDKs under pi-ai read in it for themselves (index.ts), as each payload is let go, the last of the layer's code before an SDK sends. */
+  unsteer(): void;
   /** The model layer's settings at a scope's levels, read as each call is made. */
   settings(scope: Scope | UserScope): Promise<ModelSettings>;
   /** The model layer's texts at a scope's levels, read as each call is made. */
@@ -225,11 +231,12 @@ export const NO_KEY = "none";
  * shapes the call whole, as pi's own entry would.
  */
 function modelFor(pi: MutableModels, kind: ProviderKind, connection: Connection, id: string): { model: Model<Api>; listed: Model<Api> | undefined; carried: Model<Api> | undefined } {
-  if (kind.needsBaseUrl) {
+  if (kind.compatible !== undefined) {
+    const { borrows } = kind.compatible;
     const api = connection.api ?? kind.apis[0];
     const baseUrl = connection.baseUrl ?? "";
-    const listed = kind.borrows === undefined ? undefined : pi.getModel(kind.borrows, id);
-    const carried = kind.borrows === undefined || listed !== undefined ? undefined : carriedModel(kind.borrows, id);
+    const listed = pi.getModel(borrows, id);
+    const carried = listed !== undefined ? undefined : carriedModel(borrows, id);
     const lent = listed ?? carried;
     if (lent === undefined) return { model: unlistedModel(id, api, kind.id, baseUrl), listed: undefined, carried: undefined };
     const { compat, ...rest } = lent;
@@ -238,7 +245,9 @@ function modelFor(pi: MutableModels, kind: ProviderKind, connection: Connection,
   }
   const listed = pi.getModel(kind.id, id);
   const carried = listed === undefined ? carriedModel(kind.id, id) : undefined;
-  const model = listed ?? carried ?? unlistedModel(id, kind.apis[0], kind.id, pi.getProvider(kind.id)?.baseUrl ?? "");
+  // A model no catalogue lists speaks the connection's API, else the one most of its provider's models speak, at that API's address.
+  const api = connection.api ?? kind.apis[0];
+  const model = listed ?? carried ?? unlistedModel(id, api, kind.id, addressFor(pi.getProvider(kind.id), api));
   return { model: connection.baseUrl !== undefined ? { ...model, baseUrl: connection.baseUrl } : model, listed, carried };
 }
 
@@ -264,7 +273,7 @@ export function modelOn(pi: MutableModels, kind: ProviderKind, connection: Conne
   // On OpenAI's two APIs a system message may stand anywhere, as a chat application's custom connection sends it, and a compatible server is sent the `system` role every server knows, not OpenAI's newer `developer`. Both APIs' flags have these fields.
   // Kept over pi-ai's own flag: the user's prompt is laid in the order he gave it, a system message in the middle among it, and that order is what a request holds. pi-ai's other ways put words of its own before it ("System note:") or move it to the front, which changes what the user laid and the cached start of the request on six kinds of connection.
   // What it costs: where pi-ai knows a listed model takes no system message in the middle (`deepseek-v4-pro`), it is sent one in place all the same.
-  if (model.api === "openai-completions" || model.api === "openai-responses") model = { ...model, compat: { ...(model.compat as OpenAICompletionsCompat | OpenAIResponsesCompat | undefined), supportsMidConvoSystemMessages: true, ...(kind.needsBaseUrl ? { supportsDeveloperRole: false } : {}) } };
+  if (model.api === "openai-completions" || model.api === "openai-responses") model = { ...model, compat: { ...(model.compat as OpenAICompletionsCompat | OpenAIResponsesCompat | undefined), supportsMidConvoSystemMessages: true, ...(kind.compatible !== undefined ? { supportsDeveloperRole: false } : {}) } };
   // Every request carries everything (see the head of this file); a connection that turns threads on gets pi-ai's own default, which is Anthropic's own endpoint alone.
   if (model.api === "anthropic-messages" && connection.messageThreads !== true) model = { ...model, compat: { ...(model.compat as AnthropicMessagesCompat | undefined), supportsMessageThreads: false } };
   return { model, limits };
@@ -317,6 +326,38 @@ function setAll(payload: Record<string, unknown>, values: Partial<Record<string,
   for (const [ours, theirs] of Object.entries(names)) if (values[ours] !== undefined) payload[theirs] = values[ours];
 }
 
+/** The same name for each sampling parameter: OpenAI's shapes carry each as it is named (pi-ai's `samplingParams`). */
+const AS_NAMED: Readonly<Record<string, string>> = Object.fromEntries(SAMPLING_NAMES.map((name) => [name, name]));
+
+/**
+ * The sampling parameters a request of `api` carries as it goes, read where pi-ai and `changePayload`
+ * put each; undefined for an API the layer does not know the request of (a test's faux one).
+ */
+function samplingSent(api: string, payload: unknown): Set<SamplingName> | undefined {
+  const at = (record: unknown, names: Readonly<Record<string, string>>): Set<SamplingName> => new Set((Object.keys(names) as SamplingName[]).filter((name) => isRecord(record) && record[names[name] ?? name] !== undefined));
+  if (!isRecord(payload)) return undefined;
+  switch (api) {
+    case "anthropic-messages":
+      return at(payload, { temperature: "temperature", top_p: "top_p", top_k: "top_k", stop: "stop_sequences" });
+    case "openai-completions":
+    case "openai-responses":
+    case "azure-openai-responses":
+    case "openai-codex-responses":
+      return at(payload, AS_NAMED);
+    case "google-generative-ai":
+    case "google-vertex":
+      return at(payload.config, { temperature: "temperature", top_p: "topP", top_k: "topK", seed: "seed", stop: "stopSequences" });
+    case "mistral-conversations":
+      return at(payload, { temperature: "temperature", top_p: "topP", seed: "randomSeed", stop: "stop", frequency_penalty: "frequencyPenalty", presence_penalty: "presencePenalty" });
+    case "bedrock-converse-stream":
+      return at(payload.inferenceConfig, { temperature: "temperature", top_p: "topP", stop: "stopSequences" });
+    case "pi-messages":
+      return at(payload.options, { temperature: "temperature" });
+    default:
+      return undefined;
+  }
+}
+
 /** What a call does to the request pi-ai built before it is sent: the sampling parameters its API names its own way, one tool per answer, the fields a passed request sent, the sign-in line, DeepSeek's prefix mark, and pictures given by address sent by it. */
 interface PayloadChanges {
   sampling: Partial<Record<SamplingName, unknown>>;
@@ -326,7 +367,7 @@ interface PayloadChanges {
   thinking: boolean;
   /** Nobody knows how long a reply the model can write and the call asked for no room: the cap pi-ai fills in on its own (one token, for a model with no limit) is taken out, so the provider's own default stands. */
   uncapped: boolean;
-  /** A call on an Anthropic sign-in: the line pi-ai puts first in the system prompt is this one, or none where it is undefined. */
+  /** A call on an Anthropic sign-in, where pi-ai puts its line first in the system prompt (on no other request): the line that stands in its place, or none where it is undefined. */
   signin?: { line: string | undefined };
   /** A call to DeepSeek whose transcript ends on the model's own message: that message is marked for DeepSeek to continue it, carrying the thinking it continues only where it has some, as Lumiverse sends one. */
   prefix: boolean;
@@ -345,26 +386,25 @@ function changePayload(api: string, payload: unknown, changes: PayloadChanges): 
       if (!thinking) setAll(payload, sampling, { top_p: "top_p", top_k: "top_k" });
       setAll(payload, sampling, { stop: "stop_sequences" });
       if (serial && hasTools) payload.tool_choice = { ...(isRecord(payload.tool_choice) ? payload.tool_choice : { type: "auto" }), disable_parallel_tool_use: true };
-      // pi-ai puts its own line first on a sign-in's request (it signs the request as Claude Code's): the file's stands in its place.
+      // pi-ai puts its own line first on an Anthropic sign-in's request (it signs the request as Claude Code's): the file's stands in its place.
       if (signin !== undefined && Array.isArray(payload.system) && isRecord(payload.system[0])) {
         if (signin.line !== undefined) payload.system[0] = { ...payload.system[0], text: signin.line };
         else payload.system.shift();
         if (payload.system.length === 0) delete payload.system;
       }
       break;
+    case "openai-codex-responses":
+      // Codex's API takes no sampling parameters but a temperature from pi-ai's options: its top_p is set here.
+      setAll(payload, sampling, { top_p: "top_p" });
+      changeOpenAI(payload, uncapped, serial && hasTools, prefix);
+      break;
     case "openai-completions":
     case "openai-responses":
-      if (uncapped) for (const cap of ["max_tokens", "max_completion_tokens", "max_output_tokens"]) delete payload[cap];
-      if (serial && hasTools) payload.parallel_tool_calls = false;
-      if (prefix && Array.isArray(payload.messages)) {
-        const last: unknown = payload.messages.at(-1);
-        if (isRecord(last) && last.role === "assistant") {
-          last.prefix = true;
-          if (last.reasoning_content === "") delete last.reasoning_content;
-        }
-      }
+    case "azure-openai-responses":
+      changeOpenAI(payload, uncapped, serial && hasTools, prefix);
       break;
-    case "google-generative-ai": {
+    case "google-generative-ai":
+    case "google-vertex": {
       const config = isRecord(payload.config) ? payload.config : {};
       setAll(config, sampling, { top_p: "topP", top_k: "topK", seed: "seed", stop: "stopSequences" });
       if (providerDefault) delete config.thinkingConfig;
@@ -377,8 +417,33 @@ function changePayload(api: string, payload: unknown, changes: PayloadChanges): 
       setAll(payload, sampling, { top_p: "topP", seed: "randomSeed", stop: "stop", frequency_penalty: "frequencyPenalty", presence_penalty: "presencePenalty" });
       if (serial && hasTools) payload.parallelToolCalls = false;
       break;
+    case "bedrock-converse-stream": {
+      // Bedrock's inference settings; its API has no switch for one tool call per answer, which a save refuses (book.ts).
+      const inference = isRecord(payload.inferenceConfig) ? payload.inferenceConfig : {};
+      setAll(inference, sampling, { top_p: "topP", stop: "stopSequences" });
+      if (uncapped) delete inference.maxTokens;
+      payload.inferenceConfig = inference;
+      break;
+    }
+    case "pi-messages":
+      // Radius's API carries pi-ai's own options, a temperature its one sampling parameter.
+      if (uncapped && isRecord(payload.options)) delete payload.options.maxTokens;
+      break;
   }
   return payload;
+}
+
+/** What a call does to a request on one of OpenAI's shapes (chat completions, and the Responses API as OpenAI, Azure and Codex serve it): the cap pi-ai filled in taken out, one tool call per answer, DeepSeek's prefix mark. */
+function changeOpenAI(payload: Record<string, unknown>, uncapped: boolean, serial: boolean, prefix: boolean): void {
+  if (uncapped) for (const cap of ["max_tokens", "max_completion_tokens", "max_output_tokens"]) delete payload[cap];
+  if (serial) payload.parallel_tool_calls = false;
+  if (prefix && Array.isArray(payload.messages)) {
+    const last: unknown = payload.messages.at(-1);
+    if (isRecord(last) && last.role === "assistant") {
+      last.prefix = true;
+      if (last.reasoning_content === "") delete last.reasoning_content;
+    }
+  }
 }
 
 /** What a failed call says, in plain words. */
@@ -460,6 +525,20 @@ interface Wire {
   asked?: number;
   /** The category an Anthropic answer gave its refusal, from the `stop_details` of its `message_delta` event, which pi-ai's answer does not carry. */
   category?: string;
+}
+
+/**
+ * The status a call's latest response answered with: as `onResponse` handed it over, else as pi-ai
+ * put it on the answer's diagnostics where a client tells no hook of a failed response (Bedrock's,
+ * whose SDK throws before its response reaches the hook: `bedrock_response_failure`).
+ */
+function statusOf(wire: Wire, ending: AssistantMessage | undefined): number | undefined {
+  if (wire.status !== undefined) return wire.status;
+  for (const diagnostic of ending?.diagnostics ?? []) {
+    const status = diagnostic.details?.status;
+    if (typeof status === "number") return status;
+  }
+  return undefined;
 }
 
 /**
@@ -585,7 +664,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     const stop = ending?.rawStopReason;
     const category = stop === "refusal" ? wire.category : undefined;
     return {
-      ...(wire.status !== undefined ? { status: wire.status } : {}),
+      ...(statusOf(wire, ending) !== undefined ? { status: statusOf(wire, ending) } : {}),
       ...(wire.unreached === true ? { unreached: true } : {}),
       ...(quiet.signal.aborted ? { silent: true } : {}),
       ...(!sending || wire.redirected === true ? { unmade: true } : {}),
@@ -619,7 +698,8 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     while (level !== undefined && level !== "off" && deps.refusals.stands(refusedAt(level), deps.now(), settings.effortRefusalMinutes * MINUTE_MS)) level = levelBelow(model, level);
     let reasoning = level === undefined || level === "off" ? undefined : level;
     const leftToProvider = ask.reasoning === undefined && shape.providerDefault;
-    const openAI = model.api === "openai-completions" || model.api === "openai-responses";
+    // The APIs whose adapters take sampling parameters as pi-ai's `samplingParams`.
+    const openAI = model.api === "openai-completions" || model.api === "openai-responses" || model.api === "azure-openai-responses";
     // The numbers of thinking tokens the user set, the connection's own over the general ones: given to pi-ai only where he set one.
     const set = budgetsOf(settings, connection);
     // An Anthropic model that thinks to a budget gets the budget on top of the room it was asked for; the budget is taken out of the room instead, so the call writes no more than it was allowed.
@@ -644,8 +724,8 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
 
     // The sampling parameters its provider takes; the rest are left out. OpenAI's reasoning models refuse a temperature or a top_p.
     const taken: Partial<Record<SamplingName, unknown>> = {};
-    for (const name of kind.sampling) if (ask.sampling[name] !== undefined) taken[name] = ask.sampling[name];
-    if (model.api === "openai-responses" && model.reasoning) {
+    for (const name of samplingTaken(kind, model.api)) if (ask.sampling[name] !== undefined) taken[name] = ask.sampling[name];
+    if (speaksResponses(model.api) && model.reasoning) {
       delete taken.temperature;
       delete taken.top_p;
     }
@@ -668,7 +748,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       providerDefault: leftToProvider,
       thinking: reasoning !== undefined || leftToProvider,
       uncapped: room === undefined,
-      ...(connection.auth === "signin" && model.api === "anthropic-messages" ? { signin: { line: texts.signinLine } } : {}),
+      ...(connection.auth === "signin" && kind.id === "anthropic" && model.api === "anthropic-messages" ? { signin: { line: texts.signinLine } } : {}),
       prefix,
       addresses: holdsAddress(context.messages),
     };
@@ -689,6 +769,15 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       const changed = changePayload(model.api, payload, how) ?? payload;
       const going = (await theirs?.(changed, sent)) ?? changed;
       if (ask.marks !== undefined) fitMarks(model.api, going, ask.marks);
+      // An SDK may read the environment as it sends (the AWS SDK resolves its settings then): what would steer the request is taken out as it is let go.
+      deps.unsteer();
+      // A sampling value set that is not in the request as it goes (its connection's API takes none of it, or its model refuses it as it is asked) was not sent: said once for the connection and the value's name.
+      const placed = samplingSent(model.api, going);
+      const unsaid = placed === undefined ? [] : (Object.keys(ask.sampling) as SamplingName[]).filter((name) => ask.sampling[name] !== undefined && !placed.has(name) && !deps.dropped.has(JSON.stringify([connection.id, name])));
+      if (unsaid.length > 0) {
+        for (const name of unsaid) deps.dropped.add(JSON.stringify([connection.id, name]));
+        deps.warn("A sampling value is set that its connection's API or its model does not take; it is not sent.", { connection: connection.name, api: model.api, names: unsaid });
+      }
       return going;
     };
     const options: SimpleStreamOptions = {
@@ -708,6 +797,8 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       ...(signed.identity !== undefined ? { identity: signed.identity } : {}),
       // pi-ai's clients wait ten minutes for a response's headers unless told otherwise; a call here waits on its own watch for silence, and its caller's signal.
       timeoutMs: ask.carried.timeoutMs ?? LONGEST_TIMER,
+      // Codex's API prefers a websocket, which goes past the layer's own fetch: its calls go as a stream of events over it, so that a redirect is refused and its life is read by its bytes as every call's is.
+      ...(model.api === "openai-codex-responses" ? { transport: "sse" as const } : {}),
       ...(ask.toolChoice !== undefined && !toolsAsText ? { toolChoice: ask.toolChoice } : {}),
       cacheRetention: ask.cacheRetention,
       ...(ask.sessionId !== undefined ? { sessionId: sessionKey(deps.user, ask.sessionId) } : {}),

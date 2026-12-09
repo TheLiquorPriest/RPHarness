@@ -47,7 +47,7 @@ const ANSWERS = [
 ];
 
 test("two turns written by the standing narrator: the second stretch goes on from what the first kept, laid its own turn's prompt and none of the first's", async () => {
-  const s = (open = await stage({ files: { ".agents/chief.md": CHIEF, ".agents/narrator.md": narrator(true) }, answers: ANSWERS }));
+  const s = (open = await stage({ durable: true, files: { ".agents/chief.md": CHIEF, ".agents/narrator.md": narrator(true) }, answers: ANSWERS }));
 
   const first = await s.turn(request("t1", { lead: "chief", prompt: [...FIRST, { role: "assistant", content: "The lamp" }], prefill: "The lamp", presetSampling: PRESET, replyMaxTokens: 400 }));
   expect(first.outcome).toMatchObject({ status: "released", reply: "The lamp-room door sticks, then gives." });

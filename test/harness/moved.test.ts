@@ -44,6 +44,7 @@ test("a turn's request that names its lead by a name that moved plays the new de
 
 test("a session kept under a name that moved keeps its own folder: what it kept under the old name it reads and writes there after the move; once a folder stands under the new name, that one is its own", async () => {
   const s = (open = await stage({
+    durable: true,
     files: { ".agents/chief.md": CHIEF, ".agents/keeper.md": KEEPER("keeper") },
     answers: [
       { pieces: [{ call: "say", args: { to: "@keeper", text: "Fixture words: note the oil.", wait: true }, id: "s-1" }] },

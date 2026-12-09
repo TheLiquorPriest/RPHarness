@@ -3,7 +3,7 @@
 // agents a test makes.
 
 export { FakeClock } from "./clock";
-export { gate, rigModels, scriptedModel, scriptedSource } from "./scripted";
+export { gate, RECEIVED_WITHIN_MS, rigModels, scriptedModel, scriptedSource } from "./scripted";
 export { memoryJobs } from "./jobs";
 export { type MemorySeat, memorySeat } from "./seat";
 export type { Answer, Gate, Piece, PushedPiece, RecordedOptions, RecordedRequest, Reply, ReplyUsage, RigRoute, ScriptedCall, ScriptedModel, ScriptedOptions, ScriptedSource } from "./scripted";

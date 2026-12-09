@@ -141,6 +141,8 @@ export interface ScriptedOptions {
   provider?: string;
   /** Its price, in US dollars per million tokens (pi-ai's `Model["cost"]`): each call's usage is priced by pi-ai's `calculateCost`, and the run is told the call is priced, as the model layer tells it of a priced connection. None: its calls are unpriced (`Usage.cost.unpriced`). */
   cost?: Model<Api>["cost"];
+  /** How long `received` waits for a call that has not come, in milliseconds of real time, before it rejects: `RECEIVED_WITHIN_MS` when not given. */
+  receivedWithinMs?: number;
 }
 
 export interface ScriptedModel {
@@ -159,7 +161,9 @@ export interface ScriptedModel {
    * Resolves with a request once the model has received it: the `n`th (from 1), or the first that
    * `matches`, among those already come and those still to come. A call reaches its provider through
    * pi-ai's `Models` a few turns of the event loop after its run starts it, as a connection's does:
-   * a test that acts on a call the model holds waits for the model to have it.
+   * a test that acts on a call the model holds waits for the model to have it. A call that has not
+   * come within `receivedWithinMs` of real time rejects, saying which call was waited for and how
+   * many came.
    */
   received(which: number | ((request: RecordedRequest) => boolean)): Promise<RecordedRequest>;
   /** How many of the script's answers are still to be given. */
@@ -208,6 +212,9 @@ function recordedOptions(options: (SimpleStreamOptions & LayerOptions) | undefin
 
 /** Why a reply stopped before its end: the call's signal ended. */
 class Stopped extends Error {}
+
+/** How long `received` waits for a call by default: long past the few turns of the event loop a call takes to reach its provider, short of a test's patience. */
+export const RECEIVED_WITHIN_MS = 5_000;
 
 export function scriptedModel(answers: readonly Answer[], options: ScriptedOptions = {}): ScriptedModel {
   const clock = options.clock ?? new FakeClock();
@@ -420,8 +427,21 @@ export function scriptedModel(answers: readonly Answer[], options: ScriptedOptio
       const matches = typeof which === "number" ? (request: RecordedRequest) => request.index === which - 1 : which;
       const come = requests.find(matches);
       if (come !== undefined) return Promise.resolve(come);
-      const { promise, resolve } = Promise.withResolvers<RecordedRequest>();
-      waiting.push({ matches, done: resolve });
+      const { promise, resolve, reject } = Promise.withResolvers<RecordedRequest>();
+      const within = options.receivedWithinMs ?? RECEIVED_WITHIN_MS;
+      const waiter = {
+        matches,
+        done: (request: RecordedRequest) => {
+          clearTimeout(timer);
+          resolve(request);
+        },
+      };
+      const timer = setTimeout(() => {
+        waiting.splice(waiting.indexOf(waiter), 1);
+        reject(new Error(`The scripted model waited ${within} ms for ${typeof which === "number" ? `call ${which}` : "a call that matches"}, and it did not come: ${requests.length} came.`));
+      }, within);
+      timer.unref();
+      waiting.push(waiter);
       return promise;
     },
     agentModel(thinkingLevel = "off") {

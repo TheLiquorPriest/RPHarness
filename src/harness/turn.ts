@@ -681,7 +681,9 @@ export class Turn {
     this.#played = true;
     this.#keep?.stop();
     // A run with no reply whose session's lines could not be written says so to the chat: they are tried once more first.
-    if (!this.#desk.released) {
+    // One a close left is told last, once it is known whether his stop ended its run.
+    const leftUntold = this.#left && !this.#desk.released;
+    if (!this.#desk.released && !leftUntold) {
       await this.#file?.flush();
       outcome = this.#unkept(outcome);
       this.#sink.error(replyError(outcome, this.#lastText));
@@ -716,6 +718,13 @@ export class Turn {
     // What was written of its reply's draft, by it or by a piece tagged with it, is kept before its end.
     await this.#shared?.settled();
     await this.#settled();
+    if (leftUntold) {
+      await this.#file?.flush();
+      // Left by the close and told what became of its run: stopped where his stop, asked meanwhile, ended it or was kept; else closed, its run parked. A stop after this is told nothing here, and the turn reads after as one he stopped.
+      if (outcome.status !== "stopped" && (await this.#stopWon())) outcome = this.#outcome({ status: "stopped" });
+      outcome = this.#unkept(outcome);
+      this.#sink.error(replyError(outcome, this.#lastText));
+    }
     // Its reply, released, stands in the chat: a run whose session's lines are still not written ends failed after it, as a run that broke after its reply does.
     outcome = this.#unkept(outcome);
     this.#trace.event(this.#lead, undefined, { kind: "run_ended", outcome });
@@ -797,7 +806,8 @@ export class Turn {
       try {
         const held = await this.#c.seats.hold(owner, this.#settings.durable);
         try {
-          won = await held.seat.stop(conversation, held.seat.own);
+          // Stopped there now, or already: the ordinary stop that reached the run before the close marked the turn left ended it.
+          won = (await held.seat.stop(conversation, held.seat.own)) || !(await held.seat.live(held.seat.own)).includes(conversation);
         } finally {
           held.release();
         }

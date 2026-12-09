@@ -168,3 +168,85 @@ test("the owner's stop of a piece's run, asked 0 to 50 ms into RPH's close while
     }
   }
 }, 120_000);
+
+for (const what of ["turn", "talk", "piece"] as const) {
+  test(`five ${what}s stopped at once 0 to 50 ms into RPH's close, the store refusing every write of a stop: each is told what became of its run, stopped where his stop ended it and left parked only where it did not`, async () => {
+    const wardens = Object.fromEntries([0, 1, 2, 3, 4].map((i) => [`.agents/warden${i}.md`, WARDEN.replace("name: warden", `name: warden${i}`)]));
+    for (const delay of DELAYS) {
+      let asked = 0;
+      const all = Promise.withResolvers<void>();
+      const silent = (): Promise<never> => {
+        if ((asked += 1) === 5) all.resolve();
+        return new Promise<never>(() => undefined);
+      };
+      const refusing = (store: StorePort): StorePort =>
+        new Proxy(store, {
+          get(target, prop, receiver) {
+            const inner = Reflect.get(target, prop, receiver);
+            if (typeof inner !== "function") return inner;
+            if (prop !== "set") return inner.bind(target);
+            return async (...args: unknown[]) => {
+              if (String(args[1]).startsWith("durable/stops/")) throw new Error("Fixture: the store is down.");
+              return (inner as (...a: unknown[]) => Promise<unknown>).apply(target, args);
+            };
+          },
+        });
+      const s = await stage({ durable: true, files: { ...FILES, ...wardens }, around: (env: Environment) => ({ ...env, store: refusing(env.store) }), answers: Array(5).fill(silent) });
+      try {
+        const five = [0, 1, 2, 3, 4];
+        const stops = five.map(() => new AbortController());
+        const turns: Promise<TurnOutcome>[] = [];
+        // Whether a turn's chat was told its end before his stop was asked: a stop after it still ends its run, and the turn then reads as one he stopped.
+        const toldFirst = five.map(() => false);
+        const sinks = five.map((i) => {
+          const sink = new WatchedSink();
+          const told = sink.error.bind(sink);
+          sink.error = (error) => {
+            toldFirst[i] = true;
+            told(error);
+          };
+          return sink;
+        });
+        if (what === "turn") for (const i of five) turns.push(s.harness.answer({ ...request(`t${i}`, { lead: "keeper" }), scope: { ...request(`t${i}`).scope, session: `s${i}` } }, sinks[i]!, stops[i]!.signal));
+        else if (what === "talk") for (const i of five) void s.harness.talk!({ ...THREAD, session: `talk-${i}` }, "keeper", "Fixture: is the lamp lit?", new WatchedSink());
+        else for (const i of five) await s.harness.live.tell(USER, CHAT, `@warden${i}`, "Fixture words: is the gate shut?");
+        await all.promise;
+        const closing = s.harness.close();
+        if (delay > 0) await Bun.sleep(delay);
+        const answered: boolean[] = [];
+        const before = [...toldFirst];
+        if (what === "turn") for (const stop of stops) stop.abort();
+        else answered.push(...(await Promise.all(five.map((i) => (what === "talk" ? s.harness.talks!.stop({ ...THREAD, session: `talk-${i}` }) : s.harness.live.stopSession(USER, CHAT, `warden${i}`))))));
+        await closing;
+        const outcomes = await Promise.all(turns);
+        const left: boolean[] = [];
+        for (const i of five) {
+          const session = what === "turn" ? `s${i}` : what === "talk" ? `talk-${i}` : `st-warden${i}`;
+          const [file] = [...new Bun.Glob(`files/**/sessions/${session}/rph.sqlite`).scanSync({ cwd: s.dir, absolute: true })];
+          const parked = file !== undefined && runsUnderWay(file) > 0;
+          left.push(parked);
+          const told = what === "turn" ? outcomes[i]!.status : answered[i] ? "stopped" : "not stopped";
+          const where = `${what} ${i}, ${delay} ms`;
+          // Stopped where his stop ended its run, never where it stays; left parked (closed) only where it stays, or where it was told so before he stopped it.
+          const late = what === "turn" && before[i] === true && !parked;
+          expect({ where, told, parked }).toEqual({ where, told: parked || late ? (what === "turn" ? "failed" : "not stopped") : "stopped", parked });
+          if (what === "turn" && (parked || late)) expect({ where, code: outcomes[i]!.error?.code }).toEqual({ where, code: "closed" });
+          // The chat is told as the outcome says.
+          if (what === "turn") expect({ where, chat: sinks[i]!.errors.map((error) => error.code) }).toEqual({ where, chat: [outcomes[i]!.status === "stopped" ? "stopped" : "closed"] });
+        }
+        if (what === "turn") {
+          await s.restart(true);
+          for (const i of five) {
+            const where = `turn ${i}, ${delay} ms`;
+            const offered = await s.harness.resumable({ ...request(`t${i}`).scope, session: `s${i}` });
+            const ended = !left[i];
+            // What is offered for it is what is offered for a turn he stopped, wherever his stop ended its run, or for one left parked.
+            expect({ where, cause: offered?.cause, parked: offered?.parked }).toEqual({ where, ...(ended ? { cause: "stopped", parked: false } : { cause: "restart", parked: true }) });
+          }
+        }
+      } finally {
+        await s.close();
+      }
+    }
+  }, 180_000);
+}

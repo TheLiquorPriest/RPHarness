@@ -27,6 +27,7 @@ import { retryProviderRequest } from "@earendil-works/pi-ai/utils/provider-retry
 import { askedWait, type FailureFacts, failureOf, retried, retriesOf, retryTermsOf, retryWait } from "./failure";
 import { isRecord } from "../contract/json";
 import { type EmbeddingWire, type ProviderKind, kindOf, kinds } from "./kinds";
+import { charsFor, charsTokens } from "./tokens";
 import { REDIRECT_REFUSED, REDIRECT_WORDS, durationWords, errorWords, failureWords, redact, settingWords } from "./words";
 
 type Wire = EmbeddingWire;
@@ -144,7 +145,8 @@ export async function embed(deps: CallDeps, texts: readonly string[], signal?: A
   const model = set.model;
   if (texts.length === 0) return { status: "embedded", connection: connection.name, model, vectors: [] };
   // A text longer than one text may be is sent from its start, cut where a character ends; each such text is said once, by its place among those asked for, its opening, its length and what was sent of it.
-  const most = set.inputTokens === undefined ? undefined : Math.max(1, Math.floor(set.inputTokens * settings.charsPerToken));
+  const ratio = deps.ratioOf(connection.name) ?? settings.charsPerToken;
+  const most = set.inputTokens === undefined ? undefined : Math.max(1, charsFor(set.inputTokens, ratio));
   const sent =
     most === undefined
       ? texts
@@ -153,7 +155,7 @@ export async function embed(deps: CallDeps, texts: readonly string[], signal?: A
           const high = text.charCodeAt(most - 1);
           const end = most > 1 && high >= 0xd800 && high <= 0xdbff ? most - 1 : most;
           const opening = text.slice(0, 60).replace(/\s+/g, " ").trim();
-          deps.log(`A text was cut where it is sent for its vectors on "${connection.name}" (${model}): text ${at + 1} of ${texts.length}, beginning "${opening}", is ${text.length} characters, about ${Math.ceil(text.length / settings.charsPerToken)} tokens, more than the ${set.inputTokens} one text may be; its first ${end} characters were embedded, and the text itself is kept whole. ${settingWords(MODELS.embeddingInputTokens)} says how much of one text is sent.`);
+          deps.log(`A text was cut where it is sent for its vectors on "${connection.name}" (${model}): text ${at + 1} of ${texts.length}, beginning "${opening}", is ${text.length} characters, about ${charsTokens(text.length, ratio)} tokens, more than the ${set.inputTokens} one text may be; its first ${end} characters were embedded, and the text itself is kept whole. ${settingWords(MODELS.embeddingInputTokens)} says how much of one text is sent.`);
           return text.slice(0, end);
         });
   if (signal?.aborted === true) return failed(STOPPED);
@@ -252,8 +254,8 @@ export async function embed(deps: CallDeps, texts: readonly string[], signal?: A
 
   /** One request for `batch`, in its connection's throttle, made again as a failed one is: its vectors, the words that end the call, or the words of a refusal for length. */
   const ask = async (batch: readonly Piece[]): Promise<{ vectors: number[][] } | { ended: Embedded } | { long: string }> => {
-    // A place among its calls at once and room in its minute, the texts' tokens estimated as every call's are.
-    const estimate = Math.ceil(batch.reduce((n, p) => n + p.text.length, 0) / settings.charsPerToken);
+    // A place among its calls at once and room in its minute, the texts' tokens by the one count at the connection's ratio.
+    const estimate = charsTokens(batch.reduce((n, p) => n + p.text.length, 0), ratio);
     const taken = await deps.throttles.take(connection.id, throttleOf(settings, connection), estimate, signal ?? forever, () => () => {});
     if (taken === undefined) return { ended: await failed(STOPPED) };
     if ("tooBig" in taken) return { ended: await failed(`These texts come to about ${taken.tooBig.value} tokens, more than the ${taken.tooBig.max} a minute the connection "${connection.name}" takes, so they were not sent. ${settingWords(MODELS.tokensPerMinute)} says how many it takes, ${settingWords(MODELS.embeddingBatch)} how many texts go at once.`) };

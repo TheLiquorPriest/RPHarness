@@ -30,6 +30,12 @@ export const START = "rph.start";
  * the work first at its next run, or when the conversation is opened again.
  */
 export const QUEUED = "rph.queued";
+/**
+ * Messages given to an agent that no run is to take (`ids`): a talk's message whose start was refused
+ * for its size, as the request came to (`size`) against its model's room (`room`). Data only: each
+ * stays in the conversation as it was given, and goes into no request.
+ */
+export const PASSED = "rph.passed";
 
 /** One message of a record of the work: an entry's message at its place in it, or a message whole. */
 export type Item = { e: number; i: number } | { m: Message };
@@ -173,13 +179,26 @@ export function placedOf(entries: readonly EntryRecord[]): string[] {
   return Array.isArray(placed) ? placed.filter((id): id is string => typeof id === "string") : [];
 }
 
+/** The messages given that no run is to take (`PASSED`), by id, with why: the size their start's request came to and the room it had. */
+export function passedOf(entries: readonly EntryRecord[]): Map<string, { size: number; room: number }> {
+  const passed = new Map<string, { size: number; room: number }>();
+  for (const entry of entries) {
+    const data = entry.data;
+    if (entry.kind !== PASSED || typeof data !== "object" || data === null || Array.isArray(data)) continue;
+    const { ids, size, room } = data as { ids?: unknown; size?: unknown; room?: unknown };
+    if (!Array.isArray(ids) || typeof size !== "number" || typeof room !== "number") continue;
+    for (const id of ids) if (typeof id === "string") passed.set(id, { size, room });
+  }
+  return passed;
+}
+
 /**
  * The messages given to an agent that no request carried: those since its agent began afresh on
- * the conversation (the last record marked `fresh`) that the last record does not name, in the
- * order given.
+ * the conversation (the last record marked `fresh`) that the last record does not name and none was
+ * passed over (`PASSED`), in the order given.
  */
 export function unplaced(entries: readonly EntryRecord[]): { id: string; message: AgentMessage }[] {
-  const placed = new Set(placedOf(entries));
+  const placed = new Set([...placedOf(entries), ...passedOf(entries).keys()]);
   const from = entries.findLastIndex((entry) => entry.kind === VIEW && typeof entry.data === "object" && entry.data !== null && !Array.isArray(entry.data) && (entry.data as { fresh?: unknown }).fresh === true);
   return entries.slice(from + 1).flatMap((entry) => {
     const data = entry.data;

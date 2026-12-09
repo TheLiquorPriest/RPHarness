@@ -32,6 +32,7 @@ import { FileSink, guardedFile, guardedLive } from "../loop/telemetry-guard";
 import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { Models } from "@earendil-works/pi-ai";
+import type { ImageProcessor } from "@earendil-works/pi-durable/tools";
 import type { ApprovalSettled, ApprovalsPort, CarryProgress, CompactView, DurablePort, EarlierStore, ForgetView, Log, RunScope, SeatUnkept, StoreCopy } from "../contract";
 import { compactChat, finishForgets, type ForgetHooks, forgetSession, type Owners, takenBy, type TakenOutside } from "./forget";
 import { Seat, type SeatOptions, type SeatTelemetry } from "./seat";
@@ -225,8 +226,12 @@ export class Seats {
   /** The host's own telemetry (`Environment.telemetry`), which every seat opens Pi with; none: the harness keeps its own. */
   readonly #telemetry: TelemetryContext | undefined;
 
+  /** The harness's picture processor for each user, which each of his seats fits its calls' pictures with (`SeatOptions.pictures`). */
+  readonly #pictures: ((user: string) => ImageProcessor) | undefined;
+
   /** `port`: the host's place for each chat's database and each root session's of no chat; none, and every seat is in memory. `models`: each user's pi-ai models (the model source's `models`). */
-  constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options), models?: (user: string) => Models, approvals?: ApprovalsPort, telemetry?: TelemetryContext) {
+  constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options), models?: (user: string) => Models, approvals?: ApprovalsPort, telemetry?: TelemetryContext, pictures?: (user: string) => ImageProcessor) {
+    this.#pictures = pictures;
     this.#port = port;
     // Nothing reaches the host's telemetry but through the harness's own context (`telemetry-guard.ts`); one the harness made already is that context.
     this.#telemetry = telemetry !== undefined ? guardedLive(telemetry, (text, fields) => log.warn(text, fields), () => this.latest.telemetry?.sinkWaitMs) : undefined;
@@ -604,7 +609,7 @@ export class Seats {
    * seat counts for no session's `live`. None where the chat has no database (none is made), and
    * none a host that reads alone can forget.
    */
-  async forget(owner: SeatOwner & { chat: string }, how: { plan: boolean; owners: Owners; uncarried?: SeatUnkept; outsideHolds?: boolean; folders?: string[]; files?: string[]; answersOf?: (callIds: readonly string[]) => Promise<string[]>; rows?: { standing: string[]; helpers: string[] }; helpers?: TakenOutside["helpers"] }): Promise<ForgetView> {
+  async forget(owner: SeatOwner & { chat: string }, how: { plan: boolean; owners: Owners; uncarried?: SeatUnkept; outsideHolds?: boolean; folders?: string[]; files?: string[]; answersOf?: (callIds: readonly string[]) => Promise<string[]>; helpers?: TakenOutside["helpers"] }): Promise<ForgetView> {
     const port = this.#port;
     const extra = how.uncarried !== undefined ? { uncarried: how.uncarried } : {};
     const taken = takenBy(owner.session, how.owners);
@@ -630,7 +635,7 @@ export class Seats {
     this.#storageFailed.delete(real);
     let kept = false;
     try {
-      return await forgetSession(held.seat, { user: owner.user, chat: owner.chat, session: owner.session, noted: () => void (kept = true), plan: how.plan, owners: how.owners, taken, working: this.working(owner.user, owner.chat), earlier, ...extra, outsideHolds: how.outsideHolds === true, folders: how.folders ?? [], files: how.files ?? [], ...(how.answersOf !== undefined ? { answersOf: how.answersOf } : {}), ...(how.rows !== undefined ? { rows: how.rows } : {}), helpers: how.helpers ?? [], bytes: () => sizeWithLog(real), ...this.#hooks(owner.user, owner.chat) });
+      return await forgetSession(held.seat, { user: owner.user, chat: owner.chat, session: owner.session, noted: () => void (kept = true), plan: how.plan, owners: how.owners, taken, working: this.working(owner.user, owner.chat), earlier, ...extra, outsideHolds: how.outsideHolds === true, folders: how.folders ?? [], files: how.files ?? [], ...(how.answersOf !== undefined ? { answersOf: how.answersOf } : {}), helpers: how.helpers ?? [], bytes: () => sizeWithLog(real), ...this.#hooks(owner.user, owner.chat) });
     } catch (error) {
       // The database's storage failed under the removal (a disk too full for it, say): pi durable let the seat go, and the next hold opens the database again; a forget whose note was kept is finished then.
       const cause = this.#storageFailed.get(real);
@@ -706,6 +711,7 @@ export class Seats {
         progressMs: settings.progressMs,
         persistWithinMs: settings.persistWithinMs,
         ...this.#modelsOf(owner.user),
+        ...(this.#pictures !== undefined ? { pictures: this.#pictures(owner.user) } : {}),
         unkept: (conversation, of, error) => this.#unkept(conversation, of, error),
         report: (report) => {
           const error = report.error instanceof Error ? report.error.message : String(report.error);
@@ -786,6 +792,7 @@ export class Seats {
         ...(settings.checkpointPages !== undefined ? { checkpointPages: settings.checkpointPages } : {}),
         ...(readOnly ? { readOnly: true } : {}),
         ...this.#modelsOf(owner.user),
+        ...(this.#pictures !== undefined ? { pictures: this.#pictures(owner.user) } : {}),
         takenUp: (kind) => settings.resumeJobs && kind === "rph.job",
         unkept: (conversation, of, error) => this.#unkept(conversation, of, error),
         lost: (conversation, kind, model) => this.#log.warn("A run taken up after a restart was ended: the model it ran on is no longer among its user's. What it was part of goes on in a new run, on the model its agent has now.", { file, conversation, ...(kind !== undefined ? { owner: kind } : {}), model }),

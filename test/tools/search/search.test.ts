@@ -3,7 +3,7 @@
 // in a plain, stable order.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { JsonValue } from "../../../src/contract";
-import type { LoopToolResult } from "../../../src/loop/types";
+import type { LoadedTools, LoopToolResult } from "../../../src/loop/types";
 import { TOOL_SEARCH, TOOL_USE, toolSearch } from "../../../src/tools/search";
 import { type Bench, bench, ctxOf, fixtureTools, standIn, textOf } from "./support";
 
@@ -81,6 +81,29 @@ describe("tool_search", () => {
     expect([textOf(none), none.error]).toEqual([(await lines()).line("none_found", { words: "submarine" }) ?? "", undefined]);
     const empty = await search({ words: "  " });
     expect([textOf(empty), empty.error]).toEqual([(await lines()).line("no_words") ?? "", true]);
+  });
+
+  test("on a model that loads them, the tools it shows are loaded, and named so: those loaded now, those loaded earlier and still the agent's, or both; on any other, nothing is loaded or said of it", async () => {
+    const loads = (offered: readonly string[]): LoadedTools => ({ changes: "additions", list: () => offered.map((name) => ({ name, tokens: 10, age: 0, offered: true })), claim: (names) => names.filter((name) => !offered.includes(name)), offer: async () => ({ spared: 0, following: 0, block: 0, line: 0 }) });
+    const loading = (offered: readonly string[]) => toolSearch(b.deps(standIn(fixtureTools([]), { fixed: FIXED }))).run({ words: "weather" }, { ...ctxOf(), loads: loads(offered) });
+    const loadedOf = (result: LoopToolResult) => (result.load ?? []).map((tool) => tool.name);
+    const last = (result: LoopToolResult) => textOf(result).split("\n").at(-1);
+
+    const fresh = await loading([]);
+    expect(loadedOf(fresh)).toEqual(["weather_clear", "weather_set"]);
+    expect(last(fresh)).toBe("Loaded for you: weather_clear, weather_set. From your next call, call a loaded tool by its own name, as one of your own.");
+
+    const again = await loading(["weather_clear", "weather_set"]);
+    expect(loadedOf(again)).toEqual([]);
+    expect(last(again)).toBe("Loaded earlier and still yours: weather_clear, weather_set.");
+
+    const both = await loading(["weather_set"]);
+    expect(loadedOf(both)).toEqual(["weather_clear"]);
+    expect(last(both)).toBe("Loaded for you: weather_clear. From your next call, call a loaded tool by its own name, as one of your own. Loaded earlier and still yours: weather_set.");
+
+    const plain = await search({ words: "weather" });
+    expect(plain.load).toBeUndefined();
+    expect(textOf(plain)).not.toContain("Loaded");
   });
 
   test("what a tool takes is written with the file's word for a value of any kind: changed in the player's own file, the answer follows", async () => {

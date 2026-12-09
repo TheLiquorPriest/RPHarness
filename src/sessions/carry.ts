@@ -13,7 +13,7 @@
 import type { Carry, FilesPort, JsonObject, Log, Scope } from "../contract";
 import type { Fields } from "../files/api";
 import { isMapping } from "../files/header";
-import { tokensOf } from "../model/tokens";
+import { charsFor, tokensOf } from "../model/tokens";
 import type { CompactedEntry, ResultEntry, SessionEntry, SessionLog, TurnEntry } from "./file";
 
 /** One of the session's turns on a path, with its own entries on that path, in the order written. */
@@ -124,7 +124,7 @@ function headOf(text: string, most: number): string {
 function itemsOf(turn: PathTurn, carried: CarriedResults | undefined): JsonObject[] {
   const results = new Map<string, ResultEntry>();
   for (const entry of turn.entries) if (entry.type === "result") results.set(entry.callId, entry);
-  const most = carried?.resultTokens === undefined ? undefined : Math.floor(carried.resultTokens * carried.charsPerToken);
+  const most = carried?.resultTokens === undefined ? undefined : charsFor(carried.resultTokens, carried.charsPerToken);
   return turn.entries.flatMap((entry): JsonObject[] => {
     if (entry.type === "intent") return [{ intent: entry.text }];
     if (entry.type !== "call") return [];

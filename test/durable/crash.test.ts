@@ -180,8 +180,8 @@ if (process.env.CRASH_CHILD !== undefined) {
     expect(await settles(s.harness.close())).toBe(true);
     try {
       expect(await modelsNamed(file)).toEqual([`rig/${s.model.model.id}`]);
-      // What the earlier build wrote stands; what moved is the run state, whose failure the run gone on with cleared, and the ledger, which keeps its latest state alone and gains the spend of the run gone on with under its model.
-      expect(rewritten(before, rowsOf(file))).toEqual({ conversations: [], entries: [], documents: [], document_revisions: ["pi.live", "pi.usage"], tasks: [], submissions: [] });
+      // What the earlier build wrote stands; what moved is the run state, whose failure the run gone on with cleared, the ledger, which keeps its latest state alone and gains the spend of the run gone on with under its model, and the record of the tools offered, cut at the open to those of calls still live.
+      expect(rewritten(before, rowsOf(file))).toEqual({ conversations: [], entries: [], documents: [], document_revisions: ["rph.tools", "pi.live", "pi.usage"], tasks: [], submissions: [] });
     } finally {
       await s.close();
     }

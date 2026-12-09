@@ -8,12 +8,12 @@
 // the provider's cached start holds without keeping the fitted picture anywhere (the ruling on
 // commit 8). Every text and picture is invented.
 import { expect, spyOn, test } from "bun:test";
-import { copyFile, mkdtemp } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { fitImage } from "@earendil-works/pi-durable/images/fit";
 import { DEFAULT_IMAGE_LIMITS } from "@earendil-works/pi-durable/tools";
-import type { Log } from "../../src/contract";
+import type { JsonValue, Log } from "../../src/contract";
 import { Images } from "../../src/harness/images";
 import { LEAD_FILE } from "../lead-file";
 import { png, request, stage } from "./support";
@@ -162,12 +162,17 @@ test("a picture of the host's prompt is fitted once in a turn: every agent hande
   }
 });
 
-test("a host that ships the harness in one built file says where pi-images' module lies through the harness's options, which stand over RPH_IMAGES_WASM", async () => {
-  const module = join(await mkdtemp(join(process.env.TMPDIR ?? ".", "rph-module-")), "pi-images.wasm");
-  await copyFile(createRequire(import.meta.url).resolve("@earendil-works/pi-images/pi-images.wasm"), module);
+/**
+ * Plays one turn whose tool answers with a picture, the harness told the module lies at `place`
+ * (inside a folder of its own, made for the case and taken away after it, `RPH_IMAGES_WASM` naming
+ * another place meanwhile): what the log said of the module.
+ */
+async function withModule(place: (root: string) => Promise<string>): Promise<{ place: string; logged: { level: string; message: string; fields?: Record<string, JsonValue> }[] }> {
+  const root = await mkdtemp(join(process.env.TMPDIR ?? ".", "rph-module-"));
   const was = process.env.RPH_IMAGES_WASM;
   process.env.RPH_IMAGES_WASM = "./nowhere/pi-images.wasm";
   try {
+    const module = await place(root);
     const s = await stage({
       picturesModule: module,
       files: { ".agents/keeper.md": KEEPER },
@@ -176,13 +181,37 @@ test("a host that ships the harness in one built file says where pi-images' modu
     });
     try {
       expect((await s.turn(request("t1", { lead: "keeper" }))).outcome.status).toBe("released");
-      expect(s.logged.filter((line) => line.message === "The picture processor was found.").map((line) => line.fields?.["at"])).toEqual([module]);
+      return { place: module, logged: s.logged.filter((line) => /picture/i.test(line.message)) };
     } finally {
       await s.close();
     }
   } finally {
     if (was === undefined) delete process.env.RPH_IMAGES_WASM;
     else process.env.RPH_IMAGES_WASM = was;
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+const INSTALLED = createRequire(import.meta.url).resolve("@earendil-works/pi-images/pi-images.wasm");
+
+test("a host that ships the harness in one built file says where pi-images' module lies through the harness's options, which stand over RPH_IMAGES_WASM; a path is a path, a # or a ? in it", async () => {
+  for (const folder of ["C#", "a?b", "50%25"]) {
+    const { place, logged } = await withModule(async (root) => {
+      await mkdir(join(root, folder));
+      await copyFile(INSTALLED, join(root, folder, "pi-images.wasm"));
+      return join(root, folder, "pi-images.wasm");
+    });
+    expect(logged.map((line) => [line.level, line.message, line.fields?.["at"]])).toEqual([["debug", "The picture processor was found.", place]]);
+  }
+});
+
+test("an option that names a place holding no module, a missing file or a file that is no module, is said once at warn, naming the place, before the installed package is used", async () => {
+  for (const make of [async (root: string) => join(root, "pi-images.wasm"), async (root: string) => (await writeFile(join(root, "pi-images.wasm"), "Fixture: no module."), join(root, "pi-images.wasm"))]) {
+    const { place, logged } = await withModule(make);
+    expect(logged.map((line) => [line.level, line.message, line.fields?.["at"]])).toEqual([
+      ["warn", "WORDS: the picture processor's module could not be loaded from the place given; the installed package's is tried.", place],
+      ["debug", "The picture processor was found.", INSTALLED],
+    ]);
   }
 });
 

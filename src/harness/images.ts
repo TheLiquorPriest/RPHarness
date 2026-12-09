@@ -11,6 +11,7 @@
 // unknown, and nothing made ready for a model.
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createPiImages } from "@earendil-works/pi-durable/images/pi-images";
 import type { ImageLimits, ImageProcessor, PreparedImage } from "@earendil-works/pi-durable/tools";
@@ -51,8 +52,10 @@ export class Images {
   #compiled(): Promise<WebAssembly.Module | undefined> {
     this.#module ??= (async () => {
       const looked: string[] = [];
-      const places: (() => string)[] = [...(this.#at !== undefined ? [() => fileURLToPath(new URL(this.#at as string, import.meta.url))] : []), () => createRequire(import.meta.url).resolve(WASM)];
-      for (const place of places) {
+      // The place given is a path, never an address: a `#` or a `?` in a folder's name is part of it. A relative one is read from the built file's folder.
+      const given = this.#at === undefined ? [] : [() => resolve(dirname(fileURLToPath(import.meta.url)), this.#at as string)];
+      const places: (() => string)[] = [...given, () => createRequire(import.meta.url).resolve(WASM)];
+      for (const [at, place] of places.entries()) {
         let path: string | undefined;
         try {
           path = place();
@@ -61,6 +64,8 @@ export class Images {
           return compiled;
         } catch (error) {
           looked.push(path !== undefined ? `${path}: ${String(error)}` : `${WASM}: ${String(error)}`);
+          // The place the host gave holds no module: said once, before the installed package is tried.
+          if (at === 0 && given.length > 0) this.#log.warn("WORDS: the picture processor's module could not be loaded from the place given; the installed package's is tried.", { at: path ?? String(this.#at), error: String(error) });
         }
       }
       this.#log.warn("The picture processor was not found: no picture is sized or made ready for a model.", { looked });

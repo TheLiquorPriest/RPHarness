@@ -87,6 +87,9 @@ export async function resourceTools(d: ResourceToolsDeps): Promise<HostTool[]> {
       return await ask();
     } catch (error) {
       if (ctx.signal.aborted) throw new Error("The call was stopped with its run.");
+      // Its own switch went off on the way, or its sign-in no longer holds or waits for an origin's switch: said as a call's is.
+      const refused = await d.servers.refused(ctx.scope.user, server, error, tool, d.words);
+      if (refused !== undefined) return refused;
       if (error instanceof McpTimeoutError) return answer(d.words("server_silent", { tool, seconds: McpServers.callMs(server, d.terms) / 1000 }), true);
       if (error instanceof McpConnectionClosedError) return answer(d.words("server_stopped", { tool, server: server.name }), true);
       if (error instanceof McpError && error.code === NOT_FOUND && uri !== undefined) return answer(d.words("no_resource", { tool, server: server.name, uri: clean(uri) }), true);
@@ -137,7 +140,7 @@ export async function resourceTools(d: ResourceToolsDeps): Promise<HostTool[]> {
               items = page.resourceTemplates;
               nextCursor = page.nextCursor;
             }
-            const data: JsonObject = { server: reached.server.name, [key]: items.filter((item) => !isAppResource(item)).map((item) => listed(reached.server.name, item, reached.clean)), ...(nextCursor !== undefined ? { nextCursor } : {}) };
+            const data: JsonObject = { server: reached.server.name, [key]: items.filter((item) => !isAppResource(item)).map((item) => listed(reached.server.name, item, reached.clean)), ...(nextCursor !== undefined ? { nextCursor: reached.clean(nextCursor) } : {}) };
             return { content: [{ type: "text", text: JSON.stringify(data) }] };
           });
         }

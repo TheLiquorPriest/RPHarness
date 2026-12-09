@@ -33,7 +33,7 @@ import { answer, toolTextOf, type Words } from "../../tools/kit";
 import type { OwnerTool } from "../../tools/registry";
 import { LONGEST_TIMER_MS } from "../run";
 import type { ExternalTerms } from "../tools";
-import { SignIns, SignInWaits, signsIn } from "./signin";
+import { ServerNotOn, SignIns, SignInWaits, signsIn } from "./signin";
 
 /** What a server is started with: the user's secrets, by name, and his settings in milliseconds. */
 export interface McpTerms extends ExternalTerms {
@@ -54,6 +54,9 @@ function errorText(error: unknown): string {
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
+
+/** The longest whole second a timer can wait, in milliseconds: so a time told in seconds is whole. */
+const LONGEST_WHOLE_SECONDS_MS = Math.floor(LONGEST_TIMER_MS / 1000) * 1000;
 
 /** A value as JSON with every text in it, keys and values, cleaned: what a server says of a tool's arguments. */
 export function cleanedJson(value: unknown, clean: (text: string) => string): unknown {
@@ -150,12 +153,28 @@ export class McpServers {
    * `mcp.callTimeoutSeconds`; held to the longest a timer can wait, as every time handed to pi-mcp is.
    */
   static callMs(server: McpServer, terms: McpTerms): number {
-    return Math.min(server.timeout !== undefined ? server.timeout * 1000 : terms.callMs, LONGEST_TIMER_MS);
+    return Math.min(server.timeout !== undefined ? server.timeout * 1000 : terms.callMs, LONGEST_WHOLE_SECONDS_MS);
   }
 
-  /** How long a server may take to start and list its tools (`mcp.startTimeoutSeconds`), held to the longest a timer can wait. */
+  /** How long a server may take to start and list its tools (`mcp.startTimeoutSeconds`), held to the longest whole second a timer can wait. */
   static startMs(terms: McpTerms): number {
-    return Math.min(terms.startMs, LONGEST_TIMER_MS);
+    return Math.min(terms.startMs, LONGEST_WHOLE_SECONDS_MS);
+  }
+
+  /**
+   * A request of a server that signs in, refused on the way (`error`), as the agent is answered: where its
+   * own switch is not on, that it is not switched on (`waiting` as the switch says), and it is let go,
+   * no sign-in owed; where its sign-in no longer holds or waits for an origin, that it waits for the
+   * player's sign-in, and it is let go to be reached afresh after. Undefined for any other failure.
+   */
+  async refused(user: string, server: McpServer, error: unknown, tool: string, words: Words): Promise<ToolResult | undefined> {
+    if (!signsIn(server) || !(error instanceof ServerNotOn || needsSignIn(error))) return undefined;
+    const state = this.#switches === undefined ? "off" : await this.#switches.state(user, { kind: "mcp-server", name: server.name, target: McpServers.target(server) });
+    await this.letGo(user, server);
+    if (state !== "on") return answer(words("not_switched_on", { tool, name: server.name, kind: "mcp-server", ...(state === "waiting" ? { waiting: true } : {}) }), true);
+    this.#needed.add(McpServers.key(user, server));
+    const origin = error instanceof SignInWaits ? error.origin : this.signIns.takeRefused(user, server);
+    return answer(words("server_sign_in", { tool, server: server.name, ...(origin !== undefined ? { origin } : {}) }), true);
   }
 
   /** Why the server could not be started or reached when it was last tried, if it could not. */
@@ -389,13 +408,9 @@ export class McpServers {
       });
     } catch (error) {
       if (ctx.signal.aborted) throw new Error("The call was stopped with its run.");
-      // Its sign-in no longer holds, or its renewal waits for an origin's switch: it waits for the player, and is reached afresh after.
-      if (signsIn(server) && needsSignIn(error)) {
-        await this.letGo(ctx.scope.user, server);
-        this.#needed.add(McpServers.key(ctx.scope.user, server));
-        const origin = error instanceof SignInWaits ? error.origin : this.signIns.takeRefused(ctx.scope.user, server);
-        return answer(words("server_sign_in", { tool, server: server.name, ...(origin !== undefined ? { origin } : {}) }), true);
-      }
+      // Its own switch went off on the way, or its sign-in no longer holds or waits for an origin's switch: said as it is.
+      const refused = await this.refused(ctx.scope.user, server, error, tool, words);
+      if (refused !== undefined) return refused;
       // Nothing from its server, neither an answer nor word of its progress, for the setting's time: given up.
       if (error instanceof McpTimeoutError) return answer(words("server_silent", { tool, seconds: McpServers.callMs(server, terms) / 1000 }), true);
       // A server that ended in the call, or was stopped for an answer past the read limit, is said; it is started again at the next call.

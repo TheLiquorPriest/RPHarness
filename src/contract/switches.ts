@@ -100,10 +100,10 @@ export interface ServerSignInApi {
    * Starts, or goes on with, signing in to a server of his that asks for it, once its own switch is on (refused,
    * named, while it is not). `redirect`: the host's own https route that hands the answer to `finish`. `listen`:
    * the harness listens on this machine for the answer; only where the host asks. Without either, the answer is
-   * the address his browser ended at, pasted to `finish`. `page`: with `listen`, the host's HTML for the page
-   * the browser comes back to.
+   * the address his browser ended at, pasted to `finish`. `listen` takes `page`, the host's HTML for the page
+   * the browser comes back to: one listen without it is refused before anything listens or is sent.
    */
-  start(server: string, options?: { redirect?: string; listen?: true; page?: (page: SignInPage) => string }): Promise<ServerSignInStart>;
+  start(server: string, options?: { redirect?: string } | { listen: true; page: (page: SignInPage) => string }): Promise<ServerSignInStart>;
   /** Finishes a flow with the address his browser ended at, pasted, or with what the host's route received. */
   finish(flow: string, answer: { url: string } | { code: string; state: string; iss?: string }): Promise<ServerSignInState>;
   cancel(flow: string): Promise<void>;

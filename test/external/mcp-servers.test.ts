@@ -308,6 +308,10 @@ test("a server's description of a tool and its schema reach the model with its s
   expect(echo.description).toBe("Fixture: echo, keyed by [secret].");
   expect(JSON.stringify(echo.parameters)).not.toContain(SECRET);
   expect((echo.parameters["properties"] as Record<string, { description: string }>)["key"]?.description).toBe("Give [secret] here.");
+  // A key of the schema, and a value of an `enum` at depth, too.
+  const properties = echo.parameters["properties"] as Record<string, JsonValue>;
+  expect(Object.keys(properties)).toEqual(["key", "depth", "[secret]"]);
+  expect(properties["depth"]).toEqual({ type: "object", properties: { deeper: { type: "string", enum: ["plain", "[secret]"] } } });
   await pidsOf(tools);
 });
 
@@ -336,4 +340,11 @@ test("a server's tool is known by its old name exactly as the former naming made
   await servers?.close();
   const waiting = await keep({ state: async () => "waiting" }).tools(USER, [started()], guidance, terms(), words);
   expect(new Registry([], [], waiting).hold(["harbor"]).tools.map((tool) => tool.name)).toEqual(["mcp__harbor"]);
+});
+
+test("a time past what a timer can wait is held to the longest whole second it can, so the seconds told are whole", () => {
+  const server = started();
+  expect(McpServers.callMs(server, terms({ callMs: 3_000_000_000_000 }))).toBe(2_147_483_000);
+  expect(McpServers.callMs({ ...server, timeout: 3_000_000_000 }, terms())).toBe(2_147_483_000);
+  expect(McpServers.startMs(terms({ startMs: 3_000_000_000_000 }))).toBe(2_147_483_000);
 });

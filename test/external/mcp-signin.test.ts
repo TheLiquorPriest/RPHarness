@@ -8,9 +8,11 @@ import { afterEach, expect, test } from "bun:test";
 import type { Server } from "bun";
 import type { JsonObject, JsonValue, SignInPage, SwitchesPort, SwitchState } from "../../src/contract";
 import { externalList } from "../../src/external/list";
+import { resourceTools } from "../../src/external/mcp/resources";
 import { McpServers, type McpTerms } from "../../src/external/mcp/servers";
 import type { Guidance } from "../../src/files/api";
-import type { McpServer } from "../../src/files/mcp";
+import type { McpOAuth, McpServer } from "../../src/files/mcp";
+import { signInPage } from "../../src/hosts/folder/signin-page";
 import { type Stage, stage, USER as READER } from "../harness/support";
 import { ctx, lineOf, quiet, secrets, textOf, toolNamed, USER, words } from "./support";
 
@@ -62,7 +64,7 @@ function authorizationServer(): { origin: string; asked: string[] } {
  * its authorization server is; with none named, it is its own, at its own origin; `sent` counts what it
  * is sent.
  */
-function protectedServer(authorization?: string, revoked: { now: boolean } = { now: false }, sent: string[] = []): string {
+function protectedServer(authorization?: string, revoked: { now: boolean } = { now: false }, sent: string[] = [], onCall?: () => void): string {
   const server = Bun.serve({
     port: 0,
     fetch: async (req) => {
@@ -73,6 +75,11 @@ function protectedServer(authorization?: string, revoked: { now: boolean } = { n
         if (answered !== undefined) return answered;
       }
       if (url.pathname.startsWith("/.well-known/oauth-protected-resource")) return Response.json({ resource: `${url.origin}/mcp`, authorization_servers: [authorization ?? url.origin] });
+      // A call of a tool or a read of a resource, where the test asks it, turns things (a switch, the token) before it is answered.
+      if (onCall !== undefined && req.method === "POST") {
+        const method = ((await req.clone().json()) as { method?: string }).method;
+        if (method === "tools/call" || method === "resources/read") onCall();
+      }
       if (revoked.now || req.headers.get("authorization") !== `Bearer ${ACCESS}`) return new Response(null, { status: 401, headers: { "www-authenticate": 'Bearer error="invalid_token"' } });
       if (req.method === "GET") return new Response(null, { status: 405 });
       if (req.method !== "POST") return new Response(null, { status: 200 });
@@ -80,10 +87,14 @@ function protectedServer(authorization?: string, revoked: { now: boolean } = { n
       if (asked.id === undefined) return new Response(null, { status: 202 });
       const result =
         asked.method === "initialize"
-          ? { protocolVersion: asked.params?.["protocolVersion"] ?? "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "fixture-vault", version: "1" } }
+          ? { protocolVersion: asked.params?.["protocolVersion"] ?? "2025-06-18", capabilities: { tools: {}, resources: {} }, serverInfo: { name: "fixture-vault", version: "1" } }
           : asked.method === "tools/list"
             ? { tools: [{ name: "open", inputSchema: { type: "object", properties: {} } }] }
-            : { content: [{ type: "text", text: `opened with ${req.headers.get("authorization") ?? "nothing"}` }] };
+            : asked.method === "resources/list"
+              ? { resources: [{ uri: "fixture://vault", name: "vault" }] }
+              : asked.method === "resources/read"
+                ? { contents: [{ uri: "fixture://vault", mimeType: "text/plain", text: "the vault's ledger" }] }
+                : { content: [{ type: "text", text: `opened with ${req.headers.get("authorization") ?? "nothing"}` }] };
       return Response.json({ jsonrpc: "2.0", id: asked.id, result });
     },
   });
@@ -158,7 +169,7 @@ test("a sign-in the browser comes back to on this machine without a code ends, a
   const vault: McpServer = { name: "vault", runs: { address: protectedServer(authorization.origin), headers: {} }, env: {}, path: ".tools/mcp.json", level: "global" };
   const kept = new Map<string, JsonObject>();
   servers = new McpServers({ switches: { state: async () => "on" }, secret: async () => undefined, log: quiet, kept: () => ({ load: async (key) => kept.get(key), save: async (key, state) => void (state === null ? kept.delete(key) : kept.set(key, state)) }) });
-  const started = await servers.signIns.start(USER, vault, { listen: true });
+  const started = await servers.signIns.start(USER, vault, { listen: true, page: (page) => JSON.stringify(page) });
   if (!("flow" in started)) throw new Error(`It did not start: ${JSON.stringify(started)}.`);
   const back = new URL(started.redirect);
   back.search = new URLSearchParams({ error: "access_denied", error_description: "The keeper said no.", state: new URL(started.url).searchParams.get("state") ?? "" }).toString();
@@ -200,12 +211,21 @@ test("a sign-in is refused while the server's own switch is not on, and for a se
 });
 
 /** A server that is its own authorization server, its sign-in started with its switch on; and the switch. */
-async function ownStarted(options: { listen?: true; page?: (page: SignInPage) => string } = {}) {
+async function ownStarted(options: { redirect?: string } | { listen: true; page: (page: SignInPage) => string } = {}, more: { oauth?: McpOAuth; secret?: (name: string) => string | undefined } = {}) {
   const asked: string[] = [];
-  const vault: McpServer = { name: "vault", runs: { address: protectedServer(undefined, undefined, asked), headers: {} }, env: {}, path: ".tools/mcp.json", level: "global" };
   const switched = { state: "on" as SwitchState };
+  const revoked = { now: false };
+  // A call or a read the test turns: the server's switch is turned to waiting at its own request, and the token it carries refused.
+  const turning = { atCall: false, switchToo: true, at: -1 };
+  const onCall = () => {
+    if (!turning.atCall) return;
+    if (turning.switchToo) switched.state = "waiting";
+    revoked.now = true;
+    turning.at = asked.length;
+  };
+  const vault: McpServer = { name: "vault", runs: { address: protectedServer(undefined, revoked, asked, onCall), headers: {}, ...(more.oauth !== undefined ? { oauth: more.oauth } : {}) }, env: {}, path: ".tools/mcp.json", level: "global" };
   const kept = new Map<string, JsonObject>();
-  servers = new McpServers({ switches: { state: async () => switched.state }, secret: async () => undefined, log: quiet, kept: () => ({ load: async (key) => kept.get(key), save: async (key, state) => void (state === null ? kept.delete(key) : kept.set(key, state)) }) });
+  servers = new McpServers({ switches: { state: async () => switched.state }, secret: async (_user, name) => more.secret?.(name), log: quiet, kept: () => ({ load: async (key) => kept.get(key), save: async (key, state) => void (state === null ? kept.delete(key) : kept.set(key, state)) }) });
   const started = await servers.signIns.start(USER, vault, options);
   if (!("flow" in started)) throw new Error(`It did not start: ${JSON.stringify(started)}.`);
   const back = (query: Record<string, string>) => {
@@ -213,7 +233,7 @@ async function ownStarted(options: { listen?: true; page?: (page: SignInPage) =>
     url.search = new URLSearchParams({ ...query, state: new URL(started.url).searchParams.get("state") ?? "" }).toString();
     return url;
   };
-  return { vault, asked, switched, started, back, signIns: servers.signIns };
+  return { vault, asked, switched, revoked, turning, kept, started, back, signIns: servers.signIns };
 }
 
 const NOT_ON = 'The server "vault" is not switched on: switch it on, then sign in.';
@@ -229,7 +249,7 @@ test("a sign-in sends its server's own origin nothing once the server's switch i
 });
 
 test("a sign-in the listener on this machine completes asks the server's switch too, and ends as a server not switched on", async () => {
-  const { vault, asked, switched, back, signIns } = await ownStarted({ listen: true });
+  const { vault, asked, switched, back, signIns } = await ownStarted({ listen: true, page: (page) => JSON.stringify(page) });
   switched.state = "waiting";
   const before = asked.length;
   await fetch(back({ code: "fixture-code" }));
@@ -251,4 +271,64 @@ test("the page a browser comes back to is the host's: told a code arrived, or th
   const refused = await ownStarted({ listen: true, page });
   await fetch(refused.back({ error: "access_denied", error_description: "The keeper said no." }));
   expect(pages).toEqual([{ arrived: true }, { arrived: false, details: "The keeper said no." }]);
+});
+
+test("a call and a read whose renewal would ask the server's own origin after its switch turned off send nothing more, answer that the server is not switched on, and leave no sign-in owed", async () => {
+  const { vault, asked, switched, revoked, turning, started, back, signIns } = await ownStarted();
+  await signIns.finish(USER, started.flow, { url: back({ code: "fixture-code" }).href });
+  const live = servers;
+  if (live === undefined) throw new Error("No servers.");
+  const tools = await live.tools(USER, [vault], guidance, terms, words);
+  turning.atCall = true;
+  expect(lineOf(await toolNamed(tools, "open").run({}, ctx()))).toEqual(["not_switched_on", { tool: "mcp__vault__open", name: "vault", kind: "mcp-server", waiting: true }]);
+  expect(asked.slice(turning.at)).toEqual([]);
+  expect((await signIns.state(USER, vault)).needed).toBe(false);
+  // The same for a read: the switch is on again and the token held, and both turn at the read's own request.
+  switched.state = "on";
+  revoked.now = false;
+  const resources = await resourceTools({ servers: live, user: USER, list: [vault], guidance, terms, words });
+  const read = toolNamed(resources, "read_mcp_resource");
+  expect(lineOf(await read.run({ server: "vault", uri: "fixture://vault" }, ctx()))).toEqual(["not_switched_on", { tool: "read_mcp_resource", name: "vault", kind: "mcp-server", waiting: true }]);
+  expect(asked.slice(turning.at)).toEqual([]);
+  expect((await signIns.state(USER, vault)).needed).toBe(false);
+});
+
+test("a read whose sign-in no longer holds while its server runs answers that the server waits for the player's sign-in", async () => {
+  const { vault, turning, kept, started, back, signIns } = await ownStarted();
+  await signIns.finish(USER, started.flow, { url: back({ code: "fixture-code" }).href });
+  const live = servers;
+  if (live === undefined) throw new Error("No servers.");
+  await live.tools(USER, [vault], guidance, terms, words);
+  const resources = await resourceTools({ servers: live, user: USER, list: [vault], guidance, terms, words });
+  // The server refuses the token it holds, and nothing kept can renew it: the switch stays on.
+  kept.clear();
+  turning.atCall = true;
+  turning.switchToo = false;
+  expect(lineOf(await toolNamed(resources, "read_mcp_resource").run({ server: "vault", uri: "fixture://vault" }, ctx()))).toEqual(["server_sign_in", { tool: "read_mcp_resource", server: "vault" }]);
+});
+
+test("a start whose server's switch turns off between its requests sends nothing after the turn, and is refused as a server not switched on", async () => {
+  const sent: string[] = [];
+  let checks = 0;
+  const vault: McpServer = { name: "vault", runs: { address: protectedServer(undefined, undefined, sent), headers: {} }, env: {}, path: ".tools/mcp.json", level: "global" };
+  // On for the start's own check and its first request; waiting from then on.
+  servers = new McpServers({ switches: { state: async () => (++checks <= 2 ? "on" : "waiting") }, secret: async () => undefined, log: quiet, kept: () => ({ load: async () => undefined, save: async () => {} }) });
+  await expect(servers.signIns.start(USER, vault)).rejects.toThrow(NOT_ON);
+  expect(sent).toEqual(["/.well-known/oauth-protected-resource/mcp"]);
+});
+
+test("a start that would listen on this machine without the host's page is refused before anything listens or is sent", async () => {
+  const sent: string[] = [];
+  const vault: McpServer = { name: "vault", runs: { address: protectedServer(undefined, undefined, sent), headers: {} }, env: {}, path: ".tools/mcp.json", level: "global" };
+  servers = new McpServers({ switches: { state: async () => "on" }, secret: async () => undefined, log: quiet, kept: () => ({ load: async () => undefined, save: async () => {} }) });
+  await expect(servers.signIns.start(USER, vault, { listen: true } as never)).rejects.toThrow("A sign-in that listens on this machine needs the host's page for the browser.");
+  expect(sent).toEqual([]);
+});
+
+test("the folder host's page for a sign-in the authorization server refused shows what it said, cleaned of the sign-in's secrets and escaped", async () => {
+  const CLIENT_SECRET = "fixture-client-secret-4471";
+  const refused = await ownStarted({ listen: true, page: (page) => signInPage("vault", page) }, { oauth: { clientId: "vault-client", clientSecret: [{ secret: "vault-client-secret" }] }, secret: (name) => (name === "vault-client-secret" ? CLIENT_SECRET : undefined) });
+  const page = await (await fetch(refused.back({ error: "access_denied", error_description: `<b>no</b> for ${CLIENT_SECRET}` }))).text();
+  expect(page).toContain("The sign-in to vault did not finish here. The authorization server said: &lt;b&gt;no&lt;/b&gt; for [secret] You can close this page: the place you started the sign-in from says where it stands.");
+  expect(page).not.toContain(CLIENT_SECRET);
 });

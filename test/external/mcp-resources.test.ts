@@ -96,3 +96,15 @@ test("in a list of every server's resources, a server's failure is said as a cal
   const refusing = await offered(flagged("--refuse-resources"));
   expect(JSON.parse(textOf(await toolNamed(refusing.resources, "list_mcp_resources").run({}, ctx())))).toEqual({ resources: [], errors: [{ server: "harbor", error: "the harbor's list is closed to [secret]" }] });
 });
+
+test("a page's cursor is cleaned as everything else of the page is", async () => {
+  const { resources } = await offered(flagged("--paged", "--keyed-cursor"));
+  const first = JSON.parse(textOf(await toolNamed(resources, "list_mcp_resources").run({ server: "harbor" }, ctx())));
+  expect(first.nextCursor).toBe("page-2-[secret]");
+});
+
+test("a list and a read whose time is past what a timer can wait answer, and are not given up at once", async () => {
+  const { resources } = await offered(harbor, { ...terms, callMs: 3_000_000_000 });
+  expect(JSON.parse(textOf(await toolNamed(resources, "list_mcp_resources").run({ server: "harbor" }, ctx()))).resources.length).toBe(2);
+  expect(textOf(await toolNamed(resources, "read_mcp_resource").run({ server: "harbor", uri: "fixture://tide" }, ctx()))).toBe("High water at noon. [secret]");
+});

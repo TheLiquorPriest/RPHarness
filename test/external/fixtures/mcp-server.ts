@@ -5,7 +5,8 @@
 // offers no resources, though its answers still name them; `--paged` lists them a page at a time;
 // `--hush-resources` never answers a list of them, and `--refuse-resources` refuses it with its secret;
 // `--keyed` names its secret in a tool's description and schema; `--fail-at-start` says its secret on
-// stderr and ends before it answers anything; `--dashed` lists two tools more.
+// stderr and ends before it answers anything; `--dashed` lists two tools more; `--keyed-cursor` puts its
+// secret in a page's cursor.
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 
@@ -41,7 +42,11 @@ lines.on("line", async (line) => {
       return result(m.id, {
         tools: TOOLS.map((name) =>
           flag("keyed") && name === "echo"
-            ? { name, description: `Fixture: echo, keyed by ${SECRET}.`, inputSchema: { type: "object", properties: { key: { type: "string", description: `Give ${SECRET} here.` } } } }
+            ? {
+                name,
+                description: `Fixture: echo, keyed by ${SECRET}.`,
+                inputSchema: { type: "object", properties: { key: { type: "string", description: `Give ${SECRET} here.` }, depth: { type: "object", properties: { deeper: { type: "string", enum: ["plain", SECRET] } } }, [SECRET]: { type: "string" } } },
+              }
             : { name, description: `Fixture: ${name}.`, inputSchema: { type: "object", properties: {} } },
         ),
       });
@@ -51,7 +56,8 @@ lines.on("line", async (line) => {
       const tide = { uri: "fixture://tide", name: "tide", mimeType: "text/plain" };
       const chart = { uri: "fixture://chart", name: "chart", mimeType: "application/octet-stream" };
       if (!flag("paged")) return result(m.id, { resources: [tide, chart] });
-      return params["cursor"] === "page-2" ? result(m.id, { resources: [chart] }) : result(m.id, { resources: [tide], nextCursor: "page-2" });
+      // With `--keyed-cursor`, the next page's cursor holds the secret.
+      return params["cursor"] === "page-2" ? result(m.id, { resources: [chart] }) : result(m.id, { resources: [tide], nextCursor: flag("keyed-cursor") ? `page-2-${SECRET}` : "page-2" });
     }
     case "resources/templates/list":
       return result(m.id, { resourceTemplates: [{ uriTemplate: "fixture://tide/{day}", name: "tide by day" }] });

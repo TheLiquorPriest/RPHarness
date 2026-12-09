@@ -273,7 +273,10 @@ export class SignIns {
   }
 
   /** Starts, or goes on with, a server's sign-in, once its own switch is on (`ExternalApi.signIn`'s `start`). */
-  async start(user: string, server: McpServer, options: { redirect?: string; listen?: true; page?: (page: SignInPage) => string } = {}): Promise<ServerSignInStart> {
+  async start(user: string, server: McpServer, options: { redirect?: string } | { listen: true; page: (page: SignInPage) => string } = {}): Promise<ServerSignInStart> {
+    // pi-mcp's own page never shows: a listen comes with the host's, from a host that passes the types by too.
+    const listen = "listen" in options && options.listen === true;
+    if (listen && typeof (options as { page?: unknown }).page !== "function") throw new Error("A sign-in that listens on this machine needs the host's page for the browser.");
     if (server.off === true) throw new Error(`The server "${server.name}" is switched off in its file, so nothing signs in to it.`);
     if (!signsIn(server)) throw new Error(`The server "${server.name}" asks for no sign-in.`);
     if (!(await this.#serverOn(user, server))) throw new Error(new ServerNotOn(server.name).message);
@@ -289,10 +292,16 @@ export class SignIns {
       throw new Error(`Signing in to "${server.name}" failed: ${errorText(error)}`);
     }
     // The page the browser comes back to is the host's, written from what is true then: a code arrived, or none did and what the authorization server said. pi-mcp's own words are never shown.
-    const { page } = options;
-    const renderPage = page === undefined ? undefined : (got: OAuthCallbackPage): string => page(got.ok ? { arrived: true } : { arrived: false, ...(got.details !== undefined ? { details: this.#clean(user, server, got.details) } : {}) });
-    const listening = options.listen === true && options.redirect === undefined ? await listenForLoopbackSignIn({ serverUrl: server.runs.address, store, settings, ...(renderPage !== undefined ? { renderPage } : {}) }) : undefined;
-    const redirectUrl = options.redirect ?? listening?.redirectUrl ?? pastedRedirect(settings);
+    const listening =
+      "listen" in options
+        ? await listenForLoopbackSignIn({
+            serverUrl: server.runs.address,
+            store,
+            settings,
+            renderPage: (got: OAuthCallbackPage): string => options.page(got.ok ? { arrived: true } : { arrived: false, ...(got.details !== undefined ? { details: this.#clean(user, server, got.details) } : {}) }),
+          })
+        : undefined;
+    const redirectUrl = ("redirect" in options ? options.redirect : undefined) ?? listening?.redirectUrl ?? pastedRedirect(settings);
     const stop = new AbortController();
     const signIn = { serverUrl: server.runs.address, store, settings, clientName: CLIENT_NAME, redirectUrl, fetch: this.fetchFor(user, server), signal: stop.signal };
     let started;

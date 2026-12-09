@@ -3587,3 +3587,113 @@ index 83571ac4fc60e7675e73267a30a2c77ea23c9e91..1ba865d1414aa1199d23e2a1d1b3414d
          wake: resumed.wake,
          checkpoint: resumed.checkpoint,
          registry: runtime.registry,
+diff --git a/dist/tools/read.d.ts b/dist/tools/read.d.ts
+index bd0e5597b775a3c1d8ccf271de96b669d2ac710a..d8397e9f99087705f6d1a4cbdd5854b168a5bb74 100644
+--- a/dist/tools/read.d.ts
++++ b/dist/tools/read.d.ts
+@@ -20,6 +20,12 @@ export type ReadToolDetails = {
+ export type ReadToolOptions = {
+     /** Resizes and converts images; without one, images within `DEFAULT_IMAGE_LIMITS.maxBytes` pass through as they are. */
+     readonly images?: ImageProcessor;
++    /**
++     * Most lines of a text file one call shows; default `DEFAULT_MAX_LINES`. `Infinity`: no limit, the selection whole.
++     */
++    readonly maxLines?: number;
++    /** Most UTF-8 bytes of a text file one call shows; default `DEFAULT_MAX_BYTES`. `Infinity`: no limit. */
++    readonly maxBytes?: number;
+ };
+ /**
+  * Reads text files and images. Remarks about truncation, continuation, and image processing are diagnostics; the content
+diff --git a/dist/tools/read.js b/dist/tools/read.js
+index b87c2692791ca0aaf0966a08cde718aa0b8877f7..90a6b8c5f4a6c86f5b0a98d2673b8539c5d5c941 100644
+--- a/dist/tools/read.js
++++ b/dist/tools/read.js
+@@ -27,9 +27,9 @@ function sliceIndex(value) {
+ }
+ /**
+  * The decoded start of bytes `[start, end)` of the file, decoded as part of the whole file: all of it, or enough for
+- * `truncateHeadOf` (more than `DEFAULT_MAX_BYTES + 1` bytes, or `DEFAULT_MAX_LINES` newlines).
++ * `truncateHeadOf` with `limits` (more than `limits.maxBytes + 1` bytes, or `limits.maxLines` newlines).
+  */
+-async function readHead(reader, start, end, skipBom, context) {
++async function readHead(reader, start, end, skipBom, limits, context) {
+     const decoder = rangeDecoder();
+     let text = "";
+     let newlines = 0;
+@@ -42,7 +42,7 @@ async function readHead(reader, start, end, skipBom, context) {
+         text += decoded;
+         for (let index = decoded.indexOf("\n"); index !== -1; index = decoded.indexOf("\n", index + 1))
+             newlines++;
+-        if (newlines >= DEFAULT_MAX_LINES || utf8ByteLength(text) > DEFAULT_MAX_BYTES + 1)
++        if (newlines >= limits.maxLines || utf8ByteLength(text) > limits.maxBytes + 1)
+             return text;
+     }
+     return text + decoder.decode();
+@@ -53,9 +53,10 @@ async function readHead(reader, start, end, skipBom, context) {
+  */
+ export function createReadTool(options = {}) {
+     const formats = options.images === undefined ? "jpg, png, gif, webp" : "jpg, png, gif, webp, bmp";
++    const limits = { maxLines: options.maxLines ?? DEFAULT_MAX_LINES, maxBytes: options.maxBytes ?? DEFAULT_MAX_BYTES };
+     return defineTool({
+         name: "read",
+-        description: `Read the contents of a file. Supports text files and images (${formats}). Images are sent as attachments. For text files, output is truncated to ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.`,
++        description: `Read the contents of a file. Supports text files and images (${formats}). Images are sent as attachments. For text files, output is truncated to ${limits.maxLines} lines or ${limits.maxBytes / 1024}KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.`,
+         parameters: readSchema,
+         structuredOutputSchema: readStructuredOutputSchema,
+         async execute(args, api, context) {
+@@ -73,7 +74,7 @@ export function createReadTool(options = {}) {
+                         read: async (position, length) => getOrThrow(await reader.read(position, length, context)),
+                     });
+                     const result = mimeType === undefined
+-                        ? await readText(reader, path, offset, limit, context)
++                        ? await readText(reader, path, offset, limit, limits, context)
+                         : await readImage(reader, before, path, mimeType, options.images, await imageModel(api, context), context);
+                     const after = getOrThrow(await reader.info(context));
+                     const unchanged = after.size === before.size && after.mtimeMs === before.mtimeMs;
+@@ -151,9 +152,10 @@ function imageError(message) {
+ }
+ /**
+  * The read result for the opened file. It equals decoding the whole file with `TextDecoder`, splitting it on `\n`,
+- * and bounding the selected lines with `truncateHead`, while reading only one scan's worth of the file plus the head.
++ * and bounding the selected lines with `truncateHead` at `limits`, while reading only one scan's worth of the file plus
++ * the head.
+  */
+-async function readText(reader, path, offset, limit, context) {
++async function readText(reader, path, offset, limit, limits, context) {
+     const startLine = offset ? Math.max(0, offset - 1) : 0;
+     const startLineDisplay = startLine + 1;
+     // Lines are selected like `allLines.slice(startLine, endLine)`, which truncates fractional indices.
+@@ -190,8 +192,8 @@ async function readText(reader, path, offset, limit, context) {
+         bytes: empty ? 0 : scan.selectedBytes,
+     };
+     const firstBytes = getOrThrow(await reader.read(0, 3, context));
+-    const head = empty ? "" : await readHead(reader, scan.start, scan.end, startsWithBom(firstBytes), context);
+-    const { content: headText, ...truncation } = truncateHeadOf(head, totals);
++    const head = empty ? "" : await readHead(reader, scan.start, scan.end, startsWithBom(firstBytes), limits, context);
++    const { content: headText, ...truncation } = truncateHeadOf(head, totals, limits);
+     const diagnostics = [];
+     let outputText = headText;
+     let details;
+@@ -201,19 +203,19 @@ async function readText(reader, path, offset, limit, context) {
+         const integral = Number.isInteger(startLine);
+         const lineBytes = new TextEncoder().encode(integral ? (head.split("\n")[0] ?? "") : "");
+         const lineSize = integral ? scan.firstLineBytes : 0;
+-        const end = characterEnd(lineBytes, DEFAULT_MAX_BYTES);
++        const end = characterEnd(lineBytes, limits.maxBytes);
+         outputText = new TextDecoder().decode(lineBytes.subarray(0, end));
+         diagnostics.push({
+             severity: "warn",
+             code: "truncated",
+-            message: `Line ${startLineDisplay} is ${formatSize(lineSize)}, exceeds the ${formatSize(DEFAULT_MAX_BYTES)} limit; showing its first ${formatSize(end)}. Use bash: sed -n '${startLineDisplay}p' ${path} | tail -c +${end + 1}`,
++            message: `Line ${startLineDisplay} is ${formatSize(lineSize)}, exceeds the ${formatSize(limits.maxBytes)} limit; showing its first ${formatSize(end)}. Use bash: sed -n '${startLineDisplay}p' ${path} | tail -c +${end + 1}`,
+         });
+         details = { truncation: { ...truncation, outputBytes: end, outputLines: 1 } };
+     }
+     else if (truncation.truncated) {
+         const endLineDisplay = startLineDisplay + truncation.outputLines - 1;
+         const nextOffset = endLineDisplay + 1;
+-        const limitText = truncation.truncatedBy === "lines" ? "" : ` (${formatSize(DEFAULT_MAX_BYTES)} limit)`;
++        const limitText = truncation.truncatedBy === "lines" ? "" : ` (${formatSize(limits.maxBytes)} limit)`;
+         diagnostics.push({
+             severity: "info",
+             code: "truncated",

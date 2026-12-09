@@ -100,12 +100,12 @@ test("a script is ended at the user's time for scripts, and fails past his memor
   const from = performance.now();
   await s.turn(request("t1", { lead: "lead" }));
   expect(performance.now() - from).toBeGreaterThanOrEqual(900);
-  expect(lastResult(s.model.requests[1]?.messages ?? [])).toMatch(/^The script failed after 1\.\d seconds\.\nOutput:\nThe script threw:\nThe script did not finish in time\. It was ended after \d+ ms\.\n\nIt had called no tool\.$/);
+  expect(lastResult(s.model.requests[1]?.messages ?? [])).toMatch(/^The script failed after 1\.\d seconds\.\nOutput:\nWhat ended it:\nThe script did not finish in time\. It was ended after \d+ ms\.\n\nIt had called no tool\.$/);
   await s.close();
 
   s = await scripted("const kept = []; while (true) kept.push(new Array(1e6).fill(1));", { config: "codemode:\n  heapBytes: 16777216\n" });
   await s.turn(request("t1", { lead: "lead" }));
-  expect(lastResult(s.model.requests[1]?.messages ?? [])).toContain("The script threw:\nInternalError: out of memory");
+  expect(lastResult(s.model.requests[1]?.messages ?? [])).toContain("What ended it:\nInternalError: out of memory");
   // The harness goes on: the next turn is answered.
   expect((await s.turn(request("t2", { lead: "lead" }))).outcome.status).toBe("released");
   await s.close();

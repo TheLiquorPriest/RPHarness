@@ -59,7 +59,7 @@ test("a script that throws is answered as a failure, in the shipped words", asyn
   expect(ended?.event.result.error).toBe(true);
   const answer = lastResult(s.model.requests[1]?.messages ?? []);
   expect(answer).toMatch(/^The script failed after [\d.]+ seconds\.\n/);
-  expect(answer).toContain("The script threw:\nError: no boat");
+  expect(answer).toContain("What ended it:\nError: no boat");
   expect(answer).toContain("It had called no tool.");
 }, 30_000);
 
@@ -218,10 +218,10 @@ test("an agent that names code mode where the owner has not switched it on has i
   const waiting = await said();
   expect(waiting).toHaveLength(1);
   expect(waiting[0]?.path).toContain(".agents/keeper/tools.yml");
-  expect(waiting[0]?.message).toBe("`tools` names codemode, which runs scripts, and the owner has not switched it on yet. Until he switches it on, the agent is not given it.");
+  expect(waiting[0]?.message).toBe("`tools` names codemode, which runs scripts the agent writes, and it is not switched on yet. It is left out until the owner of the server switches it on.");
   expect((await s.harness.external.list(scope)).filter((entry) => entry.kind === "code-mode").map(({ kind, name, runs, state: stands }) => [kind, name, runs, stands])).toEqual([["code-mode", "codemode", "scripts", "waiting"]]);
   state = "off";
-  expect((await said())[0]?.message).toBe("`tools` names codemode, which runs scripts, and the owner has switched it off. Until he switches it on, the agent is not given it.");
+  expect((await said())[0]?.message).toBe("`tools` names codemode, which runs scripts the agent writes, and it is switched off. It is left out until the owner of the server switches it on.");
   state = "on";
   expect(await said()).toEqual([]);
   expect((await s.harness.external.list(scope)).filter((entry) => entry.kind === "code-mode").map((entry) => entry.state)).toEqual(["on"]);

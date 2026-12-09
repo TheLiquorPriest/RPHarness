@@ -5,7 +5,7 @@ format: lines
 header: {{#ok}}The script finished{{/ok}}{{^ok}}The script failed{{/ok}} after {{seconds}} seconds.{{nl}}Output:{{nl}}
 text_item: ==> text {{index}}/{{total}} <=={{nl}}{{text}}
 console_block: <console_output>{{nl}}{{lines}}{{nl}}</console_output>
-script_error: The script threw:{{nl}}{{error}}
+script_error: What ended it:{{nl}}{{error}}
 timed_out: The script did not finish in time. {{message}}
 aborted: The script was stopped before it finished. {{message}}
 sandbox_failed: The script could not be run to its end. {{message}}

@@ -1,7 +1,9 @@
 // A standing session's life, with a fake record and a fake team: what wakes it, what it is given,
-// one stretch at a time, waits and their early ends, listen, causes, the owner's controls.
+// one stretch at a time, waits and their early ends, listen, causes, the owner's controls, and a
+// session kept under a definition's old name. Every name here is invented.
 import { describe, expect, test } from "bun:test";
-import type { AgentRef, JsonValue, LimitHit, Scope, StorePort, TraceEvent, TraceRecord } from "../../src/contract";
+import type { AgentRef, JsonValue, LimitHit, Moved, Scope, StorePort, TraceEvent, TraceRecord } from "../../src/contract";
+import { movesOf } from "../../src/files/moved";
 import { Holds } from "../../src/jobs/hold";
 import { Budget, emptyUsage } from "../../src/loop/budget";
 import type { AgentRunner } from "../../src/loop/runner";
@@ -98,8 +100,10 @@ type Rig = ReturnType<typeof rig>;
  * `reading`: what a record does before its stretches are read.
  * `bound`: what binds each stretch's own run (`OwnerRun.bound`); none where absent.
  * `ended`: what the host does as a stretch's agent's work has ended whole, before the stretch goes on: a stop there lands after its work ended.
+ * `moved`: the host's names that moved; a definition is asked for by its new name.
  */
-function rig(options: { line?: boolean; played?: (plays: string) => Promise<void>; gone?: (name: string) => boolean; giving?: (key: string) => void; beginning?: (key: string) => void; reading?: (key: string) => void; bound?: () => PieceBond | undefined; ended?: (key: string) => void } = {}) {
+function rig(options: { line?: boolean; played?: (plays: string) => Promise<void>; gone?: (name: string) => boolean; giving?: (key: string) => void; beginning?: (key: string) => void; reading?: (key: string) => void; bound?: () => PieceBond | undefined; ended?: (key: string) => void; moved?: Moved } = {}) {
+  const moves = movesOf(options.moved);
   const records = new Map<string, FakeRecord>();
   const events: TraceRecord[] = [];
   const host: TraceEvent[][] = [];
@@ -217,7 +221,14 @@ function rig(options: { line?: boolean; played?: (plays: string) => Promise<void
     ids: () => `i${++ids}`,
     log: { debug: () => undefined, info: () => undefined, warn: () => undefined, error: () => undefined },
     records: sessionRecords,
-    guidance: () => ({ definition: async (name: string) => (options.gone?.(name) === true ? undefined : name === "gm" || name === "character" || name === "head" ? ({ standing: true } as never) : name === "author" ? ({} as never) : undefined), part: async () => undefined }),
+    guidance: () => ({
+      definition: async (asked: string) => {
+        const name = moves.definition(asked);
+        return options.gone?.(name) === true ? undefined : name === "gm" || name === "character" || name === "head" || name === "warden" || name === "beacon" ? ({ standing: true } as never) : name === "author" ? ({} as never) : undefined;
+      },
+      part: async () => undefined,
+      moved: async () => moves,
+    }),
     head: async () => ({ session: "scene", turn: "t1" }),
     ownerRun: async (scope, _key, _definition, piece) => {
       owners.add(piece.id);
@@ -234,6 +245,11 @@ function rig(options: { line?: boolean; played?: (plays: string) => Promise<void
   const helper: AgentRef = { id: "author.1", definition: "scout" };
   const ofKind = <K extends TraceEvent["kind"]>(kind: K) => events.filter((record) => record.event.kind === kind).map((record) => ({ ...record, event: record.event as Extract<TraceEvent, { kind: K }> }));
   return { standing, records, opened, events, host, inputs, scripts, steered, causeRun, scope, lead, helper, ofKind, holds, ended, owners, values };
+}
+
+/** A record already kept under `key` before the rig's first words, as a session of an earlier build would have left it. */
+function keptUnder(r: Rig, key: string): void {
+  r.records.set(key, new FakeRecord(key, `st-${key}`));
 }
 
 function words(r: Rig, to: string, text: string, more: Partial<Parameters<Standing["say"]>[0]> = {}) {
@@ -678,5 +694,70 @@ describe("a standing session's life", () => {
     expect(await r.standing.route(r.scope, "character", "Nobody", r.lead)).toBeUndefined();
     expect(await r.standing.route(r.scope, "scout", undefined, r.lead)).toBeUndefined();
     expect(await r.standing.route(r.scope, "gm", undefined, r.helper)).toEqual({ key: "gm" });
+  });
+
+  test("a session kept under a definition's old name goes on there, reached by the old name and the new, and its stretch runs the new definition; with none kept, the new name's key", async () => {
+    const r = rig({ moved: { definitions: { keeper: "warden" } } });
+    keptUnder(r, "keeper");
+    expect(await r.standing.resolve(r.scope, "warden", undefined)).toEqual({ key: "keeper" });
+    expect(await r.standing.resolve(r.scope, "keeper", undefined)).toEqual({ key: "keeper" });
+    const cause = r.standing.cause(r.causeRun("run1", "t1"));
+    expect(await words(r, "keeper", "Fixture words: the lamp?", { cause, wait: true })).toMatchObject({ kind: "answered", by: "keeper", status: "done" });
+    expect(r.inputs.map((input) => [input.key, input.definition])).toEqual([["keeper", "warden"]]);
+    // Nothing kept under either name: the session is the new name's.
+    const fresh = rig({ moved: { definitions: { keeper: "warden" } } });
+    expect(await fresh.standing.resolve(fresh.scope, "keeper", undefined)).toEqual({ key: "warden" });
+  });
+
+  test("a window's member written by a name that moved reaches the session kept under the old name, whichever name the window gives; with none kept, the new name's", async () => {
+    const heard = async (hear: string, kept: boolean) => {
+      const r = rig({ moved: { definitions: { keeper: "warden" } } });
+      if (kept) keptUnder(r, "keeper");
+      const cause = r.standing.cause(r.causeRun("run1", "t1"));
+      const got = await words(r, { window: "lamp", hear: [hear] } as never, "Fixture words: the lamp?", { cause, wait: true });
+      return [got.kind === "window" ? got.answers.map((one) => one.by) : got, r.inputs.map((input) => [input.key, input.definition])];
+    };
+    expect(await heard("warden", true)).toEqual([["keeper"], [["keeper", "warden"]]]);
+    expect(await heard("keeper", true)).toEqual([["keeper"], [["keeper", "warden"]]]);
+    expect(await heard("keeper", false)).toEqual([["warden"], [["warden", "warden"]]]);
+  });
+
+  test("a session kept under a name that moved twice goes on there, reached by every name of it, and its stretch runs the last name's definition", async () => {
+    const r = rig({ moved: { definitions: { keeper: "warden", warden: "beacon" } } });
+    keptUnder(r, "keeper");
+    for (const asked of ["beacon", "warden", "keeper"]) expect(await r.standing.resolve(r.scope, asked, undefined)).toEqual({ key: "keeper" });
+    const cause = r.standing.cause(r.causeRun("run1", "t1"));
+    expect(await words(r, { window: "lamp", hear: ["beacon"] } as never, "Fixture words: the lamp?", { cause, wait: true })).toMatchObject({ kind: "window", answers: [{ by: "keeper" }] });
+    expect(r.inputs.map((input) => [input.key, input.definition])).toEqual([["keeper", "beacon"]]);
+  });
+
+  test("a session kept under a definition's old name is listed by the definition it runs as, under the key it is kept by", async () => {
+    const r = rig({ moved: { definitions: { keeper: "warden" } } });
+    keptUnder(r, "keeper");
+    const cause = r.standing.cause(r.causeRun("run1", "t1"));
+    expect(await words(r, "warden", "Fixture words: the lamp?", { cause, wait: true })).toMatchObject({ kind: "answered", by: "keeper", status: "done" });
+    expect((await r.standing.views(USER, CHAT)).map((view) => [view.key, view.definition])).toEqual([["keeper", "warden"]]);
+  });
+
+  test("a session kept under a definition's old name whose database cannot be opened is told as the definition it runs as, under the key it is kept by", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "rph-standing-"));
+    try {
+      const file = join(dir, "st-keeper", "rph.sqlite");
+      const failure = await failedHold(file);
+      const r = rig({ moved: { definitions: { keeper: "warden" } } });
+      r.records.set(
+        "keeper",
+        new FakeRecord("keeper", "st-keeper", undefined, () => {
+          throw failure;
+        }),
+      );
+      const cause = r.standing.cause(r.causeRun("run1", "t1"));
+      expect(await words(r, "warden", "Fixture words: the lamp?", { cause })).toMatchObject({ kind: "given", became: "woken" });
+      await settle();
+      expect(r.ofKind("stretch_began")).toEqual([]);
+      expect(r.ofKind("session").map((one) => [one.agent?.id, one.agent?.definition, one.event])).toEqual([["keeper", "warden", { kind: "session", session: "st-keeper", change: "unkept", key: "keeper", turn: "t1", code: "seat_unopened", path: file, cause: "Fixture: the disk is gone." }]]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

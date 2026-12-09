@@ -24,6 +24,11 @@ export const WINDOWS_FOLDER = "windows";
 /** A definition's name as a folder's: what a definition file's name is. */
 const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
+/** The own folder in a chat's view of an agent of the definition `name`, ending in "/"; none where the name is not one a folder may bear. */
+export function ownFolder(name: string): string | undefined {
+  return SAFE_NAME.test(name) ? `${AGENTS_WORKSPACE}/${name}/` : undefined;
+}
+
 /** The guidance folders of the global and shipped levels (§5). */
 const GLOBAL_FOLDERS = { agents: ".agents", skills: ".skills", rules: ".rules", hooks: ".hooks", prompts: ".prompts", tools: ".tools", workflows: ".workflows" } as const;
 /** The guidance folders of a character level (§5: `AGENTS.md, rules/, agents/, skills/`, and its workflows). Its other folders are chats, outside the view. */
@@ -65,7 +70,7 @@ export function folderPlaces(scope: RunScope, agent?: Pick<AgentRef, "definition
   const notes = `${NOTES_FOLDER}/`;
   const session = `${SESSIONS_FOLDER}/${scope.session}/`;
   // An agent of a chat has a folder of its own there, by its definition, which lasts from turn to turn and session to session.
-  const own = scope.chat !== undefined && agent !== undefined && SAFE_NAME.test(agent.definition) ? `${AGENTS_WORKSPACE}/${agent.definition}/` : undefined;
+  const own = scope.chat !== undefined && agent !== undefined ? ownFolder(agent.definition) : undefined;
   const mine = own !== undefined ? { own } : {};
   if (scope.chat === undefined) return { notes, session, writable: [notes, `${session}scratch/`, ...(own !== undefined ? [own] : [])], ...mine };
   const windows = `${WINDOWS_FOLDER}/`;

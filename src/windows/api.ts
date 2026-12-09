@@ -5,6 +5,7 @@
 // that puts them together meet here. A window is read whole in the contract's `SharedWindowView`.
 
 import type { AgentRef, FilesPort, Log, Places, Scope, SharedWindowView } from "../contract/index";
+import type { Moves } from "../files/moved";
 import type { RunTrace } from "../loop/trace";
 import type { PartEdit, ReplyDraft } from "../reply/draft";
 import type { LineOf, SessionKey } from "../standing/api";
@@ -83,6 +84,8 @@ export interface OpenWindowsDeps {
   draft?: readonly { name: string; order: number; text: string }[];
   /** The process's shared windows (made once a harness): one line of changes for each window's folder, and one state of a session's windows on one turn's line, whichever run reaches them. None: these windows have their own. */
   inProcess?: ProcessWindows;
+  /** The names that moved, as whoever opens the windows read them (`FilesPort.moved`): a call that names a window by an old name is read as the new. None: no name moved. */
+  moves?: Moves;
 }
 
 /** What reads a window whole outside any run (`Harness.windows.read`). */

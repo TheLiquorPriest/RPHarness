@@ -44,6 +44,9 @@
 //   lists what a definition is given names each item as RPH finds it; `marksOff` and `AT_HAND_MARK`:
 //   the mark of an item given at hand (`at-hand:<item>`, alone or after `first:`), and the item's
 //   name with neither mark, as RPH finds it.
+// - `movesOf`: the one reader of a table of names that moved (`FilesPort.moved`), each name followed
+//   to its end and a circle moving none of its names, so a host that keeps what is kept under an old
+//   name (an agent's own folder, `Places.own`) finds it under the names RPH reads as that one.
 
 export { mergedConfig, SETTINGS } from "./harness/settings";
 export { checkSettingValue } from "./harness/settings/check";
@@ -58,3 +61,4 @@ export { SHIPPED_GUIDANCE } from "./harness/shipped";
 export { keptLoreFile } from "./sessions/cache";
 export { mergedLineSet, ownName, wordingOf, type LinesOf, type Wording, type WordedPart } from "./files/worded";
 export { AT_HAND_MARK, FIRST_MARK, firstOff, marksOff } from "./agents/attachments";
+export { type Moves, movesOf } from "./files/moved";

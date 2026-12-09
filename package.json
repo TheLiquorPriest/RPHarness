@@ -30,10 +30,16 @@
     "@earendil-works/chord": "1.8.0",
     "@earendil-works/pi-agent-core": "1.8.0",
     "@earendil-works/pi-ai": "1.8.0",
-    "@earendil-works/pi-durable": "1.8.0"
+    "@earendil-works/pi-durable": "1.8.0",
+    "@earendil-works/pi-mcp": "1.8.0",
+    "@earendil-works/pi-schema": "1.8.0"
   },
   "devDependencies": {
     "bun-types": "^1.4.2",
     "typescript": "7.0.2"
+  },
+  "patchedDependencies": {
+    "@earendil-works/pi-durable@1.8.0": "patches/@earendil-works%2Fpi-durable@1.8.0.patch",
+    "@earendil-works/pi-mcp@1.8.0": "patches/@earendil-works%2Fpi-mcp@1.8.0.patch"
   }
 }

@@ -12,6 +12,7 @@ import type { Environment, HandedPart, Harness, HarnessOptions, JsonObject, Json
 import { hookSettings, Hooks, type HookTrace, scopeJson } from "../external/hooks";
 import { listFacts, loadGuidance, PartFields, partsApi } from "../files";
 import { limitsWritten } from "../files/definitions";
+import { readMoves } from "../files/moved";
 import { workflowView } from "../files/workflows";
 import { createModelLayer, modelTexts } from "../model";
 import type { ModelSource } from "../model/source";
@@ -39,7 +40,7 @@ import { type OpenTurn, Turn, type TurnCore } from "./turn";
 import { haltedRun, resumableOf, tooOld } from "./resume";
 import { Talks } from "./talk";
 import { Registry } from "../tools";
-import { leavingOutProblems, worded } from "../tools/registry";
+import { leavingOutProblems, namedToolsProblems, worded } from "../tools/registry";
 import { UsageBook } from "./usage";
 import { StandingRecords } from "../durable/standing";
 import { Standing } from "../standing/standing";
@@ -131,13 +132,14 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   // Every run's shared windows in this process: one line of each window, numbered once in the order its changes land, and one draft of each turn's reply.
   const inProcess = new ProcessWindows();
   // The chat's shared windows in `where`'s session, on the line of its turn; those its turn keeps too, where `turn` names their folder.
-  const windowsIn = (where: Scope, trace: RunTrace, track: (write: Promise<unknown>) => void, turn?: string): SharedWindows => {
+  const windowsIn = async (where: Scope, trace: RunTrace, track: (write: Promise<unknown>) => void, turn?: string): Promise<SharedWindows> => {
     // What `text` lays a window out by: the window-kept part, as the files for the scope stand.
     const layout = async () => {
       const kept = template(await loadGuidance(env.files, where).part("window-kept"));
       return kept === undefined ? undefined : (fields: JsonObject) => kept.render(fields).text;
     };
-    return openWindows({ files: env.files, scope: where, ...(turn !== undefined ? { turn } : {}), places: () => env.files.places(where), line: standing.line(where), trace, track, log: env.log, inProcess }, layout);
+    // The names that moved, read before the windows open, so a call that names a window by an old name finds the new from the first.
+    return openWindows({ files: env.files, scope: where, ...(turn !== undefined ? { turn } : {}), places: () => env.files.places(where), line: standing.line(where), trace, track, log: env.log, inProcess, moves: await readMoves(env.files, where) }, layout);
   };
   // A job's shared windows as they stand at the chat's head (its scenes' and its own), on the line of `scope`'s turn where it names one; a stretch's (`ofTurn`), in the session its waking words were said in, with those the turn it is tagged with keeps.
   const windowsAt = async (scope: Scope, trace: RunTrace, track: (write: Promise<unknown>) => void, ofTurn = false): Promise<SharedWindows> => {
@@ -508,10 +510,11 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
 
     async problems(scope) {
       const guidance = loadGuidance(env.files, scope);
-      const [found, leaving] = await Promise.all([guidance.problems(), guidance.leavingOut()]);
-      if (leaving.length === 0) return found;
-      // A tool file that leaves arguments out is judged against its tool as this scope's runs are given it.
-      return [...found, ...leavingOutProblems(leaving, (await registryOf(scope)).registry.all())];
+      const [found, leaving, named] = await Promise.all([guidance.problems(), guidance.leavingOut(), guidance.toolsNamed()]);
+      if (leaving.length === 0 && named.length === 0) return found;
+      // A tool file that leaves arguments out is judged against its tool as this scope's runs are given it, and a tool or a family an agent's folder names against those tools.
+      const tools = (await registryOf(scope)).registry.all();
+      return [...found, ...leavingOutProblems(leaving, tools), ...namedToolsProblems(named, tools)];
     },
 
     async close() {

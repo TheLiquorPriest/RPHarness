@@ -1,12 +1,13 @@
 // A shared window in an agent's own window (release 1.2.2's design, section 6), on the scripted rig:
 // opened, it is laid out after the agent's work at its next request, one thing with a thing for each
-// part; what others change in it after reaches the agent at its next request, once, and what it does
-// itself not at all; a part is let go as any thing is; and a window made again from what was kept
-// opens it again as it stands, showing only what changed after what the agent had seen. Every text is
-// invented; the words are fixtures.
+// part, by the role the run's windows give the agent; what others change in it after reaches the
+// agent at its next request, once, and what it does itself not at all; a part is let go as any thing
+// is; and a window made again from what was kept opens it again as it stands, showing only what
+// changed after what the agent had seen. Every text is invented; the words are fixtures.
 import type { Message } from "@earendil-works/pi-ai";
 import { expect, test } from "bun:test";
 import type { JsonObject } from "../../src/contract";
+import { movesOf } from "../../src/files/moved";
 import { type LoopTool, RunTrace } from "../../src/loop";
 import { type KeptWindow, Window, type WindowWords } from "../../src/loop/window";
 import type { SharedWindows } from "../../src/windows/api";
@@ -28,13 +29,13 @@ const call = (name: string, id: string, args: JsonObject = {}): Answer => ({ pie
 const done: Answer = { pieces: [{ text: "Done." }] };
 const all = (request: { messages: Message[] }): string => request.messages.map((message) => textOf(message)).join("\n");
 
-/** The scout over a brief, with `open` (opens a shared window), `wait` (while others change things: `between`), `speak` (says into the window) and `drop` (lets a thing go). */
-function rig(shared: SharedWindows, answers: readonly Answer[], between: (() => Promise<void>)[], kept?: KeptWindow): { run: Promise<unknown>; requests: readonly { messages: Message[] }[]; kept: KeptWindow[]; recorder: TraceRecorder } {
+/** The scout over a brief, with `open` (opens a shared window), `wait` (while others change things: `between`), `speak` (says into the window) and `drop` (lets a thing go); `words`, what its window lays things out by. */
+function rig(shared: SharedWindows, answers: readonly Answer[], between: (() => Promise<void>)[], kept?: KeptWindow, words: WindowWords = WORDS): { run: Promise<unknown>; requests: readonly { messages: Message[] }[]; kept: KeptWindow[]; recorder: TraceRecorder } {
   const clock = new FakeClock();
   const recorder = new TraceRecorder();
   const trace = new RunTrace(recorder, { user: "u1", chat: "c1", session: "s1", turn: "t1" }, "run-1", clock);
   const keptAll: KeptWindow[] = [];
-  const window = new Window({ agent: SCOUT, trace, ratio: () => terms.charsPerToken, weights: () => ({ cached: 0.1, write: 1.25 }), words: async () => WORDS, keep: (state) => keptAll.push(state), shared }, [], [], kept);
+  const window = new Window({ agent: SCOUT, trace, ratio: () => terms.charsPerToken, weights: () => ({ cached: 0.1, write: 1.25 }), words: async () => words, keep: (state) => keptAll.push(state), shared }, [], [], kept);
   const tools: LoopTool[] = [
     { name: "open", description: "Fixture open.", parameters: { type: "object", properties: {} }, run: async (args) => said(JSON.stringify(await window.open(String((args as JsonObject)["name"]))).slice(0, 20)) },
     { name: "wait", description: "Fixture wait.", parameters: { type: "object", properties: {} }, run: async () => (await between.shift()?.(), said("Waited.")) },
@@ -105,4 +106,14 @@ test("a window made again from what was kept opens what it held open as it stand
   const old = rig(shared, [done], [], { things: kept.things.filter((thing) => thing.name !== "window:camp/watch") });
   await old.run;
   expect(all(old.requests[0]!)).not.toContain("# camp");
+});
+
+test("an opened window is laid out by the role the run's windows give the agent: a member written by a name that moved is the agent of the new name", async () => {
+  const f = folder();
+  const { shared } = windows(f, "t1", () => ["t1"], { moves: movesOf({ definitions: { pathfinder: "scout" } }) });
+  await shared.make(GM, "camp", { life: "turn", members: [{ who: "pathfinder", as: "writer" }], parts: [{ name: "fire", text: "The fire is low." }] });
+  const roled: WindowWords = { ...WORDS, kept: (fields) => `${LAYOUT(fields) ?? ""}\n\nrole: ${String((fields["window"] as JsonObject)["role"])}` };
+  const r = rig(shared, [call("open", "c1", { name: "camp" }), done], [], undefined, roled);
+  await r.run;
+  expect(textOf(r.requests[1]!.messages.at(-1)!)).toBe("# camp\n\n## fire\n\nThe fire is low.\n\nrole: writer");
 });

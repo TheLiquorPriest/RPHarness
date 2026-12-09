@@ -46,11 +46,12 @@ export async function definitionSkills(host: SettingsHost, scope: Scope): Promis
     for (const skill of skills) {
       const standing = skillStanding(skill.name, definition.skills, setting);
       const entry = standing.entry ?? "";
-      // A setting's entry is in the merged settings only where some level's file sets it.
+      // A setting's entry is in the merged settings only where some level's file sets it; the definition's, where its file sets it (a folder's `skills.yml`, a whole file's header).
       const level = standing.from === "setting" ? decidingLevel(levels, definition.name, entry) : undefined;
+      const written = standing.from === "header" ? (definition.keys.entry("skills", "skills", [entry])?.source ?? definition.source) : undefined;
       const from: DefinitionSkill["from"] =
-        standing.from === "header"
-          ? { by: "header", entry, level: definition.source.level, path: definition.source.path }
+        written !== undefined
+          ? { by: "header", entry, level: written.level, path: written.path }
           : standing.from === "setting" && level !== undefined
             ? { by: "setting", entry, level: level.level, path: level.path }
             : { by: "default" };

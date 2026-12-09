@@ -786,15 +786,49 @@ export interface DefinitionLimitsView {
   messages?: number;
 }
 
+/**
+ * Where a key of an agent's definition is set (`4.01-definitions.md`, sections 2.1 and 3.1): the key
+ * as its file writes it (`effort`, `limits.calls`, `tools.say`, `given."story:brief"`; a whole file's
+ * header field under the key that stands for it, `model:` as `connection`), its file, the file's level
+ * and the key's line. A key of the user's that a whole-file definition keeps from standing (section
+ * 8.2) is listed too, not in force, with that file's path as `heldBy`.
+ */
+export interface DefinitionKeySource {
+  key: string;
+  path: string;
+  level: LayerLevel;
+  line?: number;
+  heldBy?: string;
+}
+
+/**
+ * One part of an agent's prompt as its stack holds it (section 3.3): `agents/<name>` for a whole file's
+ * body, `agents/<name>/<part>` for a part of its folder (`agents/gm/identity`), with its file, the
+ * file's level and its SHA-256. A part of the user's that a whole-file definition keeps from standing
+ * (section 8.2) is listed too, not in force, with that file's path as `heldBy`.
+ */
+export interface DefinitionPartView {
+  part: string;
+  path: string;
+  level: LayerLevel;
+  hash: string;
+  heldBy?: string;
+}
+
 /** An agent definition as the Files page shows it (§5.4), and where it came from. */
 export interface DefinitionView {
   name: string;
   description: string;
+  /** The file it is read from: its whole file; for a folder, its own `agent.yml` at the nearest level that has one, else its nearest part. */
   path: string;
   level: LayerLevel;
   /** The farther files of the same name it replaces. */
   replaces: { level: LayerLevel; path: string }[];
   off: boolean;
+  /** Its prompt's parts, in the order its agents get them, then each part a whole file keeps from standing. Absent where it is read from one whole file alone, which `path` names. */
+  parts?: DefinitionPartView[];
+  /** Where each of its keys in force is set, and each key of the user's a whole file keeps from standing. Absent where it is read from one whole file alone. */
+  sources?: DefinitionKeySource[];
   /** Its connection profile's name and effort, as its header says. */
   model?: string;
   effort?: Effort;
@@ -811,7 +845,7 @@ export interface DefinitionView {
    * start that names none, or one not here, is handed `given`. Absent where its header has none.
    */
   purposes?: Record<string, string[]>;
-  /** The profiles its agent may start (`starts:`, series 1.2's plan, its section 7.3), each by its definition's name. Absent where its header has no such line: it may start any. */
+  /** The profiles its agent may start (`starts:`, series 1.2's plan, its section 7.3), each by its definition's name. Absent where its header has no such line: it may start any. A whole file's alone: a folder's rights are its keys (`permissions.yml`'s `start`), which `sources` names. */
   starts?: string[];
   /** The definition its `write_reply` hands the prose to, as its header names it (§10.6, C8). Absent when it names none: code names no writer of its own. */
   writer?: string;
@@ -820,7 +854,7 @@ export interface DefinitionView {
   lane?: string;
   /** Its header's `standing:`: its agents are standing sessions of the chat, keyed by what they play. Absent where it does not stand. */
   standing?: true;
-  /** Its header's `speaks:`: the sessions and windows its agents may speak to (`@character:*`, `@gm`, a window's name). Absent: every session, and every window it is a member of. */
+  /** Its header's `speaks:`: the sessions and windows its agents may speak to (`@character:*`, `@gm`, a window's name). Absent: every session, and every window it is a member of. A whole file's alone: a folder's rights are its keys (`permissions.yml`'s `speak`), which `sources` names. */
   speaks?: string[];
   /** The families of tools its search does not reach (`out_of_reach:`). */
   outOfReach: string[];
@@ -933,7 +967,7 @@ export type StackPartKind = "definition" | "instruction" | "rule" | "contract" |
  */
 export interface StackPart {
   kind: StackPartKind;
-  /** Its name as `stack.off` lists name it: `agents/<name>`, an instruction file's name (`TURN`), `rules/<name>`, `prompts/reply-contract`, `tools/<family or tool>`, `prompts/skills`, `workflows/<name>`; for `given`, the item as `opening:` writes it. */
+  /** Its name as `stack.off` lists name it: `agents/<name>` (a part of a definition's folder `agents/<name>/<part>`), an instruction file's name (`TURN`), `rules/<name>`, `prompts/reply-contract`, `tools/<family or tool>`, `prompts/skills`, `workflows/<name>`; for `given`, the item as `opening:` writes it. */
   part: string;
   /** The file it came from; for a part left out as `missing`, where it would be; for `given`, the definition that names it. */
   path: string;

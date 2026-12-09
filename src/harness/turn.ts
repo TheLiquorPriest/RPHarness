@@ -366,7 +366,8 @@ export class Turn {
   readonly run: string;
   readonly scope: TurnRequest["scope"];
   readonly #c: TurnCore;
-  readonly #req: TurnRequest;
+  /** The request; its lead, where it names one by a name that moved, the new one once the turn plays. */
+  #req: TurnRequest;
   readonly #sink: ReplySink;
   readonly #trace: RunTrace;
   readonly #lead: AgentRef;
@@ -547,11 +548,14 @@ export class Turn {
     // The lead is spoken to by its definition's name (`@<definition>`): its session's key while its run works.
     this.#lead = { id: core.ids(), definition: req.lead, key: req.lead };
     const files = core.env.files;
+    // The names that moved, as the host gives them, reach every read of the turn's files.
+    const moved = files.moved?.bind(files);
     this.#env = {
       ...core.env,
       files: {
         layers: (scope) => files.layers(scope),
         places: (scope, agent) => files.places(scope, agent),
+        ...(moved !== undefined ? { moved } : {}),
         find: (scope, query) => files.find(scope, query),
         write: (scope, path, op, by) => {
           if (by !== "owner") this.#writing(path, by);
@@ -739,10 +743,17 @@ export class Turn {
 
   async #play(): Promise<RunOutcome> {
     const { env } = this.#c;
-    const req = this.#req;
     const scope = this.scope;
     const guidance = loadGuidance(env.files, scope, { rendered: this.#c.fields.keeper(env.store, scope, env.log) });
     this.#guidance = guidance;
+    // A lead its request names by a name that moved is the new one, from its ref on: its rules, its trace and its opening go by it.
+    const moves = await guidance.moved();
+    const named = moves.definition(this.#req.lead);
+    if (named !== this.#req.lead) {
+      this.#req = { ...this.#req, lead: named };
+      Object.assign(this.#lead, { definition: named, key: named });
+    }
+    const req = this.#req;
     const [settings, places, definition, progress, notices, toolNotices, frame, contract, briefing, carried, roleNote, file] = await Promise.all([
       readSettings(guidance, env, scope),
       env.files.places(scope),
@@ -782,7 +793,7 @@ export class Turn {
     this.#places = places;
     // The shared windows the turn reaches, as the chat's line stands; its reply draft is the window `reply`, with what an earlier run of this turn left in its folder (a turn gone on with). Through the process's windows, which the pieces tagged with it reach too: one draft of its reply.
     const sharedWindows = openWindows(
-      { files: env.files, scope, ...(places.turn !== undefined ? { turn: places.turn } : {}), places: async () => places, line: this.#c.standing.line(scope), trace: this.#trace, track: (write) => void this.#tell(write), log: env.log, draft: places.turn === undefined ? [] : await readDraft(env.files, scope, places.turn), ...(this.#c.windows !== undefined ? { inProcess: this.#c.windows } : {}) },
+      { files: env.files, scope, ...(places.turn !== undefined ? { turn: places.turn } : {}), places: async () => places, line: this.#c.standing.line(scope), trace: this.#trace, track: (write) => void this.#tell(write), log: env.log, draft: places.turn === undefined ? [] : await readDraft(env.files, scope, places.turn), ...(this.#c.windows !== undefined ? { inProcess: this.#c.windows } : {}), moves },
       async () => {
         const layout = template(await guidance.part("window-kept"));
         return layout === undefined ? undefined : (fields) => layout.render(fields).text;
@@ -1095,7 +1106,7 @@ export class Turn {
     const at = env.clock.now();
     // Its gate lays a large answer as its door's line, naming only the tools it holds or reaches.
     const ratio = leadRatio();
-    const leadReachable = reachableName(declared, opening.outOfReach, (name) => this.#registry?.hold([name]).tools[0]);
+    const leadReachable = reachableName(declared, opening.outOfReach, (name) => this.#registry?.hold([name]).tools[0], opening.states);
     const leadGate = this.#agentRuns().gate(this.#lead, undefined, ownOf(leadRatio, declared, leadReachable, (name) => this.#registry?.hold([name]).tools[0], (name) => leavesOf(guidance.as(this.#lead.definition), name)));
     const messages: AgentMessage[] = [];
     // What the run is handed, by name, as its start record names it: only what its requests hold; and each with its size and who chose it, its opening block's items first.
@@ -1774,8 +1785,9 @@ export class Turn {
     const definition = lead === undefined ? await this.#guidance?.definition(agent.definition) : undefined;
     const fixed = lead?.tools ?? definition?.tools ?? [];
     const outOfReach = lead?.outOfReach ?? definition?.outOfReach ?? [];
+    const states = lead !== undefined ? lead.states : definition?.toolStates;
     const tools = this.#registry?.all() ?? [];
-    return { tools, fixed, outOfReach };
+    return { tools, fixed, outOfReach, ...(states !== undefined ? { states } : {}) };
   }
 
   /** A tool found by `tool_use`, run as itself by the runner of the agent whose call carries it. */
@@ -2404,7 +2416,8 @@ export class Turn {
     const terms = callTerms(this.#settings, undefined, { ratios: this.#c.ratios, user: this.scope.user });
     const counted = (): number => this.#trace.ratioOf(ref.id) ?? ratioOn(terms, connection.label);
     const ratio = counted();
-    const reachable = reachableName(tools, definition.outOfReach, (tool) => this.#registry?.hold([tool]).tools[0]);
+    // What it reaches through tool_use, judged as a sub-agent's is: by its fixed list, what is out of its reach, and its definition's tool states.
+    const reachable = reachableName(tools, definition.outOfReach, (tool) => this.#registry?.hold([tool]).tools[0], definition.toolStates);
     const gate = this.#agentRuns().gate(ref, parent, ownOf(counted, tools, reachable, (tool) => this.#registry?.hold([tool]).tools[0], (tool) => leavesOf(guidance.as(name), tool)));
     // The prompt's messages by their places in it, for each request's parts.
     const promptAt = new Map<AgentMessage, number>();

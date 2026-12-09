@@ -312,3 +312,15 @@ test("a member written by a name that moved twice is the end of it: its session 
   expect([shared.role(BEACON, "lamp"), shared.role(KEEPER, "lamp"), shared.role({ ...WARDEN, definition: "beacon" }, "lamp")]).toEqual(["writer", "writer", "writer"]);
   expect(await shared.say(GM, "lamp", "Light it.")).toEqual({ hear: ["beacon"] });
 });
+
+test("a window made weighty keeps that in its record, for a piece woken through it to run on its purpose's weighty profile; one made plainly keeps nothing of it", async () => {
+  const f = folder();
+  const { shared } = windows(f, "t1", () => ["t1"]);
+  const TURN = PLACES("t1").turn!;
+  ok(await shared.make(GM, "duel", { life: "turn", weighty: true, members: [{ who: "@character:c-1", as: "writer" }] }));
+  ok(await shared.make(GM, "camp", { life: "turn" }));
+  await f.settled();
+  const made = (window: string) => JSON.parse(f.held.get(`${TURN}windows/${window}/record.jsonl`)!.trim().split("\n")[0]!) as Record<string, unknown>;
+  expect([made("duel").op, made("duel").weighty]).toEqual(["made", true]);
+  expect(Object.hasOwn(made("camp"), "weighty")).toBe(false);
+});

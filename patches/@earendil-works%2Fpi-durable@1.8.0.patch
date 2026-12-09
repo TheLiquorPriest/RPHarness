@@ -67,10 +67,38 @@ index de3d8bc23f5ee29215b5126ac39fef0001951ada..11033a3b7bb2cf8c4f7e91afe1bd74b1
  			"source": "./src/tools/index.ts",
  			"types": "./dist/tools/index.d.ts",
 diff --git a/dist/harness/generation.js b/dist/harness/generation.js
-index cb9461c..e673707 100644
+index cb9461c181f2aba124f5a0e57f8f45251026544f..1b73a14d8d1efe7e8da2905dd3f8d0d3ca2d8326 100644
 --- a/dist/harness/generation.js
 +++ b/dist/harness/generation.js
-@@ -385,15 +385,23 @@ async function failModelError(runtime, text, context) {
+@@ -22,11 +22,12 @@ const DEFAULT_POLL_AFTER_MS = 5000;
+  */
+ export const GenerationTask = defineTask({
+     name: "pi.generation",
+-    version: 3,
++    version: 4,
+     initial: () => ({ phase: "prepare", attempt: 1 }),
+     // Version 2 leaves calls to tools not offered in a sequential round's `pending`, flagged `unoffered` in their slots.
+     // A version 1 Harness would start their tool tasks unflagged, resolving the name, so it leaves version 2 blocked
+-    // instead. Version 3 adds the `afterTools` and `yield` phases. Older checkpoints are kept as they are.
++    // instead. Version 3 adds the `afterTools` and `yield` phases. Version 4 parks a run in `prepare` at a `beforeTurn`
++    // gate, `gated` in its checkpoint, which an older Harness would pass by. Older checkpoints are kept as they are.
+     migrate: (input, checkpoint) => ({
+         input: input,
+         checkpoint: checkpoint,
+@@ -41,6 +42,12 @@ export const GenerationTask = defineTask({
+         prepare: async (task, runtime, context) => {
+             if (cutOffTooOften(task, runtime))
+                 return endCutOff(runtime, task, context);
++            // The run's gates first (spec suspendable §5.2): every wake asks them again from the top.
++            const gate = await turnGate(task, runtime, context);
++            if (gate !== undefined)
++                return parkBeforeTurn(runtime, task.state.checkpoint, gate, context);
++            if (task.state.checkpoint.gated === true)
++                await placeAfterGate(runtime, context);
+             const { conversationId } = runtime;
+             const agent = await runtime.agent(context);
+             const settings = runtime.settings;
+@@ -385,15 +392,23 @@ async function failModelError(runtime, text, context) {
  }
  /**
   * The host stopped while this attempt's request or poll was in flight (`TaskRecord.restarts`): a failed attempt under
@@ -98,7 +126,7 @@ index cb9461c..e673707 100644
      const text = polled === undefined
          ? `The host stopped while the model was answering, on attempt ${attempt}`
          : `The host stopped while the deferred answer was fetched, on attempt ${attempt}`;
-@@ -406,6 +414,10 @@ async function interrupted(runtime, checkpoint, context) {
+@@ -406,6 +421,10 @@ async function interrupted(runtime, checkpoint, context) {
          const live = await tx.doc(LiveDoc, runtime.conversationId);
          await convertPartial(tx, live, runtime.conversationId);
          if (failure === undefined) {
@@ -109,7 +137,7 @@ index cb9461c..e673707 100644
              live.generation = { attempt, retry: { at: until, error: text } };
              const poll = polled === undefined
                  ? {}
-@@ -541,6 +553,25 @@ async function providerPayload(runtime, model, payload, context) {
+@@ -541,6 +560,25 @@ async function providerPayload(runtime, model, payload, context) {
      });
      return current;
  }
@@ -135,7 +163,7 @@ index cb9461c..e673707 100644
  /**
   * Stream one request and return the terminal message. Partials commit as trailing writes at most every
   * `progress.partialIntervalMs` (default 100 ms) with one commit in flight, deferred (`PROGRESS_COMMIT`); `finally` stops
-@@ -668,19 +699,26 @@ async function classify(runtime, request, message, context) {
+@@ -668,19 +706,26 @@ async function classify(runtime, request, message, context) {
          }
      }
      const policy = settings.retry;
@@ -169,11 +197,103 @@ index cb9461c..e673707 100644
              live.generation = { attempt, retry: { at: until, error: message.errorMessage ?? "" } };
              const checkpoint = {
                  phase: "retry",
+@@ -907,15 +952,73 @@ async function endAnsweredCutOff(runtime, task, answer, context) {
+ }
+ /**
+  * Whether an answer's `onYield` continuation is taken (spec §8.3), decided from the inbox before the final boundary
+- * places anything: only when it holds no user item, of which the boundary would select one, and no reset, which would
+- * otherwise run first. A continuation starts the turn count over.
++ * places anything: only when it holds no user item that starts a run, of which the boundary would select one, and no
++ * reset, which would otherwise run first. Inputs that start no run of their own (`startsRun: false`) wait for a boundary
++ * that places another. A continuation starts the turn count over.
+  */
+ function takesContinuation(continuation, boundary) {
+     const items = boundary.inbox.items;
+     return (continuation !== undefined &&
+-        !items.some((item) => item.mode === "steer" || item.mode === "followUp") &&
++        !items.some((item) => (item.mode === "steer" || item.mode === "followUp") && item.startsRun !== false) &&
+         !hasQueuedReset(items));
+ }
++/**
++ * Ask the `beforeTurn` hooks whether the run waits before its next request: the first `sleep` ends the chain (spec
++ * suspendable §5.2, as a tool's gates). A throw is reported against the hook's extension and passes.
++ */
++async function turnGate(task, runtime, context) {
++    let sleep;
++    await runtime.hooks.each("beforeTurn", async (hook) => {
++        if (sleep !== undefined)
++            return;
++        sleep = (await hook({ attempt: task.state.checkpoint.attempt }, runtime, context))?.sleep;
++    });
++    return sleep;
++}
++/**
++ * Park the run before its request: it sleeps in `prepare`, the checkpoint marked `gated`, so a registry change and an
++ * open wake it as they wake a tool call's gates, and its wake prepares again from the top. The run stays busy.
++ */
++async function parkBeforeTurn(runtime, checkpoint, { until, signals }, context) {
++    await runtime.commit(async (tx) => {
++        const live = await tx.doc(LiveDoc, runtime.conversationId);
++        live.generation = { attempt: checkpoint.attempt, gate: "sleeping" };
++        return {
++            status: "sleeping",
++            checkpoint: { ...checkpoint, gated: true },
++            ...(until === undefined ? {} : { until }),
++            ...(signals === undefined ? {} : { signals }),
++        };
++    }, context);
++}
++/**
++ * After a wake at the gates: place what is queued for the boundary after a tool round (writes and steers), as that
++ * boundary would have, so that what was steered while the run waited joins the request it now makes. A queued reset is
++ * left for the round's end, where it ends the run.
++ */
++async function placeAfterGate(runtime, context) {
++    await runtime.commit(async (tx) => {
++        const conversationId = runtime.conversationId;
++        const boundary = await prepareBoundary(tx, conversationId, runtime.settings);
++        const live = await tx.doc(LiveDoc, conversationId);
++        if (live.generation?.gate !== undefined)
++            delete live.generation.gate;
++        if (boundary.inbox.items.length === 0 || hasQueuedReset(boundary.inbox.items))
++            return undefined;
++        const { users } = await applyBoundary(tx, boundary, "postTools", runtime.now());
++        if (live.run?.taskId === runtime.taskId)
++            live.run.inputs.push(...users);
++        return undefined;
++    }, context);
++}
++/** Whether a task is a generation parked at its `beforeTurn` gates, which a registry change and an open wake. */
++export function gatedTurn(record) {
++    const checkpoint = record.state.checkpoint;
++    return (record.kind === GenerationTask.definition.name &&
++        record.state.status === "sleeping" &&
++        checkpoint?.phase === "prepare" &&
++        checkpoint.gated === true);
++}
+ /**
+  * Append the tool-calling answer and start its tool round in one commit (spec §8.3). Every call gets a tool task owned by
+  * the generation, in call order, only the first one now when the round is sequential; a call to a tool the request did
 diff --git a/dist/harness/types.d.ts b/dist/harness/types.d.ts
-index b122613..e60d7a6 100644
+index b122613225b7b4238ecc80497f726d8efaf5f44d..02a37780e29c9e10c2d2dac6412a955596cc3b05 100644
 --- a/dist/harness/types.d.ts
 +++ b/dist/harness/types.d.ts
-@@ -1002,6 +1002,32 @@ export interface HookApi extends DocumentReader {
+@@ -56,6 +56,14 @@ export type SubmissionDraft = {
+     readonly onAbort?: "withdraw" | "keep";
+     /** Place the input as this entry; default `pi.user` without data. The kind must not start with `pi.`. */
+     readonly entry?: InputEntry;
++    /**
++     * `false`: the input never starts a run of its own. It is queued whether the conversation is idle or busy, and is
++     * placed by the next final boundary that places an input that does (a run's answer with a follow-up queued, an idle
++     * input that starts a run), with that input when queued before it, or by a continue. A run that answers with only
++     * such inputs queued ends and starts none. For what the agent's next run should have that must not wake it. Takes
++     * no `whenBusy` but `followUp` and no `whenIdle`.
++     */
++    readonly startsRun?: false;
+ } | {
+     readonly type: "write";
+     readonly entry: EntryDraft;
+@@ -1002,8 +1010,48 @@ export interface HookApi extends DocumentReader {
      entries(query: Omit<EntryQuery, "conversationId">, limit: number, cursor: Cursor | undefined, context: Context): Promise<Page<EntryRecord, Cursor>>;
  }
  export type HookResult<T> = T | undefined | Promise<T | undefined>;
@@ -205,8 +325,24 @@ index b122613..e60d7a6 100644
 +};
  /** Hooks of the built-in generation task. */
  export interface GenerationHooks {
++    /**
++     * At the top of each request's preparation, before the prompt is rendered: return `{ sleep }` to park the run before
++     * its next model request, as `beforeTool` parks a call (spec suspendable §5.2). The first `sleep` ends the chain;
++     * a throw is reported and passes. Every wake (a listed signal, `until`, a registry change, the Harness opening)
++     * prepares again from the top, every `beforeTurn` hook included, so a gate reads the key it waited on with
++     * `api.readSignal()` and passes or sleeps on a new key. The run stays busy while parked (`pi.live.generation.gate`):
++     * steers and writes submitted meanwhile are placed after the wake, as a tool round's end places them. A sleep that
++     * breaks a rule (no `until` and no signals, a key that served a wait) faults the run (`pi.live.runFailure` `faulted`).
++     */
++    beforeTurn(turn: {
++        readonly attempt: number;
++    }, api: HookApi, context: Context): HookResult<{
++        readonly sleep: GateSleep;
++    }>;
      /** Before every request attempt, including recovery; the result is used for that request only. */
-@@ -1023,6 +1049,11 @@ export interface GenerationHooks {
+     beforeRequest(request: {
+         readonly messages: readonly Message[];
+@@ -1023,6 +1071,11 @@ export interface GenerationHooks {
      }>;
      /** Every terminal provider message, before classification. */
      afterResponse(message: AssistantMessage, api: HookApi, context: Context): void | Promise<void>;
@@ -219,7 +355,7 @@ index b122613..e60d7a6 100644
       * A final answer; the first result wins. Kind `continue` appends a user message and continues the run. `tasks` decide
       * whether the answer stands (spec suspendable §6): the answer is appended, the run's inputs stay open
 diff --git a/dist/index.d.ts b/dist/index.d.ts
-index 0131504..74fd1f1 100644
+index 01315042a755c9225fd17cf5d31442e51c8afe81..74fd1f1b4278efe6e92b39eae707f424af67adf8 100644
 --- a/dist/index.d.ts
 +++ b/dist/index.d.ts
 @@ -18,6 +18,7 @@ export { DURABLE_TELEMETRY_SCHEMA } from "./harness/telemetry.ts";
@@ -230,3 +366,156 @@ index 0131504..74fd1f1 100644
  export { UsageDoc, type UsageState } from "./harness/usage.ts";
  export type { ConversationView, ConversationWindow } from "./harness/view.ts";
  export { createSession } from "./session/session.ts";
+diff --git a/dist/harness/harness.js b/dist/harness/harness.js
+index 0d2d784019ed1d09e622dfe1b74571129ffe5111..de65a8743d95a94f51dec4b1d7e71b9069cd11b8 100644
+--- a/dist/harness/harness.js
++++ b/dist/harness/harness.js
+@@ -9,6 +9,7 @@ import { ROOT_CONVERSATION_ID } from "../types.js";
+ import { AgentDoc, configure, createAgent, resolveAgent, resolveSettings } from "./agent.js";
+ import { createCompaction } from "./compaction.js";
+ import { readContext } from "./context.js";
++import { gatedTurn } from "./generation.js";
+ import { InboxDoc, withdrawAbortedInputs } from "./inbox.js";
+ import { LIMITS_RESTARTS, LiveDoc, settleSchedulerOutcome } from "./live.js";
+ import { ProviderDoc } from "./provider.js";
+@@ -136,7 +137,7 @@ class HarnessImpl extends SessionImpl {
+             report: this.#report,
+             limitsRestarts: (kind) => LIMITS_RESTARTS.has(kind),
+             keepsAbandoned: keepsChildren,
+-            gated: gatedCall,
++            gated: (record) => gatedCall(record) || gatedTurn(record),
+             settleOutcome: settleSchedulerOutcome,
+             withdrawInputs: withdrawAbortedInputs,
+             conversation: async (id, binding, callContext) => {
+diff --git a/dist/harness/live.d.ts b/dist/harness/live.d.ts
+index e3b8d2388633e355a1021c031a238fee940d9aa0..81e0b4b066913539e2d94fd4a34814f3753f225b 100644
+--- a/dist/harness/live.d.ts
++++ b/dist/harness/live.d.ts
+@@ -158,6 +158,8 @@ export type LiveState = {
+         deferred?: {
+             pollAt: number;
+         };
++        /** Parked at a `beforeTurn` gate before its request, until a gate's wake. */
++        gate?: "sleeping";
+     };
+     /** The current tool round in call order, from the tool-calling answer until the generation's `tools` phase ends it. */
+     tools?: ToolSlot[];
+diff --git a/dist/harness/inbox.d.ts b/dist/harness/inbox.d.ts
+index b263cfb8f44c686ce0dfa0269cf0a15369c43f42..89fe4a89e58d6300274afe95a722e298653b236b 100644
+--- a/dist/harness/inbox.d.ts
++++ b/dist/harness/inbox.d.ts
+@@ -10,6 +10,8 @@ export type InboxItem = {
+     entry?: JsonRepresentation<InputEntry>;
+     /** Submitted with `onAbort: "keep"`: an abort leaves it queued. */
+     onAbort?: "keep";
++    /** Submitted with `startsRun: false` (a follow-up): placed only by a boundary that places an input that starts a run, or by a continue. */
++    startsRun?: false;
+ }
+ /** `entry` is an `EntryDraft`, stored as plain JSON. */
+  | {
+@@ -52,9 +54,12 @@ export declare function prepareBoundary(tx: Tx, conversationId: ConversationId,
+  * or all follow-ups. A selected reset turns a `postTools` boundary into `final`. Writes are placed first and user
+  * items after them, each in ID order, so user items queued before a reset run in the new context. A write whose head
+  * targets an entry before the active range, including a range started earlier in this commit, is stale. Selected and
+- * stale items are removed positionally.
++ * stale items are removed positionally. A follow-up that starts no run (`startsRun: false`) is never selected for
++ * itself: a `final` boundary places it with the user items it selects, when it was queued before the last of them,
++ * and `start`, a boundary where a run starts for its own reason (a continue), places every one, as `final` places
++ * everything else.
+  */
+-export declare function applyBoundary(tx: Tx, boundary: Boundary, at: "postTools" | "final", now: number): Promise<BoundaryResult>;
++export declare function applyBoundary(tx: Tx, boundary: Boundary, at: "postTools" | "final" | "start", now: number): Promise<BoundaryResult>;
+ /** Append the entry an input is placed as: `entry`'s kind and data, or `pi.user`, with the user message of `content`. */
+ export declare function appendInput(tx: Tx, conversationId: ConversationId, content: UserInput, entry: InputEntry | undefined, now: number): Promise<EntryRecord>;
+ /** The kind and data of an input's entry as strict JSON, without other fields an untyped caller might pass. */
+diff --git a/dist/harness/inbox.js b/dist/harness/inbox.js
+index 35d2c0b8383b5d494a5f432e6fca9197bc36514e..da9f084feedf20a38fd10703c366f04f0f3f5344 100644
+--- a/dist/harness/inbox.js
++++ b/dist/harness/inbox.js
+@@ -30,19 +30,26 @@ export async function prepareBoundary(tx, conversationId, modes) {
+  * or all follow-ups. A selected reset turns a `postTools` boundary into `final`. Writes are placed first and user
+  * items after them, each in ID order, so user items queued before a reset run in the new context. A write whose head
+  * targets an entry before the active range, including a range started earlier in this commit, is stale. Selected and
+- * stale items are removed positionally.
++ * stale items are removed positionally. A follow-up that starts no run (`startsRun: false`) is never selected for
++ * itself: a `final` boundary places it with the user items it selects, when it was queued before the last of them,
++ * and `start`, a boundary where a run starts for its own reason (a continue), places every one, as `final` places
++ * everything else.
+  */
+ export async function applyBoundary(tx, boundary, at, now) {
+     const { conversationId, inbox } = boundary;
+     const items = inbox.items;
+     const reset = hasQueuedReset(items);
+-    const final = at === "final" || reset;
++    const final = at !== "postTools" || reset;
++    const passive = (item) => item.mode === "followUp" && item.startsRun === false;
+     const pick = (mode, queueMode) => {
+-        const indexes = items.flatMap((item, index) => (item.mode === mode ? [index] : []));
++        const indexes = items.flatMap((item, index) => (item.mode === mode && !passive(item) ? [index] : []));
+         return queueMode === "all" ? indexes : indexes.slice(0, 1);
+     };
+     const writes = items.flatMap((item, index) => (item.mode === "write" ? [index] : []));
+-    const users = [...pick("steer", boundary.steeringMode), ...(final ? pick("followUp", boundary.followUpMode) : [])];
++    const selected = [...pick("steer", boundary.steeringMode), ...(final ? pick("followUp", boundary.followUpMode) : [])];
++    const last = at === "start" ? items.length : Math.max(-1, ...selected);
++    const riding = final ? items.flatMap((item, index) => (passive(item) && index < last ? [index] : [])) : [];
++    const users = [...selected, ...riding];
+     users.sort((a, b) => a - b);
+     // `appendEntry()` copies the drafts' values; the items are removed only afterwards.
+     let first;
+diff --git a/dist/harness/submissions.js b/dist/harness/submissions.js
+index 908492f520c857c8198355820ad9de96fc6ff713..8771e5c1a3d0c56a06fd10241a3aa72ae7b435cc 100644
+--- a/dist/harness/submissions.js
++++ b/dist/harness/submissions.js
+@@ -160,14 +160,18 @@ function checkInputEntry(entry) {
+  * queued reset it queues, so it lands after the reset instead of before it in the context the reset ends. A busy
+  * conversation queues anything else in `pi.inbox`, or rejects `whenBusy: "reject"` input and any continue with
+  * `ConversationBusy`; an idle one rejects `whenIdle: "reject"` input with `ConversationIdle`. An idle continue places
+- * queued items and starts a run with them and itself, placing no entry of its own. An idle conversation with queued
+- * items queues it behind them and runs a final boundary. Otherwise idle input places its entry (`pi.user`, or the
+- * input's own) and starts a run, and an idle write appends its entry and settles `done`, or `stale` when its head
+- * reaches before the active range.
++ * queued items and starts a run with them and itself, placing no entry of its own. Input that starts no run
++ * (`startsRun: false`) is queued, idle or busy. An idle conversation with queued items queues anything else behind
++ * them and runs a final boundary. Otherwise idle input places its entry (`pi.user`, or the input's own) and starts a
++ * run, and an idle write appends its entry and settles `done`, or `stale` when its head reaches before the active range.
+  */
+ export async function admitSubmission(tx, conversationId, draft, now, queueModes, span) {
+     if (draft.type === "input" && draft.entry !== undefined)
+         checkInputEntry(draft.entry);
++    const passive = draft.type === "input" && draft.startsRun === false;
++    if (passive && ((draft.whenBusy !== undefined && draft.whenBusy !== "followUp") || draft.whenIdle !== undefined)) {
++        throw new TypeError("An input that starts no run takes no whenBusy but followUp, and no whenIdle");
++    }
+     if (draft.requestId !== undefined) {
+         const existing = await tx.submissionByRequest(conversationId, draft.requestId);
+         if (existing !== undefined) {
+@@ -212,13 +216,13 @@ export async function admitSubmission(tx, conversationId, draft, now, queueModes
+         const { id } = await tx.createSubmission({ ...fields, type: "continue", status: "placed" });
+         // Items an earlier failed run left queued (`afterFailedRun: "keep"`) are placed first and join the run. Its history
+         // starts with the failed run's, so `afterRun` hooks see what that run did.
+-        const { users, first } = await applyBoundary(tx, boundary, "final", now);
++        const { users, first } = await applyBoundary(tx, boundary, "start", now);
+         await startRun(tx, conversationId, live, { inputs: [...users, id], first: live.runFailure?.first ?? first });
+         return { id, status: "placed" };
+     }
+     // A boundary reads the table, so it is prepared before the first table write; a busy one needs none.
+     const boundary = busy ? undefined : await prepareBoundary(tx, conversationId, queueModes);
+-    if (boundary === undefined || boundary.inbox.items.length > 0) {
++    if (boundary === undefined || boundary.inbox.items.length > 0 || passive) {
+         const { id } = await tx.createSubmission({
+             ...fields,
+             type: draft.type,
+@@ -235,9 +239,10 @@ export async function admitSubmission(tx, conversationId, draft, now, queueModes
+             const mode = draft.whenBusy === "steer" ? "steer" : "followUp";
+             const content = value;
+             const entry = draft.entry === undefined ? {} : { entry: pickInputEntry(draft.entry) };
+-            items.push({ id, mode, content, ...entry, ...(draft.onAbort === "keep" ? { onAbort: "keep" } : {}) });
++            items.push({ id, mode, content, ...entry, ...(draft.onAbort === "keep" ? { onAbort: "keep" } : {}), ...(passive ? { startsRun: false } : {}) });
+         }
+-        if (boundary === undefined)
++        // An input that starts no run is placed by a later boundary, never by this one.
++        if (boundary === undefined || passive)
+             return { id, status: "queued" };
+         const { users, first } = await applyBoundary(tx, boundary, "final", now);
+         if (users.length > 0)

@@ -18,6 +18,7 @@ import { parseManifest } from "./manifest";
 import { type McpRead, namespaceOf, parseMcp, sameNamespace } from "./mcp";
 import type { Moves } from "./moved";
 import { type Chain, Keys, type Place } from "./order";
+import { type ProfileFolder, readProfiles } from "./profiles";
 import { mergedLines, parsePart } from "./parts";
 import { ownName, wordingOf } from "./worded";
 import type { ReadRule, Rule } from "./rules";
@@ -486,7 +487,7 @@ class TreeGuidance implements Guidance {
 
   async problems(): Promise<Problem[]> {
     const [lists, config, agents] = await Promise.all([Promise.all((["instructions", "skills", "prompts", "tools", "examples", "manifests", "workflows"] as const).map(async (l) => [l, [...(await this.#tree.found(l)).keys()]] as const)), this.#tree.config(), this.#agents()]);
-    const loads: Promise<unknown>[] = [this.#ruleStates(), this.#mappedToNobody(), this.#pinned(), this.hooks(), this.#folders()];
+    const loads: Promise<unknown>[] = [this.#ruleStates(), this.#mappedToNobody(), this.#pinned(), this.hooks(), this.#folders(), this.profiles()];
     for (const [listing, names] of lists) {
       for (const name of names) {
         if (listing === "instructions") loads.push(this.#instructions(name));
@@ -543,6 +544,14 @@ class TreeGuidance implements Guidance {
 
   moved(): Promise<Moves> {
     return this.#tree.moves();
+  }
+
+  profiles(): Promise<ReadonlyMap<string, ProfileFolder>> {
+    return this.#once("profiles", async () => {
+      const { profiles, problems } = await readProfiles(this.#tree, await this.#tree.moves());
+      this.#problems.push(...problems);
+      return profiles;
+    });
   }
 
   async toolsNamed(): Promise<{ name: string; what: "tool" | "family"; mapping: string; path: string; level: LayerLevel; line?: number }[]> {

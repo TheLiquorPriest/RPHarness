@@ -57,7 +57,8 @@ interface Line {
 
 export type RecordLine = Line &
   (
-    | { op: "made"; by: string; life: WindowLife; owner: string; writers: string[]; readers: string[] }
+    /** `weighty`: made as one where what is done carries much, so that a piece woken through it runs on its purpose's weighty profile. */
+    | { op: "made"; by: string; life: WindowLife; weighty?: true; owner: string; writers: string[]; readers: string[] }
     | { op: "members"; by: string; add?: WindowMember[]; remove?: string[] }
     | { op: "locked"; by: string; part?: string }
     | { op: "part"; part: string; order: number }

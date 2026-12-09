@@ -6,9 +6,17 @@ import { type Bench, bench, type Extra, LEAD, SCOPE, textOf } from "./support";
 
 const SKILL_BODY = "Fixture skill: the tide turns twice a day; count six hours from high water to low.";
 
+/** An agent whose files say how the skill stands before it, run by run: off in its general run, when as a job's first agent, in brief as a helper. */
+const WATCHER: AgentRef = { id: "tidewatcher-1", definition: "tidewatcher" };
+const WATCHER_SKILLS = ["skills:", '  "*": "when"', '  tide-tables: "off"', "as:", "  job:", "    skills:", '      "*": "off"', '      tide-tables: "when"', "  helper:", "    skills:", '      tide-tables: "brief"', ""].join("\n");
+
 let b: Bench;
 beforeAll(async () => {
-  b = await bench({ ".skills/tide-tables/SKILL.md": `---\nname: tide-tables\ndescription: How the tides of Vell are reckoned.\n---\n${SKILL_BODY}\n` });
+  b = await bench({
+    ".skills/tide-tables/SKILL.md": `---\nname: tide-tables\ndescription: How the tides of Vell are reckoned.\n---\n${SKILL_BODY}\n`,
+    ".agents/tidewatcher/agent.yml": 'description: "Watches the tides."\n',
+    ".agents/tidewatcher/skills.yml": WATCHER_SKILLS,
+  });
 });
 afterAll(() => b.close());
 
@@ -40,20 +48,20 @@ describe("skill_load", () => {
     expect(textOf(result)).toContain("star-charts");
   });
 
-  test("a skill that is off for the agent that asks is not given it, in the tool answers' own line; one that is when is given it by its name", async () => {
-    const off = await b.call("skill_load", { name: "tide-tables" }, { extra: { skills: (definition) => (definition === "lead" ? { "*": "when", "tide-tables": "off" } : undefined) } });
+  test("a skill that is off for the agent that asks, as its files say for the run it was made for, is not given it, in the tool answers' own line; one that is when is given it by its name", async () => {
+    const off = await b.call("skill_load", { name: "tide-tables" }, { agent: WATCHER });
     expect(off.error).toBe(true);
     expect(textOf(off)).toBe("skill_load did nothing: the skill tide-tables is off for you, so its text is not given.");
 
-    const when = await b.call("skill_load", { name: "tide-tables" }, { extra: { skills: () => ({ "*": "off", "tide-tables": "when" }) } });
+    const when = await b.call("skill_load", { name: "tide-tables" }, { agent: WATCHER, extra: { runOf: () => ({ ways: ["job"] }) } });
     expect(textOf(when).trim()).toBe(SKILL_BODY);
-    // Another agent's setting is not this one's.
-    const other = await b.call("skill_load", { name: "tide-tables" }, { agent: { id: "gm-1", definition: "gm" }, extra: { skills: (definition) => (definition === "lead" ? { "*": "off" } : undefined) } });
+    // Another agent's files are not this one's.
+    const other = await b.call("skill_load", { name: "tide-tables" });
     expect(textOf(other).trim()).toBe(SKILL_BODY);
   });
 
   test("a skill in brief for the agent that asks is given whole, as a listed one is", async () => {
-    const brief = await b.call("skill_load", { name: "tide-tables" }, { extra: { skills: () => ({ "*": "off", "tide-tables": "brief" }) } });
+    const brief = await b.call("skill_load", { name: "tide-tables" }, { agent: WATCHER, extra: { runOf: () => ({ ways: ["helper"] }) } });
 
     expect(brief.error).toBeUndefined();
     expect(textOf(brief).trim()).toBe(SKILL_BODY);

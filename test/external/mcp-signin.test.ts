@@ -128,7 +128,7 @@ async function signedIn() {
   expect((await servers.signIns.state(USER, vault)).calls).toEqual([{ origin: authorization.origin, state: "waiting" }]);
   // The list has the server with its sign-in, the origin as a thing to switch on of its own, and a server his file switches off, said so.
   const tide: McpServer = { name: "tide", runs: { command: "tide" }, env: {}, off: true, path: ".tools/mcp.json", level: "global" };
-  const files = { scope: { user: USER }, rules: async () => [], manifestFiles: async () => [], hooks: async () => [], mcpServers: async () => [vault, tide].map((one) => ({ name: one.name, path: one.path, level: one.level, server: one, written: McpServers.target(one), problems: [] })) } as unknown as Guidance;
+  const files = { scope: { user: USER }, rules: async () => [], manifestFiles: async () => [], hooks: async () => [], toolsNamed: async () => [], mcpServers: async () => [vault, tide].map((one) => ({ name: one.name, path: one.path, level: one.level, server: one, written: McpServers.target(one), problems: [] })) } as unknown as Guidance;
   const listed = await externalList(files, switches, servers);
   expect(listed.map((entry) => [entry.kind, entry.name, entry.runs, entry.state, entry.signIn?.needed ?? null, entry.problem ?? null])).toEqual([
     ["mcp-server", "vault", McpServers.target(vault), "on", true, null],

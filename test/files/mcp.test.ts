@@ -4,7 +4,10 @@
 import { expect, test } from "bun:test";
 import { createFacts, loadGuidance } from "../../src/files/index";
 import { parseMcp, toolMovesOf } from "../../src/files/mcp";
-import { toolTextOf } from "../../src/tools/kit";
+import type { HostTool, JsonValue } from "../../src/contract/index";
+import { Registry } from "../../src/tools";
+import { leavingOutProblems, worded } from "../../src/tools/registry";
+import { toolState } from "../../src/tools/search/reach";
 import { author, bench, scope } from "./support";
 
 const read = (body: unknown) => {
@@ -101,34 +104,93 @@ test("an unknown field of a sign-in names the fields a sign-in takes", () => {
   expect(said).toEqual(["Server harbor: `oauth.colour` is no field of a server, and is not read. A server takes `oauth.clientId`, `oauth.clientSecret`, `oauth.callbackPort`, `oauth.callbackUrl`, `oauth.scope`, `oauth.clientName`, `oauth.clientRegistration` or `oauth.authServerMetadataUrl`."]);
 });
 
-test("a server's tool named in the former form is Pi's name now, by the longest server's name it begins with; and back", () => {
+test("a server's tool named as Pi names it had the former name, by the longest server's namespace it begins with", () => {
   const moves = toolMovesOf(["harbor", "harbor-east"]);
-  expect(moves.tool("harbor_tide")).toBe("mcp__harbor__tide");
-  expect(moves.tool("harbor-east_bell-rope")).toBe("mcp__harbor_east__bell_rope");
-  expect(moves.tool("file_read")).toBe("file_read");
-  expect(moves.tool("mcp__harbor__tide")).toBe("mcp__harbor__tide");
   expect(moves.formerly("mcp__harbor__tide")).toEqual(["harbor_tide"]);
+  expect(moves.formerly("mcp__harbor_east__bell")).toEqual(["harbor-east_bell"]);
   expect(moves.formerly("file_read")).toEqual([]);
   expect(toolMovesOf([]).none).toBe(true);
 });
 
-test("a name of the former form in an agent's tools.yml, in a rule's glob and in the name of a tool's file reaches the tool by its name now", async () => {
+/** A tool of the test's own, as the host or a server gives it. */
+const toolOf = (name: string, family: string, properties: Record<string, JsonValue> = {}): HostTool => ({ name, family, tier: "read", description: `The ${name} of the fixture.`, parameters: { type: "object", properties }, run: async () => ({ content: [] }) });
+
+/** A harbor server beside a host's tool that begins with the server's name and `_`, read as a run is given them. */
+async function harbor(files: Record<string, string>) {
   const b = await bench({
-    global: {
-      ".tools/mcp.json": JSON.stringify({ mcpServers: { harbor: { command: "harbor" } } }),
-      ".tools/harbor_tide.md": "The harbor's tide table, as the keeper reads it.\n",
-      ".agents/keeper/agent.yml": 'description: "Keeps the lamp of the point."\n',
-      ".agents/keeper/tools.yml": 'tools:\n  harbor_tide: "held"\n',
-    },
+    global: { ".tools/mcp.json": JSON.stringify({ mcpServers: { harbor: { command: "harbor" } } }), ".agents/keeper/agent.yml": 'description: "Keeps the lamp of the point."\n', ...files },
     chat: { "rules/tide-watch.md": "---\ndescription: Fixture.\nagents: all\nscope: [arguments:harbor_*]\ncondition: 'spring'\n---\nA spring tide was asked of {{tool}}.\n" },
   });
+  const guidance = loadGuidance(b.host.files, scope);
+  const registry = new Registry([], [toolOf("harbor_x", "fixture")], [toolOf("mcp__harbor__x", "harbor"), toolOf("mcp__harbor__tide", "harbor", { tide: { type: "string" }, hour: { type: "string" } })], true, await guidance.moved());
+  return { b, guidance, registry };
+}
+
+test("a host's tool whose name begins with a server's name and `_` keeps its own entry of an agent's tools.yml, and a server's tool takes its old name's", async () => {
+  const { b, guidance, registry } = await harbor({ ".agents/keeper/tools.yml": 'tools:\n  harbor_x: "off"\n  harbor_tide: "off"\n' });
+  try {
+    const states = (await guidance.definition("keeper"))?.toolStates;
+    if (states === undefined) throw new Error("The keeper has no states.");
+    const state = (name: string) => toolState(states, registry.hold([name]).tools[0] ?? toolOf(name, "none"));
+    expect([state("harbor_x"), state("mcp__harbor__x"), state("mcp__harbor__tide")]).toEqual(["off", "reach", "off"]);
+    expect(registry.hold(["harbor_x", "harbor_tide"]).tools.map((tool) => tool.name)).toEqual(["harbor_x", "mcp__harbor__tide"]);
+  } finally {
+    await b.close();
+  }
+});
+
+test("a host's tool's own wording is not read as a server's tool's, and a server's tool's wording and leaves_out under its old name are its own", async () => {
+  const { b, guidance, registry } = await harbor({
+    ".tools/keeper/harbor_x.md": "The host's harbor tool, as the keeper reads it.\n",
+    ".tools/keeper/harbor_tide.md": "---\nleaves_out: [hour]\n---\nThe harbor's tide table, as the keeper reads it.\n",
+    ".tools/harbor_tide.md": "---\nleaves_out: [hour]\n---\nThe harbor's tide table.\n",
+  });
+  try {
+    const held = await worded(registry.hold(["harbor_x", "mcp__harbor__x", "mcp__harbor__tide"]).tools, guidance.as("keeper"));
+    expect(held.map((tool) => [tool.name, tool.description])).toEqual([
+      ["harbor_x", "The host's harbor tool, as the keeper reads it."],
+      ["mcp__harbor__x", "The mcp__harbor__x of the fixture."],
+      ["mcp__harbor__tide", "The harbor's tide table, as the keeper reads it."],
+    ]);
+    expect(Object.keys((held[2]?.parameters["properties"] ?? {}) as object)).toEqual(["tide"]);
+    expect(leavingOutProblems(await guidance.leavingOut(), registry.all())).toEqual([]);
+  } finally {
+    await b.close();
+  }
+});
+
+test("a rule's glob of tools matches a server's tool by its old name, and never by a name that is another tool's own", async () => {
+  const { b, guidance, registry } = await harbor({});
+  try {
+    // A rule fires once a turn: each call is asked of a run of its own.
+    const asked = async (tool: string, id: string) => {
+      const run = await guidance.ruleRun({ facts: createFacts(b.host.facts, () => ({})), patternTime: 50, toolFormerly: (name) => registry.formerly(name) });
+      return (await run.toolCall(author, { id, tool, args: { tide: "spring" } })).remind.map((one) => one.text);
+    };
+    expect(await asked("harbor_x", "c1")).toEqual(["A spring tide was asked of harbor_x.\n"]);
+    expect(await asked("mcp__harbor__x", "c2")).toEqual([]);
+    expect(await asked("mcp__harbor__tide", "c3")).toEqual(["A spring tide was asked of mcp__harbor__tide.\n"]);
+  } finally {
+    await b.close();
+  }
+});
+
+test("of two servers whose names differ only in `-` and `_`, the later in the file's order is not read, and is said", () => {
+  const said = "its name differs from harbor-east's only in `-` and `_`, so the two would bear the same tools' names. This one is not read.";
+  const one = read({ mcpServers: { "harbor-east": { command: "east" }, harbor_east: { command: "west" } } });
+  expect(one.servers.map((server) => [server.name, server.server !== undefined])).toEqual([["harbor-east", true], ["harbor_east", false]]);
+  expect(one.problems.map((problem) => problem.message)).toEqual([`Server harbor_east: ${said}`]);
+  // The file's order is the order its shapes are written in.
+  const two = read({ mcpServers: { "harbor-east": { command: "east" } }, servers: { harbor_east: { command: "west" } } });
+  expect(two.servers.map((server) => [server.name, server.server !== undefined])).toEqual([["harbor-east", true], ["harbor_east", false]]);
+});
+
+test("of two servers of two levels whose names differ only in `-` and `_`, the nearer level's is read and the farther's said", async () => {
+  const b = await bench({ shipped: { ".tools/mcp.json": JSON.stringify({ mcpServers: { "harbor-east": { command: "east" } } }) }, global: { ".tools/mcp.json": JSON.stringify({ mcpServers: { harbor_east: { command: "west" } } }) } });
   try {
     const guidance = loadGuidance(b.host.files, scope);
-    expect((await guidance.definition("keeper"))?.tools).toEqual(["mcp__harbor__tide"]);
-    expect(toolTextOf(await guidance.tool("mcp__harbor__tide"))?.description).toBe("The harbor's tide table, as the keeper reads it.");
-    const run = await guidance.ruleRun({ facts: createFacts(b.host.facts, () => ({})), patternTime: 50 });
-    const fired = await run.toolCall(author, { id: "c1", tool: "mcp__harbor__tide", args: { tide: "spring" } });
-    expect(fired.remind.map((one) => one.text)).toEqual(["A spring tide was asked of mcp__harbor__tide.\n"]);
+    expect((await guidance.mcpServers()).map((server) => server.name)).toEqual(["harbor_east"]);
+    expect((await guidance.problems()).filter((problem) => problem.message.startsWith("Server ")).map((problem) => [problem.level, problem.message])).toEqual([["shipped", "Server harbor-east: its name differs from harbor_east's only in `-` and `_`, so the two would bear the same tools' names. This one is not read."]]);
   } finally {
     await b.close();
   }

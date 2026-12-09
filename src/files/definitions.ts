@@ -510,10 +510,9 @@ export function movedHeader(definition: AgentDefinition, moves: Moves): AgentDef
   const writer = definition.writer === undefined ? undefined : moves.definition(definition.writer);
   const skills = definition.skills === undefined ? undefined : Object.fromEntries(Object.entries(definition.skills).map(([skill, mode]) => [skill === EVERY ? skill : moves.skill(skill), mode]));
   const outOfReach = definition.outOfReach.map((family) => moves.family(family));
-  const tools = definition.tools.map((tool) => moves.tool(tool));
   const same = (a: readonly string[] | undefined, b: readonly string[] | undefined): boolean => a === b || (a !== undefined && b !== undefined && a.length === b.length && a.every((one, at) => one === b[at]));
-  if (same(starts, definition.starts) && same(speaks, definition.speaks) && writer === definition.writer && same(Object.keys(skills ?? {}), Object.keys(definition.skills ?? {})) && same(outOfReach, definition.outOfReach) && same(tools, definition.tools)) return definition;
-  return { ...definition, ...(starts !== undefined ? { starts } : {}), ...(speaks !== undefined ? { speaks } : {}), ...(writer !== undefined ? { writer } : {}), ...(skills !== undefined ? { skills } : {}), outOfReach, tools };
+  if (same(starts, definition.starts) && same(speaks, definition.speaks) && writer === definition.writer && same(Object.keys(skills ?? {}), Object.keys(definition.skills ?? {})) && same(outOfReach, definition.outOfReach)) return definition;
+  return { ...definition, ...(starts !== undefined ? { starts } : {}), ...(speaks !== undefined ? { speaks } : {}), ...(writer !== undefined ? { writer } : {}), ...(skills !== undefined ? { skills } : {}), outOfReach };
 }
 
 /**

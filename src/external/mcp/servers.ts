@@ -24,8 +24,8 @@
 import { type CallToolResult, createMcpToolName, McpAuthRequiredError, McpClient, McpConnectionClosedError, McpMessageTooLargeError, McpTimeoutError, mcpNamespace, normalizeMcpInputSchema, STATELESS_PROTOCOL_VERSION, StdioTransport, StreamableHttpTransport, type Tool } from "@earendil-works/pi-mcp";
 import { McpOAuthAuthorizationRequiredError } from "@earendil-works/pi-mcp/oauth";
 import type { HostTool, JsonObject, JsonValue, Log, SwitchesPort, ToolContent, ToolCtx, ToolResult } from "../../contract";
-import type { Guidance } from "../../files/api";
-import type { McpServer } from "../../files/mcp";
+import type { Guidance, PromptPart } from "../../files/api";
+import { type McpServer, toolMovesOf } from "../../files/mcp";
 import { DEFAULT_SETTINGS } from "../../harness/settings";
 import type { ServerSignIns } from "../../model";
 import { redact, type SecretTerms } from "../../model/words";
@@ -308,11 +308,20 @@ export class McpServers {
         named.add(name);
         return name;
       });
+      // Its guide under the name it bore before, where no tool bears that name: a name that is a tool's own stands for that tool alone.
+      const before = toolMovesOf([server.name]);
+      const guide = async (name: string): Promise<PromptPart | undefined> => {
+        for (const one of [name, ...before.formerly(name).filter((was) => !isTaken(was))]) {
+          const file = await guidance.tool(one);
+          if (file !== undefined) return file;
+        }
+        return undefined;
+      };
       out.push(
         ...(await Promise.all(
           running.running.tools.map(async (tool, at): Promise<HostTool> => {
             const name = names[at] ?? tool.name;
-            const text = toolTextOf(await guidance.tool(name));
+            const text = toolTextOf(await guide(name));
             return {
               name,
               family: server.name,

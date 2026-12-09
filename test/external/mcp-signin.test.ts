@@ -139,6 +139,21 @@ test("a refused token whose renewal would call an origin switched off since wait
   expect(authorization.asked.length).toBe(before);
 });
 
+test("a sign-in the browser comes back to on this machine without a code ends, and says why", async () => {
+  const authorization = authorizationServer();
+  const vault: McpServer = { name: "vault", runs: { address: protectedServer(authorization.origin), headers: {} }, env: {}, path: ".tools/mcp.json", level: "global" };
+  const kept = new Map<string, JsonObject>();
+  servers = new McpServers({ switches: { state: async () => "on" }, secret: async () => undefined, log: quiet, kept: () => ({ load: async (key) => kept.get(key), save: async (key, state) => void (state === null ? kept.delete(key) : kept.set(key, state)) }) });
+  const started = await servers.signIns.start(USER, vault, { listen: true });
+  if (!("flow" in started)) throw new Error(`It did not start: ${JSON.stringify(started)}.`);
+  const back = new URL(started.redirect);
+  back.search = new URLSearchParams({ error: "access_denied", error_description: "The keeper said no.", state: new URL(started.url).searchParams.get("state") ?? "" }).toString();
+  await fetch(back);
+  for (let tries = 0; tries < 50 && (await servers.signIns.state(USER, vault)).flow !== null; tries++) await Bun.sleep(20);
+  const state = await servers.signIns.state(USER, vault);
+  expect([state.flow, state.ended]).toEqual([null, 'Signing in to "vault" failed: The keeper said no.']);
+});
+
 test("a sign-in his file gives its own client and callback port goes back to that port, and registers no client", async () => {
   const authorization = authorizationServer();
   const vault: McpServer = { name: "vault", runs: { address: protectedServer(authorization.origin), headers: {}, oauth: { clientId: "harbor-client", callbackPort: 33418 } }, env: {}, path: ".tools/mcp.json", level: "global" };

@@ -12,7 +12,7 @@
 // one file is read under neither. A server that cannot be read whole is a problem on the Files page, and
 // left out; nothing is guessed.
 
-import { createMcpToolName, mcpNamespace } from "@earendil-works/pi-mcp";
+import { mcpNamespace } from "@earendil-works/pi-mcp";
 import { McpHttpServerSchema, McpStdioServerSchema } from "@earendil-works/pi-mcp/config-schema";
 import { compile } from "@earendil-works/pi-schema";
 import type { FileText, LayerLevel } from "../contract/index";
@@ -66,31 +66,22 @@ export function formerToolName(server: string, tool: string): string {
   return `${server}_${tool}`.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64);
 }
 
-/** How a tool's name of the former form reaches its name now, and back, for the servers his files name (`Moves.tool`, `Moves.toolFormerly`). */
+/** The names of the former form the servers his files name gave their tools (`Moves.toolFormerly`). */
 export interface ToolMoves {
-  /** A name of the former form (`<server>_<tool>`) as Pi names that tool (`mcp__<server>__<tool>`); any other name as it is. */
-  tool(name: string): string;
-  /** The name of the former form a name now had, where it is a server's tool's and had another. */
+  /** The name of the former form (`<server>_<tool>`) a name of Pi's (`mcp__<server>__<tool>`) had, where it is a server's tool's and had another. */
   formerly(name: string): string[];
   /** Whether his files name no server, so that no name moves. */
   readonly none: boolean;
 }
 
 /**
- * The tools' names that moved to Pi's naming, by the servers' names alone: a name of the former form
- * is its server's name, `_`, and the rest, read by the longest server's name it begins with. That is
- * the tool's own name as the former form wrote it, so Pi's name of it is its name now; save where the
- * former form cut it at 64, or Pi's adds a hash for a name already held. A name of Pi's form is never
- * moved again.
+ * The tools' names before Pi's naming, by the servers' names alone: a name of Pi's form, read by the
+ * longest server's namespace it begins with, had its server's name, `_`, and the rest. Save where the
+ * former form cut a name at 64, or Pi's added a hash to a name already held: those are not found.
  */
 export function toolMovesOf(servers: readonly string[]): ToolMoves {
   const longestFirst = [...new Set(servers)].sort((a, b) => b.length - a.length);
   return {
-    tool: (name) => {
-      if (name.startsWith("mcp__")) return name;
-      const server = longestFirst.find((one) => name.startsWith(`${one}_`));
-      return server === undefined ? name : createMcpToolName(server, name.slice(server.length + 1));
-    },
     formerly: (name) => {
       const server = longestFirst.find((one) => name.startsWith(`${mcpNamespace(one)}__`));
       if (server === undefined) return [];
@@ -162,9 +153,32 @@ export function parseMcp(file: FileText): { servers: McpRead[]; problems: Proble
   };
   const both = new Set(Object.keys(old ?? {}).filter((name) => pi !== undefined && Object.hasOwn(pi, name)));
   for (const name of both) read(name, ["It is named under both `servers` and `mcpServers`, and is read under neither: keep one."], {});
-  for (const [name, given] of Object.entries(old ?? {})) if (!both.has(name)) readOld(name, given, file, read);
-  for (const [name, given] of Object.entries(pi ?? {})) if (!both.has(name)) readPi(name, given, file, read);
+  // In the file's order, the shapes as it writes them: of two servers whose names differ only in `-` and `_`, the later is not read.
+  const shapes = isObject(raw) ? Object.keys(raw).flatMap((key): [Record<string, unknown>, typeof readOld][] => (key === "servers" && old !== undefined ? [[old, readOld]] : key === "mcpServers" && pi !== undefined ? [[pi, readPi]] : [])) : [];
+  const named = new Map<string, string>();
+  for (const [entries, reader] of shapes) {
+    for (const [name, given] of Object.entries(entries)) {
+      if (both.has(name)) continue;
+      const other = named.get(namespaceOf(name));
+      if (other !== undefined) {
+        read(name, [sameNamespace(other)], {});
+        continue;
+      }
+      named.set(namespaceOf(name), name);
+      reader(name, given, file, read);
+    }
+  }
   return { servers, problems };
+}
+
+/** The namespace a server's tools are named in (Pi's `mcpNamespace`, less its `mcp__`): its name with `-` as `_`. */
+export function namespaceOf(server: string): string {
+  return server.replace(/-/g, "_");
+}
+
+/** What is said of a server whose name differs from another's only in `-` and `_`, and is not read. */
+export function sameNamespace(other: string): string {
+  return `its name differs from ${other}'s only in \`-\` and \`_\`, so the two would bear the same tools' names. This one is not read.`;
 }
 
 type Read = (name: string, own: string[], found: Omit<McpRead, "name" | "path" | "level" | "problems">) => void;

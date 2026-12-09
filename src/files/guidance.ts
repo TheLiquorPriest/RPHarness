@@ -15,7 +15,7 @@ import { ALL_FOLDER, FOLDER_FILES, type FolderFile, type FolderFileKind, isShare
 import { normalized, problemAt, splitHeader, WrittenItems } from "./header";
 import { HOOKS_FILE, parseHooks } from "./hooks";
 import { parseManifest } from "./manifest";
-import { type McpRead, parseMcp, toolMovesOf } from "./mcp";
+import { type McpRead, namespaceOf, parseMcp, sameNamespace, toolMovesOf } from "./mcp";
 import { type Moves, withTools } from "./moved";
 import { type Chain, Keys, type Place } from "./order";
 import { mergedLines, parsePart } from "./parts";
@@ -930,25 +930,16 @@ class TreeGuidance implements Guidance {
     return this.#worded("prompts", name);
   }
 
-  /** A tool's file by its name, else by a name it bore before (an MCP server's tool named in the former form), nearest first. */
-  async tool(name: string): Promise<PromptPart | undefined> {
-    const now = await this.#worded("tools", name);
-    if (now !== undefined) return now;
-    for (const was of (await this.moved()).toolFormerly(name)) {
-      const before = await this.#worded("tools", was);
-      if (before !== undefined) return before;
-    }
-    return undefined;
+  tool(name: string): Promise<PromptPart | undefined> {
+    return this.#worded("tools", name);
   }
 
   async leavingOut(): Promise<{ tool: string; part: PromptPart }[]> {
-    const [listed, moves] = await Promise.all([this.#tree.found("tools"), this.moved()]);
-    const names = [...listed.keys()].sort();
+    const names = [...(await this.#tree.found("tools")).keys()].sort();
     const found = await Promise.all(names.map((name) => this.#part("tools", name)));
-    // A file kept under a tool's name in the former form is judged against the tool by its name now.
     return names.flatMap((name, at) => {
       const part = found[at];
-      return part === undefined || part.off || part.item?.leavesOut === undefined ? [] : [{ tool: moves.tool(listedOf(name).name), part: part.item }];
+      return part === undefined || part.off || part.item?.leavesOut === undefined ? [] : [{ tool: listedOf(name).name, part: part.item }];
     });
   }
 
@@ -968,7 +959,15 @@ class TreeGuidance implements Guidance {
         if (file === undefined) continue;
         const read = parseMcp(file);
         this.#problems.push(...read.problems);
-        for (const server of read.servers) servers.set(server.name, server);
+        for (const server of read.servers) {
+          // A farther level's server whose name differs from this one's only in `-` and `_` would bear the same tools' names: the nearer is read, the farther said.
+          for (const farther of [...servers.values()]) {
+            if (farther.path === server.path || farther.name === server.name || namespaceOf(farther.name) !== namespaceOf(server.name)) continue;
+            servers.delete(farther.name);
+            this.#problems.push({ path: farther.path, level: farther.level, message: `Server ${farther.name}: ${sameNamespace(server.name)}` });
+          }
+          servers.set(server.name, server);
+        }
       }
       return [...servers.values()];
     });
@@ -1078,15 +1077,13 @@ class TreeGuidance implements Guidance {
   }
 
   async ruleRun(options: RuleRunOptions): Promise<RuleRun> {
-    const { facts, memory, window, patternTime, ranOut, stops, command, commandFailed, commandWaiting, instance } = options;
-    const terms = { facts, patternTime, ...(memory !== undefined ? { memory } : {}), ...(window !== undefined ? { window } : {}), ...(ranOut !== undefined ? { ranOut } : {}), ...(stops !== undefined ? { stops } : {}), ...(command !== undefined ? { command } : {}), ...(commandFailed !== undefined ? { commandFailed } : {}), ...(commandWaiting !== undefined ? { commandWaiting } : {}), ...(instance !== undefined ? { instance } : {}) };
+    const { facts, memory, window, patternTime, ranOut, stops, command, commandFailed, commandWaiting, instance, toolFormerly } = options;
+    const terms = { facts, patternTime, ...(memory !== undefined ? { memory } : {}), ...(window !== undefined ? { window } : {}), ...(ranOut !== undefined ? { ranOut } : {}), ...(stops !== undefined ? { stops } : {}), ...(command !== undefined ? { command } : {}), ...(commandFailed !== undefined ? { commandFailed } : {}), ...(commandWaiting !== undefined ? { commandWaiting } : {}), ...(instance !== undefined ? { instance } : {}), ...(toolFormerly !== undefined ? { toolFormerly } : {}) };
     const scope = this.scope;
     if ("chat" in scope) {
       // Each moment reads the levels' config, the rules and what their `needs:` name as they stand then (decision 16).
       const read = (): Promise<Rule[]> => new TreeGuidance(this.#files, scope, this.#options).#triggered();
-      // A rule's `arguments:<glob>` or `result:<glob>` matches a tool by its name, or by a name it bore before.
-      const moves = await this.moved();
-      return createRuleRun({ scope, rules: await this.#triggered(), read, toolFormerly: (tool) => moves.toolFormerly(tool), ...terms });
+      return createRuleRun({ scope, rules: await this.#triggered(), read, ...terms });
     }
     // A scope of no chat has no rules to run (a job of no chat, C-23): its run is given none and reads none at any moment, whatever rule files its levels hold.
     if (!("session" in scope) || typeof scope.session !== "string") throw new Error("A rule run is a run's: a guidance read that names only the user, and no run's session, has none to hold rules for.");

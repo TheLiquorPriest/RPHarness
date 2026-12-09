@@ -210,6 +210,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   /** Where the job's first agent runs, once it is made: its handle, and the key of the session whose stretch it is where its agent stands. A run of the owner's words has neither. */
   const firstAt: { id?: string; key?: SessionKey } = {};
   const rules = await guidance.ruleRun({
+    // A rule's glob of tools matches a tool by a name it bore before that no tool of the run bears now, as the registry knows them.
+    toolFormerly: (tool) => registry?.formerly(tool) ?? [],
     facts: createFacts(env.facts, (_scope, agent) => {
       const open = todos.get(agent.id).filter((item) => !item.done);
       const runner = [...working].find((entry) => entry.runner.agent.id === agent.id)?.runner;

@@ -295,7 +295,12 @@ export class SignIns {
       // The browser on this machine comes back to the listener, and the flow finishes by itself.
       void waitForLoopbackSignIn({ callback: listening.callback, authorization: started, signal: stop.signal }).then(
         (response) => this.#complete(flow, response).catch(() => undefined),
-        () => undefined,
+        // The browser came back without a code (the authorization server refused, or the wait ran out): the flow ends, and says why. One ended here (finished by a paste, cancelled) is not this.
+        async (error: unknown) => {
+          if (this.#flows.get(flow.id) !== flow || stop.signal.aborted) return;
+          this.#ended.set(`${user}\0${keyOf(server)}`, `Signing in to "${server.name}" failed: ${this.#clean(user, server, errorText(error))}`);
+          await this.#end(flow);
+        },
       );
     }
     return { flow: flow.id, url: started.authorizationUrl, redirect: redirectUrl };

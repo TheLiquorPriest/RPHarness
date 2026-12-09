@@ -23,6 +23,12 @@ export interface HeldTool extends LoopTool {
   from: "rph" | "host" | "owner";
   /** For a tool that runs a command or calls out (an MCP server's tool, a command tool, an HTTP tool): what it runs or calls, which the host's switches must have on. */
   switchable?: Switchable;
+  /**
+   * The names it bore before that no tool of the run bears now (an MCP server's tool named in the
+   * former form): an agent's entry, a tool's file, a rule's glob or a file's `leaves_out:` under one of
+   * them is its. A name that is a tool's own stands for that tool alone.
+   */
+  formerly?: readonly string[];
 }
 
 export interface Held {
@@ -34,7 +40,8 @@ export interface Held {
 
 export class Registry {
   readonly #tools = new Map<string, HeldTool>();
-  readonly #moves: Pick<Moves, "tool"> | undefined;
+  /** Each name a tool bore before that no tool bears now, and the tool. */
+  readonly #former = new Map<string, HeldTool>();
   /** Host tools, and his own, left out because a tool before them has the name: RPH's own, then the host's. */
   readonly shadowed: string[] = [];
 
@@ -42,11 +49,10 @@ export class Registry {
    * RPH's own tools, the host's, and his own from manifests (C3), in that order; a later one of a name
    * already taken is left out. A reading tool holds the arguments the harness adds
    * (`withDoorArguments`): `into` only where the run has shared windows to put an answer in (`windows`).
-   * A name no tool has that moved (`moves`, an MCP server's tool named in the former form) finds the
-   * tool by its name now.
+   * A name that is no tool's own, and is one a tool bore before (`moves`, an MCP server's tool named in
+   * the former form), finds that tool; a name that is a tool's own stands for that tool alone.
    */
-  constructor(own: readonly OwnTool[], host: readonly HostTool[], owner: readonly HostTool[] = [], windows = true, moves?: Pick<Moves, "tool">) {
-    this.#moves = moves;
+  constructor(own: readonly OwnTool[], host: readonly HostTool[], owner: readonly HostTool[] = [], windows = true, moves?: Pick<Moves, "toolFormerly" | "toolsMoved">) {
     for (const tool of own) this.#tools.set(tool.name, withDoorArguments({ ...tool, from: "rph" as const }, windows));
     for (const [tools, from] of [
       [host, "host"],
@@ -61,14 +67,23 @@ export class Registry {
         this.#tools.set(tool.name, withDoorArguments({ name: tool.name, description: tool.description, parameters: tool.parameters, run: (args, ctx) => tool.run(args, ctx), family: tool.family, tier: tool.tier, ...(tool.lane !== undefined ? { lane: tool.lane } : {}), ...(tool.switchable !== undefined ? { switchable: tool.switchable } : {}), ...(tool.reading === true ? { reading: true as const } : {}), from }, windows));
       }
     }
+    if (moves === undefined || !moves.toolsMoved) return;
+    for (const tool of this.#tools.values()) {
+      const formerly = moves.toolFormerly(tool.name).filter((was) => !this.#tools.has(was));
+      if (formerly.length === 0) continue;
+      tool.formerly = formerly;
+      for (const was of formerly) this.#former.set(was, tool);
+    }
   }
 
-  /** The tool a name finds: its own, else the one it moved to. */
+  /** The tool a name finds: the tool whose own name it is, else the one that bore it before. */
   #named(name: string): HeldTool | undefined {
-    const own = this.#tools.get(name);
-    if (own !== undefined || this.#moves === undefined) return own;
-    const moved = this.#moves.tool(name);
-    return moved === name ? undefined : this.#tools.get(moved);
+    return this.#tools.get(name) ?? this.#former.get(name);
+  }
+
+  /** The names a tool bore before that no tool bears now. */
+  formerly(name: string): readonly string[] {
+    return this.#tools.get(name)?.formerly ?? [];
   }
 
   /** Whether a tool answers to the name, or to the name it moved to. */
@@ -133,12 +148,21 @@ export class Registry {
  * leaves out of its schema the arguments its `leaves_out:` names (`withoutLeftOut`). Its name, the
  * rest of its schema and how it runs stay as they are; every other tool is as the registry holds it.
  */
+/** A tool's file: under its own name, else under a name it bore before that no tool bears now, the last it bore first. */
+async function toolFile(tool: Pick<HeldTool, "name" | "formerly">, guidance: Guidance): Promise<PromptPart | undefined> {
+  for (const name of [tool.name, ...(tool.formerly ?? [])]) {
+    const file = await guidance.tool(name);
+    if (file !== undefined) return file;
+  }
+  return undefined;
+}
+
 export async function worded(tools: readonly HeldTool[], guidance: Guidance): Promise<HeldTool[]> {
   const notices = tools.some((tool) => (tool.added ?? []).length > 0) ? await guidance.part("tool-notices") : undefined;
   const argumentWords = (name: string): string | undefined => (notices?.format === "lines" ? notices.line(`${name}_argument`) : undefined);
   return Promise.all(
     tools.map(async (tool) => {
-      const file = await guidance.tool(tool.name);
+      const file = await toolFile(tool, guidance);
       const leaves = file?.format === "template" ? file.leavesOut?.names : undefined;
       const text = file?.of === undefined ? undefined : toolTextOf(file);
       const added = tool.added ?? [];
@@ -161,8 +185,10 @@ export async function worded(tools: readonly HeldTool[], guidance: Guidance): Pr
  * tools they are of: each name in `leaves_out:` that is no argument of its tool, and each its tool
  * requires, which is handed all the same. A file of a tool not among `tools` is not judged.
  */
-export function leavingOutProblems(files: readonly { tool: string; part: PromptPart }[], tools: readonly Pick<LoopTool, "name" | "parameters">[]): Problem[] {
-  const byName = new Map(tools.map((tool) => [tool.name, tool]));
+export function leavingOutProblems(files: readonly { tool: string; part: PromptPart }[], tools: readonly (Pick<LoopTool, "name" | "parameters"> & Pick<HeldTool, "formerly">)[]): Problem[] {
+  // A file under a name a tool bore before that no tool bears now is that tool's; a tool's own name stands for it alone.
+  const byName = new Map(tools.flatMap((tool) => (tool.formerly ?? []).map((was): [string, typeof tool] => [was, tool])));
+  for (const tool of tools) byName.set(tool.name, tool);
   return files.flatMap(({ tool: name, part }) => {
     const tool = byName.get(name);
     const named = part.leavesOut?.names ?? [];
@@ -183,8 +209,9 @@ export function leavingOutProblems(files: readonly { tool: string; part: PromptP
  * belongs to (`Guidance.toolsNamed`): the key names nothing, and is left out (`4.01-definitions.md`,
  * section 7), as a tool nobody registered is.
  */
-export function namedToolsProblems(named: readonly { name: string; what: "tool" | "family"; mapping: string; path: string; level: LayerLevel; line?: number }[], tools: readonly Pick<HeldTool, "name" | "family">[]): Problem[] {
-  const names = new Set(tools.map((tool) => tool.name));
+export function namedToolsProblems(named: readonly { name: string; what: "tool" | "family"; mapping: string; path: string; level: LayerLevel; line?: number }[], tools: readonly Pick<HeldTool, "name" | "family" | "formerly">[]): Problem[] {
+  // A name a tool bore before that no tool bears now names that tool.
+  const names = new Set(tools.flatMap((tool) => [tool.name, ...(tool.formerly ?? [])]));
   const families = new Set(tools.map((tool) => tool.family));
   return named.flatMap((one) => ((one.what === "tool" ? names : families).has(one.name) ? [] : [problemAt({ path: one.path, level: one.level }, one.line, namesNothing(one.mapping, one.name, one.what === "tool" ? "tool" : "family of tools"))]));
 }

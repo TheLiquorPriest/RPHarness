@@ -11,8 +11,9 @@ import type { Server } from "bun";
 import type { HostTool, JsonValue, SwitchesPort } from "../../src/contract";
 import { createMcpToolName } from "@earendil-works/pi-mcp";
 import { McpServers, type McpTerms } from "../../src/external/mcp/servers";
-import type { Guidance } from "../../src/files/api";
+import type { Guidance, PromptPart } from "../../src/files/api";
 import { type McpServer, parseMcp, toolMovesOf } from "../../src/files/mcp";
+import { NO_MOVES, withTools } from "../../src/files/moved";
 import { Registry } from "../../src/tools";
 import { alive, ctx, ends, FIXTURE_SERVER, lineOf, quiet, secrets, textOf, toolNamed, USER, words } from "./support";
 
@@ -153,9 +154,18 @@ test("a server's tool whose name another tool already holds is held too, under P
   expect(echo).not.toBe(held);
   expect(tools.map((tool) => tool.name)).toContain(echo);
   const host: HostTool = { name: held, family: "fixture", tier: "read", description: "The host's own echo.", parameters: { type: "object", properties: {} }, run: async () => ({ content: [] }) };
-  const registry = new Registry([], [host], tools, true, toolMovesOf(["harbor"]));
+  const registry = new Registry([], [host], tools, true, withTools(NO_MOVES, toolMovesOf(["harbor"])));
   expect([registry.has(held), registry.has(echo)]).toEqual([true, true]);
   expect(registry.hold(["harbor_parts"]).tools.map((tool) => tool.name)).toEqual(["mcp__harbor__parts"]);
+  await pidsOf(tools);
+});
+
+test("a server's tool reads its guide under its old name, and never a guide under a name another tool bears as its own", async () => {
+  const guide = (text: string) => ({ format: "template", header: {}, render: () => ({ text }) }) as unknown as PromptPart;
+  const guides: Record<string, PromptPart> = { harbor_echo: guide("The harbor's echo, by its old guide."), harbor_parts: guide("The host's own harbor_parts.") };
+  const reading = { tool: async (name: string) => guides[name] } as unknown as Guidance;
+  const tools = await keep().tools(USER, [started()], reading, terms(), words, (name) => name === "harbor_parts");
+  expect([toolNamed(tools, "echo").description, toolNamed(tools, "parts").description === "The host's own harbor_parts."]).toEqual(["The harbor's echo, by its old guide.", false]);
   await pidsOf(tools);
 });
 

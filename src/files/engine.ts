@@ -19,7 +19,7 @@ import { firedRule, type Rule, type RuleScope } from "./rules";
 import { runPattern } from "./pattern";
 import { withSkills } from "./skills";
 
-export interface RuleRunInput extends Pick<RuleRunOptions, "command" | "commandFailed" | "commandWaiting" | "instance"> {
+export interface RuleRunInput extends Pick<RuleRunOptions, "command" | "commandFailed" | "commandWaiting" | "instance" | "toolFormerly"> {
   /** The run's scope: a chat's, or a job of no chat's, whose run is given no rules. */
   scope: RunScope;
   /** The triggered rules in force when the run begins, each loaded whole. */
@@ -36,8 +36,6 @@ export interface RuleRunInput extends Pick<RuleRunOptions, "command" | "commandF
   ranOut?(agent: AgentRef, rule: { rule: string; path: string }, length: number): void;
   /** Whether a stream rule that interrupts may stop `agent`'s call, as its connection's setting says (`rules.interrupt`, `connections.<connection>.rules.interrupt`); absent: it may. Asked at each model call's start. */
   stops?(agent: AgentRef): Promise<boolean>;
-  /** The names a tool bore before (`Moves.toolFormerly`): a rule's glob of tools matches a tool by its name or by one of them. */
-  toolFormerly?(tool: string): string[];
 }
 
 /** The fields a pattern's text has besides the facts: what it matched, and the tool, on a tool's arguments or result. */
@@ -211,7 +209,7 @@ class Run implements RuleRun {
   readonly #commandFailed: RuleRunInput["commandFailed"];
   readonly #commandWaiting: RuleRunInput["commandWaiting"];
   readonly #instance: RuleRunInput["instance"];
-  readonly #toolFormerly: (tool: string) => string[];
+  readonly #toolFormerly: (tool: string) => readonly string[];
   /** The rules whose command was found waiting or off in this run: each is told once. */
   readonly #waitingTold = new Set<string>();
   /** Each agent's connection's word, as last asked at a model call's start: may a stream rule stop its call. */

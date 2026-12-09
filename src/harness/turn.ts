@@ -792,6 +792,8 @@ export class Turn {
       facts,
       ...(settings.ruleWindow !== undefined ? { window: settings.ruleWindow } : {}),
       patternTime: settings.patternTime,
+      // A rule's glob of tools matches a tool by a name it bore before that no tool of the run bears now, as the registry knows them.
+      toolFormerly: (tool) => this.#registry?.formerly(tool) ?? [],
       // A pattern that ran out of time on a text counted as no match: the trace and the log say so.
       ranOut: (agent, rule, length) => {
         this.#trace.event(agent, this.#parents.get(agent.id), { kind: "rule_failed", rule: rule.rule, path: rule.path, why: "time", length });

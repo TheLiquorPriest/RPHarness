@@ -160,8 +160,8 @@ if (process.env.CRASH_CHILD !== undefined) {
     expect(await settles(s.harness.close())).toBe(true);
     try {
       expect(await modelsNamed(file)).toEqual([`rig/${s.model.model.id}`]);
-      // What the earlier build wrote stands: its transcript, its conversations, its documents' kept revisions; what moved is pi durable's control of the run the open ended (its run state, its tasks, its submission).
-      expect(rewritten(before, rowsOf(file))).toEqual({ conversations: [], entries: [], documents: [], document_revisions: ["pi.live"], tasks: ["pi.generation", "pi.tool"], submissions: ["continue"] });
+      // What the earlier build wrote stands: its transcript, its conversations, its documents' kept revisions; what moved is pi durable's control of the run the open ended (its run state, its tasks, its submission), and the ledger, which keeps its latest state alone and gains the spend of the run gone on with under its model.
+      expect(rewritten(before, rowsOf(file))).toEqual({ conversations: [], entries: [], documents: [], document_revisions: ["pi.live", "pi.usage"], tasks: ["pi.generation", "pi.tool"], submissions: ["continue"] });
     } finally {
       await s.close();
     }
@@ -180,8 +180,8 @@ if (process.env.CRASH_CHILD !== undefined) {
     expect(await settles(s.harness.close())).toBe(true);
     try {
       expect(await modelsNamed(file)).toEqual([`rig/${s.model.model.id}`]);
-      // What the earlier build wrote stands; what moved is the run state, whose failure the run gone on with cleared.
-      expect(rewritten(before, rowsOf(file))).toEqual({ conversations: [], entries: [], documents: [], document_revisions: ["pi.live"], tasks: [], submissions: [] });
+      // What the earlier build wrote stands; what moved is the run state, whose failure the run gone on with cleared, and the ledger, which keeps its latest state alone and gains the spend of the run gone on with under its model.
+      expect(rewritten(before, rowsOf(file))).toEqual({ conversations: [], entries: [], documents: [], document_revisions: ["pi.live", "pi.usage"], tasks: [], submissions: [] });
     } finally {
       await s.close();
     }
@@ -201,8 +201,8 @@ if (process.env.CRASH_CHILD !== undefined) {
     expect(await settles(s.harness.close())).toBe(true);
     try {
       expect(await modelsNamed(file)).toEqual([`rig/${s.model.model.id}`]);
-      // What the earlier build wrote stands: its transcript, its conversations, its documents' kept revisions; what moved is pi durable's control of the run the open ended (its run state, its tasks, its submission).
-      expect(rewritten(before, rowsOf(file))).toEqual({ conversations: [], entries: [], documents: [], document_revisions: ["pi.live"], tasks: ["pi.generation", "pi.tool"], submissions: ["continue"] });
+      // What the earlier build wrote stands: its transcript, its conversations, its documents' kept revisions; what moved is pi durable's control of the run the open ended (its run state, its tasks, its submission), and the ledger, which keeps its latest state alone and gains the spend of the run gone on with under its model.
+      expect(rewritten(before, rowsOf(file))).toEqual({ conversations: [], entries: [], documents: [], document_revisions: ["pi.live", "pi.usage"], tasks: ["pi.generation", "pi.tool"], submissions: ["continue"] });
     } finally {
       await s.close();
     }

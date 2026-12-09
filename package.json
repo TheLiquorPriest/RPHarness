@@ -33,7 +33,8 @@
     "@earendil-works/pi-durable": "1.8.0",
     "@earendil-works/pi-images": "0.1.1",
     "@earendil-works/pi-mcp": "1.8.0",
-    "@earendil-works/pi-schema": "1.8.0"
+    "@earendil-works/pi-schema": "1.8.0",
+    "@earendil-works/pi-telemetry": "1.8.0"
   },
   "devDependencies": {
     "bun-types": "^1.4.2",

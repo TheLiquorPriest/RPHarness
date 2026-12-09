@@ -77,6 +77,17 @@ describe("tools as text", () => {
     expect([sentOf(made, 3).tools, sentOf(made, 4).tools]).toEqual([true, false]);
   });
 
+  test("the call sent again with tools as text is no try: a call made again once is made again once after it", async () => {
+    const made = rig({ script: (sent, index) => (Array.isArray(bodyOf(sent).tools) ? REFUSAL() : index === 1 ? failed(503, { error: { message: "Service Unavailable", type: "server_error" } }) : WRITES_A_CALL()), global: "calls:\n  retries: 1\n" });
+    r = made;
+    made.texts.toolsText = await shippedWords();
+    const saved = await made.layer.api.save(USER, { name: "Local", provider: "openai-compatible", auth: "key", baseUrl: "http://127.0.0.1:8080/v1", model: "served-model" }, SERVER_KEY);
+    const agent = await made.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" });
+    const answer = await made.clock.settle(call(agent, ASK));
+    expect([answer.stopReason, callsOf(answer)]).toEqual(["toolUse", [["lookup", { what: "the bell" }]]]);
+    expect(made.sent.map((_, n) => sentOf(made, n).tools)).toEqual([true, false, false]);
+  });
+
   test("the tools as text are the file's words; an edited file changes the next request; earlier calls and their answers go back in its words", async () => {
     const { made, agent } = await agentOn(WRITES_A_CALL, "text");
     const earlier: Message[] = [

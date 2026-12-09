@@ -20,7 +20,7 @@ import type { Embedded, JsonValue } from "../contract";
 import { MODELS } from "../harness/settings/models";
 import type { Connection } from "./book";
 import { providerIdOf } from "./book";
-import { type CallDeps, throttleOf } from "./call";
+import { type CallDeps, sleepOn, throttleOf } from "./call";
 import { unmadeIn } from "./unmade";
 import { retryProviderRequest } from "@earendil-works/pi-ai/utils/provider-retry";
 import { askedWait, type FailureFacts, failureOf, retried, retriesOf, retryTermsOf, retryWait } from "./failure";
@@ -90,22 +90,6 @@ function tokensOf(body: unknown): number | undefined {
   if (!isRecord(body) || !isRecord(body.usage)) return undefined;
   const n = body.usage.total_tokens ?? body.usage.prompt_tokens;
   return typeof n === "number" && Number.isFinite(n) && n >= 0 ? n : undefined;
-}
-
-/** Waits `ms` on the layer's clock: true once they have passed, false the moment `signal` aborts. */
-function pause(deps: Pick<CallDeps, "setTimeout" | "clearTimeout">, ms: number, signal: AbortSignal | undefined): Promise<boolean> {
-  if (signal?.aborted === true) return Promise.resolve(false);
-  const { promise, resolve } = Promise.withResolvers<boolean>();
-  const abort = (): void => {
-    deps.clearTimeout(timer);
-    resolve(false);
-  };
-  const timer = deps.setTimeout(() => {
-    signal?.removeEventListener("abort", abort);
-    resolve(true);
-  }, ms);
-  signal?.addEventListener("abort", abort, { once: true });
-  return promise;
 }
 
 /** A request that failed in a way a try may help: what was known of it, for the decision pi-ai's engine of tries asks (`retryProviderRequest`). */
@@ -255,9 +239,7 @@ export async function embed(deps: CallDeps, texts: readonly string[], signal?: A
               const failure = failureOf(error.sent.failed, error.sent.again, terms);
               return retried(terms, failure, tried, retriesOf(terms, failure, connection.retries)) ? retryWait(terms, tried, failure.asked) : undefined;
             },
-            sleep: async (ms, stop) => {
-              if (!(await pause(deps, ms, stop))) throw new Error(STOPPED);
-            },
+            sleep: sleepOn(deps),
           },
         );
       } catch (error) {

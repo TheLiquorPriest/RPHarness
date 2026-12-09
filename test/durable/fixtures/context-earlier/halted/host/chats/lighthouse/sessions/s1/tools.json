@@ -1,0 +1,14 @@
+{
+  "tools": [
+    {
+      "name": "lamp_check",
+      "family": "fixture",
+      "tier": "read",
+      "description": "Fixture: checks the lamp.",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      }
+    }
+  ]
+}

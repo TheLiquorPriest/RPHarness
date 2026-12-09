@@ -1,0 +1,2 @@
+{"at":0,"type":"message","call":1,"text":"","toolCalls":[{"id":"l-1","name":"lamp_check","args":{}}],"stop":"toolUse"}
+{"at":0,"type":"call","callId":"l-1","tool":"lamp_check","args":{}}

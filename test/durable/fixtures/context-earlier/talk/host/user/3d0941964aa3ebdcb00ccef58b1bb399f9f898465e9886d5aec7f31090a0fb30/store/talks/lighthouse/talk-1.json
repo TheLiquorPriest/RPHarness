@@ -1,0 +1,10 @@
+{
+  "agent": "talker",
+  "agents": [
+    "talker"
+  ],
+  "opened": 0,
+  "last": 0,
+  "state": "open",
+  "first": "Fixture: is the lamp lit?"
+}

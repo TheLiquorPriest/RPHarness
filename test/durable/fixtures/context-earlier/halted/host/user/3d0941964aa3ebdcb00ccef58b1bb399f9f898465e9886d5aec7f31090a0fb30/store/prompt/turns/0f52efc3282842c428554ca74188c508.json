@@ -1,0 +1,9 @@
+{
+  "turns": [
+    {
+      "turn": "t1",
+      "session": "s1",
+      "folder": "sessions/s1/turns/t1/"
+    }
+  ]
+}

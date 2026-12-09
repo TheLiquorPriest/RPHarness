@@ -8,6 +8,7 @@
 // whatever fails: a set-up that throws removes it, and the stage is closed when the test that made
 // it ends, whether or not the test closed it.
 import { onTestFinished } from "bun:test";
+import type { Provider } from "@earendil-works/pi-ai";
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -16,7 +17,7 @@ import type { ApprovalsPort, ChatRole, Environment, FilesPort, Harness, HostTool
 import { loadGuidance } from "../../src/files";
 import { createFolderHost, type FolderHost, type ToolHandler } from "../../src/hosts/folder";
 import { SHIPPED_GUIDANCE } from "../../src/helpers";
-import { createHarness } from "../../src/index";
+import { createTestHarness } from "../../src/testing/rig";
 import type { PicturePlaces } from "../../src/harness/images";
 import { layLead } from "../lead-file";
 import type { AgentChoice } from "../../src/model/source";
@@ -148,6 +149,8 @@ export interface StageOptions {
   speaks?: ScriptedOptions["speaks"];
   /** Model calls go through the model layer, on the connections the host keeps, over this fetch, in place of the scripted model. */
   fetch?: typeof globalThis.fetch;
+  /** With `fetch`: pi-ai providers in place of the built-in ones of the same id, for a provider whose client takes no fetch (Bedrock's, at a server of the test's). */
+  providers?: readonly Provider[];
   tools?: Record<string, HostToolFixture>;
   approvals?: ApprovalsPort;
   /** More files, by their path under the agents' tree on disk (`files/`). */
@@ -340,7 +343,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
     ended: (_user: string, session: string) => options.ended?.(session),
     models: () => listed,
   };
-  const harnessOf = (over: Environment) => createHarness(options.around?.(over) ?? over, { ...(options.fetch !== undefined ? { fetch: options.fetch } : { models: scripted }), ids: () => `id-${(next += 1)}`, ...(options.ratios !== undefined ? { ratios: options.ratios } : {}), ...(options.pictures !== undefined ? { pictures: options.pictures } : {}) });
+  const harnessOf = (over: Environment) => createTestHarness(options.around?.(over) ?? over, { ...(options.fetch !== undefined ? { fetch: options.fetch, ...(options.providers !== undefined ? { providers: options.providers } : {}) } : { models: scripted }), ids: () => `id-${(next += 1)}`, ...(options.ratios !== undefined ? { ratios: options.ratios } : {}), ...(options.pictures !== undefined ? { pictures: options.pictures } : {}) });
   // The folder host hands the answers written beside its questions to the harness made over it.
   const made = (over: Environment) => {
     const fresh = harnessOf(over);

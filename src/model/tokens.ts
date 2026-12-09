@@ -93,15 +93,20 @@ export interface ProviderCount {
 }
 
 /**
- * A request's prompt as estimated before it is sent. Where a provider counted an earlier request
- * this one goes on from (every message that request was sent still here, the very same, in its
- * place), it starts from that count and estimates only what was added since; else every message is
- * estimated. It is the harness's own until a request is Pi's context (4.88's commit 5); then 4.88's
- * commit 9, its (e), puts pi-ai's `estimateContextTokens` of that context in its place, which starts
- * from the newest answer's whole usage, its output included, and estimates what follows it. After an
- * answer whose reasoning the provider counted and did not return, that count stands that much above
- * what is sent next (5,997 tokens above, for 6,000 of reasoning, in 4.86's second reading's probe
- * `q6-room-count`); the reply's room, which pi-ai fits by it today, errs to the safe side so.
+ * A request's prompt as estimated before it is sent: the one count of a request's size. Where a
+ * provider counted an earlier request this one goes on from (every message that request was sent
+ * still here, the very same, in its place), it starts from that count and estimates only what was
+ * added since; else every message is estimated. Every size the harness gives of a request (the
+ * room it asks for a reply, the rescue's weighing, the window's ledger and what a change spares)
+ * is this count.
+ *
+ * pi-ai's `estimateContextTokens` is not this count and stands in no number of the harness's: it
+ * starts from the newest answer's whole usage, its output included, so after an answer whose
+ * reasoning the provider counted and did not return, it stands that much above what is sent next
+ * (5,997 tokens above, for 6,000 of reasoning, in 4.86's second reading's probe `q6-room-count`).
+ * pi-ai fits a reply's room by it (`clampMaxTokensToContext`) after the harness has asked its own,
+ * and Pi Durable's threshold reads it: each can only make a reply's room, or the work held before a
+ * compaction, smaller than this count would, never let a request past its window.
  */
 export function requestTokens(messages: readonly Message[], charsPerToken: number, pictureTokens: number, counted?: ProviderCount): number {
   const goesOn = counted !== undefined && counted.messages.length > 0 && counted.messages.length <= messages.length && counted.messages.every((m, at) => messages[at] === m);

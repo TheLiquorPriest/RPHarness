@@ -234,6 +234,7 @@ export class Seats {
         ...(readOnly ? { readOnly: true } : {}),
         ...this.#modelsOf(owner.user),
         takenUp: (kind) => settings.resumeJobs && kind === "rph.job",
+        lost: (conversation, kind, model) => this.#log.warn("A run taken up after a restart was ended: the model it ran on is no longer among its user's. What it was part of goes on in a new run, on the model its agent has now.", { file, conversation, ...(kind !== undefined ? { owner: kind } : {}), model }),
         ended: (conversation, kind, earlier) =>
           this.#log.warn(earlier ? "A run an earlier build left at work was ended as its database was opened; the turn, job, talk or standing session it was part of goes on from its record, where it can still be gone on with." : "A run a restart cut off was ended when its database was opened again: nothing takes it up after a restart.", { file, conversation, ...(kind !== undefined ? { owner: kind } : {}) }),
         report: (report) => {

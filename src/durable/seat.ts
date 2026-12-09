@@ -54,6 +54,12 @@ interface SeatRunOptions {
   takenUp?(owner: string | undefined): boolean;
   /** Told of each run the open ended so: its conversation, the kind of the task that owns it (none for a turn's or a talk's), and whether an earlier build left it, on the seat's own model then (ended whoever would take it up). */
   ended?(conversation: ConversationId, owner: string | undefined, earlier: boolean): void;
+  /**
+   * Told of a run the open left to be taken up that pi durable ended because the model it ran on
+   * (`provider/modelId`) is no longer among the user's (`no_model`): its conversation and the kind of
+   * the task that owns it. Told as its agent's loop goes on with a new run, once.
+   */
+  lost?(conversation: ConversationId, owner: string | undefined, model: string): void;
   /** Failures pi durable reports that fail no call of RPH's: a hook that threw, a task that faulted, the storage failing. */
   report(report: Report): void;
   /** The pi-ai models of the user whose root session it is (the model layer's `models`), which its conversations' models are found in. None: only as each agent's own loop holds its model. */
@@ -177,6 +183,9 @@ export class Seat {
   readonly kept: boolean;
   /** The conversations whose run a restart cut off and this seat's open ended, until a run of theirs begins again: what a stop after the restart stopped. */
   readonly #endedAtOpen = new Set<ConversationId>();
+  /** The runs the open left to be taken up, by their conversations: the task of each, the kind of the task that owns it, and the model it was to be asked of (`SeatOptions.lost`). */
+  readonly #takenUp = new Map<ConversationId, { task: TaskId; owner: string | undefined; model: string | undefined }>();
+  #lost: SeatOptions["lost"];
 
   private constructor(harness: Harness, registry: Registry, report: (report: Report) => void, db: BunSqliteDatabase | undefined, own: { context: Context; cancel: () => void }) {
     this.harness = harness;
@@ -248,6 +257,7 @@ export class Seat {
       own.context,
     );
     const seat = new Seat(harness, registry, options.report, db, own);
+    seat.#lost = options.lost;
     holder.loops = () => seat.#loops.values();
     holder.stream = (model, streamOptions) => seat.#stream(model, streamOptions);
     seat.#install();
@@ -279,13 +289,24 @@ export class Seat {
       const kind = owner !== undefined ? (await this.harness.getTask(owner, context))?.kind : undefined;
       // A run an earlier build left, on its own model, is ended whoever would take it up: its work goes on from its record, its conversation configured to its real model when its loop is next made.
       const earlier = await this.#earlier(generation.record.conversationId, context);
-      if (takenUp?.(kind) === true && !earlier) continue;
+      if (takenUp?.(kind) === true && !earlier) {
+        this.#takenUp.set(generation.record.conversationId, { task: generation.record.id, owner: kind, model: await this.#asked(generation.record.conversationId, generation.record.state, context) });
+        continue;
+      }
       await this.harness.abortTask(generation.record.id, context);
       aborted.push(generation.record.id);
       ended?.(generation.record.conversationId, kind, earlier);
       this.#endedAtOpen.add(generation.record.conversationId);
     }
     await Promise.all(aborted.map((id) => this.harness.waitForTask(id, context)));
+  }
+
+  /** The model a run left under way is to be asked of (`provider/modelId`): the one its request in flight names, else its conversation's. */
+  async #asked(conversation: ConversationId, state: unknown, context: Context): Promise<string | undefined> {
+    const checkpoint = typeof state === "object" && state !== null && "checkpoint" in state ? state.checkpoint : undefined;
+    const inFlight = typeof checkpoint === "object" && checkpoint !== null && "model" in checkpoint ? checkpoint.model : undefined;
+    const model = typeof inFlight === "object" && inFlight !== null && "provider" in inFlight && "modelId" in inFlight && typeof inFlight.provider === "string" && typeof inFlight.modelId === "string" ? { provider: inFlight.provider, modelId: inFlight.modelId } : (await this.harness.snapshot(AgentDoc, conversation, context))?.model;
+    return model === undefined ? undefined : `${model.provider}/${model.modelId}`;
   }
 
   /** Whether a conversation names the model an earlier build gave every conversation (`EARLIER`): its root's, which pi durable copies into each it owns. */
@@ -590,8 +611,15 @@ export class Seat {
       await handle.submit({ type: "write", entry: { kind: INPUT, model: written } }, context);
     }
     const live = await this.harness.snapshot(LiveDoc, loop.conversation, context);
+    if (live?.run !== undefined) await handle.waitForIdle(context);
+    // A run the open left to be taken up that pi durable ended for want of its model: said, once, as this run goes on in its place.
+    const taken = this.#takenUp.get(loop.conversation);
+    if (taken !== undefined) {
+      this.#takenUp.delete(loop.conversation);
+      const failure = (await this.harness.snapshot(LiveDoc, loop.conversation, context))?.runFailure;
+      if (failure?.reason === "no_model" && failure.taskId >= taken.task) this.#lost?.(loop.conversation, taken.owner, taken.model ?? "");
+    }
     if (live?.run !== undefined) {
-      await handle.waitForIdle(context);
       // The run a reopen found answered: its answer is the work's last. Work that is empty (a handoff put its window in place of all of it) or that ends in results goes on.
       if (loop.state.messages.at(-1)?.role === "assistant") {
         await this.record(loop);

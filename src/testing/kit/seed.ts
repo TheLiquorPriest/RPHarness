@@ -8,7 +8,7 @@
 // The `tools`, `facts`, `store`, `trace` and `models` areas read nothing from it: a host gives them
 // its own tools and facts, and the others start empty.
 
-import type { ActivatedLore, ChatRole, HistoryRange, LayerLevel, LoreEntry, PresetRef, PromptMessage, RawBlock, Scope } from "../../contract/index";
+import type { ActivatedLore, CarriedKey, ChatRole, HistoryRange, LayerLevel, LoreEntry, PresetRef, PromptMessage, RawBlock, Scope } from "../../contract/index";
 
 /** A file to lay at a level, by its path below the level's own folder. */
 export interface KitFile {
@@ -61,6 +61,8 @@ export interface KitSeed {
   prompts: [KitPrompt, KitPrompt, KitPrompt];
   /** The characters the chat keeps, each by the host's id and its name, which `NamesPort.played` finds by either: given in the seed the parts that play the harness are played on (`kitPlaySeed`). */
   cast?: { id: string; name: string }[];
+  /** The keys of the config files the host has carried into the agents' files, which a host that gives `FilesPort.carried` gives: one the kit's case sets with that value, one it sets with another, and none for a third it sets. */
+  carried?: CarriedKey[];
 }
 
 const MAIN_PROMPT = "You are the narrator of a quiet coastal story. Keep to what the characters can see.";
@@ -88,6 +90,10 @@ function prompt(turn: string, card: string): KitPrompt {
 export const KIT_SEED: KitSeed = {
   scope: { user: "kit-user", chat: "kit-chat", session: "kit-session", turn: "kit-turn-1" },
   character: "kit-wren",
+  carried: [
+    { level: "global", key: ["agents", "kit-nobody", "limits", "calls"], value: 3 },
+    { level: "global", key: ["agents", "kit-nobody", "effort"], value: "low" },
+  ],
   files: [
     { level: "shipped", path: "TURN.md", text: "The shipped turn guidance.\n" },
     { level: "shipped", path: ".agents/narrator.md", text: "---\nname: narrator\ndescription: Writes the prose.\n---\nThe shipped narrator.\n" },

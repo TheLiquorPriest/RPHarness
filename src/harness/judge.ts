@@ -18,7 +18,7 @@ import { AgentRunner, type Budget, type Finished, type Judged, type Judgment, ty
 import type { LoopMaker } from "../loop/types";
 import type { AgentModel, ModelSource } from "../model/source";
 import { connectionNamed } from "../model/runs-on";
-import { type Connection, connectionOf, template } from "./means";
+import { type Connection, judgeConnection, template } from "./means";
 import { userMessage } from "./prompt";
 import { callTerms, type Settings } from "./settings";
 
@@ -124,7 +124,7 @@ export class Judges implements QuestionRules {
     }
     const text = joined([part.render({ question: question.question, text: question.text, about: { [question.watched]: true }, rule: question.rule }).text]);
     const named = question.judge ?? d.settings.judge;
-    const connection = named !== undefined ? await connectionOf(d.connections, d.trace.scope, { model: named }, d.env.log, undefined) : await d.author(question.agent);
+    const connection = named !== undefined ? await judgeConnection({ connections: d.connections, scope: d.trace.scope, log: d.env.log }, named) : await d.author(question.agent);
     let model: AgentModel;
     try {
       model = await d.models.agentModel(connection.choice);

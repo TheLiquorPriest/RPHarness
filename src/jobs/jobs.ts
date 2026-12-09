@@ -60,7 +60,7 @@ interface Live {
   prepared: PreparedJob;
   /** The settings' keys of its connection's own counts, and their counts. */
   connections: { key: string; atOnce?: number }[];
-  /** How many jobs whose first agent is of its definition run at once (`agents.<definition>.jobs.atOnce`), where a level sets it. */
+  /** How many jobs whose first agent is of its definition run at once, as its files set it for the job's run (`jobs.atOnce`, `PreparedJob.atOnce`), where they set it. */
   ofDefinition?: number;
   /** The point at which it asks the owner whether to go on, in tokens as `JobLimits.askAt` counts them; none once he answered that it asks no more. */
   askAt?: number;
@@ -741,7 +741,7 @@ export class Jobs implements JobsApi, JobsWork {
   /** Puts a job of this process in the queue for a place, kept, traced and told as queued, and gives the places that are free. */
   #enqueue(view: JobView, prepared: PreparedJob, own: readonly ConnectionCounts[]): Live {
     const { promise, resolve } = Promise.withResolvers<JobView>();
-    const ofDefinition = Object.hasOwn(prepared.settings.agents, view.agent) ? prepared.settings.agents[view.agent]?.jobs?.atOnce : undefined;
+    const ofDefinition = prepared.atOnce;
     const live: Live = {
       view,
       prepared,

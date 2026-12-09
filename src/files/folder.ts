@@ -10,9 +10,10 @@
 // line, and the rest of the file is read: a file that cannot be read at all is the only one none of
 // which is read. The line of a nested key is found by reading the file's own lines.
 
-import type { FileText, JsonValue, LayerLevel, SettingDef } from "../contract/index";
+import type { AgentWay, FileText, JsonValue, LayerLevel, SettingDef } from "../contract/index";
 import { AGENTS } from "../harness/settings/agents";
 import { CALLS } from "../harness/settings/calls";
+import { PROFILES } from "../harness/settings/profiles";
 import { checkSettingValue, valueWords } from "../harness/settings/check";
 import type { Problem } from "./api";
 import { NAME, SKILL_MODES } from "./api";
@@ -24,9 +25,9 @@ import type { Moves } from "./moved";
 export const FOLDER_FILES = ["agent", "config", "tools", "skills", "permissions", "context"] as const;
 export type FolderFileKind = (typeof FOLDER_FILES)[number];
 
-/** How an agent is run (section 4, `as.<way>`). */
-export const WAYS = ["session", "helper", "fork", "job", "job-helper", "reader", "talk"] as const;
-export type Way = (typeof WAYS)[number];
+/** How an agent is run (section 4, `as.<way>`): the contract's `AgentWay`, each. */
+export const WAYS = ["session", "helper", "fork", "job", "job-helper", "reader", "talk"] as const satisfies readonly AgentWay[];
+export type Way = AgentWay;
 
 /** The folder for every agent, and the starts of a tier's and a lane's (section 3.1). */
 export const ALL_FOLDER = "_all";
@@ -75,7 +76,9 @@ type Takes =
   /** A mapping of keys of its own (`limits`, `reply`). */
   | { readonly type: "keys"; readonly keys: Readonly<Record<string, Takes>> }
   /** Each tool's own settings, by the tool (`tools.yml`'s `settings`). */
-  | { readonly type: "own" };
+  | { readonly type: "own" }
+  /** Free text, as a profile's name is: one that is no text is said, a blank one is no value. */
+  | { readonly type: "text" };
 
 /** What a key's setting takes, by its path under `agents.<definition>` (`limits.calls`), from the declarations of the settings. */
 const DECLARED: ReadonlyMap<string, SettingDef> = new Map(
@@ -88,8 +91,8 @@ function setting(path: string): Takes {
   return { type: "setting", def };
 }
 
-const LIMITS = ["calls", "tokensIn", "tokensOut", "seconds", "callTokensIn", "callTokensOut", "callSeconds", "toolRounds", "toolsPerAnswer", "toolsAtOnce", "messages"] as const;
-const SAMPLING = ["temperature", "topP", "topK", "frequencyPenalty", "presencePenalty", "repetitionPenalty"] as const;
+export const LIMITS = ["calls", "tokensIn", "tokensOut", "seconds", "callTokensIn", "callTokensOut", "callSeconds", "toolRounds", "toolsPerAnswer", "toolsAtOnce", "messages"] as const;
+export const SAMPLING = ["temperature", "topP", "topK", "frequencyPenalty", "presencePenalty", "repetitionPenalty"] as const;
 const YES_NO = ["yes", "no"] as const;
 const ON_OFF = ["on", "off"] as const;
 const GIVEN_STATES = ["on", "off", "first", "at-hand", "first-at-hand"] as const;
@@ -112,7 +115,7 @@ const KEYS: Readonly<Record<FolderFileKind, Readonly<Record<string, Takes>>>> = 
     tier: { type: "name", rule: NAME },
     lane: { type: "name", rule: NAME },
     standing: { type: "truth" },
-    hearsAtWork: { type: "truth" },
+    hearsAtWork: setting("hearsAtWork"),
     writer: { type: "name", names: "definition" },
     enabled: { type: "truth" },
   },
@@ -142,11 +145,11 @@ const KEYS: Readonly<Record<FolderFileKind, Readonly<Record<string, Takes>>>> = 
     sizes: {
       type: "keys",
       keys: {
-        thinkingCrosses: { type: "truth" },
-        tellTokens: { type: "count", least: 0, none: true },
-        tellAtSceneEnd: { type: "truth" },
-        compactAtCloseTokens: { type: "count", least: 0, none: true },
-        compactAtWorkTokens: { type: "count", least: 0, none: true },
+        thinkingCrosses: setting("sizes.thinkingCrosses"),
+        tellTokens: setting("sizes.tellTokens"),
+        tellAtSceneEnd: setting("sizes.tellAtSceneEnd"),
+        compactAtCloseTokens: setting("sizes.compactAtCloseTokens"),
+        compactAtWorkTokens: setting("sizes.compactAtWorkTokens"),
       },
     },
   },
@@ -155,6 +158,12 @@ const KEYS: Readonly<Record<FolderFileKind, Readonly<Record<string, Takes>>>> = 
 /** What a section of `config.yml` takes beside its file's keys: the profile it runs on (section 3.2), and, for a purpose, the one for the people of a table that carries much. */
 const SECTION_CONFIG: Readonly<Record<string, Takes>> = { ...CONFIG, profile: setting("jobs.profile") };
 const PURPOSE_CONFIG: Readonly<Record<string, Takes>> = { ...SECTION_CONFIG, weightyProfile: { type: "name" } };
+
+/** The keys of a profile's folder's files (`4.01-definitions.md`, section 3.2): a row's `config.yml` takes `connection`, `model` and `effort` as a profile's row takes them, and no section; `profile.yml` takes the profile's `name`. */
+export const PROFILE_FILES = {
+  config: { name: "config.yml", keys: { connection: { type: "setting", def: PROFILES.connection }, model: { type: "setting", def: PROFILES.model }, effort: { type: "setting", def: PROFILES.effort } } },
+  profile: { name: "profile.yml", keys: { name: { type: "text" } } },
+} as const satisfies Record<string, { name: string; keys: Readonly<Record<string, Takes>> }>;
 
 /** The keys at a file's top that hold its sections, each `<top>.<name>`. */
 const SECTIONS = ["as", "for", "playing", "session"] as const;
@@ -295,6 +304,11 @@ export function keptUnderOld(file: string, old: string, now: string, other: stri
   return `\`${file}\` is kept under ${old}, which is ${now} now, and \`${other}\` stands at the same level. This one is not read.`;
 }
 
+/** The sentence of a profile's folder that comes to the same name as another, said at the one not read. */
+export function sameName(folder: string, name: string, other: string): string {
+  return `\`${folder}\` is named ${name}, as \`${other}\` is. \`${other}\` is the one read, and this one is not.`;
+}
+
 /** What a number's setting declares it takes, as the number sentence says it: from its least to its most, either alone, or nothing. */
 function boundOf(least: number | undefined, most: number | undefined): string {
   if (least !== undefined && most !== undefined) return ` from ${least} to ${most}`;
@@ -309,8 +323,8 @@ export function namesNothing(mapping: string, name: string, what: "tool" | "fami
 
 // ---------------------------------------------------------------- the lines of its keys
 
-/** The file's line of each key, by its path: found by reading the lines as written, each indented key under the one above it, the keys of a mapping written on one line (`{ a: x }`) at that line. */
-class KeyLines {
+/** The file's line of each key, by its path: found by reading the lines as written, each indented key under the one above it, the keys of a mapping written on one line (`{ a: x }`) at that line. A config file's problems are said at them too. */
+export class KeyLines {
   readonly #at = new Map<string, number>();
 
   constructor(lines: readonly string[]) {
@@ -460,10 +474,12 @@ export function isPattern(name: string): boolean {
 /**
  * One YAML file of an agent's folder (`<kind>.yml`), read with the keys of section 2.1 exactly: its
  * general keys and each section, with every problem at its line. A name a key gives that moved is
- * read as the new one; a skill, an agent or a writer named that is none is left out and said.
+ * read as the new one; a skill, an agent or a writer named that is none is left out and said. With
+ * `alone`, a file of those keys alone and of no section, by that name (a profile's `config.yml` or
+ * `profile.yml`, `PROFILE_FILES`): a section written there is a key the file does not take.
  */
-export function readFolderFile(file: FileText, kind: FolderFileKind, ctx: FolderReadContext): { read: FolderFile; problems: Problem[] } {
-  const name = `${kind}.yml`;
+export function readFolderFile(file: FileText, kind: FolderFileKind, ctx: FolderReadContext, alone?: { readonly name: string; readonly keys: Readonly<Record<string, Takes>> }): { read: FolderFile; problems: Problem[] } {
+  const name = alone?.name ?? `${kind}.yml`;
   const at: At = { path: file.path, level: file.level };
   const sections = new Map<string, SectionKeys>();
   const tools: FolderFile["tools"][number][] = [];
@@ -518,6 +534,7 @@ export function readFolderFile(file: FileText, kind: FolderFileKind, ctx: Folder
         if (t.type === "whole") return say(full, WORDS.whole(path, t.least, takes.def.orNone === true, given as JsonValue));
         if (t.type === "number") return say(full, WORDS.number(path, boundOf(t.least, t.most), given as JsonValue));
         if (t.type === "oneOf") return say(full, WORDS.state(path, t.values, given as JsonValue));
+        if (t.type === "yesNo") return say(full, WORDS.truth(path, given as JsonValue));
         return say(full, WORDS.name(path, given as JsonValue));
       }
       case "count":
@@ -582,6 +599,11 @@ export function readFolderFile(file: FileText, kind: FolderFileKind, ctx: Folder
         }
         return;
       }
+      case "text":
+        if (typeof given === "string") {
+          if (given.trim() !== "") set(given.trim());
+        } else if (given !== null) say(full, WORDS.name(path, given as JsonValue));
+        return;
       case "own": {
         if (given === null) {
           into.back.set(key, { value: null, line });
@@ -614,7 +636,7 @@ export function readFolderFile(file: FileText, kind: FolderFileKind, ctx: Folder
   const section = (prefix: readonly string[], given: Record<string, unknown>, takes: Readonly<Record<string, Takes>>, into: SectionKeys): void => {
     for (const [key, inner] of Object.entries(given)) {
       const full = [...prefix, key];
-      if (prefix.length === 0 && (SECTIONS as readonly string[]).includes(key)) continue;
+      if (prefix.length === 0 && alone === undefined && (SECTIONS as readonly string[]).includes(key)) continue;
       const of = takes[key];
       if (of === undefined) {
         say(full, WORDS.noKey(pathText(full), name, prefix.length === 0 ? undefined : pathText(prefix), Object.keys(takes)));
@@ -630,8 +652,8 @@ export function readFolderFile(file: FileText, kind: FolderFileKind, ctx: Folder
 
   const general = emptySection();
   sections.set("", general);
-  section([], parsed.value, KEYS[kind], general);
-  for (const top of SECTIONS) {
+  section([], parsed.value, alone?.keys ?? KEYS[kind], general);
+  for (const top of alone === undefined ? SECTIONS : []) {
     if (!Object.hasOwn(parsed.value, top)) continue;
     const given = parsed.value[top];
     if (kind === "agent") {

@@ -89,11 +89,11 @@ const refused = (what: string): string => `This request wasn't passed on: ${what
 
 describe("a request passed through", () => {
   test("streams its text as it comes, and ends with its tool calls and its tokens", async () => {
-    const faux = fauxProvider({ provider: "groq", models: [{ id: "faux-1" }], tokenSize: { min: 1, max: 1 } });
+    // pi-ai's faux provider, standing in for xAI's on OpenAI's Responses API: the body is carried as that API can carry it, its sampling as that API takes it.
+    const faux = fauxProvider({ provider: "xai", api: "openai-responses", models: [{ id: "faux-1" }], tokenSize: { min: 1, max: 1 } });
     faux.setResponses([fauxAssistantMessage([fauxText("Let me look."), fauxToolCall("lookup", { what: "mill" }, { id: "call_9" })], { stopReason: "toolUse" })]);
     r = rig({ providers: [faux.provider] });
-    await r.layer.api.save(USER, { name: "Writer", provider: "groq", auth: "key", model: "faux-1" }, "gsk_0123456789abcdefghij");
-    // pi-ai's faux provider speaks an API of its own: the body is carried as it can carry it.
+    await r.layer.api.save(USER, { name: "Writer", provider: "xai", auth: "key", model: "faux-1" }, "xai-0123456789abcdefghij");
     const heard = await pass(r, CARRIED);
     expect(heard.content.join("")).toBe("Let me look.");
     expect(heard.result).toMatchObject({ content: "Let me look.", finishReason: "tool_calls", model: "faux-1", toolCalls: [{ id: "call_9", name: "lookup", args: { what: "mill" } }] });

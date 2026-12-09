@@ -2,7 +2,7 @@
 // holds, their texts, and what the levels' config files switch off, add, add to stacks and pin. The
 // names of the levels, their folders and their config files are the host's; nothing here names one.
 
-import type { FileText, FilesPort, FindStopped, GuidanceKind, Layer, LayerLevel, Scope, UserScope } from "../contract/index";
+import type { FileText, FilesPort, FindStopped, Found, GuidanceKind, Layer, LayerLevel, Scope, UserScope } from "../contract/index";
 import type { Problem } from "./api";
 import { CONFIG_KEYS, CONFIG_SECTION } from "./api";
 import { isShared, keptUnderOld } from "./folder";
@@ -236,21 +236,8 @@ export class Tree {
       layers.map(async (layer): Promise<LevelRef[]> => {
         const path = base(layer, listing);
         if (path === undefined) return [];
-        let found;
-        try {
-          // Every file in the folder (§5.2 "everything loaded", R-183): a find that names no limit stops
-          // at the host's own cap, which is for an agent's search, not for loading the owner's guidance.
-          found = await this.files.find(this.scope, { by: "list", path, depth: listing === "skills" || listing === "agents" || WORDED.includes(listing) ? 2 : 1, limit: Number.POSITIVE_INFINITY });
-        } catch (error) {
-          this.problems.push({ path, level: layer.level, message: `The folder could not be listed: ${error instanceof Error ? error.message : String(error)}` });
-          return [];
-        }
-        if (found.status === "refused") {
-          this.problems.push({ path, level: layer.level, message: `The host refused to list this folder (${found.reason}).` });
-          return [];
-        }
-        // Every file is loaded (R-183): a listing the host cut is said, never taken as the whole.
-        if (found.stopped !== undefined) this.problems.push({ path, level: layer.level, message: `The host stopped listing this folder ${stoppedWhy(found.stopped)}, so the files past where it stopped are not loaded.` });
+        const found = await this.#find(layer, path, listing === "skills" || listing === "agents" || WORDED.includes(listing) ? 2 : 1);
+        if (found === undefined) return [];
         const prefix = path === "" || path.endsWith("/") ? path : `${path}/`;
         const refs = found.hits.flatMap((hit): LevelRef[] => {
           if (hit.type !== "file" || !hit.path.startsWith(prefix)) return [];
@@ -302,6 +289,51 @@ export class Tree {
       }
     }
     return listed;
+  }
+
+  /**
+   * Every file of one level's folder, `depth` folders deep, as the owner's guidance is loaded: the
+   * whole of it (R-183), a listing the host cut said and never taken as the whole, a refusal or a
+   * failure said; undefined where nothing could be listed.
+   */
+  async #find(layer: Layer, path: string, depth: number): Promise<Found | undefined> {
+    let found;
+    try {
+      // Every file in the folder (§5.2 "everything loaded", R-183): a find that names no limit stops
+      // at the host's own cap, which is for an agent's search, not for loading the owner's guidance.
+      found = await this.files.find(this.scope, { by: "list", path, depth, limit: Number.POSITIVE_INFINITY });
+    } catch (error) {
+      this.problems.push({ path, level: layer.level, message: `The folder could not be listed: ${error instanceof Error ? error.message : String(error)}` });
+      return undefined;
+    }
+    if (found.status === "refused") {
+      this.problems.push({ path, level: layer.level, message: `The host refused to list this folder (${found.reason}).` });
+      return undefined;
+    }
+    if (found.stopped !== undefined) this.problems.push({ path, level: layer.level, message: `The host stopped listing this folder ${stoppedWhy(found.stopped)}, so the files past where it stopped are not loaded.` });
+    return found;
+  }
+
+  /**
+   * The owner's files of the profiles' folder (`4.01-definitions.md`, section 3.2), read at the
+   * user's own level alone: each `<slug>/profile.yml` and `<slug>/<folder>/config.yml`, by its
+   * profile's folder (`slug`) and its path below it (`profile.yml`, `<folder>/config.yml`). None where
+   * the host gives the level no profiles' folder.
+   */
+  async profileFiles(): Promise<{ slug: string; rest: string; path: string; level: LayerLevel }[]> {
+    const layer = (await this.layers()).find((one) => one.level === "global");
+    const folder = layer?.folders.profiles?.replace(/\/+$/, "");
+    if (layer === undefined || folder === undefined) return [];
+    const path = `${layer.mount}${folder}`;
+    const found = await this.#find(layer, path, 3);
+    if (found === undefined) return [];
+    const prefix = `${path}/`;
+    return found.hits.flatMap((hit) => {
+      if (hit.type !== "file" || hit.kind !== "yours" || !hit.path.startsWith(prefix)) return [];
+      const rest = hit.path.slice(prefix.length);
+      const m = /^([^/]+)\/(profile\.yml|[^/]+\/config\.yml)$/.exec(rest);
+      return m === null ? [] : [{ slug: m[1] ?? "", rest: m[2] ?? "", path: hit.path, level: layer.level }];
+    });
   }
 
   /** A file's text; undefined when it is gone, or could not be read (a problem says why). */

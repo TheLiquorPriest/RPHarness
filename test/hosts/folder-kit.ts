@@ -82,6 +82,7 @@ export async function layFolderSeed(seed: KitSeed, place: string): Promise<void>
   }
   await put(join(place, "host", "facts.json"), json(KIT_FACTS));
   await put(join(place, "host", "tools.json"), json(KIT_MANIFEST));
+  if (seed.carried !== undefined) await put(join(place, "host", "carried.json"), json({ carried: seed.carried }));
 }
 
 /** Makes a folder host over `place`, laying the seed there first when the place is empty; with a place for each root session's database unless `durable` is `false` (as `RPH_TEST_DURABLE=0` says, where it is not given). */
@@ -111,5 +112,5 @@ export function folderKitHost(env: FolderHost): KitHost {
 /** The kit's factory for the folder host, which gives a place for each root session's database. */
 export const folderKitFactory: KitFactory = async (seed, place) => folderKitHost(await makeFolderHost(seed, place, true));
 
-/** What the folder host gives of the optional ports the kit's parts that play the harness ask for. */
-export const FOLDER_GIVES = { standing: true, line: true, source: true, played: true, windows: true } as const;
+/** What the folder host gives of the optional ports the kit asks for. */
+export const FOLDER_GIVES = { standing: true, line: true, source: true, played: true, windows: true, carried: true } as const;

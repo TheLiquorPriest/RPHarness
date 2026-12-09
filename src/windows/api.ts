@@ -45,7 +45,8 @@ export interface WindowChange {
 
 /** The shared windows a run reaches. */
 export interface SharedWindows {
-  make(by: AgentRef, name: string, made: { life: WindowLife; members?: WindowMember[]; parts?: { name: string; text: string }[] }): Promise<WindowAnswer>;
+  /** Makes a window, its maker its owner. `weighty`: what is done in it carries much, kept in its record, so that a piece woken through it runs on its purpose's weighty profile (`RunAs.weighty`, `4.01-definitions.md`, section 3.2). */
+  make(by: AgentRef, name: string, made: { life: WindowLife; weighty?: true; members?: WindowMember[]; parts?: { name: string; text: string }[] }): Promise<WindowAnswer>;
   read(by: AgentRef, name: string): Promise<WindowAnswer>;
   /** The window, or one part, laid out as an agent is handed it (`.prompts/window-kept.md`); undefined where `reader` may not read it or there is none. */
   text(reader: AgentRef, name: string, part?: string): Promise<string | undefined>;

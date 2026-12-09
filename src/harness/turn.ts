@@ -21,7 +21,7 @@ import type { AssistantMessage, ThinkingContent } from "@earendil-works/pi-ai";
 import { attach, fieldsOf, laneOf, Team, type TeamDeps, type TeamWork } from "../agents";
 import type { DelegateCall } from "../agents/tools";
 import { headed, type KindSlice, marksOff, type Wanted } from "../agents/attachments";
-import type { AgentRef, Effort, Environment, HaltCause, JsonObject, JsonValue, KeptMessage, LimitHit, LoreEntry, ModelsApi, Places, Release, ReleaseForm, ReplyError, ReplySink, ResumeOptions, ResumeRefusal, RuleFiring, RuleThen, RunOutcome, SeatUnkept, SentItem, ToolCtx, TurnMore, TurnOutcome, TurnRequest, Usage, Writer } from "../contract";
+import type { AgentRef, Effort, Environment, HaltCause, JsonObject, JsonValue, KeptMessage, LimitHit, LoreEntry, ModelsApi, Places, Release, ReleaseForm, ReplyError, ReplySink, ResumeOptions, ResumeRefusal, RuleFiring, RuleThen, RunAs, RunOutcome, SeatUnkept, SentItem, ToolCtx, TurnMore, TurnOutcome, TurnRequest, Usage, Writer } from "../contract";
 import { CACHE, type CacheDeps, cacheFiles, GUIDES_KEY, hostCached, keepCached, loreKey, PROMPT_MAP_KEY, readCached, standing } from "../sessions/cache";
 import { createFacts, loadGuidance, type PartFields } from "../files";
 import type { AgentDefinition, Facts, Fields, Guidance, LinesPart, OwnFactValues, PromptPart, RuleRun, TemplatePart } from "../files/api";
@@ -60,12 +60,12 @@ import { AgentRuns } from "./agent-run";
 import { Judges } from "./judge";
 import { agentJson, hookSettings, Hooks, scopeJson } from "../external/hooks";
 import type { LiveHub } from "./live";
-import { type Connection, connectionOf, lines, onConnection, refusalFallback, runnerTextsOf, template } from "./means";
+import { type Connection, lines, refusalFallback, type RunMeans, runMeans, runnerTextsOf, template } from "./means";
 import { type NamedText, partsOf, sentOf } from "./parts";
 import { assistantMessage, promptMessages, promptText, type RoleMark, roleMark, systemMessage, userMessage } from "./prompt";
 import { type PointedFile, placed, sentMessages } from "./requests";
 import { keepMemory, keptOpening, memoryAt, type Opening, type Sessions, unsaid } from "./sessions";
-import { agentLimits, callTerms, DEFAULT_SETTINGS, interruptFor, readSettings, type Settings } from "./settings";
+import { callTerms, DEFAULT_SETTINGS, interruptFor, readSettings, type Settings } from "./settings";
 import type { UsageBook } from "./usage";
 import { briefPlaced, type HandedText, leadPlaced, type LoreText, type Placed, windowed, Windows } from "./window";
 import type { HeldSeat, Seats } from "../durable/seats";
@@ -929,8 +929,8 @@ export class Turn {
       // Whether a rule that interrupts stops the agent's call, by its connection's setting (`remind` reminds instead).
       stops: async (agent) => {
         const own = agent.id === this.#lead.id ? definition : await guidance.definition(agent.definition);
-        // The lead, whose key is its definition's name, runs on no session's profile, nor does an agent it started.
-        return interruptFor(settings, own === undefined ? { id: null, name: null } : await connectionOf(this.#c.connections, this.scope, own, this.#c.env.log, this.#settings)) === "stop";
+        // The lead and every agent it started, in the general run: the turn runs no standing session's piece.
+        return interruptFor(settings, own === undefined ? { id: null, name: null } : (await this.#means(guidance, own.name)).connection) === "stop";
       },
       // An agent started by one of its own definition (a fork, an instance handed a piece) is its caller's work: the rules of a moment speak to the caller.
       instance: (agent) => agent.parent !== undefined && (agent.parent === this.#lead.id ? this.#lead.definition : this.#team?.definitionOf(agent.parent)) === agent.definition,
@@ -964,8 +964,8 @@ export class Turn {
       guidance,
       ids: () => this.#c.ids(),
       models: this.#c.models,
-      connection: (definition) => this.#connection(definition),
-      fallback: (definition) => this.#fallbackOf(definition).fallback,
+      means: (name, run) => this.#means(guidance, name, run),
+      fallback: (definition) => this.#fallbackOf(guidance, definition).fallback,
       hold: (names) => this.#registry?.hold(names) ?? { tools: [], missing: [...names] },
       unregistered: (name, tools) => void this.#unregistered(name, tools, "Tools a sub-agent's definition lists are registered by nobody; it holds the rest."),
       gate: (agent, parent, _tools, own) => this.#agentRuns().gate(agent, parent, own),
@@ -975,9 +975,7 @@ export class Turn {
       budget: () => this.#budget,
       settings: () => this.#settings.subAgents,
       perCall: () => this.#settings.perCall,
-      terms: (definition) => callTerms(this.#settings, definition, { ratios: this.#c.ratios, user: this.scope.user }),
-      limits: (definition) => agentLimits(this.#settings, definition),
-      skills: (definition) => this.#settings.agents[definition]?.skills,
+      terms: (sampling) => callTerms(this.#settings, sampling, { ratios: this.#c.ratios, user: this.scope.user }),
       track: (entry) => this.#track(entry),
       gauge: (agent, limits) => this.#c.usage.gauge(scope, this.run, agent.id, limits.contextWindow?.tokens ?? 0, limits.maxTokens?.tokens ?? 0),
       progress: (name, fields, about) => this.#say(name, about === undefined ? fields : { ...fields, ...this.#named(about) }),
@@ -1023,7 +1021,9 @@ export class Turn {
     this.#registry = registry;
     if (registry.shadowed.length > 0) this.#unheld("shadowed", req.lead, registry.shadowed, "Host tools that take the name of one of RPH's own are left out.");
 
-    const connection = await this.#connection(definition);
+    // The lead runs in the general run: on its own connection, model and effort, held to its own limits, with its own sampling.
+    const leadMeans = await this.#means(guidance, definition.name);
+    const { connection } = leadMeans;
     const judges = new Judges({
       env,
       trace: this.#trace,
@@ -1062,7 +1062,7 @@ export class Turn {
     try {
       // A run that goes on on another connection, model or effort makes its lead's calls there for the rest of the run.
       const on = this.#resuming !== undefined ? req.resume : undefined;
-      const leadConnection = on !== undefined && on.connection !== undefined ? await this.#connection(onConnection(definition, on.connection)) : connection;
+      const leadConnection = on !== undefined && on.connection !== undefined ? (await this.#means(guidance, definition.name, { connection: on.connection })).connection : connection;
       leadOn = leadConnection;
       model = await this.#c.models.agentModel({ ...leadConnection.choice, ...(on?.model !== undefined ? { model: on.model } : {}), ...(on?.effort !== undefined ? { effort: on.effort } : {}) });
     } catch (error) {
@@ -1077,7 +1077,7 @@ export class Turn {
     this.#unheld("withdrawn", req.lead, held.withdrawn, "Tools the lead's session declared as it opened are no longer offered by the host; each answers that it is gone.");
     const declared = held.tools;
     // Every count of the lead's is made at the ratio its connection's own reports show, else the user's `tokens.charsPerToken`: its tool list's size the first.
-    const leadTerms = callTerms(settings, this.#lead.definition, { ratios: this.#c.ratios, user: this.scope.user });
+    const leadTerms = callTerms(settings, leadMeans.sampling, { ratios: this.#c.ratios, user: this.scope.user });
     // Once its runner counts it, at the connection its calls go on now (`RunTrace.ratioOf`).
     const leadRatio = (): number => this.#trace.ratioOf(this.#lead.id) ?? ratioOn(leadTerms, leadOn.label);
     this.#leadRatio = leadRatio;
@@ -1336,7 +1336,7 @@ export class Turn {
       reachable: leadReachable,
       texts: this.#texts,
       settings: () => (settings.leadSampling === "preset" && req.presetSampling !== undefined ? { sampling: req.presetSampling } : undefined),
-      limits: agentLimits(settings, definition),
+      limits: leadMeans.limits,
       turn: this.#budget,
       stream: streamRules,
       runEnd: rules.runEnd,
@@ -1346,7 +1346,7 @@ export class Turn {
       gate: leadGate,
       channel,
       ...this.#keeper(this.#lead),
-      ...this.#fallbackOf(definition),
+      ...this.#fallbackOf(guidance, definition),
       listSize,
       // His run-end hooks, once a stretch, at the moment its work would end.
       atRunEnd: () => hooks.atRunEnd(scope, { agent: this.#lead }),
@@ -1491,7 +1491,7 @@ export class Turn {
       tools,
       isTool: (name) => registry?.has(name) ?? false,
       ...(situations !== undefined ? { situations } : {}),
-      skills: this.#settings.agents[this.#req.lead]?.skills,
+      skills: definition.skills,
       ...(contract !== undefined ? { contract: { part: contract, form: opening.form } } : {}),
       ...(own !== undefined ? { own } : {}),
     });
@@ -1522,14 +1522,14 @@ export class Turn {
     return { text: joined([part.render({ ...(given.blocks.length > 0 ? { attachments: headed(found) } : {}), ...(given.missing.length > 0 ? { missing: given.missing } : {}) }).text]), handed, found };
   }
 
-  /** The connection a definition names: `default` (or none) is the default connection; any other name is a connection's name or id. The effort is the one the settings and its header give an agent of it. */
-  #connection(definition: AgentDefinition): Promise<Connection> {
-    return connectionOf(this.#c.connections, this.scope, definition, this.#c.env.log, this.#settings);
+  /** What an agent of a definition runs on and is held to in `run` (the general run where none is named), by the one order over the turn's files (`runMeans`). */
+  #means(guidance: Guidance, agent: string, run: RunAs = {}): Promise<RunMeans> {
+    return runMeans({ connections: this.#c.connections, scope: this.scope, log: this.#c.env.log, guidance, settings: this.#settings }, agent, run);
   }
 
   /** Where an agent of `definition` goes on once a call of its was refused and its retries are spent (`calls.refusalFallback`), as the runner's option: none where the setting names no connection. */
-  #fallbackOf(definition: AgentDefinition): { fallback?: NonNullable<RunnerOptions["fallback"]> } {
-    const fallback = refusalFallback(this.#settings.model.refusalFallback, definition, (named) => this.#connection(named), this.#c.models);
+  #fallbackOf(guidance: Guidance, definition: AgentDefinition): { fallback?: NonNullable<RunnerOptions["fallback"]> } {
+    const fallback = refusalFallback(this.#settings.model.refusalFallback, async (run) => (await this.#means(guidance, definition.name, run)).connection, this.#c.models);
     return fallback === undefined ? {} : { fallback };
   }
 
@@ -1732,6 +1732,8 @@ export class Turn {
       member: (who) => this.#c.standing.member(this.scope, who),
       loreKept: (id) => this.#loreKept(id),
       skillsGiven: (agent) => this.#rules?.skillsGiven(agent) ?? [],
+      // The lead's run is the general one; each agent the team made, the one it was made for.
+      runOf: (agent) => this.#team?.runOf(agent.id) ?? {},
       workflows: {
         runs: this.#workflowRuns,
         traced: (agent: AgentRef, event: WorkflowEvent) => this.#trace.event(agent, this.#parents.get(agent.id), event),
@@ -2431,8 +2433,10 @@ export class Turn {
     const tools = await worded(held.tools, guidance.as(name));
     // Its opening block is made as any agent's is, by the one builder (§10.6: an agent like the others), naming its own folder where its host gives it one.
     const own = await ownFolderOf(this.#env.files, this.scope, ref, tools);
-    const block = await openingOf({ guidance, agent: name, definition, tools, isTool: (tool) => this.#registry?.has(tool) ?? false, skills: this.#settings.agents[name]?.skills, fields: fieldsOf(ref), log: env.log, ...(own !== undefined ? { own } : {}) });
-    const connection = await this.#connection(definition);
+    // The writer runs in the general run, with no sampling of its own: the preset's comes by its settings.
+    const means = await this.#means(guidance, name);
+    const block = await openingOf({ guidance, agent: name, definition, tools, isTool: (tool) => this.#registry?.has(tool) ?? false, skills: means.skills, fields: fieldsOf(ref), log: env.log, ...(own !== undefined ? { own } : {}) });
+    const { connection } = means;
     const model = await this.#c.models.agentModel(connection.choice);
     this.#c.usage.gauge(this.scope, this.run, ref.id, model.limits.contextWindow?.tokens ?? 0, model.limits.maxTokens?.tokens ?? 0);
     const at = env.clock.now();
@@ -2507,7 +2511,7 @@ export class Turn {
       tools,
       texts: await this.#textsOf(name),
       settings: () => ({ ...(req.presetSampling !== undefined ? { sampling: req.presetSampling } : {}), ...(req.replyMaxTokens !== undefined ? { maxTokens: req.replyMaxTokens } : {}) }),
-      limits: agentLimits(this.#settings, definition),
+      limits: means.limits,
       turn: this.#budget,
       stream,
       runEnd: rules.runEnd,
@@ -2515,7 +2519,7 @@ export class Turn {
       runStart: rules.runStart,
       ...(this.#judges !== undefined ? { questions: this.#judges } : {}),
       gate,
-      ...this.#fallbackOf(definition),
+      ...this.#fallbackOf(guidance, definition),
       channel,
       ...this.#keeper(ref),
       ...(this.#hooks !== undefined ? { atRunEnd: () => this.#hooks?.atRunEnd(this.scope, { agent: ref, parent: this.#parents.get(ref.id) ?? parent }) ?? Promise.resolve(undefined) } : {}),

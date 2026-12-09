@@ -18,6 +18,7 @@
 //   host/chats/<chat>/asks/, answers/      a Confirm's question and its answer (approvals.ts)
 //   host/lore/*.json                       lore entries, one per file
 //   host/facts.json                        the facts the host declares, and their values by chat
+//   host/carried.json                      the keys of the config files carried into the agents' files and the profiles' folders (`FilesPort.carried`): { "carried": [{ "level", "key": [], "value" }] }, written by a person or a test
 //   host/tools.json                        the tools manifest, unless the host is given another; a tool naming `command` runs once switched on
 //   host/maps/<preset>.json                prompt maps, one per preset
 //   host/config.json                       the host's own limits (config.ts) and its web search's address (web.ts)

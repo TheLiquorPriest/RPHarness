@@ -34,7 +34,7 @@ describe("embed", () => {
     expect(named.status).toBe("failed");
     expect(named.status === "failed" && named.words).toContain("offers no embeddings");
     expect(r.sent).toHaveLength(0);
-    expect((await r.layer.api.list(USER)).providers.filter((p) => p.embeds).map((p) => p.id)).toEqual(["openai", "google", "mistral", "openai-compatible"]);
+    expect((await r.layer.api.list(USER)).providers.filter((p) => p.embeds).map((p) => p.id)).toEqual(["google", "mistral", "openai", "openai-compatible"]);
     await r.done();
   });
 

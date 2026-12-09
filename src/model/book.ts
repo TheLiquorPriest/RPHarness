@@ -30,7 +30,7 @@
 // or a value for a connection's new place lets go of what it doesn't give again of the old one; what
 // a server reported stays only while the connection goes to that server; a new connection starts
 // with only what it is given, whatever was kept under its id before. A connection that signs in goes
-// to its provider's own address, as does one of a provider that takes none of its own (Google's); an address
+// to its provider's own address, as does one of a provider whose calls can't be kept from following a redirect (Bedrock's, kinds.ts); an address
 // holds no name or password. A save refuses a key shorter than `calls.minSecretChars`, from which length
 // a secret is taken out of a server's words wherever it stands (words.ts); a header's value may be
 // any length.
@@ -50,7 +50,7 @@ import { MODELS } from "../harness/settings/models";
 import { isRecord } from "../contract/json";
 import { isTokenCount, own } from "./json";
 import type { ProviderKind } from "./kinds";
-import { kindOf } from "./kinds";
+import { askedBeside, holdsSerial, keyWayOf, kindOf, readEveryKeyWay, settingWordsOf, settingsAddress } from "./kinds";
 import { placeOf } from "./place";
 import { errorWords, settingWords } from "./words";
 
@@ -208,9 +208,9 @@ function isRetries(value: unknown): value is number {
 /** A connection read from its document's entry, each header with the value the entry itself gives (saved the old way), else none; null when it isn't one this build can read. */
 function storedOf(raw: unknown): Connection | null {
   if (!isRecord(raw)) return null;
-  const { id, name, provider, auth, baseUrl, api, model, effort, headers, serialTools, messageThreads, retries, limits, reported } = raw;
+  const { id, name, provider, auth, baseUrl, api, settings, model, effort, headers, serialTools, messageThreads, retries, limits, reported } = raw;
   if (typeof id !== "string" || typeof name !== "string" || typeof provider !== "string" || (auth !== "key" && auth !== "signin" && auth !== "none")) return null;
-  if ((baseUrl !== undefined && typeof baseUrl !== "string") || (api !== undefined && typeof api !== "string") || (model !== undefined && typeof model !== "string") || (effort !== undefined && !isLevel(effort))) return null;
+  if ((baseUrl !== undefined && typeof baseUrl !== "string") || (api !== undefined && typeof api !== "string") || (settings !== undefined && !isSettings(settings)) || (model !== undefined && typeof model !== "string") || (effort !== undefined && !isLevel(effort))) return null;
   if ((serialTools !== undefined && serialTools !== true) || (messageThreads !== undefined && messageThreads !== true) || (retries !== undefined && !isRetries(retries))) return null;
   let named: Record<string, string | null> | undefined;
   if (isHeaderNames(headers)) named = Object.fromEntries(headers.map((header): [string, null] => [header, null]));
@@ -226,6 +226,7 @@ function storedOf(raw: unknown): Connection | null {
     auth,
     ...(baseUrl !== undefined ? { baseUrl } : {}),
     ...(api !== undefined ? { api } : {}),
+    ...(settings !== undefined ? { settings } : {}),
     ...(model !== undefined ? { model } : {}),
     ...(effort !== undefined ? { effort } : {}),
     ...(named !== undefined ? { headers: named } : {}),
@@ -235,6 +236,25 @@ function storedOf(raw: unknown): Connection | null {
     ...(entered !== undefined ? { limits: entered } : {}),
     ...(told !== undefined ? { reported: told } : {}),
   };
+}
+
+/** What a connection gives beside its key: names with text values. */
+function isSettings(value: unknown): value is Record<string, string> {
+  return isRecord(value) && Object.values(value).every((v) => typeof v === "string");
+}
+
+/**
+ * The place a connection's key and headers' values are given for (`placeOf`): its provider and its
+ * address, or, where its provider's address holds values of its settings (Cloudflare's account and
+ * gateway) and the connection gives none of its own, that address with them filled; and, after them,
+ * every other setting its key setup asks that it gives (`askedBeside`), since each is handed on with
+ * the key and may change where or how it goes. Where the connection gives its own address, every
+ * setting asked that it gives is among them. The one place of a connection: what a host shows a
+ * person to switch on is this.
+ */
+export function placeOfConnection(c: { provider: string; baseUrl?: string | undefined; settings?: Readonly<Record<string, string>> | undefined }): string {
+  const filled = c.baseUrl === undefined ? settingsAddress(c.provider, c.settings) : undefined;
+  return placeOf(c.provider, c.baseUrl ?? filled, askedBeside(c.provider, c.settings, filled !== undefined), c.settings);
 }
 
 function tokenOf(value: unknown): SignInToken | null {
@@ -275,8 +295,8 @@ function checked(input: ConnectionInput, id: string): Connection {
   const baseUrl = typeof input.baseUrl === "string" && input.baseUrl.trim() !== "" ? addressOf(input.baseUrl) : undefined;
   // A sign-in's token is good at its provider alone, so its calls go nowhere else.
   if (baseUrl !== undefined && input.auth === "signin") throw new Error(`A connection that signs in to ${kind.name} goes to ${kind.name}'s own address: leave the address out.`);
-  if (baseUrl !== undefined && kind.ownAddress === true) throw new Error(`A ${kind.name} connection goes to its provider's own address. Leave the address out.`);
-  if (kind.needsBaseUrl && baseUrl === undefined) throw new Error(`An ${kind.name} connection needs the server's address.`);
+  if (baseUrl !== undefined && !kind.takesAddress) throw new Error(`${kind.name} connections go to ${kind.name}'s own addresses. Leave the address out.`);
+  if (kind.needsBaseUrl && baseUrl === undefined) throw new Error(kind.compatible !== undefined ? `An ${kind.name} connection needs the server's address.` : `Give the address your ${kind.name} requests go to: ${kind.name} has no address of its own.`);
   const api = typeof input.api === "string" && input.api !== "" ? input.api : undefined;
   if (api !== undefined && !kind.apis.includes(api)) throw new Error(`${kind.name} connections speak ${kind.apis.join(" or ")}, not ${api}.`);
   const model = typeof input.model === "string" && input.model.trim() !== "" ? input.model.trim() : undefined;
@@ -286,6 +306,8 @@ function checked(input: ConnectionInput, id: string): Connection {
   if (limits === null) throw new Error("A model's window and longest reply are whole numbers of tokens above 0.");
   const retries = input.retries ?? undefined;
   if (retries !== undefined && !isRetries(retries)) throw new Error("Retries are a whole number: 0 for none.");
+  // What its provider asks beside the key, each with a value; whether it is what the provider asks is held at a save (`settingsRefused`).
+  const settings = isSettings(input.settings) ? Object.fromEntries(Object.entries(input.settings).flatMap(([name, value]) => (value.trim() === "" ? [] : [[name, value.trim()]]))) : {};
   return {
     id,
     name,
@@ -293,6 +315,7 @@ function checked(input: ConnectionInput, id: string): Connection {
     auth: input.auth,
     ...(baseUrl !== undefined ? { baseUrl } : {}),
     ...(api !== undefined && kind.apis.length > 1 ? { api } : {}),
+    ...(Object.keys(settings).length > 0 ? { settings } : {}),
     ...(model !== undefined ? { model } : {}),
     ...(effort !== undefined ? { effort } : {}),
     ...(input.serialTools === true ? { serialTools: true as const } : {}),
@@ -300,6 +323,23 @@ function checked(input: ConnectionInput, id: string): Connection {
     ...(retries !== undefined ? { retries } : {}),
     ...(limits !== undefined && Object.keys(limits).length > 0 ? { limits } : {}),
   };
+}
+
+/**
+ * What a save refuses of a connection beyond `checked`, in the words a page shows, where it needs
+ * its provider's own key setup read (kinds.ts): a value its provider asks beside the key and it
+ * lacks, one its provider takes none of, and one tool call per answer on an API with no switch for
+ * it. A document read is not held to these, so that a connection saved before is read as it was.
+ */
+async function refusedAtSave(connection: Connection): Promise<string | undefined> {
+  const kind = kindOf(connection.provider);
+  if (kind === undefined) return undefined;
+  const way = connection.auth === "key" ? await keyWayOf(kind) : undefined;
+  const given = connection.settings ?? {};
+  for (const setting of way?.settings ?? []) if (!Object.hasOwn(given, setting.name)) return `Give the ${settingWordsOf(setting.name).label}: ${kind.name} connections need it.`;
+  for (const name of Object.keys(given)) if (!(way?.settings ?? []).some((s) => s.name === name)) return `${kind.name} connections take no "${name}".`;
+  if (connection.serialTools === true && !holdsSerial(kind, connection.api, connection.model)) return `${kind.name} has no switch for one tool call per answer: leave it off for this connection.`;
+  return undefined;
 }
 
 /**
@@ -362,9 +402,9 @@ export function providerIdOf(connectionId: string): string {
 
 /** The place of an entry of the connections document as it came, read well or not; undefined for one that names no provider or address as a connection does. */
 function givenPlaceOf(entry: Record<string, unknown>): string | undefined {
-  const { provider, baseUrl } = entry;
+  const { provider, baseUrl, settings } = entry;
   if (typeof provider !== "string" || (baseUrl !== undefined && typeof baseUrl !== "string")) return undefined;
-  return placeOf(provider, baseUrl);
+  return placeOfConnection({ provider, baseUrl, ...(isSettings(settings) ? { settings } : {}) });
 }
 
 /** The headers a call on a connection sends: those that have a value. Only `Book.signing` reads them, so that nothing of them goes where they wait. */
@@ -424,6 +464,8 @@ export class Book {
 
   constructor(private readonly deps: BookDeps) {
     this.opened = this.serial(async () => {
+      // A connection's place counts the settings its key setup asks (`placeOfConnection`): each kind's is read before any place is.
+      await readEveryKeyWay().catch(() => undefined);
       await this.readSecrets();
       await this.readAgain().catch(() => undefined);
     });
@@ -508,7 +550,7 @@ export class Book {
     const notes = [...read.notes];
     const moved: Connection[] = [];
     const connections = read.connections.map((c): Connection => {
-      const place = placeOf(c.provider, c.baseUrl);
+      const place = placeOfConnection(c);
       // Where it went as last read; at the first read, where its secrets were given for, so that a move made while the host was stopped is told too.
       const was = this.places.get(c.id) ?? (this.kept === undefined ? own(secrets?.places, c.id) : undefined);
       const held = this.heldFor(c);
@@ -527,7 +569,7 @@ export class Book {
     if (moved.length > 0) {
       await this.writeConnections(moved, [], read.given.default);
       // Its place is learned once this is written, so that a write that fails is made again at the next read.
-      for (const c of moved) this.places.set(c.id, placeOf(c.provider, c.baseUrl));
+      for (const c of moved) this.places.set(c.id, placeOfConnection(c));
     }
     return notes;
   }
@@ -536,7 +578,7 @@ export class Book {
   private heldFor(c: Connection): Held | undefined {
     const secrets = this.secrets;
     if (secrets === undefined || !(Object.hasOwn(secrets.keys, c.id) || Object.hasOwn(secrets.headers, c.id))) return undefined;
-    const place = placeOf(c.provider, c.baseUrl);
+    const place = placeOfConnection(c);
     const was = own(secrets.places, c.id) ?? null;
     return was === place ? undefined : { was, place };
   }
@@ -832,16 +874,18 @@ export class Book {
         if (holder !== undefined) throw new Error(`The id "${id}" is the saved connection ${isRecord(holder) && typeof holder.name === "string" ? `"${holder.name}"` : "this build can't read"}'s already: a connection is made under an id no other has.`);
       }
       const connection = checked(input, input.id ?? (typeof id === "string" ? id : id()));
+      const refused = await refusedAtSave(connection);
+      if (refused !== undefined) throw new Error(refused);
       if (key !== undefined && key !== null && (typeof key !== "string" || key.trim() === "")) throw new Error("A key can't be empty: leave it out to keep the one there is.");
       if (typeof key === "string" && key.trim().length < floor) throw new Error(`A key needs ${floor} characters at least: a key is taken out of whatever a server says back (some repeat a key they refuse), and a shorter one only where it stands as a word of its own. ${settingWords(MODELS.secretFloor)} says how many. For a server that takes any key, choose No key: its calls then send "none".`);
       const before = at === -1 ? undefined : kept.connections[at];
-      const place = placeOf(connection.provider, connection.baseUrl);
+      const place = placeOfConnection(connection);
       // Its key and values were given for another place than this save leaves it at, or for none.
       const elsewhere = before !== undefined && this.heldFor(connection) !== undefined;
       const giving = typeof key === "string" || Object.values(input.headers ?? {}).some((value) => typeof value === "string");
       const carried = before !== undefined && !(elsewhere && giving);
       const headers = headersOf(input.headers, before?.headers, carried);
-      const samePlace = before !== undefined && placeOf(before.provider, before.baseUrl) === place;
+      const samePlace = before !== undefined && placeOfConnection(before) === place;
       const saved: Connection = { ...connection, ...(headers !== undefined ? { headers } : {}), ...(samePlace && before?.reported !== undefined ? { reported: before.reported } : {}) };
       const keys = { ...secrets.keys };
       if (saved.auth !== "key" || key === null || (key === undefined && !carried)) delete keys[saved.id];
@@ -883,7 +927,7 @@ export class Book {
       if (!(await this.readAgain().then(() => true, () => false))) return;
       const kept = await this.keptNow();
       const was = kept.connections.find((c) => c.id === listed.id);
-      if (was === undefined || placeOf(was.provider, was.baseUrl) !== placeOf(listed.provider, listed.baseUrl) || JSON.stringify(was.reported ?? {}) === JSON.stringify(reported)) return;
+      if (was === undefined || placeOfConnection(was) !== placeOfConnection(listed) || JSON.stringify(was.reported ?? {}) === JSON.stringify(reported)) return;
       const { reported: _old, ...rest } = was;
       await this.writeConnections([Object.keys(reported).length > 0 ? { ...rest, reported } : rest], [], kept.default);
     });

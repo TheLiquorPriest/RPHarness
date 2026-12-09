@@ -52,3 +52,313 @@ index c50f7d233be7a6470a9e98bf4c85fa062065bf12..e79c972f51999228e1b6b1e7340cce72
      return (env?.[name] ||
          (typeof process !== "undefined" ? process.env[name] : undefined) ||
          getBunSandboxEnvValue(name) ||
+diff --git a/dist/api/anthropic-messages.js b/dist/api/anthropic-messages.js
+index e54a4db..717989c 100644
+--- a/dist/api/anthropic-messages.js
++++ b/dist/api/anthropic-messages.js
+@@ -522,6 +522,7 @@ export const stream = (model, context, options) => {
+             const send = (body) => retryProviderRequest(() => client.beta.messages.create(body, requestOptions).asResponse(), {
+                 maxRetries: options?.maxRetries,
+                 maxRetryDelayMs: options?.maxRetryDelayMs,
++                ...options?.retry,
+                 signal: options?.signal,
+                 onErrorResponse: (errorResponse) => options?.onResponse?.(errorResponse, model),
+             });
+diff --git a/dist/api/azure-openai-responses.js b/dist/api/azure-openai-responses.js
+index 295c45f..25b3e5e 100644
+--- a/dist/api/azure-openai-responses.js
++++ b/dist/api/azure-openai-responses.js
+@@ -64,6 +64,7 @@ export const stream = (model, context, options) => {
+             const { data: openaiStream, response } = await retryProviderRequest(() => client.responses.create(params, requestOptions).withResponse(), {
+                 maxRetries: options?.maxRetries,
+                 maxRetryDelayMs: options?.maxRetryDelayMs,
++                ...options?.retry,
+                 signal: options?.signal,
+                 onErrorResponse: (errorResponse) => options?.onResponse?.(errorResponse, model),
+             });
+diff --git a/dist/api/google-shared.js b/dist/api/google-shared.js
+index 42b7af0..ad63fdb 100644
+--- a/dist/api/google-shared.js
++++ b/dist/api/google-shared.js
+@@ -555,6 +555,7 @@ export function retryGoogleRequest(request, model, options) {
+     }, {
+         maxRetries: options?.maxRetries,
+         maxRetryDelayMs: options?.maxRetryDelayMs,
++        ...options?.retry,
+         signal: options?.signal,
+         onErrorResponse: (errorResponse) => options?.onResponse?.(errorResponse, model),
+     });
+diff --git a/dist/api/json-request.js b/dist/api/json-request.js
+index 91a963a..a02ed59 100644
+--- a/dist/api/json-request.js
++++ b/dist/api/json-request.js
+@@ -63,6 +63,7 @@ export async function postJsonRequest(label, url, model, body, options, noRetryS
+     }, {
+         maxRetries: options.maxRetries ?? 2,
+         maxRetryDelayMs: options.maxRetryDelayMs,
++        ...options.retry,
+         signal: options.signal,
+         noRetryStatuses,
+     });
+diff --git a/dist/api/llama-cpp-classify.js b/dist/api/llama-cpp-classify.js
+index 03672c8..42af859 100644
+--- a/dist/api/llama-cpp-classify.js
++++ b/dist/api/llama-cpp-classify.js
+@@ -208,7 +208,7 @@ async function post(request, path, body, observe) {
+                 throw timeoutError(options.timeoutMs);
+             throw error;
+         }
+-    }, { maxRetries: options?.maxRetries ?? 2, maxRetryDelayMs: options?.maxRetryDelayMs, signal: options?.signal });
++    }, { maxRetries: options?.maxRetries ?? 2, maxRetryDelayMs: options?.maxRetryDelayMs, ...options?.retry, signal: options?.signal });
+ }
+ function tokenIds(body) {
+     if (!isRecord(body) || !Array.isArray(body.tokens))
+diff --git a/dist/api/openai-completions.js b/dist/api/openai-completions.js
+index add2925..1165089 100644
+--- a/dist/api/openai-completions.js
++++ b/dist/api/openai-completions.js
+@@ -136,6 +136,7 @@ export const stream = (model, context, options) => {
+             const { data: openaiStream, response } = await retryProviderRequest(() => client.chat.completions.create(params, requestOptions).withResponse(), {
+                 maxRetries: options?.maxRetries,
+                 maxRetryDelayMs: options?.maxRetryDelayMs,
++                ...options?.retry,
+                 signal: options?.signal,
+                 onErrorResponse: (errorResponse) => options?.onResponse?.(errorResponse, model),
+             });
+diff --git a/dist/api/openai-responses.js b/dist/api/openai-responses.js
+index 78abc6e..3096508 100644
+--- a/dist/api/openai-responses.js
++++ b/dist/api/openai-responses.js
+@@ -150,6 +150,7 @@ export const stream = (model, context, options) => {
+             const { data: openaiStream, response } = await retryProviderRequest(() => client.responses.create(params, requestOptions).withResponse(), {
+                 maxRetries: options?.maxRetries,
+                 maxRetryDelayMs: options?.maxRetryDelayMs,
++                ...options?.retry,
+                 signal: options?.signal,
+                 onErrorResponse: (errorResponse) => options?.onResponse?.(errorResponse, model),
+             });
+diff --git a/dist/api/simple-options.js b/dist/api/simple-options.js
+index a119bf9..5cf5b6c 100644
+--- a/dist/api/simple-options.js
++++ b/dist/api/simple-options.js
+@@ -51,6 +51,7 @@ export function buildBaseOptions(model, context, options, apiKey) {
+         websocketConnectTimeoutMs: options?.websocketConnectTimeoutMs,
+         maxRetries: options?.maxRetries,
+         maxRetryDelayMs: options?.maxRetryDelayMs,
++        retry: options?.retry,
+         metadata: options?.metadata,
+         env: options?.env,
+     };
+diff --git a/dist/types.d.ts b/dist/types.d.ts
+index 3d11ef4..ee26e86 100644
+--- a/dist/types.d.ts
++++ b/dist/types.d.ts
+@@ -44,6 +44,25 @@ export interface ProviderResponse {
+     status: number;
+     headers: Record<string, string>;
+ }
++/** A failed attempt of one provider request, as {@link ProviderRetry.decide} is asked about it. */
++export interface ProviderRequestFailure {
++    /** The HTTP status, where the provider answered with one. */
++    status?: number;
++    /** The response's headers; empty where none came. */
++    headers: Record<string, string>;
++    /** What the request threw. */
++    error: unknown;
++}
++/** A caller's policy for the retries inside one provider request (`ProviderRequestOptions.maxRetries`). */
++export interface ProviderRetry {
++    /**
++     * The delay in milliseconds before retry `retryIndex` (from 0) of a failed attempt, or `undefined` to fail with
++     * its error. Replaces the SDKs' own test and backoff, and `maxRetryDelayMs`, whole.
++     */
++    decide?: (failure: ProviderRequestFailure, retryIndex: number) => number | undefined | Promise<number | undefined>;
++    /** Sleeps `ms` before a retry, rejecting when `signal` aborts; default `setTimeout`. */
++    sleep?: (ms: number, signal: AbortSignal | undefined) => Promise<void>;
++}
+ /** Authentication, HTTP transport, and lifecycle callbacks shared by provider requests. */
+ export interface ProviderRequestOptions<TModel = Model<Api>> {
+     signal?: AbortSignal;
+@@ -105,6 +124,11 @@ export interface ProviderRequestOptions<TModel = Model<Api>> {
+      * Default: 60000 (60 seconds). Set to 0 to disable the cap.
+      */
+     maxRetryDelayMs?: number;
++    /**
++     * The caller's own policy for the retries `maxRetries` allows inside one request: whether and after how long each
++     * failed attempt is made again, and the sleep before it. Absent, the SDKs' own policy holds.
++     */
++    retry?: ProviderRetry;
+ }
+ export interface StreamOptions extends ProviderRequestOptions<Model<Api>> {
+     /**
+diff --git a/dist/utils/provider-retry.d.ts b/dist/utils/provider-retry.d.ts
+index 03afbea..f9984e2 100644
+--- a/dist/utils/provider-retry.d.ts
++++ b/dist/utils/provider-retry.d.ts
+@@ -1,5 +1,5 @@
+-import type { ProviderResponse } from "../types.ts";
+-interface ProviderRetryOptions {
++import type { ProviderResponse, ProviderRetry } from "../types.ts";
++interface ProviderRetryOptions extends ProviderRetry {
+     maxRetries?: number;
+     maxRetryDelayMs?: number;
+     signal?: AbortSignal;
+@@ -17,7 +17,8 @@ interface ProviderRetryOptions {
+  * request AbortSignal, so callers must invoke the SDK with `maxRetries: 0` and
+  * wrap the request with this helper. Provider-requested delays above
+  * `maxRetryDelayMs` fail immediately (60 seconds by default); set it to zero to
+- * disable the limit.
++ * disable the limit. A caller's `decide` replaces that policy whole: it is asked
++ * about every failed attempt while retries remain, and `maxRetryDelayMs` is not read.
+  */
+ export declare function retryProviderRequest<T>(request: () => Promise<T>, options?: ProviderRetryOptions): Promise<T>;
+ export {};
+diff --git a/dist/utils/provider-retry.js b/dist/utils/provider-retry.js
+index 649a6a9..f6e5416 100644
+--- a/dist/utils/provider-retry.js
++++ b/dist/utils/provider-retry.js
+@@ -72,7 +72,8 @@ function abortableSleep(ms, signal) {
+  * request AbortSignal, so callers must invoke the SDK with `maxRetries: 0` and
+  * wrap the request with this helper. Provider-requested delays above
+  * `maxRetryDelayMs` fail immediately (60 seconds by default); set it to zero to
+- * disable the limit.
++ * disable the limit. A caller's `decide` replaces that policy whole: it is asked
++ * about every failed attempt while retries remain, and `maxRetryDelayMs` is not read.
+  */
+ export async function retryProviderRequest(request, options = {}) {
+     const maxRetries = options.maxRetries ?? 0;
+@@ -85,17 +86,36 @@ export async function retryProviderRequest(request, options = {}) {
+         catch (error) {
+             if (options.signal?.aborted)
+                 throw createAbortError();
+-            if (isProviderError(error) && error.status !== undefined) {
+-                const headers = error.headers ? headersToRecord(error.headers) : {};
++            const provider = isProviderError(error);
++            const headers = provider && error.headers ? headersToRecord(error.headers) : {};
++            if (provider && error.status !== undefined) {
+                 await options.onErrorResponse?.({ status: error.status, headers });
+             }
+-            if (retriesRemaining <= 0 || !isProviderError(error) || !isRetryableProviderError(error))
+-                throw error;
+-            if (error.status !== undefined && options.noRetryStatuses?.includes(error.status))
++            if (retriesRemaining <= 0)
+                 throw error;
+             const retryIndex = maxRetries - retriesRemaining;
++            let delayMs;
++            if (options.decide !== undefined) {
++                delayMs = await options.decide({ ...(provider && error.status !== undefined ? { status: error.status } : {}), headers, error }, retryIndex);
++                if (delayMs === undefined)
++                    throw error;
++            }
++            else {
++                if (!provider || !isRetryableProviderError(error))
++                    throw error;
++                if (error.status !== undefined && options.noRetryStatuses?.includes(error.status))
++                    throw error;
++                delayMs = getRetryDelayMs(error, retryIndex, options.maxRetryDelayMs);
++            }
+             retriesRemaining--;
+-            await abortableSleep(getRetryDelayMs(error, retryIndex, options.maxRetryDelayMs), options.signal);
++            try {
++                await (options.sleep ?? abortableSleep)(delayMs, options.signal);
++            }
++            catch (slept) {
++                if (options.signal?.aborted)
++                    throw createAbortError();
++                throw slept;
++            }
+         }
+     }
+ }
+diff --git a/dist/utils/retry.d.ts b/dist/utils/retry.d.ts
+index f59c2ec..0dcf614 100644
+--- a/dist/utils/retry.d.ts
++++ b/dist/utils/retry.d.ts
+@@ -25,6 +25,14 @@ export interface RetryCallbacks {
+     onRetryAttemptStart?: () => void | Promise<void>;
+     /** Emitted once when the loop ends: success if a later call completed normally. */
+     onRetryFinished?: (success: boolean, attempt: number, finalError?: string) => void | Promise<void>;
++    /**
++     * Decides each retry in place of {@link isRetryableAssistantError} and {@link retryDelayMs}: the delay before the
++     * retry `attempt` (1-indexed) in milliseconds, or `undefined` to return `response`. Still bounded by
++     * `policy.maxRetries`.
++     */
++    decide?: (response: AssistantMessage, attempt: number) => number | undefined | Promise<number | undefined>;
++    /** Sleeps `ms` before a retry, rejecting when `signal` aborts; default `setTimeout`. */
++    sleep?: (ms: number, signal: AbortSignal | undefined) => Promise<void>;
+ }
+ /**
+  * Run a single assistant-producing call with bounded retry on transient errors.
+@@ -55,4 +63,9 @@ export declare function retryAssistantCall(produce: () => Promise<AssistantMessa
+  * before restarting the assistant turn.
+  */
+ export declare function isRetryableAssistantError(message: AssistantMessage): boolean;
++/**
++ * Whether a provider's error text says a usage, quota, plan or billing limit was reached: a failure that resets after
++ * hours or needs the account changed, which no retry helps.
++ */
++export declare function isProviderLimitError(errorMessage: string): boolean;
+ //# sourceMappingURL=retry.d.ts.map
+\ No newline at end of file
+diff --git a/dist/utils/retry.js b/dist/utils/retry.js
+index 10ac5fe..db04507 100644
+--- a/dist/utils/retry.js
++++ b/dist/utils/retry.js
+@@ -207,6 +207,8 @@ function sleep(ms, signal) {
+  */
+ export async function retryAssistantCall(produce, policy, signal, callbacks) {
+     const maxAttempts = policy?.enabled ? policy.maxRetries : 0;
++    const decide = callbacks?.decide;
++    const pause = callbacks?.sleep ?? sleep;
+     let attempt = 0;
+     let lastRetry;
+     for (;;) {
+@@ -223,24 +225,26 @@ export async function retryAssistantCall(produce, policy, signal, callbacks) {
+                 await callbacks?.onRetryFinished?.(true, lastRetry.attempt);
+             return response;
+         }
++        // The caller's decision, where it gives one, stands for the classifier and the backoff.
++        const decided = attempt < maxAttempts && decide !== undefined ? await decide(response, attempt + 1) : undefined;
+         // Non-retryable, or budget exhausted: return the final error message.
+-        if (attempt >= maxAttempts || !isRetryableAssistantError(response)) {
++        if (attempt >= maxAttempts || (decide !== undefined ? decided === undefined : !isRetryableAssistantError(response))) {
+             if (lastRetry)
+                 await callbacks?.onRetryFinished?.(false, lastRetry.attempt, response.errorMessage);
+             return response;
+         }
+         attempt++;
+         lastRetry = { attempt, errorMessage: response.errorMessage || "Unknown error" };
+-        const delayMs = retryDelayMs(policy, attempt);
++        const delayMs = decided ?? retryDelayMs(policy, attempt);
+         await callbacks?.onRetryScheduled?.(attempt, maxAttempts, delayMs, lastRetry.errorMessage);
+         // Normalize aborts during retry backoff to the same AssistantMessage shape as
+         // provider stream aborts, so callers do not need to care when cancellation happened.
+         try {
+-            await sleep(delayMs, signal);
++            await pause(delayMs, signal);
+         }
+         catch (error) {
+             await callbacks?.onRetryFinished?.(false, attempt, lastRetry.errorMessage);
+-            if (error instanceof RetrySleepAbortError) {
++            if (error instanceof RetrySleepAbortError || signal?.aborted) {
+                 const { errorMessage: _errorMessage, ...rest } = response;
+                 return { ...rest, stopReason: "aborted" };
+             }
+@@ -262,8 +266,15 @@ export function isRetryableAssistantError(message) {
+     if (message.stopReason !== "error" || !message.errorMessage)
+         return false;
+     const errorMessage = message.errorMessage;
+-    if (NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(errorMessage))
++    if (isProviderLimitError(errorMessage))
+         return false;
+     return RETRYABLE_PROVIDER_ERROR_PATTERN.test(errorMessage);
+ }
++/**
++ * Whether a provider's error text says a usage, quota, plan or billing limit was reached: a failure that resets after
++ * hours or needs the account changed, which no retry helps.
++ */
++export function isProviderLimitError(errorMessage) {
++    return NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(errorMessage);
++}
+ //# sourceMappingURL=retry.js.map
+\ No newline at end of file

@@ -112,7 +112,9 @@ async function sharedAsked(given: Readonly<Record<string, JsonValue>>, agent: Ag
     }) : [];
     const asked = membersOf(make["members"]);
     const named = await membersNamed(asked.map((one) => one.who), name, member);
-    const got = Array.isArray(named) ? await shared.make(agent, name, { life, members: asked.map((one, at) => ({ who: named[at] ?? one.who, as: one.as })), parts }) : named;
+    // Made weighty, a piece woken through it runs on its purpose's weighty profile where one is named.
+    const weighty = make["weighty"] === true ? { weighty: true as const } : {};
+    const got = Array.isArray(named) ? await shared.make(agent, name, { life, ...weighty, members: asked.map((one, at) => ({ who: named[at] ?? one.who, as: one.as })), parts }) : named;
     said(got, "made", { window: name, life, [life]: true, parts: "ok" in got ? got.ok.parts.length : 0 });
   }
   if (members !== undefined) {
@@ -217,7 +219,7 @@ export function windowTool(deps: WindowToolDeps): OwnTool {
         close: { type: "array", items: { type: "string" } },
         make: {
           type: "object",
-          properties: { name: { type: "string" }, life: { type: "string", enum: [...LIVES] }, members: { type: "array", items: member }, parts: { type: "array", items: { type: "object", properties: { name: { type: "string" }, text: { type: "string" } }, required: ["name", "text"] } } },
+          properties: { name: { type: "string" }, life: { type: "string", enum: [...LIVES] }, members: { type: "array", items: member }, parts: { type: "array", items: { type: "object", properties: { name: { type: "string" }, text: { type: "string" } }, required: ["name", "text"] } }, weighty: { type: "boolean" } },
           required: ["name", "life"],
         },
         lock: { type: "object", properties: { name: { type: "string" }, part: { type: "string" } }, required: ["name"] },

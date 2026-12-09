@@ -14,4 +14,5 @@ function onlyPort<A extends KitArea>(area: A): KitPartFactory<A> {
   };
 }
 
-for (const area of KIT_AREAS) runKitPart(`folder host's ${area} port alone`, area, onlyPort(area));
+// The folder host's file port gives the keys it carried (`host/carried.json`).
+for (const area of KIT_AREAS) runKitPart(`folder host's ${area} port alone`, area, onlyPort(area), area === "files" ? { carried: true } : {});

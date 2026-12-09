@@ -249,7 +249,7 @@ export async function testRule(d: RuleTestDeps, scope: Scope, name: string, turn
         settings,
         budget: new Budget("turn", {}),
         // The Author's connection: the past turn's lead's, else the asking agent's own.
-        author: async (agent) => connectionOf(d.connections, at, (await guidance.definition(leadRef.definition)) ?? (await guidance.definition(agent.definition)) ?? {}, env.log, settings),
+        author: async (agent) => connectionOf({ connections: d.connections, scope: at, log: env.log, guidance, settings }, (await guidance.definition(leadRef.definition)) !== undefined ? leadRef.definition : agent.definition, {}),
         track: () => () => undefined,
         late: () => undefined,
         loop: (agent) => seat.teamLoops().own(agent),

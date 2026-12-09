@@ -5,7 +5,7 @@
 
 import { join } from "node:path";
 import type { AgentRef, FileKind, Layer, LayerLevel, Places, RefusalReason, RunScope, Writer } from "../../contract/index";
-import type { HostDisk } from "../disk";
+import type { FileInfo, HostDisk, Looked } from "../disk";
 
 /** Where each mounted level appears in the agents' view. A chat folder's own entry of one of these names is not reachable. */
 export const MOUNTS = { shipped: "@shipped/", global: "@global/", character: "@character/" } as const;
@@ -116,6 +116,8 @@ export interface Located {
   /** A file's size and when it last changed, as it was found. */
   size?: number;
   modified?: number;
+  /** What the file found is on its disk (Pi's `FileInfo`), to know that what is read is that file (`sameFile`). */
+  info?: FileInfo;
 }
 
 export type Lookup = { ok: true; at: Located } | { ok: false; path: string; reason: RefusalReason };
@@ -204,7 +206,12 @@ export async function locate(d: HostDisk, loc: TreeLocation, path: string): Prom
   const parts = [...levelBase(loc, level), ...rest];
   const looked = await d.look(loc.files, parts);
   if (looked.is === "link") return { ok: false, path: normalized, reason: "link" };
-  return { ok: true, at: { path: normalized, level, rest, disk: join(loc.files, ...parts), kind: kindOf(level, rest), is: looked.is, ...(looked.is === "file" ? { size: looked.info.size, modified: looked.info.mtimeMs } : {}) } };
+  return { ok: true, at: { path: normalized, level, rest, disk: join(loc.files, ...parts), kind: kindOf(level, rest), is: looked.is, ...(looked.is === "file" ? { size: looked.info.size, modified: looked.info.mtimeMs, info: looked.info } : {}) } };
+}
+
+/** What a path below a level's folder is now, each part looked at itself (`HostDisk.look`): for a file read from a walk, the look after its read. */
+export function lookAgain(d: HostDisk, loc: TreeLocation, level: LayerLevel, rest: readonly string[]): Promise<Looked> {
+  return d.look(loc.files, [...levelBase(loc, level), ...rest]);
 }
 
 /**

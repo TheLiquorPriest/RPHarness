@@ -15,12 +15,12 @@ import { createHash, type Hash } from "node:crypto";
 import { join, relative, sep } from "node:path";
 import type { AgentRef, FileBytesRead, FileChange, FileHit, FileOp, FileQuery, FileRead, FilesPort, FindStopped, Found, LayerLevel, Log, Moved, OwnerWrite, Places, Range, Refused, RunScope, Scope, Unapplied, UserScope, WatchTarget, Writer, Written } from "../../contract/index";
 import { type Moves, movesOf } from "../../helpers";
-import type { HostDisk } from "../disk";
+import { type HostDisk, sameFile } from "../disk";
 import { readJson, sha256 } from "./disk";
 import { carriedDoc, type JournalLine, movedDoc } from "./shape";
 import type { Site } from "./site";
 import type { Located, TopView, TreeLocation } from "./view";
-import { folderLayers, folderPlaces, kindOf, locate, MOUNTS, ownFolder, refusalFor, topView, viewPath, writableFor } from "./view";
+import { folderLayers, folderPlaces, kindOf, locate, lookAgain, MOUNTS, ownFolder, refusalFor, topView, viewPath, writableFor } from "./view";
 import { hostLimits } from "./config";
 
 /** The levels every chat shares, which a scope that names only the user sees. */
@@ -117,6 +117,17 @@ async function* filesAt(d: HostDisk, at: Located, top: TopView): AsyncGenerator<
     return;
   }
   for await (const e of walk(d, at.level, at.rest, at.disk, Number.POSITIVE_INFINITY, top)) if (!e.folder) yield e;
+}
+
+/**
+ * A file's bytes, read only where they are of the file the look at its path found: the file opened is compared with
+ * it by its identity on the disk, so that a link swapped in after the look (at the file, or at a folder of its path)
+ * is not read through. `other` where it is not that file.
+ */
+async function bytesOf(d: HostDisk, at: Located): Promise<Uint8Array | "other" | undefined> {
+  const read = await d.opened(at.disk);
+  if (read === undefined || read === "other") return read;
+  return at.info === undefined || sameFile(at.info, read.info) ? read.data : "other";
 }
 
 /** A file's path below the folder a find looked under; a file found itself is its own name. */
@@ -376,8 +387,13 @@ export function folderFiles(site: Site, log: Log): FilesPort {
         large += 1;
         continue;
       }
-      const data = await d.bytes(f.disk);
-      if (data === undefined || data.includes(0)) continue;
+      // Read, then looked at again from the level's folder with no link followed: a file reached through a folder swapped for a link since the walk listed it is another file than the one that path names, and is passed over.
+      const read = await d.opened(f.disk);
+      if (read === undefined || read === "other") continue;
+      const now = await lookAgain(d, loc, at.level, f.rest);
+      if (now.is !== "file" || !sameFile(now.info, read.info)) continue;
+      const data = read.data;
+      if (data.includes(0)) continue;
       const bytes = data.byteLength;
       const lines = textOf(data).split("\n");
       if (lines.at(-1) === "") lines.pop();
@@ -481,9 +497,10 @@ export function folderFiles(site: Site, log: Log): FilesPort {
       const at = lookup.at;
       if (at.is === "none") return { status: "missing", path: at.path };
       if (at.is === "folder") return { status: "missing", path: at.path, folder: true };
-      // Its time as it was found; its bytes as they are read.
-      const data = await d.bytes(at.disk);
+      // Its time as it was found; its bytes as they are read, of the file found.
+      const data = await bytesOf(d, at);
       if (data === undefined) return { status: "missing", path: at.path };
+      if (data === "other") return refusal(scope, at.path, "link", undefined);
       const part = cut(textOf(data), range);
       return { status: "read", path: at.path, level: at.level, kind: at.kind, text: part.text, start: part.start, end: part.end, lines: part.lines, bytes: data.byteLength, hash: sha256(data), modified: at.modified ?? 0 };
     },
@@ -494,8 +511,9 @@ export function folderFiles(site: Site, log: Log): FilesPort {
       const at = lookup.at;
       if (at.is === "none") return { status: "missing", path: at.path };
       if (at.is === "folder") return { status: "missing", path: at.path, folder: true };
-      const data = await d.bytes(at.disk);
+      const data = await bytesOf(d, at);
       if (data === undefined) return { status: "missing", path: at.path };
+      if (data === "other") return refusal(scope, at.path, "link", undefined);
       const part = span === undefined ? data : data.subarray(span.offset, span.offset + span.length);
       return { status: "bytes", path: at.path, level: at.level, kind: at.kind, data: new Uint8Array(part), size: data.byteLength, hash: sha256(data), modified: at.modified ?? 0 };
     },

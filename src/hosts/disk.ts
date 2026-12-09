@@ -34,6 +34,11 @@ export function machineEnv(options: { cwd?: string; watch?: NodeWatchOptions } =
   return new NodeExecutionEnv({ cwd: options.cwd ?? process.cwd(), ...(options.watch !== undefined ? { watch: options.watch } : {}) });
 }
 
+/** Whether two looks at a file found the same file on its disk (Pi's `FileInfo.dev` and `ino`); an environment that cannot tell a file's identity cannot tell them apart. */
+export function sameFile(a: FileInfo, b: FileInfo): boolean {
+  return a.dev === undefined || a.ino === undefined || b.dev === undefined || b.ino === undefined || (a.dev === b.dev && a.ino === b.ino);
+}
+
 /** What a path is, found from a root with no link followed: a file (with what was found of it), a folder, nothing, or a link at one of its parts. */
 export type Looked = { is: "file"; info: FileInfo } | { is: "folder" | "none" | "link" };
 
@@ -70,6 +75,8 @@ export interface HostDisk {
   info(path: string): Promise<FileInfo | undefined>;
   /** A file's bytes, whole; none where nothing is there. Its size and time are `look`'s or `info`'s. */
   bytes(path: string): Promise<Uint8Array | undefined>;
+  /** A file's bytes, whole, read from the file opened at the path (a link as its last part not followed), with what that opened file is (Pi's reader's `info`): what a caller compares with what it looked at (`sameFile`) to know the bytes are of that file. `other` where a link or a folder stands at the path; none where nothing is there. */
+  opened(path: string): Promise<{ data: Uint8Array; info: FileInfo } | "other" | undefined>;
   /** A file's text (UTF-8); none where nothing is there. */
   text(path: string): Promise<string | undefined>;
   /** A folder's entries, links as links; none where there is no folder. */
@@ -207,6 +214,27 @@ export function hostDisk(env: ExecutionEnv, options: HostDiskOptions): HostDisk 
     },
     async text(path) {
       return present(await env.readTextFile(path, context));
+    },
+    async opened(path) {
+      const result = await env.openBinaryReader(path, { noFollow: true }, context);
+      if (!result.ok && (result.error.code === "invalid" || result.error.code === "is_directory")) return "other";
+      const reader = present(result);
+      if (reader === undefined) return undefined;
+      try {
+        const info = getOrThrow(await reader.info(context));
+        // Read to its end, which a file grown since its size was taken is past: asked one byte more than the size, a read that fills what it asked was not the last.
+        const chunks: Uint8Array[] = [];
+        let at = 0;
+        for (let asked = info.size + 1; ; asked = Math.max(asked, 65_536)) {
+          const chunk = getOrThrow(await reader.read(at, asked, context));
+          chunks.push(chunk);
+          at += chunk.byteLength;
+          if (chunk.byteLength < asked) break;
+        }
+        return { data: chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks), info };
+      } finally {
+        await reader.close(context);
+      }
     },
     async list(folder) {
       return present(await env.listDir(folder, context));

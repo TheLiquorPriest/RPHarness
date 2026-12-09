@@ -3,7 +3,7 @@
 // kit failing hosts wrapped to break the jail.
 
 import { createHash } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
@@ -62,6 +62,68 @@ describe("folder host", () => {
     const listed = await host.files.find(scope, { by: "list", path: "persistent-workspace", depth: 5 });
     expect(hitsOf(listed).map((h) => h.path)).toEqual(["persistent-workspace/story", "persistent-workspace/story/threads.md"]);
     expect(hitsOf(await host.files.find(scope, { by: "grep", pattern: "oil store" }))).toEqual([]);
+  });
+
+  test("a link swapped in between the look at a path and its read is not read through: a folder of the path, or the file itself, for read, bytes and grep", async () => {
+    await mkdir(join(place, "elsewhere"));
+    await writeFile(join(place, "elsewhere", "note.md"), "The keeper hid the key in the oil store.\n");
+    const global = levelDir(place, KIT_SEED, "global");
+    await mkdir(join(global, "swap"));
+    await writeFile(join(global, "swap", "note.md"), "The lamp is lit.\n");
+    /** The swap another hand makes as the read is made, after the look: the folder, or the file, made a link out of the view. */
+    let swap: (() => Promise<void>) | undefined;
+    const folder = async (): Promise<void> => {
+      await rename(join(global, "swap"), join(global, "swap-real"));
+      await symlink(join(place, "elsewhere"), join(global, "swap"));
+    };
+    const file = async (): Promise<void> => {
+      await rename(join(global, "swap", "note.md"), join(global, "swap", "note-real.md"));
+      await symlink(join(place, "elsewhere", "note.md"), join(global, "swap", "note.md"));
+    };
+    const back = async (): Promise<void> => {
+      if ((await lstat(join(global, "swap"))).isSymbolicLink()) {
+        await rm(join(global, "swap"));
+        await rename(join(global, "swap-real"), join(global, "swap"));
+      }
+      if ((await lstat(join(global, "swap", "note.md"))).isSymbolicLink()) {
+        await rm(join(global, "swap", "note.md"));
+        await rename(join(global, "swap", "note-real.md"), join(global, "swap", "note.md"));
+      }
+    };
+    const machine = machineEnv();
+    const racing: ExecutionEnv = new Proxy(machine, {
+      get(target, key, receiver) {
+        const value = Reflect.get(target, key, receiver);
+        if (typeof value !== "function") return value;
+        if (key !== "readBinaryFile" && key !== "openBinaryReader" && key !== "readTextFile") return value.bind(target);
+        return async (path: string, ...rest: unknown[]) => {
+          if (swap !== undefined && path.endsWith(join("swap", "note.md"))) {
+            const made = swap;
+            swap = undefined;
+            await made();
+          }
+          return (value as (...args: unknown[]) => unknown).call(target, path, ...rest);
+        };
+      },
+    });
+    await host.close();
+    host = await createFolderHost({ dir: place, user: KIT_SEED.scope.user, env: racing });
+    const seen: Record<string, string | null> = {};
+    for (const [where, made] of [["folder", folder], ["file", file]] as const) {
+      swap = made;
+      const read = await host.files.read(scope, "@global/swap/note.md");
+      seen[`${where} read`] = read.status === "read" ? read.text : null;
+      await back();
+      swap = made;
+      const bytes = await host.files.readBytes(scope, "@global/swap/note.md");
+      seen[`${where} bytes`] = bytes.status === "bytes" ? new TextDecoder().decode(bytes.data) : null;
+      await back();
+      swap = made;
+      const grep = await host.files.find(scope, { by: "grep", pattern: "oil store", path: "@global/swap" });
+      seen[`${where} grep`] = hitsOf(grep).map((hit) => hit.text ?? "").join("") || null;
+      await back();
+    }
+    expect(Object.values(seen).filter((text) => text?.includes("oil store") === true)).toEqual([]);
   });
 
   test("another chat, the levels' own chats, the shipped folder and the host's records are outside the view", async () => {

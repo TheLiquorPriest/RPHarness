@@ -33,9 +33,8 @@ export async function writeJson(disk: HostDisk, path: string, value: unknown, mo
 
 /**
  * Lines appended to files, each file's in the order given, without the caller waiting: each line
- * waits for the line given before it to the same file, then appends in the file's own turn of
- * changes (`HostDisk.one`, whose turns follow the order their paths resolve in, not the order
- * given). A line that cannot be written is reported to `failed`, and the lines after it still go.
+ * takes its place as it is given and appends in its file's turn (`HostDisk.one`). A line that
+ * cannot be written is reported to `failed`, and the lines after it still go.
  *
  * An append costs about a sixth more than it did on Node's own calls, for two things of Pi's that
  * stay as they are: the queue resolves the file's canonical path at each call (a `realpath`, about
@@ -45,8 +44,8 @@ export async function writeJson(disk: HostDisk, path: string, value: unknown, mo
 export class Appender {
   readonly #disk: HostDisk;
   readonly #failed: (path: string, error: unknown) => void;
-  /** Each file's last line given, until it is written. */
-  readonly #tails = new Map<string, Promise<void>>();
+  /** The lines given and not yet written. */
+  readonly #pending = new Set<Promise<void>>();
 
   constructor(disk: HostDisk, failed: (path: string, error: unknown) => void) {
     this.#disk = disk;
@@ -55,17 +54,14 @@ export class Appender {
 
   line(path: string, value: unknown): void {
     const text = `${JSON.stringify(value)}\n`;
-    const before = this.#tails.get(path) ?? Promise.resolve();
-    const written = before.then(() => this.#disk.one(path, () => this.#disk.append(path, text))).catch((error: unknown) => this.#failed(path, error));
-    this.#tails.set(path, written);
-    void written.then(() => {
-      if (this.#tails.get(path) === written) this.#tails.delete(path);
-    });
+    const written = this.#disk.one(path, () => this.#disk.append(path, text)).catch((error: unknown) => this.#failed(path, error));
+    this.#pending.add(written);
+    void written.then(() => this.#pending.delete(written));
   }
 
   /** Resolves once every line given so far is written. */
   async flush(): Promise<void> {
-    while (this.#tails.size > 0) await Promise.all([...this.#tails.values()]);
+    while (this.#pending.size > 0) await Promise.all([...this.#pending]);
   }
 }
 

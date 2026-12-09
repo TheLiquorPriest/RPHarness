@@ -504,40 +504,45 @@ export function folderFiles(site: Site, log: Log): FilesPort {
 
     watch,
 
-    async write(scope, path, op, by) {
-      const loc = await locationOf(scope);
-      const lookup = await locate(d, loc, path);
-      if (!lookup.ok) return refusal(scope, lookup.path, lookup.reason, by);
-      // The owner's own press writes the global level's config file, and, with a chat in view, the chat's; nothing else.
-      if (by === "owner") {
-        const configs = folderLayers().flatMap((layer) => (layer.config !== undefined && (layer.level === "global" || (layer.level === "chat" && namesChat(scope))) ? [`${layer.mount}${layer.config}`] : []));
-        if (!configs.includes(lookup.at.path)) return refusal(scope, lookup.at.path, lookup.at.level === "chat" ? "yours" : "mounted", by);
-        return d.one(lookup.at.disk, async () => {
+    write(scope, path, op, by) {
+      // The write takes its place as it is asked, before its file is found, so the writes of one file run in the order asked; an agent's turn's journal takes its turn in the same place.
+      return d.inOrder(async (place) => {
+        const loc = await locationOf(scope);
+        const lookup = await locate(d, loc, path);
+        if (!lookup.ok) return refusal(scope, lookup.path, lookup.reason, by);
+        // The owner's own press writes the global level's config file, and, with a chat in view, the chat's; nothing else.
+        if (by === "owner") {
+          const configs = folderLayers().flatMap((layer) => (layer.config !== undefined && (layer.level === "global" || (layer.level === "chat" && namesChat(scope))) ? [`${layer.mount}${layer.config}`] : []));
+          if (!configs.includes(lookup.at.path)) return refusal(scope, lookup.at.path, lookup.at.level === "chat" ? "yours" : "mounted", by);
+          return place.one(lookup.at.disk, async () => {
+            const again = await locate(d, loc, path);
+            if (!again.ok) return refusal(scope, again.path, again.reason, by);
+            return (await apply(d, again.at, op, running, false)).result;
+          });
+        }
+        // With no chat in view, what is found is a level every chat shares, no one's to write through the port; save a job's own notes and session folder.
+        const run = runOf(scope);
+        if (run === undefined || (run.chat === undefined && lookup.at.level !== "chat")) return refusal(scope, lookup.at.path, "mounted", by);
+        const places = await placesFor(run, by === "harness" ? undefined : by);
+        const reason = refusalFor(lookup.at, writableFor(places, by));
+        if (reason !== undefined) return refusal(scope, lookup.at.path, reason, by);
+        const journal = by !== "harness" && run.turn !== undefined ? journalPath(site, run.chat, run.turn) : undefined;
+        const [file, journalTurn] = await place.turns(journal === undefined ? [lookup.at.disk] : [lookup.at.disk, journal]);
+        return file!.run(async () => {
+          // Found again in this file's turn, so a write that waited sees what the one before it left.
           const again = await locate(d, loc, path);
           if (!again.ok) return refusal(scope, again.path, again.reason, by);
-          return (await apply(d, again.at, op, running, false)).result;
+          // An agent's write in a turn keeps the file's old text in the turn's journal; any other append runs on the file's running hash. What RPH keeps in the agent's own folder under its `cache/`, written as that agent, is not the turn's: a drop or a swipe never takes away a whole a line points at.
+          const journaled = journal !== undefined && !(places.own !== undefined && again.at.path.startsWith(`${places.own}${OWN_KEPT}`));
+          const { result, old } = await apply(d, again.at, op, running, journaled);
+          if (result.status === "written" && journaled && journalTurn !== undefined && typeof by === "object") {
+            // The bytes before, as text where they are UTF-8 and in base64 where they are not, so that putting them back gives them as they were.
+            const text = old === null ? null : utf8Of(old);
+            const line: JournalLine = old === null || text !== undefined ? { agent: by, path: result.path, before: text ?? null, after: result.hash } : { agent: by, path: result.path, before: Buffer.from(old).toString("base64"), base64: true, after: result.hash };
+            await journalTurn.run(() => d.append(journal, `${JSON.stringify(line)}\n`));
+          }
+          return result;
         });
-      }
-      // With no chat in view, what is found is a level every chat shares, no one's to write through the port; save a job's own notes and session folder.
-      const run = runOf(scope);
-      if (run === undefined || (run.chat === undefined && lookup.at.level !== "chat")) return refusal(scope, lookup.at.path, "mounted", by);
-      const places = await placesFor(run, by === "harness" ? undefined : by);
-      const reason = refusalFor(lookup.at, writableFor(places, by));
-      if (reason !== undefined) return refusal(scope, lookup.at.path, reason, by);
-      return d.one(lookup.at.disk, async () => {
-        // Found again in this file's turn, so a write that waited sees what the one before it left.
-        const again = await locate(d, loc, path);
-        if (!again.ok) return refusal(scope, again.path, again.reason, by);
-        // An agent's write in a turn keeps the file's old text in the turn's journal; any other append runs on the file's running hash. What RPH keeps in the agent's own folder under its `cache/`, written as that agent, is not the turn's: a drop or a swipe never takes away a whole a line points at.
-        const journaled = by !== "harness" && run.turn !== undefined && !(places.own !== undefined && again.at.path.startsWith(`${places.own}${OWN_KEPT}`));
-        const { result, old } = await apply(d, again.at, op, running, journaled);
-        if (result.status === "written" && journaled && typeof by === "object" && run.turn !== undefined) {
-          // The bytes before, as text where they are UTF-8 and in base64 where they are not, so that putting them back gives them as they were.
-          const text = old === null ? null : utf8Of(old);
-          const line: JournalLine = old === null || text !== undefined ? { agent: by, path: result.path, before: text ?? null, after: result.hash } : { agent: by, path: result.path, before: Buffer.from(old).toString("base64"), base64: true, after: result.hash };
-          await d.append(journalPath(site, run.chat, run.turn), `${JSON.stringify(line)}\n`);
-        }
-        return result;
       });
     },
   };

@@ -54,7 +54,7 @@ export function folderApprovals(site: Site, log: Log): FolderApprovals {
       const raw: unknown = await readJson(site.disk, answered);
       if (isRecord(raw) && typeof raw.go === "boolean" && deliver !== undefined) {
         const said: ApprovalAnswer = raw.go ? { go: true } : { go: false, ...(typeof raw.reason === "string" && raw.reason.trim() !== "" ? { reason: raw.reason } : {}) };
-        await site.disk.remove(answered, true);
+        await site.disk.one(answered, () => site.disk.remove(answered, true));
         const delivered = await deliver.approvals.answer(user, id, said).catch((error: unknown) => {
           log.warn("An answer to a question could not be handed to the harness.", { question: id, error: error instanceof Error ? error.message : String(error) });
           return undefined;
@@ -85,8 +85,11 @@ export function folderApprovals(site: Site, log: Log): FolderApprovals {
 
     async asked(scope, ask) {
       const base = asksBase(site, scope);
-      await site.disk.folder(join(base, "answers"));
-      await writeJson(site.disk, join(base, "asks", `${questionFile(ask.id)}.json`), ask);
+      const file = join(base, "asks", `${questionFile(ask.id)}.json`);
+      await site.disk.one(file, async () => {
+        await site.disk.folder(join(base, "answers"));
+        await writeJson(site.disk, file, ask);
+      });
       if (!looking.has(ask.id)) {
         looking.add(ask.id);
         void look(base, scope.user, ask.id);
@@ -97,8 +100,11 @@ export function folderApprovals(site: Site, log: Log): FolderApprovals {
     async settled(scope, id, _how) {
       const base = asksBase(site, scope);
       looking.delete(id);
-      await site.disk.remove(join(base, "asks", `${questionFile(id)}.json`), true);
-      await site.disk.remove(join(base, "answers", `${questionFile(id)}.json`), true);
+      const files = [join(base, "asks", `${questionFile(id)}.json`), join(base, "answers", `${questionFile(id)}.json`)];
+      await site.disk.inOrder(async (place) => {
+        const turns = await place.turns(files);
+        for (const [i, file] of files.entries()) await turns[i]!.run(() => site.disk.remove(file, true));
+      });
     },
   };
 }

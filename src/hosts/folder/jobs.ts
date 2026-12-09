@@ -51,11 +51,13 @@ export function folderJobs(site: Site): JobRecords {
       return stem === undefined ? undefined : read(disk, folder, stem);
     },
 
-    async set(scope, job) {
-      const folder = await folderOf(scope);
-      checked(job.id);
-      const file = join(folder, `${stemOf(job)}${SUFFIX}`);
-      await disk.one(file, () => writeJson(disk, file, job as unknown as JsonValue));
+    set(scope, job) {
+      return disk.inOrder(async (place) => {
+        const folder = await folderOf(scope);
+        checked(job.id);
+        const file = join(folder, `${stemOf(job)}${SUFFIX}`);
+        await place.one(file, () => writeJson(disk, file, job as unknown as JsonValue));
+      });
     },
 
     async list(scope, query: JobQuery): Promise<JobPage> {
@@ -81,16 +83,14 @@ export function folderJobs(site: Site): JobRecords {
       return { jobs, ...(more && last !== undefined ? { next: last } : {}) };
     },
 
-    async prune(scope, before) {
-      const folder = await folderOf(scope);
-      let removed = 0;
-      for (const stem of await stems(disk, folder)) {
-        if (Number(stem.slice(0, stem.indexOf("~"))) >= before) continue;
-        const file = join(folder, `${stem}${SUFFIX}`);
-        await disk.one(file, () => disk.remove(file, true));
-        removed += 1;
-      }
-      return removed;
+    prune(scope, before) {
+      return disk.inOrder(async (place) => {
+        const folder = await folderOf(scope);
+        const files = (await stems(disk, folder)).filter((stem) => Number(stem.slice(0, stem.indexOf("~"))) < before).map((stem) => join(folder, `${stem}${SUFFIX}`));
+        const turns = await place.turns(files);
+        for (const [i, file] of files.entries()) await turns[i]!.run(() => disk.remove(file, true));
+        return files.length;
+      });
     },
   };
 }

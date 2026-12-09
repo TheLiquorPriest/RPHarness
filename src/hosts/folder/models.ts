@@ -16,19 +16,21 @@ export function folderModels(site: Site): ModelsPort {
 
   return {
     loadConnections: async (scope) => (await readJson(site.disk, await connectionsOf(scope))) ?? null,
-    saveConnections: async (scope, doc) => {
-      const file = await connectionsOf(scope);
-      await disk.one(file, () => writeJson(disk, file, doc));
-    },
+    saveConnections: (scope, doc) =>
+      disk.inOrder(async (place) => {
+        const file = await connectionsOf(scope);
+        await place.one(file, () => writeJson(disk, file, doc));
+      }),
     loadSecrets: async (scope) => (await readJson(site.disk, join(await secretsFolderOf(scope), "secrets.json"))) ?? null,
-    saveSecrets: async (scope, doc) => {
-      const folder = await secretsFolderOf(scope);
-      const file = join(folder, "secrets.json");
-      // The folder is made only its owner may enter, and the file only he may read, each from its making on (a file written whole is a new file each time).
-      await disk.one(file, async () => {
-        await disk.folder(folder, 0o700);
-        await writeJson(disk, file, doc, 0o600);
-      });
-    },
+    saveSecrets: (scope, doc) =>
+      disk.inOrder(async (place) => {
+        const folder = await secretsFolderOf(scope);
+        const file = join(folder, "secrets.json");
+        // The folder is made only its owner may enter, and the file only he may read, each from its making on (a file written whole is a new file each time).
+        await place.one(file, async () => {
+          await disk.folder(folder, 0o700);
+          await writeJson(disk, file, doc, 0o600);
+        });
+      }),
   };
 }

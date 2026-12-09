@@ -73,3 +73,38 @@ describe("a path looked at", () => {
     expect(await disk.look(dir, ["tree", "gone", "a.md"])).toEqual({ is: "none" });
   });
 });
+
+describe("changes asked in order", () => {
+  test("two changes of one file asked back to back, under two spellings of its path or after a door found it, run in the order asked", async () => {
+    const disk = hostDisk(machineEnv({ cwd: dir }), { flushFolders: false });
+    await mkdir(join(dir, "notes"));
+    const ran: string[] = [];
+    for (let i = 0; i < 40; i++) {
+      const file = join(dir, "notes", `n${i}.md`);
+      // A door that finds its file first, taking its own time, holds its place from when it was asked.
+      const found = (path: string) => readdir(join(dir, "notes")).then(() => path);
+      await Promise.all([
+        disk.one(file, async () => void ran.push(`${i} first`)),
+        disk.one(join(dir, "notes", "..", "notes", `n${i}.md`), async () => void ran.push(`${i} second`)),
+        disk.inOrder(async (place) => place.one(await found(file), async () => void ran.push(`${i} third`))),
+        disk.one(file, async () => void ran.push(`${i} fourth`)),
+      ]);
+    }
+    expect(ran).toEqual(Array.from({ length: 40 }, (_, i) => [`${i} first`, `${i} second`, `${i} third`, `${i} fourth`]).flat());
+  });
+
+  test("a door that ends without its turn lets the changes asked after it go on", async () => {
+    const disk = hostDisk(machineEnv({ cwd: dir }), { flushFolders: false });
+    const file = join(dir, "a.md");
+    const refused = disk.inOrder(async () => {
+      throw new Error("Fixture: refused before its turn.");
+    });
+    const taken = disk.inOrder(async (place) => {
+      await place.turns([file, join(dir, "b.md")]);
+      return "two turns taken, none run";
+    });
+    await expect(refused).rejects.toThrow("Fixture: refused before its turn.");
+    expect(await taken).toBe("two turns taken, none run");
+    expect(await disk.one(file, async () => "after")).toBe("after");
+  });
+});

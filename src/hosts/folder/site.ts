@@ -83,6 +83,7 @@ export class Site {
   async #keepName(folder: string, user: string): Promise<void> {
     const file = join(folder, "user.json");
     const found = (await readJson(this.disk, file)) as { user?: unknown } | undefined;
+    // Written outside a file's turn: a door finds its user's folder after it took its place, so a turn here would wait on that place. Only the first use writes it, and every other use waits for that one write.
     if (found === undefined) await writeJson(this.disk, file, { user });
     else if (found.user !== user) throw new Error(`The folder ${folder} is kept for the user ${JSON.stringify(found.user)}, not for ${JSON.stringify(user)}.`);
   }

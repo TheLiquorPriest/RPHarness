@@ -44,13 +44,16 @@ export async function readSwitches(site: Site): Promise<SwitchesFile> {
 
 /** Switches a thing on for a user (its exact target), or off, and writes the file: the operator's own act, from the host's command line. */
 export async function setSwitch(site: Site, user: string, thing: Switchable, state: "on" | "off"): Promise<void> {
-  const file = await readSwitches(site);
-  const same = (e: SwitchEntry): boolean => e.kind === thing.kind && e.name === thing.name;
-  const on = file.on.filter((e) => !(same(e) && (e.user === undefined || e.user === user)));
-  const off = file.off.filter((e) => !same(e));
-  if (state === "on") on.push({ kind: thing.kind, name: thing.name, target: thing.target, user });
-  else off.push({ kind: thing.kind, name: thing.name });
-  await writeJson(site.disk, switchesPath(site), { on, off });
+  const path = switchesPath(site);
+  await site.disk.one(path, async () => {
+    const file = await readSwitches(site);
+    const same = (e: SwitchEntry): boolean => e.kind === thing.kind && e.name === thing.name;
+    const on = file.on.filter((e) => !(same(e) && (e.user === undefined || e.user === user)));
+    const off = file.off.filter((e) => !same(e));
+    if (state === "on") on.push({ kind: thing.kind, name: thing.name, target: thing.target, user });
+    else off.push({ kind: thing.kind, name: thing.name });
+    await writeJson(site.disk, path, { on, off });
+  });
 }
 
 export function folderSwitches(site: Site): SwitchesPort {

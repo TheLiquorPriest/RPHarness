@@ -35,25 +35,29 @@ export function folderStore(site: Site): StorePort {
   return {
     get: async (scope, key) => (await readJson(disk, await fileOf(scope, key))) as JsonValue | undefined,
 
-    set: async (scope, key, value) => {
-      const file = await fileOf(scope, key);
-      await disk.one(file, () => writeJson(disk, file, value));
-    },
+    // Each change takes its place as it is asked, before its file is found, so changes of one key run in the order asked.
+    set: (scope, key, value) =>
+      disk.inOrder(async (place) => {
+        const file = await fileOf(scope, key);
+        await place.one(file, () => writeJson(disk, file, value));
+      }),
 
-    update: async (scope, key, change) => {
-      const file = await fileOf(scope, key);
-      return disk.one(file, async () => {
-        const next = change((await readJson(disk, file)) as JsonValue | undefined);
-        if (next === undefined) await disk.remove(file, true);
-        else await writeJson(disk, file, next);
-        return next;
-      });
-    },
+    update: (scope, key, change) =>
+      disk.inOrder(async (place) => {
+        const file = await fileOf(scope, key);
+        return place.one(file, async () => {
+          const next = change((await readJson(disk, file)) as JsonValue | undefined);
+          if (next === undefined) await disk.remove(file, true);
+          else await writeJson(disk, file, next);
+          return next;
+        });
+      }),
 
-    delete: async (scope, key) => {
-      const file = await fileOf(scope, key);
-      await disk.one(file, () => disk.remove(file, true));
-    },
+    delete: (scope, key) =>
+      disk.inOrder(async (place) => {
+        const file = await fileOf(scope, key);
+        await place.one(file, () => disk.remove(file, true));
+      }),
 
     list: async (scope, prefix) => (await keys(join(await site.userFolder(scope), "store"), "")).filter((k) => k.startsWith(prefix)),
 

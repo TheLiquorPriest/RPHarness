@@ -59,9 +59,13 @@ export function folderLore(site: Site): LorePort {
    */
   async function keepIndex(scope: Scope, all: readonly LoreEntry[]): Promise<void> {
     const lines = ["# Lore index", "", ...all.map((e) => `- ${e.id}: ${e.title} (${e.source})${e.keys.length > 0 ? ` keys: ${e.keys.join(", ")}` : ""}`), ""].join("\n");
-    const path = join(await site.chatFolder(scope), "LORE-INDEX.md");
-    const now = await site.disk.text(path).catch(() => undefined);
-    if (now !== lines) await site.disk.replace(path, lines);
+    await site.disk.inOrder(async (place) => {
+      const path = join(await site.chatFolder(scope), "LORE-INDEX.md");
+      await place.one(path, async () => {
+        const now = await site.disk.text(path).catch(() => undefined);
+        if (now !== lines) await site.disk.replace(path, lines);
+      });
+    });
   }
 
   return {

@@ -8,6 +8,7 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import type { Clock, RunScope, Scope, TurnEvents } from "../../contract/index";
+import type { Turn } from "../disk";
 import { readLines, sha256 } from "./disk";
 import { journalPath } from "./files";
 import type { JournalLine } from "./shape";
@@ -21,8 +22,11 @@ export function eventsPath(site: Site, scope: RunScope): string {
 }
 
 export function folderEvents(site: Site, clock: Clock): TurnEvents {
-  async function keep(scope: RunScope, kind: string, fields: Record<string, unknown>): Promise<void> {
-    await site.disk.append(eventsPath(site, scope), `${JSON.stringify({ at: clock.now(), scope, kind, ...fields })}\n`);
+  /** Keeps an event in the order told: in the file's turn taken now, or in `turn`, taken by its door. */
+  async function keep(scope: RunScope, kind: string, fields: Record<string, unknown>, turn?: Turn): Promise<void> {
+    const path = eventsPath(site, scope);
+    const append = () => site.disk.append(path, `${JSON.stringify({ at: clock.now(), scope, kind, ...fields })}\n`);
+    await (turn !== undefined ? turn.run(append) : site.disk.one(path, append));
   }
 
   return {
@@ -38,10 +42,15 @@ export function folderEvents(site: Site, clock: Clock): TurnEvents {
 
     gapCheck: (scope, check) => keep(scope, "gapCheck", { check }),
 
-    async dropStaged(scope, agent) {
-      site.check(scope);
-      const { restored, kept } = scope.turn === undefined ? { restored: [], kept: [] } : await putBack(site, scope, scope.turn, (line) => line.agent.id === agent.id);
-      await keep(scope, "dropStaged", { agent, restored, kept });
+    dropStaged(scope, agent) {
+      // Its files and its event take their turns in the place it was asked in.
+      return site.disk.inOrder(async (place) => {
+        site.check(scope);
+        const plan = scope.turn === undefined ? { back: [], paths: [] } : await backPlan(site, scope, scope.turn, (line) => line.agent.id === agent.id);
+        const [event, ...back] = await place.turns([eventsPath(site, scope), ...plan.back.map((b) => b.disk)]);
+        const { restored, kept } = await putBack(site, plan, back);
+        await keep(scope, "dropStaged", { agent, restored, kept }, event);
+      });
     },
 
     ruleFired: (scope, firing) => keep(scope, "ruleFired", { firing }),
@@ -63,13 +72,18 @@ export function folderEvents(site: Site, clock: Clock): TurnEvents {
   };
 }
 
+/** What a put back puts back: each file found, with its text before the first write and its hash after the last; and every path the journal names, in its order (one found nowhere a write may go is kept). */
+export interface BackPlan {
+  back: { path: string; disk: string; is: "file" | "folder" | "none"; before: string | Uint8Array | null; after: string | null }[];
+  paths: string[];
+}
+
 /**
- * Puts back what the journal of a turn says agents wrote there, of the writes `which` picks: each
- * file as it was before the first of them, unless someone changed it after the last, when it is kept.
+ * What the journal of a turn says agents wrote there, of the writes `which` picks, each file found
+ * where it is now; nothing is changed. `putBack` puts it back in the files' turns.
  */
-export async function putBack(site: Site, scope: Scope, turn: string, which: (line: JournalLine) => boolean): Promise<{ restored: string[]; kept: string[] }> {
-  const restored: string[] = [];
-  const kept: string[] = [];
+export async function backPlan(site: Site, scope: Scope, turn: string, which: (line: JournalLine) => boolean): Promise<BackPlan> {
+  const plan: BackPlan = { back: [], paths: [] };
   const journal = journalPath(site, scope.chat, turn);
   const writes = new Map<string, { before: string | Uint8Array | null; after: string | null }>();
   for (const [i, raw] of (await readLines(site.disk, journal)).entries()) {
@@ -82,21 +96,26 @@ export async function putBack(site: Site, scope: Scope, turn: string, which: (li
   }
   const loc = await site.location(scope);
   for (const [path, w] of writes) {
+    plan.paths.push(path);
     const lookup = await locate(site.disk, loc, path);
-    if (!lookup.ok) {
-      kept.push(path);
-      continue;
-    }
-    const at = lookup.at;
-    const done = await site.disk.one(at.disk, async () => {
-      const data = at.is === "file" ? await site.disk.bytes(at.disk) : undefined;
+    if (lookup.ok) plan.back.push({ path, disk: lookup.at.disk, is: lookup.at.is, before: w.before, after: w.after });
+  }
+  return plan;
+}
+
+/** Puts back each file of `plan` in its turn (`turns`, one for each of `plan.back`, in order) as it was before the first write, unless someone changed it after the last, when it is kept. */
+export async function putBack(site: Site, plan: BackPlan, turns: readonly Turn[]): Promise<{ restored: string[]; kept: string[] }> {
+  const done = new Set<string>();
+  for (const [i, w] of plan.back.entries()) {
+    const back = await turns[i]!.run(async () => {
+      const data = w.is === "file" ? await site.disk.bytes(w.disk) : undefined;
       const now = data === undefined ? null : sha256(data);
       if (now !== w.after) return false;
-      if (w.before === null) await site.disk.remove(at.disk, true);
-      else await site.disk.replace(at.disk, w.before);
+      if (w.before === null) await site.disk.remove(w.disk, true);
+      else await site.disk.replace(w.disk, w.before);
       return true;
     });
-    (done ? restored : kept).push(path);
+    if (back) done.add(w.path);
   }
-  return { restored, kept };
+  return { restored: plan.paths.filter((path) => done.has(path)), kept: plan.paths.filter((path) => !done.has(path)) };
 }

@@ -50,7 +50,7 @@ import { folderNames, folderTurns } from "./turns";
 import { type ExecutionEnv, type HostDisk, hostDisk, machineEnv } from "../disk";
 import { Appender, safeId, sha256, writeJson } from "./disk";
 import { diskConfig } from "./config";
-import { folderEvents, putBack } from "./events";
+import { backPlan, folderEvents, putBack } from "./events";
 import { JOBS_FOLDER, NOTES_FOLDER, SESSIONS_FOLDER } from "./view";
 import { folderFacts } from "./facts";
 import { folderFiles } from "./files";
@@ -162,19 +162,28 @@ export async function createFolderHost(options: FolderHostOptions): Promise<Fold
         }
       : {}),
 
-    async givePrompt(scope, prompt, parent) {
-      await site.chat(scope);
-      if (scope.turn === undefined) throw new Error("A prompt is given for a turn, and this scope names none.");
-      const path = promptPath(site, scope.chat, scope.turn);
-      await writeJson(site.disk, path, givenPrompt(path, prompt));
-      await turns.asked({ ...scope, turn: scope.turn }, parent);
+    givePrompt(scope, prompt, parent) {
+      // The prompt's file and the line of turns take their turns in the place it was given in.
+      return site.disk.inOrder(async (place) => {
+        await site.chat(scope);
+        if (scope.turn === undefined) throw new Error("A prompt is given for a turn, and this scope names none.");
+        const path = promptPath(site, scope.chat, scope.turn);
+        const kept = givenPrompt(path, prompt);
+        const [given, line] = await place.turns([path, turns.path(scope.chat)]);
+        await given!.run(() => writeJson(site.disk, path, kept));
+        await turns.asked({ ...scope, turn: scope.turn }, parent, line);
+      });
     },
 
-    async turnLeft(scope) {
-      await site.chat(scope);
-      if (scope.turn === undefined) throw new Error("A turn leaves the path, and this scope names none.");
-      await turns.left({ ...scope, turn: scope.turn });
-      return putBack(site, scope, scope.turn, (line) => line.path.startsWith(`${NOTES_FOLDER}/`));
+    turnLeft(scope) {
+      return site.disk.inOrder(async (place) => {
+        await site.chat(scope);
+        if (scope.turn === undefined) throw new Error("A turn leaves the path, and this scope names none.");
+        const plan = await backPlan(site, scope, scope.turn, (line) => line.path.startsWith(`${NOTES_FOLDER}/`));
+        const [line, ...back] = await place.turns([turns.path(scope.chat), ...plan.back.map((b) => b.disk)]);
+        await turns.left({ ...scope, turn: scope.turn }, line);
+        return putBack(site, plan, back);
+      });
     },
 
     close: () => appender.flush(),

@@ -183,7 +183,7 @@ class Played {
   }
 
   async keep(line: Line): Promise<void> {
-    await this.site.disk.append(this.messagesPath, `${JSON.stringify(line)}\n`);
+    await this.site.disk.one(this.messagesPath, () => this.site.disk.append(this.messagesPath, `${JSON.stringify(line)}\n`));
   }
 
   /** The scene's session: the newest open one of the chat's, or a new one where none is open. */
@@ -449,7 +449,8 @@ async function answer(p: Played, args: readonly string[]): Promise<void> {
   // The question's files are kept under a digest of its id; the process that keeps it reads the answer and hands it on.
   for (const base of bases) {
     if ((await readJson(p.site.disk, join(base, "asks", `${questionFile(call)}.json`))) === undefined) continue;
-    await writeJson(p.site.disk, join(base, "answers", `${questionFile(call)}.json`), word === "yes" ? { go: true } : { go: false, ...(reason.length > 0 ? { reason: reason.join(" ") } : {}) });
+    const answer = join(base, "answers", `${questionFile(call)}.json`);
+    await p.site.disk.one(answer, () => writeJson(p.site.disk, answer, word === "yes" ? { go: true } : { go: false, ...(reason.length > 0 ? { reason: reason.join(" ") } : {}) }));
     return out(`Answered ${call}: ${word}.`);
   }
   throw new Usage(`No question ${call} waits.`);
@@ -462,7 +463,8 @@ async function copyTree(disk: HostDisk, from: string, to: string): Promise<void>
     if (entry.kind === "directory") await copyTree(disk, join(from, entry.name), join(to, entry.name));
     else if (entry.kind === "file") {
       const data = await disk.bytes(join(from, entry.name));
-      if (data !== undefined) await disk.replace(join(to, entry.name), data);
+      const file = join(to, entry.name);
+      if (data !== undefined) await disk.one(file, () => disk.replace(file, data));
     }
   }
 }
@@ -510,12 +512,17 @@ async function run(argv: readonly string[]): Promise<number> {
         break;
       }
       case "swipe": {
-        const lines = await p.messages();
-        const last = lines.at(-1);
-        if (last === undefined) throw new Usage("The chat has no message to answer.");
-        if (last.role === "assistant" && last.turn !== undefined) {
+        // The chat's last reply is taken off in the messages' turn, read and written there.
+        const swiped = await p.site.disk.one(p.messagesPath, async () => {
+          const lines = await p.messages();
+          const last = lines.at(-1);
+          if (last === undefined) throw new Usage("The chat has no message to answer.");
+          if (last.role !== "assistant" || last.turn === undefined) return undefined;
           await p.site.disk.replace(p.messagesPath, lines.slice(0, -1).map((m) => `${JSON.stringify(m)}\n`).join(""));
-          const left = { ...(await p.scope()), turn: last.turn };
+          return last.turn;
+        });
+        if (swiped !== undefined) {
+          const left = { ...(await p.scope()), turn: swiped };
           await p.harness.turnLeft(left);
           await p.host.turnLeft(left);
           if (!(await p.play("swipe"))) code = 1;

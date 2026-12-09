@@ -7,14 +7,16 @@
 // the shipped level, whose file is the host's to mend, a problem of the file at the key's line, which
 // says where the key lives now. A carried key is neither. Where a key now lives is its setting's own
 // declaration (`SettingDef.file`); a name that moved is the new name there, the key as he wrote it.
-// A key with no single place now (an agent's whole `agents.<name>`, a mapping whose keys went to more
-// than one place, a key that was never a setting) is logged alone.
+// A key with no single place now is said with why: a whole entry of settings written as no mapping
+// (an agent's whole `agents.<name>`, a mapping whose keys went to more than one place), which names no
+// one setting, or a key that never was a setting.
 
 import type { CarriedKey, FileProblem, JsonObject, JsonValue, LayerLevel, Log, Scope, SettingDef, UserScope } from "../../contract";
 import type { Guidance } from "../../files/api";
 import { ALL_FOLDER, KeyLines, LANE_FOLDER, TIER_FOLDER } from "../../files/folder";
 import type { Moves } from "../../files/moved";
 import { AGENTS } from "./agents";
+import { valueWords } from "./check";
 import { CALLS } from "./calls";
 import { DEFINITION, isNamed, KEY, PROFILE, SELECTOR } from "./entry";
 import { type LevelConfig, settingLevels, type SettingsHost } from "./index";
@@ -30,10 +32,12 @@ const DECLARED: readonly { parts: readonly string[]; file: NonNullable<SettingDe
 const WORDS = {
   agent: (key: string, place: string, file: string) => `\`${key}\` is set here, where it is no longer read. What an agent runs on is kept in the agents' own files now: this is \`${place}\` in \`${file}\`, at this level.`,
   profile: (key: string, field: string, folder: string) => `\`${key}\` is set here, where it is no longer read. A profile is a folder now, under \`.profiles/\` at your own level: this is \`${field}\` in its \`${folder}/config.yml\`.`,
+  entry: (key: string, value: string) => `\`${key}\` is set here, where it is no longer read. Written as ${value} it names no one setting, so it has no place in the agents' own files or in a profile's folder.`,
+  never: (key: string) => `\`${key}\` is set here, where it is no longer read, and it never was a setting.`,
   log: "A config file sets a key where it is no longer read.",
 };
 
-/** A key of a config file that is no longer read and no record holds: its level, its file and line, the key as written, its value, and where it lives now where it has one place. */
+/** A key of a config file that is no longer read and no record holds: its level, its file and line, the key as written, its value, and where it lives now where it has one place; else why it has none. */
 export interface Unread {
   readonly level: LayerLevel;
   readonly file: string;
@@ -42,6 +46,8 @@ export interface Unread {
   readonly value: JsonValue;
   /** Its file under the agents' folder (`co-gm/config.yml`, `_all/config.yml`) and its key there with its section; for a profile's row, the profile, its row's folder's `config.yml` and the field. */
   readonly now?: { readonly file: string; readonly key: string; readonly profile?: string };
+  /** Where it has no place: `entry`, a whole entry of settings written as no mapping (an agent's, `agents`, `jobs`, a profile's, a row, a session's), which names no one setting; `never`, a key that never was a setting. */
+  readonly none?: "entry" | "never";
 }
 
 function isMapping(value: JsonValue | undefined): value is JsonObject {
@@ -96,10 +102,10 @@ export function unreadKeys(levels: readonly LevelConfig[], carried: readonly Car
   const out: Unread[] = [];
   for (const level of levels) {
     const lines = new KeyLines(level.lines);
-    const unit = (path: readonly string[], value: JsonValue, now: Unread["now"]): void => {
+    const unit = (path: readonly string[], value: JsonValue, now: Unread["now"], none?: Unread["none"]): void => {
       if (carriedAt(carried, level.level, path, value)) return;
       const line = lines.line(path);
-      out.push({ level: level.level, file: level.path, ...(line !== undefined ? { line } : {}), key: path, value, ...(now !== undefined ? { now } : {}) });
+      out.push({ level: level.level, file: level.path, ...(line !== undefined ? { line } : {}), key: path, value, ...(now !== undefined ? { now } : none !== undefined ? { none } : {}) });
     };
     const walk = (path: readonly string[], value: JsonValue): void => {
       const exact = DECLARED.find((one) => one.parts.length === path.length && matches(one.parts, path));
@@ -109,7 +115,8 @@ export function unreadKeys(levels: readonly LevelConfig[], carried: readonly Car
         for (const [key, inner] of Object.entries(value)) walk([...path, key], inner);
         return;
       }
-      // A mapping of keys whose keys all went to one mapping of one file (`limits`, `sampling`) lives there whole.
+      if (under.length === 0) return unit(path, value, undefined, "never");
+      // A mapping of keys whose keys all went to one mapping of one file (`limits`, `sampling`) is taken back there whole by its `~`.
       const stems = under.map((one) => {
         const tail = one.parts.slice(path.length);
         const key = one.file.key.split(".");
@@ -117,8 +124,9 @@ export function unreadKeys(levels: readonly LevelConfig[], carried: readonly Car
         return fits ? { file: one.file, stem: key.slice(0, key.length - tail.length) } : undefined;
       });
       const first = stems[0];
-      const one = first !== undefined && !first.stem.some(isNamed) && stems.every((s) => s !== undefined && s.file.file === first.file.file && s.stem.join(".") === first.stem.join("."));
-      unit(path, value, one && under[0] !== undefined ? placeOf(under[0].parts, first.file, first.stem, path, moves) : undefined);
+      const one = value === null && first !== undefined && !first.stem.some(isNamed) && stems.every((s) => s !== undefined && s.file.file === first.file.file && s.stem.join(".") === first.stem.join("."));
+      if (one && under[0] !== undefined) return unit(path, value, placeOf(under[0].parts, first.file, first.stem, path, moves));
+      unit(path, value, undefined, "entry");
     };
     for (const root of ROOTS) {
       const value = level.config[root];
@@ -128,11 +136,12 @@ export function unreadKeys(levels: readonly LevelConfig[], carried: readonly Car
   return out;
 }
 
-/** An unread key as the Files page shows it: at its file and line, saying where it lives now. None at the shipped level, whose file is the host's to mend, nor for a key with no one place. */
+/** An unread key as the Files page shows it: at its file and line, saying where it lives now, or why it has no place. None at the shipped level, whose file is the host's to mend. */
 export function unreadProblem(one: Unread): FileProblem | undefined {
-  if (one.level === "shipped" || one.now === undefined) return undefined;
+  if (one.level === "shipped") return undefined;
   const key = one.key.join(".");
-  const message = one.now.profile !== undefined ? WORDS.profile(key, one.now.key, one.now.file.slice(0, -"/config.yml".length)) : WORDS.agent(key, one.now.key, one.now.file);
+  const message =
+    one.now === undefined ? (one.none === "never" ? WORDS.never(key) : WORDS.entry(key, one.value === null ? "~" : valueWords(one.value))) : one.now.profile !== undefined ? WORDS.profile(key, one.now.key, one.now.file.slice(0, -"/config.yml".length)) : WORDS.agent(key, one.now.key, one.now.file);
   return { path: one.file, level: one.level, ...(one.line !== undefined ? { line: one.line } : {}), message };
 }
 

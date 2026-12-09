@@ -58,18 +58,30 @@ test("each key says the place it lives now: a job's profile in as.job, a session
   ]);
 });
 
-test("a key under a name that moved is said as he wrote it, in the file of the name the agent has now; a key with no one place now is logged alone; a shipped file's key is logged and is no problem", () => {
+test("a key under a name that moved is said as he wrote it, in the file of the name the agent has now; a whole entry written as no mapping, and a key that never was a setting, are said with why they have no place; a shipped file's key is logged and is no problem", () => {
   const moves = movesOf({ definitions: { "author-assistant": "co-writer" } });
   const chat = level("chat", "config.yml", 'agents:\n  author-assistant:\n    effort: "low"\n  scribe: ~\n  keeper:\n    jobs: ~\n    wick: 3\nprofiles:\n  quiet:\n    author-assistant:\n      effort: "high"\n    hushed: "all"\n');
   const shipped = level("shipped", "@shipped/config.yml", "agents:\n  gm-assistant:\n    jobs:\n      atOnce: 1\n");
   expect(report([shipped, chat], [], moves)).toEqual([
     ["@shipped/config.yml", 4, "agents.gm-assistant.jobs.atOnce", null],
     ["config.yml", 3, "agents.author-assistant.effort", "`agents.author-assistant.effort` is set here, where it is no longer read. What an agent runs on is kept in the agents' own files now: this is `effort` in `co-writer/config.yml`, at this level."],
-    ["config.yml", 4, "agents.scribe", null],
-    ["config.yml", 6, "agents.keeper.jobs", null],
-    ["config.yml", 7, "agents.keeper.wick", null],
+    ["config.yml", 4, "agents.scribe", "`agents.scribe` is set here, where it is no longer read. Written as ~ it names no one setting, so it has no place in the agents' own files or in a profile's folder."],
+    ["config.yml", 6, "agents.keeper.jobs", "`agents.keeper.jobs` is set here, where it is no longer read. Written as ~ it names no one setting, so it has no place in the agents' own files or in a profile's folder."],
+    ["config.yml", 7, "agents.keeper.wick", "`agents.keeper.wick` is set here, where it is no longer read, and it never was a setting."],
     ["config.yml", 11, "profiles.quiet.author-assistant.effort", "`profiles.quiet.author-assistant.effort` is set here, where it is no longer read. A profile is a folder now, under `.profiles/` at your own level: this is `effort` in its `co-writer/config.yml`."],
-    ["config.yml", 12, "profiles.quiet.hushed", null],
+    ["config.yml", 12, "profiles.quiet.hushed", '`profiles.quiet.hushed` is set here, where it is no longer read. Written as "all" it names no one setting, so it has no place in the agents\' own files or in a profile\'s folder.'],
+  ]);
+});
+
+test("agents itself, a profile, a profile's row and a session written as no mapping are each a whole entry that names no one setting; a whole limits written as no mapping is one too, where its ~ alone is taken back in its place", () => {
+  const chat = level("chat", "config.yml", 'agents: ~\nprofiles:\n  quiet: ~\n  night:\n    scribe: "loud"\nstanding:\n  gm: ~\n');
+  const global = level("global", "@global/config.yml", "agents:\n  scribe:\n    limits: 5\n");
+  expect(report([global, chat]).map(([file, line, key, words]) => [file, line, key, words])).toEqual([
+    ["@global/config.yml", 3, "agents.scribe.limits", "`agents.scribe.limits` is set here, where it is no longer read. Written as 5 it names no one setting, so it has no place in the agents' own files or in a profile's folder."],
+    ["config.yml", 1, "agents", "`agents` is set here, where it is no longer read. Written as ~ it names no one setting, so it has no place in the agents' own files or in a profile's folder."],
+    ["config.yml", 3, "profiles.quiet", "`profiles.quiet` is set here, where it is no longer read. Written as ~ it names no one setting, so it has no place in the agents' own files or in a profile's folder."],
+    ["config.yml", 5, "profiles.night.scribe", '`profiles.night.scribe` is set here, where it is no longer read. Written as "loud" it names no one setting, so it has no place in the agents\' own files or in a profile\'s folder.'],
+    ["config.yml", 7, "standing.gm", "`standing.gm` is set here, where it is no longer read. Written as ~ it names no one setting, so it has no place in the agents' own files or in a profile's folder."],
   ]);
 });
 

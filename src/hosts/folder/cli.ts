@@ -12,7 +12,7 @@
 //   sessions [list]          the chat's sessions; sessions close|reopen|compact (the scene's session)
 //   waiting                  everything that runs a command or calls out, and where each stands
 //   allow <name>, deny <name>  the only way a command, an address, a server, a hook or a moved connection is switched on or off
-//   answer [<call> yes|no [reason]]  the questions a lane set to Confirm waits on, or an answer to one
+//   answer [<id> yes|no [reason]]  the questions a lane set to Confirm waits on, or an answer to one
 //   connections             the user's connections, each with its newest tag check; connect <name> --provider <p> [--model m] [--base-url u] [--api a] [--auth key|none] [--default], the key on stdin
 //   tagcheck <connection>   whether a connection keeps the reply's tags: a job that plays `.prompts/tag-check.md`'s turns on it and sets its form
 //   secret <name>            a secret his tools and servers send, its value on stdin (nothing: taken away)
@@ -36,6 +36,7 @@ import { createHarness } from "../../harness/index";
 import { readSettings } from "../../harness/settings/index";
 import { SHIPPED_GUIDANCE } from "../../harness/shipped";
 import { placeOfConnection } from "../../model/book";
+import { questionFile } from "./approvals";
 import { readJson, readLines, readText, writeJson, writeWhole } from "./disk";
 import { createFolderHost, type FolderHost } from "./index";
 import type { GivenMessage } from "./shape";
@@ -45,7 +46,7 @@ import { signInPage } from "./signin-page";
 import { setSwitch } from "./switches";
 
 const USAGE = `rph-folder <dir> [--manifest <file>] [--chat <id>] [--user <name>] [--lead <definition>] [--carry continuing|records|nothing] <command>
-commands: say "<message>" | swipe | jobs [list|start|hold|letgo|again|resume|cancel|carry|answer] | sessions [list|close|reopen|compact] | waiting | allow <name> | deny <name> | answer [<call> yes|no [reason]] | connections | connect <name> --provider <p> | tagcheck <connection> | secret <name> | signin <server>`;
+commands: say "<message>" | swipe | jobs [list|start|hold|letgo|again|resume|cancel|carry|answer] | sessions [list|close|reopen|compact] | waiting | allow <name> | deny <name> | answer [<id> yes|no [reason]] | connections | connect <name> --provider <p> | tagcheck <connection> | secret <name> | signin <server>`;
 
 /** How often the jobs left running are looked at while the command waits for them. */
 const JOB_LOOK_MS = 500;
@@ -143,7 +144,7 @@ class Played {
     this.host = host;
     this.flags = flags;
     this.site = new Site(dir, user);
-    // A Confirm says what it waits on, and how to answer it, as it starts to wait.
+    // A Confirm says what it waits on, and how to answer it, as it starts to wait; its answer, written beside it, reaches the harness through the host.
     const approvals = host.approvals;
     this.harness = createHarness({
       ...host,
@@ -151,15 +152,17 @@ class Played {
         ? {
             approvals: {
               permission: (scope, lane) => approvals.permission(scope, lane),
-              ask: (scope, ask, signal) => {
+              asked: (scope, ask) => {
                 err(`? ${ask.tool} asks to write to ${ask.lane}: ${JSON.stringify(ask.args)}`);
-                err(`  answer with: rph-folder ${dir} answer ${ask.callId} yes|no [reason]`);
-                return approvals.ask(scope, ask, signal);
+                err(`  answer with: rph-folder ${dir} answer ${ask.id} yes|no [reason]`);
+                return approvals.asked(scope, ask);
               },
+              settled: (scope, id, how) => approvals.settled(scope, id, how),
             },
           }
         : {}),
     });
+    host.answering(this.harness);
   }
 
   get records(): string {
@@ -437,15 +440,16 @@ async function answer(p: Played, args: readonly string[]): Promise<void> {
     for (const base of bases) {
       for (const name of (await readdir(join(base, "asks")).catch(() => [])).filter((n) => n.endsWith(".json"))) {
         const ask = await readJson(join(base, "asks", name));
-        if (isRecord(ask)) out(`${String(ask.callId)}  ${String(ask.tool)} on ${String(ask.lane)}: ${JSON.stringify(ask.args)}`);
+        if (isRecord(ask)) out(`${String(ask.id)}  ${String(ask.tool)} on ${String(ask.lane)}: ${JSON.stringify(ask.args)}`);
       }
     }
     return;
   }
-  if (word !== "yes" && word !== "no") throw new Usage("answer <call> yes|no [reason]");
+  if (word !== "yes" && word !== "no") throw new Usage("answer <id> yes|no [reason]");
+  // The question's files are kept under a digest of its id; the process that keeps it reads the answer and hands it on.
   for (const base of bases) {
-    if ((await readJson(join(base, "asks", `${call}.json`))) === undefined) continue;
-    await writeJson(join(base, "answers", `${call}.json`), word === "yes" ? { go: true } : { go: false, ...(reason.length > 0 ? { reason: reason.join(" ") } : {}) });
+    if ((await readJson(join(base, "asks", `${questionFile(call)}.json`))) === undefined) continue;
+    await writeJson(join(base, "answers", `${questionFile(call)}.json`), word === "yes" ? { go: true } : { go: false, ...(reason.length > 0 ? { reason: reason.join(" ") } : {}) });
     return out(`Answered ${call}: ${word}.`);
   }
   throw new Usage(`No question ${call} waits.`);

@@ -7,7 +7,7 @@
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Environment, Harness, NamesPort, PromptMessage, ReplyError, ReplySink, Scope, TraceEvent, TraceRecord, TurnOutcome, Usage } from "../../contract/index";
+import type { ApprovalAsk, ApprovalSettled, ApprovalsPort, Environment, Harness, JsonObject, LanePermission, NamesPort, PromptMessage, ReplyError, ReplySink, Scope, TraceEvent, TraceRecord, TurnOutcome, Usage } from "../../contract/index";
 import { createHarness } from "../../harness/index";
 import { SHIPPED_GUIDANCE } from "../../harness/shipped";
 import { type Answer, scriptedModel, type ScriptedModel, scriptedSource } from "../rig/index";
@@ -34,6 +34,16 @@ export interface KitGives {
   windows?: true;
   /** `FilesPort.carried`, which gives the seed's carried keys (`KitSeed.carried`). */
   carried?: true;
+  /** Questions kept by the host (`ApprovalsPort.asked` answering none), and the means to set a lane's setting and a write tool of the host's on a lane to call. */
+  approvals?: KitApprovals;
+}
+
+/** What the kit needs of a host to ask its questions (part `approvals`). */
+export interface KitApprovals {
+  /** Sets the user's setting of `lane` for `scope`, in the host made over `place`, as its user would. */
+  set(place: string, scope: Scope, lane: string, to: LanePermission): Promise<void>;
+  /** A write tool of the host's on a lane, and arguments it runs with. */
+  tool: { name: string; lane: string; args: JsonObject };
 }
 
 /** The kit's cast: the characters the play seed's chat keeps, which `NamesPort.played` finds by id or by name. */
@@ -56,6 +66,7 @@ export const KIT_DEFINITIONS: readonly KitFile[] = [
   definition("kit-character", "standing: true\ntools: [say]\n", "The kit's character: it plays {{plays}}."),
   definition("kit-scribe", "tools: [say, window, window_write]\n", "The kit's scribe: it writes down what it is asked to."),
   definition("kit-runner", "tools: []\n", "The kit's runner: it carries what it is handed."),
+  definition("kit-clerk", "tools: [tool_search, tool_use]\n", "The kit's clerk: it finds the host's tools and calls them."),
 ];
 
 /** Every file of a folder, by its path below it, dotted folders too. */
@@ -105,6 +116,10 @@ export type Of<K extends TraceEvent["kind"]> = TraceRecord & { event: Extract<Tr
 /** One case's play: a host made over a folder of its own, and the harness over it. */
 export interface KitPlay {
   host: KitHost;
+  /** The folder the host is made over. */
+  place: string;
+  /** What the host's `approvals` was told, in order, across restarts. */
+  questions: { asked: ApprovalAsk[]; settled: [string, ApprovalSettled][] };
   harness: Harness;
   scope: Scope & { turn: string };
   /** Each definition's scripted model, by its name. */
@@ -114,10 +129,12 @@ export interface KitPlay {
   of<K extends TraceEvent["kind"]>(kind: K): Of<K>[];
   /** Resolves once a record that `matches` has come. */
   seen(matches: (record: TraceRecord) => boolean): Promise<void>;
+  /** Resolves once `holds` says so, asked again at each trace record and each thing the host's `approvals` is told. */
+  until(holds: () => boolean): Promise<void>;
   /** Each `played` asked of the host, with the definition it was told. */
   played: { plays: string; definition?: string }[];
-  /** A turn answered, led by `lead`; `parent`: the turn it follows (none for the first). */
-  turn(turn: string, lead: string, parent?: string): Promise<TurnOutcome>;
+  /** A turn answered, led by `lead`; `parent`: the turn it follows (none for the first); `signal`: its stop. */
+  turn(turn: string, lead: string, parent?: string, signal?: AbortSignal): Promise<TurnOutcome>;
   /** A turn swiped away: the host told, then the harness. */
   left(turn: string): Promise<void>;
   /** The harness closed and the host ended, then both made again over the same folder, as a process started again finds them. */
@@ -134,7 +151,15 @@ export async function kitPlay(make: KitFactory, scripts: KitScripts): Promise<Ki
   const place = await mkdtemp(join(tmpdir(), "rph-kit-play-"));
   const records: TraceRecord[] = [];
   const waiting: { matches: (record: TraceRecord) => boolean; done: () => void }[] = [];
+  const holding: { holds: () => boolean; done: () => void }[] = [];
+  const check = (): void => {
+    for (const h of holding.splice(0)) {
+      if (h.holds()) h.done();
+      else holding.push(h);
+    }
+  };
   const played: KitPlay["played"] = [];
+  const questions: KitPlay["questions"] = { asked: [], settled: [] };
   const models: Record<string, ScriptedModel> = {};
   for (const d of KIT_DEFINITIONS) {
     const name = /^name: (.+)$/m.exec(d.text)?.[1] ?? "";
@@ -159,9 +184,19 @@ export async function kitPlay(make: KitFactory, scripts: KitScripts): Promise<Ki
               : {}),
             ...(env.names.near !== undefined ? { near: (scope, definition, name) => env.names!.near!(scope, definition, name) } : {}),
           };
+    const asks = env.approvals;
+    const approvals: ApprovalsPort | undefined =
+      asks === undefined
+        ? undefined
+        : {
+            permission: (scope, lane) => asks.permission(scope, lane),
+            asked: async (scope, ask) => (questions.asked.push(ask), check(), asks.asked(scope, ask)),
+            settled: async (scope, id, how) => (questions.settled.push([id, how]), check(), asks.settled(scope, id, how)),
+          };
     return {
       ...env,
       ...(names !== undefined ? { names } : {}),
+      ...(approvals !== undefined ? { approvals } : {}),
       trace: {
         event(record) {
           records.push(record);
@@ -170,6 +205,7 @@ export async function kitPlay(make: KitFactory, scripts: KitScripts): Promise<Ki
             if (w.matches(record)) w.done();
             else waiting.push(w);
           }
+          check();
         },
         delta: (delta) => env.trace.delta(delta),
         flush: () => env.trace.flush(),
@@ -183,6 +219,8 @@ export async function kitPlay(make: KitFactory, scripts: KitScripts): Promise<Ki
   const scope = { ...seed.scope, turn: "kit-play-1" };
   const play: KitPlay = {
     host,
+    place,
+    questions,
     harness,
     scope,
     models,
@@ -195,10 +233,16 @@ export async function kitPlay(make: KitFactory, scripts: KitScripts): Promise<Ki
       waiting.push({ matches, done: resolve });
       return promise;
     },
-    async turn(turn, lead, parent) {
+    until(holds) {
+      if (holds()) return Promise.resolve();
+      const { promise, resolve } = Promise.withResolvers<void>();
+      holding.push({ holds, done: resolve });
+      return promise;
+    },
+    async turn(turn, lead, parent, signal) {
       const at = { ...scope, turn };
       await host.plays?.turn(at, PROMPT, parent);
-      return harness.answer({ scope: at, ...(parent !== undefined ? { parent } : {}), kind: "new", lead, prompt: PROMPT, briefing: [], carry: "nothing", since: [] }, SINK, new AbortController().signal);
+      return harness.answer({ scope: at, ...(parent !== undefined ? { parent } : {}), kind: "new", lead, prompt: PROMPT, briefing: [], carry: "nothing", since: [] }, SINK, signal ?? new AbortController().signal);
     },
     async left(turn) {
       const at = { ...scope, turn };
@@ -244,6 +288,7 @@ const PORT_NAMES: Record<keyof KitGives, string> = {
   played: "`NamesPort.played`",
   windows: "`Places.windows`",
   carried: "`FilesPort.carried`",
+  approvals: "questions the host keeps, with a lane to set and a write tool on it (`KitGives.approvals`)",
 };
 
 /**
@@ -251,7 +296,7 @@ const PORT_NAMES: Record<keyof KitGives, string> = {
  * otherwise registered as skipped, its name saying it is not asked and for want of what.
  */
 export function caseNeeding(gives: KitGives, needs: readonly (keyof KitGives)[], name: string, body: () => Promise<void>, timeout = 30_000): void {
-  const lacking = needs.filter((n) => gives[n] !== true);
+  const lacking = needs.filter((n) => gives[n] === undefined);
   if (lacking.length === 0) test(name, body, timeout);
   else test.skip(`${name} (not asked: the host's run of the kit does not declare ${lacking.map((n) => PORT_NAMES[n]).join(" or ")})`, body);
 }

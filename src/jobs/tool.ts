@@ -52,6 +52,8 @@ export function jobStart(work: JobsWork, own: ToolText | undefined, max: number 
   const run: RunJobs = { started: 0, ...(max !== undefined ? { max } : {}) };
   return {
     name: JOB_START,
+    // It starts a job, which every list of the chat's jobs shows from then: a list of one answer after it shows the job (`job:` names every job).
+    touches: () => ["job:"],
     family: "jobs",
     tier: "read",
     description: own?.description ?? "",

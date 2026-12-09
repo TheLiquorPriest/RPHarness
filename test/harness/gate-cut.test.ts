@@ -6,6 +6,7 @@ import { expect, test } from "bun:test";
 import type { AgentRef, FilesPort, Log, RunScope } from "../../src/contract";
 import type { RuleRun } from "../../src/files/api";
 import { TurnGate } from "../../src/harness/gate";
+import { DEFAULT_SETTINGS } from "../../src/harness/settings";
 import type { RunTrace } from "../../src/loop/trace";
 import type { RecordedAnswer } from "../../src/sessions/file";
 import { FakeClock } from "../../src/testing/rig";
@@ -28,6 +29,7 @@ function gateIn(turn: string, files: Map<string, string>, refusing: boolean, rec
   return new TurnGate({
     scope: { user: "fixture-user", chat: "fixture-chat", session: "s", turn },
     agent: CHIEF,
+    pictureTokens: DEFAULT_SETTINGS.tokens.pictureTokens,
     trace: {} as RunTrace,
     clock: new FakeClock(),
     files: port,

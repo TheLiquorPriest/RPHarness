@@ -9,7 +9,7 @@ import { afterEach, expect, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import type { FilesPort, JsonValue, RunScope } from "../../src/contract";
 import type { KeptWindow } from "../../src/loop/window";
-import { promptChars } from "../../src/model/tokens";
+import { promptChars, tokensOf } from "../../src/model/tokens";
 import { all, answered, call, CHIEF, keptAt, lead, LEDGER, LEDGER_PATH, PLACE, REPLY, TOO_LONG } from "./door-support";
 import { CHAT, type RecordedRequest, request, type Stage, stage, USER, WatchedSink } from "./support";
 
@@ -544,4 +544,22 @@ test("agent_drop puts back what a helper wrote in its own folder, and leaves the
   const kept = (await Array.fromAsync(new Bun.Glob("**/cache/given/*").scan({ cwd: s.dir }))).filter((path) => path.includes("helper"));
   expect(kept.length).toBe(1);
   expect(readFileSync(`${s.dir}/${kept[0]}`, "utf8")).toBe(LEDGER);
+});
+
+test("an answer of text and pictures past the door by the one count is laid as its door's line, its pictures kept before it, though its text alone is within the door", async () => {
+  const PICTURE = { type: "image" as const, data: "aGFyYm91cg==", mimeType: "image/png" };
+  const CAPTION = "Fixture chart: the tide at the bar, hour by hour. ".repeat(8);
+  const s = (open = await stage({
+    config: "results:\n  doorTokens: 200\n",
+    tools: { chart: { tier: "read", description: "Fixture: gives a chart.", run: async () => ({ content: [{ type: "text", text: CAPTION }, PICTURE, PICTURE] }) } },
+    files: { ".agents/chief.md": lead(["chart"]) },
+    answers: [call("chart", {}, "c-1"), REPLY],
+  }));
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  // Its text alone is within the door; with its pictures, as the request counts it, it is past it.
+  expect(tokensOf(CAPTION, 3.2)).toBeLessThan(200);
+  const result = s.model.requests[1]!.messages.find((message) => message.role === "toolResult")!;
+  expect(result.role === "toolResult" && result.content.map((part) => part.type)).toEqual(["image", "image", "text"]);
+  expect(answered(s.model.requests[1]!.messages, "c-1")).not.toContain(CAPTION.trim());
+  expect(answered(s.model.requests[1]!.messages, "c-1")).toContain(`${tokensOf(CAPTION, 3.2)} tokens`);
 });

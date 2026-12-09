@@ -46,7 +46,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ImageContent, Message, TextContent, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { AgentRef, JsonObject, JsonValue, RequestPartKind, SharedWindowView, TraceEvent, WindowItem } from "../contract";
 import { refusedTokens } from "../model/failure";
-import { messageText, promptTokens, tokensOf } from "../model/tokens";
+import { messageText, promptTokens, scaledTokens, tokensOf } from "../model/tokens";
 import type { MemberRole, SharedWindows, WindowAnswer, WindowChange, WindowLife } from "../windows/api";
 import { laidOut, whoOf } from "../windows/kept";
 import { madeAs, madeOf } from "./runner";
@@ -169,7 +169,8 @@ export interface WindowDeps {
    * its name and its file. None: a request that would not fit is left to the run's own point.
    */
   rescue?: {
-    line(call: { callId: string; tool: string; args: JsonValue }, text: string, scale: number): Promise<{ text: string; path: string } | undefined>;
+    /** The door's line for an answer: its text, its size as the request counts it (`tokens`, its pictures among it), and how far a provider's refusal counted past the harness's count (`scale`). */
+    line(call: { callId: string; tool: string; args: JsonValue }, text: string, tokens: number, scale: number): Promise<{ text: string; path: string } | undefined>;
     told(items: readonly { name: string; path: string }[]): Promise<string | undefined>;
   };
 }
@@ -826,9 +827,9 @@ export class Window {
     let spared = 0;
     for (const thing of answers) {
       // Refused, at least one goes; with no window known, one at each refusal.
-      if (room === undefined ? items.length > 0 : Math.ceil(tokens * scale) <= room && !(refused && items.length === 0)) break;
+      if (room === undefined ? items.length > 0 : scaledTokens(tokens, scale) <= room && !(refused && items.length === 0)) break;
       const call = thing.call!;
-      const line = await rescue.line({ callId: call.id, tool: call.tool, args: argumentsOf(scene.work, call.id) }, thing.text, scale);
+      const line = await rescue.line({ callId: call.id, tool: call.tool, args: argumentsOf(scene.work, call.id) }, thing.text, thing.tokens, scale);
       // An answer no line would be true of stays as it is, and so does one whose line spares nothing.
       if (line === undefined || tokensOf(line.text, ratio) >= thing.tokens) continue;
       thing.door = line.text;
@@ -848,7 +849,7 @@ export class Window {
       scene.work.push(madeAs({ role: "user", content: told, timestamp: this.#d.trace.clock.now() } as AgentMessage, "reminder"));
       tokens += tokensOf(told, ratio);
     }
-    const scaled = Math.ceil(tokens * scale);
+    const scaled = scaledTokens(tokens, scale);
     return { done: { action: "rescued", items, spared, quiet: false }, tokens: scaled, fits: room === undefined || scaled <= room };
   }
 

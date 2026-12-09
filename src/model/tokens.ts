@@ -15,9 +15,9 @@
 // pi-ai's `input` leaves out what was read from the cache and written to it, and its `output` holds
 // the reasoning; a call's tokens in here are the whole of what was sent.
 
-import type { Api, AssistantMessage, Message, Model } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, ImageContent, Message, Model, TextContent } from "@earendil-works/pi-ai";
 import { contentText } from "@earendil-works/pi-ai";
-import { type EstimateOptions, estimateCharsTokens, estimateMessageChars, estimateMessageTokens, estimateTextTokens } from "@earendil-works/pi-ai/utils/estimate";
+import { type EstimateOptions, estimateCharsTokens, estimateMessageChars, estimateMessageTokens, estimateTextAndImageContentTokens, estimateTextTokens } from "@earendil-works/pi-ai/utils/estimate";
 
 /** pi-ai's estimate at `charsPerToken`, a picture counted as exactly `pictureTokens` tokens whatever the characters to a token: what a model given to pi-ai carries as its `estimate`, so that pi-ai and Pi Durable count as the harness does. */
 export function estimateAt(charsPerToken: number, pictureTokens: number): EstimateOptions {
@@ -37,6 +37,16 @@ export function charsTokens(chars: number, charsPerToken: number): number {
 /** The most characters of text that pi-ai's estimate at `charsPerToken` counts as `tokens` at most: what a room in tokens holds of a text. */
 export function charsFor(tokens: number, charsPerToken: number): number {
   return Math.max(0, Math.floor(tokens * charsPerToken));
+}
+
+/** A tool's answer as a request counts it (its texts and its reports as parts of text, each picture at `pictureTokens`), by pi-ai's estimate at `charsPerToken`. */
+export function contentTokens(content: readonly (TextContent | ImageContent)[], charsPerToken: number, pictureTokens: number): number {
+  return estimateTextAndImageContentTokens([...content], estimateAt(charsPerToken, pictureTokens));
+}
+
+/** A count corrected by what a provider said of a request it refused as too long: it counted the request at `scale` times this count (a scale of 1 or less: no more than this count), so `tokens` of this count come to this many by its. */
+export function scaledTokens(tokens: number, scale: number): number {
+  return Math.ceil(tokens * Math.max(1, scale));
 }
 
 /** What a message says, as a window's thing or a summary's material holds it: its text, its thinking, each call as its name and arguments, and a system message's text and sections. */
@@ -83,7 +93,10 @@ export interface ProviderCount {
  * place), it starts from that count and estimates only what was added since; else every message is
  * estimated. It is the harness's own until a request is Pi's context (4.88's commit 5); then 4.88's
  * commit 9, its (e), puts pi-ai's `estimateContextTokens` of that context in its place, which starts
- * from the newest answer's whole usage, its output included, and estimates what follows it.
+ * from the newest answer's whole usage, its output included, and estimates what follows it. After an
+ * answer whose reasoning the provider counted and did not return, that count stands that much above
+ * what is sent next (5,997 tokens above, for 6,000 of reasoning, in 4.86's second reading's probe
+ * `q6-room-count`); the reply's room, which pi-ai fits by it today, errs to the safe side so.
  */
 export function requestTokens(messages: readonly Message[], charsPerToken: number, pictureTokens: number, counted?: ProviderCount): number {
   const goesOn = counted !== undefined && counted.messages.length > 0 && counted.messages.length <= messages.length && counted.messages.every((m, at) => messages[at] === m);

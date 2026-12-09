@@ -216,7 +216,7 @@ export interface ToolGate {
    * size and outline of what that file holds; and that file. Absent, or undefined: no line would be
    * true of it, and it stays as it is.
    */
-  door?(call: GateCall, text: string, scale?: number): Promise<{ text: string; path: string } | undefined>;
+  door?(call: GateCall, text: string, tokens: number, scale?: number): Promise<{ text: string; path: string } | undefined>;
   /** What the agent is told when the rescue turned answers into their lines, each by its name and the file its line names. Absent, or undefined: nothing is told. */
   rescued?(items: readonly { name: string; path: string }[]): Promise<string | undefined>;
   /**

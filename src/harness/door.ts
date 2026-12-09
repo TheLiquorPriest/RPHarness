@@ -18,7 +18,7 @@ import type { Guidance } from "../files/api";
 import type { Words } from "../tools/kit";
 import type { PullSizes } from "../tools/pull";
 import type { Settings } from "./settings";
-import { charsFor, charsTokens } from "../model/tokens";
+import { charsFor } from "../model/tokens";
 
 /** One line of a thing's outline: the line of the text it stands at, where it has one; what it says; and what it counts, where it counts something. */
 export interface OutlineItem {
@@ -110,11 +110,6 @@ export function outlineLines(words: Words, text: string, terms: DoorTerms): stri
   return [words("door_outline"), ...lines, ...(left > 0 ? [words("door_outline_more", { left })] : [])].filter((line): line is string => line !== undefined && line !== "");
 }
 
-/** Whether a text of `chars` characters is past a door of `tokens`, by the one count at `ratio`. */
-export function pastDoor(chars: number, tokens: number, ratio: number): boolean {
-  return charsTokens(chars, ratio) > tokens;
-}
-
 /** A tool's door in tokens: its own where one is set or shipped (`results.door.<tool>`; none: laid whole), else the door for every tool (`results.doorTokens`); undefined: its answers are laid whole. */
 export function doorOf(settings: Pick<Settings, "doorTokens" | "doors">, tool: string): number | undefined {
   const set = Object.hasOwn(settings.doors, tool) ? settings.doors[tool] : undefined;
@@ -129,7 +124,7 @@ export function pullSizes(settings: Pick<Settings, "partTokens" | "doorTokens" |
 
 /** The rescue a window of an agent's is opened with (`WindowDeps.rescue`): the door's line its gate makes for an answer of the agent's, with the file it names, and what its gate says of the answers so turned. */
 export function rescueOf(gate: ToolGate, agent: AgentRef): NonNullable<WindowDeps["rescue"]> {
-  return { line: async (call, text, scale) => gate.door?.({ agent, ...call }, text, scale), told: async (items) => gate.rescued?.(items) };
+  return { line: async (call, text, tokens, scale) => gate.door?.({ agent, ...call }, text, tokens, scale), told: async (items) => gate.rescued?.(items) };
 }
 
 /** What an agent's gate goes by of that agent (`GateDeps`): the ratio it is counted at, the tools it holds or reaches, and whether its own schema of a tool has an argument. */

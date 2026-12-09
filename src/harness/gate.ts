@@ -26,14 +26,14 @@ import type { RuleRun } from "../files/api";
 import type { Fired } from "../loop/rules";
 import type { ParentCall, RunTrace } from "../loop/trace";
 import type { Bounded, GateAfter, GateBefore, GateCall, LoopToolResult, ToolGate } from "../loop/types";
-import { tokensOf } from "../model/tokens";
+import { contentTokens, scaledTokens, tokensOf } from "../model/tokens";
 import type { RecordedAnswer } from "../sessions/file";
 import type { HeldTool } from "../tools/registry";
 import { answer, type Words } from "../tools/kit";
 import { keptReaches } from "../tools/files";
 import type { SharedWindows, WindowAnswer, WindowLife } from "../windows/api";
 import { isWindowName } from "../windows/kept";
-import { heldTo, lineChars, outlineLines, pastDoor } from "./door";
+import { heldTo, lineChars, outlineLines } from "./door";
 import { FailingWrites } from "./failing";
 import { agentFileName } from "./requests";
 
@@ -79,6 +79,8 @@ export interface GateDeps {
    * outline and the most characters of one. None: every answer is laid whole.
    */
   door?: { tokens(tool: string): number | undefined; every: number | undefined; outlineLines: number | null; outlineLineChars: number | null };
+  /** The tokens a picture in an answer counts as (`tokens.pictureTokens`), as the request counts it: what the door counts. */
+  pictureTokens: number;
   /** The characters to a token the caller is counted at: its runner's, at the connection its calls go on now (`RunTrace.ratioOf`). */
   ratio(): number;
   /** Whether the caller holds a tool, or reaches it through `tool_use`: what the door's lines may name. */
@@ -309,13 +311,14 @@ export class TurnGate implements ToolGate {
 
   /**
    * The line that stands for an answer past the door (`.prompts/tool-notices.md`'s `door`), its
-   * outline under it: the tool and what was asked, the whole's size (at `ratio` characters to a token),
+   * outline under it: the tool and what was asked, the whole's size (at `ratio` characters to a token,
+   * corrected by `scale` where a provider's refusal said how far past the harness's count it counted),
    * where the whole is kept, and the ways on the caller can take, each naming only a tool the caller
    * holds or reaches and an argument its own schema of that tool has. `whole`: the text the whole is
    * (its size and its outline), and the file it stands in or is to be kept at. `rescued`: the rescue's
    * line, which never asks for the call again. Undefined where the words have none.
    */
-  async #doorLine(call: GateCall, whole: { text: string; path: string }, door: number, ratio: number, rescued: boolean): Promise<{ text: string; path: string } | undefined> {
+  async #doorLine(call: GateCall, whole: { text: string; path: string }, door: number, ratio: number, rescued: boolean, scale = 1): Promise<{ text: string; path: string } | undefined> {
     const d = this.#d;
     const { text, path } = whole;
     const terms = { tokens: door, outlineLines: d.door?.outlineLines ?? null, outlineLineChars: d.door?.outlineLineChars ?? null, ratio };
@@ -325,7 +328,7 @@ export class TurnGate implements ToolGate {
     const ways = fileRead ? { file_read: true, ...(d.reader && (await d.takes("file_read", "question")) ? { read_question: true } : {}), ...((await d.takes("file_read", "into")) ? { read_into: true } : {}), ...(readWhole ? { read_whole: true } : {}) } : {};
     const again = reading && !rescued && !readWhole && (await d.takes(call.tool, "whole")) ? { again: true, ...((await d.takes(call.tool, "into")) ? { into: true } : {}) } : {};
     const asked = heldTo(askedOf(call.args, d.tools.get(call.tool)?.added ?? []), lineChars(terms));
-    const line = d.words("door", { tool: call.tool, tokens: tokensOf(text, ratio), chars: text.length, door, ...(asked !== "{}" ? { asked } : {}), ...(!reading ? { done: true } : {}), ...ways, ...again, path });
+    const line = d.words("door", { tool: call.tool, tokens: scaledTokens(tokensOf(text, ratio), scale), chars: text.length, door, ...(asked !== "{}" ? { asked } : {}), ...(!reading ? { done: true } : {}), ...ways, ...again, path });
     if (line === undefined || line === "") return undefined;
     return { text: [line, ...outlineLines(d.words, text, terms)].join("\n"), path };
   }
@@ -337,26 +340,28 @@ export class TurnGate implements ToolGate {
    * keeps that answer (`recorded`), and gives the size and the outline of what that file holds. Only
    * an answer that names no such file is kept, under its call's name and `.rescued`: such an answer was
    * laid whole, and `text` is its whole. Where nothing is known of it, its file cannot be read, or it
-   * was cut and its whole kept nowhere (`notKept`), there is no line that would be true of it. `scale`: how far the provider's own count of the
-   * refused request is past the harness's, which its size is counted with. Undefined for an answer
-   * within that door.
+   * was cut and its whole kept nowhere (`notKept`), there is no line that would be true of it. `tokens`:
+   * the answer's size as the request counted it, its pictures among it, which is what the door
+   * weighs where no file stands for it. `scale`: how far the provider's own count of the refused
+   * request is past the harness's, which its size is corrected by. Undefined for an answer within that
+   * door.
    */
-  async door(call: GateCall, text: string, scale = 1): Promise<{ text: string; path: string } | undefined> {
+  async door(call: GateCall, text: string, tokens: number, scale = 1): Promise<{ text: string; path: string } | undefined> {
     const d = this.#d;
     const at = d.door?.tokens(call.tool) ?? d.door?.every ?? 0;
-    const ratio = this.#ratio() / Math.max(1, scale);
+    const ratio = this.#ratio();
     const laid = this.#laid.get(call.callId) ?? (await d.recorded?.(call.callId));
     // Nothing known of it, or a cut whose whole is kept nowhere: no line would be true of it.
     if (laid === undefined || laid.notKept === true) return undefined;
     const stands = laid.file;
     if (stands !== undefined) {
       const read = await d.files.read(d.scope, stands).catch(() => undefined);
-      if (read?.status !== "read" || !pastDoor(read.text.length, at, ratio)) return undefined;
-      return this.#doorLine(call, { text: read.text, path: read.path }, at, ratio, true);
+      if (read?.status !== "read" || scaledTokens(tokensOf(read.text, ratio), scale) <= at) return undefined;
+      return this.#doorLine(call, { text: read.text, path: read.path }, at, ratio, true, scale);
     }
-    if (!pastDoor(text.length, at, ratio)) return undefined;
+    if (scaledTokens(tokens, scale) <= at) return undefined;
     const file = `${call.callId}${RESCUED}`;
-    const line = await this.#doorLine(call, { text, path: this.#keptAt(file) }, at, ratio, true);
+    const line = await this.#doorLine(call, { text, path: this.#keptAt(file) }, at, ratio, true, scale);
     if (line === undefined) return undefined;
     return (await this.#keep(call, text, file)) === undefined ? undefined : line;
   }
@@ -384,7 +389,7 @@ export class TurnGate implements ToolGate {
     const door = d.door?.every;
     // Counted at the ratio the agent's fixed context is laid at, where it has one: laid again, an unchanged thing is the same bytes.
     const ratio = laidAt ?? this.#ratio();
-    if (door === undefined || !pastDoor(text.length, door, ratio)) return undefined;
+    if (door === undefined || tokensOf(text, ratio) <= door) return undefined;
     const places = await d.files.places(d.scope, d.agent);
     const shared = `${d.places.turn ?? d.places.session}${KEPT_GIVEN}`;
     const file = `${agentFileName(d.agent)}.${name}`;
@@ -453,7 +458,9 @@ export class TurnGate implements ToolGate {
     const lines = (shown: readonly string[]): ToolContent[] => shown.map((text) => ({ type: "text", text }));
     const at = door === undefined ? undefined : d.door?.tokens(call.tool);
     const answered = [...texts, ...reports].join("\n");
-    if (door !== undefined && at !== undefined && pastDoor(answered.length, at, this.#ratio())) {
+    // The answer as the request counts it, its pictures among it: what the door weighs. A picture is no text to lay as a line, and stays.
+    const counted = contentTokens([...result.content, ...lines(reports)], this.#ratio(), d.pictureTokens);
+    if (door !== undefined && at !== undefined && counted > at) {
       // Its whole stands where its own tool or the saved read keeps it; else it is kept now, once its line is found smaller than it.
       const stands = result.kept ?? door.saved;
       const line = await this.#doorLine(call, { text: answered, path: stands ?? this.#keptAt(call.callId) }, at, this.#ratio(), false);

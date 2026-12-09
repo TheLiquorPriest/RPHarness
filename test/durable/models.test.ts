@@ -200,7 +200,8 @@ test("a seat's models find a model in the user's list first, else as a loop of t
   // A loop holds a model its user no longer lists (its connection removed while it works), and one holds a copy of a listed model under another name.
   const held: Model<Api> = { ...listed, input: [...listed.input], id: "harbour-old", name: "Fixture: the removed connection's model.", provider: "connection:c-2" };
   const copy: Model<Api> = { ...listed, input: [...listed.input], name: "Fixture: the loop's copy." };
-  const loops = [{ configuredModel: held }, { configuredModel: copy }] as unknown as DurableLoop[];
+  // Neither has a count of its own yet: a model is given as it is found.
+  const loops = [{ configuredModel: held, estimate: () => undefined }, { configuredModel: copy, estimate: () => undefined }] as unknown as DurableLoop[];
   const handed: string[] = [];
   const stream = (model: Model<Api>): AssistantMessageEventStream => {
     handed.push(`${model.provider}/${model.id}`);

@@ -278,6 +278,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   // The memory of the rules of the turn a stretch's own run is tagged with, while the turn's run is open: what fires in either counts in both.
   const sharedRules = turn()?.rules();
   const rules = await guidance.ruleRun({
+    // A rule's glob of tools matches a tool by a name it bore before that no tool of the run bears now, as the registry knows them.
+    toolFormerly: (tool) => registry?.formerly(tool) ?? [],
     facts: createFacts(env.facts, (_scope, agent) => {
       const open = todos.get(agent.id).filter((item) => !item.done);
       const runner = [...working].find((entry) => entry.runner.agent.id === agent.id)?.runner;
@@ -397,7 +399,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   const shared = scope.chat !== undefined ? await core.sharedWindows?.(scope, trace, tell, ask.owner !== undefined) : undefined;
   const windows = new Windows({ files: env.files, scope, places: async () => places, guidance, trace, weights: () => ({ cached: settings.cachedWeight, write: settings.cacheWriteWeight }), track: tell, log: env.log, ...(shared !== undefined ? { shared } : {}) });
   // His hooks for the job's run (§5.4 "Hooks"): around each tool of its agents, and at each one's run's end.
-  const hooks = new Hooks({ hooks: () => guidance.hooks(), switches: env.switches, user: scope.user, settings: hookSettings(settings), trace, log: env.log });
+  const hooks = new Hooks({ hooks: () => guidance.hooks(), switches: env.switches, shell: core.external.shell, user: scope.user, settings: hookSettings(settings), trace, log: env.log });
   const runs = new AgentRuns({
     env,
     scope,
@@ -668,7 +670,9 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     windowWriteTool({ ...(shared !== undefined ? { shared } : {}), words: async () => (await windows.words()).lines, notices: words, text: own.get(WINDOW_WRITE) }),
   ];
   // His own tools from the manifests are the registry's third source, after RPH's own and the host's. A run with no shared windows (a job of no chat) offers its reading tools no `into`.
-  registry = new Registry(tools, await env.tools.all(scope), await core.external.tools(guidance, settings, words), shared !== undefined);
+  // His servers' tools are named clear of the names RPH's own and the host's hold; a name one of his tools bore before that no tool bears now finds that tool.
+  const hostTools = await env.tools.all(scope);
+  registry = new Registry(tools, hostTools, await core.external.tools(guidance, settings, words, [...tools, ...hostTools].map((tool) => tool.name)), shared !== undefined);
   if (registry.shadowed.length > 0) env.log.warn("Host tools, and his own, that take the name of a tool before them are left out.", { tools: registry.shadowed });
   // Its stop stops what it caused; a stretch's own run stops with the signal it was given.
   const halt = new AbortController();

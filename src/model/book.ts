@@ -45,7 +45,7 @@
 // before anything can use the old one again.
 
 import type { Credential, CredentialStore, OAuthCredential } from "@earendil-works/pi-ai";
-import type { ConnectionInput, ConnectionsDoc, Effort, ModelLimitsEntry, ModelsPort, SecretsDoc, SignInToken, StoredConnection, Switchable, UserScope } from "../contract";
+import type { ConnectionInput, ConnectionsDoc, Effort, JsonObject, ModelLimitsEntry, ModelsPort, SecretsDoc, SignInToken, StoredConnection, Switchable, UserScope } from "../contract";
 import { MODELS } from "../harness/settings/models";
 import { isRecord } from "../contract/json";
 import { isTokenCount, own } from "./json";
@@ -103,6 +103,8 @@ interface Secrets {
   signins: Record<string, SignInToken>;
   /** The secrets his tools and servers send, by the name their files give (C4). */
   tools: Record<string, string>;
+  /** His MCP servers' sign-ins, by `mcp__<server>|<address>`: what pi-mcp keeps of each (`SecretsDoc.servers`). */
+  servers: Record<string, JsonObject>;
   device?: string;
 }
 
@@ -480,11 +482,11 @@ export class Book {
       this.failedReads += 1;
       return;
     }
-    if (raw !== null && raw !== undefined && !(isRecord(raw) && raw.v === FORMAT && isRecord(raw.keys) && isRecord(raw.signins) && (raw.headers === undefined || isRecord(raw.headers)) && (raw.places === undefined || isRecord(raw.places)) && (raw.tools === undefined || isRecord(raw.tools)))) {
+    if (raw !== null && raw !== undefined && !(isRecord(raw) && raw.v === FORMAT && isRecord(raw.keys) && isRecord(raw.signins) && (raw.headers === undefined || isRecord(raw.headers)) && (raw.places === undefined || isRecord(raw.places)) && (raw.tools === undefined || isRecord(raw.tools)) && (raw.servers === undefined || isRecord(raw.servers)))) {
       this.secretsTrouble = "The saved keys and sign-ins aren't in a form this build reads: fix or remove them, then start again.";
       return;
     }
-    const secrets: Secrets = { keys: {}, headers: {}, places: {}, signins: {}, tools: {} };
+    const secrets: Secrets = { keys: {}, headers: {}, places: {}, signins: {}, tools: {}, servers: {} };
     if (isRecord(raw)) {
       if (isRecord(raw.keys)) for (const [id, key] of Object.entries(raw.keys)) if (typeof key === "string") secrets.keys[id] = key;
       if (isRecord(raw.headers)) {
@@ -496,6 +498,7 @@ export class Book {
       }
       if (isRecord(raw.places)) for (const [id, place] of Object.entries(raw.places)) if (typeof place === "string") secrets.places[id] = place;
       if (isRecord(raw.tools)) for (const [name, value] of Object.entries(raw.tools)) if (typeof value === "string") secrets.tools[name] = value;
+      if (isRecord(raw.servers)) for (const [key, state] of Object.entries(raw.servers)) if (isRecord(state)) secrets.servers[key] = state as JsonObject;
       if (isRecord(raw.signins)) {
         for (const [provider, credential] of Object.entries(raw.signins)) {
           const token = tokenOf(credential);
@@ -683,10 +686,10 @@ export class Book {
    * where given; the book holds those once they are written. A host's document marked not to be
    * written is never written: the book then holds them at once.
    */
-  private async writeSecrets(keys?: Record<string, string>, headers?: Record<string, Record<string, string>>, places?: Record<string, string>, tools?: Record<string, string>): Promise<void> {
+  private async writeSecrets(keys?: Record<string, string>, headers?: Record<string, Record<string, string>>, places?: Record<string, string>, tools?: Record<string, string>, servers?: Record<string, JsonObject>): Promise<void> {
     const secrets = this.secrets;
     if (secrets === undefined) return;
-    const next = { keys: keys ?? secrets.keys, headers: headers ?? secrets.headers, tools: tools ?? secrets.tools };
+    const next = { keys: keys ?? secrets.keys, headers: headers ?? secrets.headers, tools: tools ?? secrets.tools, servers: servers ?? secrets.servers };
     const at = places ?? this.placesFor(next.keys, next.headers, secrets.places);
     const doc: SecretsDoc = {
       v: FORMAT,
@@ -696,6 +699,7 @@ export class Book {
       ...(Object.keys(next.headers).length > 0 ? { headers: next.headers } : {}),
       ...(Object.keys(at).length > 0 ? { places: at } : {}),
       ...(Object.keys(next.tools).length > 0 ? { tools: next.tools } : {}),
+      ...(Object.keys(next.servers).length > 0 ? { servers: next.servers } : {}),
     };
     if (this.deps.store.secretsWritten !== false) {
       try {
@@ -708,6 +712,7 @@ export class Book {
     secrets.headers = next.headers;
     secrets.places = at;
     secrets.tools = next.tools;
+    secrets.servers = next.servers;
   }
 
   /** Of `places`, those of the connections that have a key or headers' values kept: the secrets keep a place beside what was given for it alone. */
@@ -797,6 +802,22 @@ export class Book {
   /** The value of a secret his tools and servers send, by its name; undefined when none is set. */
   async toolSecret(name: string): Promise<string | undefined> {
     return own((await this.secretsNow()).tools, name);
+  }
+
+  /** What pi-mcp keeps of one of his servers' sign-ins, by `mcp__<server>|<address>`; undefined when nothing is kept. */
+  async serverSignIn(key: string): Promise<JsonObject | undefined> {
+    const kept = own((await this.secretsNow()).servers, key);
+    return kept === undefined ? undefined : structuredClone(kept);
+  }
+
+  /** Keeps what pi-mcp keeps of one of his servers' sign-ins, or (null) lets it go, written at once. */
+  setServerSignIn(key: string, state: JsonObject | null): Promise<void> {
+    return this.serial(async () => {
+      const servers = { ...(await this.secretsNow()).servers };
+      if (state === null) delete servers[key];
+      else servers[key] = structuredClone(state);
+      await this.writeSecrets(undefined, undefined, undefined, undefined, servers);
+    });
   }
 
   /**
@@ -924,7 +945,7 @@ export class Book {
     const inUse = (this.kept?.connections ?? []).flatMap((c) => Object.values(c.headers ?? {}).filter((v): v is string => v !== null));
     const secrets = this.secrets;
     if (secrets === undefined) return inUse;
-    return [...Object.values(secrets.keys), ...Object.values(secrets.headers).flatMap((values) => Object.values(values)), ...Object.values(secrets.signins).flatMap((c) => [c.access, c.refresh]), ...inUse];
+    return [...Object.values(secrets.keys), ...Object.values(secrets.headers).flatMap((values) => Object.values(values)), ...Object.values(secrets.signins).flatMap((c) => [c.access, c.refresh]), ...Object.values(secrets.servers).flatMap(serverSecrets), ...inUse];
   }
 
   /**
@@ -986,4 +1007,14 @@ export class Book {
         options?.signal,
       ),
   };
+}
+
+/** The values a server's kept sign-in holds that must never show: its tokens and its client's secret. */
+export function serverSecrets(state: JsonObject): string[] {
+  const out: string[] = [];
+  const tokens = state["tokens"];
+  if (isRecord(tokens)) for (const name of ["access_token", "refresh_token", "id_token"]) if (typeof tokens[name] === "string") out.push(tokens[name]);
+  const client = state["clientInformation"];
+  if (isRecord(client) && typeof client["client_secret"] === "string") out.push(client["client_secret"]);
+  return out;
 }

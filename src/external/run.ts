@@ -1,12 +1,25 @@
 // The command runner every command-running thing shares (§5.4, §16; PlanHarnessCore-2 item 1): a
-// hook, a rule's command, a command tool, an MCP server started by a command. It runs a command as
-// the server's user, outside RPH's process, with JSON on stdin, and reads JSON (or text) from its
-// stdout, no more than it is given to read; past its timeout it is killed. It runs nothing the
-// host's switches do not have on for the user, asked by its kind, its name and exactly the command
-// line written in his file, so a changed line waits again. The line is never built from an agent's
-// arguments or any chat or lore text: it comes whole from the file. The environment it runs in is
-// the few names a shell needs to find its programs, so no key the process holds reaches it.
+// hook, a rule's command, a command tool. It runs a command as the server's user, outside RPH's
+// process, with JSON on stdin, and reads JSON (or text) from its stdout, no more than it is given to
+// read; past its timeout it is ended. It runs nothing the host's switches do not have on for the
+// user, asked by its kind, its name and exactly the command line written in his file, so a changed
+// line waits again. The line is never built from an agent's arguments or any chat or lore text: it
+// comes whole from the file. The environment it runs in is the few names a shell needs to find its
+// programs, so no key the process holds reaches it.
+//
+// On Pi: the command runs through Pi Durable's environment of this machine (`Shell.exec` of a
+// `NodeExecutionEnv`, the one the harness makes at its start), as an argv `/bin/sh -c <line>` so
+// that the line means what it meant whatever shell Pi would pick for a string. Its input is the
+// `stdin` of `exec`, which the patch of Pi Durable this repository carries adds (`patches/`). Pi
+// keeps stdout and stderr apart (`onOutput`'s `stream`), ends the command's whole process group at
+// its time limit or a stop, and gives a program killed by a signal 128 + its number; work the command
+// leaves in the background is left running after its own exit, as before, and a child that keeps its
+// output open no longer holds the call. What stays the runner's own: the switch, the line as
+// written, the nine names, the cut at the read limit (Pi has a tail window and a spill file, neither
+// of which keeps a command's first bytes), and the reading of its answer.
 
+import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
+import type { Shell } from "@earendil-works/pi-durable/env";
 import type { JsonValue, SwitchableKind, SwitchesPort, SwitchState } from "../contract";
 
 /** What a command run is asked. */
@@ -55,67 +68,73 @@ function environment(): Record<string, string> {
   return out;
 }
 
-/** Reads a stream to its end or to `most` bytes, whichever comes first: the bytes, and whether it stopped at the limit. */
-export async function readUpTo(stream: ReadableStream<Uint8Array>, most: number): Promise<{ bytes: Uint8Array; cut: boolean }> {
-  const reader = stream.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) return { bytes: Buffer.concat(chunks), cut: false };
-    if (size + value.byteLength > most) {
-      chunks.push(value.subarray(0, most - size));
-      await reader.cancel().catch(() => undefined);
-      return { bytes: Buffer.concat(chunks), cut: true };
-    }
-    chunks.push(value);
-    size += value.byteLength;
-  }
+/** The longest a timer can wait (2³¹ − 1 milliseconds); Pi's `exec` refuses a timeout past it. A time limit longer than that is no limit at all. */
+export const LONGEST_TIMER_MS = 2_147_483_647;
+
+/** What a command runs through: the environment of this machine, and the host's switches. */
+export interface RunnerDeps {
+  switches: SwitchesPort | undefined;
+  shell: Shell;
 }
 
 /** Runs a command, as `CommandRun` says, once the switches have it on for the user. */
-export async function runCommand(run: CommandRun, switches: SwitchesPort | undefined): Promise<CommandResult> {
+export async function runCommand(run: CommandRun, deps: RunnerDeps): Promise<CommandResult> {
   // Without the host's registry, everything that runs a command is off.
-  const state: SwitchState = switches === undefined ? "off" : await switches.state(run.user, { kind: run.kind, name: run.name, target: run.command });
+  const state: SwitchState = deps.switches === undefined ? "off" : await deps.switches.state(run.user, { kind: run.kind, name: run.name, target: run.command });
   if (state !== "on") return { status: state };
   const started = performance.now();
-  let proc: Bun.Subprocess<"pipe", "pipe", "pipe">;
-  try {
-    proc = Bun.spawn(["/bin/sh", "-c", run.command], { stdin: "pipe", stdout: "pipe", stderr: "pipe", env: environment(), ...(run.cwd !== undefined ? { cwd: run.cwd } : {}) });
-  } catch (error) {
-    return { status: "failed", why: error instanceof Error ? error.message : String(error) };
-  }
+  // The runner's own stop: the read limit reached. The run's stop ends it the same way.
+  const cutter = new AbortController();
+  const signal = run.signal === undefined ? cutter.signal : AbortSignal.any([run.signal, cutter.signal]);
+  const decoder = new TextDecoder();
+  let text = "";
+  let read = 0;
+  let cut = false;
+  let stderr = "";
+  let stderrRead = 0;
+  const result = await deps.shell.exec(
+    ["/bin/sh", "-c", run.command],
+    {
+      env: environment(),
+      inheritEnv: false,
+      ...(run.cwd !== undefined ? { cwd: run.cwd } : {}),
+      ...(run.input !== undefined ? { stdin: JSON.stringify(run.input) } : {}),
+      ...(run.timeoutMs <= LONGEST_TIMER_MS ? { timeout: run.timeoutMs / 1000 } : {}),
+      onOutput: (chunk, _context, { stream }) => {
+        const bytes = Buffer.byteLength(chunk);
+        if (stream === "stderr") {
+          // Its stderr is read up to the same limit, and its end kept.
+          if (stderrRead >= run.readMost) return;
+          stderrRead += bytes;
+          stderr = (stderr + chunk).slice(-STDERR_KEPT);
+          return;
+        }
+        if (cut) return;
+        if (read + bytes <= run.readMost) {
+          text += chunk;
+          read += bytes;
+          return;
+        }
+        // Past the read limit: what fits is kept, to the last whole character, and the command is ended.
+        text += decoder.decode(Buffer.from(chunk).subarray(0, run.readMost - read), { stream: true });
+        read = run.readMost;
+        cut = true;
+        cutter.abort();
+      },
+    },
+    withAbortSignal(signal, BACKGROUND_CONTEXT),
+  );
+  let exit: number | null = null;
   let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    proc.kill("SIGKILL");
-  }, run.timeoutMs);
-  const stop = (): void => {
-    proc.kill("SIGKILL");
-  };
-  if (run.signal?.aborted === true) stop();
-  else run.signal?.addEventListener("abort", stop, { once: true });
-  try {
-    if (run.input !== undefined) proc.stdin.write(JSON.stringify(run.input));
-    await proc.stdin.end();
-  } catch {
-    // A command that reads nothing may close its stdin first; what it answers still counts.
-  }
-  // Past the read limit it is killed at once, so its stderr ends too.
-  const stdout = readUpTo(proc.stdout, run.readMost).then((read) => {
-    if (read.cut) proc.kill("SIGKILL");
-    return read;
-  });
-  const [out, err] = await Promise.all([stdout, readUpTo(proc.stderr, run.readMost).then((read) => new TextDecoder().decode(read.bytes)).catch(() => "")]);
-  const exit = await proc.exited;
-  clearTimeout(timer);
-  run.signal?.removeEventListener("abort", stop);
-  const text = new TextDecoder().decode(out.bytes);
+  if (result.ok) exit = cut ? null : result.value.exitCode;
+  else if (result.error.code === "timeout") timedOut = true;
+  else if (result.error.code !== "aborted") return { status: "failed", why: result.error.message };
   let output: JsonValue | undefined;
   try {
     output = text.trim() === "" ? undefined : (JSON.parse(text) as JsonValue);
   } catch {
     output = undefined;
   }
-  return { status: "ran", exit: timedOut || out.cut ? null : exit, ...(output !== undefined ? { output } : {}), text, cut: out.cut, timedOut, stderr: err.slice(-STDERR_KEPT), ms: Math.round(performance.now() - started) };
+  return { status: "ran", exit, ...(output !== undefined ? { output } : {}), text, cut, timedOut, stderr, ms: Math.round(performance.now() - started) };
 }
+

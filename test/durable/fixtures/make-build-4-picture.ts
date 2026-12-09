@@ -36,8 +36,8 @@ interface TagStage {
   close(): Promise<void>;
 }
 
-/** The picture the player's message holds: invented bytes. */
-export const PICTURE = { type: "image", data: "Zml4dHVyZTogYSBtYXAgb2YgdGhlIGNvdmU=", mimeType: "image/png" };
+/** The picture the player's message holds: an invented picture of four pixels by three, a real one, so that a build that fits pictures to its model reads it as it came. */
+export const PICTURE = { type: "image", data: "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAIAAAA7ljmRAAAAJklEQVR4nAXBsQ0AAAjDsCwVUgc2/s3p2ICDi4cQJ268CHXq1qsPeo0Guz8EBhsAAAAASUVORK5CYII=", mimeType: "image/png" };
 
 /** A request's messages after the system's, each by its role, its text and its pictures. */
 export function sentOf(messages: readonly { role: string; content: unknown }[]): [string, string, { data: string; mimeType: string }[]][] {

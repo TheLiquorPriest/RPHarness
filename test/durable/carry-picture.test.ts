@@ -12,7 +12,7 @@ import { CHAT, PROMPT, request, type Stage, stageAt, USER } from "../harness/sup
 
 const FIXTURE = join(import.meta.dir, "fixtures", "build-4-picture");
 /** The picture the player's message held, as the fixture's maker gave it. */
-const PICTURE = { type: "image" as const, data: "Zml4dHVyZTogYSBtYXAgb2YgdGhlIGNvdmU=", mimeType: "image/png" };
+const PICTURE = { type: "image" as const, data: "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAIAAAA7ljmRAAAAJklEQVR4nAXBsQ0AAAjDsCwVUgc2/s3p2ICDi4cQJ268CHXq1qsPeo0Guz8EBhsAAAAASUVORK5CYII=", mimeType: "image/png" };
 
 let open: Stage | undefined;
 let dir: string | undefined;

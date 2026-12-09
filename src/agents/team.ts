@@ -271,6 +271,8 @@ interface Member {
   again: Map<string, string | undefined>;
   /** Each text it was handed by name, by the name it was found under (each slice `at-hand:prompt:kind(<kind>)` gave by its own), as last given: what a message that continues it compares with. None: `again` is. */
   texts?: Map<string, string>;
+  /** Its model's limits: what each start of its work is weighed against (`#tooLarge`). Absent for one the team was handed made (the turn's writer), whose starts its maker weighs. */
+  limits?: ModelLimits;
   /** It holds `window` and has a window: what it is given at hand on a continuation is its line, a thing of its window. */
   holds?: boolean;
   /** Its gate and the ratio it is counted at: what it is given again is laid through its door and measured at its ratio, as at its start. */
@@ -377,6 +379,8 @@ export interface FirstAgent {
   sent: SentItem[];
   /** The model it runs on. */
   model: AgentModel["model"];
+  /** Its model's limits: what a start of it that goes on from earlier work is weighed against (`weigh`). */
+  limits: ModelLimits;
   /** A talk's agent's first message after the user's, where what its opening block is made from changed since the thread's last message (`guidance_changed`). */
   told?: AgentMessage;
 }
@@ -720,8 +724,10 @@ export class Team implements TeamWork {
    * goes on with the turn begins: under the handle it had, in its own session (its window as that
    * session kept it), from its own work as `work` reads it back on the model it is made on, marked
    * `resumed`. Its stretch goes on where it stood, and the call that started it (`parent`, of the
-   * lead `by`) is answered as `delegate` answers it. None where it cannot be made again (its
-   * definition or model is gone), or the run was stopped before it could start: the call stays cut off.
+   * lead `by`) is answered as `delegate` answers it. Its first request, the work it goes on from
+   * among it, is weighed as every start is: past its room the call is answered with the sizes, as a
+   * new one's would be. None where it cannot be made again (its definition or model is gone), or the
+   * run was stopped before it could start: the call stays cut off.
    */
   async goOn(call: DelegateCall, was: { id: string; session: string }, by: AgentRef, parent: ParentCall, signal: AbortSignal, work: (model: Made["model"]) => Promise<AgentMessage[]>): Promise<LoopToolResult | undefined> {
     const loaded = await this.#load(by.definition);
@@ -730,9 +736,16 @@ export class Team implements TeamWork {
     const made = await this.#make(call, { agent: by.id, parent, operation: "sub", session: was.session, id: was.id, ...(call.for !== undefined ? { purpose: call.for } : {}), ...(hands !== undefined ? { hands } : {}) }, loaded);
     if (!("runner" in made)) {
       this.#started -= 1;
-      return undefined;
+      // Refused for its size, its call is answered with the sizes, as a new one's is; else it stays cut off.
+      const details = made.details;
+      return typeof details === "object" && details !== null && !Array.isArray(details) && details.tooLarge !== undefined ? made : undefined;
     }
     const messages = await work(made.model);
+    const tooLarge = this.#tooLarge(made.ref, made.ref.definition, made.limits, () => made.runner.startTokens(this.#summarizes() ? [] : messages), [], made.door?.ratio() ?? this.#ratioOf(made.ref), loaded);
+    if (tooLarge !== undefined) {
+      this.#started -= 1;
+      return tooLarge;
+    }
     const free = await this.#place({ agent: by, callId: parent.call, signal }, "delegate");
     if (free === undefined || signal.aborted) {
       free?.();
@@ -949,7 +962,7 @@ export class Team implements TeamWork {
   /** A made agent as a member of the team, its own session opened and its gauge set: it stands at `level`, under `parent`'s call, on `task`. */
   #member(made: Made, level: number, parent: ParentCall, task: string, kept: boolean, purpose: string | undefined): Member {
     const d = this.#d;
-    const member: Member = { ref: made.ref, runner: made.runner, level, parent, messages: 0, waiting: false, kept, ending: false, over: false, away: 0, owed: false, task, ...(purpose !== undefined ? { for: purpose } : {}), again: made.again, ...(made.texts !== undefined ? { texts: made.texts } : {}), ...(made.holds !== undefined ? { holds: made.holds } : {}), ...(made.door !== undefined ? { door: made.door } : {}), found: made.found, session: made.session, ...(made.most !== undefined ? { most: made.most } : {}), ...(made.anchor !== undefined ? { anchor: made.anchor } : {}) };
+    const member: Member = { ref: made.ref, runner: made.runner, level, parent, messages: 0, waiting: false, kept, ending: false, over: false, away: 0, owed: false, task, ...(purpose !== undefined ? { for: purpose } : {}), again: made.again, ...(made.texts !== undefined ? { texts: made.texts } : {}), ...(made.holds !== undefined ? { holds: made.holds } : {}), ...(made.door !== undefined ? { door: made.door } : {}), found: made.found, session: made.session, ...(made.most !== undefined ? { most: made.most } : {}), ...(made.anchor !== undefined ? { anchor: made.anchor } : {}), limits: made.limits };
     this.#members.set(member.ref.id, member);
     d.session?.(member.ref, "agent", parent, made.laidAt);
     d.gauge?.(member.ref, made.limits);
@@ -1013,7 +1026,16 @@ export class Team implements TeamWork {
     if (!("runner" in made)) return made;
     this.#d.gauge?.(made.ref, made.limits);
     this.#d.session?.(made.ref, "job", parent, made.laidAt);
-    return { ref: made.ref, runner: made.runner, given: made.given, missing: made.missing, sent: made.sent, model: made.model };
+    return { ref: made.ref, runner: made.runner, given: made.given, missing: made.missing, sent: made.sent, model: made.model, limits: made.limits };
+  }
+
+  /**
+   * A job's first agent that goes on from its earlier work as its session kept it (`start`, that
+   * work and the line it goes on under), weighed with it as every start is (`#tooLarge`): the answer
+   * that says it was not started, with the sizes, or undefined where it fits.
+   */
+  async weigh(first: FirstAgent, start: readonly AgentMessage[]): Promise<LoopToolResult | undefined> {
+    return this.#tooLarge(first.ref, first.ref.definition, first.limits, () => first.runner.startTokens(this.#summarizes() ? [] : start, !this.#summarizes()), [], this.#ratioOf(first.ref), await this.#load());
   }
 
   /**
@@ -1042,7 +1064,7 @@ export class Team implements TeamWork {
       if (line !== "") told = userMessage(line, this.#d.trace.clock.now());
       opened.made({ snapshot: block.snapshot, ...(block.skills !== "" ? { skills: block.skills } : {}) });
     }
-    return { ref: made.ref, runner: made.runner, given: made.given, missing: made.missing, sent: made.sent, model: made.model, ...(told !== undefined ? { told } : {}) };
+    return { ref: made.ref, runner: made.runner, given: made.given, missing: made.missing, sent: made.sent, model: made.model, limits: made.limits, ...(told !== undefined ? { told } : {}) };
   }
 
   /** An agent made from its definition and ready to start, or the answer that says why none can be. */
@@ -1215,21 +1237,14 @@ export class Team implements TeamWork {
       ...(d.cache !== undefined ? { cache: () => d.cache?.() } : {}),
       describe: agentWindow !== undefined ? windowed(agentWindow, parts) : parts,
     };
-    // Compacted at any call that would not fit, as the lead is (§11, §13.3): its own older calls, after the moment before compaction where a rule names its definition.
-    const compaction = d.compaction?.();
-    // Never cut, never silent (§10.5): its first request (its block, a writer's prompt and opening, its brief and all it is given, its tools, a prefilled start) is counted as its runner will count it against its model's window less the reserve for its reply; past it, nothing starts and the lead is told the sizes, to decide.
-    const window = model.limits.contextWindow?.tokens;
-    if (window !== undefined && window > 0) {
-      const per = ratio();
-      // A stretch's input is laid as its first message, where an agent of a brief has its brief in its fixed context.
-      const start = inBrief ? [] : [userMessage(joined([call.shared ?? "", call.brief, ...asLaid.map((item) => item.text)]), d.trace.clock.now())];
-      const size = firstRequestTokens(options, start, per);
-      const room = window - (compaction?.reserveTokens ?? 0);
-      if (size > room) {
-        d.env.log.info("A sub-agent was not started: what it starts with would not fit its model.", { agent: ref.id, size, room });
-        return { ...answer(loaded.words("too_large", { agent: definition.name, size, room, attachments: asLaid.map((block) => ({ name: block.name, tokens: tokensOf(block.text, per) })) }), true), details: { tooLarge: { start: size, room } } };
-      }
-    }
+    // Never cut, never silent (§10.5): its first request (its block, a writer's prompt and opening, its brief and all it is given, its tools, a prefilled start, and the work its conversation goes on from: a job's taken up, a standing session's next stretch) is counted as its runner will count it; past its room, nothing starts and its caller is told the sizes, to decide.
+    // The agent the user talks with stands where a turn's lead does: its thread's older work is summarized as it goes, and is not what its start is weighed on.
+    const per = ratio();
+    // A stretch's input is laid as its first message, where an agent of a brief has its brief in its fixed context.
+    const start = inBrief ? [] : [userMessage(joined([call.shared ?? "", call.brief, ...asLaid.map((item) => item.text)]), d.trace.clock.now())];
+    const goesOn = origin.talk === true || this.#summarizes() ? [] : (origin.loop?.held ?? []);
+    const tooLarge = this.#tooLarge(ref, definition.name, model.limits, () => firstRequestTokens(options, [...goesOn, ...start], per), asLaid, per, loaded);
+    if (tooLarge !== undefined) return tooLarge;
     // What it asks of its window first at the point before each request, then compaction where it asks nothing.
     const inner = this.#compactor(ref, model, connection.label, session, options)?.point(model.limits.contextWindow?.tokens);
     const point = agentWindow !== undefined ? agentWindow.point(inner) : inner;
@@ -1426,6 +1441,9 @@ export class Team implements TeamWork {
     };
     const inner = this.#compactor(ref, model, connection.label, session, options)?.point(model.limits.contextWindow?.tokens);
     const point = agentWindow !== undefined ? agentWindow.point(inner) : inner;
+    // Its first request holds everything its caller's did up to the call, its answers to the calls and its brief: weighed as every start is, before its conversation is made.
+    const tooLarge = this.#tooLarge(ref, definition.name, model.limits, () => firstRequestTokens(options, [...source.work, ...answered, briefLaid], ratio()), attachments, ratio(), loaded);
+    if (tooLarge !== undefined) return tooLarge;
     // On a seat it is a fork of its caller's conversation, which holds its caller's work up to the answer already: it starts from what follows. Asked apart from a seat's call, it is a conversation of its own, which starts from its caller's work as the fork sees it.
     const forked = await d.loops.fork(ctx.callId);
     const loop = forked ?? (await d.loops.own(ref));
@@ -1450,6 +1468,38 @@ export class Team implements TeamWork {
       start: { messages: forked !== undefined ? [...answered, briefLaid] : [...source.work, ...answered, briefLaid] },
       ...(limits?.messages !== undefined ? { most: limits.messages } : {}),
     };
+  }
+
+  /**
+   * Where every start of an agent of the team is weighed (§10.5), whatever its kind: a helper, a
+   * fork, a kept one continued, one gone on with after a restart, a job's first agent, a standing
+   * session's piece. `size` is its first request by the one count of a first request
+   * (`firstRequestTokens`, or its runner's `startTokens` where it is made already): the request that
+   * will be sent, the work it goes on from among it where nothing will summarize that work first
+   * (`#summarizes`); its room, its model's window less the reserve for its reply. Past it, nothing
+   * starts, the log says so, and the answer tells its caller the sizes, to decide; undefined where it
+   * fits, or its model's window is not known.
+   */
+  #tooLarge(ref: AgentRef, name: string, limits: ModelLimits, size: () => number, attachments: readonly NamedText[], ratio: number, loaded: Loaded): LoopToolResult | undefined {
+    const window = limits.contextWindow?.tokens;
+    if (window === undefined || window <= 0) return undefined;
+    const start = size();
+    const room = window - (this.#d.compaction?.()?.reserveTokens ?? 0);
+    if (start <= room) return undefined;
+    this.#d.env.log.info("A sub-agent was not started: what it starts with would not fit its model.", { agent: ref.id, size: start, room });
+    return { ...answer(loaded.words("too_large", { agent: name, size: start, room, attachments: attachments.map((block) => ({ name: block.name, tokens: tokensOf(block.text, ratio) })) }), true), details: { tooLarge: { start, room } } };
+  }
+
+  /**
+   * Whether the team's agents are compacted (`TeamDeps.compaction`): where they are, an agent's own
+   * earlier work, which a start goes on from (a standing session's next stretch, a job taken up, a
+   * helper continued or gone on with), is summarized by its run's point at its first request where it
+   * would not fit, so its start is weighed on what is not: its opening, its fixed context and what it
+   * is started with. A fork's work is its caller's, which its point does not summarize: it is weighed
+   * whole whatever this says.
+   */
+  #summarizes(): boolean {
+    return this.#d.compaction?.() !== undefined;
   }
 
   /** The characters to a token an agent of the run is counted at, as its runner counts it; one with no runner of the run's, its definition's setting. */
@@ -1680,7 +1730,9 @@ export class Team implements TeamWork {
     }
     d.gauge?.(made.ref, made.limits);
     d.session?.(made.ref, "standing", input.parent, made.laidAt);
-    return { ref: made.ref, runner: made.runner, given: made.given, missing: made.missing, sent: made.sent, handed: made.handed?.text ?? "", items: made.handed?.items ?? {}, ...(made.input !== undefined ? { input: made.input } : {}), ...(input.warmBetween !== undefined ? { warmAfter: true } : {}) };
+    // Its input is laid only once it is made: its first request is weighed with it then, the work its conversation goes on from among it.
+    const weigh = async (start: readonly AgentMessage[]): Promise<LoopToolResult | undefined> => this.#tooLarge(made.ref, made.ref.definition, made.limits, () => made.runner.startTokens(start, !this.#summarizes()), [], this.#ratioOf(made.ref), await this.#load());
+    return { ref: made.ref, runner: made.runner, given: made.given, missing: made.missing, sent: made.sent, handed: made.handed?.text ?? "", items: made.handed?.items ?? {}, ...(made.input !== undefined ? { input: made.input } : {}), ...(input.warmBetween !== undefined ? { warmAfter: true } : {}), weigh };
   }
 
   /**
@@ -2081,7 +2133,16 @@ export class Team implements TeamWork {
       return said("");
     }
     const text = joined([member.before?.() ?? "", again.text, call.message]);
-    const work = this.#begin(member, await this.#continuing(member, text, again.atHand), { parent, sent: again.sent, ...(member.for !== undefined ? { for: member.for } : {}) }, signal, free);
+    const input = await this.#continuing(member, text, again.atHand);
+    // Its next stretch's first request holds all its work so far: weighed as every start is.
+    const start = "messages" in input ? input.messages : [userMessage("message" in input ? input.message : "", this.#d.trace.clock.now())];
+    const tooLarge = member.limits === undefined ? undefined : this.#tooLarge(member.ref, member.ref.definition, member.limits, () => member.runner.startTokens(start, !this.#summarizes()), again.atHand ?? [], member.door?.ratio() ?? this.#ratioOf(member.ref), loaded);
+    if (tooLarge !== undefined) {
+      free();
+      member.messages -= 1;
+      return tooLarge;
+    }
+    const work = this.#begin(member, input, { parent, sent: again.sent, ...(member.for !== undefined ? { for: member.for } : {}) }, signal, free);
     if (call.consent !== undefined) await this.#consent(member.ref, call.consent, ctx);
     return this.#end(member, work, signal, again.reports, loaded, { agent: ctx.agent, callId: ctx.callId });
   }

@@ -182,3 +182,41 @@ describe("a standing session's stretch", () => {
     expect(s.models["char-model"]?.requests).toHaveLength(6);
   });
 });
+
+test("a standing session's next stretch is weighed with the work its conversation goes on from: past its room it is not made, and whoever made it is told the sizes", async () => {
+  const MARA = ["---", "name: mara", "description: Fixture character.", "model: char-model", "tools: []", "reads: []", "given: []", "standing: true", "lane: cast", "tier: cast", "---", "Fixture character: you are Mara.", ""].join("\n");
+  const LONG = "Fixture: Mara tells the whole of the gate's history, stone by stone. ".repeat(3300);
+  const api = { async route() { return undefined; }, async resolve() { return undefined; }, async say() { return { kind: "asked", by: "gm", words: "" }; } } as unknown as StandingApi;
+  const room = { async say() { return { hear: [] }; }, role: () => "writer", async text() { return undefined; } } as unknown as SharedWindows;
+  const s = (open = await stage({
+    files: { ".agents/lead.md": definition("lead", { model: "lead-model", tools: [] }, "Fixture lead."), ".agents/mara.md": MARA },
+    team: { standing: api, sharedWindows: room },
+    lead: { key: "author" },
+    models: { "lead-model": [{ pieces: [{ text: "Done." }] }], "char-model": [{ pieces: [{ text: LONG }] }, { pieces: [{ text: "The gate holds." }] }] },
+  }));
+  const played = await s.play("We wait at the gate.");
+  await played.done;
+  const seat = await memorySeat();
+  onTestFinished(() => seat.close());
+  const conversation = await seat.seat.side("mara:c-12");
+  const make = async (n: number) =>
+    played.team.stretch({
+      definition: "mara",
+      key: "mara:c-12",
+      session: "st-mara-c-12",
+      plays: { id: "c-12", name: "Mara" },
+      handle: n === 1 ? "mara_c-12" : `mara_c-12-${n}`,
+      loop: await seat.seat.loop(conversation, n === 1 ? { fresh: true } : { fresh: false }, seat.seat.own),
+      loops: seat.seat.teamLoops(),
+      stretch: n === 1 ? { first: true } : { first: false, since: "t0", sinceAt: 1 },
+      window: { keep: () => undefined },
+    });
+  const first = await make(1);
+  if (!("runner" in first)) throw new Error(textOf(first));
+  expect((await first.runner.start({ messages: [userMessage("Tell me of the gate.", s.clock.now())] }).done).status).toBe("done");
+  // Its earlier stretch wrote some 70,000 tokens into the conversation; the model's window is 64,000.
+  const second = await make(2);
+  expect("runner" in second).toBe(false);
+  expect(textOf(second as Parameters<typeof textOf>[0])).toContain("has room for 64000");
+  expect(s.models["char-model"]!.requests).toHaveLength(1);
+});

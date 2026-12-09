@@ -987,10 +987,13 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
             trace.event(ref, ask.parent, { kind: "resumed", run: "job", agents: [ref.id], after: going.cause, ...(changed !== undefined ? { changed } : {}), ...(back !== undefined ? { back } : {}), ...(whole ? {} : { whole: false as const }) });
           } else if (ask.goOn.line !== undefined) messages.push(userMessage(ask.goOn.line.trimEnd(), env.clock.now()));
         }
+        // A job that goes on starts from its earlier work: weighed with it as every start is (`Team.weigh`); past its room it is not started, and it ends failed with the words that say the sizes.
+        const refused = ask.talk === undefined && ask.goOn !== undefined && !resumed ? await team.weigh(first, messages) : undefined;
         // A job of a chat holds a place in the chat's line for its first agent while it works (`limits.chat.agentsAtOnce`), in line where none is free, as a stretch does; a job whose agent stands holds it through its session's stretch. Stopped while in line, it starts nothing.
-        const line = ask.talk === undefined ? causeRun.places?.() : undefined;
+        const line = ask.talk === undefined && refused === undefined ? causeRun.places?.() : undefined;
         if (line !== undefined) firstPlace = new HeldPlace(line, AbortSignal.any([signal, halt.signal]), lined);
-        if (firstPlace !== undefined && !(await firstPlace.take())) done = Promise.resolve({ agent: ref, status: "stopped", text: "", usage: { ...budget.used } });
+        if (refused !== undefined) done = Promise.resolve({ agent: ref, status: "failed", failure: "harness", error: refused.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join(""), text: "", usage: { ...budget.used } });
+        else if (firstPlace !== undefined && !(await firstPlace.take())) done = Promise.resolve({ agent: ref, status: "stopped", text: "", usage: { ...budget.used } });
         else {
           seated?.begin();
           if (resumed) trace.event(ref, ask.parent, { kind: "resumed", run: "job", agents: [ref.id], after: "restart" });

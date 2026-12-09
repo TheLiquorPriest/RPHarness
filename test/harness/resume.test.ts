@@ -327,3 +327,37 @@ test("going back to a point, an answer counted before it keeps the size it was f
   expect((await s.turn(request("t1", { lead: "clerk", resume: { from: 1 } }))).outcome.status).toBe("released");
   expect((await sizes())["call:l-1"]).toBe(first!);
 });
+
+test("a sub-agent gone on with that is past its room is not made again, and the lead's call is answered with the sizes, as a new one's would be", async () => {
+  const held = gate();
+  let scoutAsked = 0;
+  const tools = counted().tools;
+  const route: Answer = async (req) => {
+    if (req.messages.some((message) => message.role === "user" && textOf(message).includes(SCOUT_BRIEF))) {
+      scoutAsked += 1;
+      if (scoutAsked === 1) return { pieces: [{ call: "world_query", args: {}, id: "q-1" }] };
+      if (scoutAsked === 2 && !held.isOpen) await held.opened;
+      return { pieces: [{ text: "The hall is north, past the stair." }] };
+    }
+    if (req.messages.some((message) => message.role === "toolResult" && message.toolName === "delegate")) return REPLY;
+    return { pieces: [{ call: "delegate", args: { agent: "scout", brief: SCOUT_BRIEF }, id: "d-1" }] };
+  };
+  const s = await stage({ config: CONFIG, tools, files: { ".agents/warden.md": WARDEN, ".agents/scout.md": SCOUT }, answers: Array.from({ length: 8 }, () => route) });
+  const stop = new AbortController();
+  const turn = s.turn(request("t1", { lead: "warden" }), new WatchedSink(s.clock), stop.signal);
+  await s.trace.seen(() => s.trace.of("call_started").filter((record) => record.agent?.definition === "scout").length === 2);
+  stop.abort();
+  expect((await turn).outcome.status).toBe("stopped");
+  held.open();
+  // A room smaller than the scout's first request, its opening and its brief.
+  await Bun.write(`${s.dir}/files/config.yml`, `${CONFIG}compaction:\n  reserveTokens: 63950\n`);
+  const before = s.model.requests.length;
+
+  await s.turn(request("t1", { lead: "warden", resume: {} }));
+
+  expect(s.trace.of("agent_started").filter((record) => record.agent?.id === "scout-1").map((record) => record.event.resumed)).toEqual([undefined]);
+  // The lead's call answered with the sizes: what its work holds from then on (summarized at once, the lead itself past so small a room).
+  const sent = s.model.requests.slice(before).flatMap((one) => one.messages.map((message) => textOf(message))).join("\n");
+  expect(sent).toContain("scout was not started");
+  expect(sent).toContain("has room for 50");
+});

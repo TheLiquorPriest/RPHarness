@@ -209,6 +209,8 @@ export interface MadeStretch {
   items: HandedItems;
   /** Its input, `handed` and its inbox's words, as the message its work starts from: each item it is handed in it a thing of its window, one given at hand its line. */
   input?(text: string): Promise<AgentMessage>;
+  /** Its first request, started with `start` after the work its conversation goes on from, weighed as every start of an agent is: the answer that says it was not started, with the sizes, or undefined where it fits. */
+  weigh?(start: readonly AgentMessage[]): Promise<LoopToolResult | undefined>;
   /** Kept warm after the stretch by whoever made it (`StretchInput.warmBetween`): the stretch's end does not end its session with the model layer, the maker does, or, where the maker let it go while the stretch was at work (`StandingApi.cold`), the stretch's end. */
   warmAfter?: boolean;
 }

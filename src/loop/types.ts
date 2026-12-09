@@ -82,9 +82,10 @@ export type SpentAside = { of: "warm" } | { of: "picture"; model: string };
  * pi-agent-core's `AgentOptions`, its request hook, its stream, its end of a round, and its count),
  * the tools it holds, and the runner's steps around each call (`LoopCalls`), which the loop's engine
  * runs each call through; and how each run of its work is made in its agent's span (`AgentSpan`),
- * where its seat keeps telemetry.
+ * where its seat keeps telemetry. `held`: the work the loop starts holding, where it goes on with a
+ * conversation's earlier work (its next request carries it), which its start is checked with.
  */
-export type LoopMaker = (options: LoopOptions, tools: readonly LoopHeldTool[], calls: LoopCalls, span?: AgentSpan) => AgentLoop;
+export type LoopMaker = ((options: LoopOptions, tools: readonly LoopHeldTool[], calls: LoopCalls, span?: AgentSpan) => AgentLoop) & { readonly held?: readonly AgentMessage[] };
 
 /**
  * A tool as a loop is handed it: as its agent holds it (its description and schema, the arguments

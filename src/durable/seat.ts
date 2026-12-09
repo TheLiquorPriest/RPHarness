@@ -483,7 +483,9 @@ export class Seat {
       record = { at: 0, base: [], scanned: 0, placed: [] };
     } else ({ view, record, queued } = await this.#rebuild(conversation, context));
     const initial = [...view];
-    return (options: LoopOptions, tools: readonly LoopHeldTool[], calls: LoopCalls, span?: AgentSpan) => {
+    // What its next request carries before what it is started with: the work it goes on from, then what was given to it and went into no request.
+    const held = [...view, ...queued];
+    const make = (options: LoopOptions, tools: readonly LoopHeldTool[], calls: LoopCalls, span?: AgentSpan) => {
       // A call pi durable ended itself as cut off (a crash, a stop, a run ended at an open) is answered in the runner's words for that, never in pi durable's.
       for (const message of view) {
         if (message.role !== "toolResult" || !CUT_RESULTS.has(message)) continue;
@@ -503,6 +505,7 @@ export class Seat {
       this.#ready.set(loop, ready);
       return loop;
     };
+    return Object.assign(make, { held });
   }
 
   /**

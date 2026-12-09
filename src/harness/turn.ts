@@ -195,6 +195,8 @@ interface TurnWriter {
   layout: TemplatePart | undefined;
   /** Each item it was handed by name, with the text it was handed. */
   handed: Map<string, string>;
+  /** Its model's window, where known: what each part's start is weighed against, less the reserve for its reply. */
+  contextWindow?: number;
   /** Whether its definition names the brief among what it is given, for its start records. */
   briefGiven: boolean;
   /** The stretch under way, or the last, went live. */
@@ -2285,19 +2287,26 @@ export class Turn {
     let input: WorkInput;
     const given: string[] = [];
     const sent: SentItem[] = [];
+    // A start past its room, a writer's first or a part of one that goes on from all it wrote: nothing starts, and the caller is told the sizes, as a helper's is.
+    const refused = async (name: string, size: number, room: number, ratio: number): Promise<LoopToolResult> => {
+      env.log.info("A writer was not started: what it starts with would not fit its model.", { agent: ref.id, size, room });
+      const said = lines(guidance === undefined ? undefined : await guidance.part(DELEGATION_PART));
+      return { ...answer(said?.line("too_large", { agent: name, size, room, attachments: attached.found.map((block) => ({ name: block.name, tokens: tokensOf(block.text, ratio) })) }) ?? "", true), details: { tooLarge: { start: size, room } } };
+    };
     if (kept === undefined && fresh !== undefined && guidance !== undefined) {
       const made = await this.#makeWriter(ref, fresh, guidance, parent, { brief: message, things, attached: attached.found, layout, handed });
-      if ("tooLarge" in made) {
-        const { size, room, ratio } = made.tooLarge;
-        env.log.info("A writer was not started: what it starts with would not fit its model.", { agent: ref.id, size, room });
-        const said = lines(await guidance.part(DELEGATION_PART));
-        return { ...answer(said?.line("too_large", { agent: fresh.name, size, room, attachments: attached.found.map((block) => ({ name: block.name, tokens: tokensOf(block.text, ratio) })) }) ?? "", true), details: { tooLarge: { start: size, room } } };
-      }
+      if ("tooLarge" in made) return await refused(fresh.name, made.tooLarge.size, made.tooLarge.room, made.tooLarge.ratio);
       writer = made.writer;
       input = { messages: made.messages };
       given.push(...made.given);
       sent.push(...made.sent);
     } else if (kept !== undefined) {
+      // Its next part's first request holds all it wrote and was told so far: weighed as its first was.
+      if (kept.contextWindow !== undefined && kept.contextWindow > 0) {
+        const size = kept.runner.startTokens(kept.runner.asking ? [userMessage(text, env.clock.now())] : [message]);
+        const room = kept.contextWindow - this.#settings.compaction.reserveTokens;
+        if (size > room) return await refused(kept.ref.definition, size, room, this.#trace.ratioOf(ref.id) ?? this.#settings.tokens.charsPerToken);
+      }
       writer = kept;
       this.#team?.parented(ref.id, parent);
       // The answer to its own question goes as that answer; anything else is a message of its own, whose items its window holds.
@@ -2583,7 +2592,7 @@ export class Turn {
       ...(window !== undefined ? { point: window.point() } : {}),
       loop,
     });
-    const writer: TurnWriter = { ref, runner, channel, stream, session, window, tools: tools.length, layout: start.layout, handed: start.handed, briefGiven: definition.given.includes(WRITER_BRIEF), live: false };
+    const writer: TurnWriter = { ref, runner, channel, stream, session, window, tools: tools.length, layout: start.layout, handed: start.handed, briefGiven: definition.given.includes(WRITER_BRIEF), live: false, ...(contextWindow !== undefined ? { contextWindow } : {}) };
     return { writer, messages, given, sent };
   }
 

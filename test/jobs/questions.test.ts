@@ -8,8 +8,9 @@
 // answer's order after the restart too, whichever he answers first. A found tool gone from the host
 // after the restart: its question is taken down. A close of RPH in order, and an open, is a restart
 // as a kill is: the question stays kept, and is answered after the open. A turn's question whose
-// run its process left parked is taken down, as ended, at the next open, which ends the turn's run,
-// and not before. The process killed is this file, run again as a
+// run its process left parked stays kept with it (task 4.89): his word is taken, and the call runs once
+// the turn is gone on with; a stop of the parked run (the turn leaving the path) takes it down as
+// stopped. The process killed is this file, run again as a
 // script (`QUESTION_CHILD`). Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import { readdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -188,7 +189,7 @@ if (process.env.QUESTION_CHILD !== undefined) {
     expect(readOf(s.model.requests, "l-1")).toBe("Ledger opened for Mira.");
   });
 
-  test("a turn's question waiting when its process ends (as a close will leave a turn's run parked): the next open ends the turn's run, which tells the host once that it was taken down as ended; his word finds it settled, and the tool never runs", async () => {
+  test("a turn's question waiting when its process ends stays kept with its run, which the kill leaves parked: his word given after the restart is taken, and the call runs once, when the turn is gone on with; the host is told it settled as answered", async () => {
     const told: ApprovalAsk[] = [];
     const settled: [string, ApprovalSettled][] = [];
     const port: ApprovalsPort = {
@@ -199,10 +200,29 @@ if (process.env.QUESTION_CHILD !== undefined) {
     const runs: JsonValue[] = [];
     const { s, kept } = await killedAsking("turn", runs, port);
     const [{ ask }] = kept as [{ file: string; ask: ApprovalAsk }];
-    // The process that kept it told nothing of it being taken down; the next open of the session's seat (at the latest, his word's) ends the turn's run that nothing takes up.
+    // Nothing is taken down at the open: the turn's run is parked, its call waiting on his word.
+    expect(await s.harness.approvals.answer(USER, ask.id, { go: true })).toEqual({ answered: true });
+    expect(settled).toEqual([]);
+    expect(runs).toEqual([]);
+    await s.turn(request("t1", { lead: "keeper", resume: {} }));
+    expect(runs).toEqual([{ holder: "Mira" }]);
+    expect(settled).toEqual([[ask.id, { answered: { go: true } }]]);
+    expect(readOf(s.model.requests, "l-1")).toBe("Ledger opened for Mira.");
+  });
+
+  test("a turn's question waiting when its process ends is taken down as stopped when the turn leaves the path, which stops its parked run: his word then finds it settled, and the tool never runs", async () => {
+    const settled: [string, ApprovalSettled][] = [];
+    const port: ApprovalsPort = {
+      permission: async () => "confirm",
+      asked: async () => undefined,
+      settled: async (_scope, id, how) => void settled.push([id, how]),
+    };
+    const runs: JsonValue[] = [];
+    const { s, kept } = await killedAsking("turn", runs, port);
+    const [{ ask }] = kept as [{ file: string; ask: ApprovalAsk }];
+    await s.harness.turnLeft(request("t1").scope);
+    expect(settled).toEqual([[ask.id, { takenDown: "stopped" }]]);
     expect(await s.harness.approvals.answer(USER, ask.id, { go: true })).toEqual({ answered: false, why: "settled" });
-    expect(settled).toEqual([[ask.id, { takenDown: "ended" }]]);
-    expect(told).toEqual([]);
     expect(runs).toEqual([]);
   });
 

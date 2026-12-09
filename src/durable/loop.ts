@@ -172,6 +172,11 @@ export class DurableLoop implements AgentLoop {
     return this.#calls.takenDown();
   }
 
+  /** Settles once a run of its work has begun in this process: what a call a restart left waits for, past its loop's making, before its steps are asked. */
+  begun(): Promise<void> {
+    return this.#running.promise;
+  }
+
   /** A call's tool (Pi's `execute`), with its arguments as Pi hands them, once a run of its work has begun in this process (one a restart left to run again waits for it). */
   async execute(callId: string, tool: string, args: JsonObject, signal: AbortSignal | undefined): Promise<ToolExecutionResult | ToolPark> {
     await this.#running.promise;
@@ -305,16 +310,22 @@ export class DurableLoop implements AgentLoop {
   }
 
   /** One run of its conversation: `messages` written first where given, then a run on the context as it is; a run already under way (after a reopen) is waited for instead. */
-  async #run(messages: AgentMessage[] | undefined): Promise<void> {
+  async #run(given: AgentMessage[] | undefined): Promise<void> {
+    let messages = given;
+    // A run taken up whose calls still work (one a restart left waiting on the owner's word) is told what it starts with at its next request, after those calls' answers, as a steer is.
+    if (messages !== undefined && messages.length > 0 && (await this.#seat.callsUnderWay(this.conversation, this.#seat.own)).size > 0) {
+      for (const message of messages) this.steer(message);
+      messages = undefined;
+    }
     this.#aborted = false;
     this.#failed = undefined;
     this.#added = [];
     this.#running.resolve();
     this.#emit({ type: "agent_start" });
-    let given = 0;
+    let placed = 0;
     if (messages !== undefined) {
       // What was given to it before this loop was made and went into no request goes first, in the order it was given. What is given after (a steer or a follow-up while this run opens) follows what the run starts with: at its next request, or once it would end.
-      given = this.#place(this.#left).length;
+      placed = this.#place(this.#left).length;
       for (const message of messages) {
         this.#emit({ type: "message_start", message });
         this.#emit({ type: "message_end", message });
@@ -324,7 +335,7 @@ export class DurableLoop implements AgentLoop {
     }
     let thrown: { error: unknown } | undefined;
     try {
-      await this.#seat.run(this, messages, given > 0);
+      await this.#seat.run(this, messages, placed > 0);
     } catch (error) {
       thrown = { error };
     } finally {

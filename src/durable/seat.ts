@@ -364,6 +364,8 @@ export class Seat {
   #listed = 0;
   /** How many times in a row RPH stopping may cut a run off before the open ends it (`durable.restartLimit`). */
   #restartLimit = Number.POSITIVE_INFINITY;
+  /** The conversations whose run the open ended because the owner stopped it while a close left it: their questions are taken down as stopped. */
+  readonly #stoppedAtOpen = new Set<ConversationId>();
   /** The stops under way, by their conversations: a second stop of one waits for the first. */
   readonly #stopping = new Map<ConversationId, Promise<void>>();
   /** The conversations whose run an open found cut off and counted, until it takes an answer. */
@@ -494,6 +496,7 @@ export class Seat {
       const kind = owner !== undefined ? (await this.harness.getTask(owner, context))?.kind : undefined;
       // One the owner stopped while RPH's close left it is ended first: his stop stands.
       if (stopsAtOpen?.has(conversation) === true) {
+        this.#stoppedAtOpen.add(conversation);
         await this.harness.abortTask(generation.record.id, context);
         aborted.push(generation.record.id);
         stopped?.(conversation, kind);
@@ -758,6 +761,17 @@ export class Seat {
     const ids = new Set<ConversationId>();
     for (const task of inspection.tasks) if (task.record.kind === "pi.generation") ids.add(task.record.conversationId);
     return [...ids];
+  }
+
+  /** The calls of `conversation` whose tasks a run of it still works on (one a restart left waiting on the owner's word): a run gone on with whole answers none of them as cut off, as each goes on to its own answer. */
+  async callsUnderWay(conversation: ConversationId, context: Context): Promise<Set<string>> {
+    const calls = new Set<string>();
+    for (const task of (await this.harness.inspect(context)).tasks) {
+      if (task.record.kind !== "pi.tool" || task.record.conversationId !== conversation) continue;
+      const input = task.record.input as { kind?: unknown; callId?: unknown };
+      if (input.kind === "model" && typeof input.callId === "string") calls.add(input.callId);
+    }
+    return calls;
   }
 
   /** What a call of the tool being run starts beneath itself: a conversation of its own, owned by the call, so that a stop of the caller reaches it. None outside a seat's tool call. */
@@ -1243,6 +1257,7 @@ export class Seat {
       this.#made.set(conversation, made);
     }
     // Its run waits there, as it stood, for a run of this process to take it up: parked, as one at its gate is (its call's question, where it waits on one, told again once it is).
+    if (!this.#taken.has(conversation)) this.#parkedAt(conversation);
     return awaitWithContext(made.promise, context);
   }
 
@@ -1398,6 +1413,8 @@ export class Seat {
             beforeTool: async (call, api, hookContext) => {
               // A call woken after a restart waits for its agent's loop to be made, as long as its task does.
               const loop = await this.#loopFor(api.conversationId, hookContext);
+              // And for a run of it to begin here, once the run a restart left parked is taken up: its steps are a run's.
+              await awaitWithContext(loop.begun(), hookContext);
               const pass = this.#pass(api, hookContext);
               // A found tool's call, nested under its carrier's, is asked about as itself, under the carrier's call.
               const decided = call.parent !== undefined ? await loop.beforeFound(call.parent.callId, call.name, argumentsOf(call.arguments), pass, hookContext.abortSignal) : await loop.before(call.id, call.name, argumentsOf(call.arguments), pass, hookContext.abortSignal);
@@ -1410,7 +1427,8 @@ export class Seat {
               const loop = this.#loops.get(api.conversationId);
               const code = result.diagnostics?.[0]?.code;
               // A question of a call that ended without its answer, whatever ended it (a stop, the work's end, a restart that cut it off, its tool gone), no longer waits: its host is told so, from what the call's task kept alone (at an open, nothing else of its run is here). One answered is settled already.
-              await this.#takeDown(api, hookContext, loop?.takenDown() ?? "ended");
+              // One of a run no loop of this process works on was ended by the owner's stop of it (a parked run he stopped, or one he stopped while a close left it), or by the open, which takes its question down as ended.
+              await this.#takeDown(api, hookContext, loop?.takenDown() ?? (this.#stopping.has(api.conversationId) || this.#stoppedAtOpen.has(api.conversationId) ? "stopped" : "ended"));
               if (loop === undefined) return undefined;
               if (call.parent !== undefined) return loop.afterFound(call.parent.callId, call.name, argumentsOf(call.arguments), result, result.diagnostics?.[0]?.code, hookContext.abortSignal);
               return loop.after(call.id, call.name, argumentsOf(call.arguments), result, result.diagnostics?.[0]?.code, hookContext.abortSignal);

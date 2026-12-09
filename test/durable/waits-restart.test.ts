@@ -277,7 +277,7 @@ if (process.env.WAITS_CHILD !== undefined) {
     }
   });
 
-  test.failing("the owner's approval of a call in a turn, cut by a restart while it was asked, is asked again with the same call, and on his yes the call runs once the turn is gone on with (fails today: the call asked about is not kept across the restart; the turn's run is taken up, and its call answered as cut off and never asked again)", async () => {
+  test("the owner's approval of a call in a turn, cut by a restart while it waited, stays kept: it is told again with the same question once the turn is gone on with, and on his yes the call runs once and the turn is answered", async () => {
     let ran = 0;
     const port = approvals();
     const lamp_light: HostToolFixture = {

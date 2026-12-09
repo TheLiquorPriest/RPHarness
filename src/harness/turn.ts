@@ -1663,8 +1663,8 @@ export class Turn {
         back = { call: options.from, writes: stood.length };
       }
     }
-    // A call under way when the run was stopped has no answer in the conversation: it is answered as cut off.
-    kept = answerUnanswered(kept);
+    // A call under way when the run was stopped has no answer in the conversation: it is answered as cut off. One whose task the run left parked still works on (waiting on the owner's word) goes on to its own answer.
+    kept = answerUnanswered(kept, whole ? await seat.callsUnderWay(conversation, seat.own) : undefined);
     const changed = options.connection !== undefined || options.model !== undefined || options.effort !== undefined ? { connection: d.connection, ...(options.model !== undefined ? { model: options.model } : {}), ...(options.effort !== undefined ? { effort: options.effort } : {}) } : undefined;
     // A sub-agent the lead had started by `delegate` and the break cut off goes on too, under its handle, from its own work.
     const going = await this.#cutDelegates(kept, unfinished);

@@ -358,14 +358,15 @@ export function settingsAsked(kind: ProviderKind): readonly string[] | undefined
 
 /**
  * The names of the settings a connection of `provider` gives that its key setup asks and its
- * address does not hold (`settingsAddress` fills those it names). They are handed to its provider
- * beside the key, so they are a part of the key's place too (`placeOf`). Before its key way is read,
- * every setting its address does not hold is counted.
+ * address does not hold. Where its address is its kind's own with them filled (`settingsAddress`,
+ * `filled`), those the address names are held by it; where the connection gives its own address,
+ * none is. They are handed to its provider beside the key, so they are a part of the key's place too
+ * (`placeOf`). Before its key way is read, every setting its address does not hold is counted.
  */
-export function askedBeside(provider: string, settings: Readonly<Record<string, string>> | undefined): string[] {
+export function askedBeside(provider: string, settings: Readonly<Record<string, string>> | undefined, filled: boolean): string[] {
   const kind = kindOf(provider);
   if (kind === undefined || settings === undefined) return [];
-  const inAddress = new Set([...(kind.addressTemplate ?? "").matchAll(/\{([^}]+)\}/g)].map((m) => m[1]));
+  const inAddress = new Set(filled ? [...(kind.addressTemplate ?? "").matchAll(/\{([^}]+)\}/g)].map((m) => m[1]) : []);
   const asked = settingsAsked(kind);
   return Object.keys(settings).filter((name) => !inAddress.has(name) && (asked === undefined || asked.includes(name)));
 }

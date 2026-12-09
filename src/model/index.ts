@@ -221,7 +221,16 @@ interface Desk {
 
 export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
   const env = deps.env ?? process.env;
-  /** Takes out of the environment what the SDKs read in it for themselves (`STEERING`): as the layer is made, and again as each call and each sign-in begins, since the SDKs read it at each client they make and a name may be set after. Said in the log only when it finds one. */
+  /**
+   * Takes out of the environment what the SDKs read in it for themselves (`STEERING`), said in the log
+   * only when it finds one. A name may be set at any time, and an SDK reads it as pi-ai makes its
+   * client for a request (the AWS SDK as it sends): so it runs as the layer is made, as each request
+   * is handed to pi-ai (`request`, where every client of an SDK is made: a call's, after its waits, a
+   * warm read's, a passed request's, a connection's test), as each payload is let go (`onPayload`,
+   * the last of the layer's code before an SDK sends), as each of the layer's own requests leaves
+   * (`fetch`: a listing of models, vectors, and every request an SDK sends by the layer's fetch), and
+   * as each sign-in begins.
+   */
   const unsteer = (): void => {
     const steering = [...STEERING.filter((name) => env[name] !== undefined), ...Object.keys(env).filter((name) => env[name] !== undefined && STEERING_PREFIXES.some((prefix) => name.startsWith(prefix))).sort()];
     for (const name of steering) delete env[name];
@@ -229,6 +238,11 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
     if (steering.length > 0) deps.log(`took out of the environment what would sign or steer model calls and sign-ins: ${steering.join(", ")}`);
   };
   unsteer();
+  /** The layer's fetch: every request it sends by a fetch leaves through it, the environment cleaned first. */
+  const fetch: typeof globalThis.fetch = Object.assign((input: Parameters<typeof globalThis.fetch>[0], init?: Parameters<typeof globalThis.fetch>[1]): Promise<Response> => {
+    unsteer();
+    return deps.fetch(input, init);
+  }, deps.fetch);
   // pi-ai's own reads of the environment give only what a call's own `env` holds, for every desk (see `STEERING`).
   setProviderEnvFallback(false);
   // pi-ai loads its sign-in flows by a path a single-file bundle can't follow; these load them from the bundle. pi-ai registers all its flows at once (its other providers' too): it has no way to register two alone.
@@ -271,9 +285,11 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
     const request: CallDeps["request"] = (model, context, options) => {
       const provider = pi.getProvider(model.provider);
       if (provider === undefined) throw new Error(`The connection names a provider that isn't offered.`);
+      // pi-ai makes the SDK's client before its first wait: cleaned here, nothing set after reaches it.
+      unsteer();
       return provider.streamSimple(model, normalizeContext(context), options);
     };
-    const calls: CallDeps = { pi, request, book, user, fetch: deps.fetch, now: deps.now, id: deps.id, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, log: deps.log, warn: deps.warn, dropped: new Set(), unsteer, settings: deps.settings, texts: deps.texts, refusals: new Refusals(), throttles: new Throttles({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }), warmer: new Warmer({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }) };
+    const calls: CallDeps = { pi, request, book, user, fetch, now: deps.now, id: deps.id, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, log: deps.log, warn: deps.warn, dropped: new Set(), unsteer, settings: deps.settings, texts: deps.texts, refusals: new Refusals(), throttles: new Throttles({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }), warmer: new Warmer({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }) };
     // A sign-in has no chat in view: its settings are the levels every chat shares.
     const signIn = createSignIn({ pi, book, id: deps.id, uuid: deps.uuid, now: deps.now, log: deps.log, unsteer, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, settings: () => deps.settings({ user }), appName: deps.appName });
     const desk: Desk = { book, calls, signIn };
@@ -325,7 +341,7 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
     const headers = Object.fromEntries(Object.entries(resolved.auth.headers ?? {}).flatMap(([name, value]) => (value === null ? [] : [[name, value]])));
     const wait = deadline(settings, (ms) => `it didn't answer within ${ms}.`);
     try {
-      const response = await deps.fetch(`${c.baseUrl ?? ""}${anthropic ? "/v1/models" : "/models"}`, { headers: { accept: "application/json", ...(anthropic ? { "anthropic-version": "2023-06-01" } : {}), ...signs, ...headers }, redirect: "error", signal: AbortSignal.any([signal, wait.signal]) });
+      const response = await fetch(`${c.baseUrl ?? ""}${anthropic ? "/v1/models" : "/models"}`, { headers: { accept: "application/json", ...(anthropic ? { "anthropic-version": "2023-06-01" } : {}), ...signs, ...headers }, redirect: "error", signal: AbortSignal.any([signal, wait.signal]) });
       const text = await cappedText(response, settings.listMost * MEGABYTE);
       if (text === null) throw new Error(`${response.ok ? "" : `${response.status}: `}its answer is larger than ${settings.listMost} MB, more than is read. ${settingWords(MODELS.listMost)} says how much of it is read.`);
       if (!response.ok) throw new Error(failureWords(`${response.status}: ${text}`));

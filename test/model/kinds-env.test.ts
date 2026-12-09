@@ -15,9 +15,10 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { unlinkSync, writeFileSync } from "node:fs";
 import { type ServerHttp2Stream, createServer } from "node:http2";
 import { join } from "node:path";
-import type { Message, Provider } from "@earendil-works/pi-ai";
+import type { Message, Provider, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { amazonBedrockProvider } from "@earendil-works/pi-ai/providers/amazon-bedrock";
 import type { ConnectionsDoc } from "../../src/contract";
+import type { LayerOptions } from "../../src/model";
 import type { Rig } from "./support";
 import { anthropicStream, anthropicTurn, call, chatStream, chunk, eventStream, rig, USER } from "./support";
 
@@ -168,5 +169,58 @@ describe("what the SDKs read in the environment for themselves", () => {
     environment({ GOOGLE_GENAI_USE_VERTEXAI: "true" });
     await r.layer.api.signIn(USER).start("anthropic");
     expect([process.env.GOOGLE_GENAI_USE_VERTEXAI, r.logs.at(-1)]).toEqual([undefined, "took out of the environment what would sign or steer model calls and sign-ins: GOOGLE_GENAI_USE_VERTEXAI"]);
+  });
+
+  test("set while a call waits for its place on the connection, or after a request went out and before its warm read, it is taken out as each request leaves and reaches neither", async () => {
+    const machine = { OPENAI_ORG_ID: "org-of-the-machine", OPENAI_CUSTOM_HEADERS: "x-machine: from-the-environment", ANTHROPIC_CUSTOM_HEADERS: "x-machine: from-the-environment" };
+    const machineIn = (headers: Record<string, string>): string[] => Object.keys(headers).filter((h) => /organization|x-machine/.test(h));
+    const until = async (holds: () => boolean): Promise<void> => {
+      for (let tries = 0; tries < 2000 && !holds(); tries += 1) await Bun.sleep(1);
+    };
+    // One request at a time on the connection: the second call waits for the first.
+    const gate = Promise.withResolvers<void>();
+    let answers = 0;
+    r = rig({
+      env: process.env,
+      global: "throttles:\n  atOnce: 1\n",
+      script: async () => {
+        answers += 1;
+        if (answers === 1) await gate.promise;
+        return eventStream(chatStream([chunk({ role: "assistant", content: "Yes." }), chunk({}, "stop")]));
+      },
+    });
+    const together = await r.layer.api.save(USER, { name: "Together", provider: "together", auth: "key", model: "deepseek-ai/DeepSeek-V4.1-Flash", retries: 0 }, KEY);
+    const agent = await r.layer.agentModel({ user: USER, connectionId: together.id, model: null, effort: "off" });
+    const first = call(agent, ASK);
+    await until(() => r?.sent.length === 1);
+    const second = call(agent, ASK);
+    await Bun.sleep(20);
+    expect(r.sent).toHaveLength(1);
+    environment(machine);
+    gate.resolve();
+    await Promise.all([first, second]);
+    expect(r.sent.map((s) => machineIn(s.headers))).toEqual([[], []]);
+    await r.done();
+
+    // A warm read, sent from a timer after its request went out.
+    const held = Promise.withResolvers<void>();
+    r = rig({
+      env: process.env,
+      script: async (sent) => {
+        if ((sent.body as { max_tokens?: number }).max_tokens === 1) return eventStream(anthropicStream(anthropicTurn({ text: "A", usage: { input: 3, output: 1, cacheRead: 900 } })));
+        await held.promise;
+        return eventStream(anthropicStream(anthropicTurn({ text: "At the quay." })));
+      },
+    });
+    const claude = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, KEY);
+    const options: SimpleStreamOptions & LayerOptions = { sessionId: "agent-session-1", heard: () => undefined, cache: { working: () => true } };
+    const answering = call(await r.layer.agentModel({ user: USER, connectionId: claude.id, model: null, effort: "off" }), [{ role: "system", content: "You narrate a harbour town.", timestamp: 1 }, ...ASK], options);
+    await until(() => r?.sent.length === 1);
+    environment(machine);
+    r.clock.advance(270_000);
+    await until(() => r?.sent.length === 2);
+    expect([(r.sent[1]?.body as { max_tokens?: number }).max_tokens, machineIn(r.sent[1]?.headers ?? {})]).toEqual([1, []]);
+    held.resolve();
+    await answering;
   });
 });

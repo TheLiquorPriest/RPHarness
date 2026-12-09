@@ -246,12 +246,15 @@ function isSettings(value: unknown): value is Record<string, string> {
 /**
  * The place a connection's key and headers' values are given for (`placeOf`): its provider and its
  * address, or, where its provider's address holds values of its settings (Cloudflare's account and
- * gateway), that address with them filled; and, after them, every other setting its key setup asks
- * that it gives (`askedBeside`), since each is handed on with the key and may change where or how it
- * goes. The one place of a connection: what a host shows a person to switch on is this.
+ * gateway) and the connection gives none of its own, that address with them filled; and, after them,
+ * every other setting its key setup asks that it gives (`askedBeside`), since each is handed on with
+ * the key and may change where or how it goes. Where the connection gives its own address, every
+ * setting asked that it gives is among them. The one place of a connection: what a host shows a
+ * person to switch on is this.
  */
 export function placeOfConnection(c: { provider: string; baseUrl?: string | undefined; settings?: Readonly<Record<string, string>> | undefined }): string {
-  return placeOf(c.provider, c.baseUrl ?? settingsAddress(c.provider, c.settings), askedBeside(c.provider, c.settings), c.settings);
+  const filled = c.baseUrl === undefined ? settingsAddress(c.provider, c.settings) : undefined;
+  return placeOf(c.provider, c.baseUrl ?? filled, askedBeside(c.provider, c.settings, filled !== undefined), c.settings);
 }
 
 function tokenOf(value: unknown): SignInToken | null {

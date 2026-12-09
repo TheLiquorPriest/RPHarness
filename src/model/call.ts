@@ -114,7 +114,7 @@ export interface CallDeps {
   warn(text: string, fields?: Record<string, JsonValue>): void;
   /** Each sampling value and setting already said not to reach its connection, by the connection's id and the name: each is said once for the life of the layer. */
   dropped: Set<string>;
-  /** Takes out of the environment what the SDKs under pi-ai read in it for themselves (index.ts), as each call begins. */
+  /** Takes out of the environment what the SDKs under pi-ai read in it for themselves (index.ts), as each payload is let go, the last of the layer's code before an SDK sends. */
   unsteer(): void;
   /** The model layer's settings at a scope's levels, read as each call is made. */
   settings(scope: Scope | UserScope): Promise<ModelSettings>;
@@ -686,8 +686,6 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     // A call its connection could not sign is not made: its provider's auth said why (unmade.ts).
     if (signed.unmade !== undefined) throw new UnmadeCall(signed.unmade);
     const { apiKey, headers } = signed;
-    // The SDKs read the environment at each client pi-ai makes for the call: what would steer it is taken out first.
-    deps.unsteer();
     // A call never asks more room than its model can write; with no room asked, the model's longest reply, where anybody knows it.
     const most = limits.maxTokens?.tokens;
     const room = ask.maxTokens !== undefined ? Math.min(ask.maxTokens, most ?? Number.POSITIVE_INFINITY) : most;
@@ -771,6 +769,8 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       const changed = changePayload(model.api, payload, how) ?? payload;
       const going = (await theirs?.(changed, sent)) ?? changed;
       if (ask.marks !== undefined) fitMarks(model.api, going, ask.marks);
+      // An SDK may read the environment as it sends (the AWS SDK resolves its settings then): what would steer the request is taken out as it is let go.
+      deps.unsteer();
       // A sampling value set that is not in the request as it goes (its connection's API takes none of it, or its model refuses it as it is asked) was not sent: said once for the connection and the value's name.
       const placed = samplingSent(model.api, going);
       const unsaid = placed === undefined ? [] : (Object.keys(ask.sampling) as SamplingName[]).filter((name) => ask.sampling[name] !== undefined && !placed.has(name) && !deps.dropped.has(JSON.stringify([connection.id, name])));

@@ -104,6 +104,23 @@ describe("a key held to its place", () => {
     expect(north).toBe('["harbour-cloud","https://harbour.example.net/v1",{"HARBOUR_REGION":"north","HARBOUR_ZONE":"b"}]');
   });
 
+  test("a gateway connection that gives its own address: its account and gateway are part of its key's place, so an account changed by hand waits for the switch", async () => {
+    const switches = new Switches();
+    r = rig({ switches, script: () => eventStream(anthropicStream(anthropicTurn({ text: "Yes." }))) });
+    const own = "https://gateway-proxy.example.net/cf";
+    const saved = await r.layer.api.save(USER, { name: "Gateway", provider: "cloudflare-ai-gateway", auth: "key", baseUrl: own, model: "claude-fable-5", settings: GATEWAY }, KEY);
+    const asked = ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_GATEWAY_ID"];
+    expect((r.store.secretsDoc as SecretsDoc).places).toEqual({ [saved.id]: placeOf("cloudflare-ai-gateway", own, asked, GATEWAY) });
+    const elsewhere = { ...GATEWAY, CLOUDFLARE_ACCOUNT_ID: "acct-elsewhere-0002" };
+    const doc = r.store.connectionsDoc as ConnectionsDoc;
+    r.store.connectionsDoc = { ...doc, connections: doc.connections.map((c) => ({ ...c, settings: elsewhere })) };
+    await r.layer.turnStarting(USER);
+    const waited = await call(await r.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" }), ASK);
+    expect(waited.diagnostics?.map((d) => d.type)).toEqual(["connection_waits"]);
+    expect(r.sent).toEqual([]);
+    expect(switches.asked).toContainEqual({ kind: "connection", name: "Gateway", target: placeOf("cloudflare-ai-gateway", own, asked, elsewhere) });
+  });
+
   test("a setting its provider does not ask, written into the document by hand, is never handed on: the key goes to the connection's own address with no switch asked, the setting is said once by its name, and it stays in the document", async () => {
     const switches = new Switches();
     r = rig({ switches, script: () => responsesAnswer("Old Bram.") });

@@ -37,6 +37,8 @@ import { pullSizes } from "../harness/door";
 import { SEARCH_TOOLS, searchTools } from "../tools/search";
 import { WINDOW, windowTool } from "../tools/window";
 import { WINDOW_WRITE, windowWriteTool } from "../tools/window-write";
+import { type PictureMeans, pictureDraw, picturesNamed } from "../tools/picture";
+import { DRAW_TOOL } from "../files/api";
 import { HeldPlace, PlaceLine } from "../loop/line";
 import type { CauseHandle, CauseRun, PieceBond, SayAnswer, SessionKey, StretchTeam } from "../standing/api";
 import type { OwnerRun, Standing } from "../standing/standing";
@@ -51,7 +53,7 @@ import type { Joins } from "../loop/types";
 import type { FirstAgent, KeptBatch, TalkOpened } from "../agents/team";
 
 /** RPH's own tools a job's agents may hold, each described by its file in `.tools/`. */
-const JOB_TOOLS = ["file_read", "file_find", "file_write", "todo", ...AGENT_TOOLS, ...BASE_TOOLS, ...SEARCH_TOOLS, JOB_START, ...JOB_SEARCHED, ...PROMPT_TOOLS, WINDOW, WINDOW_WRITE] as const;
+const JOB_TOOLS = ["file_read", "file_find", "file_write", "todo", ...AGENT_TOOLS, ...BASE_TOOLS, ...SEARCH_TOOLS, JOB_START, ...JOB_SEARCHED, ...PROMPT_TOOLS, WINDOW, WINDOW_WRITE, DRAW_TOOL] as const;
 
 /** The reply's tools, which a stretch's own run holds where it is made while the turn it is tagged with is open. */
 const REPLY_TOOLS = ["write_reply", "reply_edit", "reply_release"] as const;
@@ -61,6 +63,8 @@ export interface JobCore {
   env: Environment;
   ids(): string;
   models: ModelSource;
+  /** What `picture_draw` draws and reads pictures with. */
+  pictures: PictureMeans;
   connections: ModelsApi;
   hub: LiveHub;
   usage: UsageBook;
@@ -672,6 +676,23 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     }),
     windowTool({ of: (agent) => windows.of(agent), words: async () => (await windows.words()).lines, text: own.get(WINDOW), weights: () => ({ cached: settings.cachedWeight, write: settings.cacheWriteWeight }), ...(shared !== undefined ? { shared } : {}), ...(standing !== undefined && chat !== undefined ? { member: (who: string) => standing.member({ ...scope, chat }, who) } : {}) }),
     windowWriteTool({ ...(shared !== undefined ? { shared } : {}), words: async () => (await windows.words()).lines, notices: words, text: own.get(WINDOW_WRITE) }),
+    // Held only where a connection and a model are named for pictures. A picture goes with a reply only from a stretch's own run, while the turn it is tagged with is open.
+    ...(picturesNamed(settings.model.pictures)
+      ? [
+          pictureDraw({
+            files: env.files,
+            guidance,
+            text: own.get(DRAW_TOOL),
+            notices: words,
+            pictures: settings.model.pictures,
+            means: core.pictures,
+            reply: { picture: (path) => turn()?.reply.picture?.(path) ?? false },
+            ...(env.events.picture !== undefined ? { kept: (at, picture) => env.events.picture?.(at, picture) ?? Promise.resolve() } : {}),
+            log: env.log,
+            now: () => env.clock.now(),
+          }),
+        ]
+      : []),
   ];
   // His own tools from the manifests are the registry's third source, after RPH's own and the host's. A run with no shared windows (a job of no chat) offers its reading tools no `into`.
   // His servers' tools are named clear of the names RPH's own and the host's hold; a name one of his tools bore before that no tool bears now finds that tool.

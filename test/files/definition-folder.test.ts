@@ -368,7 +368,8 @@ describe("read", () => {
     const g = loadGuidance(b.host.files, scope);
     const keeper = await g.definition("keeper");
     if (keeper?.toolStates === undefined) throw new Error("The folder's tools.yml says where its tools stand.");
-    expect(keeper.toolStates).toEqual({ sections: [{ tools: { lantern: "off", wick: "reach" }, families: { beacons: "out" }, every: "reach" }] });
+    // Before what its files say, the right to draw it was not given: `picture_draw` is off, whatever they say.
+    expect(keeper.toolStates).toEqual({ sections: [{ tools: { picture_draw: "off" }, families: {} }, { tools: { lantern: "off", wick: "reach" }, families: { beacons: "out" }, every: "reach" }] });
     const stands = (name: string, family: string) => [toolState(keeper.toolStates!, { name, family }), keeper.keys.entry("tools", "tools", [name], family)?.state];
     expect(stands("lantern", "beacons")).toEqual(["off", "off"]);
     expect(stands("wick", "beacons")).toEqual(["reach", "reach"]);

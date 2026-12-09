@@ -1,0 +1,190 @@
+// The tool that draws a picture (`picture_draw`, 4.106), in whole turns of the folder host: the lead
+// on a priced Anthropic connection, its pictures on an OpenRouter connection through pi-ai's own
+// provider, both answered from a script. A picture drawn is kept as a file by the harness with its
+// exact bytes, said to the agent and shown to it, told to the host and named with the reply, and
+// its cost counted in the turn, the agent's run and the user's day; the tool is declared only where
+// the user names a connection and a model for pictures and the agent's definition gives it the
+// right; and a limit already spent draws nothing. Every name, text, key and picture is invented.
+import { afterEach, expect, test } from "bun:test";
+import { rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { deflateSync } from "node:zlib";
+import type { PictureKept, Release, TraceRecord } from "../../src/contract";
+import { request, type Stage, stage, USER } from "../harness/support";
+import { anthropicStream, anthropicTurn } from "../model/support";
+
+let open: Stage | undefined;
+afterEach(async () => {
+  await open?.close();
+  open = undefined;
+});
+
+const CLAUDE = { name: "Anthropic", provider: "anthropic", auth: "key", model: "claude-sonnet-4-6" } as const;
+const CLAUDE_KEY = "sk-ant-api03-fixture-0123456789abcdef";
+const EASEL = { name: "Easel", provider: "openrouter", auth: "key", model: "openai/gpt-4o" } as const;
+const EASEL_KEY = "sk-or-fixture-easel-0123456789";
+const FLUX = "black-forest-labs/flux.2-pro";
+const NAMED = `pictures:\n  connection: Easel\n  model: ${FLUX}\n`;
+
+function crc32(bytes: Uint8Array): number {
+  let c = ~0;
+  for (const byte of bytes) {
+    c ^= byte;
+    for (let k = 0; k < 8; k++) c = c & 1 ? (c >>> 1) ^ 0xedb88320 : c >>> 1;
+  }
+  return ~c >>> 0;
+}
+
+function pngChunk(type: string, data: Uint8Array): Buffer {
+  const head = Buffer.alloc(8);
+  head.writeUInt32BE(data.length, 0);
+  head.write(type, 4, "ascii");
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(Buffer.concat([Buffer.from(type, "ascii"), data])), 0);
+  return Buffer.concat([head, data, crc]);
+}
+
+/** An invented picture: a PNG of colour bands, `width` by `height`. */
+function png(width: number, height: number): Uint8Array {
+  const raw = Buffer.alloc((width * 3 + 1) * height);
+  for (let y = 0; y < height; y++) {
+    const row = y * (width * 3 + 1);
+    for (let x = 0; x < width; x++) {
+      raw[row + 1 + x * 3] = (x * 7) & 255;
+      raw[row + 2 + x * 3] = (y * 5) & 255;
+      raw[row + 3 + x * 3] = 128;
+    }
+  }
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width, 0);
+  header.writeUInt32BE(height, 4);
+  header[8] = 8;
+  header[9] = 2;
+  return new Uint8Array(Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), pngChunk("IHDR", header), pngChunk("IDAT", deflateSync(raw)), pngChunk("IEND", new Uint8Array())]));
+}
+
+const PICTURE = png(64, 48);
+const B64 = Buffer.from(PICTURE).toString("base64");
+
+/** The painter, a folder definition: it holds `picture_draw`, and `permissions.yml` gives it `right` where one is given. */
+function painter(right?: "no" | "yes" | "reply"): Record<string, string> {
+  return {
+    ".agents/painter/agent.yml": 'description: "Fixture painter."\n',
+    ".agents/painter/config.yml": 'connection: "default"\n',
+    ".agents/painter/tools.yml": 'tools:\n  picture_draw: "held"\n',
+    ...(right !== undefined ? { ".agents/painter/permissions.yml": `draw: "${right}"\n` } : {}),
+    ".agents/painter/system-prompt.md": "Fixture painter: you draw what you are asked to.\n",
+  };
+}
+
+/** Both providers behind one fetch: OpenRouter's images endpoint draws `PICTURE` at a billed cost; Anthropic's answers each request with `chat`'s events. */
+function server(chat: (n: number) => Record<string, unknown>[]): { fetch: typeof globalThis.fetch; chats: Record<string, unknown>[]; images: Record<string, unknown>[] } {
+  const chats: Record<string, unknown>[] = [];
+  const images: Record<string, unknown>[] = [];
+  const fetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const sent = new Request(input, init);
+    const body = JSON.parse(await sent.text()) as Record<string, unknown>;
+    if (sent.url.includes("openrouter.ai")) {
+      images.push(body);
+      return new Response(JSON.stringify({ data: [{ b64_json: B64, media_type: "image/png" }], usage: { prompt_tokens: 12, completion_tokens: 1024, completion_tokens_details: { image_tokens: 1024 }, cost: 0.03 } }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    chats.push(body);
+    return new Response(anthropicStream(chat(chats.length)), { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  return { fetch: Object.assign(fetch, { preconnect: (): void => undefined }), chats, images };
+}
+
+/** A stage on the two connections, Anthropic's its default. */
+async function staged(fetch: typeof globalThis.fetch, more: Partial<Parameters<typeof stage>[0]> = {}): Promise<Stage> {
+  const s = (open = await stage({ fetch, answers: [], ...more }));
+  const claude = await s.harness.models.save(USER, CLAUDE, CLAUDE_KEY);
+  await s.harness.models.setDefault(USER, claude.id);
+  await s.harness.models.save(USER, EASEL, EASEL_KEY);
+  return s;
+}
+
+type Of<K extends TraceRecord["event"]["kind"]> = TraceRecord & { event: Extract<TraceRecord["event"], { kind: K }> };
+
+/** The names of the tools a request to Anthropic declared. */
+function declared(body: Record<string, unknown> | undefined): string[] {
+  return ((body?.["tools"] ?? []) as { name: string }[]).map((tool) => tool.name);
+}
+
+test("a scripted provider's picture is kept as a file with its exact bytes, shown to the agent, told to the host with the reply, and its cost counted in the turn, the agent's run and the day", async () => {
+  const { fetch, chats, images } = server((n) =>
+    n === 1 ? anthropicTurn({ tool: { id: "toolu_1", name: "picture_draw", input: { prompt: "the harbour at dusk", name: "harbour at dusk!", reply: true } }, usage: { input: 1_000, output: 100 } }) : anthropicTurn({ text: "<reply>The harbour, drawn.</reply>", usage: { input: 1_500, output: 50 } }),
+  );
+  const s = await staged(fetch, { config: NAMED, files: painter("reply") });
+  const req = request("t1", { lead: "painter" });
+  const { outcome } = await s.turn(req);
+  expect(outcome.status).toBe("released");
+
+  // What OpenRouter was asked: the agent's words, through the shipped request part, which is those words alone.
+  expect(images).toHaveLength(1);
+  expect(images[0]).toMatchObject({ model: FLUX, prompt: "the harbour at dusk" });
+
+  // Kept by the harness in the turn's folder for pictures, named from the agent's name held to letters, digits and hyphens, with the picture's exact bytes.
+  const [drawn] = s.trace.of("picture_drawn") as Of<"picture_drawn">[];
+  const kept = drawn?.event.kept[0];
+  expect(kept).toMatchObject({ mimeType: "image/png", bytes: PICTURE.byteLength, width: 64, height: 48 });
+  const path = kept?.path ?? "";
+  expect(path).toMatch(/output\/pictures\/harbour-at-dusk-[0-9a-f]{6}\.png$/);
+  const read = await s.env.files.readBytes(req.scope, path);
+  expect(read.status === "bytes" ? [...read.data] : read).toEqual([...PICTURE]);
+
+  // Said to the agent, and shown it: its model takes pictures, and the picture is within what it takes, so it goes as it is.
+  const answer = JSON.stringify(chats[1]);
+  expect(answer).toContain(`Drawn and kept: ${path} (64 by 48). It goes with the reply. It follows for you to see.`);
+  expect(answer).toContain(B64);
+
+  // Told to the host as it was kept, and named with the reply.
+  const told = s.told.find((one) => one.kind === "picture")?.payload as PictureKept | undefined;
+  expect(told).toMatchObject({ callId: "toolu_1", path, mimeType: "image/png", bytes: PICTURE.byteLength, width: 64, height: 48, connection: "Easel", model: FLUX, prompt: "the harbour at dusk", reply: true, usage: { calls: 1, cost: { total: 0.03, totalFromProvider: true } } });
+  const release = s.told.find((one) => one.kind === "released")?.payload as Release | undefined;
+  expect(release?.pictures).toEqual([path]);
+
+  // Its cost, counted with the agent's calls: the turn's, the agent's run's and the day's each hold the picture's call beside the two of the chat.
+  const chatCost = (s.trace.of("call_ended") as Of<"call_ended">[]).reduce((total, record) => total + (record.event.usage.cost?.total ?? 0), 0);
+  expect(outcome.usage.calls).toBe(3);
+  expect(outcome.usage.imageOutput).toBe(1024);
+  expect(outcome.usage.cost?.total).toBeCloseTo(chatCost + 0.03, 12);
+  const agent = (s.trace.of("agent_ended") as Of<"agent_ended">[]).find((record) => record.agent?.definition === "painter");
+  expect(agent?.event.usage.calls).toBe(3);
+  expect(agent?.event.usage.cost?.total).toBeCloseTo(chatCost + 0.03, 12);
+  const day = await s.harness.usage.day(USER);
+  expect(day.calls).toBe(3);
+  expect(day.cost?.total).toBeCloseTo(chatCost + 0.03, 12);
+}, 30_000);
+
+test("the tool is declared only where a connection and a model are named for pictures and the agent's definition gives the right to draw", async () => {
+  const { fetch, chats } = server(() => anthropicTurn({ text: "<reply>Fixture.</reply>" }));
+  const s = await staged(fetch, { files: painter() });
+  const config = join(s.dir, "files", "config.yml");
+  const rights = join(s.dir, "files", ".agents", "painter", "permissions.yml");
+  /** What a fresh session of the painter is declared, under `settings` and `right`. */
+  const declaredUnder = async (session: string, settings: string, right: "no" | "yes" | undefined): Promise<string[]> => {
+    await writeFile(config, settings, "utf8");
+    if (right === undefined) await rm(rights, { force: true });
+    else await writeFile(rights, `draw: "${right}"\n`, "utf8");
+    const before = chats.length;
+    const { outcome } = await s.turn(request("t1", { lead: "painter", scope: { user: USER, chat: request("t1").scope.chat, session, turn: "t1" } }));
+    expect(outcome.status).toBe("released");
+    return declared(chats[before]);
+  };
+  expect(await declaredUnder("s1", "", "yes")).not.toContain("picture_draw");
+  expect(await declaredUnder("s2", "pictures:\n  connection: Easel\n", "yes")).not.toContain("picture_draw");
+  expect(await declaredUnder("s3", NAMED, undefined)).not.toContain("picture_draw");
+  expect(await declaredUnder("s4", NAMED, "no")).not.toContain("picture_draw");
+  expect(await declaredUnder("s5", NAMED, "yes")).toContain("picture_draw");
+}, 30_000);
+
+test("a picture asked for once a limit on calls is spent is not drawn, and the agent is told so", async () => {
+  const { fetch, images } = server(() => anthropicTurn({ tool: { id: "toolu_1", name: "picture_draw", input: { prompt: "the harbour at dusk" } }, usage: { input: 1_000, output: 100 } }));
+  const s = await staged(fetch, { config: `${NAMED}limits:\n  turn:\n    calls: 1\n`, files: painter("yes") });
+  const { outcome } = await s.turn(request("t1", { lead: "painter" }));
+  expect(outcome.status).toBe("limit");
+  expect(images).toHaveLength(0);
+  const ended = (s.trace.of("tool_ended") as Of<"tool_ended">[]).find((record) => record.event.tool === "picture_draw");
+  expect(ended?.event.result.content).toEqual([{ type: "text", text: "picture_draw did not run: a limit was already spent when it was called, so it never started." }]);
+  expect(s.trace.of("picture_drawn")).toHaveLength(0);
+}, 30_000);

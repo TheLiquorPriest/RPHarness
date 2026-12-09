@@ -1855,19 +1855,21 @@ export class AgentRunner {
             if (answered || stint.halt !== undefined) return;
             this.#emit(stint, { kind: "tool_update", callId, tool: tool.name, partial });
           },
-          // A model call the tool makes (a picture) is held to the limits on calls and tokens as the agent's own calls are, and counted where they are.
+          // A model call the tool makes (a picture) is held to the limits on calls and tokens as the agent's own calls are, and counted where they are: in its budgets and in what its run spent.
           spend: {
             reached: () => this.#budget.reached(this.agent).filter((hit) => SPENT_LIMITS.includes(hit.limit)),
             begin: () => {
               const budget = this.#budget;
               const begun = budget.begin();
               return (spent) => {
+                addUsage(stint.usage, spent);
                 budget.end(spent, begun);
                 budget.callEnded(begun);
               };
             },
           },
           record: (event) => this.#emit(stint, event),
+          model: this.#settings.model ?? this.#on.model,
         };
         // A question a tool is asked with is a reader's to answer; a reader's own calls hand none on.
         const reader = this.#o.operation === "reader" ? undefined : this.#o.reader;

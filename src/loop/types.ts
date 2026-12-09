@@ -67,12 +67,14 @@ export interface CallSpend {
 
 /**
  * A tool call's context as the runner gives it: the contract's, and, for a call of an agent's run, the
- * means to count a model call the tool makes (`spend`) and to record what that call did on the agent's
- * trace (`record`: a picture drawn, a try that failed), where the usage book and the pages read it.
+ * means to count a model call the tool makes (`spend`), to record what that call did on the agent's
+ * trace (`record`: a picture drawn, a try that failed), where the usage book and the pages read it, and
+ * the model the agent runs on (`model`: whether it takes pictures, and how big).
  */
 export interface LoopToolCtx extends ToolCtx {
   spend?: CallSpend;
   record?(event: TraceEvent): void;
+  model?: Model<Api>;
 }
 
 /**

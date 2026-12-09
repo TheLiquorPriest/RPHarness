@@ -159,6 +159,10 @@ export interface Template {
 /** The header fields of an agent definition. Anything else in its header is reported. Frozen: a host reads a definition by this same list (`rp-harness/helpers`). */
 export const DEFINITION_FIELDS = Object.freeze(["name", "description", "model", "effort", "tools_as", "tools", "out_of_reach", "reads", "given", "purposes", "opening", "starts", "limits", "skills", "writer", "tier", "lane", "standing", "speaks"] as const);
 
+/** The tool that draws a picture and its family (4.106): an agent whose definition does not give it the right to draw (`permissions.yml`'s `draw`) is neither handed the one nor finds the other. */
+export const DRAW_TOOL = "picture_draw";
+export const DRAW_FAMILY = "pictures";
+
 /** The fields a definition's body may name, each a field of the contract's `BodyFields`. Anything else it names is reported. */
 export const BODY_FIELDS = ["agent", "definition", "plays"] as const satisfies readonly (keyof BodyFields)[];
 
@@ -320,6 +324,12 @@ export interface AgentDefinition {
    * are its keys (`permissions.yml`'s `speak`), which `maySpeak` reads.
    */
   speaks?: string[];
+  /**
+   * Its right to draw pictures (`permissions.yml`'s `draw`, 4.106): `yes`, it may draw and its pictures
+   * are kept; `reply`, it may also send one with the reply. Absent: it may not, and its `tools` leave
+   * `DRAW_TOOL` out and its `toolStates` set it off first, whatever else its files say.
+   */
+  draw?: "yes" | "reply";
   /** Its body: the agent's instructions, a template a sub-agent's run fills with `BODY_FIELDS` (`You are {{plays}}.`). For a folder, its parts in order, each rendered alone. */
   instructions: Template;
   /** For a folder, its own `agent.yml` at the nearest level that has one, else its nearest part. */

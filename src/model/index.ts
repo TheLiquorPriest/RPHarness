@@ -30,7 +30,7 @@ import type { Api, AuthResult, Model, Models, Provider } from "@earendil-works/p
 import { cleanupSessionResources, getPromptCacheTtlMs, normalizeContext } from "@earendil-works/pi-ai";
 import { registerLazyOAuthFlows } from "@earendil-works/pi-ai/lazy-oauth";
 import { createModels } from "@earendil-works/pi-ai/models";
-import type { ConnectionView, Effort, JsonObject, JsonValue, ModelsApi, ModelsPort, Scope, SignInApi, Switchable, SwitchesPort, UserScope } from "../contract";
+import type { ConnectionView, DrawAsk, Drawn, Effort, JsonObject, JsonValue, ModelsApi, ModelsPort, Scope, SignInApi, Switchable, SwitchesPort, UserScope } from "../contract";
 import type { ModelSettings } from "../harness/settings";
 import { MODELS } from "../harness/settings/models";
 import { promptMessages } from "../harness/prompt";
@@ -41,7 +41,7 @@ import { agentShapeOf, onConnection, sessionKey, shapeOf, streamFunction, termsO
 import { type ConnectionProvider, type Listed, connectionProvider } from "./provider";
 import { unmadeIn } from "./unmade";
 import { embed } from "./embed";
-import { draw, kindDraws } from "./draw";
+import { type DrawCall, draw, kindDraws } from "./draw";
 import { isRecord } from "../contract/json";
 import { KINDS, builtInProviders, kindOf } from "./kinds";
 import { reportedOf } from "./limits";
@@ -122,6 +122,8 @@ export interface ModelLayer extends ModelSource {
   serverSignIns(user: string): ServerSignIns;
   /** The user's pi-ai models: pi-ai's providers, one for each of his connections among them (provider.ts), each holding no secret of his. The harness's own, for its seats: never handed to a host. */
   models(user: string): Models;
+  /** A picture drawn for an agent (the tool `picture_draw`): on the connection for pictures of the user its scope names, under that scope's settings, its waits and tries told and its spend in pi-ai's report handed on as `call` asks. */
+  draw(ask: DrawAsk, call: DrawCall, signal?: AbortSignal): Promise<Drawn>;
   /** Ends open sign-ins and waits for the documents to be written. */
   close(): Promise<void>;
 }
@@ -449,6 +451,7 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
     toolSecret: (user, name) => deskOf(user).book.toolSecret(name),
     serverSignIns: (user) => ({ load: (key) => deskOf(user).book.serverSignIn(key), save: (key, state) => deskOf(user).book.setServerSignIn(key, state) }),
     models: (user) => deskOf(user).calls.pi,
+    draw: (ask, call, signal) => draw(deskOf(call.scope.user).calls, ask, call, signal),
     async close() {
       for (const desk of desks.values()) {
         desk.signIn.close();

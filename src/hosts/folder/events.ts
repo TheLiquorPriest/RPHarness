@@ -62,6 +62,8 @@ export function folderEvents(site: Site, clock: Clock, fileSerial: Serial): Turn
     ended: (scope, outcome) => keep(scope, "ended", { outcome }),
 
     job: (scope, job) => keep(scope, "job", { job }),
+
+    picture: (scope, picture) => keep(scope, "picture", { picture }),
   };
 }
 

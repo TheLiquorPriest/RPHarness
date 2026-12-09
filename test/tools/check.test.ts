@@ -1,14 +1,14 @@
-// What did not fit is read from pi-ai's own argument check, in the form pi-ai 1.5.2 writes it (§13.7:
-// pi is pinned exactly, and an upgrade is a task the suite gates). These tests run pi's own check and
-// pi's own parser of a call's arguments, so they fail the day either message changes its form; and
-// they show what the model is then told, in the file's words: each argument that did not fit, or that
-// what it sent was not JSON at all. Everything here is invented.
+// What did not fit a call's tool, from pi-schema's own errors, by the check pi-ai runs before Pi runs
+// a call (`check`, with pi-ai's options): each argument that did not fit, by its dotted path, whether
+// the call left it out, and the arguments coerced as pi coerces them where they fit. And what the
+// model is then told, in the file's words: each argument that did not fit, or that what it sent was
+// not JSON at all, with the text it wrote. Everything here is invented.
 import type { StreamFn } from "@earendil-works/pi-agent-core";
-import { type AssistantMessage, type AssistantMessageEventStream, createAssistantMessageEventStream, type Model, parseToolCallArguments, type ToolCall, validateToolArguments } from "@earendil-works/pi-ai";
+import { type AssistantMessage, type AssistantMessageEventStream, createAssistantMessageEventStream, type Model, parseToolCallArguments, type ToolCall } from "@earendil-works/pi-ai";
 import { describe, expect, test } from "bun:test";
-import type { JsonObject } from "../../src/contract";
-import { AgentRunner, fit, type LoopTool, RunTrace } from "../../src/loop";
-import { FakeClock, said, scope, seated, scriptedModel, terms, texts, textOf, TraceRecorder, user } from "./support";
+import { AgentRunner, type LoopTool, RunTrace } from "../../src/loop";
+import { check } from "../../src/tools/check";
+import { FakeClock, said, scope, seated, scriptedModel, terms, texts, textOf, TraceRecorder, user } from "../loop/support";
 
 const author = { id: "author", definition: "author" };
 
@@ -22,16 +22,6 @@ const TIDE_SET: LoopTool = {
 
 /** The text a model sent as its arguments, cut off: not JSON. */
 const BROKEN = '{"day": 3, "port": "Gannet';
-
-/** pi's check of `args`, as its loop runs it; its message when it throws. */
-function piSays(args: JsonObject, argumentsError?: string): string {
-  try {
-    validateToolArguments(TIDE_SET, { type: "toolCall", id: "c-1", name: "tide_set", arguments: args, ...(argumentsError !== undefined ? { argumentsError } : {}) });
-    return "";
-  } catch (error) {
-    return error instanceof Error ? error.message : String(error);
-  }
-}
 
 /** The file's `invalid` line, as a test's own: each argument that did not fit, or that what was sent was not JSON. */
 const invalid = ({ tool, arguments: sent, misfits, unparsed }: { tool: string; arguments: string; parameters: string; misfits: { argument: string; missing: boolean }[]; unparsed?: true }): string =>
@@ -55,6 +45,7 @@ function callWith(model: Model<string>, text: string): AssistantMessageEventStre
   queueMicrotask(() => {
     out.push({ type: "start", partial: message });
     out.push({ type: "toolcall_start", contentIndex: 0, partial: message });
+    out.push({ type: "toolcall_delta", contentIndex: 0, delta: text, partial: message });
     out.push({ type: "toolcall_end", contentIndex: 0, toolCall: call, partial: message });
     out.push({ type: "done", reason: "toolUse", message });
     out.end(message);
@@ -62,32 +53,35 @@ function callWith(model: Model<string>, text: string): AssistantMessageEventStre
   return out;
 }
 
-describe("pi-ai 1.5.2's own messages", () => {
-  test("three arguments that do not fit: the message's form, and each argument read from it with whether the call left it out", () => {
-    const args = { day: "three", state: "fog" };
-    const message = piSays(args);
-    const lines = message.split("\n");
-    expect(lines[0]).toBe('Validation failed for tool "tide_set":');
-    expect(lines.slice(1, 4).every((line) => /^ {2}- (day|port|state): \S/.test(line))).toBe(true);
-    expect(message).toContain("\n\nReceived arguments:\n");
-
-    const checked = fit(TIDE_SET, args, "c-1");
-    expect("misfits" in checked ? [...checked.misfits].sort((a, b) => a.argument.localeCompare(b.argument)) : checked).toEqual([
+describe("pi-schema's errors, as pi-ai's check finds them", () => {
+  test("three arguments that do not fit: each named once, and whether the call left it out", () => {
+    const checked = check(TIDE_SET.parameters, { day: "three", state: "fog" });
+    expect("misfits" in checked ? checked.misfits.toSorted((a, b) => a.argument.localeCompare(b.argument)) : checked).toEqual([
       { argument: "day", missing: false },
       { argument: "port", missing: true },
       { argument: "state", missing: false },
     ]);
   });
 
-  test("arguments that do not parse: the parser's note, the check's message, and the text the model sent, with no argument named", () => {
-    const parsed = parseToolCallArguments(BROKEN);
-    // pi-ai's own shape of the arguments: an empty object where nothing parsed.
-    const args = parsed.arguments as JsonObject;
-    expect(args).toEqual({});
-    expect(parsed.argumentsError).toEndWith(`\n\nReceived arguments:\n${BROKEN}`);
-    expect(piSays(args, parsed.argumentsError)).toStartWith('Invalid arguments for tool "tide_set": ');
+  test("an argument within a list: named by its dotted path, the item's place in it", () => {
+    const schema = { type: "object", properties: { stops: { type: "array", items: { type: "object", properties: { port: { type: "string" } }, required: ["port"] } } }, required: ["stops"] };
+    expect(check(schema, { stops: [{ port: "Gannet" }, {}] })).toEqual({ misfits: [{ argument: "stops.1.port", missing: true }] });
+  });
 
-    expect(fit(TIDE_SET, args, "c-1", parsed.argumentsError)).toEqual({ misfits: [], unparsed: BROKEN });
+  test("arguments that are not an object name no argument: the line says so in its own words", () => {
+    expect(check(TIDE_SET.parameters, "three")).toEqual({ misfits: [] });
+  });
+
+  test("arguments that fit come back as pi coerces them, and the call's own are left as the model wrote them", () => {
+    const sent = { day: "3", port: "Gannet", state: "calm" };
+    expect(check(TIDE_SET.parameters, sent)).toEqual({ args: { day: 3, port: "Gannet", state: "calm" } });
+    expect(sent.day).toBe("3");
+  });
+
+  test("arguments that do not parse: pi-ai's parser gives an empty object and keeps the text the model wrote beside it", () => {
+    const parsed = parseToolCallArguments(BROKEN);
+    expect(parsed.arguments).toEqual({});
+    expect(parsed.argumentsError).toBeDefined();
   });
 });
 

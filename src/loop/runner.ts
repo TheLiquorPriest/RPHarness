@@ -42,10 +42,10 @@ import { addUsage, Budget, countLimit, emptyUsage, type Left, type Room, usageOf
 import { PlaceLine } from "./line";
 import type { ChannelMarks, TextChannel } from "./channel";
 import type { Fired, Judged, Judgment, QuestionRules, RunEndRules, StreamFired, StreamRules } from "./rules";
-import { fit, type Misfit } from "./fit";
 import type { Counting, ParentCall, RunTrace } from "./trace";
 import type { AgentLimits, AgentLoop, AgentOutcome, Bounded, CallRequest, CallSettings, CallTerms, DescribeMessage, GateAfter, GateBefore, GateCall, Joins, KeepRequest, LoopClock, LoopMaker, LoopTool, LoopToolCtx, LoopToolResult, MadePart, PartSize, PendingRequest, RequestPoint, RequestSpan, RunHold, RunsOn, ToolGate } from "./types";
 import { isCutOff } from "./types";
+import { check, type Misfit } from "../tools/check";
 
 /** The limits a model call a tool makes is held to, as the agent's own calls are: on calls, and on tokens sent, written, and both. */
 const SPENT_LIMITS: readonly LimitName[] = ["calls", "tokensIn", "tokensOut", "tokens"];
@@ -320,6 +320,8 @@ interface Stint {
   calling: boolean;
   /** When the model began writing each tool call of the call under way (pi's `toolcall_start`), by the call's place in the message. */
   readonly writing: Map<number, number>;
+  /** The text of each tool call's arguments as the model wrote it, by the call's place in the message (pi's `toolcall_delta`): what a call whose arguments are not JSON is answered with as sent. */
+  readonly sent: Map<number, string>;
   /** The permission each call of a write or external tool ran under, by call id, for the record of its end. */
   readonly permissions: Map<string, CallPermission>;
   /** Why each call that never ran did not, by call id, for the record of its end (C1's note). */
@@ -581,6 +583,7 @@ export class AgentRunner {
       callFrontSent: false,
       calling: false,
       writing: new Map(),
+      sent: new Map(),
       permissions: new Map(),
       refusals: new Map(),
       reworded: new Map(),
@@ -1137,6 +1140,7 @@ export class AgentRunner {
     stint.callFrom = this.#pi.state.messages.length;
     stint.calling = true;
     stint.writing.clear();
+    stint.sent.clear();
     this.#o.channel?.begin();
     // What RPH does of its own as the call begins (its request kept, its start recorded) breaking is RPH's failure, not the model's, whichever loop makes the call: it ends the work under that cause, as a request hook's does.
     try {
@@ -1274,7 +1278,7 @@ export class AgentRunner {
         else if (piece.type === "toolcall_start") {
           this.#o.channel?.calling?.();
           if (stint.calling) stint.writing.set(piece.contentIndex, this.#clock.now());
-        }
+        } else if (piece.type === "toolcall_delta" && stint.calling) stint.sent.set(piece.contentIndex, (stint.sent.get(piece.contentIndex) ?? "") + piece.delta);
         return;
       }
       case "message_end": {
@@ -1444,19 +1448,25 @@ export class AgentRunner {
     if (tool === undefined) line = this.#o.reachable?.(toolName) === true ? (texts.notHeldReachable?.({ tool: toolName }) ?? texts.notFound?.({ tool: toolName })) : texts.notFound?.({ tool: toolName });
     else if (stint.last?.stopReason === "length") line = texts.cutShort?.({ tool: toolName });
     else {
-      const part = stint.last?.content.find((piece) => piece.type === "toolCall" && piece.id === callId);
+      const content = stint.last?.content ?? [];
+      const at = content.findIndex((piece) => piece.type === "toolCall" && piece.id === callId);
+      const part = content[at];
       const call = part?.type === "toolCall" ? part : undefined;
-      line = this.#invalid(tool, (call?.arguments ?? {}) as JsonValue, callId, call?.argumentsError);
+      // Arguments that are not JSON were read from nothing but the text the model wrote: that text is what was sent.
+      line = this.#invalid(tool, (call?.arguments ?? {}) as JsonValue, call?.argumentsError === undefined ? undefined : (stint.sent.get(at) ?? ""));
     }
     const content: TextContent[] = line === undefined ? [] : [{ type: "text", text: line }];
     made.content.splice(0, made.content.length, ...content);
   }
 
-  /** The runner's text for arguments that do not fit `tool`: the check pi ran, run again on what it was given, so its findings come as data a file can lay out. */
-  #invalid(tool: Pick<LoopTool, "name" | "description" | "parameters">, raw: JsonValue, callId: string, argumentsError?: string): string | undefined {
-    const checked = fit(tool, raw, callId, argumentsError);
-    const misfits = "misfits" in checked ? checked.misfits : [];
-    const unparsed = "misfits" in checked ? checked.unparsed : undefined;
+  /**
+   * The runner's text for arguments that do not fit `tool`: the check pi ran, run again on what it
+   * was given, so its findings come as data a file can lay out. `unparsed`: the arguments were not
+   * JSON, and this is the text the model wrote; nothing of it could be checked, so it names no misfit.
+   */
+  #invalid(tool: Pick<LoopTool, "name" | "parameters">, raw: JsonValue, unparsed: string | undefined): string | undefined {
+    const checked = unparsed === undefined ? check(tool.parameters, raw) : undefined;
+    const misfits = checked !== undefined && "misfits" in checked ? checked.misfits : [];
     return this.#o.texts.invalid?.({
       tool: tool.name,
       arguments: unparsed ?? JSON.stringify(raw),
@@ -1882,7 +1892,7 @@ export class AgentRunner {
           // A hook's change of the arguments holds where they still fit the tool's own schema; else the call runs as the model wrote it.
           const asked = params as JsonValue;
           const changed = stint.changed.get(callId);
-          const fitted = changed === undefined ? undefined : fit(tool, changed, callId);
+          const fitted = changed === undefined ? undefined : check(tool.parameters, changed);
           const ran = await untilAborted(this.#run(tool, fitted !== undefined && "args" in fitted ? fitted.args : asked, ctx), signal);
           answered = true;
           if (ran === undefined) return { content: [], details: undefined };
@@ -1940,7 +1950,7 @@ export class AgentRunner {
     const kept = stint.results.get(callId);
     if (kept === undefined) {
       // pi answered it without asking the hooks: its arguments did not pass pi's own check. The answer is the runner's text, never pi's words.
-      const line = this.#invalid(tool, args, callId);
+      const line = this.#invalid(tool, args, undefined);
       const answer: LoopToolResult = { content: line === undefined ? [] : [{ type: "text", text: line }], error: true };
       stint.results.set(callId, answer);
       return answer;

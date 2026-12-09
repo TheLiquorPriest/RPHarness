@@ -6,7 +6,7 @@
 // `.prompts/tool-search.md`.
 import type { AgentRef, JsonValue, Switchable, SwitchesPort } from "../../contract";
 import type { Guidance, PromptPart } from "../../files/api";
-import { fit } from "../../loop/fit";
+import { check } from "../check";
 import { answer, argumentsOf, fieldsOf, invalidFields, type OwnTool, text, type ToolText, whole, withoutLeftOut, type Words } from "../kit";
 import { plainRank, type Rank } from "./rank";
 import { type AgentReach, Reach, type ReachableTool, TOOL_SEARCH, TOOL_USE, type ToolReach } from "./reach";
@@ -228,7 +228,7 @@ export function toolUse(deps: ToolSearchDeps): OwnTool {
       if (at.at === "unreached") return answer(words("no_tool", { tool: name }), true);
       if (at.at === "waiting") return { ...answer(words("not_switched_on", { tool: name, name: at.thing.name }), true), refused: { by: "switch", thing: at.thing, state: "waiting" } };
       const sent = given["args"] ?? {};
-      const checked = fit(at.tool, sent, ctx.callId);
+      const checked = check(at.tool.parameters, sent);
       if ("misfits" in checked) return answer(deps.notices("invalid", invalidFields({ tool: name, arguments: JSON.stringify(sent), parameters: JSON.stringify(at.tool.parameters), misfits: checked.misfits }, deps.schemaShown)), true);
       return deps.reach.run(at.tool, checked.args, ctx);
     },

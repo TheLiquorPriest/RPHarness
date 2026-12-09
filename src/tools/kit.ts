@@ -4,7 +4,7 @@
 // says anything in words of its own: an answer whose line the file does not have is given empty.
 import type { JsonObject, JsonSchema, JsonValue, ToolTier } from "../contract";
 import type { Fields, PromptPart } from "../files/api";
-import type { Misfit } from "../loop/fit";
+import type { Misfit } from "./check";
 import type { LoopTool, LoopToolResult } from "../loop/types";
 
 /** One of RPH's own tools as an agent holds it: a tool for the runner, with what the user's permissions are judged by. */

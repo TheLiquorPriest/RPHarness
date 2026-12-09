@@ -75,6 +75,8 @@ export interface ModelLayerDeps {
   /** A new random UUID: this installation's id for OpenAI's sign-in, made once and kept. */
   uuid(): string;
   log(text: string, fields?: Record<string, JsonValue>): void;
+  /** The layer's log at warn: what the user set that a call does not do. */
+  warn(text: string, fields?: Record<string, JsonValue>): void;
   /** How HTTP goes out: a provider's calls, where pi-ai's client for its API takes it, and a server's list of models. */
   fetch: typeof globalThis.fetch;
   setTimeout(run: () => void, ms: number): unknown;
@@ -258,7 +260,7 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
       if (provider === undefined) throw new Error(`The connection names a provider that isn't offered.`);
       return provider.streamSimple(model, normalizeContext(context), options);
     };
-    const calls: CallDeps = { pi, request, book, user, fetch: deps.fetch, now: deps.now, id: deps.id, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, log: deps.log, settings: deps.settings, texts: deps.texts, refusals: new Refusals(), throttles: new Throttles({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }), warmer: new Warmer({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }) };
+    const calls: CallDeps = { pi, request, book, user, fetch: deps.fetch, now: deps.now, id: deps.id, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, log: deps.log, warn: deps.warn, dropped: new Set(), settings: deps.settings, texts: deps.texts, refusals: new Refusals(), throttles: new Throttles({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }), warmer: new Warmer({ now: deps.now, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout }) };
     // A sign-in has no chat in view: its settings are the levels every chat shares.
     const signIn = createSignIn({ pi, book, id: deps.id, uuid: deps.uuid, now: deps.now, log: deps.log, setTimeout: deps.setTimeout, clearTimeout: deps.clearTimeout, settings: () => deps.settings({ user }), appName: deps.appName });
     const desk: Desk = { book, calls, signIn };

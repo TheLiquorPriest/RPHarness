@@ -201,7 +201,7 @@ describe("redirects", () => {
   test("a Bedrock connection takes no address but its catalogue's, and a Google connection takes one", async () => {
     r = rig();
     await expect(r.layer.api.save(USER, { name: "Bedrock", provider: "amazon-bedrock", auth: "key", baseUrl: "https://proxy.example.com", model: "anthropic.claude-fable-5" }, SERVER_KEY)).rejects.toThrow(
-      "A Amazon Bedrock connection goes to its provider's own address. Leave the address out.",
+      "Amazon Bedrock connections go to Amazon Bedrock's own addresses. Leave the address out.",
     );
     expect(r.store.writes).toEqual([]);
     const google = await r.layer.api.save(USER, { name: "Gemini", provider: "google", auth: "key", baseUrl: "https://proxy.example.com/v1beta", model: "gemini-2.5-flash" }, SERVER_KEY);

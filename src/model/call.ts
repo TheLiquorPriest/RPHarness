@@ -110,6 +110,10 @@ export interface CallDeps {
   clearTimeout(handle: unknown): void;
   /** The layer's log, at info: what a call did that is no failure and should not run silent (a text cut where it is sent for its vectors, a batch or a text refused for its length made smaller). `fields` carry the facts of the line, never a text. */
   log(text: string, fields?: Record<string, JsonValue>): void;
+  /** The layer's log at warn: what the user set that a call does not do (a sampling value its connection's API does not take). */
+  warn(text: string, fields?: Record<string, JsonValue>): void;
+  /** Each sampling value already said not to reach its connection, by the connection's id and the value's name: each is said once for the life of the layer. */
+  dropped: Set<string>;
   /** The model layer's settings at a scope's levels, read as each call is made. */
   settings(scope: Scope | UserScope): Promise<ModelSettings>;
   /** The model layer's texts at a scope's levels, read as each call is made. */
@@ -687,6 +691,12 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
     // The sampling parameters its provider takes; the rest are left out. OpenAI's reasoning models refuse a temperature or a top_p.
     const taken: Partial<Record<SamplingName, unknown>> = {};
     for (const name of samplingTaken(kind, model.api)) if (ask.sampling[name] !== undefined) taken[name] = ask.sampling[name];
+    // A value set that the connection's API does not take is not sent, and said once for the connection and the value's name.
+    const unsaid = (Object.keys(ask.sampling) as SamplingName[]).filter((name) => ask.sampling[name] !== undefined && !(name in taken) && !deps.dropped.has(JSON.stringify([connection.id, name])));
+    if (unsaid.length > 0) {
+      for (const name of unsaid) deps.dropped.add(JSON.stringify([connection.id, name]));
+      deps.warn("A sampling value is set that its connection's API does not take; it is not sent.", { connection: connection.name, api: model.api, names: unsaid });
+    }
     if (speaksResponses(model.api) && model.reasoning) {
       delete taken.temperature;
       delete taken.top_p;

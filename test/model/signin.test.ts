@@ -12,7 +12,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import type { AuthInteraction, Message } from "@earendil-works/pi-ai";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
-import { PAGE_WAYS } from "../../src/model/signin";
+import { ASKED_BEFORE, PAGE_WAYS } from "../../src/model/signin";
 import type { Rig, Sent } from "./support";
 import { MemoryStore, anthropicStream, anthropicTurn, bodyOf, call, eventStream, failed, json, rig, scriptedFetch, textOf, USER } from "./support";
 
@@ -366,7 +366,7 @@ describe("signing in to providers not wired before", () => {
 });
 
 describe("the ways of pi-ai's sign-ins as pinned", () => {
-  test("every choice of way a sign-in of the pin asks holds one a page can finish; reading them sends nothing", async () => {
+  test("every choice of way a sign-in of the pin asks holds one a page can finish, and no sign-in asks a question before it starts but the one the layer knows; reading them sends nothing", async () => {
     const refused: string[] = [];
     const real = globalThis.fetch;
     realFetch = real;
@@ -378,16 +378,27 @@ describe("the ways of pi-ai's sign-ins as pinned", () => {
       { preconnect: real.preconnect },
     );
     const choices: { provider: string; ways: string[] }[] = [];
+    /** The providers whose flow asked a question of its own before it started: the one the layer knows, answered empty; any other, stopped there. */
+    const known: string[] = [];
+    const unknown: string[] = [];
     for (const provider of builtinProviders()) {
       const oauth = provider.auth.oauth;
       if (oauth === undefined) continue;
       const stop = new AbortController();
+      let answered = false;
       // Each flow is read to its first choice, or to where it asks a page's answer or calls out, and stopped there.
       const interaction = {
         signal: stop.signal,
         async prompt(p: Parameters<AuthInteraction["prompt"]>[0]): Promise<string> {
           if (p.type === "select") choices.push({ provider: provider.id, ways: p.options.map((o) => o.id) });
-          if (p.type === "text") return "";
+          if (p.type === "text") {
+            if (!answered && ASKED_BEFORE.includes(provider.id)) {
+              answered = true;
+              known.push(provider.id);
+              return "";
+            }
+            unknown.push(provider.id);
+          }
           throw new Error("Read to here.");
         },
         notify(): void {},
@@ -398,6 +409,7 @@ describe("the ways of pi-ai's sign-ins as pinned", () => {
     }
     expect(choices.map((c) => c.provider)).toEqual(["anthropic", "openai-codex", "radius"]);
     expect(choices.filter((c) => !c.ways.some((w) => PAGE_WAYS.includes(w)))).toEqual([]);
+    expect([known, unknown]).toEqual([["github-copilot"], []]);
     // What a flow that calls out before it asks anything tried to send was refused above, before it left.
     expect(refused.every((url) => new URL(url).protocol === "https:")).toBe(true);
   });

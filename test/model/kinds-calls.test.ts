@@ -99,3 +99,18 @@ describe("what a save refuses", () => {
     expect(r.store.writes).toEqual([]);
   });
 });
+
+describe("a sampling value its connection's API does not take", () => {
+  test("is not sent, and is said once at warn, for the connection and the value's name, with the names and the API", async () => {
+    r = rig({ script: () => eventStream(chatStream([chunk({ role: "assistant", content: "Old Bram." }), chunk({}, "stop")])) });
+    const saved = await r.layer.api.save(USER, { name: "Together", provider: "together", auth: "key", model: "deepseek-ai/DeepSeek-V4.1-Flash" }, KEY);
+    const agent = await r.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" });
+    await call(agent, ASK, { temperature: 0.7, samplingParams: { top_p: 0.9, top_k: 40, min_p: 0.05 } });
+    await call(agent, ASK, { temperature: 0.7, samplingParams: { top_p: 0.9, top_k: 40, min_p: 0.05, repetition_penalty: 1.1 } });
+    expect(r.warnings).toEqual([
+      { text: "A sampling value is set that its connection's API does not take; it is not sent.", fields: { connection: "Together", api: "openai-completions", names: ["top_k", "min_p"] } },
+      { text: "A sampling value is set that its connection's API does not take; it is not sent.", fields: { connection: "Together", api: "openai-completions", names: ["repetition_penalty"] } },
+    ]);
+    for (const sent of r.sent) expect([bodyOf(sent).top_k, bodyOf(sent).min_p, bodyOf(sent).repetition_penalty, bodyOf(sent).top_p]).toEqual([undefined, undefined, undefined, 0.9]);
+  });
+});

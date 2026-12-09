@@ -7,8 +7,9 @@
 //
 // What a flow asks is answered here: a choice of way, with the way a page on any machine can finish
 // (`PAGE_WAYS`, by pi-ai's own ids for its ways: pi-ai's choices say what a way needs of the user
-// only in words of its own); a question before the flow begins (GitHub Copilot's enterprise domain),
-// with nothing, which the flow reads as its provider's own address; the paste, with what the page
+// only in words of its own); the one question before a flow begins the layer knows (GitHub
+// Copilot's enterprise domain, `ASKED_BEFORE`), with nothing, which the flow reads as its provider's
+// own address, and any other question as one a page can't answer; the paste, with what the page
 // pastes. pi-ai's words in a flow (its progress, its choices' labels, its prompts) reach nobody.
 //
 // One flow at a time for each provider (some listen on a fixed port), and a flow left open expires
@@ -49,6 +50,14 @@ export interface SignInDeps {
  * flows ask one, so that a moved pin is caught).
  */
 export const PAGE_WAYS: readonly string[] = ["copy_code", "device_code", "device-code"];
+
+/**
+ * The providers whose sign-in asks a question of its own before it starts that the layer knows and
+ * answers with nothing: GitHub Copilot's enterprise domain, which empty is github.com. Any other
+ * question ends the flow as one a page can't answer (a test fails at a pin whose flows ask one, so
+ * that no sign-in is started with an empty answer to a question nobody read).
+ */
+export const ASKED_BEFORE: readonly string[] = ["github-copilot"];
 
 /** What a user should know of a sign-in before the steps, by provider: what the sign-in does past signing in. */
 const BEFORE: Readonly<Record<string, string>> = {
@@ -166,6 +175,7 @@ export function createSignIn(deps: SignInDeps): SignInApi & { close(): void } {
       // A flow that ends before anything is pasted leaves this promise unread.
       pasted.promise.catch(() => undefined);
       const opened = Promise.withResolvers<Opened>();
+      let answered = false;
       const interaction: AuthInteraction = {
         signal: stop.signal,
         async prompt(p) {
@@ -175,8 +185,11 @@ export function createSignIn(deps: SignInDeps): SignInApi & { close(): void } {
             if (way === undefined) throw new Error("The sign-in offered no way to finish it from a page.");
             return way;
           }
-          // A question before the flow begins (GitHub Copilot's enterprise domain): nothing, which the flow reads as its provider's own address.
-          if (p.type === "text") return "";
+          // The one question before the flow begins the layer knows (`ASKED_BEFORE`): nothing, which the flow reads as its provider's own address.
+          if (p.type === "text" && !answered && ASKED_BEFORE.includes(provider)) {
+            answered = true;
+            return "";
+          }
           if (p.type !== "manual_code") throw new Error("The sign-in asked for something a page can't give it.");
           // A flow stops asking when its own listener caught the browser first.
           p.signal?.addEventListener("abort", () => pasted.reject(p.signal?.reason), { once: true });

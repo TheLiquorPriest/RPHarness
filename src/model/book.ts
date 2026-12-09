@@ -284,7 +284,7 @@ function checked(input: ConnectionInput, id: string): Connection {
   const baseUrl = typeof input.baseUrl === "string" && input.baseUrl.trim() !== "" ? addressOf(input.baseUrl) : undefined;
   // A sign-in's token is good at its provider alone, so its calls go nowhere else.
   if (baseUrl !== undefined && input.auth === "signin") throw new Error(`A connection that signs in to ${kind.name} goes to ${kind.name}'s own address: leave the address out.`);
-  if (baseUrl !== undefined && !kind.takesAddress) throw new Error(`A ${kind.name} connection goes to its provider's own address. Leave the address out.`);
+  if (baseUrl !== undefined && !kind.takesAddress) throw new Error(`${kind.name} connections go to ${kind.name}'s own addresses. Leave the address out.`);
   if (kind.needsBaseUrl && baseUrl === undefined) throw new Error(kind.compatible !== undefined ? `An ${kind.name} connection needs the server's address.` : `Give the address your ${kind.name} requests go to: ${kind.name} has no address of its own.`);
   const api = typeof input.api === "string" && input.api !== "" ? input.api : undefined;
   if (api !== undefined && !kind.apis.includes(api)) throw new Error(`${kind.name} connections speak ${kind.apis.join(" or ")}, not ${api}.`);

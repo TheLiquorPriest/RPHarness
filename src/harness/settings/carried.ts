@@ -15,10 +15,11 @@
 // `sampling`), else each setting under it (`as.job.profile` and `jobs.atOnce` for an agent's
 // `jobs`); `agents` and `standing` themselves, each key the farther levels set under them. A whole
 // agent's model and effort have no such form, since `~` means another thing for each: said so.
-// A key has no place where it was never read: at a level its setting is not read from; a profile
-// for the lead's own session, which no lead ran on; a key that never was a setting; and a profile's
-// table or row written as no mapping, which takes nothing back, its table being read from his own
-// level's file alone.
+// A key has no place where it was never read: at a level its setting is not read from; a key no
+// level's config file was ever read for, the agents' own files alone holding it; a profile for the
+// lead's own session, which no lead ran on; a key that never was a setting; and a profile's table or
+// row written as no mapping, which takes nothing back, its table being read from his own level's
+// file alone.
 
 import type { CarriedKey, FileProblem, JsonObject, JsonValue, LayerLevel, Log, Scope, SettingDef, UnreadKey, UserScope } from "../../contract";
 import type { Guidance } from "../../files/api";
@@ -70,10 +71,11 @@ const WORDS = {
   set: "set",
   eachSet: "each set",
   refused: (key: string, value: string) => `\`${key}\` is set here, where it is no longer read. ${value} is not a value it takes, so it is carried nowhere.`,
-  fartherInForce: "What a farther level sets for it is in force.",
+  fartherHidden: "It no longer hides what a farther level sets for it.",
   level: (key: string, levels: string) => `\`${key}\` is set here, at a level where it was never read: it was read from ${levels} alone.`,
   lead: (key: string, lead: string) => `\`${key}\` is set here, where it was never read: the lead of a turn ran on no session's profile, and \`${lead}\` is no standing agent, so nothing else ran in that session.`,
   ownLevel: "your own level's file",
+  agentsFiles: "the agents' own files",
   ownLevelAndChat: "your own level's file and a chat's",
   log: "A config file sets a key where it is no longer read.",
 };
@@ -150,6 +152,11 @@ function takenBack(path: readonly string[], under: readonly Declared[], moves: M
   return { places, noForm };
 }
 
+/** The mapping of one file a setting whose `~` takes nothing back is taken back by (a limit by `limits`); none for a model or an effort, which have no such form. */
+function keptBy(path: readonly string[]): { declared: Declared; stem: string[] } | undefined {
+  return wholeOf(path.slice(0, -1), under(path.slice(0, -1)).filter((each) => each.filesOnly !== true));
+}
+
 /** A key a level writes, as walked: where it lives now, or why it has none; and the setting it is, where it is one. */
 interface Walked {
   readonly path: readonly string[];
@@ -171,6 +178,8 @@ function walkLevel(levels: readonly LevelConfig[], at: number, moves: Moves, lea
     if (all.length === 0) return void out.push({ path, value, none: "never" });
     const read = all.filter((one) => one.levels === undefined || one.levels.includes(level.level));
     if (read.length === 0) return void out.push({ path, value, none: "level", levels: all[0]?.levels ?? [] });
+    // A key no level's config file was ever read for, the agents' own files alone holding it, has no place; a mapping of such keys alone, written as no mapping, likewise.
+    if (read.every((one) => one.filesOnly === true) && (exact !== undefined || !isMapping(value))) return void out.push({ path, value, none: "level" });
     if (isLeads(path)) return void out.push({ path, value, none: "lead" });
     if (exact !== undefined) {
       // A value the setting does not take, by today's reader's own check, is carried nowhere; a mapping it reads entry by entry (`skills`) carries the entries it takes, and each it does not is its own key.
@@ -189,14 +198,20 @@ function walkLevel(levels: readonly LevelConfig[], at: number, moves: Moves, lea
     // A profile's table is read from his own level's file alone: written as no mapping there, it takes nothing back.
     if (path[0] === "profiles") return void out.push({ path, value, none: "entry" });
     if (path.length === 1) return void out.push({ path, value, ...takenAll(path[0]!) });
-    const backs = read.filter((one) => one.filesOnly !== true);
-    if (backs.length === 0) {
-      // Settings no config file was read for take nothing back: a whole mapping of one file's `~` is carried as it is, anything else has no place.
-      const whole = value === null ? wholeOf(path, read) : undefined;
-      return void out.push({ path, value, ...(whole !== undefined ? { places: [placeOf(whole.declared, whole.stem, path, value, moves)] } : { none: "entry" as const }) });
+    const { places, noForm } = takenBack(path, read.filter((one) => one.filesOnly !== true), moves);
+    out.push({ path, value, ...(places.length > 0 ? { places } : {}), ...(noForm && fartherFormless(path) ? { none: "agent" as const } : {}) });
+  };
+  /** Whether a farther level set a model or an effort under `path`, an agent's (under the name it has now), which no key of a file takes back; a farther whole agent written as `~` set neither. */
+  const fartherFormless = (path: readonly string[]): boolean => {
+    const named = (key: readonly string[]): readonly string[] => (key[0] === "agents" && key[1] !== undefined ? ["agents", moves.definition(key[1]), ...key.slice(2)] : key);
+    const under_ = named(path);
+    for (let farther = 0; farther < at; farther += 1) {
+      for (const one of walkLevel(levels, farther, moves, lead)) {
+        const key = named(one.path);
+        if (key.length > under_.length && under_.every((part, i) => part === key[i]) && one.exact?.noneKept === true && keptBy(one.path) === undefined) return true;
+      }
     }
-    const { places, noForm } = takenBack(path, backs, moves);
-    out.push({ path, value, ...(places.length > 0 ? { places } : {}), ...(noForm ? { none: "agent" as const } : {}) });
+    return false;
   };
   /** What `agents` or `standing` written as no mapping took back: each key the farther levels set under it, by its own place, `~`; and whether a farther level set a model or an effort, which has no such form (a farther whole agent written as `~` set neither). */
   const takenAll = (root: string): { places?: Place[]; none?: "agent" } => {
@@ -205,8 +220,7 @@ function walkLevel(levels: readonly LevelConfig[], at: number, moves: Moves, lea
     for (let farther = 0; farther < at; farther += 1) {
       for (const one of walkLevel(levels, farther, moves, lead)) {
         if (one.path[0] !== root) continue;
-        // A setting whose `~` takes nothing back is taken back by the mapping of one file it is in (a limit by `limits`); a model or an effort, by nothing.
-        const kept = one.exact?.noneKept === true ? wholeOf(one.path.slice(0, -1), under(one.path.slice(0, -1)).filter((each) => each.filesOnly !== true)) : undefined;
+        const kept = one.exact?.noneKept === true ? keptBy(one.path) : undefined;
         if (one.exact?.noneKept === true && kept === undefined) {
           noForm = true;
           continue;
@@ -277,11 +291,11 @@ export function unreadProblem(one: UnreadKey, lead: string | undefined): FilePro
   const each = places.length === 1 ? WORDS.set : WORDS.eachSet;
   const noForm = one.none === "agent" ? ` ${WORDS.noForm}` : "";
   const noFormAll = one.none === "agent" ? ` ${WORDS.noFormAll}` : "";
-  // A mapping written as no mapping took back what its settings the config files were read for held; a setting, or a mapping of settings no config file was read for, is carried as it is.
-  const setting = DECLARED.some((declared) => declared.parts.length === one.key.length && matches(declared.parts, one.key)) || !DECLARED.some((declared) => declared.parts.length > one.key.length && matches(declared.parts, one.key) && declared.filesOnly !== true);
+  // A mapping written as no mapping took back what its settings held; a setting is carried as it is.
+  const setting = DECLARED.some((declared) => declared.parts.length === one.key.length && matches(declared.parts, one.key));
   // A refused value hid what a farther level set for its key, where the key is read from more than one level.
   const levels = declaredFor(one.key)?.levels;
-  const farther = levels === undefined || levels.length > 1 ? ` ${WORDS.fartherInForce}` : "";
+  const farther = levels === undefined || levels.length > 1 ? ` ${WORDS.fartherHidden}` : "";
   const single = places[0];
   const message =
     one.none === "never"
@@ -291,7 +305,7 @@ export function unreadProblem(one: UnreadKey, lead: string | undefined): FilePro
         : one.none === "refused"
           ? `${WORDS.refused(key, value)}${farther}`
           : one.none === "level"
-            ? WORDS.level(key, one.levels?.includes("chat") === true ? WORDS.ownLevelAndChat : WORDS.ownLevel)
+            ? WORDS.level(key, one.levels === undefined ? WORDS.agentsFiles : one.levels.includes("chat") ? WORDS.ownLevelAndChat : WORDS.ownLevel)
             : one.none === "lead"
               ? WORDS.lead(key, lead ?? "")
               : one.key.length === 1

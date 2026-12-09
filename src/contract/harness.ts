@@ -983,7 +983,7 @@ export interface UnreadKey {
   value: JsonValue;
   /** Where a carry writes it, at the same level: each a file under the agents' folder (or, with `profile`, under that profile's folder), a key there with its section, and the value written. Absent where it has none. */
   places?: readonly { file: string; key: string; value: JsonValue; profile?: string }[];
-  /** Why it has no place, or (`agent`) what of it has none: `entry`, `never`, `level` (not read at this level; `levels` those it was read from), `lead` (a profile for the lead's own session, where the lead is no standing agent), `refused` (a value its setting does not take, by the check the settings were read with: not carried, so what a farther level sets for it is in force), `agent` (a whole agent's entry: its model and effort have no form). */
+  /** Why it has no place, or (`agent`) what of it has none: `entry`, `never`, `level` (not read at this level; `levels` those it was read from, absent where no level's config file was ever read for it, the agents' own files alone), `lead` (a profile for the lead's own session, where the lead is no standing agent), `refused` (a value its setting does not take, by the check the settings were read with: not carried, so it no longer hides what a farther level sets for it), `agent` (a whole agent's entry: its model and effort, set at a farther level, have no form). */
   none?: "entry" | "never" | "level" | "lead" | "refused" | "agent";
   levels?: readonly LayerLevel[];
 }

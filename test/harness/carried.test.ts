@@ -60,7 +60,7 @@ test("each key says the place it lives now: a job's profile in as.job, a session
   ]);
 });
 
-test("a key under a name that moved is said as he wrote it, in the file of the name the agent has now; a whole agent's entry and its jobs written as no mapping are said by what takes them back, its model and effort having no such form; a key that never was a setting, and a profile's row written as no mapping, are said with why they have no place; a shipped file's key is logged and is no problem", () => {
+test("a key under a name that moved is said as he wrote it, in the file of the name the agent has now; a whole agent's entry and its jobs written as no mapping are said by what takes them back; a key that never was a setting, and a profile's row written as no mapping, are said with why they have no place; a shipped file's key is logged and is no problem", () => {
   const moves = movesOf({ definitions: { "author-assistant": "co-writer" } });
   const chat = level("chat", "config.yml", 'agents:\n  author-assistant:\n    effort: "low"\n  scribe: ~\n  keeper:\n    jobs: ~\n    wick: 3\n');
   const global = level("global", "@global/config.yml", 'profiles:\n  quiet:\n    author-assistant:\n      effort: "high"\n    hushed: "all"\n');
@@ -74,12 +74,12 @@ test("a key under a name that moved is said as he wrote it, in the file of the n
       "config.yml",
       4,
       "agents.scribe",
-      "`agents.scribe` is set here, where it is no longer read. Written as ~ it took back what your farther levels set there. In the agents' own files that is `connection`, `cacheRetention`, `as.job.profile`, `jobs.atOnce`, `limits` and `sampling` in `scribe/config.yml`; `skills` in `scribe/skills.yml`, each set to `~` at this level. Its model and its effort have no such form, since ~ means something else for each: what a farther level set for them stands until you set them here.",
+      "`agents.scribe` is set here, where it is no longer read. Written as ~ it took back what your farther levels set there. In the agents' own files that is `connection`, `cacheRetention`, `as.job.profile`, `jobs.atOnce`, `limits` and `sampling` in `scribe/config.yml`; `skills` in `scribe/skills.yml`, each set to `~` at this level.",
     ],
     ["config.yml", 6, "agents.keeper.jobs", "`agents.keeper.jobs` is set here, where it is no longer read. Written as ~ it took back what your farther levels set there. In the agents' own files that is `as.job.profile` and `jobs.atOnce` in `keeper/config.yml`, each set to `~` at this level."],
     ["config.yml", 7, "agents.keeper.wick", "`agents.keeper.wick` is set here, where it is no longer read, and it never was a setting."],
   ]);
-  // What a host's carry writes: each place, `~`, and what of a whole agent's entry has none.
+  // What a host's carry writes: each place, `~`.
   const [, , , , scribe] = unreadKeys([shipped, global, chat], [], moves, undefined);
   expect(scribe).toEqual({
     level: "chat",
@@ -96,8 +96,19 @@ test("a key under a name that moved is said as he wrote it, in the file of the n
       { file: "scribe/config.yml", key: "limits", value: null },
       { file: "scribe/config.yml", key: "sampling", value: null },
     ],
-    none: "agent",
   });
+});
+
+test("a whole agent's entry written as no mapping says its model and effort have no such form only where a farther level set a model or an effort for that agent, under the name he wrote there; a farther whole agent written as ~ set neither", () => {
+  const moves = movesOf({ definitions: { "author-assistant": "co-writer" } });
+  const chat = level("chat", "config.yml", "agents:\n  co-writer: ~\n  scribe: ~\n");
+  const global = level("global", "@global/config.yml", 'agents:\n  author-assistant:\n    effort: "high"\n  scribe: ~\n');
+  const said = report([global, chat], [], moves).filter(([file]) => file === "config.yml");
+  expect(said.map(([, , key, words]) => [key, words?.endsWith(" Its model and its effort have no such form, since ~ means something else for each: what a farther level set for them stands until you set them here.")])).toEqual([
+    ["agents.co-writer", true],
+    ["agents.scribe", false],
+  ]);
+  expect(unreadKeys([global, chat], [], moves, undefined).filter((one) => one.level === "chat").map((one) => one.none)).toEqual(["agent", undefined]);
 });
 
 test("agents and standing written as no mapping took back every key the farther levels set under them, each by its own place, listed as taken back; a session written as no mapping, by its profile; a mapping of one file written as no mapping, by that mapping", () => {
@@ -161,28 +172,41 @@ test("a key at a level its setting was never read from has no place, and says th
   expect(unreadKeys([global], [], moves, stands)[0]).toMatchObject({ key: ["standing", "author", "profile"], places: [{ file: "_all/config.yml", key: "session.author.profile", value: "night" }] });
 });
 
-test("a value its setting does not take is carried nowhere, by the check the settings were read with: a whole value, and of skills, read entry by entry, each entry it does not take, the rest carried; a key read from more than one level says a farther level's is in force, a profile's row does not", () => {
+test("a value its setting does not take is carried nowhere, by the check the settings were read with: a whole value, and of skills, read entry by entry, each entry it does not take, the rest carried; a key read from more than one level says it no longer hides a farther level's, a profile's row does not, and the same key refused at two levels says so at each", () => {
   const chat = level("chat", "config.yml", 'agents:\n  scribe:\n    effort: "loud"\n    skills: "off"\n  keeper:\n    skills:\n      tides: "sometimes"\n      knots: "always"\n');
   const global = level("global", "@global/config.yml", 'profiles:\n  quiet:\n    "*":\n      effort: "loud"\n');
   expect(report([global, chat])).toEqual([
     ["@global/config.yml", 4, "profiles.quiet.*.effort", '`profiles.quiet.*.effort` is set here, where it is no longer read. "loud" is not a value it takes, so it is carried nowhere.'],
-    ["config.yml", 3, "agents.scribe.effort", '`agents.scribe.effort` is set here, where it is no longer read. "loud" is not a value it takes, so it is carried nowhere. What a farther level sets for it is in force.'],
-    ["config.yml", 4, "agents.scribe.skills", '`agents.scribe.skills` is set here, where it is no longer read. "off" is not a value it takes, so it is carried nowhere. What a farther level sets for it is in force.'],
+    ["config.yml", 3, "agents.scribe.effort", '`agents.scribe.effort` is set here, where it is no longer read. "loud" is not a value it takes, so it is carried nowhere. It no longer hides what a farther level sets for it.'],
+    ["config.yml", 4, "agents.scribe.skills", '`agents.scribe.skills` is set here, where it is no longer read. "off" is not a value it takes, so it is carried nowhere. It no longer hides what a farther level sets for it.'],
     ["config.yml", 6, "agents.keeper.skills", "`agents.keeper.skills` is set here, where it is no longer read. What an agent runs on is kept in the agents' own files now: this is `skills` in `keeper/skills.yml`, at this level."],
-    ["config.yml", 7, "agents.keeper.skills.tides", '`agents.keeper.skills.tides` is set here, where it is no longer read. "sometimes" is not a value it takes, so it is carried nowhere. What a farther level sets for it is in force.'],
+    ["config.yml", 7, "agents.keeper.skills.tides", '`agents.keeper.skills.tides` is set here, where it is no longer read. "sometimes" is not a value it takes, so it is carried nowhere. It no longer hides what a farther level sets for it.'],
   ]);
   // The entries it takes are carried; each it does not is its own key.
   expect(unreadKeys([chat], [], NONE, undefined).filter((one) => one.key[1] === "keeper").map((one) => [one.key.join("."), one.value, one.places, one.none])).toEqual([
     ["agents.keeper.skills", { knots: "always" }, [{ file: "keeper/skills.yml", key: "skills", value: { knots: "always" } }], undefined],
     ["agents.keeper.skills.tides", "sometimes", undefined, "refused"],
   ]);
+  // The same key refused at two levels: each is said so, and neither is carried.
+  const both = level("global", "@global/config.yml", 'agents:\n  scribe:\n    effort: "loud"\n');
+  const nearer = level("chat", "config.yml", 'agents:\n  scribe:\n    effort: "loud"\n');
+  expect(report([both, nearer]).map(([file, , , words]) => [file, words])).toEqual([
+    ["@global/config.yml", '`agents.scribe.effort` is set here, where it is no longer read. "loud" is not a value it takes, so it is carried nowhere. It no longer hides what a farther level sets for it.'],
+    ["config.yml", '`agents.scribe.effort` is set here, where it is no longer read. "loud" is not a value it takes, so it is carried nowhere. It no longer hides what a farther level sets for it.'],
+  ]);
 });
 
-test("whether an agent hears words at work lives in its agent.yml, and its sizes in its context.yml, a whole sizes mapping there whole", () => {
+test("whether an agent hears words at work, and its sizes, were read from no level's config file, the agents' own files alone: each has no place and says so, and a sizes mapping written as no mapping likewise", () => {
   const chat = level("chat", "config.yml", "agents:\n  scribe:\n    hearsAtWork: true\n    sizes:\n      tellTokens: 5000\n  keeper:\n    sizes: ~\n");
+  const never = (key: string) => `\`${key}\` is set here, at a level where it was never read: it was read from the agents' own files alone.`;
   expect(report([chat]).map(([, line, key, words]) => [line, key, words])).toEqual([
-    [3, "agents.scribe.hearsAtWork", "`agents.scribe.hearsAtWork` is set here, where it is no longer read. What an agent runs on is kept in the agents' own files now: this is `hearsAtWork` in `scribe/agent.yml`, at this level."],
-    [5, "agents.scribe.sizes.tellTokens", "`agents.scribe.sizes.tellTokens` is set here, where it is no longer read. What an agent runs on is kept in the agents' own files now: this is `sizes.tellTokens` in `scribe/context.yml`, at this level."],
-    [7, "agents.keeper.sizes", "`agents.keeper.sizes` is set here, where it is no longer read. What an agent runs on is kept in the agents' own files now: this is `sizes` in `keeper/context.yml`, at this level."],
+    [3, "agents.scribe.hearsAtWork", never("agents.scribe.hearsAtWork")],
+    [5, "agents.scribe.sizes.tellTokens", never("agents.scribe.sizes.tellTokens")],
+    [7, "agents.keeper.sizes", never("agents.keeper.sizes")],
+  ]);
+  expect(unreadKeys([chat], [], NONE, undefined).map((one) => [one.key.join("."), one.places, one.none, one.levels])).toEqual([
+    ["agents.scribe.hearsAtWork", undefined, "level", undefined],
+    ["agents.scribe.sizes.tellTokens", undefined, "level", undefined],
+    ["agents.keeper.sizes", undefined, "level", undefined],
   ]);
 });

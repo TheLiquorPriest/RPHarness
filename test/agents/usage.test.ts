@@ -9,6 +9,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import type { AgentRef, JsonValue, LiveItem, StorePort, TraceEvent, Usage } from "../../src/contract";
 import { UsageBook } from "../../src/harness/usage";
 import { Budget, emptyUsage } from "../../src/loop";
+import type { RunCall } from "../../src/loop/types";
 import { FakeClock } from "../../src/testing/rig/clock";
 import { configFiles } from "../model/support";
 import { CHAT, definition, PROGRESS, said, type Stage, stage, USER } from "./support";
@@ -257,5 +258,47 @@ describe("pictures", () => {
     record({ kind: "agent_ended", status: "done", usage: { calls: 2, input: 12, cacheRead: 0, cacheWrite: 0, output: 1_024, imageOutput: 1_024, cost: { input: 0, output: 0.03, cacheRead: 0, cacheWrite: 0, total: 0.03 } } });
     await usage.settled();
     expect((await usage.day(USER)).calls).toBe(2);
+  });
+});
+
+describe("a run a restart cut off (task 4.87)", () => {
+  /** A call of a run as its conversation's record holds it, on the fixture connection. */
+  function made(run: string, agent: AgentRef, call: number, at: number, usage: Usage): RunCall {
+    return { key: { run, agent: agent.id, call }, agent, operation: agent.job !== undefined ? "job" : "lead", connection: "Harbour", model: "m", at, usage };
+  }
+
+  test("a turn's run made up: the day gains each call it holds no spend of, at its own time and only within the last 24 hours; the run is kept with every call; a call told again, and a second make-up, count nothing more", async () => {
+    const clock = new FakeClock(START);
+    const store = memoryStore();
+    // The process that is cut off: its first call ended and was counted; its run's book was never kept.
+    const before = book(store, clock);
+    work(before, clock, "t-dead", lead, [spent(100, 10)], false);
+    await before.settled();
+    clock.advance(2 * HOUR);
+    const usage = book(store, clock);
+    const calls = [made("t-dead", lead, 1, START, spent(100, 10)), made("t-dead", lead, 2, START + 60_000, spent(200, 20)), made("t-dead", lead, 3, clock.now() - 25 * HOUR, spent(400, 40))];
+    expect((await usage.madeUp(USER, "t-dead", calls)).map((call) => call.key.call)).toEqual([2]);
+    await usage.settled();
+    expect(await usage.day(USER)).toMatchObject({ calls: 2, input: 300, output: 30 });
+    expect(await usage.run(USER, "t-dead")).toMatchObject({ total: { calls: 3, input: 700, output: 70 }, agents: [{ agent: lead, usage: { calls: 3 } }], operations: [{ operation: "lead", usage: { calls: 3 } }], connections: [{ connection: "Harbour", model: "m", usage: { calls: 3 } }] });
+    // Told again by the run that takes it up, under its own key: counted already.
+    usage.record({ seq: 1, run: "t-dead", scope, at: START + 60_000, agent: lead, event: { kind: "call_ended", call: 2, model: "m", text: "", toolCalls: [], stop: "stop", usage: spent(200, 20), ms: 1 } });
+    expect(await usage.madeUp(USER, "t-dead", calls)).toEqual([]);
+    await usage.settled();
+    expect(await usage.day(USER)).toMatchObject({ calls: 2, input: 300 });
+    expect((await book(store, clock).run(USER, "t-dead"))?.total).toMatchObject({ calls: 3, input: 700 });
+  });
+
+  test("a job taken up under its id: its live book and the day gain only the calls past those its own record had counted", async () => {
+    const clock = new FakeClock(START);
+    const usage = book(memoryStore(), clock);
+    usage.begin("job-1");
+    const calls = [1, 2, 3].map((n) => made("job-1", keeper, n, START - n, spent(n * 100, n)));
+    expect((await usage.madeUp(USER, "job-1", calls, { "keeper-1": 2 })).map((call) => call.key.call)).toEqual([3]);
+    work(usage, clock, "job-1", keeper, [spent(5, 5)]);
+    usage.end("job-1");
+    await usage.settled();
+    expect(await usage.day(USER, "jobs")).toMatchObject({ calls: 2, input: 305 });
+    expect((await usage.run(USER, "job-1"))?.total).toMatchObject({ calls: 2, input: 305 });
   });
 });

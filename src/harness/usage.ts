@@ -20,8 +20,17 @@
 // they fall in, read once, the first time this process reads the user's spend: the day's usage of
 // every agent, and the day's job tokens and counts of jobs, in each of their older forms. Read, they
 // leave the store.
+//
+// A run a restart cut off is made up from its conversations' records as it is taken up (`madeUp`,
+// task 4.87): each call is known by its key (its run, its agent, its number), which each spend in the
+// hours keeps, so the day gains a call it holds no spend of, at the call's own time, where that time
+// is within the last 24 hours, and nothing where it is not; the run's book gains the calls past those
+// it had counted of each agent (`through`, kept with a finished run), in this process's book of the
+// run where it is at work here (a job taken up under its id), else in its kept book, made where none
+// was and kept as a finished run's.
 import type { AgentOperation, AgentRef, Clock, FilesPort, JsonObject, JsonValue, LimitHit, Log, RunScope, RunUsage, Scope, StorePort, TraceRecord, Usage, UsageApi, UsageCost, WindowGauge } from "../contract";
 import { addUsage, emptyUsage, usageSince } from "../loop/budget";
+import { callKeyText, type CallsThrough, type RunCall } from "../loop/types";
 import { readSettingsOf } from "./settings";
 import { USAGE } from "./settings/usage";
 import { keySegment } from "../keys";
@@ -50,6 +59,8 @@ interface Spent {
   at: number;
   in: SpentIn;
   usage: Usage;
+  /** The call it is the spend of, by its key (`callKeyText`); absent for a picture's try, a warm read's agent's work beyond its calls, an embedding, and a spend of an earlier build. */
+  key?: string;
 }
 
 /** What the user's agents spent over the last 24 hours, as it stands each time it is asked. */
@@ -72,6 +83,8 @@ interface RunBook {
   operations: Map<AgentOperation, Usage>;
   /** Its calls' spend by connection and model, as each call's start names them. */
   connections: Map<string, { connection: string; model: string; usage: Usage }>;
+  /** The highest call number of each of its agents (by handle) it counted: a run made up after a restart gains only the calls past it. Kept with a finished run, never in its answer. */
+  through: Map<string, number>;
 }
 
 /** Jobs started, as the counts of jobs a day keep them: when, how many (one, or an older day record's count at its day's end), and how many of them on each connection's own count, by its settings key. */
@@ -104,7 +117,7 @@ function isObject(value: JsonValue | undefined): value is JsonObject {
 }
 
 /** A usage as the store keeps it: its counts, each 0 where it holds none; a bill of a record kept before the calls billed were counted is all its calls'. */
-function storedUsage(value: JsonValue | undefined): Usage {
+export function storedUsage(value: JsonValue | undefined): Usage {
   const fields = isObject(value) ? value : {};
   const number = (name: string): number => {
     const n = fields[name];
@@ -151,12 +164,13 @@ function spentOf(value: JsonValue): Spent | undefined {
   if (!isObject(value) || typeof value["at"] !== "number") return undefined;
   const kept = value["in"];
   const at = value["at"];
-  return kept === "turn" || kept === "job" || kept === "day" || kept === "jobs" || kept === "embed" ? { at, in: kept, usage: storedUsage(value) } : undefined;
+  const key = value["key"];
+  return kept === "turn" || kept === "job" || kept === "day" || kept === "jobs" || kept === "embed" ? { at, in: kept, usage: storedUsage(value), ...(typeof key === "string" ? { key } : {}) } : undefined;
 }
 
 function spentValue(spent: Spent): JsonObject {
   const { cost, ...tokens } = spent.usage;
-  return { at: spent.at, in: spent.in, ...tokens, ...(cost !== undefined ? { cost: { ...cost } } : {}) };
+  return { at: spent.at, in: spent.in, ...tokens, ...(cost !== undefined ? { cost: { ...cost } } : {}), ...(spent.key !== undefined ? { key: spent.key } : {}) };
 }
 
 /** The spends an hour's document holds. */
@@ -235,6 +249,40 @@ function runUsage(book: RunBook): RunUsage {
   };
 }
 
+/** A kept run's usage made a book again, to gain the calls of it a restart cut off (`madeUp`), with the calls of each agent it had counted. */
+function bookOf(usage: RunUsage, through: CallsThrough): RunBook {
+  return {
+    run: usage.run,
+    total: { ...usage.total },
+    agents: new Map(usage.agents.map(({ agent, usage }) => [agent.id, { agent, usage: { ...usage } }])),
+    operations: new Map((usage.operations ?? []).map(({ operation, usage }) => [operation, { ...usage }])),
+    connections: new Map((usage.connections ?? []).map(({ connection, model, usage }) => [JSON.stringify([connection, model]), { connection, model, usage: { ...usage } }])),
+    through: new Map(Object.entries(through)),
+  };
+}
+
+/** The calls of each agent a kept run counted, as it was kept with them; none for a run kept before they were. */
+function throughOf(value: JsonValue | undefined): Record<string, number> {
+  const kept = isObject(value) ? value["through"] : undefined;
+  if (!isObject(kept)) return {};
+  return Object.fromEntries(Object.entries(kept).flatMap(([agent, call]) => (typeof call === "number" ? [[agent, call]] : [])));
+}
+
+/** Counts a call in a run's book: in its total, its agent's, what its calls are for, the connection and model it went out on, and the agent's calls counted. */
+function countIn(book: RunBook, call: RunCall): void {
+  addUsage(book.total, call.usage);
+  const entry = book.agents.get(call.agent.id) ?? { agent: call.agent, usage: emptyUsage() };
+  addUsage(entry.usage, call.usage);
+  book.agents.set(call.agent.id, entry);
+  if (call.operation !== undefined) {
+    const counted = book.operations.get(call.operation) ?? emptyUsage();
+    addUsage(counted, call.usage);
+    book.operations.set(call.operation, counted);
+  }
+  served(book, call.connection, call.model, call.usage);
+  book.through.set(call.key.agent, Math.max(book.through.get(call.key.agent) ?? 0, call.key.call));
+}
+
 /** Counts `usage` in the run's spend of `connection` and `model`. */
 function served(book: RunBook | undefined, connection: string, model: string, usage: Usage): void {
   if (book === undefined) return;
@@ -287,6 +335,8 @@ export class UsageBook implements UsageApi {
   readonly #calling = new Map<string, { connection: string; model: string }>();
   /** Writes not yet kept. */
   readonly #writing = new Set<Promise<unknown>>();
+  /** By run, the keys of the calls a take-up made up (`madeUp`) whose records its run tells again: counted already, their records count nothing more. */
+  readonly #retold = new Map<string, Set<string>>();
 
   constructor(deps: UsageDeps) {
     this.#d = deps;
@@ -294,7 +344,7 @@ export class UsageBook implements UsageApi {
 
   /** A run begins. */
   begin(run: string): void {
-    this.#runs.set(run, { run, total: emptyUsage(), agents: new Map(), operations: new Map(), connections: new Map() });
+    this.#runs.set(run, { run, total: emptyUsage(), agents: new Map(), operations: new Map(), connections: new Map(), through: new Map() });
   }
 
   /** An agent's model and the room it keeps for its answer, for its gauge while the run lasts. */
@@ -321,6 +371,7 @@ export class UsageBook implements UsageApi {
       return;
     }
     if (event.kind === "call_started") {
+      if (this.#retold.get(record.run)?.has(callKeyText({ run: record.run, agent: agent.id, call: event.call })) === true) return;
       this.#calling.set(working, { connection: event.connection, model: event.model });
       return;
     }
@@ -331,14 +382,18 @@ export class UsageBook implements UsageApi {
       return;
     }
     if (event.kind === "call_ended") {
+      const key = callKeyText({ run: record.run, agent: agent.id, call: event.call });
+      // A call made up after a restart, told again: every book holds it already.
+      if (this.#retold.get(record.run)?.delete(key) === true) return;
       const on = this.#calling.get(working);
       if (on !== undefined) served(book, on.connection, event.model, event.usage);
+      if (book !== undefined) book.through.set(agent.id, Math.max(book.through.get(agent.id) ?? 0, event.call));
       const gauge = this.#gauges.get(gaugeKey(record.scope, agent.id));
       // What the call was sent is what the agent's context held.
       if (gauge !== undefined && event.usage.input > 0) gauge.used = event.usage.input;
       const ended = this.#stints.get(working)?.at(-1)?.ended;
       if (ended !== undefined) addUsage(ended, event.usage);
-      this.#spend(record.scope.user, { at: record.at, in: kind, usage: event.usage });
+      this.#spend(record.scope.user, { at: record.at, in: kind, usage: event.usage, key });
       return;
     }
     // A picture's try, drawn or failed, is a call on the user's account: counted the moment it ends, as a model call is. A failure before any try spent nothing.
@@ -386,6 +441,7 @@ export class UsageBook implements UsageApi {
   end(run: string): void {
     for (const key of this.#gauged.get(run) ?? []) this.#gauges.delete(key);
     this.#gauged.delete(run);
+    this.#retold.delete(run);
     const book = this.#runs.get(run);
     const user = book?.user;
     if (book === undefined || user === undefined) {
@@ -394,6 +450,43 @@ export class UsageBook implements UsageApi {
     }
     // Asked for while it is being kept, it answers from memory.
     this.#pend(this.#keepRun(user, book).finally(() => this.#runs.delete(run)), "A run's usage could not be kept.", { run });
+  }
+
+  /**
+   * The calls of `run` a restart cut off, read from its conversations' records as the run is taken
+   * up (`durable/spent.ts`), each counted once in every book here that lacks it: those past `past`,
+   * the calls of each agent the run's own record of its spend had counted (a job's), or else past
+   * those its book of the run had counted. The user's day gains each it holds no spend of by its key,
+   * at the call's own time, where that is within the last 24 hours, and nowhere where it is not; the
+   * run's book gains each: this process's, where the run is at work here, else its kept one, made
+   * where none was and kept as a finished run's. Answers the calls the day lacked, which no record
+   * told: the run tells them again, and this book counts their records no more.
+   */
+  async madeUp(user: string, run: string, calls: readonly RunCall[], past?: CallsThrough): Promise<RunCall[]> {
+    const live = this.#runs.get(run);
+    const stored = live === undefined ? await this.#d.store.get({ user }, runKey(run)) : undefined;
+    const kept = runUsageOf(stored, run);
+    const book = live ?? (kept !== undefined ? bookOf(kept, throughOf(stored)) : { run, total: emptyUsage(), agents: new Map(), operations: new Map(), connections: new Map(), through: new Map() });
+    const fresh = calls.filter((call) => call.key.call > (past !== undefined ? (past[call.key.agent] ?? 0) : (book.through.get(call.key.agent) ?? 0)));
+    if (fresh.length === 0) return [];
+    const day = await this.#day(user);
+    const since = this.#d.clock.now() - DAY_MS;
+    const held = new Set(day.spends.flatMap((spent) => (spent.key !== undefined ? [spent.key] : [])));
+    const untold: RunCall[] = [];
+    for (const call of fresh) {
+      countIn(book, call);
+      const key = callKeyText(call.key);
+      if (call.at <= since || held.has(key)) continue;
+      this.#spend(user, { at: call.at, in: call.agent.job !== undefined ? "job" : "turn", usage: call.usage, key });
+      untold.push(call);
+    }
+    if (untold.length > 0) {
+      const retold = this.#retold.get(run) ?? new Set<string>();
+      for (const call of untold) retold.add(callKeyText(call.key));
+      this.#retold.set(run, retold);
+    }
+    if (live === undefined) this.#pend(this.#keepRun(user, book), "A run's usage could not be kept.", { run });
+    return untold;
   }
 
   /** Waits for what is being kept. */
@@ -552,11 +645,11 @@ export class UsageBook implements UsageApi {
     await Promise.all(gone.map((key) => this.#d.store.delete({ user }, key)));
   }
 
-  /** Keeps a finished run's usage under its user, and lets the oldest go past the count his setting keeps. */
+  /** Keeps a finished run's usage under its user, with the calls of each agent it counted, and lets the oldest go past the count his setting keeps. */
   async #keepRun(user: string, book: RunBook): Promise<void> {
     const { store, files, log } = this.#d;
     const settings = await readSettingsOf([USAGE] as const, { layers: () => files.layers({ user }) }, files, { user }, log);
-    await store.set({ user }, runKey(book.run), runUsage(book) as unknown as JsonObject);
+    await store.set({ user }, runKey(book.run), { ...(runUsage(book) as unknown as JsonObject), through: Object.fromEntries(book.through) });
     const gone: string[] = [];
     await store.update({ user }, KEPT, (current) => {
       const kept = (Array.isArray(current) ? current : []).filter((run): run is string => typeof run === "string" && run !== book.run);

@@ -90,11 +90,20 @@ export async function takeOutside(keeping: Keeping, user: string, chat: string, 
   await keeping.env.events.forgotten?.({ user, chat }, { sessions: [...taken.sessions], jobs: [...taken.jobs], folders: [...(taken.folders ?? [])], files: [...(taken.files ?? [])] });
 }
 
-/** Each folder of the tree the taken sessions keep their files in, by the path the host's files port gives for it, each once. */
+/** Each folder of the tree the taken sessions keep their files in, by the path the host's files port gives for it, each once: only one that is there and holds files (a standing session's or a job's, whose agents wrote in the folders of the runs that woke them, may have none). */
 export async function foldersOf(files: Environment["files"], user: string, chat: string, sessions: ReadonlySet<string>): Promise<string[]> {
   const out = new Set<string>();
-  for (const session of sessions) out.add((await files.places({ user, chat, session })).session);
+  for (const session of sessions) {
+    const folder = (await files.places({ user, chat, session })).session;
+    if (!out.has(folder) && (await holdsFiles(files, { user, chat, session }, folder))) out.add(folder);
+  }
   return [...out];
+}
+
+/** Whether a folder of the tree is there and holds a file, however deep. */
+async function holdsFiles(files: Environment["files"], at: { user: string; chat: string; session: string }, folder: string): Promise<boolean> {
+  const found = await files.find(at, { by: "glob", path: folder, pattern: "**/*", limit: Number.POSITIVE_INFINITY });
+  return found.status === "found" && found.hits.some((hit) => hit.type === "file");
 }
 
 /** One writer of files in a run's folder, as the harness recorded it: the run's folder, the name its files there begin with (`agentFileName`), and the session it belongs to. */

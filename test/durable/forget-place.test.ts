@@ -17,7 +17,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import type { Scope } from "../../src/contract";
 import type { RecordedRequest } from "../../src/testing/rig";
-import { CHAT, request, said, type Stage, stage, USER, WatchedSink } from "../harness/support";
+import { CHARACTER, CHAT, request, said, type Stage, stage, USER, WatchedSink } from "../harness/support";
 
 let open: Stage | undefined;
 afterEach(async () => {
@@ -59,9 +59,14 @@ async function jobsDone(s: Stage, at: number): Promise<void> {
   });
 }
 
-/** Forgets, closes, and reads the whole place: nothing of `gone` anywhere, each of `kept` somewhere. */
+/** Forgets, closes, and reads the whole place: nothing of `gone` anywhere, each of `kept` somewhere; and, planned first, each folder the forget names is there and holds files, and each file it names is there. */
 async function forgottenWhole(s: Stage, at: Scope, gone: readonly string[], kept: readonly string[]): Promise<void> {
   expect(Object.keys(holding(s.dir, gone)).length).toBeGreaterThan(0);
+  const plan = await s.harness.sessions.forget(at, { plan: true });
+  if (!("folders" in plan)) throw new Error(`No plan: ${JSON.stringify(plan)}`);
+  const chat = join(s.dir, "files", "chats", CHARACTER, CHAT);
+  expect(plan.folders.filter((folder) => walk(join(chat, folder)).length === 0)).toEqual([]);
+  expect(plan.files.filter((file) => !existsSync(join(chat, file)))).toEqual([]);
   expect(await s.harness.sessions.forget(at)).toMatchObject({ session: at.session, done: true });
   await s.harness.close();
   expect(holding(s.dir, gone)).toEqual({});

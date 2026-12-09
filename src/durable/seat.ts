@@ -1,4 +1,4 @@
-// A seat (build 2's design, §2 and §3): one root session's database, opened by pi durable as one
+// A seat (build 2's design, §2 and §3): one root session's store, opened by pi durable as one
 // Harness, and what RPH puts on it. Every conversation of the root session is in it: the scene's or
 // the job's own, and everything owned beneath it (a sub-agent, an instance of `task`, a reader, a
 // fork). Its registry holds one extension of RPH's own, `rph`: a tool for each name an agent on the
@@ -7,13 +7,18 @@
 // access is RPH's own: one model of no limits of its own (pi durable compacts nothing by it), whose
 // requests the seat hands to the loop of the conversation that makes them.
 //
+// Its store is one of pi durable's two a seat opens: its SQLite storage over the database the host's
+// `durable` port places (kept), or its memory storage (`MemoryStorage`), where the host gives no
+// such port or the database could not be opened, which keeps nothing past the seat's close. Every
+// agent runs on a seat of one or the other: one engine, pi durable's, runs every run.
+//
 // pi durable's own retries and compaction are off: RPH's own make a failed call again and compact,
 // as the runner and its point do. Everything of pi durable that RPH reaches is in this folder.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { awaitWithContext, BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { AgentMessage, AgentOptions, AgentTool } from "@earendil-works/pi-agent-core";
 import type { Api, AssistantMessage, AssistantMessageEventStream, Message, Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
-import type { Cursor, TaskId } from "@earendil-works/pi-durable";
+import { MemoryStorage, type Cursor, type Storage, type TaskId } from "@earendil-works/pi-durable";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { createModels, createProvider } from "@earendil-works/pi-ai/models";
 import { configure, createRegistry, defineDocFamily, defineExtension, defineTask, defineTool, GenerationTask, Harness, hook, hookTask, LiveDoc, ProviderDoc, ToolTask, type AfterToolsDecision, type AgentChange, type AnyTask, type Conversation, type ConversationId, type EntryRecord, type JsonObject, type Registry, type Report, type ToolExecutionApi, type ToolExecutionResult, type ToolRegistration } from "@earendil-works/pi-durable";
@@ -27,26 +32,14 @@ import { keptLoop } from "./kept";
 import { CUT_RESULTS, endsInCut, entriesOf, INPUT, type Item, messageOf, natural, placedOf, QUEUED, rebuilt, START, unplaced, VIEW } from "./view";
 import type { Joins } from "../loop/types";
 
-/** What a seat is opened with: the database's path and the user's settings for pi durable's own pacing and limits. */
-export interface SeatOptions {
-  /** The root session's database, as the host's `DurablePort` answers its path. */
-  file: string;
+/** What every seat is opened with: the user's settings for pi durable's own pacing and limits, and what it is told. */
+interface SeatRunOptions {
   /** How many times in a row a task may be cut off by a crash before it ends (`durable.restartLimit`); `Infinity` for none. */
   restartLimit: number;
   /** The least pause between two stored pieces of an answer being written or of a tool's output (`durable.progressMs`). */
   progressMs: number;
   /** How long such pieces may wait in memory before they are stored (`durable.persistWithinMs`): what a crash may lose of an answer. */
   persistWithinMs: number;
-  /** The page size a database made now is given (`durable.pageBytes`); none: SQLite's own. One that is there keeps its own. */
-  pageBytes?: number;
-  /** SQLite's `synchronous` (`durable.synchronous`); none: `normal`. */
-  synchronous?: "normal" | "full";
-  /** How long a statement waits on a lock (`durable.busyTimeoutMs`); none: no limit. */
-  busyTimeoutMs?: number;
-  /** The WAL's pages before SQLite folds it into the file (`durable.checkpointPages`); none: only at close. */
-  checkpointPages?: number;
-  /** Opened to read alone: nothing is made, written, taken up or stopped. */
-  readOnly?: boolean;
   /**
    * Whether a run a restart cut off is left for its owner to take up, by the kind of the task that
    * owns its conversation (`rph.job` for a job's first agent; none for a turn's or a talk's). Every
@@ -59,6 +52,30 @@ export interface SeatOptions {
   /** Failures pi durable reports that fail no call of RPH's: a hook that threw, a task that faulted, the storage failing. */
   report(report: Report): void;
 }
+
+/** A seat over the root session's database, which the host's `DurablePort` places: kept. */
+export interface SqliteSeatOptions extends SeatRunOptions {
+  /** The root session's database, as the host's `DurablePort` answers its path. */
+  file: string;
+  /** The page size a database made now is given (`durable.pageBytes`); none: SQLite's own. One that is there keeps its own. */
+  pageBytes?: number;
+  /** SQLite's `synchronous` (`durable.synchronous`); none: `normal`. */
+  synchronous?: "normal" | "full";
+  /** How long a statement waits on a lock (`durable.busyTimeoutMs`); none: no limit. */
+  busyTimeoutMs?: number;
+  /** The WAL's pages before SQLite folds it into the file (`durable.checkpointPages`); none: only at close. */
+  checkpointPages?: number;
+  /** Opened to read alone: nothing is made, written, taken up or stopped. */
+  readOnly?: boolean;
+}
+
+/** A seat in memory: pi durable's memory storage, which keeps nothing past the seat's close. */
+export interface MemorySeatOptions extends SeatRunOptions {
+  memory: true;
+}
+
+/** What a seat is opened with: its store, and the user's settings for pi durable's own pacing and limits. */
+export type SeatOptions = SqliteSeatOptions | MemorySeatOptions;
 
 /** The model every conversation of a seat names: the request goes to its agent's loop, which makes it with its own model. */
 const SEAT_MODEL: Model<Api> = {
@@ -143,47 +160,56 @@ export class Seat {
   /** Each message given at work by its stored id, so a record names those it holds. */
   readonly #given = new WeakMap<object, string>();
   readonly #report: (report: Report) => void;
-  /** The database's own connection, which a copy of it is made through. */
-  readonly #db: BunSqliteDatabase;
+  /** The database's own connection, which a copy of it is made through; none for a seat in memory. */
+  readonly #db: BunSqliteDatabase | undefined;
+  /** Whether what it holds is kept past its close: a seat over a database is; one in memory is not. */
+  readonly kept: boolean;
   /** The conversations whose run a restart cut off and this seat's open ended, until a run of theirs begins again: what a stop after the restart stopped. */
   readonly #endedAtOpen = new Set<ConversationId>();
 
-  private constructor(harness: Harness, registry: Registry, report: (report: Report) => void, db: BunSqliteDatabase) {
+  private constructor(harness: Harness, registry: Registry, report: (report: Report) => void, db: BunSqliteDatabase | undefined) {
     this.harness = harness;
     this.#registry = registry;
     this.#report = report;
     this.#db = db;
+    this.kept = db !== undefined;
   }
 
   /**
-   * Opens the root session's database, made where there is none, held alone while it is open
-   * (`SeatHeld` where another process has it). One an earlier build wrote, below pi durable's
+   * Opens the root session's store. A database is made where there is none, held alone while it is
+   * open (`SeatHeld` where another process has it). One an earlier build wrote, below pi durable's
    * schema, is first kept beside itself as it stood (`schema.ts`; `SeatCopyFailed` where it
-   * cannot be, `SeatBehind` for a reader). Before anything runs, every run a restart cut off
-   * that nothing will take up is ended (`SeatOptions.takenUp`, `ended`). Nothing else runs until
-   * an agent's work asks for it (`run`).
+   * cannot be, `SeatBehind` for a reader). A seat in memory begins empty. Before anything runs,
+   * every run a restart cut off that nothing will take up is ended (`SeatOptions.takenUp`, `ended`).
+   * Nothing else runs until an agent's work asks for it (`run`).
    */
   static async open(options: SeatOptions): Promise<Seat> {
-    const db = openBunSqlite(options.file, {
-      synchronous: options.synchronous ?? "normal",
-      ...(options.pageBytes !== undefined ? { pageBytes: options.pageBytes } : {}),
-      ...(options.busyTimeoutMs !== undefined ? { busyTimeoutMs: options.busyTimeoutMs } : {}),
-      ...(options.checkpointPages !== undefined ? { checkpointPages: options.checkpointPages } : {}),
-      ...(options.readOnly === true ? { readOnly: true } : {}),
-    });
-    let behind: number | undefined;
-    try {
-      behind = await keepBeforeMigration(db, options.file, options.readOnly === true);
-    } catch (error) {
-      await db.close();
-      throw error;
-    }
-    // pi durable closes the database where its open fails; one it would have moved on and did not is refused by pi durable, its cause whole.
-    const storage = await SqliteStorage.open(db).catch((cause: unknown) => {
-      throw behind !== undefined ? new SeatMigrationRefused(options.file, behind, CURRENT_SQLITE_SCHEMA_VERSION, cause) : cause;
-    });
-    // A reader changes nothing past the storage's own check of its schema.
-    if (options.readOnly === true) db.queryOnly();
+    let storage: Storage;
+    let db: BunSqliteDatabase | undefined;
+    const readOnly = "file" in options && options.readOnly === true;
+    if ("file" in options) {
+      const opened = openBunSqlite(options.file, {
+        synchronous: options.synchronous ?? "normal",
+        ...(options.pageBytes !== undefined ? { pageBytes: options.pageBytes } : {}),
+        ...(options.busyTimeoutMs !== undefined ? { busyTimeoutMs: options.busyTimeoutMs } : {}),
+        ...(options.checkpointPages !== undefined ? { checkpointPages: options.checkpointPages } : {}),
+        ...(readOnly ? { readOnly: true } : {}),
+      });
+      let behind: number | undefined;
+      try {
+        behind = await keepBeforeMigration(opened, options.file, readOnly);
+      } catch (error) {
+        await opened.close();
+        throw error;
+      }
+      // pi durable closes the database where its open fails; one it would have moved on and did not is refused by pi durable, its cause whole.
+      storage = await SqliteStorage.open(opened).catch((cause: unknown) => {
+        throw behind !== undefined ? new SeatMigrationRefused(options.file, behind, CURRENT_SQLITE_SCHEMA_VERSION, cause) : cause;
+      });
+      // A reader changes nothing past the storage's own check of its schema.
+      if (readOnly) opened.queryOnly();
+      db = opened;
+    } else storage = new MemoryStorage();
     const registry = createRegistry();
     const holder: { stream?: (options: SimpleStreamOptions | undefined) => AssistantMessageEventStream } = {};
     const models = createModels();
@@ -219,14 +245,14 @@ export class Seat {
           if (conversation.parent === undefined && conversation.owner === undefined) await configure(tx, conversation.id, agent);
         },
         onReport: (report) => options.report(report),
-        ...(options.readOnly === true ? { readOnly: true } : {}),
+        ...(readOnly ? { readOnly: true } : {}),
       },
       context,
     );
     const seat = new Seat(harness, registry, options.report, db);
     holder.stream = (streamOptions) => seat.#stream(streamOptions);
     seat.#install();
-    if (options.readOnly !== true) await seat.#settle(options.takenUp, options.ended);
+    if (!readOnly) await seat.#settle(options.takenUp, options.ended);
     return seat;
   }
 
@@ -480,8 +506,9 @@ export class Seat {
       .catch(() => undefined);
   }
 
-  /** A copy of its database as its last commit left it, written whole to `to`, between two of its commits (`BunSqliteDatabase.copyInto`). */
+  /** A copy of its database as its last commit left it, written whole to `to`, between two of its commits (`BunSqliteDatabase.copyInto`). A seat in memory has none to copy. */
   copyInto(to: string): Promise<void> {
+    if (this.#db === undefined) return Promise.reject(new Error(`A seat in memory has no database to copy to ${to}.`));
     return this.#db.copyInto(to);
   }
 

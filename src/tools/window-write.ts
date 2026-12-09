@@ -1,7 +1,8 @@
 // `window_write` (release 1.2.2's design, section 6): a part of a shared window written whole, or
 // mended by a passage and what replaces it, by its owner or a writer; a part locked is the owner's
 // alone to write, with a reason, kept as an amendment. The reply's parts are written so through the
-// window `reply`, as `reply_edit` mends them. Its answers are the lines of `.prompts/window.md`; its
+// window `reply`, as `reply_edit` mends them, and after the reply went out, as `reply_edit`, not at
+// all. Its answers are the lines of `.prompts/window.md`, that one `.prompts/tool-notices.md`'s; its
 // description and arguments are `.tools/window_write.md`.
 import type { PartEdit } from "../reply/draft";
 import type { SharedWindows } from "../windows/api";
@@ -16,6 +17,8 @@ export interface WindowWriteDeps {
   shared?: SharedWindows;
   /** The lines of its answers (`.prompts/window.md`). */
   words(): Promise<Words>;
+  /** The lines of the tools' answers (`.prompts/tool-notices.md`): a part of the reply written after it went out is answered as `reply_edit` answers it (`second_reply`). */
+  notices: Words;
   text: ToolText | undefined;
 }
 
@@ -50,7 +53,7 @@ export function windowWriteTool(deps: WindowWriteDeps): OwnTool {
       if (change === undefined) return answer(words("write_nothing", { window, part }), true);
       const reason = text(given, "reason")?.trim();
       const got = await deps.shared.write(ctx.agent, window, part, change, reason === "" ? undefined : reason);
-      if (!("ok" in got)) return answer(refusedLine(got, words), true);
+      if (!("ok" in got)) return answer(got.refused === "released" ? deps.notices("second_reply") : refusedLine(got, words), true);
       const newest = got.ok.parts.find((one) => one.name === part)?.versions.at(-1);
       const line = newest?.reason !== undefined ? "amended" : "text" in change ? "wrote" : "edited";
       return answer(words(line, { window, part, version: newest?.version ?? 0, ...(newest?.reason !== undefined ? { reason: newest.reason } : {}), ...(newest !== undefined ? { length: newest.text.length } : {}) }));

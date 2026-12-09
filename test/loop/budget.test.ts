@@ -99,20 +99,62 @@ describe("what calls cost, summed", () => {
     for (const order of orders) {
       const turn = new Budget("turn", {});
       const agents: Record<string, Budget> = { P1: new Budget("agent", {}, turn), U: new Budget("agent", {}, turn), P2: new Budget("agent", {}, turn) };
-      for (const name of ["P1", "U", "P2"]) agents[name]?.begin();
-      for (const name of order) agents[name]?.count(spends[name] ?? unpriced(), true);
+      const begun: Record<string, readonly Budget[]> = {};
+      for (const name of ["P1", "U", "P2"]) begun[name] = agents[name]?.begin() ?? [];
+      for (const name of order) agents[name]?.end(spends[name] ?? unpriced(), begun[name] ?? []);
       expect([order.join(">"), turn.used.calls, turn.used.cost]).toEqual([order.join(">"), 3, { input: 0.1875, output: 0.1875, cacheRead: 0, cacheWrite: 0, total: 0.375, unpriced: 1 }]);
     }
     // Two unpriced calls end while a priced one is under way, then it ends: two unpriced, never three.
     const turn = new Budget("turn", {});
     const long = new Budget("agent", {}, turn);
     const short = new Budget("agent", {}, turn);
-    long.begin();
-    short.begin();
-    short.count(unpriced(), true);
-    short.begin();
-    short.count(unpriced(), true);
-    long.count(priced(0.25), true);
+    const longBegun = long.begin();
+    short.end(unpriced(), short.begin());
+    short.end(unpriced(), short.begin());
+    long.end(priced(0.25), longBegun);
     expect([turn.used.calls, turn.used.cost?.total, turn.used.cost?.unpriced]).toEqual([3, 0.25, 2]);
+  });
+
+  test("a piece whose waker's run ends between a call's beginning and its end: the call stays its waker's, at no cost of its tokens, which with their cost are the piece's alone; and no call is left under way in either", () => {
+    const waker = new Budget("job", {});
+    let open: Budget | undefined = waker;
+    const piece = new Budget("job", {}, undefined, { under: () => open });
+    const begun = piece.begin();
+    expect([piece.used.calls, waker.used.calls]).toEqual([1, 1]);
+    open = undefined;
+    piece.end(priced(0.25), begun);
+    expect([piece.used, waker.used]).toEqual([
+      { calls: 1, input: 100, cacheRead: 0, cacheWrite: 0, output: 10, cost: { input: 0.125, output: 0.125, cacheRead: 0, cacheWrite: 0, total: 0.25 } },
+      { calls: 1, input: 0, cacheRead: 0, cacheWrite: 0, output: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    ]);
+    // Neither holds the call as under way: an unpriced call after it is the one call each counts as unpriced.
+    open = waker;
+    piece.end(unpriced(), piece.begin());
+    expect([piece.used.cost?.unpriced, waker.used.cost?.unpriced, waker.used.calls]).toEqual([1, 1, 2]);
+    // A call never made, begun while its waker's run was open and ended after, is given back in both.
+    const never = piece.begin();
+    open = undefined;
+    piece.end(spent({ calls: 0 }), never);
+    expect([piece.used.calls, waker.used.calls]).toEqual([2, 2]);
+  });
+
+  test("a piece whose waker's run opens between a call's beginning and its end: the call is the piece's alone, its tokens and cost the waker's too; no call is taken out of the waker that never began in it", () => {
+    const waker = new Budget("job", {});
+    let open: Budget | undefined;
+    const piece = new Budget("job", {}, undefined, { under: () => open });
+    const begun = piece.begin();
+    open = waker;
+    piece.end(priced(0.25), begun);
+    expect([piece.used.calls, waker.used.calls, waker.used.input, waker.used.cost?.total, waker.used.cost?.unpriced]).toEqual([1, 0, 100, 0.25, undefined]);
+    // A call never made, begun before the run opened and ended in it: nothing is given back where it never began.
+    open = undefined;
+    const never = piece.begin();
+    open = waker;
+    piece.end(spent({ calls: 0 }), never);
+    expect([piece.used.calls, waker.used.calls]).toEqual([1, 0]);
+    // Under way in neither: the waker's own next priced call finds no unpriced call before it.
+    const own = waker.begin();
+    waker.end(priced(0.125), own);
+    expect([waker.used.calls, waker.used.cost?.total, waker.used.cost?.unpriced]).toEqual([1, 0.375, undefined]);
   });
 });

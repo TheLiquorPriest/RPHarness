@@ -68,7 +68,9 @@ export function standingCases(make: KitFactory, gives: KitGives): void {
         await asked.promise;
         expect(await play.harness.live.tell(user, chat, "@kit-gm", "Kit urgent: the boat is sinking.", { urgent: true })).toBe("at-work");
         go.resolve();
-        const run = play.of("run_started").find((r) => r.event.run === "stretch")?.run;
+        // Every stretch is a run of its own: the turn's first, the owner's words' after it.
+        const runs = () => play.of("run_started").filter((r) => r.event.run === "stretch").map((r) => r.run);
+        const run = runs().at(-1);
         expect(run).toBeDefined();
         await play.seen((r) => r.run === run && r.event.kind === "run_ended");
 
@@ -84,7 +86,7 @@ export function standingCases(make: KitFactory, gives: KitGives): void {
           ["Kit urgent: the boat is sinking.", "owner", true, true, "request"],
         ]);
         expect(play.of("stretch_began").map((r) => [r.run, r.event.stretch.cause])).toEqual([
-          [play.of("run_started").find((r) => r.event.run === "turn")?.run, expect.objectContaining({ turn: "kit-play-1" })],
+          [runs()[0], expect.objectContaining({ turn: "kit-play-1" })],
           [run, { owner: true }],
         ]);
       },

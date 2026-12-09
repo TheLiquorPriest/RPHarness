@@ -384,6 +384,8 @@ interface Stint {
   unmade: boolean;
   /** The price of the model the call under way was sent to, where the model layer said it is priced (`priced`): the cost pi-ai reckoned of it is its cost, and an estimated one is reckoned on it. */
   price: Model<Api>["cost"] | undefined;
+  /** The budgets the call under way was counted into as it began (`Budget.begin`): where its end makes that count its own, or gives it back if it was no call. */
+  countedIn: readonly Budget[];
   /** Its hooks at the work's end were asked this stretch. */
   hooked: boolean;
   /**
@@ -607,6 +609,7 @@ export class AgentRunner {
       shownAt: 0,
       unmade: false,
       price: undefined,
+      countedIn: [],
       hooked: false,
     };
     this.#stint = stint;
@@ -1115,9 +1118,9 @@ export class AgentRunner {
       return out;
     }
     this.#calls += 1;
-    // Counted as it begins, its cost not yet known: its end makes this count the call's own (`message_end`).
+    // Counted as it begins, its cost not yet known, in every budget its budget counts into now: its end makes this count the call's own there (`message_end`).
     stint.usage.calls += 1;
-    this.#budget.begin();
+    stint.countedIn = this.#budget.begin();
     const sampling = this.#settings.sampling ?? this.#o.terms.sampling;
     const settings: CallSettings = { ...this.#settings, ...(sampling !== undefined ? { sampling } : {}), ...(room !== undefined ? { maxTokens: room } : {}) };
     stint.callText = "";
@@ -1286,12 +1289,14 @@ export class AgentRunner {
           this.#clock.clearTimeout(stint.callTimer);
           stint.callTimer = undefined;
         }
-        // A call whose request never went out (stopped while it waited for its connection, refused before it was sent) was no call: the one counted as it began is given back.
+        // A call whose request never went out (stopped while it waited for its connection, refused before it was sent) was no call: the one counted as it began is given back where it was counted then. What it spent, its tokens and its cost, counts where its budget counts now: a piece's call begun while its turn's run was open and ended after counts in the turn, its tokens and cost in the piece alone (`Budget.end`).
         const used = { ...this.#spent(stint, message), calls: stint.unmade ? 0 : 1 };
         // The count made as the call began becomes the call's own, with its tokens and its cost.
         stint.usage.calls -= 1;
         addUsage(stint.usage, used);
-        this.#budget.count(used, true);
+        this.#budget.end(used, stint.countedIn);
+        // Counted: whatever keeps a record of a count it went into keeps it now, as each call ends, whoever's it is: where it counts now, and where it began.
+        this.#budget.callEnded(stint.countedIn);
         // An answer that calls tools is a tool round, the agent's and every budget's above it.
         if (stint.halt === undefined && stint.cut === undefined && message.stopReason !== "error" && message.stopReason !== "aborted" && message.content.some((part) => part.type === "toolCall")) this.#budget.round();
         // Pi's judge of the answer, with its model's window: a request too long, whether refused, cut to fit (a length stop with nothing written), or read past the window and answered.
@@ -1984,6 +1989,7 @@ export class AgentRunner {
     const { input, cacheRead, cacheWrite, output } = event.usage;
     const usage: Usage = { ...emptyUsage(), calls: 1, input: input + cacheRead + cacheWrite, cacheRead, cacheWrite, output, ...(event.cost !== undefined ? { cost: event.cost } : {}) };
     this.#budget.count({ ...usage, calls: 0 });
+    this.#budget.callEnded();
     const tell = (record: TraceEvent): void => this.#o.trace.event(ref, stint.parent, record);
     tell({ kind: "agent_started", definition: this.agent.definition, connection: this.#on.connection, model: event.model, session: this.#o.session, given: [], operation: "warm" });
     tell({ kind: "call_started", call: this.#warms, connection: this.#on.connection, model: event.model, messages: 0, tools: this.#tools.size, sinceLast: event.after });

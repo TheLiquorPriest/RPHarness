@@ -80,11 +80,13 @@ test("once close resolves nothing of the harness writes again: a stretch under w
   // A stretch that answered a waiting say.
   const { outcome } = await s.turn(request("t1", { lead: "chief" }));
   expect(outcome).toMatchObject({ status: "released", reply: "She falls short of the far ledge." });
+  // Every stretch is a run of its own, the one the turn's say woke among them: the owner's are counted from here.
+  const before = stretchRuns().length;
 
   // The owner's word between turns to the watch: a stretch of its own, under way at the close, with a payload waiting for it.
   expect(await s.harness.live.tell(USER, CHAT, "@watch", "Fixture words: keep an eye on the harbor.")).toBe("woken");
-  await s.trace.seen(() => stretchRuns().length === 1);
-  const watching = stretchRuns()[0]!.run;
+  await s.trace.seen(() => stretchRuns().length === before + 1);
+  const watching = stretchRuns()[before]!.run;
   await s.trace.seen((record) => record.run === watching && record.event.kind === "call_started");
   expect(await s.harness.live.tell(USER, CHAT, "@watch", "Fixture payload: a gull on the rail.", { wake: false })).toBe("inbox");
 
@@ -92,8 +94,8 @@ test("once close resolves nothing of the harness writes again: a stretch under w
   look.slow = disk.opened;
   expect(await s.harness.live.tell(USER, CHAT, "@gm", "Fixture payload: the ledge crumbles at dawn.", { wake: false })).toBe("inbox");
   expect(await s.harness.live.tell(USER, CHAT, "@gm", "Fixture words: look at the harbor.")).toBe("woken");
-  await s.trace.seen(() => stretchRuns().length === 2);
-  const ruling = stretchRuns()[1]!.run;
+  await s.trace.seen(() => stretchRuns().length === before + 2);
+  const ruling = stretchRuns()[before + 1]!.run;
   await s.trace.seen((record) => record.run === ruling && record.event.kind === "run_ended");
 
   // The host takes the chat's data away the moment the close resolves, before the event loop takes another turn.

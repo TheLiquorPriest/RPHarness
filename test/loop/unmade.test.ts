@@ -1,6 +1,7 @@
 // A call that ended before its request went out (the model layer's `call_unmade`: stopped while it
 // waited for its connection, or refused before it was sent) was no call: the work's usage, the budget
-// above it and its trace count none, so a job cancelled before it ran reports no call.
+// above it and its trace count none, so a job cancelled before it ran reports no call. It is given
+// back where it was counted as it began, though what its budget counts into changed in between.
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import { type AssistantMessage, createAssistantMessageEventStream, type Model, type Api } from "@earendil-works/pi-ai";
 import { expect, test } from "bun:test";
@@ -60,4 +61,37 @@ test("a call refused before it was sent (no key) was no call either, and is not 
   expect([outcome.status, outcome.usage.calls, turn.used.calls]).toEqual(["failed", 0, 0]);
   expect(recorder.of("call_ended").map((record) => record.event.usage.calls)).toEqual([0]);
   expect(recorder.of("call_failed").map((record) => [record.event.failure, record.event.retried])).toEqual([["unmade", false]]);
+});
+
+test("a call that was no call is given back where it was counted as it began: begun while the run above its budget was open and ended after, or begun before that run opened", async () => {
+  const held: StreamFn = (model, _context, options) => {
+    const out = createAssistantMessageEventStream();
+    options?.signal?.addEventListener(
+      "abort",
+      () => {
+        (options as LayerOptions).heard?.({ kind: "call_unmade" });
+        out.push({ type: "error", reason: "aborted", error: ended(model, "aborted", "Stopped.") });
+      },
+      { once: true },
+    );
+    return out;
+  };
+  for (const [atStart, atEnd] of [
+    [true, false],
+    [false, true],
+  ] as const) {
+    const turn = new Budget("turn", {});
+    let open = atStart;
+    const piece = new Budget("job", {}, undefined, { under: () => (open ? turn : undefined) });
+    const { runner, clock } = rigAgent(author, [], { streamFn: held, turn: piece });
+
+    const work = runner.start({ messages: [user("Count the bells.")] });
+    await clock.idle();
+    expect(turn.used.calls).toBe(atStart ? 1 : 0);
+    open = atEnd;
+    work.stop();
+    const outcome = await work.done;
+
+    expect([outcome.usage.calls, piece.used.calls, turn.used.calls]).toEqual([0, 0, 0]);
+  }
 });

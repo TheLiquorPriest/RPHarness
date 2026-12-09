@@ -222,7 +222,7 @@ test("each line of the job tools is there, in plain words that say what became o
     ["not_allowed", { agent: "mapper", starts: ["keeper", "scribe"], listed: true }, "No job was started: you may start keeper, scribe, and mapper is not among them."],
     ["not_allowed", { agent: "mapper", starts: [] }, "No job was started: you may start no agent, and mapper is not among them."],
     ["no_job", { id: "j-9" }, "There is no job j-9 in this chat."],
-    ["not_again", { id: "j-2", state: "running" }, "Job j-2 is running: only a job that was interrupted, failed or cancelled can be started again."],
+    ["not_again", { id: "j-2", state: "running" }, "Job j-2 is running: only a job that was interrupted, failed or canceled can be started again."],
     ["none", {}, "No job has been started in this chat."],
     ["listed", { id: "j-1", agent: "mapper", state: "done", brief: "Map the harbour." }, "j-1: mapper, done. Map the harbour."],
     ["listed", { id: "j-3", agent: "mapper", state: "queued", repeats: "j-1", brief: "Map the harbour." }, "j-3: mapper, queued, started again from j-1. Map the harbour."],

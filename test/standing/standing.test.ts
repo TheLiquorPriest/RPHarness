@@ -2,14 +2,14 @@
 // one stretch at a time, waits and their early ends, listen, causes, the owner's controls, and a
 // session kept under a definition's old name. Every name here is invented.
 import { describe, expect, test } from "bun:test";
-import type { AgentRef, JsonValue, Moved, Scope, StorePort, TraceEvent, TraceRecord } from "../../src/contract";
+import type { AgentRef, JsonValue, LimitHit, Moved, Scope, StorePort, TraceEvent, TraceRecord } from "../../src/contract";
 import { movesOf } from "../../src/files/moved";
 import { Holds } from "../../src/jobs/hold";
-import { emptyUsage } from "../../src/loop/budget";
+import { Budget, emptyUsage } from "../../src/loop/budget";
 import type { AgentRunner } from "../../src/loop/runner";
 import { RunTrace } from "../../src/loop/trace";
 import type { AgentOutcome } from "../../src/loop/types";
-import type { BegunStretch, CauseRun, InboxItem, LineOf, SessionRecord, SessionRecords, StretchInput, StretchRecord } from "../../src/standing/api";
+import type { BegunStretch, CauseRun, InboxItem, LineOf, PieceBond, SessionRecord, SessionRecords, StretchInput, StretchRecord } from "../../src/standing/api";
 import { type OwnerRun, Standing } from "../../src/standing/standing";
 import { Seats } from "../../src/durable/seats";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -98,9 +98,11 @@ type Rig = ReturnType<typeof rig>;
  * `giving`: what a record does before it keeps words given to it.
  * `beginning`: what a record does before it begins a stretch.
  * `reading`: what a record does before its stretches are read.
+ * `bound`: what binds each stretch's own run (`OwnerRun.bound`); none where absent.
+ * `ended`: what the host does as a stretch's agent's work has ended whole, before the stretch goes on: a stop there lands after its work ended.
  * `moved`: the host's names that moved; a definition is asked for by its new name.
  */
-function rig(options: { line?: boolean; played?: (plays: string) => Promise<void>; gone?: (name: string) => boolean; giving?: (key: string) => void; beginning?: (key: string) => void; reading?: (key: string) => void; moved?: Moved } = {}) {
+function rig(options: { line?: boolean; played?: (plays: string) => Promise<void>; gone?: (name: string) => boolean; giving?: (key: string) => void; beginning?: (key: string) => void; reading?: (key: string) => void; bound?: () => PieceBond | undefined; ended?: (key: string) => void; moved?: Moved } = {}) {
   const moves = movesOf(options.moved);
   const records = new Map<string, FakeRecord>();
   const events: TraceRecord[] = [];
@@ -133,6 +135,10 @@ function rig(options: { line?: boolean; played?: (plays: string) => Promise<void
       const mine: string[] = [];
       steered.set(input.handle, mine);
       let working = false;
+      /** A stop reached its work while it was under way: it ends stopped, as a runner's does. */
+      let stopped = false;
+      /** The limit it was told, before its first request where the rig binds its pieces. */
+      let halted: LimitHit | undefined;
       const runner = {
         get working() {
           return working;
@@ -140,11 +146,28 @@ function rig(options: { line?: boolean; played?: (plays: string) => Promise<void
         start: ({ message }: { message: string }) => {
           working = true;
           const script = scripts.get(input.key) ?? (async () => `${input.key} answers`);
-          const done = script({ input: message, key: input.key, handle: input.handle, steered: mine, woke: input.woke }).then((text): AgentOutcome => {
+          const work = (): Promise<AgentOutcome> =>
+            script({ input: message, key: input.key, handle: input.handle, steered: mine, woke: input.woke }).then((text): AgentOutcome => {
+              working = false;
+              const outcome: AgentOutcome = { agent: ref, status: stopped ? "stopped" : "done", text, usage: emptyUsage() };
+              if (!stopped) options.ended?.(input.key);
+              return outcome;
+            });
+          // Bound, its first request is made after its start returns, as a runner's is: a limit told at once ends it there, before that request.
+          const limited = (hit: LimitHit): AgentOutcome => {
             working = false;
-            return { agent: ref, status: "done", text, usage: emptyUsage() };
-          });
-          return { done, stop: () => undefined };
+            return { agent: ref, status: "limit", limit: hit, text: "", usage: emptyUsage() };
+          };
+          const done = options.bound === undefined ? work() : Promise.resolve().then(() => (halted !== undefined ? limited(halted) : work()));
+          return {
+            done,
+            stop: () => {
+              if (working) stopped = true;
+            },
+          };
+        },
+        limit: (hit: LimitHit) => {
+          halted ??= hit;
         },
         tell: (text: string) => {
           mine.push(text);
@@ -165,13 +188,14 @@ function rig(options: { line?: boolean; played?: (plays: string) => Promise<void
       scope: { user: USER, chat: CHAT, session: "scene", ...(turn !== undefined ? { turn } : {}) },
       trace: new RunTrace(port, { user: USER, chat: CHAT, session: "scene" }, id, clock, holds.of(id)),
       signal: stop.signal,
-      budget: () => ({}) as never,
       team: () => team(() => run),
       stop,
     };
     return run;
   };
   const ended: string[] = [];
+  /** The ids of the runs of their own the stretches were run by. */
+  const owners = new Set<string>();
   const opened: string[] = [];
   const sessionRecords: SessionRecords = {
     sessionOf: (key) => `st-${key.replace(/[^A-Za-z0-9_-]/g, "-")}`,
@@ -206,9 +230,11 @@ function rig(options: { line?: boolean; played?: (plays: string) => Promise<void
       moved: async () => moves,
     }),
     head: async () => ({ session: "scene", turn: "t1" }),
-    ownerRun: async (scope) => {
-      const run = causeRun(`owner-${++ids}`, scope.turn) as CauseRun as OwnerRun;
+    ownerRun: async (scope, _key, _definition, piece) => {
+      owners.add(piece.id);
+      const run = causeRun(piece.id, scope.turn) as CauseRun as OwnerRun;
       run.end = async () => void ended.push(run.ids.run);
+      run.bound = options.bound ?? (() => undefined);
       return run;
     },
     hostWord: (_scope, list) => void host.push([...list]),
@@ -218,7 +244,7 @@ function rig(options: { line?: boolean; played?: (plays: string) => Promise<void
   const lead: AgentRef = { id: "author", definition: "author", key: "author" };
   const helper: AgentRef = { id: "author.1", definition: "scout" };
   const ofKind = <K extends TraceEvent["kind"]>(kind: K) => events.filter((record) => record.event.kind === kind).map((record) => ({ ...record, event: record.event as Extract<TraceEvent, { kind: K }> }));
-  return { standing, records, opened, events, host, inputs, scripts, steered, causeRun, scope, lead, helper, ofKind, holds, ended, values };
+  return { standing, records, opened, events, host, inputs, scripts, steered, causeRun, scope, lead, helper, ofKind, holds, ended, owners, values };
 }
 
 /** A record already kept under `key` before the rig's first words, as a session of an earlier build would have left it. */
@@ -568,10 +594,13 @@ describe("a standing session's life", () => {
     await words(r, "gm", "go", { cause });
     await settle();
     expect(r.standing.pause(USER, CHAT, "gm")).toBe(true);
-    expect(r.standing.atWork("run1")).toMatchObject([{ key: "gm", agent: "gm", state: "paused" }]);
+    // At work once, under the run of its own it is run by, and not under the run whose words woke it.
+    const own = r.ofKind("stretch_began")[0]!.run;
+    expect(r.standing.atWork(own)).toMatchObject([{ key: "gm", agent: "gm", state: "paused" }]);
+    expect(r.standing.atWork("run1")).toEqual([]);
     expect(r.holds.of("run1").agent?.({ id: "gm", definition: "gm", key: "gm" }, run.scope)?.held).toBe(true);
     expect(r.standing.letGo(USER, CHAT, "gm")).toBe(true);
-    expect(r.standing.atWork("run1")).toMatchObject([{ state: "working" }]);
+    expect(r.standing.atWork(own)).toMatchObject([{ state: "working" }]);
     expect(r.standing.stop(USER, CHAT, "gm")).toBe(true);
     hold.resolve("cut short");
     await cause.settled();
@@ -589,13 +618,27 @@ describe("a standing session's life", () => {
     expect(r.records.get("gm")!.items.map((item) => item.text)).toEqual(["go", "again"]);
   });
 
+  test("a stretch whose agent's work had ended whole when a stop reached it, before its record was written, is recorded as its work ended", async () => {
+    let stopped: boolean | undefined;
+    const r = rig({
+      // The owner's stop lands once the work has ended, before the stretch goes on to its record.
+      ended: (key) => {
+        stopped = r.standing.stop(USER, CHAT, key);
+      },
+    });
+    expect(await r.standing.tell(USER, CHAT, "gm", "go", {})).toBe("woken");
+    await settle();
+    expect(stopped).toBe(true);
+    expect(r.records.get("gm")!.kept.map((one) => one.status)).toEqual(["done"]);
+  });
+
   test("the owner's words: a run of their own to an idle session, a window, and a lead between its runs", async () => {
     const r = rig();
     expect(await r.standing.tell(USER, CHAT, (await r.standing.ownerKey(USER, CHAT, "@character:Mara"))!, "look up", {})).toBe("woken");
     await settle();
     expect(r.inputs[0]).toMatchObject({ key: "character:c-12", plays: { id: "c-12", name: "Mara" } });
     expect(r.inputs[0]!.woke).toBeUndefined();
-    const kinds = r.events.filter((record) => record.run.startsWith("owner")).map((record) => record.event.kind);
+    const kinds = r.events.filter((record) => r.owners.has(record.run)).map((record) => record.event.kind);
     expect(kinds[0]).toBe("run_started");
     expect(kinds[1]).toBe("spoke");
     expect(kinds).toContain("stretch_began");
@@ -614,6 +657,33 @@ describe("a standing session's life", () => {
     expect((await lead.waiting()).map((heard) => heard.text)).toEqual(["remember the boat"]);
     expect(await lead.waiting()).toEqual([]);
     lead.end();
+  });
+
+  test("a piece whose run is made after the run that binds it was stopped, while that run is open, ends stopped before its agent works", async () => {
+    const r = rig({ bound: () => ({ run: "run1", limits: new Budget("turn", {}), stopped: () => true, timeUp: () => undefined }) });
+    let worked = false;
+    r.scripts.set("gm", async () => {
+      worked = true;
+      return "never said";
+    });
+    expect(await r.standing.tell(USER, CHAT, "gm", "go", {})).toBe("woken");
+    await settle();
+    expect(worked).toBe(false);
+    expect(r.records.get("gm")!.kept.map((one) => one.status)).toEqual(["stopped"]);
+  });
+
+  test("a piece whose run is made after the time of the run that binds it ran out, while that run is open, ends at that limit before its agent's first request", async () => {
+    const hit: LimitHit = { limit: "time", per: "turn", max: 60_000, value: 60_000 };
+    const r = rig({ bound: () => ({ run: "run1", limits: new Budget("turn", {}), stopped: () => false, timeUp: () => hit }) });
+    let worked = false;
+    r.scripts.set("gm", async () => {
+      worked = true;
+      return "never said";
+    });
+    expect(await r.standing.tell(USER, CHAT, "gm", "go", {})).toBe("woken");
+    await settle();
+    expect(worked).toBe(false);
+    expect(r.records.get("gm")!.kept.map((one) => one.status)).toEqual(["limit"]);
   });
 
   test("routing: a standing definition by what it plays; none for the caller's own key or a name nobody knows", async () => {

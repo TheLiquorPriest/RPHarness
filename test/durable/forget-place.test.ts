@@ -30,9 +30,11 @@ const mark = (who: string, kind: string): string => `QZ${who}-${kind}-mark`;
 const scope = (session: string, turn: string) => ({ user: USER, chat: CHAT, session, turn });
 const def = (name: string, tools: string, extra = ""): string => `---\nname: ${name}\ndescription: Fixture ${name}.\nmodel: default\ntools: [${tools}]\n${extra}given:\n  - prompt:*\n---\nFixture ${name}: you do the work you are given and answer between <reply> and </reply> when you lead.\n`;
 
+/** Every file under `dir`, as a host holds it: none of the folder host's files being written (`.<uuid>.tmp`, renamed over its file once written whole), which are not yet anything the host holds and may be gone by the time they would be read. */
 function walk(dir: string, out: string[] = []): string[] {
   if (!existsSync(dir)) return out;
   for (const name of readdirSync(dir)) {
+    if (/^\.[0-9a-f-]{36}\.tmp$/.test(name)) continue;
     const path = join(dir, name);
     if (statSync(path).isDirectory()) walk(path, out);
     else out.push(path);

@@ -11,8 +11,8 @@
 import { afterEach, expect, test } from "bun:test";
 import type { Message } from "@earendil-works/pi-ai";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { createModels, createProvider } from "@earendil-works/pi-ai/models";
 import { Seat } from "../../src/durable/seat";
+import { asEarlierBuild, modelsNamed, rewritten, rowsOf } from "../durable/earlier";
 import { createFolderHost } from "../../src/hosts/folder";
 import { createHarness } from "../../src/index";
 import { type Answer, FakeClock, gate, type RecordedRequest, scriptedModel } from "../../src/testing/rig";
@@ -68,20 +68,8 @@ if (process.env.JOB_CHILD !== undefined) {
   const dir = process.env.JOB_CHILD;
   const kind = (process.env.JOB_CHILD_KIND ?? "batches") as ChildKind;
   const closes = process.env.JOB_CHILD_END === "close";
-  if (kind === "batches-earlier") {
-    // A build before the seat ran on the real model: every conversation configured to the seat's own model (`rph/seat`), which its models listed.
-    const earlier = createModels();
-    const unused = (): never => {
-      throw new Error("The seat hands every request to its loop.");
-    };
-    earlier.setProvider(createProvider({ id: "rph", name: "RPH", auth: { apiKey: { name: "RPH", resolve: async () => ({ auth: {} }) } }, models: [{ id: "seat", name: "RPH seat", api: "rph", provider: "rph", baseUrl: "", reasoning: true, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 0, maxTokens: 0 }], api: { stream: unused, streamSimple: unused } }));
-    const open = Seat.open.bind(Seat);
-    Seat.open = (options) => open({ ...options, models: () => earlier });
-    const configure = Seat.prototype.configure;
-    Seat.prototype.configure = function (loop, change) {
-      return configure.call(this, loop, { ...change, model: { provider: "rph", modelId: "seat" } });
-    };
-  }
+  // A build before the seat ran on the real model.
+  if (kind === "batches-earlier") asEarlierBuild();
   const clock = new FakeClock();
   let third = false;
   const model = scriptedModel(
@@ -195,16 +183,27 @@ if (process.env.JOB_CHILD !== undefined) {
     const runs = { count: 0 };
     const s = await staged(undefined, runs, (at) => (at === 3 ? "Batch 3 indexed." : `Batch ${at} run again.`));
     expect(await killed(s.dir, "batches-earlier")).toContain("asked");
+    const files = [...new Bun.Glob("files/**/rph.sqlite").scanSync({ cwd: s.dir, absolute: true })];
+    expect(files).toHaveLength(1);
+    const before = rowsOf(files[0]!);
+    // The job's agent and its three batches' scouts, every one on the seat's own model then.
+    expect(await modelsNamed(files[0]!)).toEqual(["rph/seat", "rph/seat", "rph/seat", "rph/seat"]);
 
     await s.harness.jobs.list({ user: USER });
     await s.trace.seen(() => s.trace.of("job").some((record) => record.event.job.state === "done"));
     expect((await s.harness.jobs.list({ user: USER })).jobs[0]).toMatchObject({ state: "done", report: "The ledger is indexed." });
     // The job's own run was ended at the open, though jobs go on after a restart: the model it named is no longer there.
-    expect(s.logged.filter((line) => line.message.startsWith("A run a restart cut off was ended") && line.fields?.owner === "rph.job")).toHaveLength(1);
+    expect(s.logged.filter((line) => line.message === "A run an earlier build left at work was ended as its database was opened; the job or turn it belonged to can go on from its record." && line.fields?.owner === "rph.job")).toHaveLength(1);
+    expect(s.logged.filter((line) => line.message.startsWith("A run a restart cut off was ended"))).toEqual([]);
     expect(s.trace.of("resumed").find((record) => "agents" in record.event)?.event).toMatchObject({ run: "job", after: "restart" });
     expect(runs.count).toBe(0);
     expect(s.model.requests.filter((request) => batchOf(request) === 1 || batchOf(request) === 2)).toEqual([]);
     expect(s.model.requests.filter((request) => batchOf(request) === 3).length).toBe(1);
+    // The job's agent went on on the real model, and the batch worked again on a scout made anew there; the two scouts whose batches had ended are not run again and name the model they ran on.
+    await s.harness.close();
+    expect((await modelsNamed(files[0]!)).sort()).toEqual(["rph/seat", "rph/seat", "rph/seat", `rig/${s.model.model.id}`, `rig/${s.model.model.id}`].sort());
+    const changed = rewritten(before, rowsOf(files[0]!));
+    expect({ conversations: changed.conversations, entries: changed.entries, documents: changed.documents }).toEqual({ conversations: [], entries: [], documents: [] });
   });
 
   test("a job at work when its host stops RPH (harness.close(), not a crash) is kept running, and goes on at the next start where it stood", async () => {

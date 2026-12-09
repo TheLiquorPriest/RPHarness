@@ -52,8 +52,8 @@ interface SeatRunOptions {
    * take it up. None: every such run is ended. The harness keeps a job's where `durable.resumeJobs` is on.
    */
   takenUp?(owner: string | undefined): boolean;
-  /** Told of each run the open ended so: its conversation and the kind of the task that owns it (none for a turn's or a talk's). */
-  ended?(conversation: ConversationId, owner: string | undefined): void;
+  /** Told of each run the open ended so: its conversation, the kind of the task that owns it (none for a turn's or a talk's), and whether an earlier build left it, on the seat's own model then (ended whoever would take it up). */
+  ended?(conversation: ConversationId, owner: string | undefined, earlier: boolean): void;
   /** Failures pi durable reports that fail no call of RPH's: a hook that threw, a task that faulted, the storage failing. */
   report(report: Report): void;
   /** The pi-ai models of the user whose root session it is (the model layer's `models`), which its conversations' models are found in. None: only as each agent's own loop holds its model. */
@@ -278,10 +278,11 @@ export class Seat {
       const owner = owners.get(generation.record.conversationId);
       const kind = owner !== undefined ? (await this.harness.getTask(owner, context))?.kind : undefined;
       // A run an earlier build left, on its own model, is ended whoever would take it up: its work goes on from its record, its conversation configured to its real model when its loop is next made.
-      if (takenUp?.(kind) === true && !(await this.#earlier(generation.record.conversationId, context))) continue;
+      const earlier = await this.#earlier(generation.record.conversationId, context);
+      if (takenUp?.(kind) === true && !earlier) continue;
       await this.harness.abortTask(generation.record.id, context);
       aborted.push(generation.record.id);
-      ended?.(generation.record.conversationId, kind);
+      ended?.(generation.record.conversationId, kind, earlier);
       this.#endedAtOpen.add(generation.record.conversationId);
     }
     await Promise.all(aborted.map((id) => this.harness.waitForTask(id, context)));

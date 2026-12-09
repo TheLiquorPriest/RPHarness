@@ -70,7 +70,7 @@ async function rig(answers: readonly Answer[], options: { inner?: RequestPoint; 
     { name: "given:map", kind: "given", places: [{ message: brief, ranges: [at(MAP)] }], piece: { part: "given", name: "map" } },
   ];
   const words = options.words ?? WORDS;
-  const window = new Window({ agent, trace, ratio: () => terms.charsPerToken, weights: () => ({ cached: 0.1, write: 1.25 }), words: async () => words, keep: (state) => kept.push(state) }, [{ message: brief, part: "brief" }], things, options.kept);
+  const window = new Window({ agent, trace, ratio: () => terms.charsPerToken, pictureTokens: () => terms.pictureTokens, weights: () => ({ cached: 0.1, write: 1.25 }), words: async () => words, keep: (state) => kept.push(state) }, [{ message: brief, part: "brief" }], things, options.kept);
   const asked: Asked[] = [];
   const ledgers: LedgerRow[][] = [];
   const windowTool: LoopTool = {

@@ -124,7 +124,7 @@ async function play(seed: number, compacting: boolean) {
     { name: "lore:bell", kind: "lore", what: { title: "The drowned bell" }, places: [{ message: brief, ranges: [span(LORE)] }] },
     { name: "given:map", kind: "given", places: [{ message: brief, ranges: [span(MAP)] }] },
   ];
-  const window = new Window({ agent, trace, ratio: () => terms.charsPerToken, weights: () => ({ cached: 0.1, write: 1.25 }), words: async () => WORDS }, [{ message: brief, part: "brief" }], things);
+  const window = new Window({ agent, trace, ratio: () => terms.charsPerToken, pictureTokens: () => terms.pictureTokens, weights: () => ({ cached: 0.1, write: 1.25 }), words: async () => WORDS }, [{ message: brief, part: "brief" }], things);
   const answers: Asked[] = [];
   const looks: Look[] = [];
   let rigged: Rigged | undefined;

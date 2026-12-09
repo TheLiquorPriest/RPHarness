@@ -1,31 +1,37 @@
 // Token counts per model call: what a call sent (and how much of it the provider read from its cache,
 // and wrote to it), and what it wrote (and how much of that was reasoning), read from the usage pi-ai
-// reports for the answer. A count the provider never reports is an estimate, from the call's text at
-// a number of characters per token, flagged as one. What a call wrote to the cache is no estimate: it
-// is there only where the provider reports writes (Anthropic's API always does, any other when it
-// wrote some). Calls are counted in tokens alone: nothing here prices them.
+// reports for the answer. A count the provider never reports is an estimate, flagged as one. What a
+// call wrote to the cache is no estimate: it is there only where the provider reports writes
+// (Anthropic's API always does, any other when it wrote some). Calls are counted in tokens alone:
+// nothing here prices them.
+//
+// The one count (4.86): every estimate the harness makes is pi-ai's (`utils/estimate`), at the
+// characters to a token the count is made at (a connection's ratio, else `tokens.charsPerToken`), a
+// picture at `tokens.pictureTokens` whatever those characters. The ratio is heard on the characters
+// pi-ai's estimate counts (`promptChars`), so the estimate at it comes out at the provider's count.
 //
 // pi-ai's `input` leaves out what was read from the cache and written to it, and its `output` holds
 // the reasoning; a call's tokens in here are the whole of what was sent.
 
-import type { Api, AssistantMessage, Message, Model, Tool } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, Message, Model } from "@earendil-works/pi-ai";
 import { contentText } from "@earendil-works/pi-ai";
+import { type EstimateOptions, estimateMessageChars, estimateMessageTokens, estimateTextTokens } from "@earendil-works/pi-ai/utils/estimate";
 
-/** A text's tokens, estimated at the ratio the user's `tokens.charsPerToken` gives: whole tokens, rounded up. */
+/** pi-ai's estimate at `charsPerToken`, a picture counted as `pictureTokens` tokens whatever the characters to a token. */
+function estimateAt(charsPerToken: number, pictureTokens: number): EstimateOptions {
+  return { charsPerToken, imageChars: pictureTokens * charsPerToken };
+}
+
+/** A text's tokens, by pi-ai's estimate at `charsPerToken`: whole tokens, rounded up. */
 export function tokensOf(text: string, charsPerToken: number): number {
-  return Math.ceil(text.length / charsPerToken);
+  return estimateTextTokens(text, { charsPerToken });
 }
 
-/** What tools weigh in a call's prompt, as estimated: each one's name, description and schema. */
-function toolsText(tools: readonly Tool[] | undefined): string {
-  return (tools ?? []).map((t) => `${t.name} ${t.description} ${JSON.stringify(t.parameters)}`).join("\n");
-}
-
-/** A message's text as the estimate counts it: its text, its thinking, each call and result, and a system message's tools (an image counts as nothing: its tokens are the provider's to tell). */
+/** What a message says, as a window's thing or a summary's material holds it: its text, its thinking, each call as its name and arguments, and a system message's text and sections. */
 export function messageText(m: Message): string {
   switch (m.role) {
     case "system":
-      return [contentText(m.content), ...Object.values(m.sections ?? {}).filter((s): s is string => s !== null), toolsText(m.toolsAdded)].join("\n");
+      return [contentText(m.content), ...Object.values(m.sections ?? {}).filter((s): s is string => s !== null)].join("\n");
     case "user":
     case "toolResult":
       return contentText(m.content);
@@ -34,19 +40,20 @@ export function messageText(m: Message): string {
   }
 }
 
-/** A call's prompt as estimated before it is sent: every message, with the tools its system messages declare. */
-export function promptTokens(messages: readonly Message[], charsPerToken: number): number {
+/** A call's prompt by pi-ai's estimate: every message at `charsPerToken`, the tools its system messages declare as their JSON, each picture as `pictureTokens`. */
+export function promptTokens(messages: readonly Message[], charsPerToken: number, pictureTokens: number): number {
+  const at = estimateAt(charsPerToken, pictureTokens);
   let tokens = 0;
-  for (const m of messages) tokens += tokensOf(messageText(m), charsPerToken);
+  for (const m of messages) tokens += estimateMessageTokens(m, at);
   return tokens;
 }
 
-/** A request's characters as the estimate counts them, and whether it holds a picture (whose tokens the estimate cannot know), for a connection's ratio (`ratio.ts`). */
+/** A request's characters as pi-ai's estimate counts them, a picture as none, and whether it holds a picture, which no characters stand for: for a connection's ratio (`ratio.ts`). */
 export function promptChars(messages: readonly Message[]): { chars: number; pictures: boolean } {
   let chars = 0;
   let pictures = false;
   for (const m of messages) {
-    chars += messageText(m).length;
+    chars += estimateMessageChars(m, { imageChars: 0 });
     if ((m.role === "user" || m.role === "toolResult") && Array.isArray(m.content) && m.content.some((part) => part.type === "image")) pictures = true;
   }
   return { chars, pictures };
@@ -61,13 +68,14 @@ export interface ProviderCount {
 /**
  * A request's prompt as estimated before it is sent. Where a provider counted an earlier request
  * this one goes on from (every message that request was sent still here, the very same, in its
- * place), it starts from that count and estimates only what was added since, at the ratio; else
- * every message is estimated.
+ * place), it starts from that count and estimates only what was added since; else every message is
+ * estimated. Pi's own count of a request (`estimateContext`) does the same over Pi's context, which a
+ * request becomes in 4.88; until then the runner's request is its own, and so is its prefix.
  */
-export function requestTokens(messages: readonly Message[], charsPerToken: number, counted?: ProviderCount): number {
+export function requestTokens(messages: readonly Message[], charsPerToken: number, pictureTokens: number, counted?: ProviderCount): number {
   const goesOn = counted !== undefined && counted.messages.length > 0 && counted.messages.length <= messages.length && counted.messages.every((m, at) => messages[at] === m);
-  if (!goesOn) return promptTokens(messages, charsPerToken);
-  return counted.tokens + promptTokens(messages.slice(counted.messages.length), charsPerToken);
+  if (!goesOn) return promptTokens(messages, charsPerToken, pictureTokens);
+  return counted.tokens + promptTokens(messages.slice(counted.messages.length), charsPerToken, pictureTokens);
 }
 
 /** A call's own estimate, for whatever its provider doesn't report: the prompt, the answer and its reasoning. */
@@ -78,14 +86,14 @@ export interface UsageEstimate {
 }
 
 /** What a call sent and what came back, estimated. */
-export function estimateOf(sent: readonly Message[], answer: AssistantMessage, charsPerToken: number): UsageEstimate {
+export function estimateOf(sent: readonly Message[], answer: AssistantMessage, charsPerToken: number, pictureTokens: number): UsageEstimate {
   let text = "";
   let reasoning = "";
   for (const b of answer.content) {
     if (b.type === "thinking") reasoning += b.thinking;
-    else text += b.type === "text" ? b.text : `${b.name} ${JSON.stringify(b.arguments)}`;
+    else text += b.type === "text" ? b.text : `${b.name}${JSON.stringify(b.arguments)}`;
   }
-  return { in: promptTokens(sent, charsPerToken), out: tokensOf(text, charsPerToken), reasoningOut: tokensOf(reasoning, charsPerToken) };
+  return { in: promptTokens(sent, charsPerToken, pictureTokens), out: tokensOf(text, charsPerToken), reasoningOut: tokensOf(reasoning, charsPerToken) };
 }
 
 export type UsageField = "in" | "cachedIn" | "out" | "reasoningOut";

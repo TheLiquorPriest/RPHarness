@@ -247,6 +247,8 @@ export interface WindowsDeps {
   trace: RunTrace;
   /** `limits.cachedWeight` and `limits.cacheWriteWeight`. */
   weights(): { cached: number; write: number };
+  /** `tokens.pictureTokens`, as it stands. */
+  pictureTokens(): number;
   /** Each write of a kept file, which the run's end waits for. */
   track(write: Promise<unknown>): void;
   log: Log;
@@ -316,6 +318,7 @@ export class Windows {
         ...(made.laidAt !== undefined ? { laidAt: made.laidAt } : {}),
         ...(made.rescue !== undefined ? { rescue: made.rescue } : {}),
         weights: () => this.#d.weights(),
+        pictureTokens: () => this.#d.pictureTokens(),
         words: async () => (await this.words()).window,
         ...(made.keep !== undefined ? { keep: made.keep } : path !== undefined ? { keep: (state: KeptWindow) => this.#keep(path, state, pointed === undefined ? undefined : { at: pointed.at(), points: pointed.points }) } : {}),
         ...(this.#d.shared !== undefined ? { shared: this.#d.shared } : {}),

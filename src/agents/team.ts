@@ -1243,7 +1243,7 @@ export class Team implements TeamWork {
     // Its opening block's items first, as a lead's start record names them.
     const openedSent: SentItem[] = (opened?.blocks ?? []).map((block) => ({ name: block.name, tokens: tokensOf(block.text, ratio()), from: "opening" }));
     // A writer's prompt, by the names its definition gives it, sized with its prefilled start.
-    const promptSent = laid === undefined ? [] : promptRefs.map((name): SentItem => ({ name, tokens: promptTokens(laid.messages, ratio()) + tokensOf(fixed?.prefill ?? "", ratio()), from: "definition" }));
+    const promptSent = laid === undefined ? [] : promptRefs.map((name): SentItem => ({ name, tokens: promptTokens(laid.messages, ratio(), terms.pictureTokens) + tokensOf(fixed?.prefill ?? "", ratio()), from: "definition" }));
     const handed = fresh !== undefined ? { handed: { text: brief, items: Object.fromEntries(fresh.map(({ thing, hash }) => [thing, hash])) } } : {};
     // A stretch's input, its first message: each item it is handed in it a thing of its window, one given at hand its line.
     const input = async (text: string): Promise<AgentMessage> => {

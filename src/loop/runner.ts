@@ -499,7 +499,7 @@ export class AgentRunner {
   windowSize(): { tokens: number; results: number } {
     const ratio = this.#ratio();
     const results = this.#pi.state.messages.filter((message) => message.role === "toolResult");
-    return { tokens: requestTokens(this.#request(), ratio, this.#counted), results: promptTokens(results, ratio) };
+    return { tokens: requestTokens(this.#request(), ratio, this.#o.terms.pictureTokens, this.#counted), results: promptTokens(results, ratio, this.#o.terms.pictureTokens) };
   }
 
   /** Its model's window, in tokens, as the run's point weighs its requests against it; undefined where nobody knows it. */
@@ -760,11 +760,11 @@ export class AgentRunner {
     const ratio = this.#ratio();
     let estimated = false;
     if (used.input === 0) {
-      used.input = requestTokens(stint.callSent, ratio, this.#counted);
+      used.input = requestTokens(stint.callSent, ratio, this.#o.terms.pictureTokens, this.#counted);
       estimated = true;
     }
     if (used.output === 0) {
-      const written = estimateOf([], message, ratio);
+      const written = estimateOf([], message, ratio, this.#o.terms.pictureTokens);
       used.output = written.out + written.reasoningOut;
       if (written.reasoningOut > 0) used.reasoning = written.reasoningOut;
       estimated = true;
@@ -866,7 +866,7 @@ export class AgentRunner {
     const from = this.#opening !== undefined ? 1 : 0;
     const to = from + this.#context.length;
     // The model layer's own estimate of a whole request, the tools its opening block declares included.
-    const estimate = requestTokens(messages, this.#ratio(), this.#counted);
+    const estimate = requestTokens(messages, this.#ratio(), this.#o.terms.pictureTokens, this.#counted);
     const request: PendingRequest = {
       agent: this.agent,
       call: this.#calls + 1,
@@ -1092,7 +1092,7 @@ export class AgentRunner {
     const reached = this.#budget.reached(this.agent)[0];
     if (reached !== undefined) return { hit: reached };
     const limits = this.#o.limits ?? {};
-    const prompt = requestTokens(messages, this.#ratio(), this.#counted);
+    const prompt = requestTokens(messages, this.#ratio(), this.#o.terms.pictureTokens, this.#counted);
     if (limits.callTokensIn !== undefined && prompt > limits.callTokensIn) return { hit: { limit: "callTokensIn", per: "agent", max: limits.callTokensIn, value: prompt, agent: this.agent } };
     // A limit on tokens sent and written together counts the call's own prompt before its answer's room, the part its provider will likely read again from its cache at that limit's weight.
     return this.#budget.room(this.agent, { floor: this.#o.terms.answerFloor, bounds: [model.maxTokens > 0 ? model.maxTokens : undefined, this.#settings.maxTokens, limits.callTokensOut], prompt: { tokens: prompt, cached: this.#cachedLast } });
@@ -1631,7 +1631,7 @@ export class AgentRunner {
     const most = fits === undefined ? limit : limit === undefined ? fits : Math.min(fits, limit);
     if (most === undefined) return undefined;
     const ratio = this.#ratio();
-    let taken = requestTokens(this.#request(), ratio, this.#counted);
+    let taken = requestTokens(this.#request(), ratio, this.#o.terms.pictureTokens, this.#counted);
     for (const tokens of stint.reading.values()) taken += tokens;
     return Math.max(0, Math.floor((most - taken) * ratio));
   }

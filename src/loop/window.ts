@@ -147,6 +147,8 @@ export interface WindowDeps {
   trace: RunTrace;
   /** The characters to a token every size the window gives is counted at: its agent's connection's ratio (`model/ratio.ts`), else `tokens.charsPerToken`. */
   ratio(): number;
+  /** The tokens a picture counts as in every size the window gives (`tokens.pictureTokens`), whatever the ratio. */
+  pictureTokens(): number;
   /** The characters to a token what its builder placed is laid at: what its maker laid the things it handed at (`SessionHeader.laidAt`, as a session goes on). None: the ratio as it stands. */
   laidAt?: number;
   /** `limits.cachedWeight` and `limits.cacheWriteWeight`, as they stand. */
@@ -421,16 +423,15 @@ function differ(old: readonly AgentMessage[], now: readonly AgentMessage[], offs
   return { from: offset + head, to: offset + old.length - tail, messages: now.slice(head, now.length - tail) };
 }
 
-/** `request` with `spans` put in place as the runner puts them, its fixed context longer or shorter by what a span in it puts there, and its size by the change, at `ratio`. */
-function spliced(request: PendingRequest, spans: readonly RequestSpan[], ratio: number): PendingRequest {
+/** `request` with `spans` put in place as the runner puts them, its fixed context longer or shorter by what a span in it puts there, and its size by the change, as `tokens` counts messages. */
+function spliced(request: PendingRequest, spans: readonly RequestSpan[], tokens: (messages: readonly AgentMessage[]) => number): PendingRequest {
   const messages = [...request.messages];
   let to = request.context.to;
   for (const span of [...spans].sort((a, b) => b.from - a.from)) {
     messages.splice(span.from, span.to - span.from, ...span.messages);
     if (span.to <= request.context.to) to += span.messages.length - (span.to - span.from);
   }
-  const tokens = request.tokens + promptTokens(messages as Message[], ratio) - promptTokens(request.messages as Message[], ratio);
-  return { ...request, messages, context: { from: request.context.from, to }, tokens };
+  return { ...request, messages, context: { from: request.context.from, to }, tokens: request.tokens + tokens(messages) - tokens(request.messages) };
 }
 
 /** A stretch of work's text as a thing's text: what each of its messages says, one after another. */
@@ -698,6 +699,11 @@ export class Window {
     return [own + from[0], own + Math.max(from[1], to[1]) + 1];
   }
 
+  /** What `messages` come to by pi-ai's estimate, at `ratio` (the window's ratio as it stands, unless given), each picture at `tokens.pictureTokens`. */
+  #tokens(messages: readonly AgentMessage[], ratio = this.#d.ratio()): number {
+    return promptTokens(messages as Message[], ratio, this.#d.pictureTokens());
+  }
+
   /** The run's point before each request: the window's changes first, then the run's own point (`inner`, compaction) on the request as they leave it. */
   point(inner?: RequestPoint): RequestPoint {
     this.#inner = inner;
@@ -730,7 +736,7 @@ export class Window {
     const shifted = queued.length > 0 || news || replaced.length > 0 || renamed;
     const changed = [...request.messages.slice(0, from), ...scene.fixed, ...scene.work];
     const ratio = this.#d.ratio();
-    const before: PendingRequest = !shifted ? request : { ...request, messages: changed, context: { from, to: from + scene.fixed.length }, tokens: request.tokens + promptTokens(changed as Message[], ratio) - promptTokens(request.messages as Message[], ratio) };
+    const before: PendingRequest = !shifted ? request : { ...request, messages: changed, context: { from, to: from + scene.fixed.length }, tokens: request.tokens + this.#tokens(changed, ratio) - this.#tokens(request.messages, ratio) };
     // Where it would still not fit, or its provider refused it as too long, its largest answers are turned into their lines first; only then is older work summarized.
     const rescued = await this.#rescue(before, scene);
     if (rescued !== undefined) done.push(rescued.done);
@@ -742,7 +748,7 @@ export class Window {
     const inner = await this.#inner?.check(asked);
     const compacted = inner !== undefined && inner.length > 0;
     if (compacted) this.#followed(asked, inner);
-    const now = compacted ? spliced(asked, inner, this.#d.ratio()) : asked;
+    const now = compacted ? spliced(asked, inner, (messages) => this.#tokens(messages)) : asked;
     // What the request holds from here, for what the window says of it until the next.
     this.#last = now;
     if (!moved) {
@@ -754,7 +760,7 @@ export class Window {
     const spans = [differ(request.messages.slice(from, to), now.messages.slice(from, now.context.to), from, false), differ(request.messages.slice(to), now.messages.slice(now.context.to), to, true)].filter((span): span is RequestSpan => span !== undefined);
     if (spans.length > 0) {
       const first = Math.min(...spans.map((span) => span.from));
-      let cost = promptTokens(now.messages.slice(first) as Message[], this.#d.ratio());
+      let cost = this.#tokens(now.messages.slice(first));
       for (const step of done) {
         if (step.quiet) continue;
         this.#d.trace.event(this.#d.agent, request.parent, { kind: "window", action: step.action, items: step.items, sparedTokens: step.spared, costTokens: cost } satisfies TraceEvent);
@@ -1252,7 +1258,7 @@ export class Window {
       restore();
     }
     // What the next call writes again: everything from the first change on, as the changes leave it.
-    const following = first === undefined ? 0 : promptTokens([...scene.fixed, ...scene.work].slice(first) as Message[], ratio);
+    const following = first === undefined ? 0 : this.#tokens([...scene.fixed, ...scene.work].slice(first), ratio);
     this.#queued.push(...queued);
     const weights = this.#d.weights();
     return { changes, ...(handoff !== undefined ? { handoff } : {}), spared, saved: Math.round(spared * weights.cached), following, cost: Math.round(following * weights.write), queued: queued.length > 0 };
@@ -1388,8 +1394,8 @@ export class Window {
     const thing = this.#things.get(change.name) ?? (change.op === "let_go" ? this.#stretch(change.name, scene, calls) : undefined);
     if (thing === undefined) return [];
     const quiet = change.quiet === true;
-    const before = promptTokens([...scene.fixed, ...scene.work] as Message[], this.#d.ratio());
-    const measure = (action: Done["action"]): Done[] => [{ action, items: [{ id: thing.name, tokens: thing.tokens }], spared: before - promptTokens([...scene.fixed, ...scene.work] as Message[], this.#d.ratio()), quiet }];
+    const before = this.#tokens([...scene.fixed, ...scene.work]);
+    const measure = (action: Done["action"]): Done[] => [{ action, items: [{ id: thing.name, tokens: thing.tokens }], spared: before - this.#tokens([...scene.fixed, ...scene.work]), quiet }];
     if (change.op === "let_go") {
       if (thing.state !== "carried") return [];
       if (thing.places !== undefined) {
@@ -1503,7 +1509,7 @@ export class Window {
     const held = scene.work.slice(span[0], span[1]);
     const text = stretchText(held);
     const since = this.#things.get(`call:${stretch.first}`)?.since ?? calls;
-    const thing: Thing = { name: name.trim(), kind: "work", what: { from: stretch.first, to: stretch.last }, since, text, tokens: promptTokens(held as Message[], this.#d.ratio()), state: "carried", work: { first: stretch.first, last: stretch.last, original: held } };
+    const thing: Thing = { name: name.trim(), kind: "work", what: { from: stretch.first, to: stretch.last }, since, text, tokens: this.#tokens(held), state: "carried", work: { first: stretch.first, last: stretch.last, original: held } };
     this.#things.set(thing.name, thing);
     return thing;
   }
@@ -1575,7 +1581,7 @@ export class Window {
    * the window.
    */
   #handoff(change: Extract<Change, { op: "handoff" }>, scene: Scene, words: WindowWords): Done[] {
-    const before = promptTokens([...scene.fixed, ...scene.work] as Message[], this.#d.ratio());
+    const before = this.#tokens([...scene.fixed, ...scene.work]);
     const kept = change.keep.flatMap((name) => this.#keptOf(name));
     const laid = this.#laid(words, change.note, kept);
     const message = madeAs({ role: "user", content: laid.text, timestamp: this.#d.trace.clock.now() } as AgentMessage, "brief");
@@ -1616,7 +1622,7 @@ export class Window {
     scene.fixed.splice(0, scene.fixed.length, message);
     scene.work.splice(0, scene.work.length, ...stays);
     const items = kept.map(({ name }) => ({ id: name, tokens: this.#things.get(name)?.tokens ?? 0 }));
-    return [{ action: "handoff", items, spared: before - promptTokens([...scene.fixed, ...scene.work] as Message[], this.#d.ratio()), quiet: change.quiet === true }];
+    return [{ action: "handoff", items, spared: before - this.#tokens([...scene.fixed, ...scene.work]), quiet: change.quiet === true }];
   }
 
   /** A stretch of work a handoff keeps by its name, as a thing of the window. */
@@ -1873,7 +1879,7 @@ export class Window {
     const list = scene.fixed.includes(home.current) ? scene.fixed : scene.work.includes(home.current) ? scene.work : undefined;
     if (list === undefined || old.length === 0) return undefined;
     const index = list.indexOf(home.current);
-    const before = promptTokens([...scene.fixed, ...scene.work] as Message[], this.#d.ratio());
+    const before = this.#tokens([...scene.fixed, ...scene.work]);
     const lines: Cut[] = old.map(({ thing, range }) => ({ start: range[0], end: range[1], text: words.line("replaced", { name: thing.name, tokens: thing.tokens }) ?? "" })).sort((a, b) => a.start - b.start);
     const gone = new Set(old.map(({ thing }) => thing));
     home.things.splice(0, home.things.length, ...home.things.filter((thing) => !gone.has(thing)));
@@ -1888,7 +1894,7 @@ export class Window {
     this.#d.copied?.(home.placed, placed);
     home.placed = placed;
     list[index] = this.#remade(home, words);
-    const after = promptTokens([...scene.fixed, ...scene.work] as Message[], this.#d.ratio());
+    const after = this.#tokens([...scene.fixed, ...scene.work]);
     return { action: "replaced", items: old.map(({ thing }) => ({ id: thing.name, tokens: thing.tokens })), spared: before - after, quiet: false };
   }
 

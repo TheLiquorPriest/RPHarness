@@ -9,6 +9,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import type { RunScope } from "../../src/contract";
+import { DEFAULT_SETTINGS } from "../../src/harness/settings";
 import { Ratios } from "../../src/model/ratio";
 import { promptTokens } from "../../src/model/tokens";
 import type { Answer, Reply } from "../../src/testing/rig";
@@ -37,7 +38,7 @@ async function chief(answers: Answer[], more: Record<string, string> = {}, tools
  */
 function refusedAt(spared: number): (req: RecordedRequest) => Reply {
   return (req) => {
-    const tokens = promptTokens(req.messages, 3.2);
+    const tokens = promptTokens(req.messages, 3.2, DEFAULT_SETTINGS.tokens.pictureTokens);
     return TOO_LONG(Math.ceil((ROOM * tokens) / (tokens - spared)));
   };
 }
@@ -62,7 +63,7 @@ test("the rescue's order: of two answers of different sizes where one suffices, 
 test("a refusal in other providers' words is counted by the numbers they give: xAI's count, Ollama's how far past; two answers go where one would not do", async () => {
   // The request fits once 9,000 go: more than the ledger's line spares alone, counted at the provider's count.
   const xai = (req: RecordedRequest): Reply => {
-    const tokens = promptTokens(req.messages, 3.2);
+    const tokens = promptTokens(req.messages, 3.2, DEFAULT_SETTINGS.tokens.pictureTokens);
     return { pieces: [], end: { error: `This model's maximum prompt length is 64000 but the request contains ${Math.ceil((ROOM * tokens) / (tokens - 9_000))} tokens` } };
   };
   const counted = await chief([call("file_read", { path: LEDGER_PATH, whole: true }, "r-1"), call("file_read", { path: "persistent-workspace/half.md", whole: true }, "r-2"), xai, REPLY]);

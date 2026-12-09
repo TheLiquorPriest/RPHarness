@@ -817,7 +817,7 @@ export class Turn {
     this.#shared = sharedWindows;
     this.#draft = sharedWindows.reply();
     const hooks = new Hooks({ hooks: () => guidance.hooks(), switches: env.switches, shell: this.#c.external.shell, user: scope.user, settings: hookSettings(settings), trace: this.#trace, log: env.log });
-    const windows = new Windows({ files: env.files, scope, places: async () => places, guidance, trace: this.#trace, weights: () => ({ cached: this.#settings.cachedWeight, write: this.#settings.cacheWriteWeight }), track: (write) => void this.#tell(write), log: env.log, shared: sharedWindows });
+    const windows = new Windows({ files: env.files, scope, places: async () => places, guidance, trace: this.#trace, weights: () => ({ cached: this.#settings.cachedWeight, write: this.#settings.cacheWriteWeight }), pictureTokens: () => this.#settings.tokens.pictureTokens, track: (write) => void this.#tell(write), log: env.log, shared: sharedWindows });
     this.#windows = windows;
     this.#hooks = hooks;
     this.#runs = new AgentRuns({
@@ -1145,7 +1145,7 @@ export class Turn {
       messages.push(...prompt.messages.map((message) => placed(message, "prompt")));
       const refs = opening.given.filter((ref) => ref.startsWith("prompt:*"));
       handed.push(...refs);
-      const tokens = promptTokens(prompt.messages, ratio);
+      const tokens = promptTokens(prompt.messages, ratio, settings.tokens.pictureTokens);
       sent.push(...refs.map((name) => ({ name, tokens, from: "definition" as const })));
     }
     // What the session carries, from where this run's work starts: fixed for the turn, after the prompt, so it never moves the cached front (§10.2).
@@ -1380,7 +1380,7 @@ export class Turn {
     // What it asks of its window first at the point before each request, then compaction where it asks nothing.
     const point = leadWindow.point(compactor.point(model.limits.contextWindow?.tokens));
     if (earlierTurns?.left() === true) {
-      const tokens = tokensOf(opening.text, ratio) + tokensOf(JSON.stringify(declared.map(({ name, description, parameters }) => ({ name, description, parameters }))), ratio) + promptTokens(messages, ratio);
+      const tokens = tokensOf(opening.text, ratio) + tokensOf(JSON.stringify(declared.map(({ name, description, parameters }) => ({ name, description, parameters }))), ratio) + promptTokens(messages, ratio, settings.tokens.pictureTokens);
       const window = model.limits.contextWindow?.tokens;
       const spans = await point.check({ agent: this.#lead, call: 1, messages, context: { from: 0, to: messages.length }, window, reserve: settings.compaction.reserveTokens, tokens, signal: new AbortController().signal });
       for (const span of spans ?? []) messages.splice(span.from, span.to - span.from, ...span.messages);
@@ -2502,7 +2502,7 @@ export class Turn {
       if (req.prompt.length > 0) {
         const refs = definition.given.filter((item) => item.startsWith("prompt:*"));
         given.push(...refs);
-        const tokens = promptTokens(converted.messages, ratio) + (prefilled ? tokensOf(req.prefill ?? "", ratio) : 0);
+        const tokens = promptTokens(converted.messages, ratio, terms.pictureTokens) + (prefilled ? tokensOf(req.prefill ?? "", ratio) : 0);
         sent.push(...refs.map((ref_) => ({ name: ref_, tokens, from: "definition" as const })));
       }
     }

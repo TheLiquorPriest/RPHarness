@@ -830,7 +830,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
         working: warm.working,
         heard,
         read: async (reading) => {
-          const taken = await deps.throttles.take(connection.id, throttleOf(settings, connection), promptTokens(messages, ask.ratio ?? settings.charsPerToken) + 1, reading.signal ?? new AbortController().signal, () => () => undefined);
+          const taken = await deps.throttles.take(connection.id, throttleOf(settings, connection), promptTokens(messages, ask.ratio ?? settings.charsPerToken, settings.pictureTokens) + 1, reading.signal ?? new AbortController().signal, () => () => undefined);
           if (taken === undefined || "tooBig" in taken) return emptyAnswer(model, "aborted", `The warm read was not made: the connection "${connection.name}" had no room for it.`, deps.now());
           let used: number | undefined;
           try {
@@ -863,7 +863,7 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
       ask.heard?.({ kind: "connection_wait", connection: connection.name, for: wait });
       return () => ask.heard?.({ kind: "connection_wait", connection: connection.name, for: wait, ms: deps.now() - since });
     };
-    const throttled = await deps.throttles.take(connection.id, throttleOf(settings, connection), promptTokens(messages, ask.ratio ?? settings.charsPerToken) + (budget.maxTokens ?? 0), ended, waited);
+    const throttled = await deps.throttles.take(connection.id, throttleOf(settings, connection), promptTokens(messages, ask.ratio ?? settings.charsPerToken, settings.pictureTokens) + (budget.maxTokens ?? 0), ended, waited);
     if (throttled === undefined) return endWith(out, await failure(emptyAnswer(model, "aborted", stopWords(signal), deps.now())));
     if ("tooBig" in throttled) {
       const { max, value } = throttled.tooBig;

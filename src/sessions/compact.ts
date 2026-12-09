@@ -143,9 +143,9 @@ export async function saveBeforeCompaction(request: PendingRequest, d: SaveDeps)
   }
 }
 
-/** A message's tokens, by the model layer's estimate. */
-function weigh(messages: readonly AgentMessage[], ratio: number): number {
-  return promptTokens(messages as Message[], ratio);
+/** Messages' tokens, by the one count: pi-ai's estimate at `ratio`, each picture at `pictureTokens`. */
+function weigh(messages: readonly AgentMessage[], ratio: number, pictureTokens: number): number {
+  return promptTokens(messages as Message[], ratio, pictureTokens);
 }
 
 function textOf(message: AgentMessage): string {
@@ -185,7 +185,7 @@ export function workItems(messages: readonly AgentMessage[]): JsonObject[] {
  * newest `keep` tokens, which stay whole; the cut never falls between a call and its result. With
  * `prior`, the summary of the run's own work it begins with. Undefined when nothing older is left.
  */
-export function olderWork(messages: readonly AgentMessage[], start: number, keep: number, ratio: number, summaries: ReadonlyMap<AgentMessage, string>): { from: number; to: number; prior?: string } | undefined {
+export function olderWork(messages: readonly AgentMessage[], start: number, keep: number, ratio: number, pictureTokens: number, summaries: ReadonlyMap<AgentMessage, string>): { from: number; to: number; prior?: string } | undefined {
   let from = start;
   while (from < messages.length && (messages[from] as Message).role !== "assistant" && !summaries.has(messages[from]!)) from += 1;
   if (from >= messages.length) return undefined;
@@ -194,7 +194,7 @@ export function olderWork(messages: readonly AgentMessage[], start: number, keep
   let kept = 0;
   while (to > from && kept < keep) {
     to -= 1;
-    kept += weigh([messages[to]!], ratio);
+    kept += weigh([messages[to]!], ratio, pictureTokens);
   }
   // Whole calls only: a result stays with the call it answers.
   while (to > from && (messages[to] as Message | undefined)?.role === "toolResult") to -= 1;
@@ -238,6 +238,7 @@ export class Compactor {
   async check(request: PendingRequest): Promise<readonly RequestSpan[] | undefined> {
     const d = this.#d;
     const ratio = this.#ratio();
+    const pictures = d.terms.pictureTokens;
     const window = request.window ?? 0;
     const fits = window > 0 ? window - request.reserve : Number.POSITIVE_INFINITY;
     const refused = request.refused !== undefined;
@@ -249,7 +250,7 @@ export class Compactor {
     const reason: CompactReason = refused ? "refused" : tight ? "would-not-fit" : start!;
     const keep = Math.min(d.settings.keepRecentTokens, Number.isFinite(fits) ? Math.floor(fits / 2) : d.settings.keepRecentTokens);
     const earlier = d.earlier?.left() === true;
-    const own = tight ? olderWork(request.messages, request.context.to, keep, ratio, this.#summaries) : undefined;
+    const own = tight ? olderWork(request.messages, request.context.to, keep, ratio, pictures, this.#summaries) : undefined;
     const fields = { ...(d.trace.scope.turn !== undefined ? { turn: d.trace.scope.turn } : {}), run: d.trace.run, agent: d.agent.id, tokens: request.tokens, ...(window > 0 ? { window, reserve: request.reserve } : {}) };
     if (!earlier && own === undefined) {
       if (tight) d.log.warn(refused ? "A call was refused as too long, and its run has nothing left to summarize; it ends as the provider answered." : "A call would not fit its model's window less the reserve, and its run has nothing left to summarize; it goes out as it is.", fields);
@@ -282,7 +283,7 @@ export class Compactor {
         const at = messages.indexOf(done.replaces);
         if (at >= request.context.from && at < request.context.to) {
           const before = size;
-          size += weigh([done.message], ratio) - weigh([messages[at]!], ratio);
+          size += weigh([done.message], ratio, pictures) - weigh([messages[at]!], ratio, pictures);
           messages[at] = done.message;
           spans.push({ from: at, to: at + 1, messages: [done.message] });
           told("turns", before, done.keptTurns);
@@ -291,7 +292,7 @@ export class Compactor {
     }
     // The run's own older calls, when no earlier turn was left to summarize or the call still would not fit.
     if (tight && !this.#stopped() && (spans.length === 0 || (!refused && size > fits))) {
-      const work = olderWork(messages, request.context.to, keep, ratio, this.#summaries);
+      const work = olderWork(messages, request.context.to, keep, ratio, pictures, this.#summaries);
       if (work !== undefined) {
         const summary = await summarize((prior, turns) => ({ run: true, compacting: true, ...(prior !== undefined ? { summary: prior } : {}), turns: [...turns] }), work.prior, [{ items: workItems(messages.slice(work.prior !== undefined ? work.from + 1 : work.from, work.to)) }]);
         if (summary !== undefined && !this.#stopped()) {
@@ -299,7 +300,7 @@ export class Compactor {
           const message: AgentMessage = { role: "user", content: text, timestamp: d.trace.clock.now() };
           this.#summaries.set(message, summary);
           const before = size;
-          size += weigh([message], ratio) - weigh(messages.slice(work.from, work.to), ratio);
+          size += weigh([message], ratio, pictures) - weigh(messages.slice(work.from, work.to), ratio, pictures);
           spans.push({ from: work.from, to: work.to, messages: [message] });
           d.written?.(summary, { reason, before, after: size });
           told("run", before);

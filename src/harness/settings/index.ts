@@ -137,8 +137,8 @@ export type ReplyFormSetting = (typeof REPLY.form.takes.values)[number];
 /** Which model calls have what they were sent kept in the turn's folder: each agent's first, every one, or none. */
 export type RequestsSetting = (typeof TRACE.requests.takes.values)[number];
 
-/** The model layer's settings (`calls.*`, `connections.<connection>.throttles.*`, `throttles.*`, `embedding.*`), times in milliseconds; an absent silent wait is no limit; with the characters per token its counts are made at (`tokens.charsPerToken`). */
-export type ModelSettings = Settings["model"] & { charsPerToken: number };
+/** The model layer's settings (`calls.*`, `connections.<connection>.throttles.*`, `throttles.*`, `embedding.*`), times in milliseconds; an absent silent wait is no limit; with the characters per token its counts are made at (`tokens.charsPerToken`) and the tokens a picture counts as (`tokens.pictureTokens`). */
+export type ModelSettings = Settings["model"] & { charsPerToken: number; pictureTokens: number };
 
 /** Where a scope's levels come from: a chat's guidance, or, with no chat in view, the file port's levels for the user alone. */
 type LevelSource = Pick<Guidance, "layers">;
@@ -505,7 +505,7 @@ export function settingLevels(guidance: Guidance, host: Pick<SettingsHost, "file
  */
 export async function readModelSettings(files: FilesPort, scope: Scope | UserScope, log: Log): Promise<ModelSettings> {
   const read = await readSettingsOf([MODELS, CALLS] as const, { layers: () => files.layers(scope) }, files, scope, log);
-  return { ...read.model, charsPerToken: read.tokens.charsPerToken };
+  return { ...read.model, charsPerToken: read.tokens.charsPerToken, pictureTokens: read.tokens.pictureTokens };
 }
 
 /** The form a connection's reply takes, and whether a two-step connection streams anyway, by the connection's name or id. */
@@ -536,6 +536,7 @@ export function callTerms(settings: Settings, sampling?: Sampling, counted?: { r
   const ratios = counted?.ratios?.forUser(counted.user, () => settings.tokens.ratioCalls);
   return {
     charsPerToken: settings.tokens.charsPerToken,
+    pictureTokens: settings.tokens.pictureTokens,
     ...(ratios !== undefined ? { ratios } : {}),
     answerFloor: settings.answerFloor,
     cachedWeight: settings.cachedWeight,

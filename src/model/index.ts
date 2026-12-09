@@ -444,10 +444,10 @@ export function createModelLayer(deps: ModelLayerDeps): ModelLayer {
       return (await shapeOf(deskOf(user).calls, { connectionId, model: model ?? null })).limits;
     },
     async count(scope, connectionId, prompt) {
-      // The connection must be one the call could go on. The prompt is counted as RPH's own fit check counts a request before a provider has: its messages as pi's loop is given them, at the ratio that connection's own reports show, else the chat's `tokens.charsPerToken`. No provider has counted a host's prompt, so there is no count to start from.
+      // The connection must be one the call could go on. The prompt is counted as RPH's own fit check counts a request before a provider has: its messages as pi's loop is given them, by pi-ai's estimate at the ratio that connection's own reports show, else the chat's `tokens.charsPerToken`, each picture at `tokens.pictureTokens`. No provider has counted a host's prompt, so there is no count to start from.
       const { model, connection } = await shapeOf(deskOf(scope.user).calls, { connectionId, model: null });
-      const { charsPerToken } = await deps.settings(scope);
-      return promptTokens(promptMessages(prompt, model, 0).messages, deps.ratios?.of(scope.user, connection.name) ?? charsPerToken);
+      const { charsPerToken, pictureTokens } = await deps.settings(scope);
+      return promptTokens(promptMessages(prompt, model, 0).messages, deps.ratios?.of(scope.user, connection.name) ?? charsPerToken, pictureTokens);
     },
     embed: (user, texts, signal) => embed(deskOf(user).calls, texts, signal),
     // A host's own picture has no chat in view: its settings are the levels every chat shares, and each try that failed is said in the log, with its facts.

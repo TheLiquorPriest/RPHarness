@@ -23,7 +23,7 @@ const TOO_LONG = { pieces: [], end: { error: "prompt is too long: the request is
 /** What a request weighs, by the model layer's estimate: its messages and the tools it declares. */
 function weight(req: RecordedRequest): number {
   const ratio = DEFAULT_SETTINGS.tokens.charsPerToken;
-  return promptTokens(req.messages, ratio) + tokensOf(JSON.stringify(req.tools), ratio);
+  return promptTokens(req.messages, ratio, DEFAULT_SETTINGS.tokens.pictureTokens) + tokensOf(JSON.stringify(req.tools), ratio);
 }
 
 test("a session that grew under a larger window compacts on a smaller one: each summary call is sent what fits, the older turns first, and the next is handed the summary before it", async () => {

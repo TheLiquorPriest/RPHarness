@@ -8,10 +8,10 @@ import { afterEach, expect, test } from "bun:test";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Message } from "@earendil-works/pi-ai";
+import { estimateMessageChars } from "@earendil-works/pi-ai/utils/estimate";
 import type { ConversationRecord } from "@earendil-works/pi-durable";
 import { Seat } from "../../src/durable/seat";
 import { Ratios } from "../../src/model/ratio";
-import { promptTokens } from "../../src/model/tokens";
 import type { Reply } from "../../src/testing/rig";
 import { call, REPLY } from "../harness/door-support";
 import { CHARACTER, CHAT, PROMPT, type RecordedRequest, request, type Stage, stage, textOf } from "../harness/support";
@@ -105,29 +105,14 @@ class Heard extends Ratios {
   }
 }
 
-/** A request's characters as pi-ai's estimate counts them: a message's text and thinking, a call's name and its arguments as JSON, a system message's text and sections joined, and its tools as JSON. */
+/** A request's characters as pi-ai's estimate counts them, a picture as none. */
 function piChars(messages: readonly Message[]): number {
-  let chars = 0;
-  for (const message of messages) {
-    if (message.role === "system") {
-      const text = typeof message.content === "string" ? message.content : message.content.map((part) => (part.type === "text" ? part.text : "")).join("");
-      const sections = Object.values(message.sections ?? {}).filter((one): one is string => one !== null);
-      chars += [text, ...sections].filter((part) => part.length > 0).join("\n\n").length;
-      for (const tools of [message.toolsAdded, message.toolsRemoved]) if (tools !== undefined && tools.length > 0) chars += JSON.stringify(tools).length;
-    } else if (message.role === "user" || message.role === "toolResult") {
-      chars += typeof message.content === "string" ? message.content.length : message.content.reduce((sum, part) => sum + (part.type === "text" ? part.text.length : 0), 0);
-    } else {
-      for (const part of message.content) chars += part.type === "text" ? part.text.length : part.type === "thinking" ? part.thinking.length : part.name.length + JSON.stringify(part.arguments).length;
-    }
-  }
-  return chars;
+  return messages.reduce((sum, message) => sum + estimateMessageChars(message, { imageChars: 0 }), 0);
 }
 
-test.failing("the ratio is heard on the characters Pi's estimate counts, tools as their JSON among them, so that Pi's count at it comes out at the provider's (fails today: it is heard on the harness's own count, which lays tools another way; turned plain by 4.86's commit 3, the one count)", async () => {
+test("the ratio is heard on the characters Pi's estimate counts, tools as their JSON among them, so that Pi's count at it comes out at the provider's", async () => {
   const heard = new Heard();
   const s = (open = await stage({ ratios: heard, answers: [{ ...noted(1), usage: { input: 4_000, output: 10 } }, { ...REPLY, usage: { input: 4_500, output: 10 } }] }));
   expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
   expect(heard.calls.map((one) => one.chars)).toEqual(s.model.requests.map((req) => piChars(req.messages)));
-  // The tools are what tell the two counts apart: a lead's list counts more as JSON.
-  expect(piChars(s.model.requests[0]!.messages)).toBeGreaterThan(promptTokens(s.model.requests[0]!.messages, 1));
 });

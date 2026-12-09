@@ -140,7 +140,7 @@ describe("the run's point before each request", () => {
     // Where it put nothing in place, what it was shown is what went out, and its size is that request's.
     for (const at of [0, 1, 2, 4]) {
       expect(asSent(shown[at]!.messages)).toEqual(scripted.requests[at]!.messages);
-      expect(shown[at]!.tokens).toBe(promptTokens(scripted.requests[at]!.messages, DEFAULT_SETTINGS.tokens.charsPerToken));
+      expect(shown[at]!.tokens).toBe(promptTokens(scripted.requests[at]!.messages, DEFAULT_SETTINGS.tokens.charsPerToken, DEFAULT_SETTINGS.tokens.pictureTokens));
     }
     // Call 4 went out on the summary and the newest call with its result; call 5 the same, and its own call after.
     const summed: [string, string] = ["user", textOf(summary)];

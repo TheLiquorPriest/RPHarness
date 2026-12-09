@@ -232,6 +232,8 @@ export interface CallSettings {
 export interface CallTerms {
   /** Characters per token on a connection that has reported no call (`tokens.charsPerToken`). */
   charsPerToken: number;
+  /** The tokens a picture counts as in every count of the harness's, whatever the characters to a token (`tokens.pictureTokens`). */
+  pictureTokens: number;
   /** The ratio each connection's own reports show (`model/ratio.ts`): asked before `charsPerToken`, and told each call its provider reported. Absent: every count is at `charsPerToken`. */
   ratios?: ConnectionRatios;
   /** The least room an answer is given (`limits.minAnswerTokens`): with less left under a limit, no call is made. */

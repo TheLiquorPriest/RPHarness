@@ -67,6 +67,7 @@ import { isTokenCount, own } from "./json";
 import { cacheAsked, fitMarks, type MarkFit } from "./cache";
 import type { ProviderKind, Sampling, SamplingName } from "./kinds";
 import { SAMPLING_NAMES, kindOf, unlistedModel } from "./kinds";
+import { carriedModel } from "./carried";
 import { limitsOf } from "./limits";
 import type { Refusals } from "./refusals";
 import type { AgentChoice, CacheSetting, LayerEvent, LayerOptions, ModelEffort, UserChoice } from "./source";
@@ -219,21 +220,25 @@ export async function signingOf(book: Book, connection: Connection, kind: Provid
  * the connection gives where it gives one. A compatible server's model borrows how it reasons, what
  * it takes in and its limits from the catalogue that lists it under the same name (a proxy serves
  * another provider's models); nobody's is a model of unknown limits. `listed` is pi's entry, where
- * pi lists the model.
+ * pi lists the model; `carried`, where it does not, an earlier catalogue's (carried.ts), which then
+ * shapes the call whole, as pi's own entry would.
  */
-function modelFor(pi: MutableModels, kind: ProviderKind, connection: Connection, id: string): { model: Model<Api>; listed: Model<Api> | undefined } {
+function modelFor(pi: MutableModels, kind: ProviderKind, connection: Connection, id: string): { model: Model<Api>; listed: Model<Api> | undefined; carried: Model<Api> | undefined } {
   if (kind.needsBaseUrl) {
     const api = connection.api ?? kind.apis[0];
     const baseUrl = connection.baseUrl ?? "";
-    const lent = kind.borrows === undefined ? undefined : pi.getModel(kind.borrows, id);
-    if (lent === undefined) return { model: unlistedModel(id, api, kind.id, baseUrl), listed: undefined };
+    const listed = kind.borrows === undefined ? undefined : pi.getModel(kind.borrows, id);
+    const carried = kind.borrows === undefined || listed !== undefined ? undefined : carriedModel(kind.borrows, id);
+    const lent = listed ?? carried;
+    if (lent === undefined) return { model: unlistedModel(id, api, kind.id, baseUrl), listed: undefined, carried: undefined };
     const { compat, ...rest } = lent;
     // A definition's compatibility flags belong to its API: a server speaking another keeps its own.
-    return { model: { ...rest, ...(lent.api === api && compat !== undefined ? { compat } : {}), api, provider: kind.id, baseUrl }, listed: lent };
+    return { model: { ...rest, ...(lent.api === api && compat !== undefined ? { compat } : {}), api, provider: kind.id, baseUrl }, listed, carried };
   }
   const listed = pi.getModel(kind.id, id);
-  const model = listed ?? unlistedModel(id, kind.apis[0], kind.id, pi.getProvider(kind.id)?.baseUrl ?? "");
-  return { model: connection.baseUrl !== undefined ? { ...model, baseUrl: connection.baseUrl } : model, listed };
+  const carried = listed === undefined ? carriedModel(kind.id, id) : undefined;
+  const model = listed ?? carried ?? unlistedModel(id, kind.apis[0], kind.id, pi.getProvider(kind.id)?.baseUrl ?? "");
+  return { model: connection.baseUrl !== undefined ? { ...model, baseUrl: connection.baseUrl } : model, listed, carried };
 }
 
 /** An effort as the level asked of the model; null: the provider's own default. `auto` and `inherit` are the connection's own effort. */
@@ -250,8 +255,8 @@ export async function shapeOf(deps: Pick<CallDeps, "pi" | "book">, choice: Agent
   if (kind === undefined) throw new Error(`The connection "${connection.name}" names a provider that isn't offered.`);
   const id = choice.model ?? connection.model;
   if (id === undefined || id === "") throw new Error(`The connection "${connection.name}" names no model, and neither does this agent: pick one on the Connections page or in the agent's settings.`);
-  const { model: found, listed } = modelFor(deps.pi, kind, connection, id);
-  const limits = limitsOf(listed, own(connection.reported, id), own(connection.limits, id));
+  const { model: found, listed, carried } = modelFor(deps.pi, kind, connection, id);
+  const limits = limitsOf(listed, own(connection.reported, id), own(connection.limits, id), carried);
   // pi-ai fits a call's room to the window, and an Anthropic call's to the longest reply, by these two: they are the limits as resolved, 0 where nobody knows one. It takes pictures where someone said it does.
   let model: Model<Api> = { ...found, contextWindow: limits.contextWindow?.tokens ?? 0, maxTokens: limits.maxTokens?.tokens ?? 0, input: limits.pictures?.takes === true ? ["text", "image"] : ["text"] };
   // On OpenAI's two APIs a system message may stand anywhere, as a chat application's custom connection sends it, and a compatible server is sent the `system` role every server knows, not OpenAI's newer `developer`. Both APIs' flags have these fields.

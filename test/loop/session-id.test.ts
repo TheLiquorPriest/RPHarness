@@ -61,7 +61,7 @@ describe("the session's id on every request", () => {
 
   test("a connection that turns Anthropic's message threads on: the session's later calls go on its thread, and once the layer is told the session with the runner's id ended, its next call starts anew", async () => {
     r = rig({ script: (_sent, index) => eventStream(anthropicStream(index === 0 ? anthropicTurn({ tool: { id: "toolu_1", name: "lookup", input: { what: "keys" } } }) : anthropicTurn({ text: "Under the mat." }))) });
-    const saved = await r.layer.api.save(scope.user, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-opus-4-5", messageThreads: true }, "sk-ant-api03-0123456789abcdef");
+    const saved = await r.layer.api.save(scope.user, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5", messageThreads: true }, "sk-ant-api03-0123456789abcdef");
     const agent = await r.layer.agentModel({ user: scope.user, connectionId: saved.id, model: null, effort: "off" });
     const runner = new AgentRunner({ agent: author, trace: new RunTrace(new TraceRecorder(), scope, "run-1", r.clock), model: agent.model, streamFn: agent.streamFn, connection: "Claude", session: "scene-7", texts, terms, tools: [LOOKUP] });
 

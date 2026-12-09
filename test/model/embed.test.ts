@@ -27,7 +27,7 @@ function server(most: number, refuse: () => Response = tooLong): (sent: Sent) =>
 describe("embed", () => {
   test("with no embedding connection, embed answers that none is set; naming a connection whose provider offers none is reported", async () => {
     const r = rig();
-    await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-opus-4-5" }, KEY);
+    await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, KEY);
     expect(await r.layer.api.embed(USER, ["a quay"])).toMatchObject({ status: "none" });
     r.configs.global = "embedding:\n  connection: Claude\n  model: any\n";
     const named = await r.layer.api.embed(USER, ["a quay"]);

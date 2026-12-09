@@ -69,7 +69,7 @@ async function sent(made: Rig, connection: string): Promise<Record<string, unkno
 describe("an agent's call keeps every system message where it stood", () => {
   test("on Anthropic's API: the leading ones are the system prompt, in order; the middle and the last are the user's turns where they stood", async () => {
     r = rig({ script: () => eventStream(anthropicStream(anthropicTurn({ text: "The tide turns." }))) });
-    const saved = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-opus-4-5" }, "sk-ant-api03-0123456789abcdef");
+    const saved = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, "sk-ant-api03-0123456789abcdef");
     const body = await sent(r, saved.id);
     expect(textOf(body.system)).toBe(`${OPENING}\n\n${PRESET}\n\n${CARD}`);
     expect(spoken(body.messages)).toEqual([
@@ -84,7 +84,7 @@ describe("an agent's call keeps every system message where it stood", () => {
 
   test("where a system message goes as a user's message, it goes with the host's mark, and unmarked where the host gives none", async () => {
     r = rig({ script: () => eventStream(anthropicStream(anthropicTurn({ text: "The tide turns." }))), markNote: (text) => `[Fixture mark] ${text}` });
-    const saved = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-opus-4-5" }, "sk-ant-api03-0123456789abcdef");
+    const saved = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, "sk-ant-api03-0123456789abcdef");
     expect(spoken((await sent(r, saved.id)).messages)).toEqual([
       ["user", "Where is Ilse?"],
       ["assistant", "At the mill."],
@@ -146,6 +146,7 @@ describe("pi-ai on its own, with the same prompt", () => {
   }
 
   test("moves every later system message to the top where the model takes none mid-conversation", async () => {
+    // A model pi-ai's catalogue as pinned lists: this is pi-ai on its own, which knows no carried model.
     const body = await plain("claude-opus-4-5");
     expect(textOf(body.system)).toBe([OPENING, PRESET, CARD, NOTE, AFTER].join("\n\n"));
     expect(spoken(body.messages)).toEqual([

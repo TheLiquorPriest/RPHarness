@@ -103,7 +103,7 @@ export interface AnthropicTurn {
 export function anthropicTurn(turn: AnthropicTurn): Record<string, unknown>[] {
   const usage = turn.usage ?? { input: 10, output: 5 };
   const events: Record<string, unknown>[] = [
-    { type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", model: turn.model ?? "claude-opus-4-5", content: [], stop_reason: null, usage: { input_tokens: usage.input, output_tokens: 1, cache_read_input_tokens: usage.cacheRead ?? 0, cache_creation_input_tokens: usage.cacheWrite ?? 0 } } },
+    { type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", model: turn.model ?? "claude-sonnet-4-5", content: [], stop_reason: null, usage: { input_tokens: usage.input, output_tokens: 1, cache_read_input_tokens: usage.cacheRead ?? 0, cache_creation_input_tokens: usage.cacheWrite ?? 0 } } },
   ];
   let index = 0;
   if (turn.thinking) {

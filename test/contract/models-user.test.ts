@@ -28,7 +28,7 @@ async function passed(made: Rig, user: string, connection: string | null): Promi
 
 test("with two users on one layer, test, models, limits, remove, signIn(user) and pass act on each user's own connections only", async () => {
   r = rig({ script: () => eventStream(anthropicStream(anthropicTurn({ text: "At the quay." }))) });
-  const mine = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-opus-4-5" }, KEY);
+  const mine = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, KEY);
   await r.layer.api.setDefault(USER, mine.id);
 
   // `test`: the other user's id is none of his, and nothing is sent; the owner's own call goes.
@@ -72,7 +72,7 @@ test("with two users on one layer, test, models, limits, remove, signIn(user) an
 
 test("each user's own default is his: a request on his default goes to his connection, and the other user's goes to his", async () => {
   r = rig({ script: (sent) => (sent.url.includes("anthropic") ? eventStream(anthropicStream(anthropicTurn({ text: "At the quay." }))) : eventStream(chatStream([chunk({ role: "assistant", content: "In the tower." }), chunk({}, "stop")]))) });
-  const mine = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-opus-4-5" }, KEY);
+  const mine = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, KEY);
   await r.layer.api.setDefault(USER, mine.id);
   const theirs = await r.layer.api.save(OTHER, { name: "Local", provider: "openai-compatible", auth: "none", baseUrl: "http://127.0.0.1:8080/v1", model: "harbour-local" });
   await r.layer.api.setDefault(OTHER, theirs.id);

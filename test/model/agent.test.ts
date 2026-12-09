@@ -19,7 +19,7 @@ afterEach(async () => {
 
 /** A turn whose model first calls `lookup`, then answers; the requests that left, and what the agent heard and did. */
 async function lookupTurn(made: Rig, sessionId?: string, messageThreads?: true, user = USER): Promise<{ run: Agent; asked: unknown[]; pieces: string[]; bodies: Record<string, unknown>[] }> {
-  const saved = await made.layer.api.save(user, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-opus-4-5", ...(messageThreads ? { messageThreads } : {}) }, KEY);
+  const saved = await made.layer.api.save(user, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5", ...(messageThreads ? { messageThreads } : {}) }, KEY);
   const agent = await made.layer.agentModel({ user, connectionId: saved.id, model: null, effort: "high" });
   expect(agent.thinkingLevel).toBe("high");
   const asked: unknown[] = [];
@@ -111,7 +111,7 @@ describe("a turn on the layer's model, run by pi's Agent", () => {
 
   test("a model the layer didn't make has no connection to go on, and the call says so", async () => {
     r = rig();
-    const saved = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-opus-4-5" }, KEY);
+    const saved = await r.layer.api.save(USER, { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" }, KEY);
     const agent = await r.layer.agentModel({ user: USER, connectionId: saved.id, model: null });
     const run = new Agent({ initialState: { model: { ...agent.model }, thinkingLevel: "off" }, streamFn: agent.streamFn });
     await run.prompt("Hello?");
@@ -121,7 +121,7 @@ describe("a turn on the layer's model, run by pi's Agent", () => {
 
   test("a call's connection is read as it stands at the time of the call: a key changed since goes with the next call", async () => {
     r = rig({ script: () => eventStream(anthropicStream(anthropicTurn({ text: "At the quay." }))) });
-    const claude = { name: "Claude", provider: "anthropic", auth: "key", model: "claude-opus-4-5" } as const;
+    const claude = { name: "Claude", provider: "anthropic", auth: "key", model: "claude-sonnet-4-5" } as const;
     const saved = await r.layer.api.save(USER, claude, KEY);
     const agent = await r.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" });
     const run = new Agent({ initialState: { model: agent.model, thinkingLevel: agent.thinkingLevel }, streamFn: agent.streamFn });

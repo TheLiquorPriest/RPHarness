@@ -21,9 +21,16 @@ export interface OwnTool extends LoopTool {
  */
 export interface ToolText {
   description: string;
+  /** Its body rendered for an agent whose model loads the tools `tool_search` finds (`loads`), where the file says something else then; `description` is its body for any other. */
+  describedWith?(fields: ToolFields): string;
   arguments: Readonly<Record<string, string>>;
   doing?: string;
   leavesOut?: readonly string[];
+}
+
+/** The fields a tool's file is rendered with for one agent: whether its model loads the tools `tool_search` finds. */
+export interface ToolFields {
+  loads: boolean;
 }
 
 /** A tool's file as the tool takes it: its body for the model, its header's `arguments`, and its header's `doing` for a person. None for a part of lines. */
@@ -36,7 +43,8 @@ export function toolTextOf(part: PromptPart | undefined): ToolText | undefined {
   }
   const doing = part.header["doing"];
   const body = part.render().text;
-  return { description: body.trim() === "" ? "" : body.trimEnd(), arguments: args, ...(typeof doing === "string" && doing.trim() !== "" ? { doing: doing.trim() } : {}), ...(part.leavesOut !== undefined ? { leavesOut: part.leavesOut.names } : {}) };
+  const said = (text: string): string => (text.trim() === "" ? "" : text.trimEnd());
+  return { description: said(body), describedWith: (fields) => said(part.render({ ...fields }).text), arguments: args, ...(typeof doing === "string" && doing.trim() !== "" ? { doing: doing.trim() } : {}), ...(part.leavesOut !== undefined ? { leavesOut: part.leavesOut.names } : {}) };
 }
 
 /** Of the arguments a tool's file leaves out (`leaves_out`), those it can: each an argument the tool's schema has and does not require. */
@@ -92,6 +100,18 @@ export type Words = (name: string, fields?: Fields) => string | undefined;
 export function answer(text: string | undefined, error = false): LoopToolResult {
   return { content: text === undefined ? [] : [{ type: "text", text }], ...(error ? { error: true as const } : {}) };
 }
+
+/** The parts a tool's data schema is made of (`LoopTool.dataSchema`): JSON Schema, as Pi checks a tool's data by it. */
+export const DATA = {
+  string: { type: "string" },
+  number: { type: "number" },
+  count: { type: "integer", minimum: 0 },
+  boolean: { type: "boolean" },
+  strings: { type: "array", items: { type: "string" } },
+  /** An object of these properties, the `required` ones always there. */
+  object: (properties: Readonly<Record<string, JsonObject>>, required: readonly string[] = []): JsonObject => ({ type: "object", properties: { ...properties }, required: [...required] }),
+  list: (items: JsonObject): JsonObject => ({ type: "array", items }),
+};
 
 /** An object schema for a tool's arguments, each property carrying the description its file gives, where it gives one. */
 export function argumentsOf(properties: Readonly<Record<string, JsonObject>>, required: readonly string[], text: ToolText | undefined): JsonSchema {

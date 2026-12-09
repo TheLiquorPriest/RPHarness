@@ -50,7 +50,7 @@ index 118ab7a8ef5ad4604ca2b9306c78c93f8ecdaaf7..6dc7e71df7c075acde675a8d8344865c
              catch (error) {
                  const cause = toError(error);
 diff --git a/package.json b/package.json
-index de3d8bc23f5ee29215b5126ac39fef0001951ada..11033a3b7bb2cf8c4f7e91afe1bd74b168fcb303 100644
+index de3d8bc23f5ee29215b5126ac39fef0001951ada..1fed8e25da97a3d9ff191e3e4e0a3681d4bf4d76 100644
 --- a/package.json
 +++ b/package.json
 @@ -36,6 +36,12 @@
@@ -66,6 +66,19 @@ index de3d8bc23f5ee29215b5126ac39fef0001951ada..11033a3b7bb2cf8c4f7e91afe1bd74b1
  		"./tools": {
  			"source": "./src/tools/index.ts",
  			"types": "./dist/tools/index.d.ts",
+@@ -78,6 +84,12 @@
+ 			"import": "./dist/images/pi-images/node.js",
+ 			"default": "./dist/images/pi-images/node.js"
+ 		},
++		"./images/pi-images/node-worker": {
++			"source": "./src/images/pi-images/node-worker.ts",
++			"types": "./dist/images/pi-images/node-worker.d.ts",
++			"import": "./dist/images/pi-images/node-worker.js",
++			"default": "./dist/images/pi-images/node-worker.js"
++		},
+ 		"./images/pi-images/cloudflare": {
+ 			"source": "./src/images/pi-images/cloudflare.ts",
+ 			"types": "./dist/images/pi-images/cloudflare.d.ts",
 diff --git a/dist/harness/generation.js b/dist/harness/generation.js
 index cb9461c181f2aba124f5a0e57f8f45251026544f..935610c56c0593176d2cfcdcc73881c35efa2e6a 100644
 --- a/dist/harness/generation.js
@@ -2010,3 +2023,324 @@ index 44f61dbb91df94b18dfffd7180be7be6aa185971..e1c3e5da1176c5056d351c31e252f406
  export { createSession } from "./session/session.js";
  export { defineSignal, SubmissionSettled, } from "./signals.js";
  export { MemoryStorage } from "./storage/memory.js";
+diff --git a/dist/images/pi-images/installed.d.ts b/dist/images/pi-images/installed.d.ts
+index 3e2b49739df7e48736a542cf06d84676319068d5..ecb586314140475478dc25facfa66ed548c1986b 100644
+--- a/dist/images/pi-images/installed.d.ts
++++ b/dist/images/pi-images/installed.d.ts
+@@ -1,8 +1,8 @@
+ import type { ImageProcessor } from "../../tools/image-processor.ts";
+ import { type InstanceLifetime } from "./processor.ts";
+ /**
+- * A processor on the installed package's wasm, keeping its instance for `lifetime` (`onDropped` as `createPiImages`
+- * takes it), loaded on its first image.
++ * A processor on the installed package's wasm, or the one at `module` (a path, or a file URL), keeping its instance
++ * for `lifetime` (`onDropped` as `createPiImages` takes it), loaded on its first image.
+  */
+-export declare function installedPiImages(lifetime: InstanceLifetime, onDropped?: () => void): ImageProcessor;
++export declare function installedPiImages(lifetime: InstanceLifetime, onDropped?: () => void, module?: string | URL): ImageProcessor;
+ //# sourceMappingURL=installed.d.ts.map
+\ No newline at end of file
+diff --git a/dist/images/pi-images/installed.js b/dist/images/pi-images/installed.js
+index c4ac2a9adbf202cef7ab96d36ffad86ca3238ab5..5241768960fdc36ecfd388a12b85cc4fbfb4d6ac 100644
+--- a/dist/images/pi-images/installed.js
++++ b/dist/images/pi-images/installed.js
+@@ -6,15 +6,15 @@ import { createRequire } from "node:module";
+ import { compileImages } from "@earendil-works/pi-images";
+ import { PiImages } from "./processor.js";
+ /**
+- * A processor on the installed package's wasm, keeping its instance for `lifetime` (`onDropped` as `createPiImages`
+- * takes it), loaded on its first image.
++ * A processor on the installed package's wasm, or the one at `module` (a path, or a file URL), keeping its instance
++ * for `lifetime` (`onDropped` as `createPiImages` takes it), loaded on its first image.
+  */
+-export function installedPiImages(lifetime, onDropped) {
++export function installedPiImages(lifetime, onDropped, module) {
+     let images;
+     return {
+         prepare(bytes, mimeType, limits) {
+             if (images === undefined) {
+-                const path = createRequire(import.meta.url).resolve("@earendil-works/pi-images/pi-images.wasm");
++                const path = module ?? createRequire(import.meta.url).resolve("@earendil-works/pi-images/pi-images.wasm");
+                 images = new PiImages(readFile(path).then((wasm) => compileImages(wasm)), lifetime, onDropped);
+             }
+             return images.prepare(bytes, mimeType, limits);
+diff --git a/dist/images/pi-images/node-worker.js b/dist/images/pi-images/node-worker.js
+index 64454d1496088697dbe0ea535df4dad748b841f6..2e0916e146060421b8bba03dfd0c483dbb9161e6 100644
+--- a/dist/images/pi-images/node-worker.js
++++ b/dist/images/pi-images/node-worker.js
+@@ -1,7 +1,10 @@
+ // The worker thread of `createNodePiImages()`: pi-images prepares images here, off the caller's event loop. The
+ // instance stays as long as the thread: the host's idle exit is the one clock, so no timer of the thread's own drops
+ // it between images the host still sends.
++// The module it compiles is the one its host names (`workerData.module`, a file URL), else the installed package's.
++import { workerData } from "node:worker_threads";
+ import { serveImages } from "../thread.js";
+ import { installedPiImages } from "./installed.js";
+-serveImages(installedPiImages({ kind: "thread" }));
++const module = typeof workerData?.module === "string" ? new URL(workerData.module) : undefined;
++serveImages(installedPiImages({ kind: "thread" }, undefined, module));
+ //# sourceMappingURL=node-worker.js.map
+\ No newline at end of file
+diff --git a/dist/images/pi-images/node.d.ts b/dist/images/pi-images/node.d.ts
+index 74898c2ee016bb2116ed0df6942c95e37207ae2d..e4af87af119358152951f775edf351a4aaa378f2 100644
+--- a/dist/images/pi-images/node.d.ts
++++ b/dist/images/pi-images/node.d.ts
+@@ -9,10 +9,21 @@ import type { ImageProcessor } from "../../tools/image-processor.ts";
+ export type NodePiImagesOptions = {
+     readonly worker?: true;
+     readonly idleMs?: number;
++    /** Where `pi-images.wasm` lies, read as a path (or a file URL): the module the worker, and a fallback, compile. Default: the installed package's. */
++    readonly module?: string | URL;
++    /**
++     * The worker's own file, where it is not beside this one: a single-file build bundles the
++     * `@earendil-works/pi-durable/images/pi-images/node-worker` entry into a file of its own and names it here.
++     */
++    readonly workerFile?: string | URL;
++    /** Told once, with why, when no worker can start and images are prepared on the calling thread from then on. */
++    readonly onFallback?: (cause: unknown) => void;
+ } | {
+     readonly worker: false;
+     readonly idleMs?: number;
+     readonly onDropped?: () => void;
++    /** Where `pi-images.wasm` lies, as above. */
++    readonly module?: string | URL;
+ };
+ /**
+  * `createPiImages()` for Node and Bun, by default in a worker thread that keeps the process alive only while it
+diff --git a/dist/images/pi-images/node.js b/dist/images/pi-images/node.js
+index d1a8d644ae19f175947baca66dfcf6d78f6e06fa..80a92ae3c64563780f605539fc7f3ac24fe7693e 100644
+--- a/dist/images/pi-images/node.js
++++ b/dist/images/pi-images/node.js
+@@ -1,3 +1,4 @@
++import { pathToFileURL } from "node:url";
+ import { threadedImages } from "../thread.js";
+ import { installedPiImages } from "./installed.js";
+ import { DEFAULT_IDLE_MS } from "./processor.js";
+@@ -9,10 +10,17 @@ import { DEFAULT_IDLE_MS } from "./processor.js";
+  */
+ export async function createNodePiImages(options = {}) {
+     if (options.worker === false) {
+-        return installedPiImages({ kind: "idle", ms: options.idleMs ?? DEFAULT_IDLE_MS }, options.onDropped);
++        return installedPiImages({ kind: "idle", ms: options.idleMs ?? DEFAULT_IDLE_MS }, options.onDropped, options.module);
+     }
+-    // Run from source under a TypeScript runtime, as in tests; built, the worker sits next to this file as JS.
+-    const file = new URL(import.meta.url.endsWith(".ts") ? "./node-worker.ts" : "./node-worker.js", import.meta.url);
+-    return threadedImages(file, options.idleMs ?? 30_000, async () => installedPiImages({ kind: "idle", ms: DEFAULT_IDLE_MS }));
++    // Run from source under a TypeScript runtime, as in tests; built, the worker sits next to this file as JS. A path
++    // given is a path: a `#` or a `?` in it is part of it.
++    const file = options.workerFile === undefined
++        ? new URL(import.meta.url.endsWith(".ts") ? "./node-worker.ts" : "./node-worker.js", import.meta.url)
++        : options.workerFile instanceof URL ? options.workerFile : pathToFileURL(options.workerFile);
++    const module = options.module === undefined ? undefined : options.module instanceof URL ? options.module.href : pathToFileURL(options.module).href;
++    return threadedImages(file, options.idleMs ?? 30_000, async () => installedPiImages({ kind: "idle", ms: DEFAULT_IDLE_MS }, undefined, options.module), {
++        ...(module !== undefined ? { workerData: { module } } : {}),
++        ...(options.onFallback !== undefined ? { onFallback: options.onFallback } : {}),
++    });
+ }
+ //# sourceMappingURL=node.js.map
+\ No newline at end of file
+diff --git a/dist/images/thread.d.ts b/dist/images/thread.d.ts
+index 148b8e20593eb1734def8a54a51f5f694aa8aa03..b151f5a9b948ce6c291dea00dd0a946c3d271746 100644
+--- a/dist/images/thread.d.ts
++++ b/dist/images/thread.d.ts
+@@ -1,4 +1,13 @@
+ import type { ImageLimits, ImageProcessor, PreparedImage } from "../tools/image-processor.ts";
++/**
++ * What a host of `threadedImages` gives it beside the worker's file: `workerData`, handed to the worker as it starts
++ * (where a worker file reads what it compiles); `onFallback`, told once, with why, when no thread can start and the
++ * images are prepared on the calling thread from then on.
++ */
++export type ThreadedImagesOptions = {
++    readonly workerData?: unknown;
++    readonly onFallback?: (cause: unknown) => void;
++};
+ /** One request: the image to prepare, and its ID for the reply. */
+ export type PrepareRequest = {
+     readonly id: number;
+@@ -19,9 +28,11 @@ export type PrepareReply = {
+ /**
+  * A processor that prepares images in a worker thread running `file` (which calls `serveImages`), started on the first
+  * image and kept alive only while it prepares one; it exits `idleMs` after its last image, and the next starts a new
+- * one. Where no thread can start, it prepares them with `inProcess()` on the calling thread from then on.
++ * one. An image whose `signal` aborts ends its thread: the image rejects with the signal's reason, any other image the
++ * thread held rejects, and the next starts a new one, so nothing waits behind work that does not end. Where no thread
++ * can start, it prepares them with `inProcess()` on the calling thread from then on (`options.onFallback`).
+  */
+-export declare function threadedImages(file: URL, idleMs: number, inProcess: () => Promise<ImageProcessor>): ImageProcessor;
++export declare function threadedImages(file: URL, idleMs: number, inProcess: () => Promise<ImageProcessor>, options?: ThreadedImagesOptions): ImageProcessor;
+ /** Answers the requests of the thread's parent with `images`: the body of a worker file `threadedImages` starts. */
+ export declare function serveImages(images: ImageProcessor): void;
+ //# sourceMappingURL=thread.d.ts.map
+\ No newline at end of file
+diff --git a/dist/images/thread.js b/dist/images/thread.js
+index b1d2fa541ed8824424dfa13c9113471d72cf3035..258836e70a81ab153533f01547c143941a85e84d 100644
+--- a/dist/images/thread.js
++++ b/dist/images/thread.js
+@@ -7,28 +7,31 @@ import { parentPort, Worker } from "node:worker_threads";
+  * image and kept alive only while it prepares one; it exits `idleMs` after its last image, and the next starts a new
+  * one. Where no thread can start, it prepares them with `inProcess()` on the calling thread from then on.
+  */
+-export function threadedImages(file, idleMs, inProcess) {
++export function threadedImages(file, idleMs, inProcess, options = {}) {
+     let thread;
+     let fallback;
+     return {
+-        async prepare(bytes, mimeType, limits) {
++        async prepare(bytes, mimeType, limits, prepareOptions) {
+             if (fallback !== undefined)
+-                return (await fallback).prepare(bytes, mimeType, limits);
++                return (await fallback).prepare(bytes, mimeType, limits, prepareOptions);
+             try {
+-                thread ??= new ImageThread(file, idleMs, (exited) => {
++                thread ??= new ImageThread(file, idleMs, options.workerData, (exited) => {
+                     // An exiting thread forgets itself only: a new one may have started while it terminated.
+                     if (thread === exited)
+                         thread = undefined;
+                 });
+-                return await thread.prepare(bytes, mimeType, limits);
++                return await thread.prepare(bytes, mimeType, limits, prepareOptions?.signal);
+             }
+             catch (error) {
+                 if (!(error instanceof WorkerUnavailable))
+                     throw error;
+                 // No worker on this platform or build: prepare here from now on, with one processor however many images
+-                // were waiting for the worker.
+-                fallback ??= inProcess();
+-                return (await fallback).prepare(bytes, mimeType, limits);
++                // were waiting for the worker; the host is told once.
++                if (fallback === undefined) {
++                    fallback = inProcess();
++                    options.onFallback?.(error.cause ?? error);
++                }
++                return (await fallback).prepare(bytes, mimeType, limits, prepareOptions);
+             }
+         },
+     };
+@@ -59,11 +62,13 @@ class ImageThread {
+     #idle;
+     /** Whether the worker answered once: a failure before that means it is unavailable. */
+     #started = false;
+-    constructor(file, idleMs, onExit) {
++    /** Whether an image's signal ended it: its exit then says nothing of whether a worker can start. */
++    #ended = false;
++    constructor(file, idleMs, workerData, onExit) {
+         this.#idleMs = idleMs;
+         this.#onExit = onExit;
+         try {
+-            this.#worker = new Worker(file);
++            this.#worker = new Worker(file, workerData === undefined ? undefined : { workerData });
+         }
+         catch (error) {
+             throw new WorkerUnavailable("The image worker cannot start", { cause: error });
+@@ -81,7 +86,7 @@ class ImageThread {
+             this.#settled();
+         });
+         const fail = (error) => {
+-            const failure = this.#started
++            const failure = this.#started || this.#ended
+                 ? error
+                 : new WorkerUnavailable("The image worker cannot start", { cause: error });
+             for (const request of this.#pending.values())
+@@ -95,7 +100,8 @@ class ImageThread {
+         // that still exits.
+         this.#settled();
+     }
+-    prepare(bytes, mimeType, limits) {
++    prepare(bytes, mimeType, limits, signal) {
++        signal?.throwIfAborted();
+         const id = this.#nextId++;
+         // A copy into a buffer of its own, transferred: the caller keeps its bytes. `slice()` would not do: a Node
+         // Buffer's slice is a view of the caller's (often pooled) memory, which the transfer would detach.
+@@ -104,6 +110,22 @@ class ImageThread {
+         this.#worker.postMessage({ id, bytes: copy, mimeType, limits }, [copy.buffer]);
+         const request = Promise.withResolvers();
+         this.#pending.set(id, request);
++        // Work past its signal ends the thread: this image rejects with the signal's reason, any other the thread held
++        // rejects as the thread exits, and the next image starts a new thread.
++        if (signal !== undefined) {
++            const end = () => {
++                if (!this.#pending.has(id))
++                    return;
++                this.#pending.delete(id);
++                request.reject(signal.reason);
++                this.#ended = true;
++                // Forgotten at once, so that the next image starts a new thread rather than reach this one as it exits.
++                this.#exit();
++                void this.#worker.terminate();
++            };
++            signal.addEventListener("abort", end, { once: true });
++            void request.promise.then(() => signal.removeEventListener("abort", end), () => signal.removeEventListener("abort", end));
++        }
+         if (this.#idle !== undefined)
+             clearTimeout(this.#idle);
+         this.#idle = undefined;
+diff --git a/dist/tools/image-processor.d.ts b/dist/tools/image-processor.d.ts
+index dabe6d953bd09a2920ac3dde819759c3250e9f1f..cca2d911dc7f8ddd15a723c7b0af394fdfe7b4c1 100644
+--- a/dist/tools/image-processor.d.ts
++++ b/dist/tools/image-processor.d.ts
+@@ -39,7 +39,14 @@ export type ImageProcessor = {
+      * The image, prepared to fit `limits`, or `undefined` when it cannot be decoded or made to fit. A promise, so a
+      * processor can do the work off the event loop.
+      */
+-    prepare(bytes: Uint8Array, mimeType: string, limits: ImageLimits): Promise<PreparedImage | undefined>;
++    prepare(bytes: Uint8Array, mimeType: string, limits: ImageLimits, options?: PrepareOptions): Promise<PreparedImage | undefined>;
++};
++/**
++ * How one image is prepared. `signal`: aborted, the image's work is ended and its promise rejects with the signal's
++ * reason; a processor that works on the calling thread cannot end work under way, and is told before it starts.
++ */
++export type PrepareOptions = {
++    readonly signal?: AbortSignal;
+ };
+ /** What preparing changed, for the model: the format, and the size with the factor that maps coordinates back. */
+ export declare function preparedNotes(image: PreparedImage): string[];
+diff --git a/dist/tool-search/index.d.ts b/dist/tool-search/index.d.ts
+index ad6acf3e2c679863be80bd4059eaf6597c03fa06..ce89d08bdd4d3e3054c1231efc56771f7e7a4418 100644
+--- a/dist/tool-search/index.d.ts
++++ b/dist/tool-search/index.d.ts
+@@ -1,2 +1,2 @@
+-export { createToolSearchExtension, createToolSearchTool, DEFAULT_TOOL_SEARCH_LIMIT, TOOL_SEARCH_TOOL_NAME, type ToolSearchToolDetails, } from "./tool-search.ts";
++export { createToolSearchExtension, createToolSearchTool, DEFAULT_TOOL_SEARCH_LIMIT, searchText, TOOL_SEARCH_TOOL_NAME, type ToolSearchToolDetails, } from "./tool-search.ts";
+ //# sourceMappingURL=index.d.ts.map
+\ No newline at end of file
+diff --git a/dist/tool-search/index.js b/dist/tool-search/index.js
+index 80307813567e13fa181161101ef693d1c2657c01..b88f64a71adda412ea77f4e2ddebd3db262e3d96 100644
+--- a/dist/tool-search/index.js
++++ b/dist/tool-search/index.js
+@@ -1,2 +1,2 @@
+-export { createToolSearchExtension, createToolSearchTool, DEFAULT_TOOL_SEARCH_LIMIT, TOOL_SEARCH_TOOL_NAME, } from "./tool-search.js";
++export { createToolSearchExtension, createToolSearchTool, DEFAULT_TOOL_SEARCH_LIMIT, searchText, TOOL_SEARCH_TOOL_NAME, } from "./tool-search.js";
+ //# sourceMappingURL=index.js.map
+\ No newline at end of file
+diff --git a/dist/tool-search/tool-search.d.ts b/dist/tool-search/tool-search.d.ts
+index c97e8a752e14e92907370db6e9de53b4fac6e730..69380ac895e354d79cc317502fc94b06d00c2016 100644
+--- a/dist/tool-search/tool-search.d.ts
++++ b/dist/tool-search/tool-search.d.ts
+@@ -5,6 +5,14 @@ export declare const DEFAULT_TOOL_SEARCH_LIMIT = 8;
+ export type ToolSearchToolDetails = {
+     loaded: string[];
+ };
++/**
++ * Search text of a tool, as `tool_search` gives the ranker it (`SearchDocument.text` of `@earendil-works/pi-durable/search`):
++ * its description and its parameters' names and descriptions, following local `$ref`s; the ranker reads the name.
++ */
++export declare function searchText(tool: {
++    readonly description: string;
++    readonly parameters: object;
++}): string;
+ export declare function createToolSearchTool(): ToolRegistration<import("@earendil-works/pi-schema").Schema<{
+     query: string;
+     limit?: number | undefined;
+diff --git a/dist/tool-search/tool-search.js b/dist/tool-search/tool-search.js
+index 117f75ef28403b6c78ee31dc87a0223746c70aa5..e56994afa005929017157e54f2735abc39dfa465 100644
+--- a/dist/tool-search/tool-search.js
++++ b/dist/tool-search/tool-search.js
+@@ -50,7 +50,7 @@ function schemaText(schema, root, parts, seen) {
+     }
+ }
+ /** Search text of a tool: its description and its parameters' names and descriptions; the ranker reads the name. */
+-function searchText(tool) {
++export function searchText(tool) {
+     const parts = [tool.description];
+     schemaText(tool.parameters, tool.parameters, parts, new Set([tool.parameters]));
+     return parts.filter((part) => part.trim() !== "").join(" ");

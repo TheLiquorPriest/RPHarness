@@ -18,6 +18,7 @@ import type { Guidance } from "../files/api";
 import type { Words } from "../tools/kit";
 import type { PullSizes } from "../tools/pull";
 import type { Settings } from "./settings";
+import { charsFor } from "../model/tokens";
 
 /** One line of a thing's outline: the line of the text it stands at, where it has one; what it says; and what it counts, where it counts something. */
 export interface OutlineItem {
@@ -94,7 +95,7 @@ export interface DoorTerms {
 
 /** The characters what a call asked is held to: an even share of the door's own characters. */
 export function lineChars(terms: DoorTerms): number {
-  return Math.max(1, Math.floor((terms.tokens * terms.ratio) / Math.max(1, terms.outlineLines ?? 1)));
+  return Math.max(1, Math.floor(charsFor(terms.tokens, terms.ratio) / Math.max(1, terms.outlineLines ?? 1)));
 }
 
 /** The outline's lines as the words lay them (`door_outline`, each `door_outline_item`, then `door_outline_more`): none where the text shows no shape. */
@@ -107,11 +108,6 @@ export function outlineLines(words: Words, text: string, terms: DoorTerms): stri
   const lines = shown.map((item) => words("door_outline_item", { ...(item.line !== undefined ? { line: item.line } : {}), text: each === null ? item.text : heldTo(item.text, each), ...(item.count !== undefined ? { count: item.count } : {}) }));
   const left = items.length - shown.length;
   return [words("door_outline"), ...lines, ...(left > 0 ? [words("door_outline_more", { left })] : [])].filter((line): line is string => line !== undefined && line !== "");
-}
-
-/** Whether a text of `chars` characters is past a door of `tokens`, counted at `ratio`. */
-export function pastDoor(chars: number, tokens: number, ratio: number): boolean {
-  return Math.ceil(chars / ratio) > tokens;
 }
 
 /** A tool's door in tokens: its own where one is set or shipped (`results.door.<tool>`; none: laid whole), else the door for every tool (`results.doorTokens`); undefined: its answers are laid whole. */
@@ -128,7 +124,7 @@ export function pullSizes(settings: Pick<Settings, "partTokens" | "doorTokens" |
 
 /** The rescue a window of an agent's is opened with (`WindowDeps.rescue`): the door's line its gate makes for an answer of the agent's, with the file it names, and what its gate says of the answers so turned. */
 export function rescueOf(gate: ToolGate, agent: AgentRef): NonNullable<WindowDeps["rescue"]> {
-  return { line: async (call, text, scale) => gate.door?.({ agent, ...call }, text, scale), told: async (items) => gate.rescued?.(items) };
+  return { line: async (call, text, size, scale) => gate.door?.({ agent, ...call }, text, size, scale), told: async (items) => gate.rescued?.(items) };
 }
 
 /** What an agent's gate goes by of that agent (`GateDeps`): the ratio it is counted at, the tools it holds or reaches, and whether its own schema of a tool has an argument. */

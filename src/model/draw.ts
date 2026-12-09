@@ -41,6 +41,7 @@ import { providerIdOf } from "./book";
 import { type CallDeps, sleepOn, throttleOf } from "./call";
 import { askedWait, type CallFailure, failureOf, retried, retriesOf, retryTermsOf, retryWait } from "./failure";
 import { kindOf, type ProviderKind } from "./kinds";
+import { charsTokens } from "./tokens";
 import { unmadeIn } from "./unmade";
 import { failureWords, REDIRECT_REFUSED, redact } from "./words";
 
@@ -161,8 +162,8 @@ export function drawsOn(deps: CallDeps, connection: Connection, kind: ProviderKi
     const sent: ImageModel<ImageApi> = { ...model, provider: kind.id, baseUrl };
     const { [PICTURE_CALL]: _record, ...rest } = (options ?? {}) as ImagesOptions & Record<string, unknown>;
     const isPriced = priced(model);
-    // A place among its calls at once and room in its minute, its prompt's tokens estimated as every call's are; pictures given count as nothing, as the estimate cannot know them.
-    const estimate = Math.ceil(context.input.reduce((n, part) => n + (part.type === "text" ? part.text.length : 0), 0) / settings.charsPerToken);
+    // A place among its calls at once and room in its minute, its prompt's tokens by the one count at its connection's ratio; pictures given count as nothing, as the estimate of a picture to be drawn from cannot know them.
+    const estimate = charsTokens(context.input.reduce((n, part) => n + (part.type === "text" ? part.text.length : 0), 0), deps.ratioOf(connection.name) ?? settings.charsPerToken);
     const forever = new AbortController().signal;
     const taken = await deps.throttles.take(connection.id, throttleOf(settings, connection), estimate, signal ?? forever, (wait) => {
       const from = deps.now();

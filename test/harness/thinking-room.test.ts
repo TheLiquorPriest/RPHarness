@@ -2,7 +2,7 @@
 // the run reaches it: a limit's (the tokens a turn may still write), as the model's longest reply's and
 // the call's own are held at the model layer (test/model/calls.test.ts). Sent as set where the room
 // holds it beside the 1,024 a reply keeps; held back to what the room holds; where that is under
-// 1,024, the request is the one with nothing set. Every text and key is invented.
+// 1,024, the call goes without thinking, within its room. Every text and key is invented.
 import { afterEach, expect, test } from "bun:test";
 import { anthropicStream, anthropicTurn } from "../model/support";
 import { request, type Stage, stage, USER } from "./support";
@@ -34,15 +34,15 @@ async function sent(tokensOut: number, set?: number): Promise<string> {
   return `${String(body?.max_tokens)}/${String(thinking?.budget_tokens)}`;
 }
 
-test("under a limit's room: held in full, held back, or as with nothing set", async () => {
+test("under a limit's room: held in full, held back, or without thinking within the room", async () => {
   // Held in full: 6,000 at 7,025, and 900 (under the least) at 3,000.
   expect(await sent(7_025, 6_000)).toBe("7025/6000");
   expect(await sent(3_000, 900)).toBe("3000/900");
   // Held back to what the room holds beside the 1,024 a reply keeps.
   expect(await sent(3_000, 6_000)).toBe("3000/1976");
   expect(await sent(20_000, 20_000)).toBe("20000/18976");
-  // 1,500 holds 476, under the least: the request is the one with nothing set (pi-ai's own number for the level, on top of the room).
-  expect(await sent(1_500)).toBe("17884/16384");
-  expect(await sent(1_500, 6_000)).toBe("17884/16384");
-  expect(await sent(1_500, 900)).toBe("17884/16384");
+  // 1,500 holds 476, under the least: the call goes without thinking, its room the limit's, never pi-ai's own number on top of it.
+  expect(await sent(1_500)).toBe("1500/undefined");
+  expect(await sent(1_500, 6_000)).toBe("1500/undefined");
+  expect(await sent(1_500, 900)).toBe("1500/undefined");
 });

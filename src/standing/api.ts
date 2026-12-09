@@ -9,12 +9,12 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AgentRef, LimitHit, PromptMessage, RunScope, Sampling, Scope, SentItem, SessionAtWork, StandingView, StretchStatus, StretchView, Usage } from "../contract/index";
 import type { TeamLoops } from "../agents/team";
-import type { RoleMark } from "../harness/prompt";
+import type { PictureFit, RoleMark } from "../harness/prompt";
 import type { Placed } from "../harness/window";
 import type { Budget } from "../loop/budget";
 import type { PlaceLine } from "../loop/line";
 import type { TextChannel } from "../loop/channel";
-import type { AgentRunner } from "../loop/runner";
+import type { AgentRunner, WorkOptions } from "../loop/runner";
 import type { ParentCall, RunTrace } from "../loop/trace";
 import type { LoopMaker, LoopToolResult } from "../loop/types";
 import type { KeptWindow, Window, WindowDeps } from "../loop/window";
@@ -65,6 +65,8 @@ export interface StretchEnd {
   words: string;
   window?: { tokens: number; of: number | null };
   error?: string;
+  /** Its input was taken out of its work before any request of it went (a piece refused for its size as its first request was about to go): what it took goes back to the inbox, as for one whose input was never laid. */
+  givenBack?: true;
 }
 
 /** One stretch as the session's record keeps it. */
@@ -189,7 +191,7 @@ export interface StretchInput {
    * reply's longest answer and the prefilled start, which is laid after the work while the stretch
    * has written nothing yet. The definition's `prompt:*` items are not handed besides.
    */
-  fixed?: { messages: readonly PromptMessage[]; mark?: RoleMark; prompt?: TurnPrompt; sampling?: Sampling; maxTokens?: number; prefill?: string };
+  fixed?: { messages: readonly PromptMessage[]; mark?: RoleMark; fit?: PictureFit; prompt?: TurnPrompt; sampling?: Sampling; maxTokens?: number; prefill?: string };
   /** Where its text goes as it streams, where it writes the turn's reply (a writer's stretch). */
   channel?: TextChannel;
   /** Whether a warm read of its agent's request is still made once the stretch has ended (the turn's writer between its `write_reply` calls), asked when the read falls due. Absent: only while the stretch is under way. */
@@ -209,6 +211,8 @@ export interface MadeStretch {
   items: HandedItems;
   /** Its input, `handed` and its inbox's words, as the message its work starts from: each item it is handed in it a thing of its window, one given at hand its line. */
   input?(text: string): Promise<AgentMessage>;
+  /** The room its first request, the work its conversation goes on from and its input among it, is weighed against as it is about to go, once its run's point did what it does (`WorkOptions.room`); none where its model's window is not known. */
+  room?: WorkOptions["room"];
   /** Kept warm after the stretch by whoever made it (`StretchInput.warmBetween`): the stretch's end does not end its session with the model layer, the maker does, or, where the maker let it go while the stretch was at work (`StandingApi.cold`), the stretch's end. */
   warmAfter?: boolean;
 }

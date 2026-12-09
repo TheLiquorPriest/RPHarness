@@ -26,7 +26,9 @@ import { FileSink, guardedFile, guardedLive } from "../loop/telemetry-guard";
 import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { Models } from "@earendil-works/pi-ai";
+import type { ImageProcessor } from "@earendil-works/pi-durable/tools";
 import type { ApprovalSettled, ApprovalsPort, DurablePort, Log, RunScope, StoreCopy } from "../contract";
+import type { DataMisfit } from "../loop/check";
 import { Seat, type SeatOptions, type SeatTelemetry } from "./seat";
 import { copyDatabase, copyShared, openBunSqlite } from "./sqlite";
 
@@ -112,6 +114,8 @@ function realFile(file: string, make: boolean): string {
 export class Seats {
   readonly #port: DurablePort | undefined;
   readonly #log: Log;
+  /** The tools whose data did not fit their schema, said once each in this process. */
+  readonly #misfits = new Set<string>();
   /** Each root session held at least once, by its owner, and its database's real path: what `live` asks without asking the port, so a look at a session makes nothing. */
   readonly #files = new Map<string, string>();
   /** The real paths of the seats this harness opened or held, which its close closes where nothing holds them. */
@@ -130,7 +134,11 @@ export class Seats {
   readonly #telemetry: TelemetryContext | undefined;
 
   /** `port`: the host's place for each root session's database; none, and every seat is in memory. `models`: each user's pi-ai models (the model source's `models`). */
-  constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options), models?: (user: string) => Models, approvals?: ApprovalsPort, telemetry?: TelemetryContext) {
+  /** The harness's picture processor for each user, which each of his seats fits its calls' pictures with (`SeatOptions.pictures`). */
+  readonly #pictures: ((user: string) => ImageProcessor) | undefined;
+
+  constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options), models?: (user: string) => Models, approvals?: ApprovalsPort, telemetry?: TelemetryContext, pictures?: (user: string) => ImageProcessor) {
+    this.#pictures = pictures;
     this.#port = port;
     // Nothing reaches the host's telemetry but through the harness's own context (`telemetry-guard.ts`); one the harness made already is that context.
     this.#telemetry = telemetry !== undefined ? guardedLive(telemetry, (text, fields) => log.warn(text, fields), () => this.latest.telemetry?.sinkWaitMs) : undefined;
@@ -215,6 +223,13 @@ export class Seats {
     };
   }
 
+  /** A tool gave data that does not fit its schema to a model's call: the value was dropped, the model's answer stands; said once for the tool. */
+  #misfit(tool: string, misfit: DataMisfit): void {
+    if (this.#misfits.has(tool)) return;
+    this.#misfits.add(tool);
+    this.#log.warn("A tool's data did not fit the schema the tool declares for it and was left out; the words of its answer went to the model as they were.", { tool, at: misfit.at, kind: misfit.kind });
+  }
+
   /** A warm read's or a picture's spend that could not be kept with its conversation, in the log. */
   #unkept(conversation: number, of: "warm" | "picture", error: unknown): void {
     const fields = { conversation, error: error instanceof Error ? error.message : String(error) };
@@ -277,7 +292,9 @@ export class Seats {
         progressMs: settings.progressMs,
         persistWithinMs: settings.persistWithinMs,
         ...this.#modelsOf(owner.user),
+        ...(this.#pictures !== undefined ? { pictures: this.#pictures(owner.user) } : {}),
         unkept: (conversation, of, error) => this.#unkept(conversation, of, error),
+        misfit: (tool, misfit) => this.#misfit(tool, misfit),
         report: (report) => this.#log.warn("pi durable reported a failure in a session's seat in memory.", { session: owner.session, kind: report.kind, error: report.error instanceof Error ? report.error.message : String(report.error) }),
       });
       open = opening;
@@ -342,8 +359,10 @@ export class Seats {
         ...(settings.checkpointPages !== undefined ? { checkpointPages: settings.checkpointPages } : {}),
         ...(readOnly ? { readOnly: true } : {}),
         ...this.#modelsOf(owner.user),
+        ...(this.#pictures !== undefined ? { pictures: this.#pictures(owner.user) } : {}),
         takenUp: (kind) => settings.resumeJobs && kind === "rph.job",
         unkept: (conversation, of, error) => this.#unkept(conversation, of, error),
+        misfit: (tool, misfit) => this.#misfit(tool, misfit),
         lost: (conversation, kind, model) => this.#log.warn("A run taken up after a restart was ended: the model it ran on is no longer among its user's. What it was part of goes on in a new run, on the model its agent has now.", { file, conversation, ...(kind !== undefined ? { owner: kind } : {}), model }),
         ended: (conversation, kind, earlier) =>
           this.#log.warn(earlier ? "A run an earlier build left at work was ended as its database was opened; the turn, job, talk or standing session it was part of goes on from its record, where it can still be gone on with." : "A run a restart cut off was ended when its database was opened again: nothing takes it up after a restart.", { file, conversation, ...(kind !== undefined ? { owner: kind } : {}) }),

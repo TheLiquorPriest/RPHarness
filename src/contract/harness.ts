@@ -1294,15 +1294,16 @@ export interface TalkView {
  * One entry of a thread, read from the work its database keeps: the user's message (one given while
  * the agent worked marked `steer` or `followUp`, as it joined; one no run took, `unanswered`: it was
  * stopped before its run took it, or the run failed or was cut off first, and the thread's next run
- * takes it first, with it in view), the agent's answer with its thinking (`error` where the answer
- * ended in a failure or was stopped), or one of its tool calls with its arguments and its answer
- * (`error` where the call failed or was cut off; `answer` is empty while it runs). `agent` is the
- * thread's agent, by its definition (`AgentRef.id` is it too). `id` is the entry's own, and a page
- * of entries starts before one (`TalksApi.read`). Every message the user sent is an entry, whatever
- * its run did.
+ * takes it first, with it in view; one not sent to the agent, `tooLarge`: the request it began came to
+ * `size` tokens, past its model's room of `room`, and no run takes it), the agent's answer with its
+ * thinking (`error` where the answer ended in a failure or was stopped), or one of its tool calls with
+ * its arguments and its answer (`error` where the call failed or was cut off; `answer` is empty while
+ * it runs). `agent` is the thread's agent, by its definition (`AgentRef.id` is it too). `id` is the
+ * entry's own, and a page of entries starts before one (`TalksApi.read`). Every message the user sent
+ * is an entry, whatever its run did.
  */
 export type TalkEntry = { id: string; at: number } & (
-  | { kind: "user"; text: string; steer?: true; followUp?: true; unanswered?: true }
+  | { kind: "user"; text: string; steer?: true; followUp?: true; unanswered?: true; tooLarge?: { size: number; room: number } }
   | { kind: "agent"; agent: AgentRef; text: string; thinking?: string; error?: true }
   | { kind: "tool"; agent: AgentRef; call: string; tool: string; arguments: JsonValue; answer: string; error?: true }
 );

@@ -1,7 +1,8 @@
 // What the agent runner takes and gives, beyond the contract's own types.
 import type { AgentEvent, AgentMessage, AgentOptions, StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { Api, Message, Model, Tool, Usage as PiUsage } from "@earendil-works/pi-ai";
-import type { AgentRef, AgentStatus, ApprovalAnswer, CallFailureKind, CallPermission, CallRefusal, Clock, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, RequestPartKind, RunScope, Sampling, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
+import type { Api, ImageContent, Message, Model, Tool, Usage as PiUsage } from "@earendil-works/pi-ai";
+import type { EstimateOptions } from "@earendil-works/pi-ai/utils/estimate";
+import type { AgentRef, AgentStatus, ApprovalAnswer, CallFailureKind, CallPermission, CallRefusal, Clock, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, RequestPartKind, RunScope, Sampling, TodoItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
 import type { RetryTerms } from "../model/failure";
 import type { NextModel } from "../model/source";
 import type { ConnectionRatios } from "../model/ratio";
@@ -22,6 +23,8 @@ export type Joins = "steer" | "follow-up";
  * holds in memory, with the same hooks and events.
  */
 export interface AgentLoop {
+  /** What its agent keeps for its work in documents of its conversation: `todo`'s list and `workflow`'s choices. */
+  readonly kept: KeptDocs;
   readonly state: {
     messages: AgentMessage[];
     readonly model: Model<Api>;
@@ -45,6 +48,14 @@ export interface AgentLoop {
    * carrier's call while this process lasts, and with the call's own record after a restart).
    */
   found(callId: string, tool: LoopHeldTool, args: JsonObject): Promise<FoundCall>;
+  /**
+   * Makes `tools`, loaded by a search, tools of the agent's own besides its list: each registered and
+   * enabled for its conversation (`offer` offers them to its model). Gives each as its request
+   * declares it, in order.
+   */
+  load(tools: readonly LoopHeldTool[]): Promise<Tool[]>;
+  /** The tools loaded by search its model is offered now besides its own, by name, in order: every other is let go. */
+  offer(names: readonly string[]): Promise<void>;
   /** Where the loop's count of the same call in a row (`limits.repeats`) is kept for `agent` of `run`, so a restart finds it as it stood. */
   repeats(run: string, agent: string): RepeatsKept;
   /**
@@ -70,16 +81,21 @@ export interface AgentLoop {
   spent?(usage: PiUsage, aside: SpentAside): void;
 }
 
+/** What the runner makes its loop with: pi-agent-core's `AgentOptions`, and the count its agent's requests are made at, as it stands each time it is asked (`estimate`: its connection's characters to a token, a picture at `tokens.pictureTokens`), which a seat gives Pi Durable with its model. */
+export type LoopOptions = AgentOptions & { estimate?(): EstimateOptions };
+
 /** What spent outside an agent's runs' requests, and the model it was asked of where that is not its conversation's (`AgentLoop.spent`). */
 export type SpentAside = { of: "warm" } | { of: "picture"; model: string };
 
 /**
- * Makes the loop an agent runs on, from the options the runner makes for its work (pi-agent-core's
- * `AgentOptions`: its request hook, its stream, its end of a round), the tools it holds, and the
- * runner's steps around each call (`LoopCalls`), which the loop's engine runs each call through; and
- * how each run of its work is made in its agent's span (`AgentSpan`), where its seat keeps telemetry.
+ * Makes the loop an agent runs on, from the options the runner makes for its work (`LoopOptions`:
+ * pi-agent-core's `AgentOptions`, its request hook, its stream, its end of a round, and its count),
+ * the tools it holds, and the runner's steps around each call (`LoopCalls`), which the loop's engine
+ * runs each call through; and how each run of its work is made in its agent's span (`AgentSpan`),
+ * where its seat keeps telemetry. `held`: the work the loop starts holding, where it goes on with a
+ * conversation's earlier work (its next request carries it), which its start is checked with.
  */
-export type LoopMaker = (options: AgentOptions, tools: readonly LoopHeldTool[], calls: LoopCalls, span?: AgentSpan) => AgentLoop;
+export type LoopMaker = ((options: LoopOptions, tools: readonly LoopHeldTool[], calls: LoopCalls, span?: AgentSpan) => AgentLoop) & { readonly held?: readonly AgentMessage[] };
 
 /**
  * A tool as a loop is handed it: as its agent holds it (its description and schema, the arguments
@@ -93,6 +109,8 @@ export interface LoopHeldTool extends Declaration {
   sequential?: true;
   /** A call a crash cut off may simply run again (`LoopTool.replay`). */
   replay?: "safe";
+  /** The schema of the data its answers give a program that calls it (`LoopTool.dataSchema`). */
+  dataSchema?: JsonSchema;
   /** The arguments its schema leaves out of what the agent is handed, dropped from a call that sends them anyway (`LoopTool.leftOut`). */
   leftOut?: readonly string[];
   /** The arguments the harness added to its schema (`whole`, `into`), taken out of a call before its tool runs (`LoopTool.added`). */
@@ -112,7 +130,8 @@ export type CallBefore = { block: true } | { sleep: string[] } | { args: JsonObj
  * agent holds no tool of its name (`unavailable`), its arguments did not fit (`invalid`), the steps
  * before it blocked it (`blocked`), or its tool failed in a way the engine answered itself (`failed`).
  */
-export type CallEnding = { ran: ToolContent[]; isError: boolean } | { not: "unavailable" | "invalid" | "blocked" | "failed" };
+/** How a call ended: its tool ran, with what it gave (`pictures`: its pictures were fitted to what the agent's model takes, how many it holds now and how many were left out), or it did not run, and why. */
+export type CallEnding = { ran: ToolContent[]; isError: boolean; pictures?: { fitted: number; left: number } } | { not: "unavailable" | "invalid" | "blocked" | "failed" };
 
 /** What the model reads of a call, whether it failed, what the tool gave beside it, and whether the call ends the agent's work (a question, `ask_author`). */
 export interface CallAnswer {
@@ -194,6 +213,48 @@ export interface LoopToolCtx extends ToolCtx {
   pictured?(usage: PiUsage, model: string): void;
   record?(event: TraceEvent): void;
   model?: Model<Api>;
+  /** Where the agent's model loads the tools `tool_search` finds: those it loaded, and its hand on them. Absent on any other model. */
+  loads?: LoadedTools;
+  /** What the agent keeps for its work in documents of its conversation (`AgentLoop.kept`). Absent where a tool is run apart from any agent's loop. */
+  kept?: KeptDocs;
+}
+
+/** A tool a search loaded for an agent (`LoadedTools`). */
+export interface LoadedTool {
+  name: string;
+  /** Its declaration's size, in tokens at the agent's ratio. */
+  tokens: number;
+  /** How many of the agent's calls have gone since it was loaded. */
+  age: number;
+  /** Offered to its model now; else let go. */
+  offered: boolean;
+  /** The agent's note, where it let it go with one. */
+  note?: string;
+}
+
+/**
+ * An agent's tools loaded by search, on a model that takes tools added in the middle of a
+ * conversation (`toolChangesOf`): what `tool_search` loads beside and `window` lists, lets go of and
+ * brings back. Each change stands from the agent's next request, a system message after its work.
+ */
+export interface LoadedTools {
+  /** How its model takes the change: in its place in the conversation, where the cache reads it (`native`), or folded into the list its requests open with (`additions`). */
+  readonly changes: "native" | "additions";
+  /** Each tool loaded, in the order loaded. */
+  list(): LoadedTool[];
+  /**
+   * Of `names`, a search's finds, those it loads: each not offered now and not claimed by another
+   * search already, claimed by this one at once, so that two searches of one answer that show the
+   * same tool load it once and the second says it is loaded already.
+   */
+  claim(names: readonly string[]): string[];
+  /**
+   * Lets go of `name` (`offered` false), with the agent's note and the line it stands as where it
+   * gave one (`noted`), or offers it again: what the change spares each later call (less than 0 where
+   * it adds), what the next call writes again from the first message it moves on, the block the
+   * change is sent in, and the note's line, each in tokens at the agent's ratio, as its work stands.
+   */
+  offer(name: string, offered: boolean, noted?: { note: string; line: string }): Promise<{ spared: number; following: number; block: number; line: number }>;
 }
 
 /**
@@ -203,6 +264,14 @@ export interface LoopToolCtx extends ToolCtx {
 export interface LoopTool {
   name: string;
   description: string;
+  /** Its description for an agent whose model loads the tools `tool_search` finds, where its file says something else then (`ToolText.describedWith`). */
+  describedWith?(fields: { loads: boolean }): string;
+  /**
+   * A searcher's (`tool_search`): the tool of `name` within its agent's reach now, as a search finds
+   * it, to load (none where it reaches none of that name). A tool it loaded is the agent's own from
+   * then on, and is found again by its name when the agent's work is taken up.
+   */
+  finds?(name: string, agent: AgentRef, scope: RunScope): Promise<LoopTool | undefined>;
   /** Its arguments, as an object schema: the model is told them as they are, and the tool is called with them. */
   parameters: JsonSchema;
   run(args: JsonValue, ctx: LoopToolCtx): Promise<LoopToolResult>;
@@ -225,6 +294,8 @@ export interface LoopTool {
    * such a call is answered as cut off, and never runs again.
    */
   replay?: "safe";
+  /** The schema of the data every answer of it not marked an error gives a program that calls it (`ToolResult.data`): Pi's `structuredOutputSchema`. */
+  dataSchema?: JsonSchema;
   /**
    * Carries a call of another tool (`tool_use`): the tool it carries runs through
    * `AgentRunner.runAs`, gated, ruled on and traced as itself, so the carrier itself is never gated
@@ -281,6 +352,37 @@ export interface RepeatsRow {
  * write, by its call) and before the engine records that thing as done, so that a kill on either
  * side leaves it saying no more and no less than happened.
  */
+/**
+ * What an agent keeps for its work in a document of its conversation, so that a restart finds it as it
+ * stood, a fork of the conversation has it as it stood at the fork, and a handoff or a compaction
+ * leaves it be. Its work is the turn it is part of, whatever run of the turn (a turn gone on with is the
+ * same turn under a new run), or else its run (a job's, a talk's): read for other work, it is as
+ * nothing was written.
+ */
+export interface Kept<T> {
+  /** As it stands for the work of `at` (a call's `ToolCtx`, or a runner's scope and run). */
+  now(at: KeptAt): T;
+  /** Written for the work of `at`, in the call being run where there is one. */
+  write(at: KeptAt, value: T): Promise<void>;
+}
+
+/** Whose work a kept document is read or written for: the scope (its turn, where it has one) and the run. */
+export type KeptAt = { scope: RunScope; run: string };
+
+/** What `workflow` keeps of an agent's run: the workflow it follows now, those whose body it was given, and the skills their phases gave it whole. */
+export interface WorkflowKept {
+  chosen?: string;
+  loaded: readonly string[];
+  skills: readonly string[];
+}
+
+/** The documents of an agent's conversation that its own tools keep (`AgentLoop.kept`). */
+export interface KeptDocs {
+  /** `todo`'s list. */
+  todo: Kept<readonly TodoItem[]>;
+  workflow: Kept<WorkflowKept>;
+}
+
 export interface RepeatsKept {
   /** The writes of the run kept so far, and the agent's row: the answer it last counted, each of that answer's calls' counts, and the row after it (none: no row). */
   read(): Promise<{ wrote: number; answer?: string; counts?: Record<string, CallCounts>; after?: RepeatsRow }>;
@@ -293,6 +395,8 @@ export interface RepeatsKept {
 export interface LoopToolResult extends ToolResult {
   /** The call waits on this task of its engine's (a found tool's call it started) and is run again once that has ended: it has no answer yet. */
   parked?: number;
+  /** The tools a search found to load for its agent (`tool_search`, on a model that loads them): from its next call each is one of its own. */
+  load?: readonly LoopTool[];
   /**
    * Ends the agent's work with this question for whoever started it (`ask_author`, §10.5): the
    * outcome is `asked`, and the next message the agent is given becomes this call's answer. A
@@ -417,10 +521,12 @@ export interface ToolGate {
   /**
    * The line an answer of this call is turned into where the rescue lets it go (release 3.2.2's
    * means, section 2.3): the door's line and outline, naming the file its whole stands in, with the
-   * size and outline of what that file holds; and that file. Absent, or undefined: no line would be
-   * true of it, and it stays as it is.
+   * size and outline of what that file holds, and the file each of its pictures is kept in beside it;
+   * and that file. `size`: the answer as the request counts it, its pictures among it (`AnswerSize`),
+   * which is what the door weighs. Absent, or undefined: no line would be true of it (among them an
+   * answer whose pictures could not all be kept), and it stays as it is.
    */
-  door?(call: GateCall, text: string, scale?: number): Promise<{ text: string; path: string } | undefined>;
+  door?(call: GateCall, text: string, size: AnswerSize, scale?: number): Promise<{ text: string; path: string } | undefined>;
   /** What the agent is told when the rescue turned answers into their lines, each by its name and the file its line names. Absent, or undefined: nothing is told. */
   rescued?(items: readonly { name: string; path: string }[]): Promise<string | undefined>;
   /**
@@ -430,6 +536,12 @@ export interface ToolGate {
    * is laid again of a thing that has not changed is the same bytes. Absent, or undefined: it is given whole.
    */
   attached?(name: string, text: string, atHand: boolean, ratio?: number): Promise<string | undefined>;
+}
+
+/** An answer's size as the request counts it: its tokens, its pictures among them at `tokens.pictureTokens` each, and the pictures it holds. */
+export interface AnswerSize {
+  tokens: number;
+  pictures: readonly ImageContent[];
 }
 
 /** What one model call is sent with besides its messages, decided in pi's request hook before that request alone. */
@@ -447,6 +559,8 @@ export interface CallSettings {
 export interface CallTerms {
   /** Characters per token on a connection that has reported no call (`tokens.charsPerToken`). */
   charsPerToken: number;
+  /** The tokens a picture counts as in every count of the harness's, whatever the characters to a token (`tokens.pictureTokens`). */
+  pictureTokens: number;
   /** The ratio each connection's own reports show (`model/ratio.ts`): asked before `charsPerToken`, and told each call its provider reported. Absent: every count is at `charsPerToken`. */
   ratios?: ConnectionRatios;
   /** The least room an answer is given (`limits.minAnswerTokens`): with less left under a limit, no call is made. */
@@ -640,6 +754,8 @@ export interface AgentOutcome {
    * provider gave where one reached RPH and the connection the last try was made on.
    */
   broke?: { failure: CallFailureKind; tries: number; category?: string; connection?: string };
+  /** For `failed`: a start that goes on from earlier work whose first request was past its room once its point had done its work (`WorkOptions.room`), not sent; its size and the room. `error` says so in the words of a start refused for its size. */
+  tooLarge?: { start: number; room: number };
   /** The text of its last message: a sub-agent's answer. Empty when it stopped first, or when its last call broke off. */
   text: string;
   /** For `limit` and `stopped`: what it had done by then: how many of its tool calls had finished, and the text of its last whole message (empty where it wrote none). */

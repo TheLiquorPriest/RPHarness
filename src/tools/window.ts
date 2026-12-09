@@ -5,14 +5,20 @@
 // decides nothing for the agent: a change that cannot be made says why. Its answers are the lines of
 // `.prompts/window.md`; its description and arguments are `.tools/window.md`.
 //
+// On a model that loads the tools `tool_search` finds (`LoopToolCtx.loads`), each tool it loaded is
+// a thing of the window too, `tool:<name>`: listed after the rest, let go of (no longer offered to
+// the model) and brought back (offered again) as the others are, each change standing from the next
+// request; what it spares and costs is said by how the model takes it. A handoff keeps them.
+//
 // Shared windows (release 1.2.2's design, section 6) are rooms it opens into its own window (`open`,
 // `close`) and, as their owner, makes, locks and changes the members of (`make`, `lock`, `members`);
 // what one call asks of them is done first, in that order, then what it asks of its own window.
 import type { AgentRef, JsonObject, JsonValue } from "../contract";
+import type { LoadedTools } from "../loop/types";
 import type { Asked, LedgerRow, Window, WindowAsk } from "../loop/window";
 import type { SharedWindows, WindowAnswer, WindowLife, WindowMember } from "../windows/api";
 import { listOnce } from "../files/template";
-import { answer, argumentsOf, fieldsOf, type OwnTool, text, type ToolText, type Words } from "./kit";
+import { answer, argumentsOf, DATA, fieldsOf, type OwnTool, text, type ToolText, type Words } from "./kit";
 
 /** The tool's name, and its family's. */
 export const WINDOW = "window";
@@ -179,9 +185,67 @@ function rowFields(row: LedgerRow): JsonObject {
   };
 }
 
-/** What a call's changes come to, as lines: each change, the handoff, and what they spare and cost; each line given the fields it says. */
-function said(asked: Asked, words: Words, weights: { cached: number; write: number }): string[] {
+/** The prefix of a tool a search loaded, as the window names it. */
+const TOOL = "tool:";
+
+/** The tool a window name names, where it is one a search loaded (`tool:<name>`). */
+function toolOf(name: string): string | undefined {
+  const written = name.trim();
+  return written.startsWith(TOOL) ? written.slice(TOOL.length).trim() : undefined;
+}
+
+/** A tool a search loaded, as the list's line for it says it. */
+function toolRow(tool: ReturnType<LoadedTools["list"]>[number]): JsonObject {
+  return { name: `${TOOL}${tool.name}`, tokens: tool.tokens, age: tool.age, loaded: true, [tool.offered ? "carried" : "let_go"]: true, ...(tool.note !== undefined ? { note: tool.note } : {}) };
+}
+
+/** What a call's changes of loaded tools come to: each change's lines, what they spare each later call and what the next writes again, and whether any was made. */
+interface ToolsDone {
+  lines: string[];
+  spared: number;
+  following: number;
+  /** A change was made; one on a model that takes it in its place says its cost itself (`native_change`), and is not summed. */
+  made: boolean;
+  summed: boolean;
+}
+
+/** Lets go of and brings back the loaded tools a call asks for, in the order asked: each refused as any thing is, else put in place from the next request. */
+async function toolsChanged(asks: readonly { op: "let_go" | "bring_back"; name: string; note?: string }[], loads: LoadedTools | undefined, words: Words): Promise<ToolsDone> {
+  const done: ToolsDone = { lines: [], spared: 0, following: 0, made: false, summed: false };
+  const asked = new Set<string>();
+  for (const { op, name, note } of asks) {
+    const shown = name.trim();
+    const bare = toolOf(shown) ?? "";
+    const tool = loads?.list().find((one) => one.name === bare);
+    const refused = asked.has(bare) ? "twice" : tool === undefined ? "unknown" : op === "let_go" && !tool.offered ? "already" : op === "bring_back" && tool.offered ? "not_let_go" : undefined;
+    if (refused !== undefined || tool === undefined || loads === undefined) {
+      done.lines.push(words(refused ?? "unknown", { name: shown }) ?? "");
+      continue;
+    }
+    asked.add(bare);
+    const noted = note === undefined ? undefined : { note, line: words("note_line", { name: shown, tokens: tool.tokens, note }) ?? "" };
+    const got = await loads.offer(bare, op === "bring_back", noted);
+    done.made = true;
+    done.lines.push(words(op === "bring_back" ? "tool_back" : noted !== undefined ? "tool_noted" : "tool_let_go", { name: shown, tokens: tool.tokens, ...(noted !== undefined ? { line: got.line } : {}) }) ?? "");
+    if (loads.changes === "native") done.lines.push(words("native_change", { tokens: got.block }) ?? "");
+    else {
+      done.spared += got.spared;
+      done.following = Math.max(done.following, got.following);
+      done.summed = true;
+    }
+  }
+  done.lines = done.lines.filter((line) => line !== "");
+  return done;
+}
+
+/** What a call's changes come to, as lines: each change, then the loaded tools' (`tools`), the handoff, and what they spare and cost together; each line given the fields it says. */
+function said(asked: Asked | undefined, tools: ToolsDone, loaded: string[], words: Words, weights: { cached: number; write: number }): string[] {
   const out: (string | undefined)[] = [];
+  if (asked === undefined) {
+    out.push(...tools.lines);
+    if (tools.summed) out.push(summary(tools.spared, tools.following, words, weights));
+    return out.filter((line): line is string => line !== undefined && line !== "");
+  }
   for (const change of asked.changes) {
     if (!change.ok) {
       out.push(words(change.why, { name: change.name, ...(change.within !== undefined ? { within: change.within } : {}) }));
@@ -192,15 +256,37 @@ function said(asked: Asked, words: Words, weights: { cached: number; write: numb
     else if (change.after === true) out.push(words("back_after", { name: change.name, added: -change.spared }));
     else out.push(words("back", { name: change.name, tokens: change.tokens, line: change.tokens + change.spared, ...(change.still !== undefined ? { partly: true, inside: change.still } : {}) }));
   }
+  out.push(...tools.lines);
   if (asked.handoff !== undefined) {
-    out.push(words("handoff", { kept: asked.handoff.keep, ...(asked.handoff.keep.length > 0 ? { keeps: true } : {}) }));
+    out.push(words("handoff", { kept: asked.handoff.keep, ...(asked.handoff.keep.length > 0 ? { keeps: true } : {}), ...(loaded.length > 0 ? { loaded } : {}) }));
     for (const name of asked.handoff.unknown) out.push(words("handoff_unknown", { name }));
   }
-  if (asked.queued) {
-    const fields = { following: asked.following, cost: asked.cost, write_weight: weights.write };
-    out.push(asked.spared >= 0 ? words("spared", { ...fields, spared: asked.spared, saved: asked.saved, cached_weight: weights.cached }) : words("added", { ...fields, added: -asked.spared }));
-  }
+  if (asked.queued || tools.summed) out.push(summary(asked.spared + tools.spared, Math.max(asked.following, tools.following), words, weights));
   return out.filter((line): line is string => line !== undefined && line !== "");
+}
+
+/** What the changes of a call spare each later call (less than 0: what they add) and what the next call writes to the cache again, once. */
+function summary(spared: number, following: number, words: Words, weights: { cached: number; write: number }): string | undefined {
+  const fields = { following, cost: Math.round(following * weights.write), write_weight: weights.write };
+  return spared >= 0 ? words("spared", { ...fields, spared, saved: Math.round(spared * weights.cached), cached_weight: weights.cached }) : words("added", { ...fields, added: -spared });
+}
+
+/**
+ * What the window tool gives a program, the same thing its words say: an answer that gives its list,
+ * the list (each item with the fields its line names, and the tokens they hold); any other, each line
+ * it said, by the line's name in its file and the fields it was said with.
+ */
+const LIST_DATA = {
+  oneOf: [
+    DATA.object({ tokens: DATA.count, items: DATA.list(DATA.object({ name: DATA.string, tokens: DATA.count }, ["name", "tokens"])) }, ["tokens", "items"]),
+    DATA.object({ lines: DATA.list(DATA.object({ line: DATA.string, fields: { type: "object" } }, ["line", "fields"])) }, ["lines"]),
+  ],
+};
+
+/** The window's list as a value: its items' fields as their lines name them, loaded tools last. */
+function listOf(window: Window | undefined, loads: LoadedTools | undefined): JsonValue {
+  const { rows, tokens } = window?.ledger() ?? { rows: [], tokens: 0 };
+  return { tokens, items: [...rows.map(rowFields), ...(loads?.list() ?? []).map(toolRow)] };
 }
 
 export function windowTool(deps: WindowToolDeps): OwnTool {
@@ -212,6 +298,7 @@ export function windowTool(deps: WindowToolDeps): OwnTool {
     family: WINDOW,
     tier: "read",
     description: deps.text?.description ?? "",
+    ...(deps.text?.describedWith !== undefined ? { describedWith: deps.text.describedWith } : {}),
     parameters: argumentsOf(
       {
         let_go: { type: "array", items: { type: "object", properties: { name: { type: "string" }, note: { type: "string" } }, required: ["name"] } },
@@ -230,28 +317,43 @@ export function windowTool(deps: WindowToolDeps): OwnTool {
       [],
       deps.text,
     ),
+    dataSchema: LIST_DATA,
     async run(args, ctx) {
-      const words = await deps.words();
+      const lines = await deps.words();
+      // Each line said, by its name and its fields: what an answer that gives no list gives a program.
+      const told: JsonValue[] = [];
+      const words: Words = (name, fields) => {
+        told.push({ line: name, fields: Object.fromEntries(Object.entries(fields ?? {}).filter((entry): entry is [string, JsonValue] => entry[1] !== undefined)) });
+        return lines(name, fields);
+      };
       const window = deps.of(ctx.agent);
       const given = fieldsOf(args);
       const shared = await sharedAsked(given, ctx.agent, window, deps.shared, deps.member, words);
       const handoff = given["handoff"] === undefined || given["handoff"] === null ? undefined : fieldsOf(given["handoff"]);
+      // A loaded tool (`tool:<name>`) is let go of and brought back by its agent's hand on its tools, every other thing by its window.
+      const letGo = names(given["let_go"]);
+      const bringBack = names(given["bring_back"]).map((item) => item.name);
+      const toolAsks = [...letGo.filter((item) => toolOf(item.name) !== undefined).map((item) => ({ op: "let_go" as const, ...item })), ...bringBack.filter((name) => toolOf(name) !== undefined).map((name) => ({ op: "bring_back" as const, name }))];
       const asked: WindowAsk = {
-        letGo: names(given["let_go"]),
-        bringBack: names(given["bring_back"]).map((item) => item.name),
+        letGo: letGo.filter((item) => toolOf(item.name) === undefined),
+        bringBack: bringBack.filter((name) => toolOf(name) === undefined),
         ...(handoff !== undefined ? { handoff: { note: text(handoff, "note") ?? "", keep: names(handoff["keep"]).map((item) => item.name) } } : {}),
       };
       const own = asked.letGo.length > 0 || asked.bringBack.length > 0 || asked.handoff !== undefined;
-      if (shared.asked && !own) return answer(shared.lines.join("\n"), shared.refused);
+      if (shared.asked && !own && toolAsks.length === 0) return { ...answer(shared.lines.join("\n"), shared.refused), data: { lines: told } };
       if (window === undefined) return answer([...shared.lines, words("no_window")].filter((line) => line !== undefined && line !== "").join("\n"), true);
-      if (!own) {
+      if (!own && toolAsks.length === 0) {
         const { rows, tokens } = window.ledger();
-        if (rows.length === 0) return answer(words("nothing"));
-        const lines = [words("ledger", { count: rows.length, tokens }), ...rows.map((row) => words("item", rowFields(row)))];
-        return answer(lines.filter((line): line is string => line !== undefined && line !== "").join("\n"));
+        const tools = ctx.loads?.list() ?? [];
+        if (rows.length === 0 && tools.length === 0) return { ...answer(lines("nothing")), data: listOf(window, ctx.loads) };
+        const listed = [lines("ledger", { count: rows.length + tools.length, tokens }), ...rows.map((row) => lines("item", rowFields(row))), ...tools.map((tool) => lines("item", toolRow(tool)))];
+        return { ...answer(listed.filter((line): line is string => line !== undefined && line !== "").join("\n")), data: listOf(window, ctx.loads) };
       }
-      const outcome = await window.ask(asked, ctx.callId);
-      return answer([...shared.lines, ...said(outcome, words, deps.weights())].join("\n"), shared.refused || !outcome.queued);
+      const outcome = own ? await window.ask(asked, ctx.callId) : undefined;
+      const tools = await toolsChanged(toolAsks, ctx.loads, words);
+      // A handoff keeps the tools loaded and offered, and names them.
+      const loaded = (ctx.loads?.list() ?? []).flatMap((tool) => (tool.offered ? [`${TOOL}${tool.name}`] : []));
+      return { ...answer([...shared.lines, ...said(outcome, tools, loaded, words, deps.weights())].join("\n"), shared.refused || !(outcome?.queued === true || tools.made)), data: { lines: told } };
     },
   };
 }

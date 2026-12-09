@@ -101,3 +101,20 @@ test("a phase before any workflow is chosen, a name not in force and a phase the
   expect(phase.text).toContain("trim, watch, log");
   expect(traced(s)).toEqual([]);
 });
+
+test("a call that names neither a workflow nor a phase does nothing and says so, whether a workflow was chosen before it or not", async () => {
+  const s = (open = await stage({
+    files: FILES,
+    answers: [
+      { pieces: [{ call: "workflow", args: {}, id: "w-1" }] },
+      { pieces: [{ call: "workflow", args: { name: "night-watch" }, id: "w-2" }] },
+      { pieces: [{ call: "workflow", args: {}, id: "w-3" }] },
+      RELEASE,
+    ],
+  }));
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  const before = answerTo(s, "w-1");
+  expect(before.error).toBe(true);
+  expect(before.text).toStartWith("workflow did nothing: it was given neither a workflow's name nor a phase.");
+  expect(answerTo(s, "w-3")).toEqual(before);
+});

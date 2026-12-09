@@ -12,15 +12,16 @@ import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { deflateSync } from "node:zlib";
-import type { ApprovalsPort, ChatRole, Environment, FilesPort, Harness, HostTool, JsonValue, Log, NamesPort, PromptMessage, ReplyError, RunScope, Scope, StoresPort, Switchable, SwitchesPort, ToolResult, ToolsPort, TraceRecord, TurnEvents, TurnOutcome, TurnRequest, Usage, WebSearchPort } from "../../src/contract";
+import type { ApprovalsPort, ChatRole, Environment, FilesPort, Harness, HostTool, JsonSchema, JsonValue, Log, NamesPort, PromptMessage, ReplyError, RunScope, Scope, StoresPort, Switchable, SwitchesPort, ToolResult, ToolsPort, TraceRecord, TurnEvents, TurnOutcome, TurnRequest, Usage, WebSearchPort } from "../../src/contract";
 import { loadGuidance } from "../../src/files";
 import { createFolderHost, type FolderHost, type ToolHandler } from "../../src/hosts/folder";
 import { SHIPPED_GUIDANCE } from "../../src/helpers";
 import { createHarness } from "../../src/index";
+import type { PicturePlaces } from "../../src/harness/images";
 import { layLead } from "../lead-file";
 import type { AgentChoice } from "../../src/model/source";
 import type { Ratios } from "../../src/model/ratio";
-import { type Answer, FakeClock, rigModels, scriptedModel, type ScriptedModel } from "../../src/testing/rig";
+import { type Answer, FakeClock, rigModels, scriptedModel, type ScriptedModel, type ScriptedOptions } from "../../src/testing/rig";
 import { SinkRecorder, textOf, TraceRecorder } from "../loop/support";
 
 export { gate, type RecordedRequest } from "../../src/testing/rig";
@@ -120,6 +121,8 @@ export interface HostToolFixture {
   parallel?: true;
   /** The lanes a call of it writes to (`HostTool.lanes`). */
   lanes?: HostTool["lanes"];
+  /** The schema of the data its answers give (`HostTool.dataSchema`). */
+  dataSchema?: JsonSchema;
 }
 
 /** A message of the chat's active path, as the folder host keeps it. */
@@ -139,6 +142,10 @@ export interface StageOptions {
   answers: Answer[];
   /** How long the model's provider keeps a prompt asked the long lifetime, in milliseconds; unknown when not given. */
   cacheLong?: number;
+  /** Where the picture processor's files lie, as a host that ships the harness in one built file says it (`CreateHarnessOptions.pictures`). */
+  pictures?: PicturePlaces;
+  /** The API the scripted model says it speaks, with its compat (`ScriptedOptions.speaks`). */
+  speaks?: ScriptedOptions["speaks"];
   /** Model calls go through the model layer, on the connections the host keeps, over this fetch, in place of the scripted model. */
   fetch?: typeof globalThis.fetch;
   tools?: Record<string, HostToolFixture>;
@@ -296,12 +303,15 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
   const calls = new Map(Object.entries(options.tools ?? {}).flatMap(([name, tool]) => (tool.switchable !== undefined ? [[name, tool.switchable] as const] : [])));
   // Nor of a tool's lanes, which are code: the stage gives each tool that gives them its own.
   const lanes = new Map(Object.entries(options.tools ?? {}).flatMap(([name, tool]) => (tool.lanes !== undefined ? [[name, tool.lanes] as const] : [])));
+  // Nor of the schema of a tool's data, which the code that makes the host gives.
+  const dataSchemas = new Map(Object.entries(options.tools ?? {}).flatMap(([name, tool]) => (tool.dataSchema !== undefined ? [[name, tool.dataSchema] as const] : [])));
   const tools: ToolsPort = {
     all: async (scope) =>
       (await host.tools.all(scope)).map((tool) => {
         const switchable = calls.get(tool.name);
         const given = lanes.get(tool.name);
-        return { ...tool, ...(switchable !== undefined ? { switchable } : {}), ...(given !== undefined ? { lanes: given } : {}) };
+        const dataSchema = dataSchemas.get(tool.name);
+        return { ...tool, ...(switchable !== undefined ? { switchable } : {}), ...(given !== undefined ? { lanes: given } : {}), ...(dataSchema !== undefined ? { dataSchema } : {}) };
       }),
   };
   const env: Environment = {
@@ -316,7 +326,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
     ...(options.switches !== undefined ? { switches: options.switches } : {}),
     ...(options.names !== undefined ? { names: options.names } : {}),
   };
-  const model = scriptedModel(options.answers, { clock, ...(options.contextWindow !== null ? { contextWindow: options.contextWindow ?? 64_000 } : {}), maxTokens: 4_000, ...(options.cacheLong !== undefined ? { cacheLong: options.cacheLong } : {}) });
+  const model = scriptedModel(options.answers, { clock, ...(options.contextWindow !== null ? { contextWindow: options.contextWindow ?? 64_000 } : {}), maxTokens: 4_000, ...(options.cacheLong !== undefined ? { cacheLong: options.cacheLong } : {}), ...(options.speaks !== undefined ? { speaks: options.speaks } : {}) });
   const listed = rigModels([model]);
   let next = 0;
   let asked = 0;
@@ -330,7 +340,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
     ended: (_user: string, session: string) => options.ended?.(session),
     models: () => listed,
   };
-  const harnessOf = (over: Environment) => createHarness(options.around?.(over) ?? over, { ...(options.fetch !== undefined ? { fetch: options.fetch } : { models: scripted }), ids: () => `id-${(next += 1)}`, ...(options.ratios !== undefined ? { ratios: options.ratios } : {}) });
+  const harnessOf = (over: Environment) => createHarness(options.around?.(over) ?? over, { ...(options.fetch !== undefined ? { fetch: options.fetch } : { models: scripted }), ids: () => `id-${(next += 1)}`, ...(options.ratios !== undefined ? { ratios: options.ratios } : {}), ...(options.pictures !== undefined ? { pictures: options.pictures } : {}) });
   // The folder host hands the answers written beside its questions to the harness made over it.
   const made = (over: Environment) => {
     const fresh = harnessOf(over);

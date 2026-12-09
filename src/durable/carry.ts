@@ -37,7 +37,8 @@
 import { readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
-import { defineDocFamily, type ConversationId, type EntryDraft, type EntryRecord, type JsonObject, type TaskId, type Tx } from "@earendil-works/pi-durable";
+import { defineDocFamily, type Conversation, type ConversationId, type EntryDraft, type EntryRecord, type JsonObject, type TaskId, type Tx } from "@earendil-works/pi-durable";
+import type { Context } from "@earendil-works/chord/context";
 import type { DurablePort, JsonValue, Log, SeatUnkept } from "../contract";
 import { errorWords } from "../model/words";
 import { JOBS, jobTask } from "./jobs";
@@ -252,6 +253,38 @@ function isObject(value: unknown): value is { [key: string]: unknown } {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/**
+ * What an agent's work is rebuilt from, read from the newest entry back, never the whole of a long
+ * conversation: the entries since its agent last began afresh on it (its last record marked `fresh`;
+ * all of them where it never did), and those the last record of its work names by place, oldest first.
+ */
+async function lastWork(seat: Seat, handle: Conversation, context: Context): Promise<EntryRecord[]> {
+  const found: EntryRecord[] = [];
+  let cursor: Parameters<Conversation["entries"]>[2];
+  for (;;) {
+    const page = await handle.entries({ order: "descending" }, 200, cursor, context);
+    let fresh = false;
+    for (const entry of page.items) {
+      found.push(entry);
+      if (entry.kind === VIEW && isObject(entry.data) && entry.data["fresh"] === true) {
+        fresh = true;
+        break;
+      }
+    }
+    if (fresh || page.next === undefined) break;
+    cursor = page.next;
+  }
+  const have = new Set(found.map((entry) => entry.id as number));
+  const last = found.find((entry) => entry.kind === VIEW);
+  const items = last !== undefined && isObject(last.data) && Array.isArray(last.data["items"]) ? (last.data["items"] as Item[]) : [];
+  const missing = [...new Set(items.flatMap((item) => ("e" in item && !have.has(item.e) ? [item.e] : [])))];
+  if (missing.length > 0) {
+    const named = await seat.harness.commit(async (tx) => Promise.all(missing.map((id) => tx.entry(id as EntryRecord["id"]))), context);
+    for (const entry of named) if (entry !== undefined) found.push(entry);
+  }
+  return found.sort((a, b) => a.id - b.id);
+}
+
 /** Every entry of `from`, in order, appended to `to` in `tx`: their places kept. */
 async function copyEntries(tx: Tx, to: ConversationId, entries: readonly EntryRecord[]): Promise<Places> {
   const places = new Places();
@@ -288,7 +321,7 @@ async function carryRoot(seat: Seat, options: CarryOptions, root: string, path: 
     } finally {
       db.close();
     }
-    const earlier = await Seat.open({ file: copy, restartLimit: Number.POSITIVE_INFINITY, progressMs: options.progressMs, persistWithinMs: options.persistWithinMs, takenUp: () => true, report: () => undefined });
+    const earlier = await Seat.open({ file: copy, ownCopy: true, restartLimit: Number.POSITIVE_INFINITY, progressMs: options.progressMs, persistWithinMs: options.persistWithinMs, takenUp: () => true, report: () => undefined });
     try {
       await carryFrom(seat, earlier, options, root, keys, { path, bytes, mtime, hash, ...(version !== undefined ? { version } : {}) }, before);
     } finally {
@@ -303,10 +336,10 @@ async function carryFrom(seat: Seat, earlier: Seat, options: CarryOptions, root:
   const from = earlier.own;
   const own = seat.own;
   const conversations = keys.get("rph.key") ?? [];
-  const conversationOf = async (key: string): Promise<EntryRecord[] | undefined> => {
+  const conversationOf = async (key: string, whole = true): Promise<EntryRecord[] | undefined> => {
     const id = await earlier.find(key, from);
     const handle = id !== undefined ? await earlier.harness.conversation(id, from) : undefined;
-    return handle !== undefined ? entriesOf(handle, from) : undefined;
+    return handle !== undefined ? (whole ? entriesOf(handle, from) : lastWork(earlier, handle, from)) : undefined;
   };
   const free = async (key: string): Promise<boolean> => (await seat.find(key, own)) === undefined;
 
@@ -330,7 +363,8 @@ async function carryFrom(seat: Seat, earlier: Seat, options: CarryOptions, root:
     for (const key of conversations) {
       const carriedTo = targetOf(key, root, lines);
       if (carriedTo === undefined || !(await free(carriedTo))) continue;
-      const entries = await conversationOf(key);
+      // A standing session's and a talk's whole work; a lead's as it last began afresh, which is all its rebuild reads.
+      const entries = await conversationOf(key, key.startsWith("standing:") || key.startsWith("talk:"));
       if (entries !== undefined) work.set(key, entries);
     }
     for (const [kind, token] of [["rph.turn", TURNS], ["rph.turn-pictures", PICTURES], ["rph.inbox", ITEM], ["rph.stretch-window", WINDOW], ["rph.window-text", TEXT], ["rph.stretch", STRETCH]] as const) {
@@ -350,7 +384,7 @@ async function carryFrom(seat: Seat, earlier: Seat, options: CarryOptions, root:
       const state = task?.state;
       if (kept === undefined || state === undefined || state.status === "terminal" || state.status === "completing" || !(await free(`job:${id}`))) continue;
       const handle = await earlier.harness.conversation(kept.conversation as ConversationId, from);
-      job = { id, batches: isObject(state.checkpoint) ? state.checkpoint["batches"] : [], entries: handle !== undefined ? await entriesOf(handle, from) : [] };
+      job = { id, batches: isObject(state.checkpoint) ? state.checkpoint["batches"] : [], entries: handle !== undefined ? await lastWork(earlier, handle, from) : [] };
     }
   }
   const task = job !== undefined ? jobTask(seat) : undefined;

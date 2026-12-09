@@ -27,7 +27,7 @@ import type { TeamLoops } from "../agents/team";
 import type { LoopMaker } from "../loop/types";
 import { DurableLoop } from "./loop";
 import { type BunSqliteDatabase, openBunSqlite, SeatMigrationRefused } from "./sqlite";
-import { keepBeforeMigration } from "./schema";
+import { keepBeforeMigration, schemaVersion } from "./schema";
 import { endKept, keptLoop } from "./kept";
 import { CUT_RESULTS, endsInCut, entriesOf, INPUT, type Item, messageOf, natural, placedOf, QUEUED, rebuilt, START, unplaced, VIEW } from "./view";
 import type { Joins } from "../loop/types";
@@ -69,6 +69,8 @@ export interface SqliteSeatOptions extends SeatRunOptions {
   checkpointPages?: number;
   /** Opened to read alone: nothing is made, written, taken up or stopped. */
   readOnly?: boolean;
+  /** A copy of the harness's own, which nothing keeps (a carry's): moved to pi durable's schema with no copy of it kept beside it first. */
+  ownCopy?: true;
 }
 
 /** A seat in memory: pi durable's memory storage, which keeps nothing past the seat's close. */
@@ -219,7 +221,10 @@ export class Seat {
       });
       let behind: number | undefined;
       try {
-        behind = await keepBeforeMigration(opened, options.file, readOnly);
+        if (options.ownCopy === true) {
+          const version = await schemaVersion(opened);
+          behind = version !== undefined && version < CURRENT_SQLITE_SCHEMA_VERSION ? version : undefined;
+        } else behind = await keepBeforeMigration(opened, options.file, readOnly);
       } catch (error) {
         await opened.close();
         throw error;

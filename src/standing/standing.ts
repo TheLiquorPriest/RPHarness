@@ -31,7 +31,6 @@
 // stretches, each stretch's run to its end, an answer given back, words kept): nothing of it
 // writes after the close.
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AgentRef, ChatPort, JsonValue, LimitHit, Log, NamesPort, RunOutcome, Scope, SeatUnkept, SessionAtWork, StandingView, StorePort, StretchView, TraceEvent } from "../contract";
 import type { RunTrace } from "../loop/trace";
 import type { WindowLife } from "../windows/api";
@@ -932,6 +931,7 @@ export class Standing implements StandingApi {
     let status: StretchStatus = "failed";
     let words = "";
     let failure: string | undefined;
+    let givenBack = false;
     let ended: StretchRecord["status"] | undefined;
     let outcome: RunOutcome | undefined;
     let own: OwnerRun | undefined;
@@ -1005,18 +1005,10 @@ export class Standing implements StandingApi {
       // What it is handed is part of its work: laid in its input, before its inbox's words, and recorded as handed, so the stretches after it on its line hold it there and are not handed it again. The record counts it held only while the work holds that input: a stop or a kill before the input is laid leaves it held by nothing, and the words it took go back to the inbox as it ends.
       const input = stretch.stopped ? undefined : joined([made.handed, inboxText(await this.#inboxPart(asked), items.map((item) => entryOf(item, this.#waited(chat, item.id))))]);
       // Its input is its first message, what it is handed in it things of its window.
-      const laid = input === undefined ? undefined : made.input !== undefined ? await made.input(input) : undefined;
-      const first = input === undefined ? undefined : laid !== undefined ? { messages: [laid] } : { message: input };
-      // Its first request, the work its conversation goes on from and this input, weighed as every start of an agent is: past its room it is not started, and it fails with the words that say the sizes.
-      const refused = input === undefined || stretch.stopped ? undefined : await made.weigh?.([laid ?? ({ role: "user", content: input, timestamp: 0 } as AgentMessage)]);
-      if (first !== undefined && !stretch.stopped && refused === undefined) await record.handed(stretch.id, made.items);
+      const first = input === undefined ? undefined : made.input !== undefined ? { messages: [await made.input(input)] } : { message: input };
+      if (first !== undefined && !stretch.stopped) await record.handed(stretch.id, made.items);
       if (first === undefined || stretch.stopped) status = "stopped";
-      else if (refused !== undefined) {
-        failure = refused.content.map((part) => (part.type === "text" ? part.text : "")).join("");
-        status = "failed";
-        this.#d.log.error("A standing session's stretch failed.", { user: chat.user, chat: chat.chat, key: session.key, stretch: stretch.id, error: failure });
-        if (own !== undefined) outcome = { status: "failed", released: false, error: { code: "failed", detail: failure }, usage: emptyUsage() };
-      } else {
+      else {
         // Begun and heard where its input is laid, in the same step: a stretch stopped before it is never shown to have heard the words it gives back.
         const woke = items.filter((item) => item.wake).length;
         trace?.event(made.ref, undefined, {
@@ -1024,11 +1016,14 @@ export class Standing implements StandingApi {
           stretch: { id: stretch.id, key: session.key, turn, cause: begun.record.cause, ...(begun.record.base !== undefined ? { base: begun.record.base } : {}), ...(begun.record.replayed.length > 0 ? { replayed: begun.record.replayed } : {}), took: { words: woke, payloads: items.length - woke } },
         });
         for (const item of items) trace?.event(made.ref, undefined, heardEvent(heardOf(item), item.wake, "start"));
-        stretch.work = made.runner.start(first, { given: made.given, sent: made.sent, ...(purposed?.purpose !== undefined ? { for: purposed.purpose } : {}) });
+        // Its first request, the work its conversation goes on from and this input among it, is weighed as it is about to go, once its run's point did what it does: past its room it is not sent, and the stretch fails with the words that say the sizes.
+        stretch.work = made.runner.start(first, { given: made.given, sent: made.sent, ...(purposed?.purpose !== undefined ? { for: purposed.purpose } : {}), ...(made.room !== undefined ? { room: made.room } : {}) });
         // Nor where that run's time ran out by then, or, for the turn's own work, its turn's run ended at its time's limit: it ends at that limit before its first request.
         const hit = own === undefined ? undefined : this.#binding(chat, own, turn, ofTurn)?.timeUp;
         if (hit !== undefined) made.runner.limit(hit);
         const done = await stretch.work.done;
+        // Refused for its size as its first request was about to go: its input was taken out of its work, and what it took goes back to the inbox for its next piece.
+        if (done.tooLarge !== undefined) givenBack = true;
         // As its work ended: a stop that reached it once its agent's work had ended whole stopped nothing of it.
         status = done.status;
         words = done.text !== "" ? done.text : (done.worked?.wrote ?? "");
@@ -1041,7 +1036,7 @@ export class Standing implements StandingApi {
         if (own !== undefined) outcome = { status: status === "done" || status === "asked" ? "no-reply" : status, released: false, ...(done.limit !== undefined ? { limit: done.limit } : {}), ...(status === "failed" ? { error: { code: done.failure === "model" ? "provider" : "failed", ...(failure !== undefined ? { detail: failure } : {}), ...(done.broke !== undefined ? { broke: done.broke } : {}) } } : {}), usage: done.usage };
       }
       const tokens = made.runner.windowSize().tokens;
-      await record.end(stretch.id, status, { usage, words, ...(failure !== undefined ? { error: failure } : {}), window: { tokens, of: made.runner.modelWindow() ?? null } });
+      await record.end(stretch.id, status, { usage, words, ...(failure !== undefined ? { error: failure } : {}), window: { tokens, of: made.runner.modelWindow() ?? null }, ...(givenBack ? { givenBack: true as const } : {}) });
       ended = status;
       if (!warm) {
         this.#d.ended?.(chat.user, record.session);

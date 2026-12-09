@@ -1,11 +1,12 @@
-// A start that goes on from earlier work is weighed with that work as its run will send it (§10.5),
-// on the stage's compaction as shipped (a window of 64,000 less a reserve of 16,384: a room of
-// 47,616). Where its run's own summing up will cut the older work before its first request, it is
-// weighed on what stays after the cut, with the room a summary may take: it starts, and its request
-// goes out within its room. Where nothing older stands than what is kept whole, it is weighed whole:
-// past its room it is not started and its caller is told the sizes. So for a kept helper continued, a
-// helper gone on with, a job that goes on, a standing session's next piece and a talk's agent.
-// Every text is invented.
+// A start that goes on from earlier work is started, and its first request weighed as it is about
+// to go, once its run's point did what it does before any request (§10.5), on the stage's compaction
+// as shipped (a window of 64,000 less a reserve of 16,384: a room of 47,616). Where its run sums the
+// older work up first, the request goes out within its room. Where nothing older stands than what is
+// kept whole, or the compaction part is empty, nothing is summed up: the request is past its room and
+// is not sent, the start ends refused and its caller is told the sizes, and no request past the room
+// reaches the model. So for a kept helper continued, a helper gone on with, a job that goes on, a
+// standing session's next piece (whose words go back to its inbox) and a talk's agent. Every text is
+// invented.
 import { expect, test } from "bun:test";
 import type { Message } from "@earendil-works/pi-ai";
 import type { RunScope } from "../../src/contract";
@@ -48,6 +49,11 @@ function summedUp(s: Stage, name: string): void {
   expect(asked(s, name).every((r) => size(r) <= ROOM)).toBe(true);
 }
 
+/** That no request past the room reached the model, whoever's. */
+function nothingPast(s: Stage): void {
+  expect(s.model.requests.map(size).filter((tokens) => tokens > ROOM)).toEqual([]);
+}
+
 const CHIEF = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [delegate, agent_message]\n---\nFixture chief: you run the turn.\n";
 const GM = "---\nname: gm\ndescription: Fixture GM.\nmodel: default\ntools: [todo]\n---\nFixture gm: you rule on what is tried.\n";
 
@@ -77,12 +83,14 @@ test("a kept helper continued from work its run will sum up starts, and its requ
 test("a kept helper continued from one answer past its room, which nothing older stands to be summed up with, is not started, and its lead is told the sizes", async () => {
   const s = await continued([words(50_000)]);
   expect(asked(s, "gm")).toHaveLength(1);
+  nothingPast(s);
   expect(sent(s)).toMatch(/gm was not started: what it is given is \d+ tokens, and its model has room for 47616\./);
 });
 
 test("a kept helper continued from work past its room, where the compaction part is empty and nothing can be summed up, is not started, and its lead is told the sizes", async () => {
   const s = await continued([words(26_000), words(26_000)], { ".prompts/compaction.md": "" });
   expect(asked(s, "gm")).toHaveLength(2);
+  nothingPast(s);
   expect(sent(s)).toMatch(/gm was not started: what it is given is \d+ tokens, and its model has room for 47616\./);
 });
 
@@ -123,6 +131,7 @@ test("a helper gone on with from work its run will sum up starts again, and its 
 test("a helper gone on with from one answer past its room is not started again, and its lead is told the sizes", async () => {
   const s = await goneOn([words(50_000)]);
   expect(asked(s, "scout")).toHaveLength(1);
+  nothingPast(s);
   expect(sent(s)).toMatch(/scout was not started: what it is given is \d+ tokens, and its model has room for 47616\./);
 });
 
@@ -158,7 +167,9 @@ test("a job that goes on from work its run will sum up starts, and its request f
 test("a job that goes on from one answer past its room is not started, and ends failed with the sizes", async () => {
   const { s, id } = await carried([words(50_000)]);
   expect(asked(s, "keeper")).toHaveLength(1);
-  expect((await s.harness.jobs.get(USER, id))?.state).toBe("failed");
+  nothingPast(s);
+  // Its record says it failed, its report the last answer its agent gave; the log holds the sizes.
+  expect(await s.harness.jobs.get(USER, id)).toMatchObject({ state: "failed", report: expect.stringMatching(/^Fixture ruling:/) });
   expect(JSON.stringify(s.logged)).toMatch(/keeper was not started: what it is given is \d+ tokens, and its model has room for 47616\./);
 });
 
@@ -186,12 +197,22 @@ test("a standing session's next piece that goes on from work its run will sum up
   summedUp(s, "watch");
 });
 
-test("a standing session's next piece that goes on from one answer past its room is not started, and fails with the sizes", async () => {
+test("a standing session's next piece that goes on from one answer past its room is not started, fails with the sizes, and its words wait in its inbox for its next piece, which hears them once", async () => {
   const s = await pieces([words(50_000)]);
   expect(asked(s, "watch")).toHaveLength(1);
-  const last = (await s.harness.sessions.standing(USER, CHAT)).find((one) => one.key === "watch")?.last;
-  expect(last?.status).toBe("failed");
-  expect(JSON.stringify(last)).toMatch(/watch was not started: what it is given is \d+ tokens, and its model has room for 47616\./);
+  nothingPast(s);
+  const view = async () => (await s.harness.sessions.standing(USER, CHAT)).find((one) => one.key === "watch");
+  const refused = await view();
+  expect(refused?.last?.status).toBe("failed");
+  expect(JSON.stringify(refused?.last)).toMatch(/watch was not started: what it is given is \d+ tokens, and its model has room for 47616\./);
+  expect(refused?.waiting).toEqual({ words: 1, payloads: 0 });
+  // With room enough, its next piece hears the words the refused one took, once, and the new ones.
+  await Bun.write(`${s.dir}/files/config.yml`, "compaction:\n  reserveTokens: 1000\n");
+  expect(await s.harness.live.tell(USER, CHAT, "@watch", "Fixture words: the last bell.")).toBe("woken");
+  await until(s, async () => (await view())?.last?.status === "done");
+  const next = asked(s, "watch").at(-1)!.messages.map(textOf).join("\n");
+  expect(next.split("Fixture words: the 2th bell.").length - 1).toBe(1);
+  expect(next).toContain("Fixture words: the last bell.");
 });
 
 const THREAD: RunScope = { user: USER, chat: CHAT, session: "talk-1" };
@@ -218,5 +239,6 @@ test("a talk's agent that goes on from work its run will sum up answers, and its
 test("a talk's agent that goes on from one answer past its room is not started, and the talk is told the sizes", async () => {
   const { s, last } = await talked([words(50_000)]);
   expect(asked(s, "keeper")).toHaveLength(1);
+  nothingPast(s);
   expect(JSON.stringify(last.errors)).toMatch(/keeper was not started: what it is given is \d+ tokens, and its model has room for 47616\./);
 });

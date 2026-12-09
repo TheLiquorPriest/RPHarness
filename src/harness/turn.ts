@@ -26,7 +26,7 @@ import { CACHE, type CacheDeps, cacheFiles, GUIDES_KEY, hostCached, keepCached, 
 import { createFacts, loadGuidance, type PartFields } from "../files";
 import type { AgentDefinition, Facts, Fields, Guidance, LinesPart, OwnFactValues, PromptPart, RuleRun, TemplatePart } from "../files/api";
 import { factFields, factsNamed } from "../files/facts";
-import { type AgentOutcome, type AgentRecord, AgentRunner, Budget, firstRequest, type Judged, type KeepRequest, leftFact, type LoopMaker, type LoopTool, type LoopToolResult, type ParentCall, type RunnerOptions, type RunnerTexts, RunTrace, type TextChannel, type Work, type WorkInput } from "../loop";
+import { type AgentOutcome, type AgentRecord, AgentRunner, Budget, firstRequestTokens, type Judged, type KeepRequest, leftFact, type LoopMaker, type LoopTool, type LoopToolResult, type ParentCall, type RunnerOptions, type RunnerTexts, RunTrace, type TextChannel, type Work, type WorkInput } from "../loop";
 import type { StreamRules } from "../loop/rules";
 import type { Window } from "../loop/window";
 import { charsTokens, promptTokens, tokensOf } from "../model/tokens";
@@ -2303,7 +2303,7 @@ export class Turn {
     } else if (kept !== undefined) {
       // Its next part's first request holds all it wrote and was told so far: weighed as its first was.
       if (kept.contextWindow !== undefined && kept.contextWindow > 0) {
-        const size = kept.runner.startRequest(kept.runner.asking ? [userMessage(text, env.clock.now())] : [message]).tokens;
+        const size = kept.runner.startTokens(kept.runner.asking ? [userMessage(text, env.clock.now())] : [message]);
         const room = kept.contextWindow - this.#settings.compaction.reserveTokens;
         if (size > room) return await refused(kept.ref.definition, size, room, this.#trace.ratioOf(ref.id) ?? this.#settings.tokens.charsPerToken);
       }
@@ -2544,7 +2544,7 @@ export class Turn {
     // Never cut, never silent (§10.5): its first request (the prompt, its block, what it is given, its brief and the prefilled start), as its runner will count it, against its model's window less the reserve for its reply; past it, it is not made and its caller is told the sizes, to decide.
     const contextWindow = model.limits.contextWindow?.tokens;
     if (contextWindow !== undefined && contextWindow > 0) {
-      const size = firstRequest({ tools, terms }, messages, ratio).tokens;
+      const size = firstRequestTokens({ tools, terms }, messages, ratio);
       const room = contextWindow - this.#settings.compaction.reserveTokens;
       if (size > room) return { tooLarge: { size, room, ratio } };
     }

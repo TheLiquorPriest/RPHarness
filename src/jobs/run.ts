@@ -987,17 +987,16 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
             trace.event(ref, ask.parent, { kind: "resumed", run: "job", agents: [ref.id], after: going.cause, ...(changed !== undefined ? { changed } : {}), ...(back !== undefined ? { back } : {}), ...(whole ? {} : { whole: false as const }) });
           } else if (ask.goOn.line !== undefined) messages.push(userMessage(ask.goOn.line.trimEnd(), env.clock.now()));
         }
-        // A job that goes on starts from its earlier work: weighed with it as every start is (`Team.weigh`); past its room it is not started, and it ends failed with the words that say the sizes.
-        const refused = ask.talk === undefined && ask.goOn !== undefined && !resumed ? await team.weigh(first, messages) : undefined;
         // A job of a chat holds a place in the chat's line for its first agent while it works (`limits.chat.agentsAtOnce`), in line where none is free, as a stretch does; a job whose agent stands holds it through its session's stretch. Stopped while in line, it starts nothing.
-        const line = ask.talk === undefined && refused === undefined ? causeRun.places?.() : undefined;
+        const line = ask.talk === undefined ? causeRun.places?.() : undefined;
         if (line !== undefined) firstPlace = new HeldPlace(line, AbortSignal.any([signal, halt.signal]), lined);
-        if (refused !== undefined) done = Promise.resolve({ agent: ref, status: "failed", failure: "harness", error: refused.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join(""), text: "", usage: { ...budget.used } });
-        else if (firstPlace !== undefined && !(await firstPlace.take())) done = Promise.resolve({ agent: ref, status: "stopped", text: "", usage: { ...budget.used } });
+        if (firstPlace !== undefined && !(await firstPlace.take())) done = Promise.resolve({ agent: ref, status: "stopped", text: "", usage: { ...budget.used } });
         else {
           seated?.begin();
           if (resumed) trace.event(ref, ask.parent, { kind: "resumed", run: "job", agents: [ref.id], after: "restart" });
-          const work = runner.start(resumed ? { resume: true } : { messages }, { ...(ask.parent !== undefined ? { parent: ask.parent } : {}), given: first.given, sent: first.sent, ...(ask.goOn?.resume !== undefined ? { resumed: true } : {}) });
+          // A job that goes on, or a talk's agent, starts from its earlier work: its first request is weighed as it is about to go, once its run's point did what it does; past its room it is not sent, and the job ends failed with the words that say the sizes.
+          const room = ask.talk !== undefined || ask.goOn !== undefined || resumed ? await team.room(first) : undefined;
+          const work = runner.start(resumed ? { resume: true } : { messages }, { ...(ask.parent !== undefined ? { parent: ask.parent } : {}), given: first.given, sent: first.sent, ...(ask.goOn?.resume !== undefined ? { resumed: true } : {}), ...(room !== undefined ? { room } : {}) });
           entry = { runner, work };
           working.add(entry);
           done = work.done;

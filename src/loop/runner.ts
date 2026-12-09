@@ -54,31 +54,22 @@ export function openingBlock(instructions: string | undefined, tools: readonly L
   return createInitialSystemMessage(instructions, tools.map(({ name, description, parameters }) => toToolDeclaration({ name, description, parameters })));
 }
 
-/** An agent's first request as its runner lays it: its messages, where its fixed context ends among them (`to`), and what it comes to by the one count. */
-export interface FirstRequest {
-  messages: readonly AgentMessage[];
-  to: number;
-  tokens: number;
-}
-
 /**
- * An agent's first request, laid and counted as its runner weighs every request (`requestTokens` of
- * the request as it is sent): its opening block, its fixed context (a writer's prompt and its brief
- * among it), what it starts with, and a prefilled start after them. `start` holds everything the
- * request carries after the fixed context: the work its conversation already holds, where it goes on
- * from earlier work, then what it is started with. The one count every start of an agent is checked
- * against, before the agent is made (`AgentRunner.startRequest` for one already made); where its run
- * will sum some of it up first, its compactor's `reckon` takes it from there.
+ * What an agent's first request comes to, by the count its runner weighs every request at
+ * (`requestTokens` of the request as it is sent): its opening block, its fixed context (a writer's
+ * prompt and its brief among it), what it starts with, and a prefilled start after them. The one
+ * count a fresh start of an agent is checked against before the agent is made (`AgentRunner.startTokens`
+ * for one already made); a start that goes on from earlier work is weighed as its first request is
+ * about to go (`WorkOptions.room`).
  */
-export function firstRequest(o: Pick<RunnerOptions, "instructions" | "tools" | "context" | "prefill" | "terms">, start: readonly AgentMessage[], charsPerToken: number): FirstRequest {
+export function firstRequestTokens(o: Pick<RunnerOptions, "instructions" | "tools" | "context" | "prefill" | "terms">, start: readonly AgentMessage[], charsPerToken: number): number {
   return requestOf(openingBlock(o.instructions, o.tools ?? []), o.context ?? [], start, o.prefill, charsPerToken, o.terms.pictureTokens);
 }
 
-/** A first request, from its parts as a runner lays them. */
-function requestOf(opening: SystemMessage | undefined, context: readonly AgentMessage[], start: readonly AgentMessage[], prefill: AgentMessage | undefined, charsPerToken: number, pictureTokens: number): FirstRequest {
-  const before = [...(opening !== undefined ? [opening] : []), ...context];
-  const messages = [...before, ...start, ...(prefill !== undefined ? [prefill] : [])];
-  return { messages, to: before.length, tokens: requestTokens(messages as Message[], charsPerToken, pictureTokens) };
+/** A first request's tokens, from its parts as a runner lays them. */
+function requestOf(opening: SystemMessage | undefined, context: readonly AgentMessage[], start: readonly AgentMessage[], prefill: AgentMessage | undefined, charsPerToken: number, pictureTokens: number): number {
+  const request = [...(opening !== undefined ? [opening] : []), ...context, ...start, ...(prefill !== undefined ? [prefill] : [])];
+  return requestTokens(request as Message[], charsPerToken, pictureTokens);
 }
 
 /** The limits a model call a tool makes is held to, as the agent's own calls are: on calls, and on tokens sent, written, and both. */
@@ -293,6 +284,22 @@ export interface WorkOptions {
   for?: string;
   /** The work goes on with work that ended unfinished, from messages that rebuild it or a line that goes on under it (a turn's or a job's run the host went on with): its start record says `resumed`. */
   resumed?: boolean;
+  /**
+   * A start that goes on from earlier work (a helper continued or gone on with, a job that goes on, a
+   * standing session's piece, a talk's agent): its first request is weighed against `tokens` as it is
+   * about to go, after the run's point did what it does before any request (the summing up, the
+   * rescue), whose work stands. Past it, that request is not sent and the work ends failed and
+   * refused (`AgentOutcome.tooLarge`), its error `refused`'s words for the size it came to; with
+   * `takeOut`, what this start laid in its work is taken out of it, for its maker to give back.
+   */
+  room?: StartRoom;
+}
+
+/** The room a start that goes on is weighed against at its first request (`WorkOptions.room`). */
+export interface StartRoom {
+  tokens: number;
+  refused(start: number): string;
+  takeOut?: true;
 }
 
 export interface Work {
@@ -439,6 +446,10 @@ interface Stint {
   estimated: boolean;
   /** The call under way ended whole and its provider reported no usage: the harness's own estimate of what it sent and wrote (`Usage.estimated`). */
   unreported: { input: number; output: number } | undefined;
+  /** The room its first request is weighed against before it goes (`WorkOptions.room`), until it is weighed. */
+  room?: StartRoom;
+  /** Its first request was past that room, and was not sent: its size and the room. */
+  tooLarge?: { start: number; room: number };
   /** The budgets the call under way was counted into as it began (`Budget.begin`): where its end makes that count its own, or gives it back if it was no call. */
   countedIn: readonly Budget[];
   /** Its hooks at the work's end were asked this stretch. */
@@ -617,12 +628,12 @@ export class AgentRunner {
   }
 
   /**
-   * Its next stretch's first request, started with `start` (`firstRequest`): its opening block, its
-   * fixed context, the work its conversation already holds, then `start`, and its prefilled start.
-   * What a start of an agent made already (one continued, one gone on with) is checked against
-   * before it is started.
+   * What its next stretch's first request comes to, started with `start` (`firstRequestTokens`): its
+   * opening block, its fixed context, the work its conversation already holds, then `start`, and its
+   * prefilled start. What a writer's later part, which nothing sums up, is checked against before it
+   * is started.
    */
-  startRequest(start: readonly AgentMessage[]): FirstRequest {
+  startTokens(start: readonly AgentMessage[]): number {
     return requestOf(this.#opening, this.#context, [...this.#pi.state.messages, ...start], this.#o.prefill, this.#ratio(), this.#o.terms.pictureTokens);
   }
 
@@ -704,6 +715,7 @@ export class AgentRunner {
       hooked: false,
       estimated: false,
       unreported: undefined,
+      ...(options.room !== undefined ? { room: options.room } : {}),
     };
     this.#stint = stint;
     // A run taken up after a restart goes on with the answer under way as the engine's record keeps it, and the loop's count as that record left it.
@@ -835,7 +847,7 @@ export class AgentRunner {
     const worked = { tools: stint.finished.size, wrote: last !== undefined && last.stopReason !== "error" ? textOf(last) : "" };
     if (stint.halt?.status === "limit") outcome = { ...base, status: "limit", limit: stint.halt.hit, worked };
     else if (stint.halt !== undefined) outcome = { ...base, status: "stopped", worked };
-    else if (failed) outcome = { ...base, status: "failed", error: failure ?? last?.errorMessage ?? "", failure: failure !== undefined ? "harness" : "model", ...(failure === undefined && stint.broke !== undefined ? { broke: stint.broke } : {}) };
+    else if (failed) outcome = { ...base, status: "failed", error: failure ?? last?.errorMessage ?? "", failure: failure !== undefined ? "harness" : "model", ...(failure === undefined && stint.broke !== undefined ? { broke: stint.broke } : {}), ...(stint.tooLarge !== undefined ? { tooLarge: stint.tooLarge } : {}) };
     else if (stint.asked !== undefined) {
       outcome = { ...base, status: "asked", question: stint.asked.question };
       this.#asked = stint.asked.call;
@@ -937,6 +949,18 @@ export class AgentRunner {
       if (stint !== undefined && changed !== undefined && stint.halt === undefined && this.#calls > 0) await this.#tellChanged(changed);
       const point = this.#o.point;
       if (stint !== undefined && point !== undefined && stint.halt === undefined) await this.#atPoint(stint, point, undefined);
+      // A start that goes on from earlier work, weighed as its first request is about to go, the point's work done: past its room it is not sent, and the work ends refused with its size.
+      const room = stint?.room;
+      if (stint !== undefined && room !== undefined && stint.halt === undefined) {
+        stint.room = undefined;
+        const start = requestTokens(this.#prefilled(stint, this.#request()), this.#ratio(), this.#o.terms.pictureTokens, this.#counted);
+        if (start > room.tokens) {
+          stint.tooLarge = { start, room: room.tokens };
+          // What this start laid in its work is taken out where its maker gives it back (a standing session's piece, its inbox's words); what the point did before it stands.
+          if (room.takeOut === true) this.#pi.state.messages = this.#pi.state.messages.slice(0, stint.from);
+          throw new Error(room.refused(start));
+        }
+      }
       // The rules on what it writes, as the files stand at the start of this call.
       await this.#o.stream?.fresh?.();
       const settings = this.#o.settings?.({ agent: this.agent, call: this.#calls + 1, model: this.#on.model.id }) ?? {};

@@ -18,9 +18,9 @@ afterEach(async () => {
 const PLACE = "chats/wren-hale/lighthouse/persistent-workspace/";
 const LEAD = "---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [say]\n---\nFixture chief: you run the turn.\n";
 
-/** A stage whose chief says each turn's words to the warden and waits, the warden working as `warden` scripts it; its model's window `window` where given. */
-async function wardenStage(warden: string, files: Record<string, string>, answers: Parameters<typeof stage>[0]["answers"], ratios?: Ratios, window?: number) {
-  const s = (open = await stage({ files: { ".agents/chief.md": LEAD, ".agents/warden.md": warden, ...files }, answers, ...(ratios !== undefined ? { ratios } : {}), ...(window !== undefined ? { contextWindow: window } : {}) }));
+/** A stage whose chief says each turn's words to the warden and waits, the warden working as `warden` scripts it. */
+async function wardenStage(warden: string, files: Record<string, string>, answers: Parameters<typeof stage>[0]["answers"], ratios?: Ratios) {
+  const s = (open = await stage({ files: { ".agents/chief.md": LEAD, ".agents/warden.md": warden, ...files }, answers, ...(ratios !== undefined ? { ratios } : {}) }));
   const play = async (turn: string, parent: string | null) => {
     const req = request(turn, { lead: "chief", ...(parent !== null ? { parent } : {}) });
     await s.host.givePrompt(req.scope, { messages: req.prompt }, parent);
@@ -650,9 +650,8 @@ for (const [hand, restart] of [["", false], ["", true], ["at-hand:", false], ["a
     // A summary is asked of the model by its own opening; every other request takes the next answer.
     const pick = (asked: RecordedRequest) => (textOf(asked.messages[0]!).startsWith("Write what the lead must still have") ? { pieces: [{ text: "Fixture summary." }] } : (queue.shift() ?? { pieces: [{ text: "<reply>Fixture spare.</reply>" }] }));
     // A door wider than either ledger: each is read whole, and neither is a large answer the rescue would turn into its line, so what does not fit is summarized.
-    // A window of 30,000 with little kept for the answer: the second stretch's work fits whole.
     const DOOR = "results:\n  doorTokens: 20000\n";
-    const { s, play } = await wardenStage(WARDEN, { "config.yml": `${DOOR}compaction:\n  reserveTokens: 4000\n`, [`${PLACE}east.md`]: `${EAST}\n`, [`${PLACE}west.md`]: `${WEST}\n`, [`${PLACE}notes.md`]: `${N1}\n` }, Array.from({ length: 60 }, () => pick), undefined, 30_000);
+    const { s, play } = await wardenStage(WARDEN, { "config.yml": DOOR, [`${PLACE}east.md`]: `${EAST}\n`, [`${PLACE}west.md`]: `${WEST}\n`, [`${PLACE}notes.md`]: `${N1}\n` }, Array.from({ length: 60 }, () => pick));
     const counts: number[][] = [];
     let parent: string | null = null;
     for (const n of ["1", "2", "3", "4", "5"]) {
@@ -662,8 +661,8 @@ for (const [hand, restart] of [["", false], ["", true], ["at-hand:", false], ["a
       parent = `t${n}`;
       counts.push(wardenRequests(s, from).map((request) => times(request, N2)));
       if (n === "2") {
-        // From the third stretch on, the session's earlier work does not fit and is summarized: what is kept whole is the stretch's own input, and the summary is counted at the room kept for the answer, which leaves it room to start.
-        await Bun.write(join(s.dir, "files", "config.yml"), `${DOOR}compaction:\n  reserveTokens: 13000\n  keepRecentTokens: 1\n`);
+        // From the third stretch on, the session's earlier work does not fit and is summarized, all of it before the stretch's own input, so its first request fits.
+        await Bun.write(join(s.dir, "files", "config.yml"), `${DOOR}compaction:\n  reserveTokens: 50000\n  keepRecentTokens: 1\n`);
         if (restart) await s.restart(true);
       }
     }

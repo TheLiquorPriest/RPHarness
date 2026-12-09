@@ -3,5 +3,5 @@
 // whole by a host.
 export type { MemberRole, OpenWindowsDeps, ReplyWindow, SaidLine, SharedWindows, WindowAnswer, WindowChange, WindowLife, WindowMember, WindowReaderDeps, WindowRefusal } from "./api";
 export { isWindowName, laidOut, memberOf, REPLY, whoOf, windowFields } from "./kept";
-export { type KeptLayout, openWindows } from "./open";
+export { type KeptLayout, openWindows, ProcessWindows } from "./open";
 export { windowReader } from "./reader";

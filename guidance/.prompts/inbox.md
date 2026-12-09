@@ -33,6 +33,22 @@ description: How the words others said to a standing session since it last worke
 
 {{/items}}
 {{/payloads}}
+{{#failed}}
+## Work your words began that did not finish
+
+{{#items}}
+- {{to}}: {{#stopped}}it was stopped{{/stopped}}{{#limit}}it reached one of its limits{{/limit}}{{#failed}}it failed{{#why}}: {{why}}{{/why}}{{/failed}}{{#cut}}a restart cut it off{{/cut}}.{{#back}} Your words are back in its inbox.{{/back}}
+{{/items}}
+
+{{/failed}}
+{{#hand}}
+## Done to your window by another
+
+{{#items}}
+- {{#owner}}The player{{/owner}}{{^owner}}{{by}}{{/owner}} {{#let_go}}let these go for you: {{names}}{{/let_go}}{{#handoff}}handed you off to a fresh window, with this note: {{note}}{{/handoff}}{{#why}}. Why: {{why}}{{/why}}. Each thing comes back whole by its name.
+{{/items}}
+
+{{/hand}}
 {{#waited}}
-Whoever waits for your answer is given the words you end this stretch with.
+Whoever waits for your answer is given the words you end this piece of work with.
 {{/waited}}

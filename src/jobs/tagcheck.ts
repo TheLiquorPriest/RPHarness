@@ -153,7 +153,7 @@ export async function prepareTagCheck(core: JobCore, ask: Pick<JobAsk, "id" | "s
     connection: { id: connection.id, name: connection.name },
     agent: ref,
     trace,
-    budget,
+    limits: budget,
     day,
     missing: [],
     // A tag check's turns run in memory: it holds nothing to let go, and nothing of it goes on after RPH stops.
@@ -165,7 +165,8 @@ export async function prepareTagCheck(core: JobCore, ask: Pick<JobAsk, "id" | "s
       core.usage.begin(ask.id);
       trace.watch((record) => {
         core.usage.record(record);
-        if (record.event.kind === "call_ended") hearing.spent({ ...budget.used });
+        // Its one budget is both what it reports and what its limits count: it wakes nothing and starts no job.
+        if (record.event.kind === "call_ended") hearing.spent({ ...budget.used }, { ...budget.used });
       });
       trace.event(ref, undefined, { kind: "run_started", run: "job", lead: TAG_CHECK });
       let tried = 0;

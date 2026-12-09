@@ -36,7 +36,7 @@ import { switchRule, testRule } from "./ruletest";
 import { questionsCannot } from "./judge";
 import { agentConnection, agentLimits, DEFAULT_SETTINGS, formFor, isConnectionOwn, readModelSettings, readSettings } from "./settings";
 import { definitionSkills } from "./skills";
-import { Turn, type TurnCore } from "./turn";
+import { type OpenTurn, Turn, type TurnCore } from "./turn";
 import { haltedRun, resumableOf, tooOld } from "./resume";
 import { Talks } from "./talk";
 import { Registry } from "../tools";
@@ -44,7 +44,7 @@ import { leavingOutProblems, namedToolsProblems, worded } from "../tools/registr
 import { UsageBook } from "./usage";
 import { StandingRecords } from "../durable/standing";
 import { Standing } from "../standing/standing";
-import { openWindows, type SharedWindows, windowReader } from "../windows";
+import { openWindows, ProcessWindows, type SharedWindows, windowReader } from "../windows";
 import { RunTrace } from "../loop";
 import { type JobCore, prepareJob } from "../jobs/run";
 import { pathTurns } from "../sessions/carry";
@@ -129,22 +129,36 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     const turn = await book.with({ user, chat, session: scene.id }, (file) => pathTurns(file.log, file.log.leaf).at(-1)?.entry.turn).catch(() => undefined);
     return { session: scene.id, ...(turn !== undefined ? { turn } : {}) };
   };
-  // The chat's shared windows as they stand at its head (its scenes' and its own), on the line of `scope`'s turn where it names one: a job's, and the owner's words into one while no turn of the chat works.
-  const windowsAt = async (scope: Scope, trace: RunTrace, track: (write: Promise<unknown>) => void): Promise<SharedWindows> => {
-    const at = await head(scope.user, scope.chat);
-    const turn = scope.turn ?? at.turn;
-    const where: Scope = { user: scope.user, chat: scope.chat, session: at.session !== "" ? at.session : scope.session, ...(turn !== undefined ? { turn } : {}) };
+  // Every run's shared windows in this process: one line of each window, numbered once in the order its changes land, and one draft of each turn's reply.
+  const inProcess = new ProcessWindows();
+  // The chat's shared windows in `where`'s session, on the line of its turn; those its turn keeps too, where `turn` names their folder.
+  const windowsIn = async (where: Scope, trace: RunTrace, track: (write: Promise<unknown>) => void, turn?: string): Promise<SharedWindows> => {
     // What `text` lays a window out by: the window-kept part, as the files for the scope stand.
     const layout = async () => {
       const kept = template(await loadGuidance(env.files, where).part("window-kept"));
       return kept === undefined ? undefined : (fields: JsonObject) => kept.render(fields).text;
     };
     // The names that moved, read before the windows open, so a call that names a window by an old name finds the new from the first.
-    return openWindows({ files: env.files, scope: where, places: () => env.files.places(where), line: standing.line(where), trace, track, log: env.log, moves: await readMoves(env.files, where) }, layout);
+    return openWindows({ files: env.files, scope: where, ...(turn !== undefined ? { turn } : {}), places: () => env.files.places(where), line: standing.line(where), trace, track, log: env.log, inProcess, moves: await readMoves(env.files, where) }, layout);
+  };
+  // A job's shared windows as they stand at the chat's head (its scenes' and its own), on the line of `scope`'s turn where it names one; a stretch's (`ofTurn`), in the session its waking words were said in, with those the turn it is tagged with keeps.
+  const windowsAt = async (scope: Scope, trace: RunTrace, track: (write: Promise<unknown>) => void, ofTurn = false): Promise<SharedWindows> => {
+    if (ofTurn) return windowsIn(scope, trace, track, scope.turn !== undefined ? (await env.files.places(scope)).turn : undefined);
+    const at = await head(scope.user, scope.chat);
+    const turn = scope.turn ?? at.turn;
+    const where: Scope = { user: scope.user, chat: scope.chat, session: at.session !== "" ? at.session : scope.session, ...(turn !== undefined ? { turn } : {}) };
+    return windowsIn(where, trace, track);
+  };
+  // Where the owner's words go outside a turn: the session and turn the host names, else the chat's head; none where neither names a session.
+  const ownerAt = async (user: string, chat: string, at: { session?: string; turn?: string }): Promise<Scope | undefined> => {
+    const known = at.session !== undefined && at.turn !== undefined ? undefined : await head(user, chat);
+    const session = at.session ?? known?.session ?? "";
+    const turn = at.turn ?? known?.turn;
+    return session === "" ? undefined : { user, chat, session, ...(turn !== undefined ? { turn } : {}) };
   };
   // What a window is read whole by, outside any run (`Harness.windows.read`): its files as the line of the scope's turn stands.
   const readWindow = windowReader({ files: env.files, places: (scope) => env.files.places(scope), line: (scope) => standing.line(scope) });
-  // The owner's words to an idle standing session are a run of their own, stopped when the harness closes.
+  // Each stretch of a standing session is a run of its own, stopped when the harness closes.
   const owners = new AbortController();
   const standing: Standing = new Standing({
     chat: env.chat,
@@ -156,8 +170,24 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     ...(records !== undefined ? { records } : {}),
     guidance: (scope) => loadGuidance(env.files, scope),
     head,
-    // Recorded under the chat's newest turn; one that has played none is a run of no turn.
-    ownerRun: async (scope, _key, definition) => prepareJob(jobCore, { id: ids(), scope: scope.turn !== "" ? scope : { user: scope.user, chat: scope.chat, session: scope.session }, call: { agent: definition, brief: "", attach: [] }, spend: await usage.spend(scope.user), owner: { signal: owners.signal } }),
+    // Each stretch is a run of its own, recorded under the turn it is tagged with (one of a chat that has played none, a run of no turn). While the run that binds it is open (the job whose words woke it, else that turn), it counts against that run's limits and is held while that run is; while the turn is open and binds it, the turn lends it what it gave the pieces it ran as its guests.
+    ownerRun: async (scope, _key, definition, piece) => {
+      const { job } = piece;
+      const open = (): OpenTurn | undefined => (scope.turn === "" ? undefined : turns.get(turnKey(scope))?.open());
+      const at: Scope = scope.turn !== "" ? scope : { user: scope.user, chat: scope.chat, session: scope.session };
+      return prepareJob(jobCore, {
+        id: piece.id,
+        scope: at,
+        call: { agent: definition, brief: "", attach: [] },
+        spend: await usage.spend(scope.user),
+        owner: {
+          signal: owners.signal,
+          cause: piece.cause,
+          numbers: core.sessions.of(at).handles,
+          ...(job !== undefined ? { bond: () => job.bond?.() } : { bond: open, turn: open }),
+        },
+      });
+    },
     hostWord: (scope, events) => {
       const port = hub.tee(env.trace, scope);
       const run = ids();
@@ -168,22 +198,21 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   });
   const jobs = new Jobs({ env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, book, external, fields, ...(seats !== undefined ? { seats } : {}), standing, sharedWindows: windowsAt, ratios });
   const jobCore: JobCore = { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, book, external, fields, ...(seats !== undefined ? { seats } : {}), standing, sharedWindows: windowsAt, jobs, ratios };
-  const core: TurnCore = { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, sessions: new Sessions(), book, jobs, external, fields, ...(seats !== undefined ? { seats } : {}), standing, ratios };
+  const core: TurnCore = { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, sessions: new Sessions(), book, jobs, external, fields, ...(seats !== undefined ? { seats } : {}), standing, windows: inProcess, ratios };
   // A talk with an agent keeps its thread in a database of its own, so there is one only where the host gives each root session a place for one.
   const talks = seats !== undefined ? new Talks({ core: { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, book, jobs, external, fields, seats, standing, sharedWindows: windowsAt, ratios }, seats, starting: (user) => layer.turnStarting(user) }) : undefined;
   const turns = new Map<string, Turn>();
   // The owner's hand on the chat's standing sessions and its shared windows: those of its turn at work, else those at its head.
   hub.connect({
     standing,
-    windows: async (user, chat) => {
-      for (const turn of turns.values()) if (turn.scope.user === user && turn.scope.chat === chat && turn.windows !== undefined) return turn.windows;
-      const at = await head(user, chat);
-      const scope: Scope = { user, chat, session: at.session, ...(at.turn !== undefined ? { turn: at.turn } : {}) };
-      return windowsAt(scope, new RunTrace(hub.tee(env.trace, scope), scope, ids(), env.clock), () => undefined);
+    windows: async (user, chat, at = {}) => {
+      for (const turn of turns.values()) if (turn.scope.user === user && turn.scope.chat === chat && (at.session === undefined || turn.scope.session === at.session) && turn.windows !== undefined) return turn.windows;
+      const scope = await ownerAt(user, chat, at);
+      return scope === undefined ? undefined : windowsIn(scope, new RunTrace(hub.tee(env.trace, scope), scope, ids(), env.clock), () => undefined);
     },
-    life: async (user, chat, window) => {
-      const at = await head(user, chat);
-      return (await readWindow({ user, chat, session: at.session, ...(at.turn !== undefined ? { turn: at.turn } : {}) }, window))?.life;
+    life: async (user, chat, window, at = {}) => {
+      const scope = await ownerAt(user, chat, at);
+      return scope === undefined ? undefined : (await readWindow(scope, window))?.life;
     },
   });
   const answering = new Set<Promise<unknown>>();

@@ -21,6 +21,9 @@ export const WHOLE_PART = "reply";
 /** Where the draft's parts are kept, inside the turn's folder. */
 export const DRAFT_FOLDER = "output/draft/";
 
+/** Where the released reply is kept, inside the turn's `output/` folder (§5.3): there once the reply went out. */
+export const RELEASED_FILE = "output/reply.md";
+
 /** Where what the draft keeps of its parts beside their text is, inside the turn's folder: what a turn gone on with needs to name them again. */
 const DRAFT_STATE = "cache/draft.json";
 
@@ -111,11 +114,23 @@ export class ReplyDraft {
   readonly #parts: DraftPart[] = [];
   /** Each file's latest write, so a part's writes land in the order it changed. */
   readonly #writes = new Map<string, Promise<void>>();
+  /** The reply went out: a part written or mended after it is a second reply. */
+  #out = false;
 
   /** A draft, with what a turn gone on with read back from its folder (`readDraft`). */
   constructor(deps: DraftDeps, read: readonly ReadPart[] = []) {
     this.#d = deps;
     for (const part of [...read].sort((a, b) => a.order - b.order)) this.#parts.push({ name: part.name, order: part.order, text: part.text, since: [], edits: part.edits ?? 0, ...(part.held !== undefined ? { held: part.held } : {}) });
+  }
+
+  /** The turn's reply went out, as its parts or otherwise: nothing more is written into the draft through the window `reply`. */
+  out(): void {
+    this.#out = true;
+  }
+
+  /** Whether the turn's reply went out (`out`). */
+  get released(): boolean {
+    return this.#out;
   }
 
   /** The thing of the lead's window that holds a part whole now, kept so that a turn gone on with names it again. */
@@ -241,6 +256,12 @@ function keptStates(text: string): Record<string, Partial<PartState>> {
   if (typeof value !== "object" || value === null || !("parts" in value)) return {};
   const { parts } = value;
   return typeof parts === "object" && parts !== null && !Array.isArray(parts) ? { ...parts } : {};
+}
+
+/** Whether a turn's reply went out, as its folder holds it: its released reply is there (`RELEASED_FILE`). */
+export async function readReleased(files: Pick<FilesPort, "read">, scope: Scope, turn: string): Promise<boolean> {
+  const read = await files.read(scope, `${turn}${RELEASED_FILE}`).catch(() => undefined);
+  return read?.status === "read";
 }
 
 /**

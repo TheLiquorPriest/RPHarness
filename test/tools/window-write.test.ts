@@ -17,7 +17,7 @@ test("the owner makes and locks; a writer writes and mends, and is refused what 
   const f = folder();
   const { shared } = windows(f, "t1", () => ["t1"]);
   const window = windowTool({ of: () => undefined, words, text: undefined, weights: () => ({ cached: 0.1, write: 1.25 }), shared });
-  const write = windowWriteTool({ shared, words, text: undefined });
+  const write = windowWriteTool({ shared, words, notices: (name) => name, text: undefined });
   const run = async (tool: typeof write, args: JsonObject, agent = MARA) => text(await tool.run(args, ctx(agent)));
 
   expect(await run(window, { make: { name: "camp", life: "scene", members: [{ who: "@character:c-1", as: "writer" }], parts: [{ name: "fire", text: "Low." }] }, lock: { name: "camp", part: "fire" } }, GM)).toBe('made {"window":"camp","life":"scene","scene":true,"parts":1}\nlocked {"window":"camp","part":"fire"}');

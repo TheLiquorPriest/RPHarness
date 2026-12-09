@@ -72,6 +72,8 @@ if (process.env.HOLDS_CHILD !== undefined) {
     try {
       await s.harness.jobs.list({ user: USER });
       const run = (await s.harness.jobs.list({ user: USER })).jobs[0]!.id;
+      // The job goes on, and its run holds at its gate before its next request: what waits shows it then.
+      await s.trace.seen((record) => record.event.kind === "paused");
       expect(await s.harness.live.waiting(USER, CHAT)).toEqual([expect.objectContaining({ what: "job", wait: { on: "hold", reason: "paused" } })]);
       expect(s.model.requests).toHaveLength(0);
       expect(await s.harness.live.letGo(USER, run)).toBe(true);

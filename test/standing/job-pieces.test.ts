@@ -12,7 +12,7 @@ import type { JobView } from "../../src/contract";
 import { type Answer, gate, type RecordedRequest } from "../../src/testing/rig";
 import { CHAT, type HostToolFixture, request, type Stage, stage, USER } from "../harness/support";
 import { userHarness } from "../jobs/support";
-import { whose } from "./support";
+import { until, whose } from "./support";
 
 function chief(tools: string): string {
   return `---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [${tools}]\n---\nFixture chief: you run the turn.\n`;
@@ -85,14 +85,6 @@ async function over(s: Stage, id: string): Promise<JobView> {
   return view;
 }
 
-/** Lets the event loop turn until `holds` does, the clock standing. */
-async function until(s: Stage, holds: () => Promise<boolean> | boolean): Promise<void> {
-  for (let tries = 0; tries < 100; tries += 1) {
-    if (await holds()) return;
-    await s.clock.idle();
-  }
-  throw new Error("What was waited for never came to pass.");
-}
 
 test("with one place in the chat's line, a job whose agent says to a session and ends gives its place back: the session's piece works, and the piece and the job both end", async () => {
   const s = await stage({

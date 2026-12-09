@@ -20,7 +20,7 @@ import { keptLoreFile } from "../../src/helpers";
 import { type Answer, gate, type RecordedRequest } from "../../src/testing/rig";
 import { LEDGER, LEDGER_PATH, PLACE, TOO_LONG } from "../harness/door-support";
 import { CHARACTER, CHAT, type HostToolFixture, request, type Stage, stage, USER, WatchedSink } from "../harness/support";
-import { all, ended as toolEnds, whose } from "./support";
+import { all, ended as toolEnds, until, whose } from "./support";
 
 function chief(tools: string): string {
   return `---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [${tools}]\n---\nFixture chief: you run the turn.\n`;
@@ -461,13 +461,13 @@ test("a piece at work across a continue of its turn: what it spends before the c
   expect((await s.turn(request("t1", { lead: "chief", resume: { more: { calls: 1 } } }))).outcome).toMatchObject({ status: "limit", limit: { limit: "calls", per: "turn", max: 3, value: 3 } });
 });
 
-/** The keeper's pieces tagged with `turn`, once none is at work, each by its status; none where none began. */
+/** The keeper's pieces tagged with `turn`, each by its status, once one has begun and none is at work. */
 async function piecesOf(s: Stage, turn: string): Promise<string[]> {
   let pieces: string[] = [];
-  for (let tries = 0; tries < 100 && (pieces.length === 0 || pieces.includes("working")); tries += 1) {
-    await s.clock.idle();
+  await until(s, async () => {
     pieces = (await s.harness.sessions.stretches(USER, CHAT, turn)).map((one) => one.status);
-  }
+    return pieces.length > 0 && !pieces.includes("working");
+  });
   return pieces;
 }
 
@@ -560,7 +560,15 @@ for (const end of ["stopped", "limit"] as const) {
     await endT1(s, end, turn, stop, lead);
 
     first.open();
-    expect(await piecesOf(s, "t1")).toEqual(end === "stopped" ? [] : ["limit"]);
+    if (end === "stopped") {
+      // No piece takes them: once t0's piece has ended, the keeper rests with the words waiting.
+      await until(s, async () => {
+        const keeper = (await s.harness.sessions.standing(USER, CHAT)).find((one) => one.key === "keeper");
+        const t0 = (await s.harness.sessions.stretches(USER, CHAT, "t0")).map((one) => one.status);
+        return keeper?.state === "idle" && keeper.waiting?.words === 1 && t0.length > 0 && !t0.includes("working");
+      });
+      expect((await s.harness.sessions.stretches(USER, CHAT, "t1")).map((one) => one.status)).toEqual([]);
+    } else expect(await piecesOf(s, "t1")).toEqual(["limit"]);
     expect(asked.filter((r) => whom(r) === "keeper")).toHaveLength(1);
     if (end === "stopped") expect((await s.harness.sessions.standing(USER, CHAT)).find((one) => one.key === "keeper")).toMatchObject({ waiting: { words: 1 } });
   });

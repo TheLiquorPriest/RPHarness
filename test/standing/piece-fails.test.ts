@@ -9,7 +9,7 @@ import { expect, test } from "bun:test";
 import type { Environment } from "../../src/contract";
 import type { Answer, RecordedRequest, Reply } from "../../src/testing/rig";
 import { CHAT, request, type Stage, stage, USER } from "../harness/support";
-import { all, ended, whose } from "./support";
+import { all, ended, until, whose } from "./support";
 
 function chief(tools: string): string {
   return `---\nname: chief\ndescription: Fixture lead.\nmodel: default\ntools: [${tools}]\n---\nFixture chief: you run the turn.\n`;
@@ -59,13 +59,12 @@ function brokenTools(broken: { on: boolean }): (env: Environment) => Environment
 
 /** Waits until the turn's stretches of the keeper are `n`, each ended; gives each one's status and error. */
 async function stretches(s: Stage, n: number): Promise<[string, string | undefined][]> {
-  const read = async () => (await s.harness.sessions.stretches(USER, CHAT, "t1")).map((one): [string, string | undefined] => [one.status, one.error]);
-  for (let tries = 0; tries < 100; tries += 1) {
-    const now = await read();
-    if (now.length >= n && now.every(([status]) => status !== "working")) return now;
-    await s.clock.idle();
-  }
-  return read();
+  let now: [string, string | undefined][] = [];
+  await until(s, async () => {
+    now = (await s.harness.sessions.stretches(USER, CHAT, "t1")).map((one): [string, string | undefined] => [one.status, one.error]);
+    return now.length >= n && now.every(([status]) => status !== "working");
+  });
+  return now;
 }
 
 for (const wait of [true, false]) {

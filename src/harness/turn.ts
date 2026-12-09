@@ -654,7 +654,7 @@ export class Turn {
     const cause = this.#desk.released ? undefined : haltCauseOf(outcome);
     if (begun !== undefined && !this.#refusedResume && cause !== undefined && this.#settings.resume.turns && this.#workFrom !== undefined && this.#leadOn !== undefined) {
       const shown = this.#channels.map((channel) => channel.shown).find((text) => text !== "") ?? "";
-      this.#file?.add({ type: "halted", parent: begun.id, turn: begun.turn, cause, ...(outcome.error !== undefined ? { error: outcome.error as unknown as JsonObject } : {}), ...(outcome.limit !== undefined ? { limit: outcome.limit as unknown as JsonObject } : {}), shown, lead: { definition: this.#req.lead, ...this.#leadOn }, from: this.#workFrom, whole: this.#seat !== undefined });
+      this.#file?.add({ type: "halted", parent: begun.id, turn: begun.turn, cause, ...(outcome.error !== undefined ? { error: outcome.error as unknown as JsonObject } : {}), ...(outcome.limit !== undefined ? { limit: outcome.limit as unknown as JsonObject } : {}), shown, lead: { definition: this.#req.lead, ...this.#leadOn }, from: this.#workFrom, whole: this.#seat?.seat.kept === true });
     }
     await this.#batches?.settled();
     await this.#runs?.close();
@@ -777,15 +777,15 @@ export class Turn {
     /** Why the session's database could not be opened for this turn, told once the run has begun. */
     let unkept: SeatUnkept | undefined;
     if (seats !== undefined) {
-      this.#seat = await seats
-        .hold({ user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session }, settings.durable)
-        .catch((error: unknown) => {
-          // Another process has the session's database open: the turn is not played beside it, and says so in the refusal's own words.
-          if (error instanceof SeatHeld) throw error;
-          env.log.error("The session's database could not be opened; the turn's agents run in memory.", { turn: scope.turn, error: errorWords(error) });
-          unkept = unkeptOf(error);
-          return undefined;
-        });
+      const owner = { user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session };
+      this.#seat = await seats.hold(owner, settings.durable).catch((error: unknown) => {
+        // Another process has the session's database open: the turn is not played beside it, and says so in the refusal's own words.
+        if (error instanceof SeatHeld) throw error;
+        env.log.error("The session's database could not be opened; the turn's agents run in memory.", { turn: scope.turn, error: errorWords(error) });
+        unkept = unkeptOf(error);
+        // Its agents run on a seat in memory, which keeps nothing of their work (`seat.kept`).
+        return seats.memory(owner, settings.durable);
+      });
     }
     // How many sessions the harness keeps read between their turns, as this turn reads the setting.
     this.#c.book.held = settings.sessions.held;
@@ -949,8 +949,8 @@ export class Turn {
     const slice = promptSlice(async () => this.#prompt, guidance, this.#reading());
     // Each slice of a kind by itself, for `at-hand:prompt:kind(<kind>)`.
     const slices = promptSlices(async () => this.#prompt, guidance, this.#reading());
-    // The turn's `task` batches, kept on its session's seat as each ends, or with no seat in the turn's folder: a run that goes on with one that ended unfinished is given those it kept.
-    if (this.#seat !== undefined) this.#batches = await turnBatches(this.#seat.seat, scope.turn, this.#resuming !== undefined, env.log);
+    // The turn's `task` batches, kept as each ends: in the session's database where its seat keeps it, else (a seat in memory) in the turn's folder; a run that goes on with one that ended unfinished is given those it kept.
+    if (this.#seat?.seat.kept === true) this.#batches = await turnBatches(this.#seat.seat, scope.turn, this.#resuming !== undefined, env.log);
     else if (places.turn !== undefined) this.#batches = await folderBatches(env.files, scope, places.turn, env.log, this.#resuming !== undefined);
     // One count of the agents the turn's runs start (`limits.turn.agents`), which its own team shares with the team of each piece tagged with it while its run is open, and one line of its own team's places (`limits.turn.agentsAtOnce`), beside the chat's line (`limits.chat.agentsAtOnce`).
     const standing = this.#c.standing;
@@ -1317,8 +1317,8 @@ export class Turn {
             onReleased: (text) => this.#release(text, "message", this.#lead),
             ...(check !== undefined ? { beforeRelease: check } : {}),
           });
-    // A lead with no seat keeps the thinking of each of its messages in the turn's folder, for a run that goes on with the turn to put back.
-    this.#thoughts = this.#seat === undefined && places.turn !== undefined ? `${places.turn}${THINKING_FILE}` : undefined;
+    // A lead whose seat keeps nothing (in memory) keeps the thinking of each of its messages in the turn's folder, for a run that goes on with the turn to put back.
+    this.#thoughts = this.#seat?.seat.kept !== true && places.turn !== undefined ? `${places.turn}${THINKING_FILE}` : undefined;
     const channel = this.#thoughts === undefined ? made : endsWatched(made, (message) => (this.#thought = message.content.filter((part): part is ThinkingContent => part.type === "thinking")));
     this.#channels.push(channel);
     const leadOptions: RunnerOptions = {
@@ -1546,7 +1546,7 @@ export class Turn {
     const run = haltedRun(file.log, this.scope.turn);
     if ("refused" in run) return run;
     if (tooOld(run.at, settings.resume.keepHours, this.#c.env.clock.now())) return { refused: "left" };
-    if (!((run.halted?.whole ?? true) && this.#seat !== undefined) && !settings.resume.fromRebuilt) return { refused: "none" };
+    if (!((run.halted?.whole ?? true) && this.#seat?.seat.kept === true) && !settings.resume.fromRebuilt) return { refused: "none" };
     if (options.from !== undefined) {
       const { points } = workPoints(file.log, run.turn, run.from);
       if (!Number.isInteger(options.from) || options.from < 1 || options.from > points.length) return { refused: "point", call: options.from };
@@ -1571,8 +1571,9 @@ export class Turn {
     const unfinished = (tool: string): string | undefined => this.#texts.unfinished?.({ tool });
     const { seat, conversation } = d;
     const onSeat = seat !== undefined && conversation !== undefined ? { seat, conversation } : undefined;
-    const whole = (run.halted?.whole ?? true) && onSeat !== undefined;
-    // Off a seat the work comes back from the session file, with the thinking the lead kept beside it in the turn's folder.
+    // Its work comes back whole only from a seat that keeps it.
+    const whole = (run.halted?.whole ?? true) && onSeat?.seat.kept === true;
+    // Else the work comes back from the session file, with the thinking the lead kept beside it in the turn's folder.
     const turnFolder = this.#places?.turn;
     const thoughts = whole || turnFolder === undefined ? undefined : await this.#c.env.files.read(this.scope, `${turnFolder}${THINKING_FILE}`).catch(() => undefined);
     const thinking = thoughts?.status === "read" ? thinkingKept(thoughts.text) : new Map<string, ThinkingContent[]>();
@@ -1623,7 +1624,7 @@ export class Turn {
       if (goOn !== "") after.push(userMessage(goOn, now));
     }
     this.#resumed = { after: run.cause, ...(back !== undefined ? { back } : {}), ...(from !== undefined ? { from } : {}) };
-    // On the seat the work begins afresh from what the conversation holds, cut where the run went back, its messages known by their places there, so nothing of it is copied; off it, the session file's work goes in as the run's first messages.
+    // On a seat that keeps it the work begins afresh from what the conversation holds, cut where the run went back, its messages known by their places there, so nothing of it is copied; else the session file's work goes in as the run's first messages.
     if (whole && onSeat !== undefined) return { loop: await onSeat.seat.loop(onSeat.conversation, { fresh: true, view: kept }), messages: after };
     const loop = onSeat !== undefined ? await onSeat.seat.loop(onSeat.conversation, { fresh: true }) : undefined;
     return { ...(loop !== undefined ? { loop } : {}), messages: [...kept, ...after] };

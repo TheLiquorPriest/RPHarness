@@ -226,6 +226,8 @@ export class JobBatches implements Batches {
 
 /** A job's run on its root session's seat, made and ready: its first agent's loop, the loops of what its agents' calls start, its batches, and what its run tells its task. */
 export interface SeatedJob {
+  /** Its seat keeps what it does (a database): else its run is on a seat in memory, which keeps nothing, and the job cannot be left to go on at the next start. */
+  kept: boolean;
   /** The first agent's loop: fresh, or its work as the conversation holds it (`resumed`). */
   loop: LoopMaker;
   loops: TeamLoops;
@@ -308,12 +310,14 @@ export async function endJob(seats: Seats, port: DurablePort, owner: SeatOwner, 
  * job left live, that never ran or was cut off, is stopped first). Where the job goes on with an
  * earlier run of its own (`goesOn`), the batches that run's task kept are carried into this run, so
  * a batch that had ended is not run again; with `work`, that run's first agent's work is read too.
+ * `onto`: the seat it runs on where it is given one (in memory, its database not opened); else its
+ * root session's, held here. `port`: none for a seat in memory, which no later start finds.
  */
-export async function seatJob(seats: Seats, port: DurablePort, owner: SeatOwner, settings: SeatSettings, job: string, log: Log, found?: FoundJob, goesOn?: { work: boolean }): Promise<SeatedJob> {
-  const held = found?.held ?? (await seats.hold(owner, settings));
+export async function seatJob(seats: Seats, port: DurablePort | undefined, owner: SeatOwner, settings: SeatSettings, job: string, log: Log, found?: FoundJob, goesOn?: { work: boolean }, onto?: HeldSeat): Promise<SeatedJob> {
+  const held = found?.held ?? onto ?? (await seats.hold(owner, settings));
   const key = keyOf(owner);
-  const working = WORKING.get(port) ?? new Set<string>();
-  WORKING.set(port, working);
+  const working = port !== undefined ? (WORKING.get(port) ?? new Set<string>()) : new Set<string>();
+  if (port !== undefined) WORKING.set(port, working);
   working.add(key);
   const { seat } = held;
   const harness = seat.harness;
@@ -351,6 +355,7 @@ export async function seatJob(seats: Seats, port: DurablePort, owner: SeatOwner,
     let begun = false;
     let done = false;
     return {
+      kept: seat.kept,
       loop,
       loops: { ...seat.teamLoops(), kept: () => keptLoop(seat) },
       batches,

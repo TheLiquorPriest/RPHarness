@@ -100,8 +100,8 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   const usage = new UsageBook({ store: env.store, clock: env.clock, log: env.log, files: env.files });
   // Each chat's index of its sessions, brought up to date whenever a session's file changes, so the Sessions page lists without reading them.
   const listing = new SessionListing(env.store, env.log);
-  // Where the host gives each root session a database, every agent runs on pi durable (build 2): a seat for each root session at work, and the sessions' lines kept there.
-  const seats = env.durable !== undefined ? new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable) : undefined;
+  // Every agent runs on pi durable, on a seat for each root session at work (build 2): over that root session's database where the host gives each one a place (its `durable` port), the sessions' lines kept there; in memory where it gives none, which keeps nothing.
+  const seats = new Seats(env.durable, env.log, DEFAULT_SETTINGS.durable);
   // A session of a chat is listed for its chat; a job's of no chat (C-23) is on no chat's list.
   const book = new SessionBook({
     files: env.files,
@@ -112,13 +112,13 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       const { scope } = file;
       if (scope.chat !== undefined) listing.keep(scope, viewOf(file, scope, env.clock.now()), file.log.leftTurns());
     },
-    ...(seats !== undefined && env.durable !== undefined ? { database: sessionDatabase(seats, env.durable, env.store, () => seats.latest) } : {}),
+    ...(env.durable !== undefined ? { database: sessionDatabase(seats, env.durable, env.store, () => seats.latest) } : {}),
   });
   const external = new External({ files: env.files, switches: env.switches, secret: (user, name) => layer.toolSecret(user, name), log: env.log });
   // The values parts were rendered with are written a moment after the render; they are held here until they have landed.
   const fields = new PartFields();
   // The chat's standing sessions (release 1.2.2), each a root of its own with its record on its own seat, where the host gives each root session a database.
-  const records = seats !== undefined && env.durable !== undefined ? new StandingRecords(seats, env.durable, () => seats.latest, env.log) : undefined;
+  const records = env.durable !== undefined ? new StandingRecords(seats, env.durable, () => seats.latest, env.log) : undefined;
   // The newest turn each chat was asked in this process, and its scene's session: the chat's head as the harness knows it; after a restart, its newest scene's file says.
   const heads = new Map<string, { session: string; turn: string }>();
   const head = async (user: string, chat: string): Promise<{ session: string; turn?: string }> => {
@@ -196,11 +196,11 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     holds: hub.holds,
     ended: (user, session) => (options.models ?? layer).ended?.(user, session),
   });
-  const jobs = new Jobs({ env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, book, external, fields, ...(seats !== undefined ? { seats } : {}), standing, sharedWindows: windowsAt, ratios });
-  const jobCore: JobCore = { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, book, external, fields, ...(seats !== undefined ? { seats } : {}), standing, sharedWindows: windowsAt, jobs, ratios };
-  const core: TurnCore = { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, sessions: new Sessions(), book, jobs, external, fields, ...(seats !== undefined ? { seats } : {}), standing, windows: inProcess, ratios };
+  const jobs = new Jobs({ env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, book, external, fields, seats, standing, sharedWindows: windowsAt, ratios });
+  const jobCore: JobCore = { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, book, external, fields, seats, standing, sharedWindows: windowsAt, jobs, ratios };
+  const core: TurnCore = { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, sessions: new Sessions(), book, jobs, external, fields, seats, standing, windows: inProcess, ratios };
   // A talk with an agent keeps its thread in a database of its own, so there is one only where the host gives each root session a place for one.
-  const talks = seats !== undefined ? new Talks({ core: { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, book, jobs, external, fields, seats, standing, sharedWindows: windowsAt, ratios }, seats, starting: (user) => layer.turnStarting(user) }) : undefined;
+  const talks = env.durable !== undefined ? new Talks({ core: { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, book, jobs, external, fields, seats, standing, sharedWindows: windowsAt, ratios }, seats, starting: (user) => layer.turnStarting(user) }) : undefined;
   const turns = new Map<string, Turn>();
   // The owner's hand on the chat's standing sessions and its shared windows: those of its turn at work, else those at its head.
   hub.connect({
@@ -306,7 +306,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       return book.with(scope, async (file) => {
         const run = haltedRun(file.log);
         if ("refused" in run || tooOld(run.at, settings.resume.keepHours, env.clock.now())) return undefined;
-        const whole = (run.halted?.whole ?? true) && seats !== undefined;
+        const whole = (run.halted?.whole ?? true) && seats.kept;
         if (!whole && !settings.resume.fromRebuilt) return undefined;
         // A run a restart cut off left no mark of what its lead ran on: its connection and model as they resolve now.
         let lead = run.halted?.lead;
@@ -370,7 +370,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       },
       listing,
       closed: sessionClosed,
-      ...(seats !== undefined ? { copyStore: (owner: { user: string; chat?: string; session: string }, to: string) => seats.copy(owner, to) } : {}),
+      ...(env.durable !== undefined ? { copyStore: (owner: { user: string; chat?: string; session: string }, to: string) => seats.copy(owner, to) } : {}),
       standing,
       log: env.log,
       told,

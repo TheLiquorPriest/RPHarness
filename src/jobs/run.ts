@@ -732,13 +732,16 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     firstAt.key = session.key;
     causeRun.own = session.key;
   }
-  // Where the host gives each root session a database, the job's run is a task of its own session's (build 2), its first agent's work stored as it goes; a database that cannot be opened leaves it in memory. A talk's run works on its thread's conversation, which it is given.
-  if (ask.talk === undefined && session === undefined && core.seats !== undefined && env.durable !== undefined) {
+  // A job's run is a task of its own session's (build 2), its first agent's work stored as it goes where the host gives each root session a database; where it gives none, or the database cannot be opened, the run is on a seat in memory, which keeps nothing. A talk's run works on its thread's conversation, which it is given.
+  if (ask.talk === undefined && session === undefined && core.seats !== undefined) {
+    const seats = core.seats;
     const owner = { user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session };
-    seated = await seatJob(core.seats, env.durable, owner, settings.durable, ask.id, env.log, ask.resume, ask.goOn === undefined ? undefined : { work: ask.goOn.resume !== undefined }).catch((error: unknown) => {
+    const goesOn = ask.goOn === undefined ? undefined : { work: ask.goOn.resume !== undefined };
+    seated = await seatJob(seats, env.durable, owner, settings.durable, ask.id, env.log, ask.resume, goesOn).catch(async (error: unknown) => {
+      if (env.durable === undefined) throw error;
       env.log.error("The job's database could not be opened; its agents run in memory.", { job: ask.id, error: error instanceof Error ? error.message : String(error) });
       unkept = unkeptOf(error);
-      return undefined;
+      return seatJob(seats, undefined, owner, settings.durable, ask.id, env.log, undefined, goesOn, await seats.memory(owner, settings.durable));
     });
   }
   let first: FirstAgent | undefined;
@@ -780,7 +783,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
     ruleMemory: () => rules.memory(),
     release: async () => seated?.end(),
     leave: async () => {
-      if (seated === undefined) return false;
+      // A run on a seat in memory cannot be left to go on at the next start: nothing of it is kept.
+      if (seated === undefined || !seated.kept) return false;
       left = true;
       await seated.leave();
       // Its seat is closed, its work written back live: what of its run still waits in this process (an agent held while the job asks, a call's answer) is let go, and nothing of it reaches the database now.

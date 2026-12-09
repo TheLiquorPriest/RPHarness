@@ -329,7 +329,10 @@ export class Seat {
       this.#loops.set(conversation, loop);
       this.#records.set(loop, record);
       this.#unfound.set(loop, { inputs: [], answers: [], results: new Map() });
-      this.#ready.set(loop, this.#prepare(loop, start.fresh ? initial : undefined));
+      const ready = this.#prepare(loop, start.fresh ? initial : undefined);
+      // Its run awaits it and fails with what it failed with; a loop no run took (its work stopped before it began, its seat closed under it) leaves it to nobody.
+      ready.catch(() => undefined);
+      this.#ready.set(loop, ready);
       return loop;
     };
   }

@@ -23,7 +23,7 @@ import type { PicturePlaces } from "../../src/harness/images";
 import { layLead } from "../lead-file";
 import type { AgentChoice } from "../../src/model/source";
 import type { Ratios } from "../../src/model/ratio";
-import { type Answer, FakeClock, rigModels, scriptedModel, type ScriptedModel, type ScriptedOptions } from "../../src/testing/rig";
+import { type Answer, FakeClock, rigModels, type ScriptedClassifier, scriptedModel, type ScriptedModel, type ScriptedOptions } from "../../src/testing/rig";
 import { SinkRecorder, textOf, TraceRecorder } from "../loop/support";
 
 export { gate, type RecordedRequest } from "../../src/testing/rig";
@@ -148,6 +148,8 @@ export interface StageOptions {
   pictures?: PicturePlaces;
   /** The API the scripted model says it speaks, with its compat (`ScriptedOptions.speaks`). */
   speaks?: ScriptedOptions["speaks"];
+  /** The classifier a rule's question is put to where the settings name one (`ModelSource.classify`): none when absent. */
+  classifier?: ScriptedClassifier;
   /** Model calls go through the model layer, on the connections the host keeps, over this fetch, in place of the scripted model. */
   fetch?: typeof globalThis.fetch;
   /** With `fetch`: pi-ai providers in place of the built-in ones of the same id, for a provider whose client takes no fetch (Bedrock's, at a server of the test's). */
@@ -364,6 +366,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
     },
     ended: (_user: string, session: string) => options.ended?.(session),
     models: () => listed,
+    ...(options.classifier !== undefined ? options.classifier.source : {}),
   };
   const harnessOf = (over: Environment) => createTestHarness(options.around?.(over) ?? over, { ...(options.fetch !== undefined ? { fetch: options.fetch, ...(options.providers !== undefined ? { providers: options.providers } : {}) } : { models: scripted }), ids: () => `id-${(next += 1)}`, ...(options.ratios !== undefined ? { ratios: options.ratios } : {}), ...(options.pictures !== undefined ? { pictures: options.pictures } : {}) });
   // The folder host hands the answers written beside its questions to the harness made over it.

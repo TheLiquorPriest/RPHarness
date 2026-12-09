@@ -101,3 +101,21 @@ test("a warm read that failed is traced as failed with the layer's words, and a 
   expect(warm[3]?.event).toMatchObject({ kind: "agent_ended", status: "failed" });
   expect(recorder.of("warm_unmade").map((record) => [record.agent?.id, record.event.why])).toEqual([["gm-1", "unreplayable"]]);
 });
+
+test("a read's reckoning is traced as the read's own work where it is made, before its records, and as the agent's where it is let go; a read that could not be reckoned, as told", async () => {
+  const reckoning = { tokens: 28_000, counted: "estimated" as const, warmCost: 0.0084, missCost: 0.105, least: 0.05 };
+  const { runner, recorder } = await rigged([
+    { kind: "warm_judged", made: true, savings: 0.0966, ...reckoning },
+    { kind: "warm", model: "scripted", usage: { input: 3, cacheRead: 28_000, cacheWrite: 0, output: 1 }, ms: 40, after: 270_000 },
+    { kind: "warm_judged", made: false, savings: 0.01, ...reckoning, tokens: 4_000 },
+    { kind: "warm_unjudged", why: "unpriced" },
+  ]);
+  await runner.start({ messages: [user("Rule on the jump.")] }).done;
+  expect(recorder.of("warm_judged").map((record) => [record.agent?.id, record.agent?.parent, record.event.made])).toEqual([
+    ["gm-1-warm", "gm-1", true],
+    ["gm-1", "lead", false],
+  ]);
+  const warm = recorder.records.filter((record) => record.agent?.id === "gm-1-warm").map((record) => record.event.kind);
+  expect(warm).toEqual(["warm_judged", "agent_started", "call_started", "call_ended", "agent_ended"]);
+  expect(recorder.of("warm_unjudged").map((record) => [record.agent?.id, record.event.why])).toEqual([["gm-1", "unpriced"]]);
+});

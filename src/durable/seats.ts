@@ -37,6 +37,7 @@ import type { ApprovalSettled, ApprovalsPort, CarryProgress, CompactView, Durabl
 import type { DataMisfit } from "../loop/check";
 import { compactChat, finishForgets, type ForgetHooks, forgetSession, type Owners, takenBy, type TakenOutside } from "./forget";
 import { Seat, type SeatOptions, type SeatTelemetry } from "./seat";
+import type { SpentAside } from "../loop/types";
 import { carriedRecords, carryEarlier, type CarriedRecord, type Uncarried, writtenAt } from "./carry";
 import { copyDatabase, copyEarlier, copyShared, openBunSqlite, SeatHeld } from "./sqlite";
 import { causeWords, errorWords } from "../model/words";
@@ -342,11 +343,12 @@ export class Seats {
     this.#log.warn("A tool's data did not fit the schema the tool declares for it and was left out; the words of its answer went to the model as they were.", { tool, at: misfit.at, kind: misfit.kind });
   }
 
-  /** A warm read's or a picture's spend that could not be kept with its conversation, in the log. */
-  #unkept(conversation: number, of: "warm" | "picture", error: unknown): void {
+  /** A warm read's, a picture's or a classifier's spend that could not be kept with its conversation, in the log. */
+  #unkept(conversation: number, of: SpentAside["of"], error: unknown): void {
     const fields = { conversation, error: error instanceof Error ? error.message : String(error) };
     if (of === "warm") this.#log.error("A warm read's spend could not be kept with its conversation; the run's and the day's records still count it.", fields);
-    else this.#log.error("A picture's spend could not be kept with its conversation; the run's and the day's records still count it.", fields);
+    else if (of === "picture") this.#log.error("A picture's spend could not be kept with its conversation; the run's and the day's records still count it.", fields);
+    else this.#log.error("A classifier's spend could not be kept with its conversation; the run's and the day's records still count it.", fields);
   }
 
   /** The user's models, for a seat of his. */

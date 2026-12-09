@@ -381,7 +381,7 @@ export class Turn {
   readonly #desk = new ReplyDesk();
   /** The families whose guide a tool search gave each agent of the turn but the lead (the lead's are the session's, in its cache). */
   readonly #guides = new Map<string, Set<string>>();
-  /** The last runner of each agent of the turn, by its id, kept after its work ended: what its documents hold for the turn's run is read through it (`AgentRunner.todo`). */
+  /** The last runner of each agent of the turn, by its id, kept after its work ended: what its documents hold for the turn's run is read through it (`AgentRunner.todo`), and a classifier's spend on a question about what it wrote, answered after its work ended, is kept with its conversation. */
   readonly #runners = new Map<string, AgentRunner>();
   /** The workflows the lead's briefing was handed whole for a situation of the turn, by name. */
   #workflowsHanded: string[] = [];
@@ -1083,6 +1083,9 @@ export class Turn {
       late: (agent, judged) => this.#late(agent, judged),
       keep: (agent) => this.#agentRuns().keep(agent),
       loop: (agent) => this.#own(agent),
+      // A classifier's spend on a question about what an agent wrote is kept with that agent's conversation, whenever it is answered; it stops with the turn.
+      runner: (agent) => this.#runners.get(agent.id),
+      signal: () => this.#halt.signal,
     });
     this.#judges = judges;
     // The block the session opened with: as memory holds it, or, after a restart or once the session is open again after a close, as its file keeps it. Made afresh, it is kept in the file.

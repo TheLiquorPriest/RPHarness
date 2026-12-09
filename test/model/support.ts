@@ -264,6 +264,8 @@ export interface Rig {
   logs: string[];
   /** The fields each line of `logs` was given with, at the same place; none where it had none. */
   logFields: (Record<string, JsonValue> | undefined)[];
+  /** What the layer logged at warn, each line with its fields. */
+  warnings: { text: string; fields: Record<string, JsonValue> | undefined }[];
   /** The config files the settings are read from: a change holds from the layer's next read. */
   configs: Configs;
   /** What reading the settings logged. */
@@ -288,6 +290,7 @@ export function rig(options: RigOptions = {}): Rig {
   const logs: string[] = [];
   const logFields: (Record<string, JsonValue> | undefined)[] = [];
   const settingsLog: string[] = [];
+  const warnings: Rig["warnings"] = [];
   const configs: Configs = { global: options.global ?? "", chats: { ...options.chats } };
   const files = configFiles(configs);
   const said = (message: string): void => {
@@ -306,6 +309,9 @@ export function rig(options: RigOptions = {}): Rig {
       logs.push(text);
       logFields.push(fields);
     },
+    warn: (text, fields) => {
+      warnings.push({ text, fields });
+    },
     fetch: options.fetch ?? fetch,
     setTimeout: clock.setTimeout,
     clearTimeout: clock.clearTimeout,
@@ -316,7 +322,7 @@ export function rig(options: RigOptions = {}): Rig {
     ...(options.providers ? { providers: options.providers } : {}),
     ...(options.switches ? { switches: options.switches } : {}),
   });
-  return { layer, store, sent, clock, logs, logFields, configs, settingsLog, texts, done: () => layer.close() };
+  return { layer, store, sent, clock, logs, logFields, warnings, configs, settingsLog, texts, done: () => layer.close() };
 }
 
 /** A signal that never ends. */

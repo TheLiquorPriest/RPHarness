@@ -91,6 +91,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     id: ids,
     uuid: () => crypto.randomUUID(),
     log: (text, fields) => env.log.info(text, fields),
+    warn: (text, fields) => env.log.warn(text, fields),
     fetch: options.fetch ?? globalThis.fetch,
     setTimeout: (run, ms) => env.clock.setTimeout(run, ms),
     clearTimeout: (handle) => env.clock.clearTimeout(handle),

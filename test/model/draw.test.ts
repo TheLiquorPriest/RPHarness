@@ -153,4 +153,56 @@ describe("draw", () => {
     expect(r.sent).toHaveLength(0);
     await r.done();
   });
+
+  test("what an image model writes is cleaned of the connection's key, with no picture and beside one", async () => {
+    const words = (content: string, picture: boolean) => () => json({ id: "gen-1", choices: [{ finish_reason: "stop", message: { content, ...(picture ? { images: [{ type: "image_url", image_url: { url: `data:image/png;base64,${B64}` } }] } : {}) } }], usage: { prompt_tokens: 9, completion_tokens: 7 } });
+    const none = rig({ script: words(`I will not draw. Your key is ${KEY}.`, false), global: GLOBAL(GEMINI) });
+    await withConnection(none);
+    const refused = await none.layer.api.draw(USER, { prompt: "a quay" });
+    expect(refused).toMatchObject({ status: "failed", failure: { code: "no_picture" } });
+    expect(JSON.stringify(refused)).not.toContain(KEY);
+    await none.done();
+    const beside = rig({ script: words(`Here, drawn with ${KEY}.`, true), global: GLOBAL(GEMINI) });
+    await withConnection(beside);
+    const drawnWith = await beside.layer.api.draw(USER, { prompt: "a quay" });
+    expect(drawnWith).toMatchObject({ status: "drawn", said: expect.stringContaining("Here, drawn with") });
+    expect(JSON.stringify(drawnWith)).not.toContain(KEY);
+    await beside.done();
+  });
+
+  test("a picture that came back whole is given back though a stop lands while its answer is read", async () => {
+    const stop = new AbortController();
+    const body = JSON.stringify({ data: [{ b64_json: B64, media_type: "image/png" }], usage: { prompt_tokens: 12, completion_tokens: 1024, completion_tokens_details: { image_tokens: 1024 }, cost: 0.03 } });
+    let sent = 0;
+    const fetch = Object.assign(
+      async (): Promise<Response> => {
+        sent += 1;
+        // The provider drew and billed it already; the stop comes as its answer is read.
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            stop.abort();
+            controller.enqueue(new TextEncoder().encode(body));
+            controller.close();
+          },
+        });
+        return new Response(stream, { status: 200, headers: { "content-type": "application/json" } });
+      },
+      { preconnect: (): void => undefined },
+    );
+    const r = rig({ fetch, global: GLOBAL(FLUX) });
+    await withConnection(r);
+    const result = await r.layer.api.draw(USER, { prompt: "a quay" }, stop.signal);
+    expect(result).toMatchObject({ status: "drawn", usage: { calls: 1, cost: { total: 0.03 } } });
+    expect(result.status === "drawn" ? result.pictures.map((p) => [...p.data]) : result).toEqual([[...PICTURE]]);
+    expect(sent).toBe(1);
+    await r.done();
+  });
+
+  test("a way to speak to a newer model that its provider does not speak is named in the refusal", async () => {
+    const r = rig({ script: () => drawn(), global: GLOBAL("harbour/new-painter", "  api: openai-images\n") });
+    await withConnection(r);
+    expect(await r.layer.api.draw(USER, { prompt: "a quay" })).toEqual({ status: "failed", failure: { code: "unknown_model", connection: "Harbour", model: "harbour/new-painter", apis: ["openrouter-chat-images", "openrouter-images"], api: "openai-images" } });
+    expect(r.sent).toHaveLength(0);
+    await r.done();
+  });
 });

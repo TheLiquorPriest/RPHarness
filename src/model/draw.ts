@@ -229,10 +229,13 @@ export function drawsOn(deps: CallDeps, connection: Connection, kind: ProviderKi
         if (answer.usage !== undefined) record.piSpent = addPiUsage(record.piSpent, answer.usage);
         addUsage(record.spent, spent);
         if (answer.usage !== undefined) spentTokens = (spentTokens ?? 0) + answer.usage.totalTokens;
+        // What the model wrote is cleaned as a provider's failed body is: no secret of the connection goes on in it.
+        const clean = (text: string): string => redact(text, secrets, settings);
+        // A picture that came back whole was drawn and paid for: it is given back, whatever stopped after. Nothing more is sent after a stop.
+        if (answer.stopReason === "stop" && answer.output.some((part) => part.type === "image")) return { ...answer, output: answer.output.map((part) => (part.type === "text" ? { ...part, text: clean(part.text) } : part)) };
         if (signal?.aborted === true) return fail({ code: "stopped" }, "aborted");
         if (answer.stopReason === "stop") {
-          if (answer.output.some((part) => part.type === "image")) return answer;
-          const said = answer.output.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n").trim();
+          const said = clean(answer.output.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n")).trim();
           return fail({ code: "no_picture", connection: connection.name, model: model.id, tries: record.tries, ...(said !== "" ? { said } : {}) });
         }
         if (seen.redirected === true) {
@@ -269,7 +272,8 @@ function pictureModel(deps: CallDeps, connection: Connection, kind: ProviderKind
   const listed = deps.pi.getModelOfType("image", providerIdOf(connection.id), id);
   if (listed !== undefined) return listed;
   const apis = pictureApis(deps, kind);
-  if (api === undefined || !apis.includes(api)) return { code: "unknown_model", connection: connection.name, model: id, apis };
+  // The player named no way it is spoken to, or one its provider does not speak (`api`).
+  if (api === undefined || !apis.includes(api)) return { code: "unknown_model", connection: connection.name, model: id, apis, ...(api !== undefined ? { api } : {}) };
   // Nothing is known of it but its id and the way it is spoken to: no price (its provider's bill stands where it gives one), and pictures given to draw from are sent for its provider to take or refuse.
   const address = deps.pi.getProvider(kind.id)?.baseUrl ?? "";
   return { type: "image", id, name: id, api, provider: providerIdOf(connection.id), baseUrl: kind.ownAddress === true ? address : (connection.baseUrl ?? address), input: ["text", "image"], output: ["image"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };

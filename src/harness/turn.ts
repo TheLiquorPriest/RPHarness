@@ -75,7 +75,7 @@ import { seatFailureWords, unkeptOf } from "../durable/unkept";
 import type { Seat } from "../durable/seat";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import { recordedOf, type SessionLog } from "../sessions/file";
-import { folderBatches, type TurnBatches, turnBatches } from "../durable/turns";
+import { folderBatches, type ReplyPicture, type TurnBatches, turnBatches, type TurnPictures, turnPictures } from "../durable/turns";
 import { connectionNamed } from "../model/runs-on";
 import { keptWork, workPoints } from "../sessions/work";
 import { answerUnanswered, cutAt, type HaltedRun, haltedRun, holdsCutOff, tooOld, writesIn } from "./resume";
@@ -476,8 +476,10 @@ export class Turn {
   /** The part a stretch of the writer's work left owed by ending on its question: the stretch that answers it writes that part. */
   #owed: string | undefined;
   #released: { text: string; form: ReleaseForm; parts?: string[] } | undefined;
-  /** The pictures drawn in this turn to go with the reply (`Release.pictures`), in the order they were drawn, each with the agent that drew it. */
-  #pictures: { path: string; agent: string }[] = [];
+  /** The pictures drawn in this turn to go with the reply (`Release.pictures`), in the order they were drawn, each with the agent that drew it; on a seat, as a run that ended unfinished left them where this one goes on with it. */
+  #pictures: ReplyPicture[] = [];
+  /** Where the list is kept on the turn's seat; none in memory. */
+  #picturesKept: TurnPictures | undefined;
   /** The judging model of the `question:` rules, once the turn's rules are loaded. */
   #judges: Judges | undefined;
   /** The facts the turn's rules test, which the briefing names too. */
@@ -604,7 +606,7 @@ export class Turn {
         await this.#views?.written(path);
       },
       team: { started: this.#teamShared.started, agents: () => this.#settings.subAgents.agents, handles: this.#teamShared.handles, names: this.#teamShared.names },
-      reply: { write: (call, ctx) => this.#write(call, ctx), edit: (call, ctx) => this.#editPart(call, ctx), release: (path, ctx) => this.#releaseReply(path, ctx), picture: (path, agent) => this.#withReply(path, agent), dropped: (agent) => this.#unsend(agent) },
+      reply: { write: (call, ctx) => this.#write(call, ctx), edit: (call, ctx) => this.#editPart(call, ctx), release: (path, ctx) => this.#releaseReply(path, ctx), open: () => this.#released === undefined, picture: (path, agent) => this.#withReply(path, agent), dropped: (agent) => this.#unsend(agent) },
       keepLore: (ctx, entry) => this.#keepLore(ctx, entry),
       sceneMap: this.#sceneMap(),
       prompt: async () => this.#prompt,
@@ -666,6 +668,7 @@ export class Turn {
       this.#file?.add({ type: "halted", parent: begun.id, turn: begun.turn, cause, ...(outcome.error !== undefined ? { error: outcome.error as unknown as JsonObject } : {}), ...(outcome.limit !== undefined ? { limit: outcome.limit as unknown as JsonObject } : {}), shown, lead: { definition: this.#req.lead, ...this.#leadOn }, from: this.#workFrom, whole: this.#seat !== undefined });
     }
     await this.#batches?.settled();
+    await this.#picturesKept?.settled();
     await this.#runs?.close();
     this.#seat?.release();
     // Its own version of each scratch file the session carries becomes the standing one, as its work.
@@ -963,6 +966,11 @@ export class Turn {
     // The turn's `task` batches, kept on its session's seat as each ends, or with no seat in the turn's folder: a run that goes on with one that ended unfinished is given those it kept.
     if (this.#seat !== undefined) this.#batches = await turnBatches(this.#seat.seat, scope.turn, this.#resuming !== undefined, env.log);
     else if (places.turn !== undefined) this.#batches = await folderBatches(env.files, scope, places.turn, env.log, this.#resuming !== undefined);
+    // The pictures for its reply, kept on its seat alone, given back to a run that goes on with the turn.
+    if (this.#seat !== undefined) {
+      this.#picturesKept = await turnPictures(this.#seat.seat, scope.turn, this.#resuming !== undefined, env.log);
+      this.#pictures = [...this.#picturesKept.pictures];
+    }
     // One count of the agents the turn's runs start (`limits.turn.agents`), which its own team shares with the team of each piece tagged with it while its run is open, and one line of its own team's places (`limits.turn.agentsAtOnce`), beside the chat's line (`limits.chat.agentsAtOnce`).
     const standing = this.#c.standing;
     const shared = { ...this.#teamShared, places: new PlaceLine(settings.subAgents.agentsAtOnce) };
@@ -1708,7 +1716,7 @@ export class Turn {
       todos: this.#todos,
       todoChanged: (agent, items) => this.#trace.event(agent, this.#parents.get(agent.id), { kind: "todo", items: [...items] }),
       written: (_scope, by, done) => this.#written(by, done.path),
-      reply: { write: (call, ctx) => this.#write(call, ctx), edit: (call, ctx) => this.#editPart(call, ctx), release: (path, ctx) => this.#releaseReply(path, ctx), picture: (path, agent) => this.#withReply(path, agent), dropped: (agent) => this.#unsend(agent) },
+      reply: { write: (call, ctx) => this.#write(call, ctx), edit: (call, ctx) => this.#editPart(call, ctx), release: (path, ctx) => this.#releaseReply(path, ctx), open: () => this.#released === undefined, picture: (path, agent) => this.#withReply(path, agent), dropped: (agent) => this.#unsend(agent) },
       team,
       jobs: this.#c.jobs,
       ids: () => this.#c.ids(),
@@ -2127,12 +2135,16 @@ export class Turn {
   #withReply(path: string, agent: string): boolean {
     if (this.#released !== undefined) return false;
     this.#pictures.push({ path, agent });
+    this.#picturesKept?.keep(this.#pictures);
     return true;
   }
 
   /** An agent's writes were dropped: its pictures no longer go with the reply. Their files are the harness's, and stay. */
   #unsend(agent: string): void {
-    this.#pictures = this.#pictures.filter((picture) => picture.agent !== agent);
+    const left = this.#pictures.filter((picture) => picture.agent !== agent);
+    if (left.length === this.#pictures.length) return;
+    this.#pictures = left;
+    this.#picturesKept?.keep(left);
   }
 
   /**

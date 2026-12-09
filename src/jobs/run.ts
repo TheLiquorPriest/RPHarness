@@ -688,6 +688,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
             notices: words,
             pictures: settings.model.pictures,
             means: core.pictures,
+            replyOpen: () => turn()?.reply.open?.(),
             withReply: (path, agent) => turn()?.reply.picture?.(path, agent),
             ...(env.events.picture !== undefined ? { kept: (at, picture) => env.events.picture?.(at, picture) ?? Promise.resolve() } : {}),
             log: env.log,

@@ -108,6 +108,9 @@ export const MODELS = worded(
     // The price of each picture is his: none asks for the model's own size.
     picturesSize: { key: "pictures.size", takes: { type: "text" }, default: null, orNone: true, none: "the model's own", perConnection: false, at: "model.pictures.size" },
     picturesAspectRatio: { key: "pictures.aspectRatio", takes: { type: "text" }, default: null, orNone: true, none: "the model's own", perConnection: false, at: "model.pictures.aspectRatio" },
+    // A picture to draw from is made smaller before it is sent where it is past these: its longer side, and its bytes as sent (the picture's own, not its base64). The defaults are Pi's numbers for fitting a picture to a model. Its file is never changed.
+    picturesFromMaxSide: { key: "pictures.fromMaxSide", takes: { type: "whole", least: 1 }, default: 2000, orNone: true, none: "sent as large as it is", perConnection: false, at: "model.pictures.fromMaxSide" },
+    picturesFromMaxBytes: { key: "pictures.fromMaxBytes", takes: { type: "whole", least: 1 }, default: 4718592, orNone: true, none: "sent at the size it is", perConnection: false, at: "model.pictures.fromMaxBytes" },
     picturesFolder: { key: "pictures.folder", takes: { type: "text" }, default: "pictures", perConnection: false, at: "model.pictures.folder" },
     // An agent that sees what it drew writes of it truly and can draw again; it holds the picture until it lets it go.
     picturesSeen: { key: "pictures.seen", takes: { type: "yesNo" }, default: true, perConnection: false, at: "model.pictures.seen" },

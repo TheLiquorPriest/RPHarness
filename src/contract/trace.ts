@@ -330,14 +330,20 @@ export type TraceEvent =
    */
   | { kind: "connection_wait"; connection: string; for: "minute" | "place"; ms?: number }
   /**
-   * A picture call of the tool `picture_draw` (`callId`) ended with pictures, on the connection and model
-   * named for pictures: each kept (`kept`: where in the agents' view, its type, its size in bytes and, where
-   * read, in pixels); the pictures drawn and paid for that no file holds, where any (`unkept`: how many, and
-   * why: a refusal's or an unapplied change's reason, or `failed` where the host's write threw); what its
-   * last try spent (`usage`; each try before it that failed is a `picture_failed` of its own, with its
-   * spend); how long the call took; the text the model wrote beside them; and its tries in all.
+   * A picture call of the tool `picture_draw` (`callId`) came back with pictures, on the connection and
+   * model named for pictures, recorded the moment it is known, before any file is written: how many
+   * pictures came; what its last try spent (`usage`; each try before it that failed is a `picture_failed`
+   * of its own, with its spend); how long the call took; the text the model wrote beside them, cleaned;
+   * and its tries in all. Where they were kept follows in `picture_kept`.
    */
-  | { kind: "picture_drawn"; callId: string; connection: string; model: string; kept: { path: string; mimeType: string; bytes: number; width?: number; height?: number }[]; unkept?: { pictures: number; reason: string }; usage: Usage; ms: number; said?: string; tries: number }
+  | { kind: "picture_drawn"; callId: string; connection: string; model: string; pictures: number; usage: Usage; ms: number; said?: string; tries: number }
+  /**
+   * The pictures of a call recorded by `picture_drawn` (`callId`), once their files are written: each kept
+   * (`kept`: where in the agents' view, its type, its size in bytes and, where read, in pixels, and whether
+   * it goes with the reply); the pictures drawn and paid for that no file holds, where any (`unkept`: how
+   * many, and why: a refusal's or an unapplied change's reason, or `failed` where the host's write threw).
+   */
+  | { kind: "picture_kept"; callId: string; kept: { path: string; mimeType: string; bytes: number; width?: number; height?: number; reply: boolean }[]; unkept?: { pictures: number; reason: string } }
   /**
    * A picture call's try failed (`failure`: what broke it, as a model call's is), or the call could not be
    * made (`failure`: the code of why, `DrawFailure`; `tries` 0), told just after, as `call_failed` is:

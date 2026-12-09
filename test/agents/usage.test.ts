@@ -244,7 +244,8 @@ describe("pictures", () => {
     record({ kind: "picture_failed", callId: "p-1", connection: "Harbour", model: "painter", failure: "overloaded", status: 429, tries: 1, retries: 2, retried: true, wait: 0, usage: busy });
     // A call that could not be made spent nothing.
     record({ kind: "picture_failed", callId: "p-0", failure: "no_key", tries: 0, retries: 0, retried: false });
-    record({ kind: "picture_drawn", callId: "p-1", connection: "Harbour", model: "painter", kept: [{ path: "turns/t1/output/pictures/quay-a1b2c3.png", mimeType: "image/png", bytes: 12 }], usage: drew, ms: 9_000, tries: 2 });
+    record({ kind: "picture_drawn", callId: "p-1", connection: "Harbour", model: "painter", pictures: 1, usage: drew, ms: 9_000, tries: 2 });
+    record({ kind: "picture_kept", callId: "p-1", kept: [{ path: "turns/t1/output/pictures/quay-a1b2c3.png", mimeType: "image/png", bytes: 12, reply: false }] });
     await usage.settled();
     expect(await usage.day(USER)).toEqual({ calls: 2, input: 12, cacheRead: 0, cacheWrite: 0, output: 1_024, imageOutput: 1_024, cost: { input: 0, output: 0.03, cacheRead: 0, cacheWrite: 0, total: 0.03 } });
     // The agent's own count held both tries; its end adds nothing to the day.

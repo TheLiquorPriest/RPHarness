@@ -246,8 +246,9 @@ export interface DrawnPicture {
 /**
  * Why no picture came, as a code and its data; the host words it. `connection_gone`: the connection
  * named for pictures is not among his. `draws_none`: its provider draws no pictures in pi. `unknown_model`:
- * pi's list holds no such image model of its provider and `pictures.api` names none of `apis`, the image
- * APIs its provider declares, which could be named. `takes_no_pictures`: pictures to draw from were given
+ * pi's list holds no such image model of its provider, and `pictures.api` names none of `apis`, the image
+ * APIs its provider declares, which could be named: it names none, or one its provider does not speak
+ * (`api`). `takes_no_pictures`: pictures to draw from were given
  * to a model that takes none. An `UnmadeCode`: the call could not be signed. `too_big`: the prompt is
  * more than the connection's whole minute takes. `failed`: the provider failed, as `kind` says, after
  * `tries` tries, `said` its own words where it gave any. `no_picture`: it answered with no picture,
@@ -255,7 +256,7 @@ export interface DrawnPicture {
  */
 export type DrawFailure =
   | { code: "draws_none"; connection: string; provider: string }
-  | { code: "unknown_model"; connection: string; model: string; apis: string[] }
+  | { code: "unknown_model"; connection: string; model: string; apis: string[]; api?: string }
   | { code: "takes_no_pictures"; connection: string; model: string }
   | { code: UnmadeCode; connection: string }
   | { code: "too_big"; connection: string; max: number; value: number }

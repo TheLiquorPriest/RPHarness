@@ -6,10 +6,17 @@
 // the user names a connection and a model for pictures and the agent's definition gives it the
 // right; and a limit already spent draws nothing. Every name, text, key and picture is invented.
 import { afterEach, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
-import type { PictureKept, Release, TraceRecord } from "../../src/contract";
+import type { Drawn, FilesPort, Log, PictureKept, Release, TraceEvent, TraceRecord, Usage } from "../../src/contract";
+import type { AgentDefinition, PromptPart } from "../../src/files/api";
+import { parsePart } from "../../src/files/parts";
+import { Images } from "../../src/harness/images";
+import { SHIPPED_GUIDANCE } from "../../src/harness/shipped";
+import type { LoopToolCtx, LoopToolResult } from "../../src/loop/types";
+import { pictureDraw, type PictureToolDeps } from "../../src/tools/picture";
 import { request, type Stage, stage, USER } from "../harness/support";
 import { anthropicStream, anthropicTurn } from "../model/support";
 
@@ -143,10 +150,12 @@ test("a scripted provider's picture is kept as a file with its exact bytes, show
   expect(images).toHaveLength(1);
   expect(images[0]).toMatchObject({ model: FLUX, prompt: "the harbour at dusk" });
 
-  // Kept by the harness in the turn's folder for pictures, named from the agent's name held to letters, digits and hyphens, with the picture's exact bytes.
+  // The paid call on record as it came back; then where its picture was kept by the harness, in the turn's folder for pictures, named from the agent's name held to letters, digits and hyphens, with the picture's exact bytes.
   const [drawn] = s.trace.of("picture_drawn") as Of<"picture_drawn">[];
-  const kept = drawn?.event.kept[0];
-  expect(kept).toMatchObject({ mimeType: "image/png", bytes: PICTURE.byteLength, width: 64, height: 48 });
+  expect(drawn?.event).toMatchObject({ callId: "toolu_1", connection: "Easel", model: FLUX, pictures: 1, tries: 1, usage: { calls: 1, cost: { total: 0.03 } } });
+  const [placed] = s.trace.of("picture_kept") as Of<"picture_kept">[];
+  const kept = placed?.event.kept[0];
+  expect(kept).toMatchObject({ mimeType: "image/png", bytes: PICTURE.byteLength, width: 64, height: 48, reply: true });
   const path = kept?.path ?? "";
   expect(path).toMatch(/output\/pictures\/harbour-at-dusk-[0-9a-f]{6}\.png$/);
   const read = await s.env.files.readBytes(req.scope, path);
@@ -218,18 +227,30 @@ test("the right is asked at the call: a session that opened with the right reach
   expect(s.trace.of("picture_failed")).toHaveLength(0);
 }, 30_000);
 
-test("a picture asked to go with a reply that had already gone out is kept and said not to go", async () => {
+test("a picture asked to go with a reply that has already gone out is not drawn, and the agent is told so", async () => {
   const { fetch, chats, images } = server((n) =>
-    n === 1 ? [...anthropicTurn({ text: "<reply>The harbour.</reply>", tool: { id: "toolu_1", name: "picture_draw", input: { prompt: "the harbour at dusk", reply: true } } })] : anthropicTurn({ text: "Fixture: drawn after the reply." }),
+    n === 1 ? anthropicTurn({ text: "<reply>The harbour.</reply>", tool: { id: "toolu_1", name: "picture_draw", input: { prompt: "the harbour at dusk", reply: true } } }) : anthropicTurn({ text: "Fixture: nothing after the reply." }),
   );
   const s = await staged(fetch, { config: NAMED, files: painter("reply") });
   const { outcome } = await s.turn(request("t1", { lead: "painter" }));
   expect(outcome.status).toBe("released");
-  expect(images).toHaveLength(1);
-  const path = (s.trace.of("picture_drawn") as Of<"picture_drawn">[])[0]?.event.kept[0]?.path ?? "";
-  expect(JSON.stringify(chats[1])).toContain(`${path} is kept, and does not go with the reply: the reply had already gone out.`);
-  expect((s.told.find((one) => one.kind === "released")?.payload as Release | undefined)?.pictures).toBeUndefined();
-  expect((s.told.find((one) => one.kind === "picture")?.payload as PictureKept | undefined)?.reply).toBe(false);
+  expect(images).toHaveLength(0);
+  expect(JSON.stringify(chats[1])).toContain("Nothing was drawn: the reply has already gone out, so no picture can go with it. Call again without reply for a picture that is only kept.");
+  expect(outcome.usage.calls).toBe(2);
+  expect(s.trace.of("picture_drawn")).toHaveLength(0);
+}, 30_000);
+
+test("a picture asked to go with the reply by an agent that may not send one is not drawn, and nothing is counted", async () => {
+  const { fetch, chats, images } = server((n) =>
+    n === 1 ? anthropicTurn({ tool: { id: "toolu_1", name: "picture_draw", input: { prompt: "the harbour at dusk", reply: true } } }) : anthropicTurn({ text: "<reply>The harbour.</reply>" }),
+  );
+  const s = await staged(fetch, { config: NAMED, files: painter("yes") });
+  const { outcome } = await s.turn(request("t1", { lead: "painter" }));
+  expect(outcome.status).toBe("released");
+  expect(images).toHaveLength(0);
+  expect(JSON.stringify(chats[1])).toContain("Nothing was drawn: you may draw pictures, and may not send one with the reply. Call again without reply for a picture that is only kept.");
+  expect(outcome.usage.calls).toBe(2);
+  expect((await s.harness.usage.day(USER)).calls).toBe(2);
 }, 30_000);
 
 const WARDEN = "---\nname: warden\ndescription: Fixture lead that can drop what its sub-agents wrote.\nmodel: default\ntools: [delegate, agent_drop]\ngiven: [prompt:*]\n---\nFixture warden: you run the turn.\n";
@@ -257,7 +278,7 @@ test("a sub-agent's picture to go with the reply does not go once its lead drops
   expect(s.told.filter((one) => one.kind === "dropStaged").map((one) => (one.payload as { id: string }).id)).toEqual(["painter-1"]);
   expect((s.told.find((one) => one.kind === "released")?.payload as Release | undefined)?.pictures).toBeUndefined();
   // Its file is paid for and the harness's: it stays.
-  const path = (s.trace.of("picture_drawn") as Of<"picture_drawn">[])[0]?.event.kept[0]?.path ?? "";
+  const path = (s.trace.of("picture_kept") as Of<"picture_kept">[])[0]?.event.kept[0]?.path ?? "";
   const read = await s.env.files.readBytes(req.scope, path);
   expect(read.status === "bytes" ? [...read.data] : read).toEqual([...PICTURE]);
 }, 30_000);
@@ -271,4 +292,123 @@ test("a picture asked for once a limit on calls is spent is not drawn, and the a
   const ended = (s.trace.of("tool_ended") as Of<"tool_ended">[]).find((record) => record.event.tool === "picture_draw");
   expect(ended?.event.result.content).toEqual([{ type: "text", text: "picture_draw did not run: a limit was already spent when it was called, so it never started." }]);
   expect(s.trace.of("picture_drawn")).toHaveLength(0);
+}, 30_000);
+
+/** The pictures OpenRouter was sent to draw from, as their bytes. */
+function sentFrom(body: Record<string, unknown> | undefined): Uint8Array[] {
+  return ((body?.["input_references"] ?? []) as { image_url: { url: string } }[]).map((ref) => new Uint8Array(Buffer.from(ref.image_url.url.split(",")[1] ?? "", "base64")));
+}
+
+const QUIET: Log = { debug: () => undefined, info: () => undefined, warn: () => undefined, error: () => undefined };
+
+test("a picture to draw from is made smaller as the player's settings say, and the agent is told; with both at none it is sent as it is stored", async () => {
+  // Each turn's first call draws from the likeness; its next replies.
+  const { fetch, chats, images } = server((_n, body) => (!answered(body) ? anthropicTurn({ tool: { id: "toolu_1", name: "picture_draw", input: { prompt: "the same harbour", from: ["persistent-workspace/likeness.png"] } } }) : anthropicTurn({ text: "<reply>Drawn.</reply>" })));
+  const s = await staged(fetch, { config: `${NAMED}  fromMaxSide: 32\n`, files: painter("yes") });
+  const sizes = new Images(QUIET);
+  const req = request("t1", { lead: "painter" });
+  expect((await s.env.files.write(req.scope, "persistent-workspace/likeness.png", { op: "bytes", data: PICTURE }, "harness")).status).toBe("written");
+  expect((await s.turn(req)).outcome.status).toBe("released");
+  const [smaller] = sentFrom(images[0]);
+  expect(smaller === undefined ? undefined : await sizes.size(smaller)).toEqual({ width: 32, height: 24 });
+  expect(JSON.stringify(chats[1])).toContain("persistent-workspace/likeness.png was sent to the image model smaller than its file, 32 by 24, as the player's settings for a picture drawn from say.");
+  // Both at none: sent as it is stored, and nothing said of it.
+  await writeFile(join(s.dir, "files", "config.yml"), `${NAMED}  fromMaxSide: ~\n  fromMaxBytes: ~\n`, "utf8");
+  expect((await s.turn(request("t2", { lead: "painter" }))).outcome.status).toBe("released");
+  expect(sentFrom(images[1]).map((data) => [...data])).toEqual([[...PICTURE]]);
+  expect(JSON.stringify(chats[3])).not.toContain("smaller than its file");
+}, 30_000);
+
+test("a turn cut off after a picture was drawn for its reply, gone on with, releases with that picture named", async () => {
+  const { fetch } = server((n) => (n === 1 ? anthropicTurn({ tool: { id: "toolu_1", name: "picture_draw", input: { prompt: "the harbour at dusk", reply: true } } }) : anthropicTurn({ text: "<reply>The harbour, drawn.</reply>" })));
+  const s = await staged(fetch, { durable: true, config: `${NAMED}limits:\n  turn:\n    calls: 2\n`, files: painter("reply") });
+  const cut = await s.turn(request("t1", { lead: "painter" }));
+  expect(cut.outcome.status).toBe("limit");
+  const path = (s.trace.of("picture_kept") as Of<"picture_kept">[])[0]?.event.kept[0]?.path ?? "";
+  expect(path).not.toBe("");
+  const later = await s.turn(request("t1", { lead: "painter", resume: { more: { calls: 1 } } }));
+  expect(later.outcome.status).toBe("released");
+  expect((s.told.find((one) => one.kind === "released")?.payload as Release | undefined)?.pictures).toEqual([path]);
+}, 30_000);
+
+// The tool alone, its means and the host's files stood in for, where a whole turn cannot hold the moment it asks of.
+
+const SPENT: Usage = { calls: 1, input: 12, cacheRead: 0, cacheWrite: 0, output: 1_024, imageOutput: 1_024, cost: { input: 0, output: 0.03, cacheRead: 0, cacheWrite: 0, total: 0.03, totalFromProvider: true } };
+const DRAWN: Drawn = { status: "drawn", connection: "Easel", model: FLUX, pictures: [{ data: PICTURE, mimeType: "image/png" }], usage: SPENT };
+
+/** A shipped prompt part, read from RPH's own files. */
+function shippedPart(path: string, name: string): PromptPart {
+  const text = readFileSync(join(SHIPPED_GUIDANCE, path), "utf8");
+  const lines = text.split("\n").length - 1;
+  const { part } = parsePart({ status: "read", path, level: "shipped", kind: "yours", text, start: 1, end: lines, lines, bytes: Buffer.byteLength(text), hash: "", modified: 0 }, name, "prompts", []);
+  if (part === undefined) throw new Error(`${path} is no part.`);
+  return part;
+}
+
+/** The tool for a painter with the right `reply`, its draw and its files' write as given: what it recorded, what it counted, and its run. */
+function alone(draw: PictureToolDeps["means"]["draw"], more: Partial<PictureToolDeps> & { write?: FilesPort["write"] } = {}): { run(args: Record<string, unknown>): Promise<LoopToolResult>; records: TraceEvent[]; counted: Usage[] } {
+  const records: TraceEvent[] = [];
+  const counted: Usage[] = [];
+  const answers = shippedPart(".prompts/picture-answers.md", "picture-answers");
+  const { write, ...deps } = more;
+  const places: FilesPort["places"] = async () => ({ notes: "persistent-workspace/", session: "sessions/s1/", turn: "turns/t1/", writable: [] });
+  const written: FilesPort["write"] = async (_scope, path, op) => ({ status: "written", path, kind: "generated", op: op.op, bytes: 0, hash: null, before: null });
+  // The tool asks nothing else of the files here: no picture to draw from is given.
+  const files = { places, write: write ?? written } as Pick<FilesPort, "places" | "write"> as FilesPort;
+  const tool = pictureDraw({
+    files,
+    guidance: { part: async (name) => (name === "picture-answers" ? answers : undefined), definition: async () => ({ draw: "reply" }) as AgentDefinition },
+    text: undefined,
+    notices: () => undefined,
+    pictures: { folder: "pictures", seen: false },
+    means: { draw, images: new Images(QUIET) },
+    log: QUIET,
+    now: () => 0,
+    ...deps,
+  });
+  const ctx: LoopToolCtx = {
+    scope: { user: USER, chat: "lighthouse", session: "s1", turn: "t1" },
+    agent: { id: "painter", definition: "painter" },
+    run: "run-1",
+    callId: "call-1",
+    signal: new AbortController().signal,
+    onUpdate: () => undefined,
+    record: (event) => records.push(event),
+    spend: { reached: () => [], begin: () => (spent) => counted.push(spent) },
+  };
+  return { run: (args) => tool.run(args as never, ctx), records, counted };
+}
+
+test("a picture whose reply went out while it was being drawn is kept, and the agent is told it does not go", async () => {
+  const t = alone(async () => DRAWN, { replyOpen: () => true, withReply: () => false });
+  const result = await t.run({ prompt: "the harbour at dusk", reply: true });
+  const kept = t.records.find((event): event is Extract<TraceEvent, { kind: "picture_kept" }> => event.kind === "picture_kept");
+  const path = kept?.kept[0]?.path ?? "";
+  expect(kept?.kept[0]?.reply).toBe(false);
+  expect(JSON.stringify(result.content)).toContain(`${path} is kept, and does not go with the reply: the reply went out while it was being drawn.`);
+}, 30_000);
+
+test("a paid call is on record and counted before its files are written", async () => {
+  const writing = Promise.withResolvers<void>();
+  const t = alone(async () => DRAWN, {
+    write: () => {
+      writing.resolve();
+      return new Promise(() => undefined);
+    },
+  });
+  void t.run({ prompt: "the harbour at dusk" });
+  await writing.promise;
+  expect(t.records.map((event) => event.kind)).toEqual(["picture_drawn"]);
+  expect(t.records[0]).toMatchObject({ kind: "picture_drawn", callId: "call-1", pictures: 1, usage: SPENT, tries: 1 });
+  expect(t.counted).toEqual([SPENT]);
+}, 30_000);
+
+test("what a draw's tries spent before it threw is counted", async () => {
+  const tried: Usage = { calls: 1, input: 12, cacheRead: 0, cacheWrite: 0, output: 0 };
+  const t = alone(async (_ask, call) => {
+    call.told?.({ kind: "try_failed", connection: "Easel", model: FLUX, failure: "server", status: 500, tries: 1, retries: 2, retried: true, usage: tried });
+    throw new Error("Fixture: the layer broke.");
+  });
+  await expect(t.run({ prompt: "the harbour at dusk" })).rejects.toThrow("Fixture: the layer broke.");
+  expect(t.counted).toEqual([tried]);
 }, 30_000);

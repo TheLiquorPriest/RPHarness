@@ -12,7 +12,7 @@
 // view (`.prompts/picture-answers.md`), and for a path in `from`, the file tools' lines.
 import { randomBytes } from "node:crypto";
 import type { Usage as PiUsage } from "@earendil-works/pi-ai";
-import { DEFAULT_IMAGE_LIMITS, imageLimits } from "@earendil-works/pi-durable/tools";
+import { imageLimits } from "@earendil-works/pi-durable/tools";
 import type { DrawAsk, Drawn, DrawFailure, FilesPort, JsonValue, Log, PictureKept, RunScope, ToolContent, TraceEvent, Usage } from "../contract";
 import { DRAW_FAMILY, DRAW_TOOL, type Guidance, type LinesPart } from "../files/api";
 import type { Images } from "../harness/images";
@@ -54,10 +54,12 @@ export interface PictureToolDeps {
   text: ToolText | undefined;
   /** The tool answers' lines (`tool-notices`): a limit spent, and a path in `from` missing, a folder or refused. */
   notices: Words;
-  /** `pictures.folder` and `pictures.seen`. */
-  pictures: { folder: string; seen: boolean };
+  /** `pictures.folder`, `pictures.seen`, and the most a picture to draw from is sent at (`pictures.fromMaxSide`, `pictures.fromMaxBytes`; none, no most). */
+  pictures: { folder: string; seen: boolean; fromMaxSide?: number; fromMaxBytes?: number };
   means: PictureMeans;
-  /** A picture to go with the reply, by its path: true, it goes; false, the reply had already gone out; none (or no such means), the run has no reply. */
+  /** Whether the run's reply is still to go out: false once it has; none (or no such means), the run has no reply. */
+  replyOpen?(): boolean | undefined;
+  /** A picture to go with the reply, by its path and the agent that drew it: true, it goes; false, the reply went out while it was drawn; none (or no such means), the run has no reply. */
   withReply?(path: string, agent: string): boolean | undefined;
   /** The host's `TurnEvents.picture`. */
   kept?(scope: RunScope, picture: PictureKept): Promise<void>;
@@ -93,6 +95,17 @@ function failureFields(failure: DrawFailure): Record<string, JsonValue> {
   return fields;
 }
 
+/** An answer of the lines given, each on a line of its own, those the files give no words for left out. */
+function joinedAnswer(lines: readonly (string | undefined)[]): LoopToolResult {
+  const said = lines.filter((line): line is string => line !== undefined && line !== "");
+  return { content: said.length > 0 ? [{ type: "text", text: said.join("\n") }] : [] };
+}
+
+/** The base64 of `bytes` bytes, as long as Pi's processor counts a picture's size in it. */
+function base64Of(bytes: number): number {
+  return 4 * Math.ceil(bytes / 3);
+}
+
 export function pictureDraw(deps: PictureToolDeps): OwnTool {
   const own = deps.text;
   return {
@@ -122,13 +135,17 @@ export function pictureDraw(deps: PictureToolDeps): OwnTool {
       // The right is asked at the call, of the caller's definition as its run reads it, before anything is sent or counted: a caller without it holds no such tool, whatever its session declared or its search reached.
       const right = (await deps.guidance.definition(ctx.agent.definition))?.draw;
       if (right === undefined) return answer(deps.notices("not_held", { tool: DRAW_TOOL }), true);
-      // A limit on calls or tokens already spent: nothing is drawn, as no call of the agent's would be made.
-      if ((ctx.spend?.reached() ?? []).length > 0) return answer(deps.notices("not_started", { tool: DRAW_TOOL }), true);
       const answers: LinesPart | undefined = await deps.guidance.part(PICTURE_ANSWERS).then((part) => (part?.format === "lines" ? part : undefined));
       const words: Words = (name, fields) => answers?.line(name, fields);
+      // A picture that cannot go with the reply is not drawn for it: the caller may not send one, or the reply is already out. Nothing is sent or counted.
+      if (askedReply && right !== "reply") return answer(words("not_with_reply"), true);
+      if (askedReply && deps.replyOpen?.() === false) return answer(words("reply_gone"), true);
+      // A limit on calls or tokens already spent: nothing is drawn, as no call of the agent's would be made.
+      if ((ctx.spend?.reached() ?? []).length > 0) return answer(deps.notices("not_started", { tool: DRAW_TOOL }), true);
 
-      // The pictures to draw from, each read as bytes where the agent's files reach it, and taken only as a picture.
+      // The pictures to draw from, each read as bytes where the agent's files reach it, taken only as a picture, and made smaller as the player's settings say; each sent smaller is said.
       const from: { data: Uint8Array; mimeType: string }[] = [];
+      const fitted: { path: string; to_width: number; to_height: number }[] = [];
       if (fromPaths.length > 0) {
         const reach = await reachOf(deps.files, ctx);
         for (const path of fromPaths) {
@@ -137,11 +154,24 @@ export function pictureDraw(deps: PictureToolDeps): OwnTool {
           if (read.status === "refused") return refusal(deps.notices, read);
           if (read.status === "missing") return answer(deps.notices(read.folder === true ? "folder" : "missing", { path: read.path }), true);
           const byEnding = BY_ENDING[read.path.split(".").at(-1)?.toLowerCase() ?? ""];
-          const prepared = await deps.means.images.prepare(read.data, byEnding ?? "image/png", DEFAULT_IMAGE_LIMITS);
-          // With no processor its bytes cannot be read: a path that ends as a picture is sent as that, unread.
-          if (prepared !== undefined) from.push({ data: Buffer.from(prepared.data, "base64"), mimeType: prepared.mimeType });
-          else if ((await deps.means.images.processor()) === undefined && byEnding !== undefined) from.push({ data: read.data, mimeType: byEnding });
-          else return answer(words("from_not_picture", { path: read.path }), true);
+          const size = await deps.means.images.size(read.data);
+          if (size === undefined) {
+            // With no processor its bytes cannot be read: a path that ends as a picture is sent as that, unread.
+            if ((await deps.means.images.processor()) === undefined && byEnding !== undefined) {
+              from.push({ data: read.data, mimeType: byEnding });
+              continue;
+            }
+            return answer(words("from_not_picture", { path: read.path }), true);
+          }
+          // A setting at none holds nothing: its side the picture's own, its bytes past any.
+          const { fromMaxSide: side, fromMaxBytes: most } = deps.pictures;
+          const own = Math.max(size.width, size.height);
+          const prepared = await deps.means.images.prepare(read.data, byEnding ?? "image/png", { maxWidth: side ?? own, maxHeight: side ?? own, maxBytes: most !== undefined ? base64Of(most) : Number.MAX_SAFE_INTEGER });
+          if (prepared === undefined) return answer(words("from_not_picture", { path: read.path }), true);
+          const data = Buffer.from(prepared.data, "base64");
+          from.push({ data, mimeType: prepared.mimeType });
+          if (prepared.resized !== undefined) fitted.push({ path: read.path, to_width: prepared.resized.to.width, to_height: prepared.resized.to.height });
+          else if (data.byteLength < read.data.byteLength) fitted.push({ path: read.path, to_width: size.width, to_height: size.height });
         }
       }
 
@@ -189,12 +219,14 @@ export function pictureDraw(deps: PictureToolDeps): OwnTool {
           ctx.signal,
         );
       } finally {
-        // Counted as the agent's calls are, one for each try made; none made gives its count back.
-        end?.(drawn?.status === "drawn" ? drawn.usage : drawn?.status === "failed" ? (drawn.usage ?? emptyUsage()) : emptyUsage());
+        // Counted as the agent's calls are, one for each try made; none made gives its count back. A draw that threw is given what its told tries spent.
+        end?.(drawn === undefined ? told : drawn.status === "drawn" ? drawn.usage : drawn.status === "failed" ? (drawn.usage ?? emptyUsage()) : emptyUsage());
       }
       const ms = deps.now() - started;
       // What the call spent goes to Pi's ledger with the answer, whatever it is.
       const spent = (result: LoopToolResult): LoopToolResult => (piUsage !== undefined ? { ...result, usage: piUsage } : result);
+      // Each picture to draw from that was sent smaller, said once the request went.
+      const fittedLines = (): (string | undefined)[] => fitted.map((one) => words("from_fitted", one));
 
       if (drawn.status === "none") return answer(words("off"), true);
       if (drawn.status === "failed") {
@@ -205,8 +237,12 @@ export function pictureDraw(deps: PictureToolDeps): OwnTool {
           const where = "connection" in failure ? { connection: failure.connection, ...("model" in failure ? { model: failure.model } : {}) } : {};
           record({ kind: "picture_failed", callId: ctx.callId, ...where, failure: failure.code, tries: "tries" in failure ? failure.tries : failedTries, retries: 0, retried: false, ...("said" in failure && failure.said !== undefined ? { said: failure.said } : {}), ...(left !== undefined && left.calls > 0 ? { usage: left } : {}) });
         }
-        return spent(answer(words(failure.code, failureFields(failure)), true));
+        const sentAny = (drawn.usage?.calls ?? 0) > 0;
+        return spent({ ...joinedAnswer([words(failure.code, failureFields(failure)), ...(sentAny ? fittedLines() : [])]), error: true });
       }
+
+      // The paid call is on record the moment it is known, before anything is written, so that a process that ends while its files are written has its cost in the trace and the day's book.
+      record({ kind: "picture_drawn", callId: ctx.callId, connection: drawn.connection, model: drawn.model, pictures: drawn.pictures.length, usage: usageSince(drawn.usage, told), ms, ...(drawn.said !== undefined ? { said: drawn.said } : {}), tries: failedTries + 1 });
 
       // Each picture kept by the harness: in the turn's folder for pictures, else in the session's.
       const places = await deps.files.places(ctx.scope, ctx.agent);
@@ -238,34 +274,24 @@ export function pictureDraw(deps: PictureToolDeps): OwnTool {
         const size = await deps.means.images.size(picture.data);
         kept.push({ path, data: picture.data, mimeType: picture.mimeType, elsewhere: places.turn !== undefined && !path.startsWith(places.turn), ...(size !== undefined ? size : {}) });
       }
-      record({
-        kind: "picture_drawn",
-        callId: ctx.callId,
-        connection: drawn.connection,
-        model: drawn.model,
-        kept: kept.map(({ path, data, mimeType, width, height }) => ({ path, mimeType, bytes: data.byteLength, ...(width !== undefined && height !== undefined ? { width, height } : {}) })),
-        ...(unkept !== undefined ? { unkept } : {}),
-        usage: usageSince(drawn.usage, told),
-        ms,
-        ...(drawn.said !== undefined ? { said: drawn.said } : {}),
-        tries: failedTries + 1,
+      // Each to go with the reply where it was asked to and the reply is still open; one whose reply went out while it was being drawn is said.
+      const out: string[] = [];
+      const placed = kept.map((picture) => {
+        const goes = askedReply ? deps.withReply?.(picture.path, ctx.agent.id) : undefined;
+        if (goes === false) out.push(picture.path);
+        return { ...picture, reply: goes === true };
       });
-      if (kept.length === 0) {
+      record({ kind: "picture_kept", callId: ctx.callId, kept: placed.map(({ path, data, mimeType, width, height, reply }) => ({ path, mimeType, bytes: data.byteLength, ...(width !== undefined && height !== undefined ? { width, height } : {}), reply })), ...(unkept !== undefined ? { unkept } : {}) });
+      if (placed.length === 0) {
         deps.log.error("Pictures drawn and paid for could be kept nowhere: nothing of them is left.", { pictures: unkept?.pictures ?? 0, reason: unkept?.reason ?? "failed", connection: drawn.connection, model: drawn.model });
-        return spent(answer(words("not_kept"), true));
+        return spent({ ...joinedAnswer([words("not_kept"), ...fittedLines()]), error: true });
       }
 
       // Each told to the host, said to the agent, and where it may see it and its model takes pictures, handed to it made ready for that model.
       const takes = ctx.model?.input.includes("image") === true;
       const said: Record<string, JsonValue>[] = [];
       const shown: ToolContent[] = [];
-      // The pictures asked to go with the reply that do not: the caller may not send one, or the reply had already gone out.
-      const unsent: { line: "not_with_reply" | "reply_out"; path: string }[] = [];
-      for (const [at, picture] of kept.entries()) {
-        const goes = askedReply && right === "reply" ? deps.withReply?.(picture.path, ctx.agent.id) : undefined;
-        const withReply = goes === true;
-        if (askedReply && right !== "reply") unsent.push({ line: "not_with_reply", path: picture.path });
-        else if (goes === false) unsent.push({ line: "reply_out", path: picture.path });
+      for (const [at, picture] of placed.entries()) {
         const event: PictureKept = {
           by: ctx.agent,
           callId: ctx.callId,
@@ -276,11 +302,11 @@ export function pictureDraw(deps: PictureToolDeps): OwnTool {
           connection: drawn.connection,
           model: drawn.model,
           prompt: sent,
-          reply: withReply,
+          reply: picture.reply,
           ...(at === 0 ? { usage: drawn.usage } : {}),
         };
         await deps.kept?.(ctx.scope, event).catch((error: unknown) => deps.log.error("The host was not told of a picture kept.", { path: picture.path, error: error instanceof Error ? error.message : String(error) }));
-        const fields: Record<string, JsonValue> = { path: picture.path, ...(picture.width !== undefined && picture.height !== undefined ? { width: picture.width, height: picture.height } : {}), ...(withReply ? { with_reply: true } : {}), ...(picture.elsewhere ? { elsewhere: true } : {}) };
+        const fields: Record<string, JsonValue> = { path: picture.path, ...(picture.width !== undefined && picture.height !== undefined ? { width: picture.width, height: picture.height } : {}), ...(picture.reply ? { with_reply: true } : {}), ...(picture.elsewhere ? { elsewhere: true } : {}) };
         if (look && !takes) fields["unseen_model"] = true;
         else if (look) {
           const prepared = await deps.means.images.prepare(picture.data, picture.mimeType, imageLimits(ctx.model));
@@ -296,8 +322,8 @@ export function pictureDraw(deps: PictureToolDeps): OwnTool {
         said.push(fields);
       }
       const cost = drawn.usage.cost?.total;
-      const lines = [words("drawn", { pictures: said, ...(drawn.said !== undefined ? { said: drawn.said } : {}), ...(cost !== undefined ? { cost } : {}) }), ...unsent.map(({ line, path }) => words(line, { path }))].filter((line): line is string => line !== undefined && line !== "");
-      return spent({ content: [...(lines.length > 0 ? [{ type: "text" as const, text: lines.join("\n") }] : []), ...shown] });
+      const lines = joinedAnswer([words("drawn", { pictures: said, ...(drawn.said !== undefined ? { said: drawn.said } : {}), ...(cost !== undefined ? { cost } : {}) }), ...out.map((path) => words("reply_out", { path })), ...fittedLines()]);
+      return spent({ content: [...lines.content, ...shown] });
     },
   };
 }

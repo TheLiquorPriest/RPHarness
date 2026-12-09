@@ -342,4 +342,30 @@ describe("through real turns, the watch standing", () => {
     expect(first!.messages.map((message) => textOf(message)).join("\n")).toContain("sail at the first tide");
     handedAgain(first!, second!);
   });
+
+  test("a file one agent writes through the files port is known at once to another that has it pinned, before the watch says anything: the lead's next request has it", async () => {
+    // The host's watch stands and is whole, and tells the harness nothing: what the lead is handed comes from the write itself.
+    const deaf = (inner: FilesPort): FilesPort => ({ ...inner, watch: (scope, targets) => inner.watch!.call(inner, scope, targets, () => undefined) });
+    const s = (open = await stage({
+      filesPort: deaf,
+      files: {
+        ".agents/lead.md": "---\nname: lead\ndescription: Fixture lead.\nmodel: default\ntools: [todo, delegate]\ngiven: [prompt:*, briefing]\n---\nFixture lead: you run the turn.\n",
+        ".agents/keeper.md": "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [file_write]\n---\nFixture keeper: keep the plan.\n",
+        "chats/wren-hale/lighthouse/persistent-workspace/plan.md": "Fixture plan: sail at the first tide.\n",
+      },
+      config: "stack:\n  pins:\n    - { file: persistent-workspace/plan.md, agent: lead }\n",
+      answers: [
+        { pieces: [{ call: "todo", args: { items: [{ text: "ask the keeper", done: false }] } }] },
+        { pieces: [{ call: "delegate", args: { agent: "keeper", brief: "Change the plan." } }] },
+        { pieces: [{ call: "file_write", args: { path: "persistent-workspace/plan.md", op: "write", text: "Fixture plan: sail at the second tide.\n" } }] },
+        { pieces: [{ text: "The plan is changed." }] },
+        REPLY,
+      ],
+    }));
+    expect((await s.turn(turn("t1"))).outcome.status).toBe("released");
+    const second = s.model.requests[1]!;
+    const third = s.model.requests[4]!;
+    const after = third.messages.slice(second.messages.length).map((message) => textOf(message)).join("\n");
+    expect(after).toContain("Fixture plan: sail at the second tide.");
+  });
 });

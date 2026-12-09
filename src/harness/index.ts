@@ -113,7 +113,18 @@ export function createTestHarness(env: Environment, options: TestHarnessOptions 
   return harnessOf(env, options);
 }
 
-function harnessOf(env: Environment, options: TestHarnessOptions): Harness {
+function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
+  // The watches on the files guidance is loaded from, where the host gives a watch: what an agent's work reads of them before each request is read again only where a file changed. Every write through the files port is told to them as it answers (`Watches.writes`).
+  const watches = new Watches(given.files, given.log);
+  const files = watches.writes(given.files);
+  const env: Environment = new Proxy(given, {
+    get: (target, key) => {
+      if (key === "files") return files;
+      // The host's own members, on the host's own object, as a host of a class needs them.
+      const value: unknown = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
   const ids = options.ids ?? (() => crypto.randomUUID());
   // The ratio of characters to tokens each connection's own reports show (`model/ratio.ts`): every count of the harness's is made at it.
   const ratios = options.ratios ?? new Ratios();
@@ -245,8 +256,6 @@ function harnessOf(env: Environment, options: TestHarnessOptions): Harness {
     holds: hub.holds,
     ended: (user, session) => (options.models ?? layer).ended?.(user, session),
   });
-  // The watches on the files guidance is loaded from, where the host gives a watch: what an agent's work reads of them before each request is read again only where a file changed.
-  const watches = new Watches(env.files, env.log);
   const jobs = new Jobs({ env, ids, models: options.models ?? layer, pictures, connections: layer.api, hub, usage, book, external, fields, seats, watches, standing, sharedWindows: windowsAt, ratios });
   const jobCore: JobCore = { env, ids, models: options.models ?? layer, pictures, connections: layer.api, hub, usage, book, external, fields, seats, watches, standing, sharedWindows: windowsAt, jobs, ratios };
   const core: TurnCore = { env, ids, models: options.models ?? layer, pictures, connections: layer.api, hub, usage, sessions: new Sessions(), book, jobs, external, fields, seats, watches, standing, windows: inProcess, ratios };

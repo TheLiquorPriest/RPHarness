@@ -16,11 +16,16 @@
 // and tells the run which of its files were reported since it last asked, or that any of them may
 // have changed where the watch was not whole; a pinned file new to the watch sets it again.
 //
+// A file written through the files port in this process is known at once (`writes`): as the write
+// answers, the watches it may touch are told as if they had reported it, so a run's next request,
+// whoever's, has it without waiting on the host's watch. A change by another program is told when the
+// host's watch reports it, after the time it gives itself to settle.
+//
 // Built on Pi: the watch is Pi's (`FileWatcher`, `FileChange`); the harness keeps only what it reads
 // again by them.
 
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import type { FilesPort, FileWatcher, Log, Refused, Scope, UserScope, WatchTarget } from "../contract";
+import type { FilesPort, FileWatcher, Log, Refused, RunScope, Scope, UserScope, WatchTarget } from "../contract";
 import { FILES } from "./settings/files";
 import { readSettingsOf } from "./settings";
 
@@ -124,6 +129,43 @@ export class Watches {
       pending.paths = new Set();
       return changed;
     };
+  }
+
+  /**
+   * `files`, its writes told to the watches as they answer: a file written at a level every chat
+   * shares or a character's (a path under a mount, `@…/`) to every watch of the user; one of a chat's
+   * own to that chat's.
+   */
+  writes(files: FilesPort): FilesPort {
+    return new Proxy(files, {
+      get: (target, key) => {
+        // The host's own members, on the host's own port, as a port of a class needs them.
+        if (key !== "write") {
+          const value: unknown = Reflect.get(target, key, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        }
+        return async (...args: Parameters<FilesPort["write"]>) => {
+          const written = await target.write(...args);
+          if (written.status === "written") this.#wrote(args[0], written.path);
+          return written;
+        };
+      },
+    });
+  }
+
+  /** A file written in this process, at its view `path`, told as a report to each watch it may touch. */
+  #wrote(scope: RunScope | UserScope, path: string): void {
+    const shared = path.startsWith("@");
+    const own = "chat" in scope && scope.chat !== undefined ? JSON.stringify([scope.user, scope.chat]) : undefined;
+    for (const [key, watch] of this.#watches) {
+      if (shared ? (JSON.parse(key) as string[])[0] !== scope.user : key !== own) continue;
+      watch.count += 1;
+      for (const ref of watch.told) {
+        const pending = ref.deref();
+        if (pending === undefined) watch.told.delete(ref);
+        else pending.paths.add(path);
+      }
+    }
   }
 
   /** Stops every watch. */

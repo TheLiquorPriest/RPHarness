@@ -2,8 +2,9 @@
 // its starter's work, so each job an agent of the session started, each job those jobs' agents
 // started, however deep, and each job the user's start named the session for, go with it, with
 // their own sessions and everything those own; the jobs of another session of the chat stay. A job an
-// earlier build kept names no session it was started in, and is found by the turn its record names;
-// its own earlier database is recorded forgotten and named. Every text is invented.
+// earlier build kept names no session it was started in: it is taken only where the chat's index
+// names the session its own session was started from, never by its turn's id, which another session
+// may share. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { cp, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -79,27 +80,37 @@ test("a forget takes every job its session started, a job's job and the user's s
   expect(heldIn(file, "s2")).toEqual(before.s2);
 }, 60_000);
 
-test("a job an earlier build's agent started is found by its turn, and its own earlier database is recorded forgotten and named", async () => {
+test("jobs an earlier build kept, which name no session they were started in, are not taken by the turn id they name, which another session shares", async () => {
+  counts.clear();
   dir = await mkdtemp(join(tmpdir(), "rph-forget-jobs-"));
-  await cp(join(import.meta.dir, "fixtures", "build-4-chat"), dir, { recursive: true });
-  // The fixture's job, as an agent of s1's turn t2b would have started it: an earlier build's record, which names no session it was started in.
-  const users = join(dir, "host", "user");
-  const [user] = await readdir(users);
-  const record = join(users, user!, "jobs", "0000000000000000~id-54.json");
-  const job = JSON.parse(await readFile(record, "utf8")) as Record<string, unknown>;
-  await writeFile(record, JSON.stringify({ ...job, scope: { ...(job["scope"] as object), turn: "t2b" }, startedBy: { id: "id-30", definition: "chief", key: "chief" } }));
-  const earlier = join(dir, "files", "chats", CHARACTER, CHAT, "sessions", "id-53", "rph.sqlite");
-  const own = join(dir, "files", "chats", CHARACTER, CHAT, "sessions", "s1", "rph.sqlite");
-  const s = (open = await stageAt(dir, { durable: true, config: "durable:\n  resumeJobs: false\n", answers: [] }));
-  // The job the earlier build left live is the chat at work until it ends.
-  await s.harness.jobs.cancel(USER, "id-54");
-  const view = await s.harness.sessions.forget({ user: USER, chat: CHAT, session: "s1" });
-  expect(view).toMatchObject({ session: "s1", done: true });
-  if (!("earlier" in view)) throw new Error(`Not forgotten: ${JSON.stringify(view)}`);
-  expect(view.earlier.sort()).toEqual([earlier, own].sort());
-  const states = Object.fromEntries((await s.harness.sessions.earlier(USER, CHAT)).map((one) => [one.session, Object.keys(one.state)[0]]));
-  expect(states).toMatchObject({ "id-53": "forgotten", s1: "forgotten", s2: "carried" });
+  const s = (open = await stageAt(dir, {
+    durable: true,
+    answers: Array.from({ length: 40 }, () => router),
+    files: { ".agents/lead.md": definition("lead", "job_start"), ".agents/keeper.md": definition("keeper", "job_start"), ".agents/scribe.md": definition("scribe", "") },
+  }));
+  const ended = (n: number) => s.trace.seen(() => new Set(s.trace.records.flatMap((record) => (record.event.kind === "job" && record.event.job.state === "done" ? [record.event.job.id] : []))).size >= n);
+  // Both sessions play a turn named t1; each lead starts a job, whose agent starts one of its own.
+  for (const session of ["s1", "s2"]) expect((await s.turn(request("t1", { lead: "lead", scope: scope(session, "t1"), prompt: [{ role: "user", content: mark(session, "prompt") }] }))).outcome.status).toBe("released");
+  await ended(4);
+  const jobsOf = async () => (await s.harness.jobs.list({ user: USER, chat: CHAT })).jobs;
+  const before = await jobsOf();
+  const of = (session: string) => before.filter((job) => job.startedIn === session || before.some((parent) => parent.startedIn === session && parent.scope.session === job.startedIn)).map((job) => job.id).sort();
+  expect(of("s1")).toHaveLength(2);
+  expect(of("s2")).toHaveLength(2);
   await s.harness.close();
-  const bytes = readFileSync(await s.env.durable!.file({ user: USER, chat: CHAT }));
-  expect(bytes.includes("Fixture: counted three bells so far.")).toBe(false);
-});
+  // Kept as an earlier build kept them: no record names the session it was started in.
+  const users = join(dir, "host", "user");
+  for (const user of await readdir(users)) {
+    for (const name of await readdir(join(users, user, "jobs"))) {
+      const path = join(users, user, "jobs", name);
+      const { startedIn: _gone, ...earlier } = JSON.parse(await readFile(path, "utf8")) as Record<string, unknown>;
+      await writeFile(path, JSON.stringify(earlier));
+    }
+  }
+  await s.restart(true);
+  expect((await jobsOf()).filter((job) => job.startedIn !== undefined)).toEqual([]);
+  // s1's jobs cannot be told from s2's by their turn: none of them goes with s1, and none with the wrong session.
+  expect(await s.harness.sessions.forget(scope("s2", "t1"), { plan: true })).toMatchObject({ session: "s2", jobs: [] });
+  expect(await s.harness.sessions.forget(scope("s1", "t1"))).toMatchObject({ session: "s1", done: true, jobs: [] });
+  expect((await jobsOf()).map((job) => job.id).sort()).toEqual(before.map((job) => job.id).sort());
+}, 60_000);

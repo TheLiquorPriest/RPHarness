@@ -30,7 +30,6 @@ import { Seats } from "../durable/seats";
 import { approvalsApi } from "../durable/approvals";
 import { earlierRoots, sessionDatabase, sessionRoots } from "../durable/sessions";
 import { type Owners, takenBy } from "../durable/forget";
-import { keptTurns } from "../prompt/memory";
 import { foldersOf, heldOutside, takeOutside } from "./forgotten";
 import { LiveHub } from "./live";
 import { connectionOf, definitionRun, runMeans, template } from "./means";
@@ -633,26 +632,28 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
 /**
  * Each session of the chat's root; each job of the chat by its id, with its own session and the
  * session it was started in: what a forget finds a session's conversations, records and jobs by. A
- * job an earlier build kept names no session it was started in: one an agent started is found by the
- * turn its record names, as the chat's kept turns name the session that played it.
+ * job an earlier build kept names no session it was started in: it is found only where its record
+ * names that session beyond doubt, as a job's job names the job that started it, whose own session
+ * it was started in; never by the turn its record names, since turn ids repeat across a chat's
+ * sessions. One that names none is taken by no forget but of its own session.
  */
 async function ownersOf(store: Environment["store"], user: string, chat: string): Promise<Owners> {
   const jobs = new Map<string, string>();
   const started = new Map<string, string>();
-  let turns: Map<string, string> | undefined;
+  const byJob = new Map<string, string>();
   let cursor: string | undefined;
   do {
     const page = await store.jobs.list({ user }, { chat, ...(cursor !== undefined ? { cursor } : {}) });
     for (const job of page.jobs) {
       jobs.set(job.id, job.scope.session);
       if (job.startedIn !== undefined) started.set(job.id, job.startedIn);
-      else if (job.startedBy !== "user" && job.scope.turn !== undefined) {
-        turns ??= new Map((await keptTurns(store, user, chat)).map((kept) => [kept.turn, kept.session]));
-        const session = turns.get(job.scope.turn);
-        if (session !== undefined) started.set(job.id, session);
-      }
+      else if (job.startedBy !== "user" && typeof job.startedBy.job === "string") byJob.set(job.id, job.startedBy.job);
     }
     cursor = page.next;
   } while (cursor !== undefined);
+  for (const [id, parent] of byJob) {
+    const session = jobs.get(parent);
+    if (session !== undefined) started.set(id, session);
+  }
   return { roots: await sessionRoots(store, user, chat), jobs, started };
 }

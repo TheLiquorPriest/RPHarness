@@ -6,7 +6,7 @@ import { TOOL_SEARCH, TOOL_USE } from "./reach";
 import { toolSearch, type ToolSearchDeps, toolUse } from "./tools";
 
 export { plainRank, type Rank } from "./rank";
-export { type AgentReach, type ReachableTool, reachableName, TOOL_SEARCH, TOOL_USE, type ToolReach } from "./reach";
+export { type AgentReach, type ReachableTool, reachableName, TOOL_SEARCH, TOOL_USE, type ToolReach, toolState } from "./reach";
 export { takes } from "./takes";
 export { SEARCH_PART, toolSearch, type ToolSearchDeps, toolUse } from "./tools";
 

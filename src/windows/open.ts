@@ -15,14 +15,16 @@
 // an agent's role in a window is (`role`) is answered at once, from the windows as this run last read
 // them: every window of the turn, the scene and the chat is read when the run opens them.
 import type { AgentRef, JsonObject, SharedWindowView, TraceEvent } from "../contract/index";
+import type { Moves } from "../files/moved";
 import { type DraftRecord, isPartName, mend, type PartEdit, ReplyDraft } from "../reply/draft";
 import type { MemberRole, OpenWindowsDeps, ReplyWindow, SharedWindows, WindowAnswer, WindowChange, WindowLife, WindowMember, WindowRefusal } from "./api";
-import { changesSince, editOf, hearers, insideOf, isWindowName, laidOut, load, memberOf, newest, partText, type Raw, RECORD, type RecordLine, REPLY, roleIn, SAID, type SaidEntry, standing, VERSIONS, type VersionLine, viewOf, whoOf } from "./kept";
+import { AS_WRITTEN, changesSince, editOf, hearers, insideOf, isWindowName, laidOut, load, type MemberNow, memberOf, newest, partText, type Raw, RECORD, type RecordLine, REPLY, roleIn, SAID, type SaidEntry, standing, VERSIONS, type VersionLine, viewOf, whoOf } from "./kept";
 
-/** Where a window is kept: its life and its folder, ending in "/". */
+/** Where a window is kept: its life and its folder, ending in "/"; `kept`, the name it bore before where its folder is kept under that one. */
 interface Where {
   life: WindowLife;
   folder: string;
+  kept?: string;
 }
 
 /** The folders each life's windows are kept under, each ending in "/"; a turn's none where the run has no turn. */
@@ -50,6 +52,10 @@ class Opened implements SharedWindows {
   readonly #where = new Map<string, Where>();
   /** Each window's members as this run last read them, for `role`. */
   readonly #members = new Map<string, SharedWindowView["members"]>();
+  /** Each member as the name it stands for now: a name that moved, as the opener read the table, is the new one. */
+  readonly #now: MemberNow;
+  /** The names that moved, as the opener read the table: a window kept under a name it bore before is found by the one it bears now. */
+  readonly #moves: Moves | undefined;
   /** Each folder's changes under way, one after another. */
   readonly #chains = new Map<string, Promise<unknown>>();
   #draft: ReplyDraft | undefined;
@@ -59,6 +65,9 @@ class Opened implements SharedWindows {
   constructor(deps: OpenWindowsDeps, layout?: () => Promise<KeptLayout | undefined>) {
     this.#d = deps;
     this.#layout = layout;
+    const moves = deps.moves;
+    this.#moves = moves === undefined || moves.none ? undefined : moves;
+    this.#now = moves === undefined || moves.none ? AS_WRITTEN : (who) => moves.member(who);
     this.#ready = this.#index();
   }
 
@@ -73,25 +82,39 @@ class Opened implements SharedWindows {
     return this.#bases;
   }
 
-  /** Every window the turn, the scene and the chat keep that this run does not know yet, read as the line stands: where each is, and its members. */
+  /**
+   * Every window the turn, the scene and the chat keep that this run does not know yet, read as the
+   * line stands: where each is, and its members. One kept under a name it bore before is the window of
+   * the name it bears now, where no folder stands under that name.
+   */
   async #index(): Promise<void> {
     const bases = await this.#folders();
     if (bases === undefined) return;
     const { files, scope } = this.#d;
+    const kept: { name: string; where: Where; members: SharedWindowView["members"] }[] = [];
     for (const base of new Set([bases.turn, bases.scene, bases.chat].filter((one): one is string => one !== undefined))) {
       const found = await files.find(scope, { by: "glob", pattern: `**/${RECORD}`, path: base, limit: Number.POSITIVE_INFINITY }).catch(() => undefined);
       if (found?.status !== "found") continue;
       for (const hit of found.hits) {
         if (!hit.path.startsWith(base)) continue;
-        const name = hit.path.slice(base.length, -`/${RECORD}`.length);
-        if (!isWindowName(name) || this.#where.has(name)) continue;
-        const folder = `${base}${name}/`;
+        const under = hit.path.slice(base.length, -`/${RECORD}`.length);
+        const name = this.#moves?.window(under) ?? under;
+        if (!isWindowName(under) || this.#where.has(name)) continue;
+        const folder = `${base}${under}/`;
         const raw = await standing(await load(files, scope, folder), this.#d.line);
-        const view = viewOf(name, raw, []);
+        const view = viewOf(name, raw, [], undefined, this.#now);
         if (view === undefined) continue;
-        this.#where.set(name, { life: view.life, folder });
-        this.#members.set(name, view.members);
+        if (name !== under) kept.push({ name, where: { life: view.life, folder, kept: under }, members: view.members });
+        else {
+          this.#where.set(name, { life: view.life, folder });
+          this.#members.set(name, view.members);
+        }
       }
+    }
+    for (const one of kept) {
+      if (this.#where.has(one.name)) continue;
+      this.#where.set(one.name, one.where);
+      this.#members.set(one.name, one.members);
     }
   }
 
@@ -101,7 +124,7 @@ class Opened implements SharedWindows {
     return base === undefined ? undefined : `${base}${name}/`;
   }
 
-  /** Where a window is kept: as the run found it, else the first of the turn's, the scene's and the chat's folders that holds its making. */
+  /** Where a window is kept: as the run found it, else the first of the turn's, the scene's and the chat's folders that holds its making, under the name it bears now, and where none does, under each name it bore before. */
   async #locate(name: string): Promise<Where | undefined> {
     await this.#ready;
     const known = this.#where.get(name);
@@ -109,11 +132,13 @@ class Opened implements SharedWindows {
     const bases = await this.#folders();
     if (bases === undefined) return undefined;
     if (name === REPLY) return bases.turn === undefined ? undefined : { life: "turn", folder: `${bases.turn}${REPLY}/` };
-    for (const life of ["turn", "scene", "chat"] as const) {
-      const folder = this.#folderOf(bases, life, name);
-      if (folder === undefined) continue;
-      const made = (await load(this.#d.files, this.#d.scope, folder)).records.find((record) => record.op === "made");
-      if (made?.op === "made") return { life: made.life, folder };
+    for (const under of [name, ...(this.#moves?.windowFormerly(name) ?? [])]) {
+      for (const life of ["turn", "scene", "chat"] as const) {
+        const folder = this.#folderOf(bases, life, under);
+        if (folder === undefined) continue;
+        const made = (await load(this.#d.files, this.#d.scope, folder)).records.find((record) => record.op === "made");
+        if (made?.op === "made") return { life: made.life, folder, ...(under !== name ? { kept: under } : {}) };
+      }
     }
     return undefined;
   }
@@ -128,7 +153,7 @@ class Opened implements SharedWindows {
     const kept = await standing(raw, line);
     const reply = name === REPLY ? { turn: scope.turn ?? "", parts: this.#draft?.parts() ?? this.#d.draft ?? [] } : undefined;
     if (name === REPLY && reply?.parts.length === 0 && raw.records.length === 0 && raw.versions.length === 0 && this.#draft === undefined) return undefined;
-    const view = viewOf(name, kept, inside ? await insideOf(files, scope, where.folder, name, line) : [], reply);
+    const view = viewOf(name, kept, inside ? await insideOf(files, scope, where.folder, where.kept ?? name, line) : [], reply, this.#now);
     if (view === undefined) return undefined;
     this.#where.set(name, where);
     this.#members.set(name, view.members);
@@ -215,19 +240,19 @@ class Opened implements SharedWindows {
   async read(by: AgentRef, name: string): Promise<WindowAnswer> {
     const fresh = await this.#fresh(name, true);
     if (fresh === undefined) return { refused: "no_window", window: name };
-    return roleIn(fresh.view.members, by) === undefined ? { refused: "not_member", window: name } : { ok: fresh.view };
+    return roleIn(fresh.view.members, by, this.#now) === undefined ? { refused: "not_member", window: name } : { ok: fresh.view };
   }
 
   async text(reader: AgentRef, name: string, part?: string): Promise<string | undefined> {
     const fresh = await this.#fresh(name, part === undefined);
-    const role = fresh === undefined ? undefined : roleIn(fresh.view.members, reader);
+    const role = fresh === undefined ? undefined : roleIn(fresh.view.members, reader, this.#now);
     if (fresh === undefined || role === undefined || (part !== undefined && partText(fresh.view, part) === undefined)) return undefined;
     return laidOut(fresh.view, role, await this.#layout?.(), part).text;
   }
 
   /** Whether `by` may write `part` as the window stands: refused where it is no writer, or the part is locked and it is not the owner, or the owner gives no reason; else whether it is an amendment. */
   #may(view: SharedWindowView, by: AgentRef, part: string, reason: string | undefined): { refused: WindowRefusal; owner?: string } | { amends: boolean } {
-    const role = roleIn(view.members, by);
+    const role = roleIn(view.members, by, this.#now);
     if (role === undefined) return { refused: "not_member" };
     if (role === "reader") return { refused: "not_writer" };
     const locked = view.lock !== null || view.parts.some((one) => one.name === part && one.lock !== undefined);
@@ -266,7 +291,7 @@ class Opened implements SharedWindows {
   async #writeReply(by: AgentRef, part: string, change: PartEdit, reason: string | undefined): Promise<WindowAnswer> {
     const draft = this.reply();
     const fresh = await this.#fresh(REPLY);
-    const view = fresh?.view ?? viewOf(REPLY, { records: [], versions: [], said: [] }, [], { turn: this.#d.scope.turn ?? "", parts: draft.parts() });
+    const view = fresh?.view ?? viewOf(REPLY, { records: [], versions: [], said: [] }, [], { turn: this.#d.scope.turn ?? "", parts: draft.parts() }, this.#now);
     if (view === undefined) return { refused: "no_window", window: REPLY };
     const may = this.#may(view, by, part, reason);
     if ("refused" in may) return { refused: may.refused, window: REPLY, part, ...(may.owner !== undefined ? { owner: may.owner } : {}) };
@@ -294,7 +319,7 @@ class Opened implements SharedWindows {
     return this.#serial(where.folder, async () => {
       const fresh = await this.#fresh(name);
       if (fresh === undefined) return { refused: "no_window", window: name };
-      if (roleIn(fresh.view.members, by) !== "owner") return { refused: "not_owner", window: name, owner: fresh.view.members.owner };
+      if (roleIn(fresh.view.members, by, this.#now) !== "owner") return { refused: "not_owner", window: name, owner: fresh.view.members.owner };
       if (part !== undefined && !fresh.view.parts.some((one) => one.name === part)) return { refused: "no_part", window: name, part };
       await this.#append(where.folder, RECORD, [{ n: newest(fresh.raw) + 1, ...this.#stamp(), op: "locked", by: whoOf(by), ...(part !== undefined ? { part } : {}) } satisfies RecordLine]);
       this.#tell(by, { window: name, life: where.life, op: "locked", ...(part !== undefined ? { part } : {}) });
@@ -309,8 +334,10 @@ class Opened implements SharedWindows {
       const fresh = await this.#fresh(name);
       if (fresh === undefined) return { refused: "no_window", window: name };
       const { owner } = fresh.view.members;
-      if (roleIn(fresh.view.members, by) !== "owner") return { refused: "not_owner", window: name, owner };
-      if ((change.remove ?? []).includes(owner) || (change.add ?? []).some((member) => member.as === "owner" || member.who === owner)) return { refused: "owner_stays", window: name, owner };
+      if (roleIn(fresh.view.members, by, this.#now) !== "owner") return { refused: "not_owner", window: name, owner };
+      // The owner stays, by whichever name it is named: one written by a name that moved is the new one's.
+      const isOwner = (who: string): boolean => who === owner || this.#now(who) === this.#now(owner);
+      if ((change.remove ?? []).some(isOwner) || (change.add ?? []).some((member) => member.as === "owner" || isOwner(member.who))) return { refused: "owner_stays", window: name, owner };
       const add = change.add ?? [];
       const remove = change.remove ?? [];
       if (add.length === 0 && remove.length === 0) return { ok: fresh.view };
@@ -327,11 +354,11 @@ class Opened implements SharedWindows {
       const fresh = await this.#fresh(name);
       if (fresh === undefined) return { refused: "no_window", window: name };
       const owner = "owner" in by;
-      if (!owner && roleIn(fresh.view.members, by) === undefined) return { refused: "not_member", window: name };
+      if (!owner && roleIn(fresh.view.members, by, this.#now) === undefined) return { refused: "not_member", window: name };
       await this.#append(where.folder, SAID, [{ n: newest(fresh.raw) + 1, ...this.#stamp(), from: owner ? "owner" : whoOf(by), text } satisfies SaidEntry]);
       // The user's words are told by `LiveApi.tell`, on a record of the host's word.
       if (!owner) this.#tell(by, { window: name, life: where.life, op: "said", length: text.length });
-      return { hear: hearers(fresh.view.members, owner ? undefined : by.key) };
+      return { hear: hearers(fresh.view.members, owner ? undefined : by.key, this.#now) };
     });
   }
 
@@ -342,7 +369,7 @@ class Opened implements SharedWindows {
     const out: string[] = [];
     for (const name of [...this.#where.keys()]) {
       const fresh = await this.#fresh(name);
-      const role = fresh === undefined ? undefined : roleIn(fresh.view.members, agent);
+      const role = fresh === undefined ? undefined : roleIn(fresh.view.members, agent, this.#now);
       if (role === "owner" || role === "writer") out.push(name);
     }
     return out;
@@ -350,7 +377,7 @@ class Opened implements SharedWindows {
 
   role(agent: AgentRef, name: string): MemberRole | undefined {
     const members = this.#members.get(name) ?? (name === REPLY && this.#d.turn !== undefined ? READS_ALL : undefined);
-    return members === undefined ? undefined : roleIn(members, agent);
+    return members === undefined ? undefined : roleIn(members, agent, this.#now);
   }
 
   async since(name: string, seen: number): Promise<WindowChange[]> {
@@ -393,12 +420,75 @@ class Opened implements SharedWindows {
 }
 
 /**
+ * The shared windows of a run with each window a call names by a name that moved read as the new one,
+ * where the host's table moves that name to a name (`FilesPort.moved`, `4.01-definitions.md` section 7);
+ * an entry that moves a name or a pattern to a pattern is read in patterns alone, never in a call. The
+ * table is read before the windows are opened, so each call, `role` among them, reads it as it stands.
+ */
+class Moving implements SharedWindows {
+  readonly #inner: SharedWindows;
+  readonly #moves: Moves;
+
+  constructor(inner: SharedWindows, moves: Moves) {
+    this.#inner = inner;
+    this.#moves = moves;
+  }
+
+  make(by: AgentRef, name: string, made: { life: WindowLife; members?: WindowMember[]; parts?: { name: string; text: string }[] }): Promise<WindowAnswer> {
+    return this.#inner.make(by, this.#moves.window(name), made);
+  }
+
+  read(by: AgentRef, name: string): Promise<WindowAnswer> {
+    return this.#inner.read(by, this.#moves.window(name));
+  }
+
+  text(reader: AgentRef, name: string, part?: string): Promise<string | undefined> {
+    return this.#inner.text(reader, this.#moves.window(name), part);
+  }
+
+  write(by: AgentRef, name: string, part: string, change: PartEdit, reason?: string): Promise<WindowAnswer> {
+    return this.#inner.write(by, this.#moves.window(name), part, change, reason);
+  }
+
+  lock(by: AgentRef, name: string, part?: string): Promise<WindowAnswer> {
+    return this.#inner.lock(by, this.#moves.window(name), part);
+  }
+
+  members(by: AgentRef, name: string, change: { add?: WindowMember[]; remove?: string[] }): Promise<WindowAnswer> {
+    return this.#inner.members(by, this.#moves.window(name), change);
+  }
+
+  say(by: AgentRef | { owner: true }, name: string, text: string): Promise<{ hear: string[] } | WindowAnswer> {
+    return this.#inner.say(by, this.#moves.window(name), text);
+  }
+
+  role(agent: AgentRef, name: string): MemberRole | undefined {
+    return this.#inner.role(agent, this.#moves.window(name));
+  }
+
+  writes(agent: AgentRef): Promise<string[]> {
+    return this.#inner.writes(agent);
+  }
+
+  since(name: string, seen: number): Promise<WindowChange[]> {
+    return this.#inner.since(this.#moves.window(name), seen);
+  }
+
+  reply(): ReplyWindow {
+    return this.#inner.reply();
+  }
+}
+
+/**
  * The shared windows a run reaches: those of its turn, its scene and its chat, and the turn's reply
  * as the window `reply`. `deps.turn` is the turn's folder (`Places.turn`, ending in "/"), none for a
  * run of no turn; `deps.draft`, the draft's parts a turn gone on with read back (`readDraft`), each
  * with what the draft kept of it. `layout`: the layout of `.prompts/window-kept.md`, what `text` lays
- * a window out by; without it, its parts and its conversation one after another, plain.
+ * a window out by; without it, its parts and its conversation one after another, plain. With
+ * `deps.moves`, the names that moved as the opener read them, a call that names a window by an old
+ * name is read as the new.
  */
 export function openWindows(deps: OpenWindowsDeps, layout?: () => Promise<KeptLayout | undefined>): SharedWindows {
-  return new Opened(deps, layout);
+  const opened = new Opened(deps, layout);
+  return deps.moves === undefined || deps.moves.none ? opened : new Moving(opened, deps.moves);
 }

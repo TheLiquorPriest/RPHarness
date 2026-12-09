@@ -12,6 +12,7 @@ import type { Environment, HandedPart, Harness, HarnessOptions, JsonObject, Json
 import { hookSettings, Hooks, type HookTrace, scopeJson } from "../external/hooks";
 import { listFacts, loadGuidance, PartFields, partsApi } from "../files";
 import { limitsWritten } from "../files/definitions";
+import { readMoves } from "../files/moved";
 import { workflowView } from "../files/workflows";
 import { createModelLayer, modelTexts } from "../model";
 import type { ModelSource } from "../model/source";
@@ -40,7 +41,7 @@ import { Turn, type TurnCore } from "./turn";
 import { haltedRun, resumableOf, tooOld } from "./resume";
 import { Talks } from "./talk";
 import { Registry } from "../tools";
-import { leavingOutProblems, worded } from "../tools/registry";
+import { leavingOutProblems, namedToolsProblems, worded } from "../tools/registry";
 import { UsageBook } from "./usage";
 import { StandingRecords } from "../durable/standing";
 import { Standing } from "../standing/standing";
@@ -141,7 +142,8 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       const kept = template(await loadGuidance(env.files, where).part("window-kept"));
       return kept === undefined ? undefined : (fields: JsonObject) => kept.render(fields).text;
     };
-    return openWindows({ files: env.files, scope: where, places: () => env.files.places(where), line: standing.line(where), trace, track, log: env.log }, layout);
+    // The names that moved, read before the windows open, so a call that names a window by an old name finds the new from the first.
+    return openWindows({ files: env.files, scope: where, places: () => env.files.places(where), line: standing.line(where), trace, track, log: env.log, moves: await readMoves(env.files, where) }, layout);
   };
   // What a window is read whole by, outside any run (`Harness.windows.read`): its files as the line of the scope's turn stands.
   const readWindow = windowReader({ files: env.files, places: (scope) => env.files.places(scope), line: (scope) => standing.line(scope) });
@@ -482,10 +484,11 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
 
     async problems(scope) {
       const guidance = loadGuidance(env.files, scope);
-      const [found, leaving] = await Promise.all([guidance.problems(), guidance.leavingOut()]);
-      if (leaving.length === 0) return found;
-      // A tool file that leaves arguments out is judged against its tool as this scope's runs are given it.
-      return [...found, ...leavingOutProblems(leaving, (await registryOf(scope)).registry.all())];
+      const [found, leaving, named] = await Promise.all([guidance.problems(), guidance.leavingOut(), guidance.toolsNamed()]);
+      if (leaving.length === 0 && named.length === 0) return found;
+      // A tool file that leaves arguments out is judged against its tool as this scope's runs are given it, and a tool or a family an agent's folder names against those tools.
+      const tools = (await registryOf(scope)).registry.all();
+      return [...found, ...leavingOutProblems(leaving, tools), ...namedToolsProblems(named, tools)];
     },
 
     async close() {

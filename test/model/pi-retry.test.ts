@@ -1,11 +1,10 @@
 // What this repository's patch gives pi-ai 1.8.0 (`patches/@earendil-works%2Fpi-ai@1.8.0.patch`): a caller's own
-// decision and sleep on both of pi-ai's engines of retries (`retryAssistantCall`, and `retryProviderRequest` through
-// `ProviderRequestOptions.retry` at every call site), and its list of usage limits no retry helps, exported alone
+// decision and sleep on both of pi-ai's engines of retries (`retryAssistantCall`, for an answer of any kind that says
+// why it stopped, and `retryProviderRequest`), and its list of usage limits no retry helps, exported alone
 // (`isProviderLimitError`). Tested as pi-ai tests them, so that a move of the pin that loses a hunk fails here.
 // Every text is invented.
 import { describe, expect, test } from "bun:test";
-import { type AssistantMessage, fauxAssistantMessage, isProviderLimitError, isRetryableAssistantError, type Model, normalizeContext, type ProviderRequestFailure, retryAssistantCall } from "@earendil-works/pi-ai";
-import { streamSimple } from "@earendil-works/pi-ai/api/openai-completions";
+import { type AssistantMessage, fauxAssistantMessage, isProviderLimitError, isRetryableAssistantError, type ProviderRequestFailure, retryAssistantCall } from "@earendil-works/pi-ai";
 import { retryProviderRequest } from "@earendil-works/pi-ai/utils/provider-retry";
 
 const INVALID = fauxAssistantMessage([], { stopReason: "error", errorMessage: "Invalid request" });
@@ -137,25 +136,5 @@ describe("retryProviderRequest", () => {
       { maxRetries: 1, maxRetryDelayMs: 60_000, decide: () => 600_000, sleep },
     );
     expect(waits).toEqual([600_000]);
-  });
-
-  test("reaches a provider's call through the stream's options", async () => {
-    const statuses: (number | undefined)[] = [];
-    const chunk = (delta: Record<string, unknown>, finish: string | null = null) => `data: ${JSON.stringify({ id: "c", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
-    let requests = 0;
-    const fetch = Object.assign(
-      async (): Promise<Response> => {
-        requests += 1;
-        if (requests === 1) return new Response(JSON.stringify({ error: { message: "busy", type: "server_error" } }), { status: 503, headers: { "content-type": "application/json" } });
-        return new Response(`${chunk({ role: "assistant", content: "hello" })}${chunk({}, "stop")}data: [DONE]\n\n`, { status: 200, headers: { "content-type": "text/event-stream" } });
-      },
-      { preconnect: (): void => undefined },
-    );
-    const model: Model<"openai-completions"> = { id: "m", name: "m", api: "openai-completions", provider: "fixture", baseUrl: "http://127.0.0.1:9/v1", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 8000, maxTokens: 100 };
-    const events = streamSimple(model, normalizeContext({ messages: [{ role: "user", content: "hi", timestamp: 0 }] }), { apiKey: "k", fetch, maxRetries: 1, retry: { decide: (failure) => (statuses.push(failure.status), 0), sleep: kept().sleep } });
-    const answer = await events.result();
-    expect(answer.stopReason).toBe("stop");
-    expect(statuses).toEqual([503]);
-    expect(requests).toBe(2);
   });
 });

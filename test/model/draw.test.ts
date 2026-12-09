@@ -4,9 +4,11 @@
 // OpenRouter bills it; a busy provider tried again, a refusal of credit not, each try told; a model that
 // writes and draws nothing; a model newer than pi's list, refused until `pictures.api` names how it is
 // spoken to; a try that never answers ended at `pictures.waitSeconds`; a connection with no key, which
-// sends nothing. Everything here is invented.
+// sends nothing; a picture drawn at its second try one call in Pi's telemetry, with what both tries spent.
+// Everything here is invented.
 
 import { describe, expect, test } from "bun:test";
+import { InMemoryTelemetryContext } from "@earendil-works/pi-telemetry";
 import { type Rig, USER, bodyOf, failed, json, rig } from "./support";
 
 const KEY = "sk-or-harbour-pictures-0123456789";
@@ -106,6 +108,30 @@ describe("draw", () => {
     expect(said).not.toContain(KEY);
     await r.done();
     await poor.done();
+  });
+
+  test("a picture drawn at the second try is one model call in Pi's telemetry, under its connection, with what both tries spent", async () => {
+    let tries = 0;
+    const r = rig({
+      script: () =>
+        (tries += 1) === 1
+          ? json({ id: "gen-1", choices: [{ finish_reason: "error", message: { content: "" } }], usage: { prompt_tokens: 9, completion_tokens: 7 } })
+          : json({ id: "gen-2", choices: [{ finish_reason: "stop", message: { content: "", images: [{ type: "image_url", image_url: { url: `data:image/png;base64,${B64}` } }] } }], usage: { prompt_tokens: 9, completion_tokens: 1290 } }),
+      global: GLOBAL(GEMINI),
+    });
+    await withConnection(r);
+    const connection = (await r.layer.api.list(USER)).connections.find((one) => one.name === "Harbour")!.id;
+    const telemetry = new InMemoryTelemetryContext();
+    let told = 0;
+    const drawing = telemetry.startSpan({ name: "fixture.call" }, (span) => r.layer.draw({ prompt: "a quay" }, { scope: { user: USER }, telemetry: span, told: () => (told += 1) }));
+    // The first try fails as its answer is read; the second waits on the layer's clock.
+    while (told === 0) await Bun.sleep(1);
+    const result = await r.clock.settle(drawing);
+    expect(result).toMatchObject({ status: "drawn", usage: { calls: 2, input: 18, output: 1_297 } });
+    const requests = telemetry.getSpans().filter((span) => span.name === "pi.ai.request");
+    expect(requests.map((span) => [span.attributes["provider"], span.attributes["usage.input"], span.attributes["usage.output"]])).toEqual([[`connection:${connection}`, 18, 1_297]]);
+    expect(requests[0]?.attributes["cost.total"]).toBe(result.status === "drawn" ? result.usage.cost?.total : -1);
+    await r.done();
   });
 
   test("a model that writes and draws nothing answers in its own words, none of pi-ai's", async () => {

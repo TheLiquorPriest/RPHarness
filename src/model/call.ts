@@ -65,10 +65,12 @@ import { createHash } from "node:crypto";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { AnthropicMessagesCompat, Api, AssistantMessage, Context, ModelsSimpleStreamOptions, AssistantMessageEvent, AssistantMessageEventStream, CacheRetention, Message, Model, ModelThinkingLevel, MutableModels, OpenAICompletionsCompat, OpenAIResponsesCompat, SimpleStreamOptions, ThinkingBudgets, ThinkingLevel, ToolChoice, TranscriptContext } from "@earendil-works/pi-ai";
 import { createAssistantMessageEventStream, getCurrentTools, isContextOverflow } from "@earendil-works/pi-ai";
+import type { TelemetryContext } from "@earendil-works/pi-telemetry";
+import { judged } from "../loop/telemetry-guard";
 import { DEFAULT_THINKING_BUDGETS, MIN_ANSWER_TOKENS, clampReasoning } from "@earendil-works/pi-ai/api/simple-options";
 import { clampThinkingLevel } from "@earendil-works/pi-ai/models";
 import { retryAssistantCall } from "@earendil-works/pi-ai/utils/retry";
-import type { CallFailureKind, JsonObject, JsonValue, ModelLimits, Scope, ToolsAs, UnmadeCode, UserScope } from "../contract";
+import type { CallFailureKind, JsonObject, JsonValue, ModelLimits, Scope, ToolsAs, UnmadeCode, Usage, UserScope } from "../contract";
 import type { ModelSettings } from "../harness/settings";
 import { MODELS } from "../harness/settings/models";
 import type { Book, Connection } from "./book";
@@ -128,6 +130,10 @@ export interface CallDeps {
   throttles: Throttles;
   /** The user's warm reads (warm.ts), set as each request of an agent goes out; absent: none is made. */
   warmer?: Warmer;
+  /** Told of what each request for vectors spent (embed.ts), for the user's day; absent: told nowhere. */
+  embedded?(usage: Usage): void;
+  /** The host's own telemetry (`Environment.telemetry`), which a call made for no run is observed on; absent: none is. */
+  telemetry?: TelemetryContext;
 }
 
 /** What a call is made under, read at its scope's levels as it is made: the layer's settings and its texts. */
@@ -1195,7 +1201,7 @@ export function streamFunction(deps: CallDeps, choice: UserChoice): StreamFn {
         const shape = await agentShapeOf(deps, choice);
         if (shape.standIn !== undefined) options.heard?.({ kind: "connection_stand_in", ...shape.standIn });
         const terms = await termsOf(deps, choice.scope ?? { user: choice.user });
-        await forward(onConnection(deps, shape, context, askOf(options, choice, shape, terms.settings), terms, options.signal), out);
+        await forward(onConnection(deps, shape, context, askOf(options, choice, shape, terms.settings), terms, options.signal, options.telemetry), out);
       } catch (error) {
         endWith(out, emptyAnswer(model, options.signal?.aborted === true ? "aborted" : "error", errorWords(error), deps.now()));
       }
@@ -1204,10 +1210,23 @@ export function streamFunction(deps: CallDeps, choice: UserChoice): StreamFn {
   };
 }
 
-/** A call made on its connection's provider through pi-ai's `Models`, which asks the connection's auth for its key and headers and hands the call to the provider's stream (provider.ts). */
-export function onConnection(deps: Pick<CallDeps, "pi" | "now">, shape: CallShape, context: TranscriptContext, ask: CallAsk, terms: CallTerms, signal: AbortSignal | undefined): AssistantMessageEventStream {
-  const call: ConnectionCall = { shape, ask, terms };
-  const options: ModelsSimpleStreamOptions & Record<string, unknown> = { ...(signal !== undefined ? { signal } : {}), [CONNECTION_CALL]: call };
+/**
+ * A call made on its connection's provider through pi-ai's `Models`, which asks the connection's auth for its key and headers and hands the call to the provider's stream (provider.ts);
+ * observed by pi-ai under `telemetry` (`pi.ai.request`, the connection as its provider), where the call is made in a span.
+ */
+export function onConnection(deps: Pick<CallDeps, "pi" | "now">, shape: CallShape, context: TranscriptContext, ask: CallAsk, terms: CallTerms, signal: AbortSignal | undefined, telemetry?: SimpleStreamOptions["telemetry"]): AssistantMessageEventStream {
+  // The kind of the failure its last try ended in, as the layer judged it: what pi-ai's span of the call carries for its failure, never its words.
+  let failed: CallFailureKind | undefined;
+  const judgedAsk: CallAsk = {
+    ...ask,
+    tried: (told) => {
+      failed = told.failure;
+      ask.tried?.(told);
+    },
+  };
+  const call: ConnectionCall = { shape, ask: judgedAsk, terms };
+  const observed = judged(telemetry, () => failed ?? "other");
+  const options: ModelsSimpleStreamOptions & Record<string, unknown> = { ...(signal !== undefined ? { signal } : {}), ...(observed !== undefined ? { telemetry: observed } : {}), [CONNECTION_CALL]: call };
   const answer = deps.pi.streamSimple({ ...shape.model, provider: providerIdOf(shape.connection.id) }, context, options);
   const out = createAssistantMessageEventStream();
   void (async () => {

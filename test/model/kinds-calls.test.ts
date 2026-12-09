@@ -4,6 +4,7 @@
 // Azure connection, whose address is its own; a Together connection, as plain as a key kind is. And
 // what a save refuses of them, in the layer's words. Keys, accounts and gateways are invented.
 
+import { FACTS } from "../../src/model/failure";
 import { afterEach, describe, expect, test } from "bun:test";
 import type { Message } from "@earendil-works/pi-ai";
 import type { ConnectionsDoc, SecretsDoc } from "../../src/contract";
@@ -79,7 +80,7 @@ describe("a key held to its place", () => {
     await r.layer.turnStarting(USER);
     const agent = await r.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" });
     const waited = await call(agent, ASK);
-    expect(waited.diagnostics?.map((d) => d.type)).toEqual(["connection_waits"]);
+    expect(waited.diagnostics?.filter((d) => d.type !== FACTS).map((d) => d.type)).toEqual(["connection_waits"]);
     expect(r.sent).toEqual([]);
     const there = { kind: "connection" as const, name: "Gateway", target: placeOf("cloudflare-ai-gateway", "https://gateway.ai.cloudflare.com/v1/acct-elsewhere-0002/quay-gateway") };
     expect(switches.asked).toContainEqual(there);
@@ -116,7 +117,7 @@ describe("a key held to its place", () => {
     r.store.connectionsDoc = { ...doc, connections: doc.connections.map((c) => ({ ...c, settings: elsewhere })) };
     await r.layer.turnStarting(USER);
     const waited = await call(await r.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" }), ASK);
-    expect(waited.diagnostics?.map((d) => d.type)).toEqual(["connection_waits"]);
+    expect(waited.diagnostics?.filter((d) => d.type !== FACTS).map((d) => d.type)).toEqual(["connection_waits"]);
     expect(r.sent).toEqual([]);
     expect(switches.asked).toContainEqual({ kind: "connection", name: "Gateway", target: placeOf("cloudflare-ai-gateway", own, asked, elsewhere) });
   });

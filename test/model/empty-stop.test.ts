@@ -5,6 +5,7 @@
 
 import { afterEach, expect, test } from "bun:test";
 import type { AssistantMessage, Message, SimpleStreamOptions } from "@earendil-works/pi-ai";
+import { factsOn } from "../../src/model/failure";
 // Loaded before the clock is moved: pi-ai loads its API at the first call, and the rig takes a call still loading for one that is waiting on a timer.
 import "@earendil-works/pi-ai/api/openai-completions";
 import type { ConnectionInput } from "../../src/contract";
@@ -54,7 +55,8 @@ test("one that thought first ends the call as a failure its run sorts and makes 
   expect(sent).toBe(1);
   expect(answer.stopReason).toBe("error");
   expect(answer.rawStopReason).toBe("stop.insufficient_system_resource");
-  expect(heard).toEqual([{ kind: "call_facts", facts: { status: 200, stop: "stop.insufficient_system_resource" } }]);
+  expect(heard).toEqual([]);
+  expect(factsOn(answer)).toEqual({ status: 200, stop: "stop.insufficient_system_resource" });
 });
 
 test("an empty stop whose native reason is a clean stop ends as it is, once", async () => {

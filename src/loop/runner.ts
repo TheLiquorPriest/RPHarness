@@ -37,7 +37,7 @@ import { evaluateCacheWarming } from "@earendil-works/pi-ai";
 import { contentText, createAssistantMessageEventStream, createInitialSystemMessage, getCurrentTools, isContextOverflow, toToolDeclaration, type Api, type Tool, type AssistantMessage, type AssistantMessageEventStream, type Message, type Model, type ModelThinkingLevel, type SimpleStreamOptions, type SystemMessage, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type Usage as PiUsage, type UserMessage } from "@earendil-works/pi-ai";
 import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
 import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, LimitName, PartSpend, ReaderSource, RequestPart, RequestPartKind, RuleAction, SentItem, TodoItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
-import { askedWaitOf, failureOf, retried, retriesOf, retryWait, type CallFailure, type FailureFacts } from "../model/failure";
+import { askedWaitOf, factsOn, failureOf, retried, retriesOf, retryWait, type CallFailure, type FailureFacts } from "../model/failure";
 import type { CacheShape, LayerEvent, LayerOptions, NextModel } from "../model/source";
 import { charsFor, charsTokens, estimateAt, estimateOf, promptChars, promptTokens, type ProviderCount, requestTokens, tokensOf } from "../model/tokens";
 import { ratioOn } from "../model/ratio";
@@ -447,7 +447,7 @@ interface Stint {
   resent: number;
   /** How many times in a row a call that failed was made again: an answer that ends whole ends the row. */
   retried: number;
-  /** What the model layer knew of the call under way's failure (`call_facts`), until the run sorts it. */
+  /** What the model layer knew of the call under way's failure, as its failed answer carries it (`FACTS`), until the run sorts it. */
   facts?: FailureFacts;
   /**
    * Pi's verdict on the answer the last call ended with (`isContextOverflow`, given its model's
@@ -1294,9 +1294,10 @@ export class AgentRunner {
   /**
    * What broke the stint's last call, judged once for its resend or its retry, its connection's own
    * count of retries, and its provider's own reason for the stop, where it gave one (the answer's, else
-   * the model layer's): a failure, by `failureOf` with what the model layer knew of it and Pi's verdict
-   * on the answer (`Stint.overflow`); an answer its provider cut to fit and stopped at length with
-   * nothing written, a request too long whose refusal names no number. Undefined for any other answer.
+   * the model layer's): a failure, by `failureOf` with what the model layer knew of it (the facts the
+   * failed answer carries, `FACTS`) and Pi's verdict on the answer (`Stint.overflow`), an answer its
+   * provider cut to fit among them, which the connection's stream ended as a request too long with no
+   * words. Undefined for any other answer.
    */
   #broke(stint: Stint): { failure: CallFailure; retries: number | undefined; stop?: string } | undefined {
     const last = stint.last;
@@ -1305,7 +1306,6 @@ export class AgentRunner {
     if (last === undefined) return undefined;
     // The provider's stop reason, where the answer kept it: a seat's loop keeps the answer as the model layer gave it.
     const stop = last.rawStopReason ?? facts.stop;
-    if (last.stopReason === "length" && stint.overflow === true) return { failure: { kind: "too-long" }, retries: undefined, ...(stop !== undefined ? { stop } : {}) };
     if (last.stopReason !== "error") return undefined;
     return { failure: failureOf(last.errorMessage ?? "", { ...facts, ...(stop !== undefined ? { stop } : {}), ...(stint.overflow === true ? { overflow: true } : {}) }, this.#o.terms.retry), retries: facts.retries, ...(stop !== undefined ? { stop } : {}) };
   }
@@ -1580,8 +1580,7 @@ export class AgentRunner {
         ...options,
         ...streamSettings(settings),
         heard: (event) => {
-          if (event.kind === "call_facts") stint.facts = event.facts;
-          else if (event.kind === "call_unmade") stint.unmade = true;
+          if (event.kind === "call_unmade") stint.unmade = true;
           else if (event.kind === "priced") stint.price = event.price;
           // A connection stood in for one that is gone: this call is heard, and this agent counted while it lasts, under the name of the one that carries it.
           else if (event.kind === "connection_stand_in") {
@@ -1765,12 +1764,14 @@ export class AgentRunner {
         // An answer that calls tools is a tool round, the agent's and every budget's above it.
         if (stint.halt === undefined && stint.cut === undefined && message.stopReason !== "error" && message.stopReason !== "aborted" && message.content.some((part) => part.type === "toolCall")) this.#budget.round();
         // Pi's judge of the answer, with its model's window: a request too long, whether refused, cut to fit (a length stop with nothing written), or read past the window and answered.
-        // A failure the model layer told of (`call_facts`) is judged there, once, on the answer as pi-ai gave it, before its words were rewritten: its verdict stands. Any other answer, its words pi-ai's own, is judged here.
+        // A failure the model layer ended carries its facts (`FACTS`): it was judged there, once, on the answer as pi-ai gave it, before its words were rewritten, and its verdict stands. Any other answer, its words pi-ai's own, is judged here.
         const model = this.#settings.model ?? this.#on.model;
-        const told = message.stopReason === "error" ? stint.facts : undefined;
+        // What the model layer knew of a failure rides on the failed answer (`FACTS`).
+        stint.facts = message.stopReason === "error" ? factsOn(message) : undefined;
+        const told = stint.facts;
         const overflow = !stint.unmade && (told !== undefined ? told.overflow === true : isContextOverflow(message, model.contextWindow > 0 ? model.contextWindow : undefined));
-        // Cut to fit: an answer to a request its provider did not read whole, like a refusal with no words.
-        const cutToFit = overflow && message.stopReason === "length";
+        // Cut to fit: an answer to a request its provider did not read whole, like a refusal with no words, which the connection's stream ended as the failed call it is.
+        const cutToFit = told?.cutToFit === true;
         // An answer cut to fit is no part of the work, whether its request is sent again or not: it leaves the live work at once, before anything else is decided. A seat's loop takes this verdict for its own (`DurableLoop`).
         if (cutToFit) this.#pi.state.messages = this.#pi.state.messages.filter((one) => one !== message);
         // A provider's count of the request: the next estimate starts from it, and its connection's ratio hears it. An answer with none leaves the last count standing, and so does one cut to fit: its count is of a request the provider cut.
@@ -1817,7 +1818,7 @@ export class AgentRunner {
             const began = stint.writing.get(at);
             return [{ id: part.id, name: part.name, args: part.arguments as JsonValue, ...(began !== undefined ? { began } : {}) }];
           }),
-          stop: stint.cut !== undefined ? "cut" : message.stopReason,
+          stop: stint.cut !== undefined ? "cut" : cutToFit ? "length" : message.stopReason,
           usage: used,
           ms: this.#clock.now() - stint.callStartedAt,
           ...(message.errorMessage !== undefined ? { error: message.errorMessage } : {}),

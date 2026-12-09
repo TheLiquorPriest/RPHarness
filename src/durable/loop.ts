@@ -13,7 +13,7 @@
 import type { AgentEvent, AgentMessage, AgentToolResult, AgentTurnDecision, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { createAssistantMessageEventStream, normalizeContext, type Api, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type TextContent, type Tool, type ToolCall, type ToolResultMessage, type TranscriptContext, type Usage as PiUsage, type UserMessage } from "@earendil-works/pi-ai";
 import type { EstimateOptions } from "@earendil-works/pi-ai/utils/estimate";
-import { type AgentLoop, type FoundCall, type RepeatsKept, type CallBefore, type CallEnding, type CallPass, CUT_OFF, type Joins, type LoopCalls, type LoopHeldTool, type LoopOptions, type SpentAside } from "../loop/types";
+import { type AgentLoop, type FoundCall, type KeptDocs, type RepeatsKept, type CallBefore, type CallEnding, type CallPass, CUT_OFF, type Joins, type LoopCalls, type LoopHeldTool, type LoopOptions, type SpentAside } from "../loop/types";
 import type { ConversationId, JsonObject, TaskId, ToolExecutionResult, ToolPark } from "@earendil-works/pi-durable";
 import type { JsonValue } from "../contract";
 import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
@@ -35,6 +35,7 @@ interface Prepared {
 
 export class DurableLoop implements AgentLoop {
   readonly conversation: ConversationId;
+  readonly kept: KeptDocs;
   /** Its conversation's provider session, by which the seat's model finds the loop a request is for. */
   provider: string | undefined;
   readonly #seat: Seat;
@@ -78,8 +79,9 @@ export class DurableLoop implements AgentLoop {
   /** How each run of its work is made in its agent's span (`rph.agent`), where its seat keeps telemetry. */
   readonly span: AgentSpan | undefined;
 
-  constructor(seat: Seat, conversation: ConversationId, options: LoopOptions, tools: readonly LoopHeldTool[], view: AgentMessage[], calls: LoopCalls, queued: readonly AgentMessage[] = [], span?: AgentSpan) {
+  constructor(seat: Seat, conversation: ConversationId, options: LoopOptions, tools: readonly LoopHeldTool[], view: AgentMessage[], calls: LoopCalls, kept: KeptDocs, queued: readonly AgentMessage[] = [], span?: AgentSpan) {
     this.#seat = seat;
+    this.kept = kept;
     this.span = span;
     this.conversation = conversation;
     this.#o = options;

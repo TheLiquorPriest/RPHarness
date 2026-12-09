@@ -35,7 +35,7 @@ import type { AgentEvent, AgentMessage, AgentRequestUpdate, AgentToolResult, Age
 import { calculateCost } from "@earendil-works/pi-ai/models";
 import { evaluateCacheWarming } from "@earendil-works/pi-ai";
 import { contentText, createAssistantMessageEventStream, createInitialSystemMessage, getCurrentTools, isContextOverflow, toToolDeclaration, type Api, type Tool, type AssistantMessage, type AssistantMessageEventStream, type Message, type Model, type ModelThinkingLevel, type SimpleStreamOptions, type SystemMessage, type TextContent, type ToolCall, type ToolResultMessage, type TranscriptContext, type UserMessage } from "@earendil-works/pi-ai";
-import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, LimitName, PartSpend, ReaderSource, RequestPart, RequestPartKind, RuleAction, SentItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
+import type { AgentOperation, AgentRef, CacheLifetime, CacheMark, CallBreakPoint, CallCache, CallFailureKind, CallPermission, CallRefusal, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, LimitName, PartSpend, ReaderSource, RequestPart, RequestPartKind, RuleAction, SentItem, TodoItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
 import { askedWaitOf, failureOf, retried, retriesOf, retryWait, type CallFailure, type FailureFacts } from "../model/failure";
 import type { CacheShape, LayerEvent, LayerOptions, NextModel } from "../model/source";
 import { charsFor, charsTokens, estimateAt, estimateOf, promptChars, promptTokens, type ProviderCount, requestTokens, tokensOf } from "../model/tokens";
@@ -610,6 +610,11 @@ export class AgentRunner {
    * `window.resultTokens`): the whole, in tokens by the model layer's own estimate, the tools its
    * opening block declares included; and the results of its own tool calls in it.
    */
+  /** Its agent's `todo` list for this run, as the document of its conversation holds it (`KeptDocs.todo`). */
+  todo(): readonly TodoItem[] {
+    return this.#pi.kept.todo.now(this.#o.trace.run);
+  }
+
   windowSize(): { tokens: number; results: number } {
     const ratio = this.#ratio();
     const results = this.#pi.state.messages.filter((message) => message.role === "toolResult");
@@ -2434,6 +2439,7 @@ export class AgentRunner {
       record: (event) => this.#emit(stint, event),
       model: this.#settings.model ?? this.#on.model,
       ...(this.#loads ? { loads: this.#loadedTools() } : {}),
+      kept: this.#pi.kept,
     };
     // A tool that gave its lanes is given each lane's permission, his word among them, and holds back what it must itself.
     const lanes = stint.lanes.get(callId);

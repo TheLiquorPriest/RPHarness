@@ -26,62 +26,8 @@ const WORKFLOW_PART = "workflow";
 /** A `workflow` record of the trace. */
 export type WorkflowEvent = Extract<TraceEvent, { kind: "workflow" }>;
 
-/** What one agent's run holds of workflows. */
-interface AgentWorkflows {
-  /** The workflow it follows now: the one it named last. */
-  chosen?: string;
-  /** Every workflow whose body it was given in this run. */
-  loaded: Set<string>;
-  /** The skills a phase gave it whole in this run. */
-  skills: Set<string>;
-}
-
-/** What `workflow` keeps of each agent's run, by the agent's id: the workflow it chose, those it was given, and the skills their phases gave it whole. */
-export class WorkflowRuns {
-  readonly #by = new Map<string, AgentWorkflows>();
-
-  #of(agent: AgentRef): AgentWorkflows {
-    let kept = this.#by.get(agent.id);
-    if (kept === undefined) {
-      kept = { loaded: new Set(), skills: new Set() };
-      this.#by.set(agent.id, kept);
-    }
-    return kept;
-  }
-
-  /** The workflow the agent follows now; none before it chose one. */
-  chosen(agent: AgentRef): string | undefined {
-    return this.#by.get(agent.id)?.chosen;
-  }
-
-  /** Whether the agent was given the workflow's body in this run. */
-  loaded(agent: AgentRef, name: string): boolean {
-    return this.#by.get(agent.id)?.loaded.has(name) === true;
-  }
-
-  /** The agent chose `name`, and holds its body from here on. */
-  choose(agent: AgentRef, name: string): void {
-    const kept = this.#of(agent);
-    kept.chosen = name;
-    kept.loaded.add(name);
-  }
-
-  /** The skills a phase gave the agent whole in this run, by name. */
-  skillsGiven(agent: AgentRef): string[] {
-    return [...(this.#by.get(agent.id)?.skills ?? [])];
-  }
-
-  /** A phase gave the agent these skills whole. */
-  gave(agent: AgentRef, names: readonly string[]): void {
-    const kept = this.#of(agent);
-    for (const name of names) kept.skills.add(name);
-  }
-}
-
 /** What `workflow` works with beside the base tools' own. */
 export interface WorkflowDeps {
-  /** What it keeps of each agent's run. */
-  runs: WorkflowRuns;
   /** Records a choice or a phase entered on the agent's trace; none records nothing. */
   traced?(agent: AgentRef, event: WorkflowEvent): void;
   /** The workflows the agent's briefing was handed whole this run, for a situation of its turn, by name: each stands before it already. */
@@ -120,7 +66,10 @@ export function workflowTool(deps: BaseToolsDeps, own: WorkflowDeps): OwnTool {
       const agent = ctx.agent;
       const words = await linesOf(guidance, WORKFLOW_PART);
       const names = async (): Promise<string[]> => (await guidance.workflows()).map((workflow) => workflow.name);
-      const chosen = own.runs.chosen(agent);
+      // What it keeps of the agent's run, a document of its conversation (`KeptDocs.workflow`), written once at the end of the call.
+      const kept = ctx.kept?.workflow.now(ctx.run) ?? { loaded: [], skills: [] };
+      const next = { ...(kept.chosen !== undefined ? { chosen: kept.chosen } : {}), loaded: [...kept.loaded], skills: [...kept.skills] };
+      const chosen = kept.chosen;
       const target = named ?? chosen;
       if (target === undefined) return answer(words(phase === undefined ? "nothing_named" : "none_chosen", { names: await names() }), true);
       const workflow = await guidance.workflow(target);
@@ -133,8 +82,9 @@ export function workflowTool(deps: BaseToolsDeps, own: WorkflowDeps): OwnTool {
       // A name with no phase, or a workflow other than the one it follows, is a choice: the body is given, or said to be before it already.
       if (named !== undefined && (entered === undefined || named !== chosen)) {
         const handed = own.handed?.(agent).includes(workflow.name) === true;
-        const before = handed || own.runs.loaded(agent, workflow.name);
-        own.runs.choose(agent, workflow.name);
+        const before = handed || next.loaded.includes(workflow.name);
+        next.chosen = workflow.name;
+        if (!next.loaded.includes(workflow.name)) next.loaded.push(workflow.name);
         own.traced?.(agent, { kind: "workflow", workflow: workflow.name, by: "chosen" });
         if (before) out.push(words("already", { name: workflow.name, ...(handed ? { handed: true } : {}), ...(phases.length > 0 ? { phases } : {}) }));
         else {
@@ -149,16 +99,17 @@ export function workflowTool(deps: BaseToolsDeps, own: WorkflowDeps): OwnTool {
         const skills = entered.skills ?? [];
         const [definition, part] = skills.length > 0 ? await Promise.all([guidance.definition(agent.definition, deps.runOf(agent)), guidance.part(SKILLS_PART)]) : [];
         const rules = deps.skillsGiven?.(agent) ?? [];
-        const phased = own.runs.skillsGiven(agent);
+        const phased = next.skills;
         const isBefore = (skill: string): boolean => (part?.format === "template" && skillStanding(skill, definition?.skills).mode === "always") || rules.includes(skill) || phased.includes(skill);
         const whole = await skillsWhole(guidance, skills.filter((skill) => !isBefore(skill)));
         const gave = whole.map((skill) => skill.name);
         const before = skills.filter(isBefore);
-        own.runs.gave(agent, gave);
+        for (const name of gave) if (!next.skills.includes(name)) next.skills.push(name);
         own.traced?.(agent, { kind: "workflow", workflow: workflow.name, by: "chosen", phase: entered.name, ...(gave.length > 0 ? { skills: gave } : {}) });
         out.push(words("phase", { name: workflow.name, phase: entered.name, line: entered.line, ...(gave.length > 0 ? { skills: gave } : {}), ...(before.length > 0 ? { before } : {}) }));
         if (whole.length > 0) out.push(await skillsLaidOut(guidance, { loaded: whole }));
       }
+      await ctx.kept?.workflow.write(ctx.run, next);
       const said = joined(out.flatMap((line) => (line === undefined ? [] : [line])));
       return answer(said === "" ? undefined : said);
     },

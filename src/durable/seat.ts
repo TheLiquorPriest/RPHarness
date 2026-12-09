@@ -67,7 +67,7 @@ import { keepBeforeMigration } from "./schema";
 import { JOBS } from "./jobs";
 import { endKept, keptLoop } from "./kept";
 import { CUT_RESULTS, endsInCut, entriesOf, INPUT, type Item, messageOf, natural, PASSED, placedOf, QUEUED, rebuilt, START, unplaced, VIEW } from "./view";
-import type { Joins } from "../loop/types";
+import type { Joins, KeptDocs } from "../loop/types";
 
 /** Pi's telemetry a seat opens Pi with: the host's context, or one the harness keeps for the seat (a recorder of a file beside its database, or one in memory), with its reader and, for one it keeps, its close after Pi's. */
 export interface SeatTelemetry {
@@ -191,6 +191,32 @@ const REPEATS = defineDoc<{ wrote: string[]; rows: { [agent: string]: JsonObject
   version: 1,
   scope: "task",
   initial: () => ({ wrote: [], rows: {} }),
+  checkpointWhen: () => true,
+});
+
+/**
+ * An agent's `todo` list, a document of its conversation: the run it was written in (a turn's, a
+ * job's, a talk's) and its items. Rewindable, so a fork of the conversation starts with it as it
+ * stood at the fork; a handoff and a compaction change no document. A list of another run reads as none.
+ */
+const TODO = defineDoc<{ run: string | null; items: { text: string; done: boolean }[] }>({
+  kind: "rph.todo",
+  version: 1,
+  scope: "conversation",
+  history: "rewindable",
+  fork: "asOf",
+  initial: () => ({ run: null, items: [] }),
+  checkpointWhen: () => true,
+});
+
+/** What `workflow` keeps of an agent's run, a document of its conversation as `TODO` is: the run, the workflow chosen, those given whole, and the skills their phases gave. */
+const WORKFLOW = defineDoc<{ run: string | null; chosen: string | null; loaded: string[]; skills: string[] }>({
+  kind: "rph.workflow",
+  version: 1,
+  scope: "conversation",
+  history: "rewindable",
+  fork: "asOf",
+  initial: () => ({ run: null, chosen: null, loaded: [], skills: [] }),
   checkpointWhen: () => true,
 });
 
@@ -510,6 +536,7 @@ export class Seat {
       view = [...(start.view ?? [])];
       record = { at: 0, base: [], scanned: 0, placed: [] };
     } else ({ view, record, queued } = await this.#rebuild(conversation, context));
+    const kept = await this.#kept(conversation, context);
     const initial = [...view];
     // What its next request carries before what it is started with: the work it goes on from, then what was given to it and went into no request.
     const held = [...view, ...queued];
@@ -521,7 +548,7 @@ export class Seat {
         message.content = text !== undefined && text !== "" ? [{ type: "text", text }] : [];
         message.isError = true;
       }
-      const loop = new DurableLoop(this, conversation, options, tools, view, calls, queued, span);
+      const loop = new DurableLoop(this, conversation, options, tools, view, calls, kept, queued, span);
       this.#loops.set(conversation, loop);
       this.#made.get(conversation)?.resolve(loop);
       this.#made.delete(conversation);
@@ -1088,6 +1115,50 @@ export class Seat {
     if (schema === undefined || code !== undefined) return undefined;
     if (result.structuredOutput === undefined) return result.isError === true ? undefined : { at: "", kind: "required" };
     return dataMisfit(schema, result.structuredOutput);
+  }
+
+  /**
+   * The documents of `conversation` its agent's own tools keep (`TODO`, `WORKFLOW`), read as they
+   * stand now: each written through in the call that changes it (that call's commit), or the seat's
+   * own commit outside one.
+   */
+  async #kept(conversation: ConversationId, context: Context): Promise<KeptDocs> {
+    const [todo, workflow] = await Promise.all([this.harness.snapshot(TODO, conversation, context), this.harness.snapshot(WORKFLOW, conversation, context)]);
+    let list = { run: todo?.run ?? null, items: [...(todo?.items ?? [])] };
+    let followed = { run: workflow?.run ?? null, chosen: workflow?.chosen ?? null, loaded: [...(workflow?.loaded ?? [])], skills: [...(workflow?.skills ?? [])] };
+    const commit = async (change: (tx: Parameters<Parameters<Harness["commit"]>[0]>[0]) => Promise<void>): Promise<void> => {
+      const call = this.#call();
+      if (call !== undefined) await call.api.commit(change, call.context);
+      else await this.harness.commit(change, this.own);
+    };
+    return {
+      todo: {
+        now: (run) => (list.run === run ? list.items : []),
+        write: async (run, items) => {
+          list = { run, items: items.map((item) => ({ text: item.text, done: item.done })) };
+          const kept = list;
+          await commit(async (tx) => {
+            const doc = await tx.doc(TODO, conversation);
+            doc.run = kept.run;
+            doc.items = kept.items.map((item) => ({ ...item }));
+          });
+        },
+      },
+      workflow: {
+        now: (run) => (followed.run === run ? { ...(followed.chosen !== null ? { chosen: followed.chosen } : {}), loaded: followed.loaded, skills: followed.skills } : { loaded: [], skills: [] }),
+        write: async (run, value) => {
+          followed = { run, chosen: value.chosen ?? null, loaded: [...value.loaded], skills: [...value.skills] };
+          const kept = followed;
+          await commit(async (tx) => {
+            const doc = await tx.doc(WORKFLOW, conversation);
+            doc.run = kept.run;
+            doc.chosen = kept.chosen;
+            doc.loaded = [...kept.loaded];
+            doc.skills = [...kept.skills];
+          });
+        },
+      },
+    };
   }
 
   /** Where the row of the same call is kept for `agent` of `run` (`REPEATS`). */

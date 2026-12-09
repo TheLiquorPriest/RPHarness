@@ -10,11 +10,11 @@ import { gapCheck } from "./gap";
 import { loreRead, loreSearch } from "./lore";
 import { skillLoad, suggest } from "./other";
 import { archiveSearch, webSearch } from "./searches";
-import { WORKFLOW, WorkflowRuns, workflowTool } from "./workflow";
+import { WORKFLOW, workflowTool } from "./workflow";
 
 export { BASE_PART, type BaseToolsDeps } from "./deps";
 export { SKILL_LOAD, skillsIndex } from "./other";
-export { WORKFLOW, type WorkflowDeps, type WorkflowEvent, WorkflowRuns, WORKFLOWS_PART, workflowsIndex } from "./workflow";
+export { WORKFLOW, type WorkflowDeps, type WorkflowEvent, WORKFLOWS_PART, workflowsIndex } from "./workflow";
 
 /** The names of these tools, whose files the harness reads with its other tools' (`.tools/<name>.md`). */
 export const BASE_TOOLS = ["chat_read", "chat_search", "lore_read", "lore_search", "gap_check", "skill_load", WORKFLOW, "suggest", "archive_search", "web_search"] as const;
@@ -26,15 +26,14 @@ export const BASE_TOOLS = ["chat_read", "chat_search", "lore_read", "lore_search
  * one a rule gave it, so `skill_load` does not give it again.
  */
 export function baseTools(deps: BaseToolsDeps): OwnTool[] {
-  const workflows = deps.workflows ?? { runs: new WorkflowRuns() };
-  const withPhases: BaseToolsDeps = { ...deps, skillsGiven: (agent) => [...(deps.skillsGiven?.(agent) ?? []), ...workflows.runs.skillsGiven(agent)] };
+  const workflows = deps.workflows ?? {};
   return [
     chatRead(deps),
     chatSearch(deps),
     loreRead(deps),
     loreSearch(deps),
     gapCheck(deps),
-    skillLoad(withPhases),
+    skillLoad(deps),
     workflowTool(deps, workflows),
     suggest(deps),
     archiveSearch(deps, deps.env.stores),

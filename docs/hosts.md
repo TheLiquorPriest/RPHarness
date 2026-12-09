@@ -259,7 +259,9 @@ that time takes the file as it was.
 - **At start,** list each user's jobs (`harness.jobs.list({ user })`): a job a restart cut off goes
   on where the host gives the `durable` port and `durable.resumeJobs` is on, and is otherwise kept as
   interrupted and told; one that only waited is queued again, and one that was asking still asks,
-  its question kept, with no call until it is answered. A job started with
+  its question kept, with no call until it is answered. Either way its `usage` and `counted` are put
+  right from RPH's own record of the job's spend (`jobs/spent/<job>` in your store, `docs/files.md`),
+  where the restart came between the two writes of its last call. A job started with
   `JobStart.afterRestart: "interrupted"` (for a host whose own record of it does not outlast the
   process) is always kept as interrupted, with Resume, and nothing of it runs. A job that failed or
   was cancelled can be gone on with too (`harness.jobs.resume(user, id, options)`, its points from

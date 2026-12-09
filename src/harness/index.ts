@@ -267,7 +267,8 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
         { name: "Live items waiting for a listener", count: live.waiting, chars: null },
         { name: "Jobs held in memory", count: jobsHeld.live, chars: null },
         { name: "Jobs waiting for a place", count: jobsHeld.queued, chars: null },
-        { name: "Session databases open", count: seats?.size ?? 0, chars: null },
+        { name: "Session databases open", count: seats.size, chars: null },
+        { name: "Sessions held in memory alone", count: seats.inMemory, chars: null },
         { name: "Talks with a run going on", count: talks?.size ?? 0, chars: null },
       ];
     },

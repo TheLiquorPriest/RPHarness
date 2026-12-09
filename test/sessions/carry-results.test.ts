@@ -5,7 +5,9 @@
 // carried whole whatever the setting. An answer its own tool kept (`ToolResult.kept`) names that
 // file, and the harness keeps no second copy of it. Everything is invented.
 import { afterEach, expect, test } from "bun:test";
+import type { Message } from "@earendil-works/pi-ai";
 import type { TurnRequest } from "../../src/contract";
+import { promptChars } from "../../src/model/tokens";
 import { CHAT, PROMPT, type RecordedRequest, request, said, type Stage, stage, textOf, USER } from "../harness/support";
 
 let open: Stage | undefined;
@@ -134,4 +136,19 @@ test("a long answer no file holds is carried whole: nothing is cut with nowhere 
   const second = carried(s.model.requests[2]);
   expect(second).toContain(LONG);
   expect(cutOf(second)).toBeUndefined();
+});
+
+test("the preview of what the next turn carries cuts an answer at the lead's ratio, as the turn does", async () => {
+  // The lead's connection is heard at one character a token: its turns carry 300 characters of an answer, not 960.
+  const heard = (text: string) => (req: RecordedRequest) => ({ pieces: [{ text }], usage: { input: promptChars(req.messages as Message[]).chars, output: 5 } });
+  const s = (open = await stage({
+    files: { [LOG]: `${LONG}\n` },
+    answers: [{ pieces: [{ text: "<intent>Read the log.</intent>" }, { call: "file_read", args: { path: "persistent-workspace/log.md" } }] }, heard("<reply>Reply one.</reply>"), heard("<reply>Reply two.</reply>")],
+  }));
+  expect((await s.turn(turn("t1"))).outcome.status).toBe("released");
+  const preview = await s.harness.sessions.carried({ user: USER, chat: CHAT, session: "s1" }, "continuing");
+  expect((await s.turn(turn("t2", { parent: "t1" }))).outcome.status).toBe("released");
+  const cut = cutOf(carried(s.model.requests[2]));
+  expect(cut!.shown).toBeLessThanOrEqual(300);
+  expect(cutOf(preview)).toEqual(cut);
 });

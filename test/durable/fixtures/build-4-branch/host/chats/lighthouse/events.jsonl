@@ -1,0 +1,2 @@
+{"at":0,"scope":{"user":"reader","chat":"lighthouse","session":"s1","turn":"t1"},"kind":"released","release":{"by":{"id":"id-2","definition":"chief","key":"chief"},"form":"tags","length":33}}
+{"at":0,"scope":{"user":"reader","chat":"lighthouse","session":"s1","turn":"t1"},"kind":"ended","outcome":{"released":true,"usage":{"calls":3,"input":0,"cacheRead":0,"cacheWrite":0,"output":0},"status":"released"}}

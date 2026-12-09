@@ -1,0 +1,1 @@
+Fixture: she reaches the gallery.

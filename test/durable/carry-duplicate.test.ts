@@ -3,7 +3,6 @@
 // other is left as it lies, never opened to write, recorded as a duplicate of that root, and named in
 // the chat's earlier databases and in a forget's `earlier`. Where the store names neither, the one
 // last written is carried. The session reads as it would with one database. Every text is invented.
-import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -169,25 +168,3 @@ for (const store of ["names the session's root", "names nothing"]) {
     expect(await s.harness.sessions.get(s1)).toEqual(reads);
   });
 }
-
-test("a database that says it is another chat's, laid in this chat's folder, is never carried here nor opened to write, and is named in the chat's earlier databases with whose it says it is", async () => {
-  const reads = await readsWhole();
-  await laid();
-  await rm(join(dir!, SESSIONS, "s1-copy"), { recursive: true, force: true });
-  await cp(join(dir!, SESSIONS, "s1"), join(dir!, SESSIONS, "foreign"), { recursive: true });
-  const foreign = join(dir!, SESSIONS, "foreign", "rph.sqlite");
-  const db = new Database(foreign);
-  db.run(`UPDATE entries SET record = replace(record, '\\"chat\\":\\"${CHAT}\\"', '\\"chat\\":\\"harbor\\"') WHERE id = (SELECT min(id) FROM entries WHERE json_extract(record, '$.kind') = 'rph.session')`);
-  db.run("PRAGMA wal_checkpoint(TRUNCATE)");
-  db.close();
-  for (const suffix of ["-wal", "-shm"]) await rm(`${foreign}${suffix}`, { force: true });
-  const hash = hashOf(foreign);
-  const s = (open = await stageAt(dir!, { durable: true, config: DURABLE, answers: [] }));
-  for (let open = 0; open < 2; open += 1) {
-    expect(await s.harness.sessions.get(s1)).toEqual(reads);
-    expect((await statesOf(s))["foreign"]).toEqual({ foreign: { chat: "harbor" } });
-    expect(hashOf(foreign)).toBe(hash);
-    expect((await readdir(join(dir!, SESSIONS, "foreign"))).sort()).toEqual(["rph.sqlite", "turns"]);
-    await s.restart(true);
-  }
-});

@@ -545,18 +545,13 @@ export interface EarlierStore {
   /** Its path, and its size when it was last read. */
   path: string;
   bytes: number;
-  /** Carried into the chat's database (when, in milliseconds since 1970), and where an earlier build wrote to it again after, carried in part (`inPart`, `seat_carried_in_part`); or not yet: why, as the code and its data, tried again once the earlier database has changed, and once at each start. Or its session was forgotten (when): it is never carried again. */
-  state: { carried: number; inPart?: SeatUnkept } | { uncarried: SeatUnkept } | { forgotten: number } | EarlierDuplicate | EarlierForeign;
+  /** Carried into the chat's database (when, in milliseconds since 1970), and where an earlier build wrote to it again after, carried in part (`inPart`, `seat_carried_in_part`); where its lines name a chat other than the one whose folder it lies in (a folder copied under a new chat's id), that chat (`namedChat`), a fact told and not acted on: it is carried as this chat's all the same. Or not yet: why, as the code and its data, tried again once the earlier database has changed, and once at each start. Or its session was forgotten (when): it is never carried again. */
+  state: { carried: number; inPart?: SeatUnkept; namedChat?: string } | { uncarried: SeatUnkept } | { forgotten: number } | EarlierDuplicate;
 }
 
 /** Another database of the root `of` (a copy of its folder left beside it, say), which is carried in its place; this one was left as it lies and is never carried, and the host may show it and remove it. `written`: when it was last written (in milliseconds since 1970), the later of its file and its log, beside its size (`bytes`). */
 export interface EarlierDuplicate {
   duplicate: { of: string; written: number };
-}
-
-/** A database in this chat's folder that says it is of another chat (`chat`): it is not this chat's, so it was left as it lies, never carried here and never opened to write; the host may show it and move it where it belongs. Looked at again once it has changed. */
-export interface EarlierForeign {
-  foreign: { chat: string };
 }
 
 /** What `SessionsApi.copyStore` did: the copy's size in bytes, or that there is no such store. */

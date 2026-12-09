@@ -81,8 +81,8 @@ export interface CarriedRecord {
   wal?: { bytes: number; mtime: number };
   /** When it was carried, or last tried. */
   at: number;
-  /** Carried: its SHA-256, the schema it stood at, the sessions whose lines it held with how many pieces, and its standing keys. */
-  carried?: { hash: string; version?: number; sessions: Record<string, number>; keys: string[] };
+  /** Carried: its SHA-256, the schema it stood at, the sessions whose lines it held with how many pieces, and its standing keys; and, where its lines name a chat other than the one whose folder it lies in, that chat (`namedChat`), told and not acted on. */
+  carried?: { hash: string; version?: number; sessions: Record<string, number>; keys: string[]; namedChat?: string };
   /** Not carried yet: why, as the code and its data. */
   uncarried?: SeatUnkept;
   /** Carried, then written again by an earlier build and carried in part (`seat_carried_in_part`): the lines it gained were carried, and what else it gained was not. */
@@ -91,8 +91,6 @@ export interface CarriedRecord {
   forgotten?: number;
   /** Another database of the root named here (a copy of its folder left beside it), which is carried in its place: this one is left as it lies, never carried. */
   duplicate?: string;
-  /** The chat the database says it is of, which is not this one: it is not this chat's, never carried here and never opened to write. */
-  foreign?: string;
 }
 
 /** An earlier build's database of a root session not carried yet, read by a host that opens databases to read alone, which carries nothing (`seat_carry_pending`). */
@@ -185,7 +183,6 @@ export async function carryEarlier(seat: Seat, options: CarryOptions): Promise<U
     if (known?.carried !== undefined && sameMark(known, mark)) continue;
     // A duplicate stays one while the database it is the duplicate of stands and could be carried, whatever became of it since (a good original put back after its copy was carried in its stead): the one carried stays the one. Where that one went, or could not be carried, it is looked at again.
     if (known?.duplicate !== undefined && (await stands(seat, options, known.duplicate))) continue;
-    if (known?.foreign !== undefined && sameMark(known, mark)) continue;
     if (known?.uncarried !== undefined && sameMark(known, mark) && options.tried.has(path)) continue;
     roots.push({ root, path, mark, known });
   }
@@ -244,13 +241,13 @@ async function stands(seat: Seat, options: CarryOptions, root: string): Promise<
   return known?.uncarried === undefined || known.carried !== undefined;
 }
 
-/** The root an earlier database names itself, and the chat it says it is of, read from a copy of it in `folder`: undefined where it cannot be read. */
-function nameOf(folder: string, root: string, path: string): { name: string | undefined; chat: string | undefined } | undefined {
+/** The root an earlier database names itself, read from a copy of it in `folder`: undefined where it cannot be read. */
+function nameOf(folder: string, root: string, path: string): { name: string | undefined } | undefined {
   const copy = join(folder, `rph.carry-${root.replace(/[^A-Za-z0-9_-]/g, "-")}.sqlite`);
   removeCopy(copy);
   try {
     copyEarlier(path, copy);
-    return { name: rootNamedBy(documentKeys(copy)), chat: chatNamedBy(copy) };
+    return { name: rootNamedBy(documentKeys(copy)) };
   } catch {
     return undefined;
   } finally {
@@ -258,7 +255,7 @@ function nameOf(folder: string, root: string, path: string): { name: string | un
   }
 }
 
-/** The chat an earlier database says it is of: its first session line's (the session's header); none where it holds no session's lines. */
+/** The chat an earlier database's lines name: its first session line's (the session's header); none where it holds no session's lines. */
 function chatNamedBy(file: string): string | undefined {
   const db = new Database(file, { readonly: true });
   try {
@@ -308,10 +305,9 @@ async function duplicatesOf(seat: Seat, options: CarryOptions, roots: readonly {
   const orphans = new Map<string, { root: string; mark: Mark }>();
   for (const { root, path, mark } of roots) {
     if (named.has(root)) continue;
-    // One that cannot be read is told as the carry tells it; one of another chat is the carry's to set aside.
-    const read = nameOf(options.folder, root, path);
-    const of = read?.name;
-    if (of === undefined || (read?.chat !== undefined && read.chat !== options.chat)) continue;
+    // One that cannot be read is told as the carry tells it.
+    const of = nameOf(options.folder, root, path)?.name;
+    if (of === undefined) continue;
     // The database in the place the store names for the root it names itself is carried, and this is its duplicate; where that one cannot be, this one is carried in its stead, and that one is its duplicate.
     const stored = options.named.get(of) ?? (of !== root ? of : undefined);
     if (stored === undefined || stored === root) continue;
@@ -609,12 +605,9 @@ async function carryRoot(seat: Seat, options: CarryOptions, root: string, path: 
       return undefined;
     }
     const keys = documentKeys(copy);
-    // A database that says it is another chat's is not this chat's: it is set aside, with whose it says it is, and never carried here.
+    // A database lies in the folder of the chat it belongs to, whatever chat its lines name (a folder copied under another chat's id, by a branch of an earlier build, a restore or a hand): carried into this chat, the chat its lines name told beside.
     const chat = chatNamedBy(copy);
-    if (chat !== undefined && chat !== options.chat) {
-      await write(seat, root, { path, ...mark, at: options.now(), foreign: chat });
-      return undefined;
-    }
+    const namedChat = chat !== undefined && chat !== options.chat ? chat : undefined;
     const db = new Database(copy, { readonly: true });
     let version: number | undefined;
     try {
@@ -624,7 +617,7 @@ async function carryRoot(seat: Seat, options: CarryOptions, root: string, path: 
     }
     const earlier = await Seat.open({ file: copy, ownCopy: true, restartLimit: Number.POSITIVE_INFINITY, progressMs: options.progressMs, persistWithinMs: options.persistWithinMs, takenUp: () => true, report: () => undefined });
     try {
-      return await carryFrom(seat, earlier, options, root, keys, { path, ...mark, hash, ...(version !== undefined ? { version } : {}) }, before, appended);
+      return await carryFrom(seat, earlier, options, root, keys, { path, ...mark, hash, ...(version !== undefined ? { version } : {}), ...(namedChat !== undefined ? { namedChat } : {}) }, before, appended);
     } finally {
       await earlier.close();
     }
@@ -800,7 +793,7 @@ async function* pagesOf(seat: Seat, id: ConversationId, context: Context, readin
 }
 
 /** One earlier root's carry, in commits of a bounded size: as the header says; `before`, what an earlier carry of it took, where its database changed since; `appended`, the pieces of lines a carry a kill cut had appended, by session. */
-async function carryFrom(seat: Seat, earlier: Seat, options: CarryOptions, root: string, keys: Map<string, string[]>, file: Mark & { path: string; hash: string; version?: number }, before: CarriedRecord["carried"] | undefined, appended: Record<string, number>): Promise<SeatUnkept | undefined> {
+async function carryFrom(seat: Seat, earlier: Seat, options: CarryOptions, root: string, keys: Map<string, string[]>, file: Mark & { path: string; hash: string; version?: number; namedChat?: string }, before: CarriedRecord["carried"] | undefined, appended: Record<string, number>): Promise<SeatUnkept | undefined> {
   const from = earlier.own;
   const own = seat.own;
   const conversations = keys.get("rph.key") ?? [];
@@ -923,7 +916,7 @@ async function carryFrom(seat: Seat, earlier: Seat, options: CarryOptions, root:
   const lines = Object.fromEntries(Object.entries(sessions).flatMap(([session, n]) => (n > (before?.sessions[session] ?? 0) ? [[session, n - (before?.sessions[session] ?? 0)]] : [])));
   const inPart: SeatUnkept | undefined = before !== undefined ? { code: "seat_carried_in_part", path: file.path, lines } : undefined;
   // The root's record, last, the note retired with it: until it stands, the root is not carried.
-  const record: CarriedRecord = { path: file.path, bytes: file.bytes, mtime: file.mtime, ...(file.wal !== undefined ? { wal: file.wal } : {}), at: options.now(), carried: { hash: file.hash, ...(file.version !== undefined ? { version: file.version } : {}), sessions, keys: [...new Set([...(before?.keys ?? []), ...standingKeys])] }, ...(inPart !== undefined ? { inPart } : {}) };
+  const record: CarriedRecord = { path: file.path, bytes: file.bytes, mtime: file.mtime, ...(file.wal !== undefined ? { wal: file.wal } : {}), at: options.now(), carried: { hash: file.hash, ...(file.version !== undefined ? { version: file.version } : {}), sessions, keys: [...new Set([...(before?.keys ?? []), ...standingKeys])], ...(file.namedChat !== undefined ? { namedChat: file.namedChat } : {}) }, ...(inPart !== undefined ? { inPart } : {}) };
   await commits.flush(async (tx) => {
     put(await tx.doc(CARRIED, root, null), plain(record));
   });

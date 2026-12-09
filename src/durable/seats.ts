@@ -576,7 +576,7 @@ export class Seats {
       return out;
     }
     for (const [session, record] of records) {
-      const state = record.forgotten !== undefined ? { forgotten: record.forgotten } : record.carried !== undefined ? { carried: record.at, ...(record.inPart !== undefined ? { inPart: record.inPart } : {}) } : record.duplicate !== undefined ? { duplicate: { of: record.duplicate, written: writtenAt(record) } } : record.foreign !== undefined ? { foreign: { chat: record.foreign } } : record.uncarried !== undefined ? { uncarried: record.uncarried } : undefined;
+      const state = record.forgotten !== undefined ? { forgotten: record.forgotten } : record.carried !== undefined ? { carried: record.at, ...(record.inPart !== undefined ? { inPart: record.inPart } : {}), ...(record.carried.namedChat !== undefined ? { namedChat: record.carried.namedChat } : {}) } : record.duplicate !== undefined ? { duplicate: { of: record.duplicate, written: writtenAt(record) } } : record.uncarried !== undefined ? { uncarried: record.uncarried } : undefined;
       if (state === undefined) continue;
       out.push({ session, sessions: Object.keys(record.carried?.sessions ?? {}), keys: record.carried?.keys ?? [], path: record.path, bytes: record.bytes, state });
     }

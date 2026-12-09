@@ -1,0 +1,109 @@
+{
+  "preset": {
+    "id": "fixture-preset",
+    "name": "Fixture preset"
+  },
+  "slices": [
+    {
+      "marker": "message[0]",
+      "kind": "other",
+      "at": [
+        {
+          "message": 0,
+          "start": 0,
+          "end": 82
+        }
+      ],
+      "length": 82,
+      "hash": "575b42b980280f99a9ad94e2a69c5275"
+    },
+    {
+      "marker": "message[1]",
+      "kind": "other",
+      "at": [
+        {
+          "message": 1,
+          "start": 0,
+          "end": 60
+        }
+      ],
+      "length": 60,
+      "hash": "ae869ca850a215c5f56e132b55d03fed"
+    },
+    {
+      "marker": "message[2]",
+      "kind": "other",
+      "at": [
+        {
+          "message": 2,
+          "start": 0,
+          "end": 50
+        }
+      ],
+      "length": 50,
+      "hash": "e655417511a5a849eb9d081f25e29cd4"
+    },
+    {
+      "marker": "message[3]",
+      "kind": "other",
+      "at": [
+        {
+          "message": 3,
+          "start": 0,
+          "end": 36
+        }
+      ],
+      "length": 36,
+      "hash": "1689db632941ffbe15032edfb33972bb"
+    },
+    {
+      "marker": "message[4]",
+      "kind": "other",
+      "at": [
+        {
+          "message": 4,
+          "start": 0,
+          "end": 46
+        }
+      ],
+      "length": 46,
+      "hash": "c1e5c0a0e7ba6ec5bddcc07eb830e22d"
+    },
+    {
+      "marker": "message[5]",
+      "kind": "other",
+      "at": [
+        {
+          "message": 5,
+          "start": 0,
+          "end": 56
+        }
+      ],
+      "length": 56,
+      "hash": "821693511fc6fc12dc0f386ac3bef234"
+    },
+    {
+      "marker": "message[6]",
+      "kind": "other",
+      "at": [
+        {
+          "message": 6,
+          "start": 0,
+          "end": 40
+        }
+      ],
+      "length": 40,
+      "hash": "fca865afa5a181212735142ef1fba816"
+    }
+  ],
+  "unclaimed": [],
+  "notices": [
+    {
+      "kind": "unmapped"
+    }
+  ],
+  "front": {
+    "length": 0,
+    "brokenBy": "message[0]"
+  }
+}

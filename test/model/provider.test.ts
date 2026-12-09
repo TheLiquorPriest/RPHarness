@@ -77,7 +77,7 @@ test("a secrets document that can't be read ends the call before it is sent, in 
   };
   const unread = "The saved keys and sign-ins couldn't be read: fix what keeps them, then start again.";
   expect(await answer(keyed.id)).toEqual([unread, [["secrets_unread", { connection: "Claude" }]]]);
-  expect(await answer(signedIn.id)).toEqual([`The Anthropic sign-in couldn't be read: ${unread}`, [["signin_store", { connection: "Claude sign-in", provider: "anthropic" }]]]);
+  expect(await answer(signedIn.id)).toEqual([unread, [["signin_store", { connection: "Claude sign-in", provider: "anthropic" }]]]);
   expect(r.sent).toEqual([]);
 });
 

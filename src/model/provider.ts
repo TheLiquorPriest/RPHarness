@@ -51,9 +51,9 @@ async function authOf(deps: Pick<CallDeps, "pi" | "book">, set: Connection, kind
       signin = await deps.pi.getAuth(kind.id, signal !== undefined ? { signal } : {});
     } catch (error) {
       if (!(error instanceof ModelsError)) throw error;
-      // pi-ai's code says which: a sign-in it could not renew, or one its store could not keep or read.
+      // pi-ai's code says which: a sign-in it could not renew, or one its store could not keep or read, said in the store's own words (the book's, which name the sign-ins).
       if (error.code === "oauth") return unmadeAuth({ code: "signin_unrenewed", data: { connection: connection.name, provider: kind.id }, words: `The ${kind.name} sign-in couldn't be renewed: sign in again on the Connections page.` });
-      return unmadeAuth({ code: "signin_store", data: { connection: connection.name, provider: kind.id }, words: `The ${kind.name} sign-in couldn't be read: ${errorWords(error.cause ?? error)}` });
+      return unmadeAuth({ code: "signin_store", data: { connection: connection.name, provider: kind.id }, words: errorWords(error.cause ?? error) });
     }
     if (signin === undefined) return unmadeAuth({ code: "no_signin", data: { connection: connection.name, provider: kind.id }, words: `There is no sign-in to ${kind.name}, which the connection "${connection.name}" uses: sign in on the Connections page.` });
   }

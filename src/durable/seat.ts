@@ -25,10 +25,10 @@
 // A tool an agent finds and calls through `tool_use` is a call Pi nests under the carrier's, started
 // by its key: the carrier waits on it holding nothing (it parks), and runs again once it has ended,
 // finding the same call. On Pi: a registry keeps nothing, and a nested call resolves its tool among
-// those its conversation enables. So the seat keeps, of its own, each found tool's declaration
-// (`FOUND_TOOLS`), offers those from its open, and keeps them enabled on a conversation that enabled
-// them: a found call a restart left (its question waiting on the user's word) resolves before any
-// agent finds its tool again.
+// those its conversation enables. So the seat keeps, of its own, each tool's declaration as it offers
+// it (`TOOLS`: an agent's own and a found one), offers those from its open, and keeps found ones
+// enabled on a conversation that enabled them: a call a close or a restart left (its question
+// waiting on the user's word) resolves when the open takes it up, before any agent's loop is made.
 //
 // A call on a lane set to Confirm sleeps on Pi's signal (`APPROVAL`) under its question's key, its
 // question kept as a memo of its task; the user's word is that signal (`approvals.ts`). A call that
@@ -133,17 +133,20 @@ const RPH = "rph";
 
 /** The key of the one call a carrier's call (`tool_use`) nests under itself: its found tool, as itself. Pi names the nested call `<the carrier's call id>/found`. */
 const FOUND = "found";
+/** The one document of `TOOLS` a session keeps. */
+const TOOLS_KEY = "offered";
 
 /** The user's word on a call's question (`ApprovalsApi.answer`), delivered to the call's task under the key it waits on. */
 export const APPROVAL = defineSignal({ name: "rph.approval", version: 1, schema: obj({ go: bool(), reason: opt(str()) }) });
 
 /**
- * The tools found and called through a carrier in this session (`AgentLoop.found`), by name, as each
- * is offered: a seat opened again offers them from its start, so a found tool's call a restart left
- * (a question waiting on the user's word) resolves before any agent finds the tool again.
+ * Every tool this session's seat has offered (an agent's own, and one found and called through a
+ * carrier, `AgentLoop.found`), by name, as each was last declared: a seat opened again offers them
+ * from its start, so a call that a close or a restart left (a question waiting on the user's word)
+ * resolves when the open takes it up, before any agent's loop is made again.
  */
-const FOUND_TOOLS = defineDocFamily<{ tools: { [name: string]: JsonObject } }, null>({
-  kind: "rph.found-tools",
+const TOOLS = defineDocFamily<{ tools: { [name: string]: JsonObject } }, null>({
+  kind: "rph.tools",
   version: 1,
   scope: "session",
   family: true,
@@ -224,8 +227,8 @@ export class Seat {
   readonly #told = new Set<string>();
   /** The questions this process told its host were taken down. */
   readonly #takenDown = new Set<string>();
-  /** The found tools kept in `FOUND_TOOLS` by this process. */
-  readonly #keptFound = new Set<string>();
+  /** Each tool's declaration as this process kept it in `TOOLS`, by name. */
+  readonly #offered = new Map<string, string>();
   /** The found tools each loop's conversation has enabled beyond its agent's own (`found`), in the order they were found: a loop made later on the conversation begins from its agent's own again (`#prepare`). */
   readonly #enabled = new WeakMap<DurableLoop, string[]>();
   /** A loop not yet made for a conversation that a call of it waits for (a call a restart left to run again), by the conversation. */
@@ -339,9 +342,9 @@ export class Seat {
     seat.#settled = options.settled;
     holder.loops = () => seat.#loops.values();
     holder.stream = (model, streamOptions) => seat.#stream(model, streamOptions);
-    // The tools found in this session before are offered from the start, as they were.
-    const found = (await harness.snapshot(FOUND_TOOLS, FOUND, own.context))?.tools ?? {};
-    for (const [name, kept] of Object.entries(found)) seat.#tools.set(name, seat.#tool(heldFrom(name, kept)));
+    // The tools this session offered before are offered from the start, as they were.
+    const offered = (await harness.snapshot(TOOLS, TOOLS_KEY, own.context))?.tools ?? {};
+    for (const [name, kept] of Object.entries(offered)) seat.#tools.set(name, seat.#tool(heldFrom(name, kept)));
     seat.#install();
     if (!readOnly) await seat.#settle(options.takenUp, options.ended);
     return seat;
@@ -809,6 +812,7 @@ export class Seat {
       added = true;
     }
     if (added) this.#install();
+    await this.#keepOffered(loop.tools);
     const wraps = this.#wrapsOf(loop.tools);
     const handle = await this.#conversation(loop.conversation, context);
     const own = loop.tools.flatMap((tool) => {
@@ -932,15 +936,7 @@ export class Seat {
       this.#tools.set(tool.name, this.#tool(tool));
       this.#install();
     }
-    // Kept as it is offered now, for a seat opened again.
-    const declared: JsonObject = { general: tool.general as unknown as JsonObject, ...(tool.sequential === true ? { sequential: true } : {}), ...(tool.replay !== undefined ? { replay: tool.replay } : {}) };
-    if (!this.#keptFound.has(tool.name)) {
-      await this.harness.commit(async (tx) => {
-        const doc = await tx.doc(FOUND_TOOLS, FOUND, null);
-        doc.tools[tool.name] = declared;
-      }, this.own);
-      this.#keptFound.add(tool.name);
-    }
+    await this.#keepOffered([tool]);
     const handle = await this.#conversation(loop.conversation, call.context);
     const enabled = [...loop.tools.map((one) => one.name), ...(this.#enabled.get(loop) ?? [])];
     if (!enabled.includes(tool.name)) {
@@ -957,6 +953,21 @@ export class Seat {
     const kept = typeof details === "object" && details !== null && !Array.isArray(details) ? details : {};
     const read = Array.isArray(kept[FOUND_READ]) ? (kept[FOUND_READ] as unknown as ToolContent[]) : [];
     return { read, isError: result.isError, ...(kept[FOUND_DETAILS] !== undefined ? { details: kept[FOUND_DETAILS] } : {}) };
+  }
+
+  /** Keeps each of `tools` in `TOOLS` as it is declared now, where this process has not kept it so: one commit for those that changed. */
+  async #keepOffered(tools: readonly LoopHeldTool[]): Promise<void> {
+    const changed = tools.flatMap((tool) => {
+      const declared: JsonObject = { general: tool.general as unknown as JsonObject, ...(tool.sequential === true ? { sequential: true } : {}), ...(tool.replay !== undefined ? { replay: tool.replay } : {}) };
+      const text = JSON.stringify(declared);
+      return this.#offered.get(tool.name) === text ? [] : [{ name: tool.name, declared, text }];
+    });
+    if (changed.length === 0) return;
+    await this.harness.commit(async (tx) => {
+      const doc = await tx.doc(TOOLS, TOOLS_KEY, null);
+      for (const one of changed) doc.tools[one.name] = one.declared;
+    }, this.own);
+    for (const one of changed) this.#offered.set(one.name, one.text);
   }
 
   /** The tools a loop's conversation offers now, as Pi resolves them (its wraps applied), each as a request declares it: what the loop's requests open with. */
@@ -1149,7 +1160,7 @@ function unclaimed(model: Model<Api>): AssistantMessageEventStream {
   return out;
 }
 
-/** A found tool as `FOUND_TOOLS` keeps it, offered as it was. */
+/** A tool as `TOOLS` keeps it, offered as it was. */
 function heldFrom(name: string, kept: JsonObject): LoopHeldTool {
   const general = kept["general"] as unknown as LoopHeldTool["general"];
   return { name, ...general, general, ...(kept["sequential"] === true ? { sequential: true } : {}), ...(kept["replay"] === "safe" ? { replay: "safe" as const } : {}) };

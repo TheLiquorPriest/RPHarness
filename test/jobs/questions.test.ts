@@ -6,23 +6,27 @@
 // through `tool_use`, whose carrier waits on the found call holding nothing: the seat opened again
 // offers the found tool from its start. Two calls of one answer that name the same thing run in the
 // answer's order after the restart too, whichever he answers first. A found tool gone from the host
-// after the restart: its question is taken down. The process killed is this file, run again as a
+// after the restart: its question is taken down. A close of RPH in order, and an open, is a restart
+// as a kill is: the question stays kept, and is answered after the open. A turn's question whose
+// run its process left parked is taken down, as ended, at the next open, which ends the turn's run,
+// and not before. The process killed is this file, run again as a
 // script (`QUESTION_CHILD`). Every text is invented.
 import { afterEach, expect, test } from "bun:test";
 import { readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
-import type { ApprovalAsk, JsonValue } from "../../src/contract";
+import type { ApprovalAsk, ApprovalSettled, ApprovalsPort, JsonValue } from "../../src/contract";
 import { createFolderHost } from "../../src/hosts/folder";
 import { createHarness } from "../../src/index";
 import { type Answer, FakeClock, type Piece, type RecordedRequest, scriptedModel } from "../../src/testing/rig";
-import { CHAT, said, type Stage, stage, textOf, USER } from "../harness/support";
+import { CHAT, request, said, type Stage, stage, textOf, USER, WatchedSink } from "../harness/support";
 
 /**
- * How the job's agent calls the ledger: by its own name (`held`), through `tool_use` (`found`), or
- * twice in one answer by its own name, for two holders (`two`).
+ * How the job's agent calls the ledger: by its own name (`held`), through `tool_use` (`found`),
+ * twice in one answer by its own name, for two holders (`two`); or a turn's lead, by its own name
+ * (`turn`).
  */
-type Kind = "held" | "found" | "two";
+type Kind = "held" | "found" | "two" | "turn";
 
 /** The job's agent: it holds the ledger, or finds it (it holds only `tool_search` and `tool_use`). */
 const keeper = (kind: Kind): string => `---\nname: keeper\ndescription: Fixture keeper of the harbour's ledgers.\nmodel: default\ntools: [${kind === "found" ? "tool_search, tool_use" : "ledger_open"}]\n---\nFixture keeper: you open the ledgers you are asked to.\n`;
@@ -35,14 +39,14 @@ const OPENED = (args: JsonValue): string => `Ledger opened for ${typeof args ===
 /** The job's agent: it opens the ledger, as `kind` says, then answers once the calls have their answers. */
 function answers(kind: Kind): Answer[] {
   const calls: Piece[] =
-    kind === "held"
-      ? [{ call: "ledger_open", args: { holder: "Mira" }, id: "l-1" }]
+    kind === "two"
+      ? [
+          { call: "ledger_open", args: { holder: "Mira" }, id: "l-1" },
+          { call: "ledger_open", args: { holder: "Tam" }, id: "l-2" },
+        ]
       : kind === "found"
         ? [{ call: "tool_use", args: { name: "ledger_open", args: { holder: "Mira" } }, id: "u-1" }]
-        : [
-            { call: "ledger_open", args: { holder: "Mira" }, id: "l-1" },
-            { call: "ledger_open", args: { holder: "Tam" }, id: "l-2" },
-          ];
+        : [{ call: "ledger_open", args: { holder: "Mira" }, id: "l-1" }];
   const route: Answer = (request) => (request.messages.some((message: Message) => message.role === "toolResult") ? { pieces: [{ text: "The ledgers are open." }] } : { pieces: calls });
   return Array.from({ length: 6 }, () => route);
 }
@@ -73,7 +77,12 @@ if (process.env.QUESTION_CHILD !== undefined) {
     { models: { agentModel: async () => model.agentModel() }, ids: () => `child-${Math.random()}` },
   );
   host.answering(harness);
-  await harness.jobs.start({ user: USER, chat: CHAT, session: "s1" }, { agent: "keeper", brief: BRIEF });
+  if (kind === "turn") {
+    // A turn led by the keeper, whose run the kill leaves parked as a close will (task 4.89).
+    const req = request("t1", { lead: "keeper" });
+    await host.givePrompt(req.scope, { messages: req.prompt });
+    await harness.answer(req, new WatchedSink(clock), new AbortController().signal);
+  } else await harness.jobs.start({ user: USER, chat: CHAT, session: "s1" }, { agent: "keeper", brief: BRIEF });
 } else {
   let open: Stage | undefined;
   afterEach(async () => {
@@ -82,9 +91,10 @@ if (process.env.QUESTION_CHILD !== undefined) {
   });
 
   /** A stage over which a job of `kind` was killed with its calls waiting on the user's word, and the questions it kept, in the order they were asked. */
-  async function killedAsking(kind: Kind, runs: JsonValue[]): Promise<{ s: Stage; asks: string; kept: { file: string; ask: ApprovalAsk }[] }> {
+  async function killedAsking(kind: Kind, runs: JsonValue[], approvals?: ApprovalsPort): Promise<{ s: Stage; asks: string; kept: { file: string; ask: ApprovalAsk }[] }> {
     const s = (open = await stage({
       durable: true,
+      ...(approvals !== undefined ? { approvals } : {}),
       files: { ".agents/keeper.md": keeper(kind) },
       tools: { ledger_open: { ...LEDGER, run: async (args) => (runs.push(args), said(OPENED(args))) } },
       answers: answers(kind),
@@ -144,6 +154,56 @@ if (process.env.QUESTION_CHILD !== undefined) {
     await s.trace.seen(() => s.trace.of("job").some((record) => record.event.job.state === "done"));
     expect(runs).toEqual([{ holder: "Mira" }, { holder: "Tam" }]);
     expect([readOf(s.model.requests, "l-1"), readOf(s.model.requests, "l-2")]).toEqual(["Ledger opened for Mira.", "Ledger opened for Tam."]);
+  });
+
+  test("a job's question waiting when the host closes RPH in order and opens it again in the same process: nothing is taken down at the close, the question is told again by the same id after the open, and his word then runs the call once; its agent reads the tool's own answer", async () => {
+    const runs: JsonValue[] = [];
+    const told: ApprovalAsk[] = [];
+    const settled: [string, ApprovalSettled][] = [];
+    const port: ApprovalsPort = {
+      permission: async () => "confirm",
+      asked: async (_scope, ask) => void told.push(ask),
+      settled: async (_scope, id, how) => void settled.push([id, how]),
+    };
+    const s = (open = await stage({
+      durable: true,
+      approvals: port,
+      files: { ".agents/keeper.md": keeper("held") },
+      tools: { ledger_open: { ...LEDGER, run: async (args) => (runs.push(args), said(OPENED(args))) } },
+      answers: answers("held"),
+    }));
+    await s.harness.jobs.start({ user: USER, chat: CHAT, session: "s1" }, { agent: "keeper", brief: BRIEF });
+    await s.trace.seen((record) => record.event.kind === "approval_asked");
+    // What the call keeps of its question reaches its database as its task goes to sleep: the trace says nothing of that moment, so the close waits on the job's database.
+    await waitFor(async () => (await s.harness.jobs.list({ user: USER })).jobs[0]?.state === "running" && told.length === 1);
+    const harness = await s.restart(true);
+    expect(settled).toEqual([]);
+    await harness.jobs.list({ user: USER });
+    await waitFor(async () => told.length === 2);
+    expect(told.map((ask) => ask.id)).toEqual([told[0]!.id, told[0]!.id]);
+    expect(await harness.approvals.answer(USER, told[0]!.id, { go: true })).toEqual({ answered: true });
+    await waitFor(async () => (await harness.jobs.list({ user: USER })).jobs[0]?.state === "done");
+    expect(runs).toEqual([{ holder: "Mira" }]);
+    expect(settled).toEqual([[told[0]!.id, { answered: { go: true } }]]);
+    expect(readOf(s.model.requests, "l-1")).toBe("Ledger opened for Mira.");
+  });
+
+  test("a turn's question waiting when its process ends (as a close will leave a turn's run parked): the next open ends the turn's run, which tells the host once that it was taken down as ended; his word finds it settled, and the tool never runs", async () => {
+    const told: ApprovalAsk[] = [];
+    const settled: [string, ApprovalSettled][] = [];
+    const port: ApprovalsPort = {
+      permission: async () => "confirm",
+      asked: async (_scope, ask) => void told.push(ask),
+      settled: async (_scope, id, how) => void settled.push([id, how]),
+    };
+    const runs: JsonValue[] = [];
+    const { s, kept } = await killedAsking("turn", runs, port);
+    const [{ ask }] = kept as [{ file: string; ask: ApprovalAsk }];
+    // The process that kept it told nothing of it being taken down; the next open of the session's seat (at the latest, his word's) ends the turn's run that nothing takes up.
+    expect(await s.harness.approvals.answer(USER, ask.id, { go: true })).toEqual({ answered: false, why: "settled" });
+    expect(settled).toEqual([[ask.id, { takenDown: "ended" }]]);
+    expect(told).toEqual([]);
+    expect(runs).toEqual([]);
   });
 
   test("a found tool gone from the host after a restart: its call's question is taken down, his word after it finds it settled, and the tool never runs", async () => {

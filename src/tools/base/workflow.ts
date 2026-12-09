@@ -71,7 +71,9 @@ export function workflowTool(deps: BaseToolsDeps, own: WorkflowDeps): OwnTool {
       const next = { ...(kept.chosen !== undefined ? { chosen: kept.chosen } : {}), loaded: [...kept.loaded], skills: [...kept.skills] };
       const chosen = kept.chosen;
       const target = named ?? chosen;
-      if (target === undefined) return answer(words(phase === undefined ? "nothing_named" : "none_chosen", { names: await names() }), true);
+      // Asked nothing, it does nothing, whether a workflow was chosen or not.
+      if (named === undefined && phase === undefined) return answer(words("nothing_named", { names: await names() }), true);
+      if (target === undefined) return answer(words("none_chosen", { names: await names() }), true);
       const workflow = await guidance.workflow(target);
       if (workflow === undefined) return answer(words("not_found", { name: target, names: await names() }), true);
       const phases = workflow.phases.map((p) => p.name);

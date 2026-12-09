@@ -15,18 +15,18 @@ import { type Answer, FakeClock, scriptedModel } from "../../src/testing/rig";
 import { request, type Stage, stage, textOf, USER } from "../harness/support";
 import { jobOf } from "../jobs/support";
 import { play, played, S1, SAVE, SAVE_RULE, said as answer, turn } from "../sessions/support";
-import { replyMissing, rigAgent, said, scope, terms, texts, tool, TraceRecorder, user } from "./support";
+import { replyMissing, rigAgent, said, scope, seated, terms, texts, tool, TraceRecorder, user } from "./support";
 
 const gm: AgentRef = { id: "gm-1", definition: "gm", parent: "lead" };
 
 describe("an agent's start record", () => {
   test("says what its calls are for, the purpose it was started for, each item it was handed with its size and who chose it, and its model's API", async () => {
-    const { runner, recorder } = rigAgent(gm, [{ pieces: [{ text: "Ruled." }] }], { operation: "sub", purpose: "ruling" });
+    const { runner, recorder } = await rigAgent(gm, [{ pieces: [{ text: "Ruled." }] }], { operation: "sub", purpose: "ruling" });
     const sent = [{ name: "file:persistent-workspace/scene.md", tokens: 12, from: "caller" as const }];
     await runner.start({ messages: [user("Rule on the jump.")] }, { given: ["file:persistent-workspace/scene.md"], sent }).done;
     expect(recorder.of("agent_started")[0]?.event).toMatchObject({ operation: "sub", for: "ruling", given: ["file:persistent-workspace/scene.md"], sent, api: "scripted" });
     // A runner made bare says no operation and no purpose.
-    const bare = rigAgent(gm, [{ pieces: [{ text: "Ruled." }] }]);
+    const bare = await rigAgent(gm, [{ pieces: [{ text: "Ruled." }] }]);
     await bare.runner.start({ messages: [user("Rule on the jump.")] }).done;
     const event = bare.recorder.of("agent_started")[0]?.event;
     expect([event?.operation, event?.for, event?.api]).toEqual([undefined, undefined, "scripted"]);
@@ -34,7 +34,7 @@ describe("an agent's start record", () => {
 
   test("its own work by part: what it was started from is its brief, then what it said and thought, and a rule's text its rules put before it", async () => {
     const rule = "Fixture rule: the reply is still owed.";
-    const { runner, recorder } = rigAgent(gm, [{ pieces: [{ thinking: "Hmm." }, { text: "Quiet." }] }, { pieces: [{ text: "Still quiet." }] }], { runEnd: replyMissing(() => false, rule) });
+    const { runner, recorder } = await rigAgent(gm, [{ pieces: [{ thinking: "Hmm." }, { text: "Quiet." }] }, { pieces: [{ text: "Still quiet." }] }], { runEnd: replyMissing(() => false, rule) });
     await runner.start({ messages: [user("Look around.")] }).done;
     const [first, second] = recorder.of("call_started").map((record) => record.event.parts ?? []);
     expect(first).toEqual([{ part: "brief", chars: "Look around.".length, tokens: Math.ceil("Look around.".length / terms.charsPerToken) }]);
@@ -48,7 +48,7 @@ describe("an agent's start record", () => {
 });
 
 /** An agent on a scripted model whose stream function tells its run, as the model layer does, what each request asked of the cache as it goes out. */
-function cached(answers: readonly Answer[], asked: CacheLifetime, lifetime: number | undefined, clock: FakeClock, tools: LoopTool[]): { runner: AgentRunner; recorder: TraceRecorder } {
+async function cached(answers: readonly Answer[], asked: CacheLifetime, lifetime: number | undefined, clock: FakeClock, tools: LoopTool[]): Promise<{ runner: AgentRunner; recorder: TraceRecorder }> {
   const recorder = new TraceRecorder();
   const scripted = scriptedModel(answers, { clock });
   const streamFn: StreamFn = (model, context, options) => {
@@ -56,7 +56,7 @@ function cached(answers: readonly Answer[], asked: CacheLifetime, lifetime: numb
     layered?.heard?.({ kind: "cache", asked, marks: asked === "none" ? [] : [{ at: "system", index: 0, lifetime: "short" }], ...(lifetime !== undefined ? { lifetime } : {}) });
     return scripted.streamFn(model, context, options);
   };
-  const runner = new AgentRunner({ agent: gm, trace: new RunTrace(recorder, scope, "run-1", clock), model: scripted.model, streamFn, connection: "connection-a", session: "session-a", texts, terms, tools });
+  const runner = new AgentRunner({ loop: await seated(), agent: gm, trace: new RunTrace(recorder, scope, "run-1", clock), model: scripted.model, streamFn, connection: "connection-a", session: "session-a", texts, terms, tools });
   return { runner, recorder };
 }
 
@@ -68,7 +68,7 @@ describe("what a call asked of the cache", () => {
       await clock.sleep(gap);
       return said("Waited.");
     });
-    const { runner, recorder } = cached([{ pieces: [{ call: "wait" }], usage: { input: 100, cacheWrite: 1_000, output: 5 } }, { pieces: [{ text: "Done." }], usage: { input: 1_100 - read, cacheRead: read, output: 5 } }], asked, 300_000, clock, [wait]);
+    const { runner, recorder } = await cached([{ pieces: [{ call: "wait" }], usage: { input: 100, cacheWrite: 1_000, output: 5 } }, { pieces: [{ text: "Done." }], usage: { input: 1_100 - read, cacheRead: read, output: 5 } }], asked, 300_000, clock, [wait]);
     await clock.settle(runner.start({ messages: [user("Wait, then answer.")] }).done);
     return { ended: recorder, sinceLast: recorder.of("call_started")[1]?.event.sinceLast };
   }

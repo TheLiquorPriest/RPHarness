@@ -5,11 +5,10 @@
 // The three tools here are scaffolding over the runner's means (a tool result that asks; `start`
 // with a message answering it); the real `delegate`, `ask_author` and `agent_message` are the
 // tools lane's.
-import { Agent } from "@earendil-works/pi-agent-core";
 import { describe, expect, test } from "bun:test";
 import type { JsonValue, ToolCtx } from "../../src/contract";
 import { type AgentOutcome, AgentRunner, type LoopTool, type LoopToolResult, type RunTrace, type WorkInput } from "../../src/loop";
-import { type Answer, FakeClock, gate, type RecordedRequest, rigAgent, scriptedModel, type ScriptedModel, terms, textOf, tool, TraceRecorder, user } from "./support";
+import { type Answer, FakeClock, gate, type RecordedRequest, rigAgent, said, scriptedModel, type ScriptedModel, seated, terms, textOf, tool, TraceRecorder, user } from "./support";
 
 const author = { id: "author", definition: "author" };
 
@@ -42,7 +41,7 @@ function team(trace: RunTrace, clock: FakeClock, scripts: Record<string, Answer[
     const handle = `${definition}#1`;
     const scripted = scriptedModel(scripts[definition] ?? [], { clock, id: `model-of-${handle}` });
     models[definition] = scripted;
-    const runner = new AgentRunner({ agent: { id: handle, definition, parent: ctx.agent?.id }, trace, model: scripted.model, streamFn: scripted.streamFn, connection: "connection-a", session: `session-of-${handle}`, texts: { continueAfterRule: () => "" }, terms, tools: [askAuthor] });
+    const runner = new AgentRunner({ agent: { id: handle, definition, parent: ctx.agent?.id }, trace, model: scripted.model, streamFn: scripted.streamFn, connection: "connection-a", session: `session-of-${handle}`, texts: { continueAfterRule: () => "" }, terms, tools: [askAuthor], loop: await seated() });
     agents.set(handle, runner);
     return work(handle, runner, { messages: [user(field(args, "brief"))] }, ctx);
   });
@@ -73,7 +72,7 @@ describe("sub-agents asking the lead", () => {
       },
     ];
     let toolsOfTeam: LoopTool[] = [];
-    const rig = rigAgent(author, leadAnswers, { clock, recorder, tools: [tool("delegate", (args, ctx) => toolsOfTeam[0]!.run(args, ctx)), tool("agent_message", (args, ctx) => toolsOfTeam[1]!.run(args, ctx))] });
+    const rig = await rigAgent(author, leadAnswers, { clock, recorder, tools: [tool("delegate", (args, ctx) => toolsOfTeam[0]!.run(args, ctx)), tool("agent_message", (args, ctx) => toolsOfTeam[1]!.run(args, ctx))] });
     const lastToolResult = (request: RecordedRequest): string => {
       const last = request.messages.filter((message) => message.role === "toolResult").at(-1);
       return last === undefined ? "" : textOf(last);
@@ -126,25 +125,19 @@ describe("sub-agents asking the lead", () => {
   test("why not pi's steering queue: a message steered to the lead while its tool call waits is not read until that call returns", async () => {
     const clock = new FakeClock();
     const held = gate();
-    const scripted = scriptedModel([{ pieces: [{ call: "wait_for_agent" }] }, { pieces: [{ text: "Read it." }] }], { clock });
-    const agent = new Agent({
-      initialState: {
-        model: scripted.model,
-        tools: [{ name: "wait_for_agent", label: "wait_for_agent", description: "Fixture.", parameters: { type: "object", properties: {} }, execute: async () => (await held.opened, { content: [{ type: "text" as const, text: "the sub-agent finished" }], details: {} }) }],
-      },
-      streamFn: scripted.streamFn,
-    });
-    const running = agent.prompt(user("Delegate."));
+    const waits = tool("wait_for_agent", async () => (await held.opened, said("the sub-agent finished")));
+    const { runner, scripted } = await rigAgent(author, [{ pieces: [{ call: "wait_for_agent" }] }, { pieces: [{ text: "Read it." }] }], { clock, tools: [waits] });
+    const running = runner.start({ messages: [user("Delegate.")] });
     await clock.settle(clock.sleep(1));
     // The sub-agent's question, queued as steering while the lead's call waits on that sub-agent.
-    agent.steer(user("A question from the sub-agent."));
+    expect(runner.tell("A question from the sub-agent.")).toBe(true);
     await clock.settle(clock.sleep(5));
     // Nothing reads it: the lead is still inside its first batch of tool calls, waiting.
     expect(scripted.requests).toHaveLength(1);
-    expect(agent.state.pendingToolCalls.size).toBe(1);
+    expect(runner.idle).toBe(false);
     // Only when the call returns does the question reach the model, after the call's result.
     held.open();
-    await clock.settle(running);
+    await clock.settle(running.done);
     expect(scripted.requests).toHaveLength(2);
     expect(scripted.requests[1]!.messages.slice(-2).map((message) => [message.role, textOf(message)])).toEqual([
       ["toolResult", "the sub-agent finished"],

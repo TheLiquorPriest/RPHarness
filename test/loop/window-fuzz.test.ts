@@ -143,7 +143,7 @@ async function play(seed: number, compacting: boolean) {
   const tides = `${"high water at six, low water at noon; ".repeat(10)}`;
   const look: LoopTool = { name: "look", description: "Fixture look.", parameters: { type: "object", properties: {} }, run: async (_args, ctx) => said(`Fixture tide table of ${ctx.callId}: ${tides}`) };
   const sound: LoopTool = { name: "sound", description: "Fixture sounding.", parameters: { type: "object", properties: {} }, run: async (_args, ctx) => ({ ...said(`Fixture sounding of ${ctx.callId}: four fathoms at the bar.`), reports: [`Fixture report of ${ctx.callId}: the lead line is frayed.`] }) };
-  rigged = rigAgent(agent, script(seed), { clock, recorder, trace, instructions: "Fixture opening: you read the harbour's records.", context: [brief], tools: [look, sound, windowTool], point: window.point(compacting ? compaction(seed) : undefined) });
+  rigged = await rigAgent(agent, script(seed), { clock, recorder, trace, instructions: "Fixture opening: you read the harbour's records.", context: [brief], tools: [look, sound, windowTool], point: window.point(compacting ? compaction(seed) : undefined) });
   const outcome = await clock.settle(rigged.runner.start({ messages: [user("Go.")] }).done);
   return { outcome, requests: rigged.scripted.requests, recorder, answers, looks };
 }

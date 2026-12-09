@@ -1,7 +1,7 @@
 // What the agent runner takes and gives, beyond the contract's own types.
 import type { AgentEvent, AgentMessage, AgentOptions, AgentTool, StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { Api, Message, Model } from "@earendil-works/pi-ai";
-import type { AgentRef, AgentStatus, CallFailureKind, CallPermission, CallRefusal, Clock, Effort, JsonSchema, JsonValue, LimitHit, RequestPartKind, RunScope, Sampling, ToolContent, ToolCtx, ToolResult, Usage } from "../contract";
+import type { Api, Message, Model, Usage as PiUsage } from "@earendil-works/pi-ai";
+import type { AgentRef, AgentStatus, CallFailureKind, CallPermission, CallRefusal, Clock, Effort, JsonSchema, JsonValue, LimitHit, RequestPartKind, RunScope, Sampling, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
 import type { RetryTerms } from "../model/failure";
 import type { ConnectionRatios } from "../model/ratio";
 import type { Fired } from "./rules";
@@ -14,9 +14,9 @@ export type LoopClock = Pick<Clock, "now" | "setTimeout" | "clearTimeout">;
 export type Joins = "steer" | "follow-up";
 
 /**
- * The loop an agent's work runs on, as the runner drives it: what it uses of pi-agent-core's
- * `Agent`, which has this shape. A seat's loop (`src/durable/loop.ts`) runs the same work on a
- * conversation pi durable keeps, with the same hooks and events.
+ * The loop an agent's work runs on, as the runner drives it: pi-agent-core's `Agent`'s shape, which
+ * a seat's loop (`src/durable/loop.ts`) has, running the work on a conversation pi durable keeps or
+ * holds in memory, with the same hooks and events.
  */
 export interface AgentLoop {
   readonly state: {
@@ -35,9 +35,10 @@ export interface AgentLoop {
 }
 
 /**
- * Makes the loop an agent runs on, from what the runner would make pi-agent-core's `Agent` with, the
- * tools it holds, and the words it answers a call with that was cut off before it finished (its
- * file's `unfinished`; none leaves the answer empty), which a seat's loop needs for a call a crash cut off.
+ * Makes the loop an agent runs on, from the options the runner makes for its work (pi-agent-core's
+ * `AgentOptions`), the tools it holds, and the words it answers a call with that was cut off before
+ * it finished (its file's `unfinished`; none leaves the answer empty), which a seat's loop needs for
+ * a call a crash cut off.
  */
 export type LoopMaker = (options: AgentOptions, tools: readonly AgentTool<any>[], unfinished: (tool: string) => string | undefined) => AgentLoop;
 
@@ -54,6 +55,30 @@ export function isCutOff(details: unknown): boolean {
 }
 
 /**
+ * How a tool counts a call it makes on a model of its own (a picture drawn) as a call of the agent's:
+ * `reached`, the limits on calls or tokens, of the agent's or any count above it, already reached, where
+ * such a call is not made; `begin`, the call counted as it begins in every budget the agent's counts
+ * into, its answer the end that makes the count its own with what it spent (its `calls` the tries made,
+ * 0 for one never made, which gives the count back).
+ */
+export interface CallSpend {
+  reached(): readonly LimitHit[];
+  begin(): (spent: Usage) => void;
+}
+
+/**
+ * A tool call's context as the runner gives it: the contract's, and, for a call of an agent's run, the
+ * means to count a model call the tool makes (`spend`), to record what that call did on the agent's
+ * trace (`record`: a picture drawn, a try that failed), where the usage book and the pages read it, and
+ * the model the agent runs on (`model`: whether it takes pictures, and how big).
+ */
+export interface LoopToolCtx extends ToolCtx {
+  spend?: CallSpend;
+  record?(event: TraceEvent): void;
+  model?: Model<Api>;
+}
+
+/**
  * A tool as the runner takes it. A host's tool (`HostTool`) has this shape; so do RPH's own base
  * tools, which may also end their agent's work with a question.
  */
@@ -62,7 +87,7 @@ export interface LoopTool {
   description: string;
   /** Its arguments, as an object schema: the model is told them as they are, and the tool is called with them. */
   parameters: JsonSchema;
-  run(args: JsonValue, ctx: ToolCtx): Promise<LoopToolResult>;
+  run(args: JsonValue, ctx: LoopToolCtx): Promise<LoopToolResult>;
   /** Runs alone: a message that calls it runs its calls one after another. */
   sequential?: boolean;
   /**
@@ -95,6 +120,12 @@ export interface LoopToolResult extends ToolResult {
    * naming a tool not switched on): why, for the end record, which then names that tool as itself.
    */
   refused?: CallRefusal;
+  /**
+   * What the call itself spent on a model (a picture drawn), in pi-ai's own report: handed to pi as the
+   * tool result's usage, which Pi keeps in the conversation's ledger (`pi.usage.tools`). Never sent to
+   * the model. The harness's own counts of it are the tool's to make, as it spends.
+   */
+  usage?: PiUsage;
 }
 
 /** A tool call as the gate sees it: who made it, the model's id for it, the tool, and its arguments. */

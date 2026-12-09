@@ -65,7 +65,7 @@ function head(request: RecordedRequest): string {
 describe("the request's context", () => {
   test("every request of a five-call turn begins with the opening block and the fixed context, byte for byte; the transcript holds only the agent's own work; each kept request is what the model received", async () => {
     const kept: { call: number; messages: unknown }[] = [];
-    const { runner, scripted, clock } = rigAgent(lead, fiveCalls(), {
+    const { runner, scripted, clock } = await rigAgent(lead, fiveCalls(), {
       instructions: OPENING,
       tools: [look],
       context: BLOCKS,
@@ -93,7 +93,7 @@ describe("the request's context", () => {
 
   test("a call's model, effort, sampling and longest answer, set for the second call alone, go with that request and no other", async () => {
     let other: Model<Api> | undefined;
-    const rig = rigAgent(lead, [{ pieces: [{ call: "look", id: "c1" }] }, { pieces: [{ call: "look", id: "c2" }] }, { pieces: [{ text: "Fixture: the quay is quiet." }] }], {
+    const rig = await rigAgent(lead, [{ pieces: [{ call: "look", id: "c1" }] }, { pieces: [{ call: "look", id: "c2" }] }, { pieces: [{ text: "Fixture: the quay is quiet." }] }], {
       tools: [look],
       settings: (request) => (request.call === 2 && other !== undefined ? { model: other, effort: "high", sampling: { temperature: 0.25 }, maxTokens: 512 } : undefined),
     });
@@ -130,7 +130,7 @@ describe("the run's point before each request", () => {
         return [{ from: to, to: to + 4, messages: [summary] }];
       },
     };
-    const { runner, scripted, clock } = rigAgent(lead, fiveCalls(), { instructions: OPENING, tools: [look], context: BLOCKS, point });
+    const { runner, scripted, clock } = await rigAgent(lead, fiveCalls(), { instructions: OPENING, tools: [look], context: BLOCKS, point });
 
     expect((await clock.settle(runner.start({ messages: [] }).done)).status).toBe("done");
 
@@ -156,7 +156,7 @@ describe("the run's point before each request", () => {
       resend: 0,
       check: (request) => (request.call === 3 ? [{ from: request.context.to, to: request.context.to + 1, messages: [user("Fixture summary: one look.")] }] : undefined),
     };
-    const { runner, scripted, clock } = rigAgent(lead, fiveCalls(), { instructions: OPENING, tools: [look], context: BLOCKS, point });
+    const { runner, scripted, clock } = await rigAgent(lead, fiveCalls(), { instructions: OPENING, tools: [look], context: BLOCKS, point });
 
     const outcome = await clock.settle(runner.start({ messages: [] }).done);
 
@@ -171,7 +171,7 @@ describe("the run's point before each request", () => {
     const recorder = new TraceRecorder();
     const trace = new RunTrace(recorder, scope, "run-1", clock);
     const turn = new Budget("turn", { calls: 2 });
-    const saver = rigAgent({ id: "saver", definition: "lead" }, [{ pieces: [{ text: "Fixture: noted what matters." }] }], { clock, recorder, trace, turn });
+    const saver = await rigAgent({ id: "saver", definition: "lead" }, [{ pieces: [{ text: "Fixture: noted what matters." }] }], { clock, recorder, trace, turn });
     const point: RequestPoint = {
       reserve: 0,
       resend: 0,
@@ -181,7 +181,7 @@ describe("the run's point before each request", () => {
         return undefined;
       },
     };
-    const { runner, scripted } = rigAgent(lead, [{ pieces: [{ call: "look", id: "c1" }] }, { pieces: [{ text: "Fixture: never sent." }] }], { clock, recorder, trace, turn, tools: [look], point });
+    const { runner, scripted } = await rigAgent(lead, [{ pieces: [{ call: "look", id: "c1" }] }, { pieces: [{ text: "Fixture: never sent." }] }], { clock, recorder, trace, turn, tools: [look], point });
 
     const outcome = await clock.settle(runner.start({ messages: [] }).done);
 
@@ -195,7 +195,7 @@ describe("the run's point before each request", () => {
     const clock = new FakeClock();
     const recorder = new TraceRecorder();
     const trace = new RunTrace(recorder, scope, "run-1", clock);
-    const saver = rigAgent({ id: "saver", definition: "lead" }, [{ pieces: [{ wait: 1_000 }, { text: "Fixture: too late." }] }], { clock, recorder, trace });
+    const saver = await rigAgent({ id: "saver", definition: "lead" }, [{ pieces: [{ wait: 1_000 }, { text: "Fixture: too late." }] }], { clock, recorder, trace });
     let saving: Promise<AgentOutcome> | undefined;
     const point: RequestPoint = {
       reserve: 0,
@@ -209,7 +209,7 @@ describe("the run's point before each request", () => {
         return undefined;
       },
     };
-    const { runner, scripted } = rigAgent(lead, [{ pieces: [{ call: "look", id: "c1" }] }, { pieces: [{ text: "Fixture: never sent." }] }], { clock, recorder, trace, tools: [look], point });
+    const { runner, scripted } = await rigAgent(lead, [{ pieces: [{ call: "look", id: "c1" }] }, { pieces: [{ text: "Fixture: never sent." }] }], { clock, recorder, trace, tools: [look], point });
 
     const work = runner.start({ messages: [] });
     await clock.settle(clock.sleep(50));
@@ -224,7 +224,7 @@ describe("the run's point before each request", () => {
   test("with none, or one that puts nothing in place, each request goes out as set the moment the one before it is answered: the rig's clock shows no wait", async () => {
     const sent: unknown[] = [];
     for (const point of [undefined, { reserve: 0, resend: 0, check: () => undefined }]) {
-      const { runner, scripted, clock } = rigAgent(lead, [{ pieces: [{ wait: 30 }, { call: "look", id: "c1" }] }, { pieces: [{ wait: 20 }, { text: "Fixture: the quay is quiet." }] }], {
+      const { runner, scripted, clock } = await rigAgent(lead, [{ pieces: [{ wait: 30 }, { call: "look", id: "c1" }] }, { pieces: [{ wait: 20 }, { text: "Fixture: the quay is quiet." }] }], {
         instructions: OPENING,
         tools: [look],
         context: BLOCKS,
@@ -253,7 +253,7 @@ describe("the run's point before each request", () => {
         return refused.length === 1 ? [{ from: to, to: to + 2, messages: [summaries[0]!] }] : [{ from: to, to: request.messages.length, messages: [summaries[1]!] }];
       },
     };
-    const { runner, scripted, clock } = rigAgent(lead, [{ pieces: [{ call: "look", id: "c1" }] }, { pieces: [{ call: "look", id: "c2" }] }, refusal(1), refusal(2), refusal(3)], {
+    const { runner, scripted, clock } = await rigAgent(lead, [{ pieces: [{ call: "look", id: "c1" }] }, { pieces: [{ call: "look", id: "c2" }] }, refusal(1), refusal(2), refusal(3)], {
       instructions: OPENING,
       tools: [look],
       context: BLOCKS,

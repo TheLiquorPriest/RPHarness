@@ -34,7 +34,7 @@ test("a call made on a connection that stood in for one gone is heard under the 
     (options as LayerOptions | undefined)?.heard?.({ kind: "connection_stand_in", named: "connection-a", used: "connection-s" });
     return scripted.streamFn(model, context, options);
   };
-  const { runner, trace, clock } = rigAgent(author, [], { model: scripted.model, streamFn: standIn, terms: { ...terms, ratios: heard } });
+  const { runner, trace, clock } = await rigAgent(author, [], { model: scripted.model, streamFn: standIn, terms: { ...terms, ratios: heard } });
   const outcome = await clock.settle(runner.start({ messages: [user("Where is the hall?")] }).done);
   expect(outcome.status).toBe("done");
   expect(heard.calls.map((one) => one.connection)).toEqual(["connection-s"]);
@@ -53,7 +53,7 @@ test("the call after a stand-in's is sized and checked at its own connection's r
     return scripted.streamFn(model, context, options);
   };
   // A call of more than 40,000 tokens in is past the agent's limit: sized at the stand-in's ratio, the second would be.
-  const { runner, clock } = rigAgent(author, [], { model: scripted.model, streamFn: standInOnce, tools: [lookup], limits: { callTokensIn: 40_000 }, terms: { ...terms, ratios: heard } });
+  const { runner, clock } = await rigAgent(author, [], { model: scripted.model, streamFn: standInOnce, tools: [lookup], limits: { callTokensIn: 40_000 }, terms: { ...terms, ratios: heard } });
   const outcome = await clock.settle(runner.start({ messages: [user("Where is the hall?")] }).done);
   expect([outcome.status, outcome.limit]).toEqual(["done", undefined]);
   expect(scripted.requests).toHaveLength(2);
@@ -65,7 +65,7 @@ test("after its work went on the connection for refusals, its calls are heard th
   const refused: Reply = { pieces: [{ thinking: "Fixture thought." }], end: { error: "Fixture words of a refusal.", stop: "refusal" } };
   const other = scriptedModel([halved("Fixture: north.")], { clock, id: "model-b" });
   const fallback = async () => ({ model: other.model, streamFn: other.streamFn, connection: "connection-b", thinkingLevel: "off" as const });
-  const { runner, trace } = rigAgent(author, [refused, refused], { clock, fallback, terms: { ...terms, ratios: heard } });
+  const { runner, trace } = await rigAgent(author, [refused, refused], { clock, fallback, terms: { ...terms, ratios: heard } });
   const outcome = await clock.settle(runner.start({ messages: [user("Where is the hall?")] }).done);
   expect(outcome.status).toBe("done");
   expect(heard.calls.map((one) => one.connection)).toEqual(["connection-b"]);
@@ -81,7 +81,7 @@ test("a stand-in's name holds for the call it carried: a later call the agent's 
     if ((calls += 1) === 1) (options as LayerOptions | undefined)?.heard?.({ kind: "connection_stand_in", named: "connection-a", used: "connection-s" });
     return scripted.streamFn(model, context, options);
   };
-  const { runner, trace, clock } = rigAgent(author, [], { model: scripted.model, streamFn: standInOnce, tools: [lookup], terms: { ...terms, ratios: heard } });
+  const { runner, trace, clock } = await rigAgent(author, [], { model: scripted.model, streamFn: standInOnce, tools: [lookup], terms: { ...terms, ratios: heard } });
   const outcome = await clock.settle(runner.start({ messages: [user("Where is the hall?")] }).done);
   expect(outcome.status).toBe("done");
   expect(heard.calls.map((one) => one.connection)).toEqual(["connection-s", "connection-a"]);

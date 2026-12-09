@@ -371,8 +371,8 @@ export function askedBeside(provider: string, settings: Readonly<Record<string, 
   return Object.keys(settings).filter((name) => !inAddress.has(name) && (asked === undefined || asked.includes(name)));
 }
 
-/** What the Connections page is told of a kind (`ProviderOffer`): a key offered only where its setup has a way that ends with one, and what that way asks beside it. */
-export async function offerOf(kind: ProviderKind): Promise<ProviderOffer> {
+/** What the Connections page is told of a kind (`ProviderOffer`): a key offered only where its setup has a way that ends with one, and what that way asks beside it. Whether it draws is the user's pi-ai's to say (draw.ts `kindDraws`), which the layer adds. */
+export async function offerOf(kind: ProviderKind): Promise<Omit<ProviderOffer, "draws">> {
   const way = kind.auth.includes("key") ? await keyWayOf(kind) : undefined;
   return {
     id: kind.id,

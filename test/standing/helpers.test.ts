@@ -74,3 +74,37 @@ test("a standing session's piece woken by a say that waits starts both its helpe
 test("a standing session's piece woken by a say that did not wait starts its helper by delegate, and the helper's answer reaches the session", () => delegated(false));
 
 test("a standing session's piece woken by a say that did not wait starts both its helpers by task, and their answers reach the session", () => tasked(false));
+
+// A fork of the GM at work: it holds the GM's work up to the call that asked for it, makes its own
+// call, and its answer reaches the GM. A fork that took its caller's own loop waited on the call
+// that started it, and the turn never ended.
+test("a standing session's piece that asks for a fork by task gets a fork that makes its call, and its answer reaches the session", async () => {
+  const gm: RecordedRequest[] = [];
+  const fork: RecordedRequest[] = [];
+  let chief = 0;
+  const s = await stage({
+    files: { ".agents/chief.md": CHIEF, ".agents/gm.md": GM },
+    answers: Array(8).fill((r: RecordedRequest) => {
+      if (whose(r).includes("Fixture GM")) {
+        // The fork's own requests carry its brief; the GM's do not.
+        if (all(r).includes("Fixture brief: weigh the jump.") && !all(r).includes("Fixture fork: the jump is short.")) {
+          fork.push(r);
+          return { pieces: [{ text: "Fixture fork: the jump is short." }] };
+        }
+        gm.push(r);
+        if (gm.length === 1) return { pieces: [{ call: "task", args: { pieces: [{ brief: "Fixture brief: weigh the jump.", fork: true }] }, id: "h-1" }] };
+        return { pieces: [{ text: "Fixture ruling: done." }] };
+      }
+      chief += 1;
+      if (chief === 1) return { pieces: [{ call: "say", args: { to: "@gm", text: "Fixture words: rule on the jump.", wait: true }, id: "s-1" }] };
+      return { pieces: [{ text: "<reply>Fixture reply.</reply>" }] };
+    }),
+  });
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  expect(fork).toHaveLength(1);
+  const [call] = ended(s, "task");
+  expect(call?.error).toBeUndefined();
+  expect(call?.text).toContain("Fixture fork: the jump is short.");
+  expect(gm).toHaveLength(2);
+  expect(all(gm[1]!)).toContain("Fixture fork: the jump is short.");
+});

@@ -67,7 +67,7 @@ const firstCall: Reply = {
 };
 const secondCall: Reply = { pieces: [{ text: "<reply>Something moves; the cold reaches her before the sound does. " }, { wait: 10 }, { text: "She runs.</reply>" }] };
 
-function setUp(inForce: boolean) {
+async function setUp(inForce: boolean) {
   const sink = new SinkRecorder();
   const rules = bannedPhrase(inForce);
   const released: string[] = [];
@@ -75,13 +75,13 @@ function setUp(inForce: boolean) {
   const { channel, held } = watched(reply);
   const notes: string[] = [];
   const note = tool("scene_note", async () => (notes.push("noted"), said("noted")));
-  const rig = rigAgent(author, [firstCall, secondCall], { tools: [note], channel, stream: rules });
+  const rig = await rigAgent(author, [firstCall, secondCall], { tools: [note], channel, stream: rules });
   return { ...rig, sink, rules, reply, held, released, notes };
 }
 
 describe("a rule on the stream", () => {
   test("stops the call at the match, drops what was not shown, adds the rule's text, and the agent goes on", async () => {
-    const { runner, scripted, recorder, clock, sink, rules, held, released } = setUp(true);
+    const { runner, scripted, recorder, clock, sink, rules, held, released } = await setUp(true);
 
     const outcome = await clock.settle(runner.start({ messages: [user("She enters the hall.")] }).done);
 
@@ -110,7 +110,7 @@ describe("a rule on the stream", () => {
   });
 
   test("with no such rule in force the reply is not held back at all", async () => {
-    const { runner, clock, sink, held, scripted } = setUp(false);
+    const { runner, clock, sink, held, scripted } = await setUp(false);
 
     await clock.settle(runner.start({ messages: [user("She enters the hall.")] }).done);
 
@@ -137,7 +137,7 @@ describe("a rule on the stream", () => {
     const reply = new TagReply({ tags, sink, heldSentences: heldSentences(rules, DEFAULT_SETTINGS.heldSentences), tailSentences: DEFAULT_SETTINGS.tailSentences });
     const notes: string[] = [];
     const note = tool("scene_note", async () => (notes.push("noted"), said("noted")));
-    const { runner, scripted, recorder, clock } = rigAgent(author, [burst(true), secondCall], { tools: [note], channel: reply, stream: rules });
+    const { runner, scripted, recorder, clock } = await rigAgent(author, [burst(true), secondCall], { tools: [note], channel: reply, stream: rules });
 
     const outcome = await clock.settle(runner.start({ messages: [user("She enters the hall.")] }).done);
 
@@ -162,7 +162,7 @@ describe("a rule on the stream", () => {
     const reply = new TagReply({ tags, sink, heldSentences: heldSentences(rules, DEFAULT_SETTINGS.heldSentences), tailSentences: DEFAULT_SETTINGS.tailSentences });
     const missing = replyMissing(() => reply.released, "Fixture rule: the turn is ending with no reply. Write it now.");
     const rewritten: Reply = { pieces: [{ text: "<reply>Something moves; the cold reaches her first. She runs.</reply>" }] };
-    const { runner, scripted, recorder, clock } = rigAgent(author, [burst(false), rewritten], { channel: reply, stream: rules, runEnd: missing });
+    const { runner, scripted, recorder, clock } = await rigAgent(author, [burst(false), rewritten], { channel: reply, stream: rules, runEnd: missing });
 
     const outcome = await clock.settle(runner.start({ messages: [user("She enters the hall.")] }).done);
 
@@ -185,7 +185,7 @@ describe("a reply a rule cut once some of it was shown", () => {
     const missing = replyMissing(() => reply.released, "Fixture rule: the turn is ending with no reply. Write it now.");
     const lines: unknown[] = [];
     const texts = { continueAfterRule: (fields: object) => (lines.push(fields), "[Go on]") };
-    const { runner, recorder, clock } = rigAgent(author, [firstCall, repeated], { channel: reply, stream: rules, runEnd: missing, texts });
+    const { runner, recorder, clock } = await rigAgent(author, [firstCall, repeated], { channel: reply, stream: rules, runEnd: missing, texts });
 
     await clock.settle(runner.start({ messages: [user("She enters the hall.")] }).done);
 
@@ -205,7 +205,7 @@ describe("a reply a rule cut once some of it was shown", () => {
     const reply = new MessageReply({ sink, stream: true, heldSentences: heldSentences(rules, DEFAULT_SETTINGS.heldSentences), tailSentences: DEFAULT_SETTINGS.tailSentences });
     const first: Reply = { pieces: [{ text: "The hall is dark. Her candle gutters. " }, { wait: 10 }, { text: "Something moves, and a shiver ran down her spine. " }] };
     const again: Reply = { pieces: [{ text: "Her candle gutters.\nSomething moves; the cold reaches her first." }] };
-    const { runner, clock } = rigAgent(author, [first, again], { channel: reply, stream: rules });
+    const { runner, clock } = await rigAgent(author, [first, again], { channel: reply, stream: rules });
 
     await clock.settle(runner.start({ messages: [user("She enters the hall.")] }).done);
 

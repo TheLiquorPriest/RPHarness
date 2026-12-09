@@ -22,7 +22,7 @@ test("a seat closed cleanly leaves its database file alone, 1 KB a page, and wha
   const file = join(dir, "sessions", "s1", "rph.sqlite");
   const options = { file, restartLimit: 5, progressMs: 100, persistWithinMs: 1000, pageBytes: 1024, report: () => undefined };
   const seat = await Seat.open(options);
-  const conversation = (await seat.harness.conversation(await seat.conversation("notes"), BACKGROUND_CONTEXT))!;
+  const conversation = (await seat.harness.conversation(await seat.conversation("notes", BACKGROUND_CONTEXT), BACKGROUND_CONTEXT))!;
   await (await conversation.submit({ type: "write", entry: { kind: "rph.fixture", data: { text: "Fixture: the lamp was trimmed." } } }, BACKGROUND_CONTEXT)).status(BACKGROUND_CONTEXT);
   await seat.close();
   expect(await readdir(join(dir, "sessions", "s1"))).toEqual(["rph.sqlite"]);
@@ -32,7 +32,7 @@ test("a seat closed cleanly leaves its database file alone, 1 KB a page, and wha
 
   const again = await Seat.open(options);
   try {
-    const kept = (await again.harness.conversation(await again.conversation("notes"), BACKGROUND_CONTEXT))!;
+    const kept = (await again.harness.conversation(await again.conversation("notes", BACKGROUND_CONTEXT), BACKGROUND_CONTEXT))!;
     expect((await entriesOf(kept, BACKGROUND_CONTEXT)).filter((entry) => entry.kind === "rph.fixture").map((entry) => entry.data)).toEqual([{ text: "Fixture: the lamp was trimmed." }]);
   } finally {
     await again.close();

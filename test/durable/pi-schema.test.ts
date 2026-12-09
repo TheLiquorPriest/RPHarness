@@ -3,7 +3,8 @@
 // the open, and before that the harness keeps a copy of it as it stood just then, beside it, made anew
 // at each such open over whatever stood under the copy's name. A copy that cannot be made or put in
 // place refuses the open, changes nothing and leaves nothing of itself; a reader never moves a database on. The fixture
-// is copied out before it is opened, so the committed file is never written. Every text is invented.
+// is copied out before it is opened, so the committed file is never written; as it is laid, each ledger
+// that names a model is given an earlier spend, so that what the next run adds to it shows. Every text is invented.
 import { constants, Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
@@ -20,6 +21,12 @@ import { modelsNamed, rewritten, rowsOf } from "./earlier";
 const FIXTURE = join(import.meta.dir, "fixtures", "pi-schema-2", "rph.sqlite");
 /** Pi durable's tables, every row of which a copy keeps as the database held it. */
 const TABLES = ["durable_schema", "durable_metadata", "record_ids", "conversations", "entries", "tasks", "submissions", "documents", "document_revisions"];
+/** The ledger of the scene's conversation, the one the session's next turn goes on. */
+const SCENE_LEDGER = 17;
+/** The spend an earlier build kept in a ledger, on the model it ran on. */
+const SPENT = { models: { "rig/scripted": { input: 1_200, output: 300, cacheRead: 800, cacheWrite: 200, totalTokens: 2_500, cost: { input: 0.0036, output: 0.0045, cacheRead: 0.00024, cacheWrite: 0.00075, total: 0.00909 } } }, tools: {} };
+/** The next turn's one call, its usage as the provider gave it, on a connection with no price. */
+const CALL = { input: 400, output: 100, cacheRead: 300, cacheWrite: 50 };
 
 let dir: string;
 beforeEach(async () => {
@@ -29,12 +36,30 @@ afterEach(async () => {
   await rm(dir, { recursive: true, force: true });
 });
 
-/** The fixture, copied to `folder/rph.sqlite`. */
+/** The fixture, copied to `folder/rph.sqlite`, every ledger that names a model holding `SPENT`. */
 async function laid(folder: string): Promise<string> {
   await mkdir(folder, { recursive: true });
   const file = join(folder, "rph.sqlite");
   await copyFile(FIXTURE, file);
+  const db = new Database(file);
+  db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
+  try {
+    db.query("UPDATE document_revisions SET content = ? WHERE content LIKE '%\"rig/scripted\"%' AND document_id IN (SELECT id FROM documents WHERE kind = '\"pi.usage\"')").run(JSON.stringify(SPENT));
+  } finally {
+    db.close();
+  }
   return file;
+}
+
+/** A ledger's latest state, read once nothing holds the database. */
+function ledger(file: string, id: number): unknown {
+  const db = new Database(file);
+  db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
+  try {
+    return JSON.parse(db.query<{ content: string }, [number]>("SELECT content FROM document_revisions WHERE document_id = ? ORDER BY seq DESC LIMIT 1").get(id)!.content);
+  } finally {
+    db.close();
+  }
 }
 
 /** Reads a database that nothing holds: its schema version and every row of pi durable's tables. */
@@ -66,9 +91,10 @@ test("a database pi durable 1.7.0 wrote is kept beside itself as it stood, then 
   const named = await modelsNamed(opened);
   expect(named.length).toBeGreaterThan(1);
   expect(new Set(named)).toEqual(new Set(["rph/seat"]));
+  expect(ledger(opened, SCENE_LEDGER)).toEqual(SPENT);
   const folder = join(dir, "files", "chats", CHARACTER, CHAT, "sessions", "s1");
   const file = await laid(folder);
-  const s = await stageAt(dir, { durable: true, files: FIXTURE_FILES, answers: [{ pieces: [{ text: "<reply>She climbs back to the near ledge.</reply>" }] }] });
+  const s = await stageAt(dir, { durable: true, files: FIXTURE_FILES, answers: [{ pieces: [{ text: "<reply>She climbs back to the near ledge.</reply>" }], usage: CALL }] });
   try {
     const { outcome, sink } = await s.turn(request("t2", { lead: "chief" }));
     expect(outcome.status).toBe("released");
@@ -97,8 +123,10 @@ test("a database pi durable 1.7.0 wrote is kept beside itself as it stood, then 
     }
     // The scene's conversation went on on the real model; every other, at rest, names the model it ran on. Nothing the earlier build wrote is rewritten but the scene's run state, which its run moves on.
     expect((await modelsNamed(file)).sort()).toEqual([...named.slice(1), `rig/${s.model.model.id}`].sort());
-    // The ledger keeps its latest state alone: the next run's spend, its call marked unpriced, moves its row; nothing of what was there goes.
+    // The ledger keeps its latest state alone: the next run's spend moves its row, and nothing of what was there goes.
     expect(rewritten(rested, rowsOf(file))).toEqual({ conversations: [], entries: [], documents: [], document_revisions: ["pi.usage", "pi.live"], tasks: [], submissions: [] });
+    // The scene's ledger is the earlier spend with the call's tokens added, its cost the earlier cost, the call counted as one no price was known for.
+    expect(ledger(file, SCENE_LEDGER)).toEqual({ models: { "rig/scripted": { input: 1_600, output: 400, cacheRead: 1_100, cacheWrite: 250, totalTokens: 3_350, cost: { input: 0.0036, output: 0.0045, cacheRead: 0.00024, cacheWrite: 0.00075, total: 0.00909, unpriced: 1 } } }, tools: {} });
   } finally {
     await s.close();
   }

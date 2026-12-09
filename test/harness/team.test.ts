@@ -93,6 +93,8 @@ test("a stop ends the lead and the sub-agent at work under it, and no further ca
 
   const turn = s.turn(request("t1", { lead: "chief" }), undefined, stop.signal);
   await s.trace.seen((record) => record.agent?.id === "gm-1" && record.event.kind === "call_started");
+  // The call reaches the model through pi-ai's models a few turns after it starts: the stop comes once the model has it.
+  await s.model.received(2);
   stop.abort();
   const { outcome, sink } = await turn;
   const records = s.trace.records.length;

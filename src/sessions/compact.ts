@@ -17,7 +17,7 @@ import type { AgentRef, JsonObject, Log, SentItem, TraceEvent } from "../contrac
 import { agentJson, type Hooks, scopeJson } from "../external/hooks";
 import type { Fields, RuleRun, TemplatePart } from "../files/api";
 import { type AgentOutcome, AgentRunner, type Budget, type CallTerms, type KeepRequest, madeAs, type RunnerOptions, type RunnerTexts, type RunTrace, type Work } from "../loop";
-import type { LoopMaker, PendingRequest, RequestPoint, RequestSpan } from "../loop/types";
+import type { WorkMaker, PendingRequest, RequestPoint, RequestSpan } from "../loop/types";
 import type { AgentModel } from "../model/source";
 import { messageText, promptTokens, tokensOf } from "../model/tokens";
 import { ratioOn } from "../model/ratio";
@@ -76,7 +76,7 @@ export interface CompactorDeps {
   ended(session: string): void;
   keep?(agent: AgentRef): KeepRequest | undefined;
   /** The loop a summary call runs on: a conversation of its own on the run's seat (`TeamLoops.own`). */
-  loop(agent: AgentRef): Promise<LoopMaker>;
+  loop(agent: AgentRef): Promise<WorkMaker>;
   /** A call of the compaction's own began: it stops with the run, and is forgotten once it ends. */
   track(entry: { runner: AgentRunner; work: Work }): () => void;
   /** Whether the run has stopped, beside each request's own signal. */
@@ -106,7 +106,7 @@ export interface SaveDeps {
   given?: string[];
   sent?: SentItem[];
   /** The loop the save call runs on: a conversation of its own on the run's seat (`TeamLoops.own`), never the agent's own, whose run the save is made inside. */
-  loop(agent: AgentRef): Promise<LoopMaker>;
+  loop(agent: AgentRef): Promise<WorkMaker>;
 }
 
 /**

@@ -7,7 +7,10 @@ import { describe, expect, test } from "bun:test";
 import { DEFAULT_SETTINGS } from "../../src/harness/settings";
 import type { StreamRules, TextChannel, Written } from "../../src/loop";
 import { heldSentences, MessageReply, sentenceEnds, TagReply } from "../../src/reply";
-import { fired, type Reply, replyMissing, rigAgent, said, SinkRecorder, textOf, tool, user } from "./support";
+import { onTestFinished } from "bun:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { memorySeat } from "../../src/testing/rig";
+import { FakeClock, fired, type Reply, replyMissing, rigAgent, said, SinkRecorder, textOf, tool, user } from "./support";
 
 const author = { id: "author", definition: "author" };
 const tags = { reply: "reply", intent: "intent" };
@@ -107,6 +110,28 @@ describe("a rule on the stream", () => {
     expect(held.length).toBeGreaterThan(3);
     for (const waiting of held) expect(sentenceEnds(waiting)).toEqual([]);
     expect(held).toContain("Something moves, and a shiv");
+  });
+
+  test("a call it stops goes on in the same run of the conversation: the cut answer, the rule's line and the next answer are all of one run of Pi's", async () => {
+    const clock = new FakeClock();
+    const rig = await memorySeat({ clock, progressMs: 0, persistWithinMs: 0 });
+    onTestFinished(() => rig.close());
+    const conversation = await rig.seat.side("cut-run");
+    const loop = await rig.seat.loop(conversation, { fresh: true }, rig.seat.own);
+    const sink = new SinkRecorder();
+    const rules = bannedPhrase(true);
+    const reply = new TagReply({ tags, sink, heldSentences: heldSentences(rules, DEFAULT_SETTINGS.heldSentences), tailSentences: DEFAULT_SETTINGS.tailSentences });
+    const { runner } = await rigAgent(author, [firstCall, secondCall], { clock, loop, channel: watched(reply).channel, stream: rules });
+
+    const outcome = await clock.settle(runner.start({ messages: [user("She enters the hall.")] }).done);
+
+    expect([outcome.status, rules.fired]).toEqual(["done", 1]);
+    const entries = (await (await rig.seat.harness.conversation(conversation, BACKGROUND_CONTEXT))!.entries({ order: "ascending" }, 500, undefined, BACKGROUND_CONTEXT)).items;
+    const answers = entries.filter((entry) => entry.kind === "pi.assistant");
+    const line = entries.filter((entry) => entry.kind === "pi.user");
+    expect([answers.map((entry) => (entry.model?.[0]?.role === "assistant" ? entry.model[0].stopReason : undefined)), line.length]).toEqual([["aborted", "stop"], 1]);
+    // One run: the same generation of Pi's wrote the cut answer, the rule's line after it, and the answer that went on.
+    expect(new Set([...answers, ...line].map((entry) => entry.byTaskId)).size).toBe(1);
   });
 
   test("with no such rule in force the reply is not held back at all", async () => {

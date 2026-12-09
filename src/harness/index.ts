@@ -19,6 +19,7 @@ import { workflowView } from "../files/workflows";
 import { createModelLayer, modelTexts } from "../model";
 import type { Provider } from "@earendil-works/pi-ai";
 import type { ModelSource } from "../model/source";
+import { retryTermsOf } from "../model/failure";
 import { Ratios } from "../model/ratio";
 import { charsTokens, tokensOf } from "../model/tokens";
 import { keptPrompt, promptMapApi, promptSlice, type TurnPrompt } from "../prompt";
@@ -205,6 +206,9 @@ function harnessOf(given: Environment, options: TestHarnessOptions): Harness {
   const durablePort = env.durable;
   seats.roots = async (user, chat) => [...new Set([...(await earlierRoots(env.store, user, chat)), ...(durablePort !== undefined ? await durablePort.earlierSessions({ user, chat }) : [])])].sort();
   seats.now = () => env.clock.now();
+  seats.clock = env.clock;
+  // Pi's retries on a user's seats are given his terms for making a failed call again, read as each opens.
+  seats.retryOf = async (user) => retryTermsOf(await readModelSettings(env.files, { user }, env.log));
   seats.named = (user, chat) => sessionRoots(env.store, user, chat);
   // A database's every open reads its user's own durable settings, the first of a process too, whoever holds it first: so a run cut off is counted against the limit he set (`durable.restartLimit`) whether a turn, a page or a read of what waits opens it.
   seats.settingsOf = async (user) => (await readSettingsOf([DURABLE] as const, { layers: () => env.files.layers({ user }) }, env.files, { user }, env.log)).durable as unknown as SeatSettings;

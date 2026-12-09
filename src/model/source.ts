@@ -74,9 +74,7 @@ export interface AgentModel {
  * What the layer tells the run an agent's call is made in, beside the call's answer (§13.2): a wait
  * for its connection's throttle, a stand-in connection, a thinking level its provider refused and the
  * level sent instead, or the limit a call cannot be made within (bigger than its connection's whole
- * minute), at which the work ends; just before a call's answer ends in a failure, what the layer
- * knew of it (`call_facts`), by which the run sorts it and decides whether to make it again: the run
- * traces that as `call_failed`; and, as a call ends, failed or stopped, before its request ever went
+ * minute), at which the work ends; and, as a call ends, failed or stopped, before its request ever went
  * out (`call_unmade`: stopped while it waited for its connection, no key, too big for the minute), that
  * it was no call: the run gives back the call it counted as it began. As each request goes out, what
  * it asked of its provider's cache (`cache`): the lifetime asked, the marks it placed, and how long
@@ -87,7 +85,6 @@ export interface AgentModel {
  */
 export type LayerEvent =
   | Extract<TraceEvent, { kind: "connection_wait" | "connection_stand_in" | "effort_lowered" | "limit" }>
-  | { kind: "call_facts"; facts: FailureFacts }
   | { kind: "call_unmade" }
   /** The call is priced: the price of the model it is sent to is known (`ModelLimits.cost`), so the cost pi-ai reckons of its answer is what it cost; `price` is that model's, in pi-ai's terms, which a cost the run reckons itself is reckoned on. */
   | { kind: "priced"; price: Model<Api>["cost"] }
@@ -120,7 +117,7 @@ export interface CacheShape {
 /** What the runner hands an agent's stream function besides pi-ai's options: where the layer tells the agent's run of each such event (absent: nobody is told), how many times the layer makes a call that failed before any of its answer came again, and what the run knows that the cache's marks and warm read go by. */
 export interface LayerOptions {
   heard?(event: LayerEvent): void;
-  /** Absent: its connection's own count, else `calls.retries`. A run that makes its failed calls again itself, each a call of its own, says 0. */
+  /** Absent: its connection's own count, else `calls.retries`. An agent's run, whose tries are Pi Durable's attempts, says 0. */
   retries?: number;
   cache?: CacheShape;
   /** The characters to a token the run counts this agent's connection at (its reports' ratio, `model/ratio.ts`), read as the call is shaped, after the layer said which connection carries it (`connection_stand_in`): what the call's throttle estimate and reply room are made at. Absent: its connection's own reports', else `tokens.charsPerToken`. */

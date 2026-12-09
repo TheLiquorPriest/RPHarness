@@ -38,7 +38,8 @@ import type { DataMisfit } from "../loop/check";
 import type { RunRecords } from "./runs";
 import { compactChat, finishForgets, type ForgetHooks, forgetSession, type Owners, takenBy, type TakenOutside } from "./forget";
 import { type RunEntry, Seat, type SeatOptions, type SeatTelemetry } from "./seat";
-import type { SpentAside } from "../loop/types";
+import type { LoopClock, SpentAside } from "../loop/types";
+import type { RetryTerms } from "../model/failure";
 import { carriedRecords, carryEarlier, type CarriedRecord, type Uncarried, writtenAt } from "./carry";
 import { copyDatabase, copyEarlier, copyShared, openBunSqlite, SeatHeld } from "./sqlite";
 import { causeWords, errorWords } from "../model/words";
@@ -211,6 +212,10 @@ export class Seats {
   latest: SeatSettings;
   /** Reads a user's own settings to open by, each time a database opens: absent, each holder's are taken. */
   settingsOf: ((user: string) => Promise<SeatSettings>) | undefined;
+  /** Reads a user's own terms for making a failed call again (`calls.*`), each time a seat of his opens: what Pi's retries on it are given. Absent: the shipped ones. */
+  retryOf: ((user: string) => Promise<RetryTerms>) | undefined;
+  /** Each user's terms as `retryOf` last read them. */
+  readonly #retries = new Map<string, RetryTerms>();
 
   /**
    * The chat's earlier root sessions, as the host's store names them: what each open of a chat's
@@ -236,6 +241,19 @@ export class Seats {
   carrying: ((chat: { user: string; chat: string }, progress: CarryProgress) => void) | undefined;
   /** The host's clock, in milliseconds: what a carry stamps. */
   now: () => number = () => Date.now();
+  /** The user's terms for making a failed call again as a seat of his reads them (`SeatOptions.retry`): read again as it opens, and as they were last read meanwhile. */
+  #retryFor(user: string): () => RetryTerms | undefined {
+    const read = this.retryOf;
+    if (read !== undefined)
+      void read(user).then(
+        (terms) => this.#retries.set(user, terms),
+        () => undefined,
+      );
+    return () => this.#retries.get(user);
+  }
+
+  /** The host's clock, which every seat opens Pi with (`SeatOptions.clock`): what Pi's waits and wakes run on. None: Pi's own. */
+  clock: LoopClock | undefined;
   /** The earlier databases these seats tried to carry and could not, since the harness started: each is tried again only where its file or its log changed. */
   readonly #tried = new Set<string>();
   /** Each chat's carry under way, or watched, by its user and chat. */
@@ -301,6 +319,7 @@ export class Seats {
     this.named = undefined;
     this.outside = undefined;
     this.settingsOf = undefined;
+    this.retryOf = undefined;
     this.ancestors = undefined;
     this.carrying = undefined;
     this.#models = means.models;
@@ -812,6 +831,8 @@ export class Seats {
         restartLimit: settings.restartLimit ?? Number.POSITIVE_INFINITY,
         progressMs: settings.progressMs,
         persistWithinMs: settings.persistWithinMs,
+        ...(this.clock !== undefined ? { clock: this.clock } : {}),
+        retry: this.#retryFor(owner.user),
         ...this.#modelsOf(owner.user),
         ...(this.#pictures !== undefined ? { pictures: this.#pictures(owner.user) } : {}),
         unkept: (conversation, of, error) => this.#unkept(conversation, of, error),
@@ -902,6 +923,8 @@ export class Seats {
         restartLimit: settings.restartLimit ?? Number.POSITIVE_INFINITY,
         progressMs: settings.progressMs,
         persistWithinMs: settings.persistWithinMs,
+        ...(this.clock !== undefined ? { clock: this.clock } : {}),
+        retry: this.#retryFor(owner.user),
         synchronous: settings.synchronous,
         ...(pageBytes !== undefined ? { pageBytes } : {}),
         ...(settings.busyTimeout !== undefined ? { busyTimeoutMs: settings.busyTimeout } : {}),

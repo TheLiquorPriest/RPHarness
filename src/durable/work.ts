@@ -1,20 +1,33 @@
-// An agent's loop on a seat (build 2's design, §2): the surface of pi-agent-core's `Agent` that the
-// runner drives (`AgentLoop`), over a conversation pi durable keeps, whose generation is the loop.
-// The runner's hooks keep their places and their meaning: its request hook builds the whole of each
-// request (pi durable's `beforeRequest`), its stream is the model call (the seat's `Models` hands it
-// each request), each tool call is Pi's own tool task, whose hooks before and after it and whose
-// tool's `execute` ask the runner's steps for it (`LoopCalls`), and the end of a round and an answer
-// ask the runner's `finishTurn` and place what it queued. The events the runner hears are
-// pi-agent-core's, in its order. The calls of one answer are Pi's to order: each is asked about at
-// once, and a tool that runs alone makes its whole round run one call after another.
+// An agent's work on a seat (build 2's design, §2; task 4.85): what the runner holds of its agent's
+// conversation, whose run is Pi Durable's generation, one run for a stretch of work with every try of
+// a call inside it. It is no loop: nothing here starts a second run after a failure or a cut. The
+// runner's steps are the harness's extension of that generation, asked by the seat's hooks: its
+// request hook lays out each request (Pi's `beforeRequest`), the call is the connection's own stream
+// with what the run asks of it (the seat's `Models` hands each request to the work whose provider
+// session it names, `stream`), the end of a call is heard as its stream ends (Pi's hook after a
+// response returns nothing, so nothing after the stream could change what follows), the decision
+// after a failed try is the runner's, given to Pi through its `onFailedAttempt` (`failed`), and the
+// end of a round and an answer ask the runner's `finishTurn` and place what it queued. Each tool call
+// is Pi's own tool task, whose hooks before and after it and whose tool's `execute` ask the runner's
+// steps for it (`LoopCalls`), for an agent's own call, a found tool's and a script's alike. The calls
+// of one answer are Pi's to order: each is asked about at once, and a tool that runs alone makes its
+// whole round run one call after another.
 //
-// The agent's own work as the runner sees it (`state.messages`) is the loop's; what pi durable
-// stores is the record it is rebuilt from after the storage is opened again (`view.ts`).
+// The agent's own work as the runner sees it (`state.messages`) is the work's; what pi durable
+// stores is the record it is rebuilt from after the storage is opened again (`view.ts`), and the
+// messages given at work are queued here (`rph.queued`) until 4.88 lays a request from Pi's context
+// and 4.89 makes them Pi's inputs. The events the runner hears are the ones pi-agent-core's loop gave
+// it, in the same order, so that the runner reads one shape from first to last.
+//
+// Waits a hook still holds, each of a task that parks it in Pi: the owner's hold (the gate before a
+// request) and a judge's answer and the reply's hooks before release (the end of a round or an
+// answer) are 4.89's; the run's point, which may make room in the request hook and after a request
+// refused as too long, is 4.86's.
 import type { AgentEvent, AgentMessage, AgentToolResult, AgentTurnDecision, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { createAssistantMessageEventStream, normalizeContext, type Api, type AssistantMessage, type AssistantMessageEvent, type AssistantMessageEventStream, type Message, type Model, type SimpleStreamOptions, type TextContent, type Tool, type ToolCall, type ToolResultMessage, type TranscriptContext, type Usage as PiUsage, type UserMessage } from "@earendil-works/pi-ai";
 import type { EstimateOptions } from "@earendil-works/pi-ai/utils/estimate";
-import { type AgentLoop, type FoundCall, type KeptDocs, type RepeatsKept, type CallBefore, type CallEnding, type CallPass, CUT_OFF, type GateHold, type Joins, type LoopCalls, type LoopHeldTool, type LoopOptions, type PiCall, type SpentAside } from "../loop/types";
-import type { ConversationId, JsonObject, TaskId, ToolExecutionResult, ToolPark } from "@earendil-works/pi-durable";
+import { type AgentWork, type FoundCall, type KeptDocs, type RepeatsKept, type CallBefore, type CallEnding, type CallPass, CUT_OFF, type GateHold, type Joins, type LoopCalls, type LoopHeldTool, type LoopOptions, type PiCall, type SpentAside } from "../loop/types";
+import type { ConversationId, JsonObject, RetryDecision, TaskId, ToolExecutionResult, ToolPark } from "@earendil-works/pi-durable";
 import type { JsonValue, ToolContent } from "../contract";
 import type { TelemetrySpan } from "@earendil-works/pi-telemetry";
 import type { AgentSpan } from "../loop/telemetry";
@@ -33,10 +46,10 @@ interface Prepared {
   thinkingLevel: ThinkingLevel;
 }
 
-export class DurableLoop implements AgentLoop {
+export class SeatWork implements AgentWork {
   readonly conversation: ConversationId;
   readonly kept: KeptDocs;
-  /** Its conversation's provider session, by which the seat's model finds the loop a request is for. */
+  /** Its conversation's provider session, by which the seat's model finds the work a request is for. */
   provider: string | undefined;
   /** The owner's hold on its run, as its runner answers it, asked by its seat's gate before each request. */
   heldAt: (() => GateHold | undefined) | undefined;
@@ -46,7 +59,7 @@ export class DurableLoop implements AgentLoop {
   readonly #listeners = new Set<(event: AgentEvent) => void>();
   readonly #steering: AgentMessage[] = [];
   readonly #followUps: AgentMessage[] = [];
-  /** What was given to its agent before this loop was made and went into no request (after a restart, or a run that ended before taking it): it goes in first, before what its next run starts with. */
+  /** What was given to its agent before this work was made and went into no request (after a restart, or a run that ended before taking it): it goes in first, before what its next run starts with. */
   readonly #left: AgentMessage[] = [];
   readonly #pending = new Set<string>();
   readonly #round = new Map<string, Ended>();
@@ -63,8 +76,10 @@ export class DurableLoop implements AgentLoop {
   #thinkingLevel: ThinkingLevel;
   #streaming = false;
   #prepared: Prepared | undefined;
-  /** Aborts the call in flight at once, so a stop does not wait on pi durable's own abort. */
+  /** Aborts the call in flight at once, so a stop does not wait on pi durable's own abort, and a rule's cut ends that call alone (`cut`). */
   #call: AbortController | undefined;
+  /** The call in flight was ended by a rule's cut (`cut`), not by a stop of the run: its answer is marked so (`CUT`). */
+  #cutting = false;
   /** The messages this run added, for its `agent_end`. */
   #added: AgentMessage[] = [];
   /** Set by `abort`: the run under way ends, and nothing it queued is placed. */
@@ -73,8 +88,6 @@ export class DurableLoop implements AgentLoop {
   #failed: { error: unknown } | undefined;
   /** The runner's steps around each call. */
   readonly #calls: LoopCalls;
-  /** The answer its last call ended in, where it ended whole: what pi durable's context ends in until something is written after it. */
-  #answer: AssistantMessage | undefined;
   /** Its conversation configured to the model its runner last gave it (`configure`): a run starts once it is. */
   configured: Promise<void> = Promise.resolve();
   /** The model its runner last configured its conversation to (`configure`), which pi durable may ask the seat for though the user's models no longer list it; before any, the one it was made with. */
@@ -92,10 +105,10 @@ export class DurableLoop implements AgentLoop {
     this.#tools = [...tools];
     this.#messages = view;
     this.#calls = calls;
-    // What was given to it and went into no request before this loop was made (a message given at work, a talk's message whose run never took it): it goes in first at its next run, in the order given, since the work it was given to has ended.
+    // What was given to it and went into no request before this work was made (a message given at work, a talk's message whose run never took it): it goes in first at its next run, in the order given, since the work it was given to has ended.
     this.#left.push(...queued);
     const initial = options.initialState ?? {};
-    if (initial.model === undefined) throw new Error("A seat's loop needs its agent's model.");
+    if (initial.model === undefined) throw new Error("A seat's work needs its agent's model.");
     this.#model = initial.model;
     this.configuredModel = initial.model;
     this.#thinkingLevel = initial.thinkingLevel ?? "off";
@@ -106,37 +119,28 @@ export class DurableLoop implements AgentLoop {
     return this.#o.estimate?.();
   }
 
-  get state(): AgentLoop["state"] {
-    const loop = this;
+  get state(): AgentWork["state"] {
+    const work = this;
     return {
       get messages() {
-        return loop.#messages;
+        return work.#messages;
       },
       set messages(messages: AgentMessage[]) {
-        loop.#messages = [...messages];
+        work.#messages = [...messages];
       },
       get model() {
-        return loop.#model;
+        return work.#model;
       },
       get thinkingLevel() {
-        return loop.#thinkingLevel;
+        return work.#thinkingLevel;
       },
       get isStreaming() {
-        return loop.#streaming;
+        return work.#streaming;
       },
       get pendingToolCalls() {
-        return loop.#pending;
+        return work.#pending;
       },
     };
-  }
-
-  /**
-   * Whether the answer its last call ended in, whole, is no longer in its work: the runner took it
-   * out (an answer its provider cut to fit and wrote nothing in). pi durable's context still ends in
-   * it, so a run that goes on writes a start after it (`Seat.run`).
-   */
-  get answerTakenOut(): boolean {
-    return this.#answer !== undefined && !this.#messages.includes(this.#answer);
   }
 
   /** The tools it holds, as its agent holds them, in its definition's order. */
@@ -190,7 +194,7 @@ export class DurableLoop implements AgentLoop {
     return this.#calls.takenDown();
   }
 
-  /** Settles once a run of its work has begun in this process: what a call a restart left waits for, past its loop's making, before its steps are asked. */
+  /** Settles once a run of its work has begun in this process: what a call a restart left waits for, past its work's making, before its steps are asked. */
   begun(): Promise<void> {
     return this.#running.promise;
   }
@@ -351,13 +355,9 @@ export class DurableLoop implements AgentLoop {
     for (const listener of this.#listeners) listener(event);
   }
 
-  async prompt(input: AgentMessage | AgentMessage[]): Promise<void> {
-    const messages = Array.isArray(input) ? input : [input];
+  /** One run of its conversation, Pi's, for a stretch of work: `messages` written first where given, else a run on the context as it is. */
+  async run(messages?: AgentMessage[]): Promise<void> {
     await this.#run(messages);
-  }
-
-  async continue(): Promise<void> {
-    await this.#run(undefined);
   }
 
   /** A message for it while it works, stored at once (`rph.queued`), so a crash before a request carries it does not lose it. */
@@ -379,6 +379,31 @@ export class DurableLoop implements AgentLoop {
   }
 
   /**
+   * A rule's cut: the call in flight ends at once, and the run does not. Its answer, ended `aborted`
+   * while the run was not, is a failed try of Pi's, marked a cut (`CUT`), and the decision after it
+   * (`failed`) goes on under the rule's line.
+   */
+  cut(): void {
+    this.#cutting = true;
+    this.#call?.abort();
+  }
+
+  /**
+   * Pi's decision after a failed try of its run (`onFailedAttempt`): the runner's, from what it knows
+   * of the try and the tries before it in this row, as Pi's record of the run keeps them (`earlier`,
+   * oldest first). A request whose hook failed (`fail`), or a run stopped, is made no more.
+   */
+  async failed(earlier: readonly AssistantMessage[]): Promise<RetryDecision> {
+    if (this.#failed !== undefined || this.#aborted) return { retry: false };
+    try {
+      return (await this.#o.failedAttempt?.(earlier)) ?? { retry: false };
+    } catch (error) {
+      this.#failed = { error };
+      return { retry: false };
+    }
+  }
+
+  /**
    * Something threw before a request (its hook: the run's point, the runner's request hook, the
    * seat's record of the work): the request is not made, pi durable ends the run as it ends one whose
    * call failed, and the run fails with this cause, whole, as it does off a seat.
@@ -388,7 +413,7 @@ export class DurableLoop implements AgentLoop {
     this.#prepared = undefined;
   }
 
-  /** One run of its conversation: `messages` written first where given, then a run on the context as it is; a run already under way (after a reopen) is waited for instead. */
+  /** One run of its conversation: `messages` written first where given, then a run on the context as it is; a run already under way (after a reopen) is waited for instead. Every try of every call of it is inside it. */
   async #run(given: AgentMessage[] | undefined): Promise<void> {
     let messages = given;
     // A run taken up whose calls still work (one a restart left waiting on the owner's word) is told what it starts with at its next request, after those calls' answers, as a steer is.
@@ -403,7 +428,7 @@ export class DurableLoop implements AgentLoop {
     this.#emit({ type: "agent_start" });
     let placed = 0;
     if (messages !== undefined) {
-      // What was given to it before this loop was made and went into no request goes first, in the order it was given. What is given after (a steer or a follow-up while this run opens) follows what the run starts with: at its next request, or once it would end.
+      // What was given to it before this work was made and went into no request goes first, in the order it was given. What is given after (a steer or a follow-up while this run opens) follows what the run starts with: at its next request, or once it would end.
       placed = this.#place(this.#left).length;
       for (const message of messages) {
         this.#emit({ type: "message_start", message });
@@ -429,7 +454,7 @@ export class DurableLoop implements AgentLoop {
     if (failed !== undefined) throw failed.error;
   }
 
-  /** Before each request (pi durable's `beforeRequest`): what was left from before this loop (where a run that goes on after a reopen first places it), then what was steered in, then the runner's request hook, whose answer is the whole request. */
+  /** Before each request (pi durable's `beforeRequest`): what was left from before this work (where a run that goes on after a reopen first places it), then what was steered in, then the runner's request hook, whose answer is the whole request. */
   configure(model: Model<Api>, thinkingLevel: ThinkingLevel | null): Promise<void> {
     this.configuredModel = model;
     const change = { model: { provider: model.provider, modelId: model.id }, thinkingLevel };
@@ -449,12 +474,12 @@ export class DurableLoop implements AgentLoop {
     return [...this.#prepared.context.messages];
   }
 
-  /** The request pi durable makes (the seat's `Models`): the runner's own model call, with what its request hook chose, its events heard as pi-agent-core's loop hears them. */
+  /** The request pi durable makes (the seat's `Models`): the runner's own model call, with what its request hook chose, its events heard in the order pi-agent-core's loop gave them. */
   spent(usage: PiUsage, aside: SpentAside): void {
     this.#seat.spent(this, usage, aside);
   }
 
-  /** The Pi tool call being run here, on this loop's seat. */
+  /** The Pi tool call being run here, on this work's seat. */
   piCall(): PiCall | undefined {
     return this.#seat.current();
   }
@@ -475,6 +500,7 @@ export class DurableLoop implements AgentLoop {
     this.#prepared = undefined;
     const call = new AbortController();
     this.#call = call;
+    this.#cutting = false;
     const outer = options?.signal;
     if (outer !== undefined) {
       if (outer.aborted) call.abort();
@@ -512,16 +538,16 @@ export class DurableLoop implements AgentLoop {
         }
         out.push(event);
       }
-      const message: AssistantMessage = Object.assign(await response.result(), { thinkingLevel });
+      const ended: AssistantMessage = Object.assign(await response.result(), { thinkingLevel });
+      // A call a rule's cut ended is marked so on its answer, which Pi keeps among the run's tries: the tries counted from that record pass over it.
+      const message: AssistantMessage = this.#cutting && ended.stopReason === "aborted" ? { ...ended, diagnostics: [...(ended.diagnostics ?? []), { type: CUT, timestamp: ended.timestamp }] } : ended;
       if (!started) this.#emit({ type: "message_start", message: { ...message } });
       this.#streaming = false;
       this.#messages.push(message);
       this.#added.push(message);
       this.#emit({ type: "message_end", message });
-      this.#answer = message.stopReason !== "error" && message.stopReason !== "aborted" ? message : undefined;
-      // The runner took an answer cut to fit out of the work as it ended (its verdict, with the model's window): no record of the work holds it.
-      if (this.#answer !== undefined && this.#messages.includes(message)) this.#seat.answered(this, message);
-      // An answer that failed or was stopped ends the work, after the runner's `finishTurn`, as in pi-agent-core's loop.
+      if (message.stopReason !== "error" && message.stopReason !== "aborted") this.#seat.answered(this, message);
+      // An answer that failed or was stopped asks the runner's `finishTurn` as an answer does; what follows it is the decision after a failed try (`failed`).
       if (message.stopReason === "error" || message.stopReason === "aborted") {
         await this.#o.finishTurn?.({ message, toolResults: [], context: { messages: this.#messages }, newMessages: this.#added });
         this.#emit({ type: "turn_end", message, toolResults: [] });
@@ -547,6 +573,7 @@ export class DurableLoop implements AgentLoop {
       out.end(message);
     } finally {
       this.#call = undefined;
+      this.#cutting = false;
     }
   }
 
@@ -598,7 +625,7 @@ export class DurableLoop implements AgentLoop {
   }
 
   /**
-   * An answer (pi durable's `onYield`), as pi-agent-core's loop ends a turn: the calls of an answer
+   * An answer (pi durable's `onYield`), as pi-agent-core's loop ended a turn: the calls of an answer
    * cut at its length limit are never run, each answered as not run (the runner words it); then the
    * runner's `finishTurn`, then what was steered in. The run goes on after such calls, with what
    * was steered or, where none was, followed up, or where the runner asked it to. The content pi
@@ -689,6 +716,14 @@ export const SCRIPT_FAILED = "rph.scriptFailed";
 
 /** The code of the diagnostic Pi's `fit-images` says a result's pictures were fitted with: its words are Pi's, and the runner says it in its own (`pictures_fitted`). */
 export const FITTED = "image";
+
+/** The code of the diagnostic a call's answer carries where a rule's cut ended it (`SeatWork.cut`): the harness's own, read by nobody but the harness. */
+export const CUT = "rph.ruleCut";
+
+/** Whether an answer is one a rule's cut ended (`CUT`). */
+export function wasCut(answer: { diagnostics?: readonly { type: string }[] }): boolean {
+  return answer.diagnostics?.some((diagnostic) => diagnostic.type === CUT) === true;
+}
 
 /** The mark a call the runner's steps before it blocked is blocked with: the harness's own, never read by a model (its words are given after it). */
 const BLOCKED = "rph.blocked";

@@ -8,7 +8,8 @@
 // tries again as the connection or `calls.retries` says, after `calls.retryWaitSeconds`, doubling.
 
 import { afterEach, describe, expect, test } from "bun:test";
-import type { Message, Provider, SimpleStreamOptions, Tool } from "@earendil-works/pi-ai";
+import type { AssistantMessage, Message, Provider, SimpleStreamOptions, Tool } from "@earendil-works/pi-ai";
+import { type FailureFacts, factsOn, FACTS } from "../../src/model/failure";
 import { isContextOverflow, normalizeContext } from "@earendil-works/pi-ai";
 import { openrouterProvider } from "@earendil-works/pi-ai/providers/openrouter";
 import type { ConnectionInput, UserScope } from "../../src/contract";
@@ -290,7 +291,7 @@ describe("a call that failed before any piece of its answer came", () => {
     // The words the run is handed are cut before the phrase: judged on them, it would be no overflow.
     expect(answer.errorMessage ?? "").not.toContain("maximum context length");
     expect(isContextOverflow(answer)).toBe(false);
-    expect(heard.filter((event) => event.kind === "call_facts")).toEqual([{ kind: "call_facts", facts: { status: 400, overflow: true } }]);
+    expect(factsOn(answer)).toEqual({ status: 400, overflow: true });
   });
 
   test("a refusal's category, which pi-ai's answer does not carry, is read from Anthropic's own events and handed on with the facts; one that names none hands on none", async () => {
@@ -305,8 +306,8 @@ describe("a call that failed before any piece of its answer came", () => {
       const saved = await made.layer.api.save(USER, claude("claude-sonnet-4-5"), ANTHROPIC_KEY);
       const heard: LayerEvent[] = [];
       const options: SimpleStreamOptions & LayerOptions = { retries: 0, heard: (event) => heard.push(event) };
-      await made.clock.settle(call(await made.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" }), ASK, options));
-      expect(heard.filter((event) => event.kind === "call_facts")).toEqual([{ kind: "call_facts", facts: { status: 200, stop: "refusal", ...(category !== null ? { category } : {}) } }]);
+      const answer = await made.clock.settle(call(await made.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" }), ASK, options));
+      expect(factsOn(answer)).toEqual({ status: 200, stop: "refusal", ...(category !== null ? { category } : {}) });
       await made.done();
       r = undefined;
     }
@@ -335,10 +336,11 @@ describe("a call that failed before any piece of its answer came", () => {
     r = made;
     const saved = await made.layer.api.save(USER, claude("claude-sonnet-4-5"), ANTHROPIC_KEY);
     const agent = await made.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" });
+    let last: AssistantMessage | undefined;
     const sent = async (options: SimpleStreamOptions = {}): Promise<number[]> => {
       at.length = 0;
       failing = 1;
-      await made.clock.settle(call(agent, ASK, options));
+      last = await made.clock.settle(call(agent, ASK, options));
       return at.map((t) => t - at[0]!);
     };
     expect(await sent()).toEqual([0, 7_000]);
@@ -353,7 +355,8 @@ describe("a call that failed before any piece of its answer came", () => {
     const heard: LayerEvent[] = [];
     const once: SimpleStreamOptions & LayerOptions = { retries: 0, heard: (event) => heard.push(event) };
     expect(await sent(once)).toEqual([0]);
-    expect(heard.filter((event) => event.kind !== "cache" && event.kind !== "priced")).toEqual([{ kind: "call_facts", facts: { status: 429, asked: 7_000 } }]);
+    expect(heard.filter((event) => event.kind !== "cache" && event.kind !== "priced")).toEqual([]);
+    expect(last === undefined ? undefined : factsOn(last)).toEqual({ status: 429, asked: 7_000 });
   });
 
   test("a call stopped before its request went out tells its run it was no call; one whose request went out does not", async () => {
@@ -421,7 +424,7 @@ describe("a call its connection can't make", () => {
     const answer = async (connectionId: string): Promise<string | undefined> => (await call(await made.layer.agentModel({ user: USER, connectionId, model: null, effort: "off" }), ASK)).errorMessage;
     expect(await answer(keyless.id)).toBe('The connection "Claude" has no key: add one on the Connections page.');
     // Its answer says why by its code too.
-    expect((await call(await made.layer.agentModel({ user: USER, connectionId: keyless.id, model: null, effort: "off" }), ASK)).diagnostics?.map((d) => [d.type, d.details])).toEqual([["no_key", { connection: "Claude" }]]);
+    expect((await call(await made.layer.agentModel({ user: USER, connectionId: keyless.id, model: null, effort: "off" }), ASK)).diagnostics?.filter((d) => d.type !== FACTS).map((d) => [d.type, d.details])).toEqual([["no_key", { connection: "Claude" }]]);
     await expect(made.layer.agentModel({ user: USER, connectionId: unnamed.id, model: null })).rejects.toThrow('The connection "No model" names no model');
     // A connection named that is no longer there: the default stands in, with its own model.
     expect((await made.layer.agentModel({ user: USER, connectionId: "gone", model: null })).model.id).toBe("claude-sonnet-4-5");
@@ -634,18 +637,17 @@ describe("a number of thinking tokens the user set, on Anthropic's API and on a 
 describe("the wait a refused call's response asked for", () => {
   test("is handed on with the facts on every kind beside Anthropic's: Google's, read where the layer's own fetch sees its response, and a chat-completions server's", async () => {
     const asked = (body: unknown): Script => () => new Response(JSON.stringify(body), { status: 429, headers: { "content-type": "application/json", "retry-after": "7" } });
-    const facts = async (connection: ConnectionInput, key: string, script: Script): Promise<LayerEvent[]> => {
+    const facts = async (connection: ConnectionInput, key: string, script: Script): Promise<FailureFacts | undefined> => {
       const made = rig({ script });
       r = made;
       const saved = await made.layer.api.save(USER, connection, key);
-      const heard: LayerEvent[] = [];
-      await call(await made.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" }), ASK, { retries: 0, heard: (event) => heard.push(event) } as SimpleStreamOptions & LayerOptions);
+      const answer = await call(await made.layer.agentModel({ user: USER, connectionId: saved.id, model: null, effort: "off" }), ASK, { retries: 0 } as SimpleStreamOptions & LayerOptions);
       await made.done();
       r = undefined;
-      return heard.filter((event) => event.kind === "call_facts");
+      return factsOn(answer);
     };
-    expect(await facts({ name: "Gemini", provider: "google", auth: "key", model: "gemini-2.5-flash" }, SERVER_KEY, asked({ error: { code: 429, message: "Resource has been exhausted.", status: "RESOURCE_EXHAUSTED" } }))).toEqual([{ kind: "call_facts", facts: { status: 429, asked: 7_000 } }]);
-    expect(await facts({ name: "Local", provider: "openai-compatible", auth: "key", baseUrl: "http://127.0.0.1:8080/v1", model: "served-model" }, SERVER_KEY, asked({ error: { message: "Rate limited" } }))).toEqual([{ kind: "call_facts", facts: { status: 429, asked: 7_000 } }]);
+    expect(await facts({ name: "Gemini", provider: "google", auth: "key", model: "gemini-2.5-flash" }, SERVER_KEY, asked({ error: { code: 429, message: "Resource has been exhausted.", status: "RESOURCE_EXHAUSTED" } }))).toEqual({ status: 429, asked: 7_000 });
+    expect(await facts({ name: "Local", provider: "openai-compatible", auth: "key", baseUrl: "http://127.0.0.1:8080/v1", model: "served-model" }, SERVER_KEY, asked({ error: { message: "Rate limited" } }))).toEqual({ status: 429, asked: 7_000 });
   });
 });
 

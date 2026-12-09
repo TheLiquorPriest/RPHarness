@@ -13,7 +13,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Message } from "@earendil-works/pi-ai";
 import type { JsonObject } from "../../src/contract";
 import { Seat } from "../../src/durable/seat";
-import { type LoopMaker, type LoopTool, RunTrace } from "../../src/loop";
+import { type WorkMaker, type LoopTool, RunTrace } from "../../src/loop";
 import { type KeptWindow, Window, type WindowAsk, type WindowWords } from "../../src/loop/window";
 import { type Answer, FakeClock, rigAgent, said, scope, terms, textOf, TraceRecorder, user } from "../loop/support";
 
@@ -42,7 +42,7 @@ function open(file: string): Promise<Seat> {
 }
 
 /** The scout on a seat's loop, over its brief, with `look`, `weather` and `window`; `kept`, what its window kept before, and `keep`, each state it keeps now. */
-async function scout(loop: LoopMaker, answers: readonly Answer[], kept: KeptWindow | undefined, keep: (state: KeptWindow) => void) {
+async function scout(loop: WorkMaker, answers: readonly Answer[], kept: KeptWindow | undefined, keep: (state: KeptWindow) => void) {
   const brief = { role: "user", content: BRIEF, timestamp: 0 } as AgentMessage;
   const start = BRIEF.indexOf(LORE);
   const clock = new FakeClock();

@@ -16,7 +16,7 @@ import type { PlaceLine } from "../loop/line";
 import type { TextChannel } from "../loop/channel";
 import type { AgentRunner, WorkOptions } from "../loop/runner";
 import type { ParentCall, RunTrace } from "../loop/trace";
-import type { LoopMaker, LoopToolResult } from "../loop/types";
+import type { WorkMaker, LoopToolResult } from "../loop/types";
 import type { KeptWindow, Window, WindowDeps } from "../loop/window";
 import type { TurnPrompt } from "../prompt/prompt";
 import type { RunAbout } from "../durable/seat";
@@ -105,7 +105,7 @@ export type HandedItems = Record<string, string>;
 /** `since`, `sinceAt`: the turn of the stretch whose end is the start, and when that stretch began (its items were read then). */
 export interface BegunStretch {
   record: StretchRecord;
-  loop: LoopMaker;
+  loop: WorkMaker;
   /** The loops of what the stretch's agent starts and of its runs apart from a call, on its session's seat. */
   loops: TeamLoops;
   window?: KeptWindow;
@@ -183,7 +183,7 @@ export interface StretchInput {
   plays?: { id: string; name: string };
   /** Its handle in the run: the key's safe form, `-<n>` added for the session's nth stretch in the same run. */
   handle: string;
-  loop: LoopMaker;
+  loop: WorkMaker;
   /** What its agent starts runs on its session's seat: a helper as a child of the call that starts it, a fork as a fork of its conversation (`BegunStretch.loops`). */
   loops: TeamLoops;
   parent?: ParentCall;

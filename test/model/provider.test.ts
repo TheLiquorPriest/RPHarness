@@ -1,6 +1,7 @@
 // Each connection is one of pi-ai's providers in its user's models, kept as his connections change
 // (provider.ts): a compatible server's list of models is fetched through its provider, so a key or an
 // address changed since, or a connection removed, shows in the next list as it stands.
+import { FACTS } from "../../src/model/failure";
 import { afterEach, expect, test } from "bun:test";
 import type { Message } from "@earendil-works/pi-ai";
 import { normalizeContext } from "@earendil-works/pi-ai";
@@ -75,7 +76,7 @@ test("a secrets document that can't be read ends the call before it is sent, in 
   r = rig({ store });
   const answer = async (connectionId: string): Promise<[string | undefined, unknown]> => {
     const ended = await call(await r!.layer.agentModel({ user: USER, connectionId, model: null, effort: "off" }), ASK);
-    return [ended.errorMessage, ended.diagnostics?.map((d) => [d.type, d.details])];
+    return [ended.errorMessage, ended.diagnostics?.filter((d) => d.type !== FACTS).map((d) => [d.type, d.details])];
   };
   const unread = "The saved keys and sign-ins couldn't be read: fix what keeps them, then start again.";
   expect(await answer(keyed.id)).toEqual([unread, [["secrets_unread", { connection: "Claude" }]]]);

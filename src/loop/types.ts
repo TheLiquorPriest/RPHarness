@@ -1,8 +1,8 @@
 // What the agent runner takes and gives, beyond the contract's own types.
 import type { AgentEvent, AgentMessage, AgentOptions, StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { Api, ImageContent, Message, Model, Tool, Usage as PiUsage } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, ImageContent, Message, Model, Tool, Usage as PiUsage } from "@earendil-works/pi-ai";
 import type { Context } from "@earendil-works/chord/context";
-import type { ToolExecutionApi } from "@earendil-works/pi-durable";
+import type { RetryDecision, ToolExecutionApi } from "@earendil-works/pi-durable";
 import type { EstimateOptions } from "@earendil-works/pi-ai/utils/estimate";
 import type { AgentRef, AgentStatus, ApprovalAnswer, CallFailureKind, CallPermission, CallRefusal, Clock, Effort, JsonObject, JsonSchema, JsonValue, LimitHit, RequestPartKind, RunScope, Sampling, TodoItem, ToolContent, ToolCtx, ToolResult, TraceEvent, Usage } from "../contract";
 import type { RetryTerms } from "../model/failure";
@@ -20,11 +20,12 @@ export type LoopClock = Pick<Clock, "now" | "setTimeout" | "clearTimeout">;
 export type Joins = "steer" | "follow-up";
 
 /**
- * The loop an agent's work runs on, as the runner drives it: pi-agent-core's `Agent`'s shape, which
- * a seat's loop (`src/durable/loop.ts`) has, running the work on a conversation pi durable keeps or
- * holds in memory, with the same hooks and events.
+ * An agent's work on a seat as the runner holds it (`src/durable/work.ts`): its conversation, which pi
+ * durable keeps or holds in memory, whose run is Pi Durable's generation, one run for a stretch of
+ * work with every try of a call inside it; the runner's steps are the hooks that run asks, and the
+ * events it hears are in the order pi-agent-core's loop gave them.
  */
-export interface AgentLoop {
+export interface AgentWork {
   /** What its agent keeps for its work in documents of its conversation: `todo`'s list and `workflow`'s choices. */
   readonly kept: KeptDocs;
   readonly state: {
@@ -35,11 +36,14 @@ export interface AgentLoop {
     readonly pendingToolCalls: ReadonlySet<string>;
   };
   subscribe(listener: (event: AgentEvent) => void): () => void;
-  prompt(message: AgentMessage | AgentMessage[]): Promise<void>;
-  continue(): Promise<void>;
+  /** One run of its conversation for a stretch of work, Pi's: `messages` written first where given; settled once the run has ended, every try of its calls made inside it. */
+  run(messages?: AgentMessage[]): Promise<void>;
   steer(message: AgentMessage): void;
   followUp(message: AgentMessage): void;
+  /** Stops the run under way, and the call in flight with it. */
   abort(): void;
+  /** Ends the call in flight alone, for a rule's cut: the run goes on as the runner decides after that failed try (`LoopOptions.failedAttempt`). */
+  cut(): void;
   /**
    * Runs a tool found through `tool_use` as a call nested under the carrier's call `callId`, by the
    * engine's own steps for a call (a seat's: Pi's `executeTool`, through the same hooks as any call,
@@ -97,21 +101,28 @@ export interface GateHold {
   until: Promise<void>;
 }
 
-/** What the runner makes its loop with: pi-agent-core's `AgentOptions`, and the count its agent's requests are made at, as it stands each time it is asked (`estimate`: its connection's characters to a token, a picture at `tokens.pictureTokens`), which a seat gives Pi Durable with its model. */
-export type LoopOptions = AgentOptions & { estimate?(): EstimateOptions };
+/**
+ * What the runner makes its work with: pi-agent-core's `AgentOptions`; the count its agent's requests
+ * are made at, as it stands each time it is asked (`estimate`: its connection's characters to a
+ * token, a picture at `tokens.pictureTokens`), which a seat gives Pi Durable with its model; and its
+ * decision after a failed try of its run (`failedAttempt`), which a seat gives Pi Durable as its
+ * `onFailedAttempt`, with the tries before it in the row, oldest first, as Pi's record of the run
+ * keeps them.
+ */
+export type LoopOptions = AgentOptions & { estimate?(): EstimateOptions; failedAttempt?(earlier: readonly AssistantMessage[]): Promise<RetryDecision> };
 
-/** What spent outside an agent's runs' requests, and the model it was asked of where that is not its conversation's (`AgentLoop.spent`). */
+/** What spent outside an agent's runs' requests, and the model it was asked of where that is not its conversation's (`AgentWork.spent`). */
 export type SpentAside = { of: "warm" } | { of: "picture"; model: string } | { of: "classify"; model: string };
 
 /**
- * Makes the loop an agent runs on, from the options the runner makes for its work (`LoopOptions`:
- * pi-agent-core's `AgentOptions`, its request hook, its stream, its end of a round, and its count),
- * the tools it holds, and the runner's steps around each call (`LoopCalls`), which the loop's engine
- * runs each call through; and how each run of its work is made in its agent's span (`AgentSpan`),
- * where its seat keeps telemetry. `held`: the work the loop starts holding, where it goes on with a
- * conversation's earlier work (its next request carries it), which its start is checked with.
+ * Makes an agent's work on a seat, from the options the runner makes for it (`LoopOptions`: its
+ * request hook, its stream, its end of a round, its decision after a failed try, and its count), the
+ * tools it holds, and the runner's steps around each call (`LoopCalls`), which Pi runs each call
+ * through; and how each run of its work is made in its agent's span (`AgentSpan`), where its seat
+ * keeps telemetry. `held`: the work it starts holding, where it goes on with a conversation's earlier
+ * work (its next request carries it), which its start is checked with.
  */
-export type LoopMaker = ((options: LoopOptions, tools: readonly LoopHeldTool[], calls: LoopCalls, span?: AgentSpan) => AgentLoop) & { readonly held?: readonly AgentMessage[] };
+export type WorkMaker = ((options: LoopOptions, tools: readonly LoopHeldTool[], calls: LoopCalls, span?: AgentSpan) => AgentWork) & { readonly held?: readonly AgentMessage[] };
 
 /**
  * A tool as a loop is handed it: as its agent holds it (its description and schema, the arguments
@@ -234,9 +245,9 @@ export interface CallSpend {
  */
 export interface LoopToolCtx extends ToolCtx {
   spend?: CallSpend;
-  /** The span the call is made in (`AgentLoop.callTelemetry`), for a model call the tool makes. */
+  /** The span the call is made in (`AgentWork.callTelemetry`), for a model call the tool makes. */
   telemetry?: TelemetrySpan;
-  /** A picture the tool drew spent `usage` (pi-ai's form), asked of `model` (`provider/modelId`): kept with the agent's conversation's spend under that model (`AgentLoop.spent`). */
+  /** A picture the tool drew spent `usage` (pi-ai's form), asked of `model` (`provider/modelId`): kept with the agent's conversation's spend under that model (`AgentWork.spent`). */
   pictured?(usage: PiUsage, model: string): void;
   /** A question the tool put to a classifier spent `usage`, asked of `model`: kept with the agent's conversation's spend under that model, as a rule's question is. */
   classified?(usage: PiUsage, model: string): void;
@@ -246,9 +257,9 @@ export interface LoopToolCtx extends ToolCtx {
   model?: Model<Api>;
   /** Where the agent's model loads the tools `tool_search` finds: those it loaded, and its hand on them. Absent on any other model. */
   loads?: LoadedTools;
-  /** What the agent keeps for its work in documents of its conversation (`AgentLoop.kept`). Absent where a tool is run apart from any agent's loop. */
+  /** What the agent keeps for its work in documents of its conversation (`AgentWork.kept`). Absent where a tool is run apart from any agent's loop. */
   kept?: KeptDocs;
-  /** The Pi tool call this call runs as, on a seat (`AgentLoop.piCall`): what a tool of Pi's own that the tool runs (code mode's) is run with. */
+  /** The Pi tool call this call runs as, on a seat (`AgentWork.piCall`): what a tool of Pi's own that the tool runs (code mode's) is run with. */
   pi?: PiCall;
 }
 
@@ -391,7 +402,7 @@ export interface Declaration {
 }
 
 /** A tool's answer, with what only RPH's own tools may add. */
-/** A found tool's call nested under its carrier's (`AgentLoop.found`): started, the task the carrier waits on; or ended, with what the model reads of it. */
+/** A found tool's call nested under its carrier's (`AgentWork.found`): started, the task the carrier waits on; or ended, with what the model reads of it. */
 export type FoundCall = { parked: number } | { read: ToolContent[]; isError: boolean; details?: JsonValue };
 
 /** A call's counts in its answer (`limits.repeats`, `limits.toolsPerAnswer`): the limit the same call in a row reached, and the count of the answer's calls it was past. */
@@ -434,7 +445,7 @@ export interface WorkflowKept {
   skills: readonly string[];
 }
 
-/** The documents of an agent's conversation that its own tools keep (`AgentLoop.kept`). */
+/** The documents of an agent's conversation that its own tools keep (`AgentWork.kept`). */
 export interface KeptDocs {
   /** `todo`'s list. */
   todo: Kept<readonly TodoItem[]>;

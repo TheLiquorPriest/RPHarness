@@ -25,6 +25,7 @@ import { calculateCost, createModels, createProvider, type MutableModels } from 
 import type { ModelLimits } from "../../contract";
 import type { AgentModel, CacheShape, LayerEvent, LayerOptions, ModelSource, UserChoice } from "../../model/source";
 import { FakeClock } from "./clock";
+import { cutToFitOf, withFacts } from "../../model/failure";
 
 /** Something the test opens: a call holding at it goes on once it is open. */
 export interface Gate {
@@ -351,6 +352,12 @@ export function scriptedModel(answers: readonly Answer[], options: ScriptedOptio
       }
       close();
       message.stopReason = end;
+      // An answer its provider cut to fit ends as the model layer's stream ends it: the failed call it is, too long (`cutToFitOf`).
+      const cut = cutToFitOf(message, asked.contextWindow);
+      if (cut !== undefined) {
+        out.push({ type: "error", reason: "error", error: withFacts(cut, { overflow: true, cutToFit: true }, clock.now()) });
+        return;
+      }
       out.push({ type: "done", reason: end, message });
     } catch (error) {
       if (!(error instanceof Stopped)) throw error;

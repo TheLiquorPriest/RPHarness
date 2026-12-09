@@ -506,14 +506,19 @@ export class Seats {
 
   /**
    * Whether anything of the root session's is kept where the host keeps databases: its chat's
-   * database, or an earlier build's of the root, which a hold carries. None is made by asking. A host
-   * that opens databases to read alone reads none an earlier build kept until a writer carried it.
+   * database, or an earlier build's of any of the chat's roots (a copy of the session's folder under
+   * another name holds its lines as well as its own place), which a hold carries. None is made by
+   * asking. A host that opens databases to read alone reads none an earlier build kept until a writer
+   * carried it.
    */
   async stored(owner: SeatOwner): Promise<boolean> {
     const port = this.#port;
     if (port === undefined) return false;
     if (isFile(await placeOf(port, owner))) return true;
-    return owner.chat !== undefined && port.readOnly !== true && isFile(await port.earlier({ user: owner.user, chat: owner.chat, session: owner.session }));
+    if (owner.chat === undefined || port.readOnly === true) return false;
+    const roots = new Set([owner.session, ...((await this.roots?.(owner.user, owner.chat)) ?? [])]);
+    for (const root of roots) if (isFile(await port.earlier({ user: owner.user, chat: owner.chat, session: root }))) return true;
+    return false;
   }
 
   /** The chat's earlier databases' records in its database (`rph.carried`), by root: none where it has none. Holds the chat's seat for the read, which carries what is not carried yet. */
@@ -555,7 +560,7 @@ export class Seats {
       return out;
     }
     for (const [session, record] of records) {
-      const state = record.forgotten !== undefined ? { forgotten: record.forgotten } : record.carried !== undefined ? { carried: record.at, ...(record.inPart !== undefined ? { inPart: record.inPart } : {}) } : record.duplicate !== undefined ? { duplicate: { of: record.duplicate, written: writtenAt(record) } } : record.uncarried !== undefined ? { uncarried: record.uncarried } : undefined;
+      const state = record.forgotten !== undefined ? { forgotten: record.forgotten } : record.carried !== undefined ? { carried: record.at, ...(record.inPart !== undefined ? { inPart: record.inPart } : {}) } : record.duplicate !== undefined ? { duplicate: { of: record.duplicate, written: writtenAt(record) } } : record.foreign !== undefined ? { foreign: { chat: record.foreign } } : record.uncarried !== undefined ? { uncarried: record.uncarried } : undefined;
       if (state === undefined) continue;
       out.push({ session, sessions: Object.keys(record.carried?.sessions ?? {}), keys: record.carried?.keys ?? [], path: record.path, bytes: record.bytes, state });
     }

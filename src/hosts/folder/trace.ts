@@ -21,7 +21,7 @@ export function deltasPath(site: Site, scope: RunScope, run: string): string {
 
 /** A run's streamed text, in the order it came. */
 export async function readDeltas(site: Site, scope: RunScope, run: string): Promise<TraceDelta[]> {
-  return (await readLines(deltasPath(site, scope, run))) as TraceDelta[];
+  return (await readLines(site.disk, deltasPath(site, scope, run))) as TraceDelta[];
 }
 
 export function folderTrace(site: Site, appender: Appender, log: Log): TracePort {

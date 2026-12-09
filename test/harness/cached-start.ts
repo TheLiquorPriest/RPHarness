@@ -20,7 +20,8 @@
 //   says it), with the headers that key a provider's cache, is as in that call before.
 // - `extends`: within a turn, it is the agent's call before it whole, with what came after; at a
 //   moment, it is that call up to where the moment changes it: a thing let go or brought back, up to
-//   the thing; a compaction, up to the end of the host's history; a handoff, up to the end of the
+//   the thing; a thing handed again (`replaced`), up to the thing, whose place then holds its
+//   `replaced` line, which names it, with its new copy after all the call before held; a compaction, up to the end of the host's history; a handoff, up to the end of the
 //   opening. A fork's first call is the call that asked for it whole.
 // - `front`: an agent's first call of a later turn shares, with one of its calls of the turns before,
 //   the opening and the host's history through the front, the last message it shares with the turn
@@ -242,6 +243,11 @@ function sharedParts(a: readonly Part[], b: readonly Part[]): number {
   return n;
 }
 
+/** The name a thing of a window given by name is laid under (`given:file:plan.md` is laid as `file:plan.md`). */
+function givenName(item: string): string {
+  return item.startsWith("given:") ? item.slice("given:".length) : item;
+}
+
 /** The first part of `parts` that holds `text`, as JSON writes it; -1 for none. */
 function holding(parts: readonly Part[], text: string): number {
   const written = JSON.stringify(text).slice(1, -1);
@@ -252,6 +258,8 @@ function holding(parts: readonly Part[], text: string): number {
 export type Moment =
   /** Things of the agent's window let go, or brought back: `items` are their ids (`call:<id>` for a call's result). */
   | { kind: "let-go" | "bring-back"; items: readonly string[] }
+  /** Things of the agent's window handed again (a pinned file that changed): `items` are their ids (`given:<name>`); each copy before left for the `replaced` line. */
+  | { kind: "replaced"; items: readonly string[] }
   /** The session's own work summarized. */
   | { kind: "compaction" }
   /** The agent's note put in place of everything after its opening block. */
@@ -298,7 +306,10 @@ export function callsOf(records: readonly TraceRecord[], turns: readonly string[
   for (const record of records) {
     const event = record.event;
     const agent = agentOf(record);
-    if (event.kind === "window" && (event.action === "let_go" || event.action === "restore" || event.action === "handoff")) {
+    if (event.kind === "window" && event.action === "replaced") {
+      const was = pending.get(agent);
+      pending.set(agent, was?.kind === "replaced" ? { kind: "replaced", items: [...was.items, ...event.items.map((item) => item.id)] } : was ?? { kind: "replaced", items: event.items.map((item) => item.id) });
+    } else if (event.kind === "window" && (event.action === "let_go" || event.action === "restore" || event.action === "handoff")) {
       const was = pending.get(agent);
       if (event.action === "handoff" || was?.kind === "handoff") pending.set(agent, { kind: "handoff" });
       else pending.set(agent, { kind: event.action === "let_go" ? "let-go" : "bring-back", items: [...(was !== undefined && "items" in was ? was.items : []), ...event.items.map((item) => item.id)] });
@@ -378,6 +389,18 @@ export function cachedStart(requests: readonly Wired[], played?: Played): Findin
     }
     if (played.calls[base]!.turn === turn) {
       // Up to where the moment before it changes it, or whole. A call's result let go or brought back changes from the part after the call's own, which stays.
+      if (moment?.kind === "replaced") {
+        // Up to the first copy handed again: that part holds its `replaced` line, which names the thing, and its new copy stands after all the call before held.
+        const places = moment.items.map((item) => ({ item, at: holding(before.parts, givenName(item)) }));
+        const upTo = Math.min(...places.map(({ at }) => at));
+        if (upTo < 0) found("extends", `request ${base} holds none of the things handed again before it`);
+        else if (shared < upTo) found("extends", `it shares ${shared} parts with request ${base}, its agent's call before it, where it must share ${upTo} (a thing handed again came between)`);
+        for (const { item, at } of places) {
+          if (at >= 0 && holding(r.parts.slice(at, at + 1), item) < 0) found("extends", `its part ${at}, where ${item} stood in request ${base}, holds no line naming it`);
+          if (holding(r.parts.slice(before.parts.length), givenName(item)) < 0) found("extends", `${item} is not handed again after all request ${base} held`);
+        }
+        continue;
+      }
       const upTo =
         moment === undefined ? before.parts.length
         : moment.kind === "handoff" ? before.opening

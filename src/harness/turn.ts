@@ -15,6 +15,8 @@
 // Blocks 2 to 4 are placed when the lead's definition is given them (`prompt:*`, `session:carry`,
 // `briefing`). Anything else it is given by name is found as a sub-agent's is, and placed after the
 // briefing, laid out by the given part.
+import type { Watches } from "./watches";
+import { layAgain, pinsAgain } from "./pins";
 import { type Context, withAbortSignal } from "@earendil-works/chord/context";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Api, AssistantMessage, Model, ThinkingContent } from "@earendil-works/pi-ai";
@@ -272,6 +274,8 @@ export interface TurnCore {
   fields: PartFields;
   /** The root sessions' seats (build 2): the turn's agents run on its session's, kept where the host gives it a place, else in memory. */
   seats: Seats;
+  /** The watches on the files guidance is loaded from: what is read before each request is read again only where they say a file changed. None: it is read every time. */
+  watches?: Watches;
   /** The chat's standing sessions: the turn's run is the cause of the stretches its words wake, and its lead is the session `<its definition>` while it works. */
   standing: Standing;
   /** The process's shared windows, which every run of the harness reaches its windows through. None: the turn's have their own. */
@@ -930,8 +934,10 @@ export class Turn {
     this.#facts = facts;
     // The rules go on from what they remembered where this run starts in the session file, or at the turn it follows in the scene before, so a swipe starts where the attempt it replaces did, and a continue where its turn left off.
     const memory = await memoryAt(session, env, scope, file.log, from, req.parent);
+    const watches = this.#c.watches;
     const rules = await guidance.ruleRun({
       facts,
+      ...(watches !== undefined ? { fresh: (read) => watches.fresh(scope, read) } : {}),
       ...(settings.ruleWindow !== undefined ? { window: settings.ruleWindow } : {}),
       patternTime: settings.patternTime,
       // A rule's glob of tools matches a tool by a name it bore before that no tool of the run bears now, as the registry knows them.
@@ -980,6 +986,7 @@ export class Turn {
     const shared = { ...this.#teamShared, places: new PlaceLine(settings.subAgents.agentsAtOnce) };
     const teamDeps: TeamDeps = {
       env: this.#env,
+      ...(this.#c.watches !== undefined ? { watches: this.#c.watches } : {}),
       // A dropped agent's pictures do not go with the reply; their files stay.
       dropped: (agent) => this.#unsend(agent.id),
       trace: this.#trace,
@@ -1351,7 +1358,21 @@ export class Turn {
     this.#thoughts = this.#seat?.seat.kept !== true && places.turn !== undefined ? `${places.turn}${THINKING_FILE}` : undefined;
     const channel = this.#thoughts === undefined ? made : endsWatched(made, (message) => (this.#thought = message.content.filter((part): part is ThinkingContent => part.type === "thinking")));
     this.#channels.push(channel);
+    // Each file pinned for the lead, handed again before its next request where it changed (4.103): read as it was at the start, laid by the given part after its work so far, in the place of the copy before it in its window.
+    const watching = this.#c.watches;
+    const handedAgain =
+      watching === undefined
+        ? undefined
+        : pinsAgain({
+            watches: watching,
+            scope,
+            handed: givenFound,
+            pins: wanted.filter((item) => item.from === "pin").map((item) => item.ref),
+            find: async (names) => await this.#given(guidance, this.#lead, names.map((ref) => ({ ref, from: "again" as const })), slice),
+            lay: async (again) => layAgain(again, template(await guidance.part(GIVEN_PART)), leadWindow, env.clock.now()),
+          });
     const leadOptions: Omit<RunnerOptions, "loop"> = {
+      ...(handedAgain !== undefined ? { again: handedAgain } : {}),
       agent: this.#lead,
       trace: this.#trace,
       model: model.model,
@@ -1543,7 +1564,7 @@ export class Turn {
     wanted: readonly Wanted[],
     slice: (ref: string, reader: AgentRef) => Promise<string | undefined>,
     atHand?: { slices: (kind: string, reader: AgentRef) => Promise<KindSlice[]>; holds(thing: string): boolean },
-  ): Promise<{ text: string; handed: string[]; found: HandedText[] }> {
+  ): Promise<{ text: string; handed: string[]; found: HandedText[]; missing: string[] }> {
     const [layout, delegation] = await Promise.all([guidance.part(GIVEN_PART), guidance.part(DELEGATION_PART)]);
     const given = await attach({ env: this.#env, scope: this.scope, lines: lines(delegation), most: this.#settings.perCall, moment: { task: "" }, slice, ...(atHand !== undefined ? { slices: atHand.slices, atHand: true as const } : {}), ...this.#sharedText() }, reader, wanted);
     // A slice of a kind given at hand that the reader's window holds already is that thing: nothing is laid twice.
@@ -1551,8 +1572,8 @@ export class Turn {
     const handed = given.blocks.map((block) => block.name);
     const found = given.blocks.map((block): HandedText => ({ name: block.name, text: block.text, ...(block.thing !== undefined ? { thing: block.thing } : {}), ...(block.title !== undefined ? { title: block.title } : {}), ...(block.slice !== undefined ? { slice: block.slice } : {}), ...(block.atHand === true ? { atHand: {} } : {}) }));
     const part = template(layout);
-    if (part === undefined) return { text: joined(given.blocks.map((block) => block.text)), handed, found };
-    return { text: joined([part.render({ ...(given.blocks.length > 0 ? { attachments: headed(found) } : {}), ...(given.missing.length > 0 ? { missing: given.missing } : {}) }).text]), handed, found };
+    if (part === undefined) return { text: joined(given.blocks.map((block) => block.text)), handed, found, missing: given.missing };
+    return { text: joined([part.render({ ...(given.blocks.length > 0 ? { attachments: headed(found) } : {}), ...(given.missing.length > 0 ? { missing: given.missing } : {}) }).text]), handed, found, missing: given.missing };
   }
 
   /** What an agent of a definition runs on and is held to in `run` (the general run where none is named), by the one order over the turn's files (`runMeans`). */
@@ -2577,7 +2598,22 @@ export class Turn {
     const window = await this.#windows?.open(ref, { session, placed: start.things, ratio: counted, rescue: rescueOf(gate, ref) });
     const parts = partsOf({ prompt: { at: promptAt, turn: this.#prompt }, given: [...givenFound, ...start.attached] });
     const loop = await this.#own(ref);
+    // Each file pinned for the writer, handed again before its next request where it changed (4.103), as the lead's are.
+    const watching = this.#c.watches;
+    const writerSlice = promptSlice(async () => this.#prompt, guidance, this.#reading());
+    const handedAgain =
+      watching === undefined
+        ? undefined
+        : pinsAgain({
+            watches: watching,
+            scope: this.scope,
+            handed: givenFound,
+            pins: wanted.filter((item) => item.from === "pin").map((item) => item.ref),
+            find: async (names) => await this.#given(guidance, ref, names.map((item) => ({ ref: item, from: "again" as const })), writerSlice),
+            lay: async (again) => layAgain(again, template(await guidance.part(GIVEN_PART)), window, this.#c.env.clock.now()),
+          });
     const runner = new AgentRunner({
+      ...(handedAgain !== undefined ? { again: handedAgain } : {}),
       agent: ref,
       trace: this.#trace,
       model: model.model,

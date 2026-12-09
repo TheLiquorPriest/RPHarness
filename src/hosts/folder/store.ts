@@ -5,17 +5,16 @@
 // at every other port. Changes to one key run one at a time. Its typed part for the job records
 // (`jobs.ts`) is kept in `host/user/<hash>/jobs/`.
 
-import { readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { JsonValue, StorePort, UserScope } from "../../contract/index";
-import { codeOf, readJson, Serial, writeJson } from "./disk";
+import { readJson, writeJson } from "./disk";
 import { folderJobs } from "./jobs";
 import type { Site } from "./site";
 
 const SEGMENT = /^[A-Za-z0-9._-]+$/;
 
 export function folderStore(site: Site): StorePort {
-  const serial = new Serial();
+  const disk = site.disk;
 
   async function fileOf(scope: UserScope, key: string): Promise<string> {
     const segments = key.split("/");
@@ -24,44 +23,41 @@ export function folderStore(site: Site): StorePort {
   }
 
   async function keys(folder: string, prefix: string): Promise<string[]> {
-    let found;
-    try {
-      found = await readdir(folder, { withFileTypes: true });
-    } catch (error) {
-      if (codeOf(error) === "ENOENT") return [];
-      throw error;
-    }
     const out: string[] = [];
-    for (const d of found) {
-      if (d.isDirectory()) out.push(...(await keys(join(folder, d.name), `${prefix}${d.name}/`)));
-      else if (d.isFile() && d.name.endsWith(".json") && SEGMENT.test(d.name)) out.push(`${prefix}${d.name.slice(0, -".json".length)}`);
+    for (const d of (await disk.list(folder)) ?? []) {
+      if (d.kind === "directory") out.push(...(await keys(join(folder, d.name), `${prefix}${d.name}/`)));
+      else if (d.kind === "file" && d.name.endsWith(".json") && SEGMENT.test(d.name)) out.push(`${prefix}${d.name.slice(0, -".json".length)}`);
     }
     return out;
   }
 
   // Each member is async, so a refused scope or a key that is none is a rejection, as a failed write is.
   return {
-    get: async (scope, key) => (await readJson(await fileOf(scope, key))) as JsonValue | undefined,
+    get: async (scope, key) => (await readJson(disk, await fileOf(scope, key))) as JsonValue | undefined,
 
-    set: async (scope, key, value) => {
-      const file = await fileOf(scope, key);
-      await serial.run(file, () => writeJson(file, value));
-    },
+    // Each change takes its place as it is asked, before its file is found, so changes of one key run in the order asked.
+    set: (scope, key, value) =>
+      disk.inOrder(async (place) => {
+        const file = await fileOf(scope, key);
+        await place.one(file, () => writeJson(disk, file, value));
+      }),
 
-    update: async (scope, key, change) => {
-      const file = await fileOf(scope, key);
-      return serial.run(file, async () => {
-        const next = change((await readJson(file)) as JsonValue | undefined);
-        if (next === undefined) await rm(file, { force: true });
-        else await writeJson(file, next);
-        return next;
-      });
-    },
+    update: (scope, key, change) =>
+      disk.inOrder(async (place) => {
+        const file = await fileOf(scope, key);
+        return place.one(file, async () => {
+          const next = change((await readJson(disk, file)) as JsonValue | undefined);
+          if (next === undefined) await disk.remove(file, true);
+          else await writeJson(disk, file, next);
+          return next;
+        });
+      }),
 
-    delete: async (scope, key) => {
-      const file = await fileOf(scope, key);
-      await serial.run(file, () => rm(file, { force: true }));
-    },
+    delete: (scope, key) =>
+      disk.inOrder(async (place) => {
+        const file = await fileOf(scope, key);
+        await place.one(file, () => disk.remove(file, true));
+      }),
 
     list: async (scope, prefix) => (await keys(join(await site.userFolder(scope), "store"), "")).filter((k) => k.startsWith(prefix)),
 

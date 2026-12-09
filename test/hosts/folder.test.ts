@@ -3,21 +3,33 @@
 // kit failing hosts wrapped to break the jail, or to answer differently from one turn to the next.
 
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { AgentRef, Scope, ToolCtx, TraceRecord } from "../../src/contract/index";
 import { createFolderHost, type FolderHost } from "../../src/hosts/folder/index";
 import { hitsOf } from "../../src/testing/kit/context";
-import { KIT_SEED, runContractKit } from "../../src/testing/kit/index";
+import { KIT_SEED, runContractKit, runKitEnv } from "../../src/testing/kit/index";
+import { type ExecutionEnv, machineEnv } from "../../src/hosts/disk";
 import { FOLDER_GIVES, folderKitFactory, KIT_MANIFEST, levelDir, makeFolderHost } from "./folder-kit";
 
 runContractKit("folder host", folderKitFactory, FOLDER_GIVES);
+runKitEnv("folder host", (cwd) => machineEnv({ cwd }));
 
 const scope = KIT_SEED.scope;
 const agentA: AgentRef = { id: "kit-a", definition: "character", parent: "kit-lead" };
 const agentB: AgentRef = { id: "kit-b", definition: "gm", parent: "kit-lead" };
+/** Whether the disk the tests run on ignores case in names: a file made under one spelling is found under another. */
+const IGNORES_CASE = await (async () => {
+  const dir = await mkdtemp(join(tmpdir(), "rph-case-"));
+  try {
+    await writeFile(join(dir, "Case"), "");
+    return await stat(join(dir, "case")).then(() => true, () => false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+})();
 
 describe("folder host", () => {
   let place: string;
@@ -52,6 +64,68 @@ describe("folder host", () => {
     expect(hitsOf(await host.files.find(scope, { by: "grep", pattern: "oil store" }))).toEqual([]);
   });
 
+  test("a link swapped in between the look at a path and its read is not read through: a folder of the path, or the file itself, for read, bytes and grep", async () => {
+    await mkdir(join(place, "elsewhere"));
+    await writeFile(join(place, "elsewhere", "note.md"), "The keeper hid the key in the oil store.\n");
+    const global = levelDir(place, KIT_SEED, "global");
+    await mkdir(join(global, "swap"));
+    await writeFile(join(global, "swap", "note.md"), "The lamp is lit.\n");
+    /** The swap another hand makes as the read is made, after the look: the folder, or the file, made a link out of the view. */
+    let swap: (() => Promise<void>) | undefined;
+    const folder = async (): Promise<void> => {
+      await rename(join(global, "swap"), join(global, "swap-real"));
+      await symlink(join(place, "elsewhere"), join(global, "swap"));
+    };
+    const file = async (): Promise<void> => {
+      await rename(join(global, "swap", "note.md"), join(global, "swap", "note-real.md"));
+      await symlink(join(place, "elsewhere", "note.md"), join(global, "swap", "note.md"));
+    };
+    const back = async (): Promise<void> => {
+      if ((await lstat(join(global, "swap"))).isSymbolicLink()) {
+        await rm(join(global, "swap"));
+        await rename(join(global, "swap-real"), join(global, "swap"));
+      }
+      if ((await lstat(join(global, "swap", "note.md"))).isSymbolicLink()) {
+        await rm(join(global, "swap", "note.md"));
+        await rename(join(global, "swap", "note-real.md"), join(global, "swap", "note.md"));
+      }
+    };
+    const machine = machineEnv();
+    const racing: ExecutionEnv = new Proxy(machine, {
+      get(target, key, receiver) {
+        const value = Reflect.get(target, key, receiver);
+        if (typeof value !== "function") return value;
+        if (key !== "readBinaryFile" && key !== "openBinaryReader" && key !== "readTextFile") return value.bind(target);
+        return async (path: string, ...rest: unknown[]) => {
+          if (swap !== undefined && path.endsWith(join("swap", "note.md"))) {
+            const made = swap;
+            swap = undefined;
+            await made();
+          }
+          return (value as (...args: unknown[]) => unknown).call(target, path, ...rest);
+        };
+      },
+    });
+    await host.close();
+    host = await createFolderHost({ dir: place, user: KIT_SEED.scope.user, env: racing });
+    const seen: Record<string, string | null> = {};
+    for (const [where, made] of [["folder", folder], ["file", file]] as const) {
+      swap = made;
+      const read = await host.files.read(scope, "@global/swap/note.md");
+      seen[`${where} read`] = read.status === "read" ? read.text : null;
+      await back();
+      swap = made;
+      const bytes = await host.files.readBytes(scope, "@global/swap/note.md");
+      seen[`${where} bytes`] = bytes.status === "bytes" ? new TextDecoder().decode(bytes.data) : null;
+      await back();
+      swap = made;
+      const grep = await host.files.find(scope, { by: "grep", pattern: "oil store", path: "@global/swap" });
+      seen[`${where} grep`] = hitsOf(grep).map((hit) => hit.text ?? "").join("") || null;
+      await back();
+    }
+    expect(Object.values(seen).filter((text) => text?.includes("oil store") === true)).toEqual([]);
+  });
+
   test("another chat, the levels' own chats, the shipped folder and the host's records are outside the view", async () => {
     await mkdir(join(levelDir(place, KIT_SEED, "character"), "other-chat"), { recursive: true });
     await writeFile(join(levelDir(place, KIT_SEED, "character"), "other-chat", "AGENTS.md"), "Another chat's guidance.\n");
@@ -68,6 +142,27 @@ describe("folder host", () => {
   });
 
   test("a folder hidden from the view stays hidden under any spelling of its name, for read, list, glob and grep", async () => {
+    await hiddenUnderAnySpelling(host);
+  });
+
+  // Linux's realpath keeps the spelling it is given on a disk that folds case (a folder with `chattr +F`), which this machine cannot make: an environment whose canonical path keeps the spelling given stands in for it, so that only the folders' identity on the disk (device and number) can tell the spellings for one folder.
+  const byIdentity = "a folder hidden from the view stays hidden under any spelling where the disk folds case and the canonical path keeps the spelling given: it is told by its identity on the disk";
+  test.skipIf(!IGNORES_CASE)(IGNORES_CASE ? byIdentity : `${byIdentity} (skipped: this disk tells case apart)`, async () => {
+    const machine = machineEnv();
+    const spelled: ExecutionEnv = new Proxy(machine, {
+      get(target, key, receiver) {
+        if (key === "canonicalPath") return async (path: string) => ({ ok: true, value: path });
+        const value = Reflect.get(target, key, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    await host.close();
+    host = await createFolderHost({ dir: place, user: KIT_SEED.scope.user, env: spelled });
+    await hiddenUnderAnySpelling(host);
+  });
+
+  /** The case of a folder hidden from the view, on `host` over `place`. */
+  async function hiddenUnderAnySpelling(host: FolderHost): Promise<void> {
     const notes = join(levelDir(place, KIT_SEED, "character"), "other-chat", "persistent-workspace");
     await mkdir(notes, { recursive: true });
     await writeFile(join(notes, "vault.md"), "The vault opens to the word quillfeather.\n");
@@ -86,7 +181,7 @@ describe("folder host", () => {
       expect({ defaults, text: read.status === "read" ? read.text : null }).toEqual({ defaults, text: null });
     }
     expect(hitsOf(await host.files.find(scope, { by: "grep", pattern: "quillfeather", path: "@global/" }))).toEqual([]);
-  });
+  }
 
   test("dropping an agent's writes puts back what it wrote this turn, and keeps a file someone changed after it", async () => {
     const threads = "persistent-workspace/story/threads.md";
@@ -110,6 +205,18 @@ describe("folder host", () => {
     // Dropping again finds nothing more to put back.
     await host.events.dropStaged(scope, agentA);
     expect(await host.files.read(scope, threads)).toMatchObject({ text: seeded });
+  });
+
+  // Where the disk tells case apart the two spellings are two files, and there is nothing to hold.
+  const twoSpellings = "two agents' edits of one file under two spellings of its name both land, on a disk that ignores case";
+  test.skipIf(!IGNORES_CASE)(IGNORES_CASE ? twoSpellings : `${twoSpellings} (skipped: this disk tells case apart)`, async () => {
+    await host.files.write(scope, "persistent-workspace/Tally.md", { op: "write", text: "one\ntwo\n" }, agentA);
+    const edits = await Promise.all([
+      host.files.write(scope, "persistent-workspace/Tally.md", { op: "edit", old: "one", new: "ONE" }, agentA),
+      host.files.write(scope, "persistent-workspace/tally.md", { op: "edit", old: "two", new: "TWO" }, agentB),
+    ]);
+    expect(edits.map((e) => e.status)).toEqual(["written", "written"]);
+    expect(await readFile(join(chatDir(), "persistent-workspace", "Tally.md"), "utf8")).toBe("ONE\nTWO\n");
   });
 
   test("the tools listed when a session begins hold for it, across a new host; a new session sees the manifest as it is", async () => {
@@ -162,6 +269,14 @@ describe("folder host", () => {
     expect((await stat(join(place, "host", "user", createHash("sha256").update(scope.user).digest("hex"), "secrets"))).mode & 0o777).toBe(0o700);
     const anywhere = await host.files.find(scope, { by: "grep", pattern: "sk-kit", path: "@global/" });
     expect(hitsOf(anywhere)).toEqual([]);
+  });
+
+  test("a secrets folder that was there before, open to others, is its owner's alone after a save", async () => {
+    const folder = join(place, "host", "user", createHash("sha256").update(scope.user).digest("hex"), "secrets");
+    await mkdir(folder, { recursive: true });
+    await chmod(folder, 0o755);
+    await host.models.saveSecrets(scope, { v: 1 as const, keys: { "kit-conn": "sk-kit-0000000000000000" }, signins: {} });
+    expect([(await stat(folder)).mode & 0o777, (await stat(join(folder, "secrets.json"))).mode & 0o777]).toEqual([0o700, 0o600]);
   });
 
   test("lore is read as its reader may know it: a character reads what anyone may know, what it is named for, and what is behind a gate that holds", async () => {

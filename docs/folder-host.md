@@ -53,8 +53,25 @@ A tool with a `command` runs it as you with its arguments as JSON on stdin, once
 answer is the result. From the command line only such tools run (a program that embeds the folder
 host gives the others their handlers).
 
-`host/config.json`: `{ "files": { "findHits": 200, "grepBytes": 1048576, "grepLineChars": 1000, "listDepth": 1 }, "search": { "hits": 20, "snippetChars": 80 }, "tools": { "commandTimeoutSeconds": 30, "maxAnswerBytes": 1048576 }, "web": { "address": "https://…" } }`;
-each left out keeps the number shown. The web searcher is asked `GET <address>?q=<words>&limit=<n>` and
+`host/config.json`: `{ "files": { "findHits": 200, "grepBytes": 1048576, "grepLineChars": 1000, "listDepth": 1, "flushFolders": true, "watchMaxFolders": 10000, "watchPollMs": 2000 }, "search": { "hits": 20, "snippetChars": 80 }, "tools": { "commandTimeoutSeconds": 30, "maxAnswerBytes": 1048576 }, "web": { "address": "https://…" } }`;
+each left out keeps the number shown. Three of `files` make the host's disk and are read once, as the
+host is made:
+
+- `flushFolders`: whether a folder is flushed after a file is written whole in it, so that the new
+  file is still there after a power loss (on by default; off writes faster, and a power loss may then
+  give back the old file).
+- `watchMaxFolders`: the most folders a watch on the agents' files may stand over; a watch over more
+  is not set, or stops where its folders grow past it, and its files are read again before each
+  request, as without a watch.
+- `watchPollMs`: how often a watch that can only look at the files again and again looks, in
+  milliseconds (a network disk; such a watch is kept only where `files.watchPolling` is on).
+
+Every file the host reads or writes goes through Pi's environment (`createFolderHost({ env })`, this
+machine's `machineEnv` when it is left out) and `hostDisk` ([hosts.md](hosts.md), A host's files on
+Pi's environment): what it is asked to change in a file is done in the order it was asked, a file is
+written whole with mode 0644 (a secret 0600, its folder 0700, whatever mode that folder had), and a
+read is of the file the view's look found, never of a link swapped in since. Its file port gives a
+watch (`FilesPort.watch`), Pi's watch over the view's paths. The web searcher is asked `GET <address>?q=<words>&limit=<n>` and
 answers a JSON list of `{ "url", "title", "snippet" }`.
 
 ## The command line

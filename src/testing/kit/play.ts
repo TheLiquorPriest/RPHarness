@@ -4,12 +4,13 @@
 // host's whole environment, each definition answering from a script of its own, the trace recorded
 // on its way to the host's. Every name and text is invented.
 
-import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ApprovalAsk, ApprovalSettled, ApprovalsPort, Environment, Harness, JsonObject, LanePermission, NamesPort, PromptMessage, ReplyError, ReplySink, Scope, TraceEvent, TraceRecord, TurnOutcome, Usage } from "../../contract/index";
 import { createHarness } from "../../harness/index";
 import { SHIPPED_GUIDANCE } from "../../harness/shipped";
+import { hostDisk, machineEnv } from "../../hosts/disk";
 import { type Answer, scriptedModel, type ScriptedModel, scriptedSource } from "../rig/index";
 import { expect, test } from "bun:test";
 import type { KitFactory, KitHost } from "./context";
@@ -34,6 +35,8 @@ export interface KitGives {
   windows?: true;
   /** `FilesPort.carried`, which gives the seed's carried keys (`KitSeed.carried`). */
   carried?: true;
+  /** `FilesPort.watch`, whose reports the kit waits for. */
+  watch?: true;
   /** Questions kept by the host (`ApprovalsPort.asked` answering none), and the means to set a lane's setting and a write tool of the host's on a lane to call. */
   approvals?: KitApprovals;
 }
@@ -70,13 +73,13 @@ export const KIT_DEFINITIONS: readonly KitFile[] = [
   definition("kit-teller", "tools: [listen]\ngiven: [prompt:*]\n", "The kit's teller: it tells the story from what the chat sent."),
 ];
 
-/** Every file of a folder, by its path below it, dotted folders too. */
-async function filesUnder(root: string, at = ""): Promise<{ path: string; text: string }[]> {
+/** Every file of a folder of this machine's (RPH's own shipped files), by its path below it, dotted folders too, read through Pi's environment of this machine. */
+async function filesUnder(root: string, at = "", disk = hostDisk(machineEnv(), { flushFolders: false })): Promise<{ path: string; text: string }[]> {
   const out: { path: string; text: string }[] = [];
-  for (const entry of await readdir(join(root, at), { withFileTypes: true })) {
+  for (const entry of (await disk.list(join(root, at))) ?? []) {
     const path = at === "" ? entry.name : `${at}/${entry.name}`;
-    if (entry.isDirectory()) out.push(...(await filesUnder(root, path)));
-    else if (entry.isFile()) out.push({ path, text: await readFile(join(root, path), "utf8") });
+    if (entry.kind === "directory") out.push(...(await filesUnder(root, path, disk)));
+    else if (entry.kind === "file") out.push({ path, text: (await disk.text(join(root, path))) ?? "" });
   }
   return out;
 }
@@ -289,6 +292,7 @@ const PORT_NAMES: Record<keyof KitGives, string> = {
   played: "`NamesPort.played`",
   windows: "`Places.windows`",
   carried: "`FilesPort.carried`",
+  watch: "`FilesPort.watch`",
   approvals: "questions the host keeps, with a lane to set and a write tool on it (`KitGives.approvals`)",
 };
 
@@ -322,8 +326,9 @@ export function gaveCases(make: KitFactory, gives: KitGives): void {
         played: env.names?.played !== undefined,
         windows: places.windows !== undefined,
         carried: env.files.carried !== undefined,
+        watch: env.files.watch !== undefined,
       };
-      const declared = { standing: gives.standing === true, line: gives.line === true, source: gives.source === true, played: gives.played === true, windows: gives.windows === true, carried: gives.carried === true };
+      const declared = { standing: gives.standing === true, line: gives.line === true, source: gives.source === true, played: gives.played === true, windows: gives.windows === true, carried: gives.carried === true, watch: gives.watch === true };
       expect(given).toEqual(declared);
       if (gives.line === true) expect(host.plays).toBeDefined();
     } finally {

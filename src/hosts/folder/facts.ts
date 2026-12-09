@@ -13,7 +13,7 @@ import type { Site } from "./site";
 export async function folderFacts(site: Site): Promise<FactsPort> {
   const path = join(site.host, "facts.json");
   const load = async (): Promise<FactsDoc> => {
-    const value = await readJson(path);
+    const value = await readJson(site.disk, path);
     return value === undefined ? { defs: [], values: {} } : factsDoc(path, value);
   };
   const defs: FactDef[] = (await load()).defs;

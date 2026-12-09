@@ -4,7 +4,7 @@
 
 import { join } from "node:path";
 import type { Clock, PromptMap, PromptMessage, PromptPort, RawLayout, RawMessage, RawPart, Scope } from "../../contract/index";
-import { readJson, textHash, writeJson, writeWhole } from "./disk";
+import { readJson, textHash, writeJson } from "./disk";
 import type { GivenPrompt, KeptMap } from "./shape";
 import { givenPrompt, keptMap } from "./shape";
 import type { Site } from "./site";
@@ -17,7 +17,7 @@ export function promptPath(site: Site, chat: string, turn: string): string {
 /** The prompt given for a turn; undefined when none was. */
 export async function readGiven(site: Site, chat: string, turn: string): Promise<GivenPrompt | undefined> {
   const path = promptPath(site, chat, turn);
-  const value = await readJson(path);
+  const value = await readJson(site.disk, path);
   return value === undefined ? undefined : givenPrompt(path, value);
 }
 
@@ -67,22 +67,28 @@ export function folderPrompt(site: Site, clock: Clock): PromptPort {
       const chat = await site.chat(scope);
       if (chat.preset === null) return undefined;
       const path = mapPath(chat.preset.id);
-      const value = await readJson(path);
+      const value = await readJson(site.disk, path);
       return value === undefined ? undefined : keptMap(path, value).map;
     },
 
-    async saveMap(scope, map: PromptMap, by) {
-      site.check(scope);
-      const kept: KeptMap = { map, learnedBy: by, at: clock.now() };
-      await writeJson(mapPath(map.preset.id), kept);
-      // The chat's readable view of the map it now runs under (§5 l.422), generated, never edited by an agent.
-      const lines = [`# Prompt map of ${map.preset.name ?? map.preset.id}`, "", ...map.slices.map((slice) => `- ${slice.marker} (${slice.kind}): ${slice.line}`), ""];
-      await writeWhole(join(await site.chatFolder(scope), "PROMPT-MAP.md"), lines.join("\n"));
+    saveMap(scope, map: PromptMap, by) {
+      // The map and the chat's view of it take their turns in the place it was saved in.
+      return site.disk.inOrder(async (place) => {
+        site.check(scope);
+        const kept: KeptMap = { map, learnedBy: by, at: clock.now() };
+        // The chat's readable view of the map it now runs under (§5 l.422), generated, never edited by an agent.
+        const lines = [`# Prompt map of ${map.preset.name ?? map.preset.id}`, "", ...map.slices.map((slice) => `- ${slice.marker} (${slice.kind}): ${slice.line}`), ""];
+        const files = [mapPath(map.preset.id), join(await site.chatFolder(scope), "PROMPT-MAP.md")] as const;
+        const [saved, view] = await place.turns(files);
+        await saved!.run(() => writeJson(site.disk, files[0], kept));
+        await view!.run(() => site.disk.replace(files[1], lines.join("\n")));
+      });
     },
 
     async saveLocated(scope, located) {
       site.check(scope);
-      await writeJson(join(site.turnRecords(scope.chat, turnOf(scope)), "located.json"), located);
+      const file = join(site.turnRecords(scope.chat, turnOf(scope)), "located.json");
+      await site.disk.one(file, () => writeJson(site.disk, file, located));
     },
   };
 }

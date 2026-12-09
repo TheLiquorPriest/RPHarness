@@ -1,10 +1,12 @@
 // The kit's cases for the file port (§5, §5.1): layers in load order, exact reads, finding, the
 // three kinds, writes where agents may write, and refusal of everything else, which changes nothing;
-// and a read that names no chat, which sees the levels every chat shares alone.
+// and a read that names no chat, which sees the levels every chat shares alone; and, where the host
+// gives it, the watch: a change reported by its view path, and only what the view holds.
 
 import { randomUUID } from "node:crypto";
 import { expect, test } from "bun:test";
-import type { AgentRef, FileOp, LayerLevel, Scope, UserScope, Writer } from "../../contract/index";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { AgentRef, FileChange, FileOp, FilesPort, FileWatcher, LayerLevel, Scope, UserScope, WatchTarget, Writer } from "../../contract/index";
 import type { KitContext } from "./context";
 import { foundOf, hitsOf, KIT_OTHER_USER, landed, mountOf, sha256, unlessRefused, viewPicture } from "./context";
 import { definitionSkills } from "../../harness/skills";
@@ -28,6 +30,39 @@ function withoutTurn(ctx: KitContext<"files">): Scope {
 
 /** The agent the kit writes as: a sub-agent of the turn's lead. */
 export const KIT_AGENT: AgentRef = { id: "kit-agent-1", definition: "kit-scribe", parent: "kit-lead" };
+
+/** How long the kit waits for a watch to report a change before it holds that none came: Pi reports one within about two seconds where the watch is native. The wait ends at the report; it is the platform's watch that is tested, so no clock of the kit's own can stand in for it. */
+const WATCH_WAIT_MS = 10_000;
+
+/** A watch of `targets`, and a wait for its first report that touches `path` (a report of `path` or of a folder above it), or of everything (`overflow`). */
+async function watching(files: FilesPort, scope: Scope | UserScope, targets: readonly WatchTarget[]): Promise<{ watcher: FileWatcher; reported: (path: string) => Promise<boolean>; changes: FileChange[] }> {
+  const changes: FileChange[] = [];
+  const waiting = new Set<() => void>();
+  const watch = files.watch;
+  if (watch === undefined) throw new Error("The host gives no watch.");
+  const made = await watch.call(files, scope, targets, (change) => {
+    changes.push(change);
+    for (const wake of waiting) wake();
+  });
+  if ("status" in made) throw new Error(`The watch was refused: ${made.reason}.`);
+  const touches = (path: string) => changes.some((c) => c.kind === "overflow" || (c.kind === "paths" && c.paths.some((p) => p === path || path.startsWith(p === "" || p.endsWith("/") ? p : `${p}/`))));
+  const reported = (path: string): Promise<boolean> =>
+    new Promise((resolve) => {
+      if (touches(path)) return resolve(true);
+      const timer = setTimeout(() => {
+        waiting.delete(wake);
+        resolve(false);
+      }, WATCH_WAIT_MS);
+      const wake = () => {
+        if (!touches(path)) return;
+        clearTimeout(timer);
+        waiting.delete(wake);
+        resolve(true);
+      };
+      waiting.add(wake);
+    });
+  return { watcher: made, reported, changes };
+}
 
 export function fileCases(ctx: KitContext<"files">): void {
   test("the levels come farthest first, the chat's at the agents' root, each reading its own files", async () => {
@@ -476,6 +511,74 @@ export function fileCases(ctx: KitContext<"files">): void {
     expect((await guidance.definitions()).find((one) => one.name === "kit-pilot")).toMatchObject({ name: "kit-pilot", description: "Brings the boats of Vell in past the rocks." });
     expect((await guidance.problems()).filter((problem) => problem.path.includes("kit-pilot"))).toEqual([]);
   });
+
+  caseNeeding(ctx.gives, ["watch"], "the owner's press on a config file is reported by its view path, at the global level under a scope of the user alone and at the chat's", async () => {
+    const layers = await ctx.env.files.layers(ctx.scope);
+    const configs = layers.flatMap((l) => (l.config !== undefined && (l.level === "global" || l.level === "chat") ? [{ level: l.level, path: `${l.mount}${l.config}` }] : []));
+    expect(configs.map((c) => c.level)).toEqual(["global", "chat"]);
+    for (const config of configs) {
+      const scope: Scope | UserScope = config.level === "global" ? { user: ctx.scope.user } : withoutTurn(ctx);
+      const before = await ctx.env.files.read(scope, config.path);
+      const { watcher, reported } = await watching(ctx.env.files, scope, [{ path: config.path }]);
+      try {
+        await ctx.env.files.write(scope, config.path, { op: "write", text: `${before.status === "read" ? before.text : ""}# kit: watched\n` }, "owner");
+        expect({ path: config.path, reported: await reported(config.path) }).toEqual({ path: config.path, reported: true });
+      } finally {
+        await watcher.stop(BACKGROUND_CONTEXT);
+        if (before.status === "read") await ctx.env.files.write(scope, config.path, { op: "write", text: before.text }, "owner");
+        else await ctx.env.files.write(scope, config.path, { op: "delete" }, "owner");
+      }
+    }
+  }, 60_000);
+
+  caseNeeding(ctx.gives, ["watch"], "a watched folder not there at first is reported when an agent's write makes it, by its view path, and nothing outside the targets is", async () => {
+    const places = await ctx.env.files.places(ctx.scope);
+    const folder = `${places.notes}kit-watch-${randomUUID()}/`;
+    const other = `${places.notes}kit-unwatched-${randomUUID()}.md`;
+    const { watcher, reported, changes } = await watching(ctx.env.files, withoutTurn(ctx), [{ path: folder, recursive: true }]);
+    try {
+      await ctx.env.files.write(ctx.scope, other, { op: "write", text: "Not watched.\n" }, KIT_AGENT);
+      await ctx.env.files.write(ctx.scope, `${folder}deep/tide.md`, { op: "write", text: "High at dusk.\n" }, KIT_AGENT);
+      expect(await reported(`${folder}deep/tide.md`)).toBe(true);
+      const told = changes.flatMap((c) => (c.kind === "paths" ? c.paths : []));
+      expect(told.filter((p) => !`${p}/`.startsWith(folder) && !folder.startsWith(`${p}/`))).toEqual([]);
+    } finally {
+      await watcher.stop(BACKGROUND_CONTEXT);
+      await ctx.env.files.write(ctx.scope, `${folder}deep/tide.md`, { op: "delete" }, KIT_AGENT);
+      await ctx.env.files.write(ctx.scope, other, { op: "delete" }, KIT_AGENT);
+    }
+  }, 60_000);
+
+  caseNeeding(ctx.gives, ["watch"], "a watch of a path that leaves the view, or is no path, is refused, and nothing is watched", async () => {
+    const watch = ctx.env.files.watch;
+    if (watch === undefined) throw new Error("The host gives no watch.");
+    const calls: FileChange[] = [];
+    for (const [path, reason] of [[`../kit-escape-${randomUUID()}`, "outside"], ["persistent-workspace\\kit", "invalid"]] as const) {
+      const made = await watch.call(ctx.env.files, ctx.scope, [{ path, recursive: true }], (change) => calls.push(change));
+      expect({ path, made }).toMatchObject({ path, made: { status: "refused", reason } });
+    }
+    const user: UserScope = { user: ctx.scope.user };
+    const made = await watch.call(ctx.env.files, user, [{ path: "persistent-workspace/" }], (change) => calls.push(change));
+    expect(made).toMatchObject({ status: "refused", reason: "outside" });
+    expect(calls).toEqual([]);
+  });
+
+  caseNeeding(ctx.gives, ["watch"], "a stopped watch reports nothing of a change made after it stopped", async () => {
+    const places = await ctx.env.files.places(ctx.scope);
+    const path = `${places.notes}kit-stopped-${randomUUID()}.md`;
+    const stopped = await watching(ctx.env.files, withoutTurn(ctx), [{ path }]);
+    await stopped.watcher.stop(BACKGROUND_CONTEXT);
+    // A second watch of the same file is the clock: once it has reported the write, the stopped one would have too.
+    const clock = await watching(ctx.env.files, withoutTurn(ctx), [{ path }]);
+    try {
+      await ctx.env.files.write(ctx.scope, path, { op: "write", text: "After the stop.\n" }, KIT_AGENT);
+      expect(await clock.reported(path)).toBe(true);
+      expect(stopped.changes).toEqual([]);
+    } finally {
+      await clock.watcher.stop(BACKGROUND_CONTEXT);
+      await ctx.env.files.write(ctx.scope, path, { op: "delete" }, KIT_AGENT);
+    }
+  }, 60_000);
 
   caseNeeding(ctx.gives, ["carried"], "a per-agent key of a config file is reported where it is no longer read unless the host carried it: one the record holds with its value is not, one it holds with another value is, and one it does not hold is", async () => {
     const layers = await ctx.env.files.layers(ctx.scope);

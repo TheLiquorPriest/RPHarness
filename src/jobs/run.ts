@@ -5,6 +5,7 @@
 // job started from a turn holds that turn's prompt (R-16): its prompt tools and `prompt:` names read
 // the prompt RPH kept for that turn, so a mapper run as a job maps it. A job of a chat that no turn
 // started (the owner's own, as his "Map again") holds the chat's newest kept prompt instead.
+import type { Watches } from "../harness/watches";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { AGENT_TOOLS, agentDrop, agentMessage, askAuthor, delegate, listenTool, sayTool, task, Team, type TeamDeps } from "../agents";
 import type { DelegateCall } from "../agents/tools";
@@ -78,6 +79,8 @@ export interface JobCore {
   fields: PartFields;
   /** The root sessions' seats (build 2): a job's agents run on its root session's, kept where the host gives it a place, else in memory. */
   seats: Seats;
+  /** The watches on the files guidance is loaded from: what is read before each request is read again only where they say a file changed. None: it is read every time. */
+  watches?: Watches;
   /** The chat's standing sessions: a run's words reach them, and a job whose agent's definition stands is that session's stretch. None: no call reaches a session. */
   standing?: Standing;
   /** The chat's shared windows as they stand at its head (its scenes' and its own), for a run of no turn's folder, its window changes traced on `trace`; with `ofTurn` (a stretch's own run), those of `scope`'s session, where its waking words were said, with those the turn of `scope` keeps too. None: there are none here. */
@@ -292,7 +295,10 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   let timeUp: LimitHit | undefined;
   // The memory of the rules of the turn a stretch's own run is tagged with, while the turn's run is open: what fires in either counts in both.
   const sharedRules = turn()?.rules();
+  const watches = core.watches;
+  const ofChat = scope.chat;
   const rules = await guidance.ruleRun({
+    ...(watches !== undefined && ofChat !== undefined ? { fresh: (read) => watches.fresh({ user: scope.user, chat: ofChat, session: scope.session }, read) } : {}),
     // A rule's glob of tools matches a tool by a name it bore before that no tool of the run bears now, as the registry knows them.
     toolFormerly: (tool) => registry?.formerly(tool) ?? [],
     facts: createFacts(env.facts, (_scope, agent) => {
@@ -514,6 +520,7 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
   };
   const teamDeps: TeamDeps = {
     env,
+    ...(core.watches !== undefined ? { watches: core.watches } : {}),
     // A dropped agent's pictures do not go with the reply of the turn this run is tagged with, where it is open.
     dropped: (agent) => turn()?.reply.dropped?.(agent.id),
     trace,

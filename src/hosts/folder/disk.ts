@@ -1,9 +1,9 @@
-// The folder host's ways with the disk: files written whole so a reader never meets half of one,
-// one change at a time per key, appends kept in order, and the hashes the contract names.
+// The folder host's ways with the disk, each through Pi's environment (`HostDisk`, `src/hosts/disk.ts`):
+// JSON and JSON lines read, files written whole so a reader never meets half of one, appends kept in
+// order, and the hashes the contract names.
 
-import { createHash, randomUUID } from "node:crypto";
-import { appendFile, mkdir, open, readFile, rename, rm } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { createHash } from "node:crypto";
+import type { HostDisk } from "../disk";
 
 /** SHA-256 of a text's UTF-8, or of raw bytes, lower-case hex: a file's hash (`FileText.hash`). */
 export function sha256(data: string | Uint8Array): string {
@@ -15,24 +15,9 @@ export function textHash(text: string): string {
   return sha256(text).slice(0, 32);
 }
 
-/** The error code a failed file call threw with, if it has one. */
-export function codeOf(error: unknown): string | undefined {
-  return typeof error === "object" && error !== null && "code" in error && typeof error.code === "string" ? error.code : undefined;
-}
-
-/** A file's text; undefined when there is no file. */
-export async function readText(path: string): Promise<string | undefined> {
-  try {
-    return await readFile(path, "utf8");
-  } catch (error) {
-    if (codeOf(error) === "ENOENT") return undefined;
-    throw error;
-  }
-}
-
 /** A JSON file's value; undefined when there is no file. A file that is not JSON rejects with words that name it. */
-export async function readJson(path: string): Promise<unknown> {
-  const text = await readText(path);
+export async function readJson(disk: HostDisk, path: string): Promise<unknown> {
+  const text = await disk.text(path);
   if (text === undefined) return undefined;
   try {
     return JSON.parse(text) as unknown;
@@ -41,91 +26,48 @@ export async function readJson(path: string): Promise<unknown> {
   }
 }
 
-/**
- * Writes a file whole: to a new file beside it, flushed to the disk, then moved over the old one,
- * so a reader meets the old file or the new one and never half of either. A text is written as
- * UTF-8, bytes as they are. `mode` is the new file's (0o600 for a secret).
- */
-export async function writeWhole(path: string, data: string | Uint8Array, mode = 0o644): Promise<void> {
-  await mkdir(dirname(path), { recursive: true });
-  const temp = join(dirname(path), `.${randomUUID()}.tmp`);
-  const handle = await open(temp, "wx", mode);
-  try {
-    await (typeof data === "string" ? handle.writeFile(data, "utf8") : handle.writeFile(data));
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
-  try {
-    await rename(temp, path);
-  } catch (error) {
-    await rm(temp, { force: true });
-    throw error;
-  }
-}
-
-/** Writes a value as JSON, whole. */
-export async function writeJson(path: string, value: unknown, mode?: number): Promise<void> {
-  await writeWhole(path, `${JSON.stringify(value, null, 2)}\n`, mode);
-}
-
-/** Runs changes one at a time per key, each after the last one settles, whatever it came to. */
-export class Serial {
-  readonly #tails = new Map<string, Promise<unknown>>();
-
-  run<T>(key: string, change: () => Promise<T>): Promise<T> {
-    const before = this.#tails.get(key) ?? Promise.resolve();
-    const next = before.then(change, change);
-    const tail = next.then(
-      () => undefined,
-      () => undefined,
-    );
-    this.#tails.set(key, tail);
-    void tail.then(() => {
-      if (this.#tails.get(key) === tail) this.#tails.delete(key);
-    });
-    return next;
-  }
-
-  /** Resolves once every change given so far has settled. */
-  async idle(): Promise<void> {
-    while (this.#tails.size > 0) await Promise.all([...this.#tails.values()]);
-  }
+/** Writes a value as JSON, whole (`HostDisk.replace`): a reader meets the old file or the new one, never half of either. `mode` is the one asked (0o600 for a secret; 0o644 where none is), less the process's mask. */
+export async function writeJson(disk: HostDisk, path: string, value: unknown, mode?: number): Promise<void> {
+  await disk.replace(path, `${JSON.stringify(value, null, 2)}\n`, mode);
 }
 
 /**
- * Lines appended to files, each file's in the order given, without the caller waiting. A line
- * that cannot be written is reported to `failed`, and the lines after it still go.
+ * Lines appended to files, each file's in the order given, without the caller waiting: each line
+ * takes its place as it is given and appends in its file's turn (`HostDisk.one`). A line that
+ * cannot be written is reported to `failed`, and the lines after it still go.
+ *
+ * An append costs about a sixth more than it did on Node's own calls, for two things of Pi's that
+ * stay as they are: the queue resolves the file's canonical path at each call (a `realpath`, about
+ * 38 µs), and Pi's `appendFile` makes the file's folder at each call. No cache is kept around the
+ * queue: its key is what makes two spellings of one file take turns.
  */
 export class Appender {
-  readonly #serial = new Serial();
+  readonly #disk: HostDisk;
   readonly #failed: (path: string, error: unknown) => void;
+  /** The lines given and not yet written. */
+  readonly #pending = new Set<Promise<void>>();
 
-  constructor(failed: (path: string, error: unknown) => void) {
+  constructor(disk: HostDisk, failed: (path: string, error: unknown) => void) {
+    this.#disk = disk;
     this.#failed = failed;
   }
 
   line(path: string, value: unknown): void {
     const text = `${JSON.stringify(value)}\n`;
-    void this.#serial.run(path, async () => {
-      try {
-        await mkdir(dirname(path), { recursive: true });
-        await appendFile(path, text, "utf8");
-      } catch (error) {
-        this.#failed(path, error);
-      }
-    });
+    const written = this.#disk.one(path, () => this.#disk.append(path, text)).catch((error: unknown) => this.#failed(path, error));
+    this.#pending.add(written);
+    void written.then(() => this.#pending.delete(written));
   }
 
   /** Resolves once every line given so far is written. */
-  flush(): Promise<void> {
-    return this.#serial.idle();
+  async flush(): Promise<void> {
+    while (this.#pending.size > 0) await Promise.all([...this.#pending]);
   }
 }
 
 /** The lines of a JSON-lines file, each parsed; none when there is no file. A line that is not JSON rejects with words that name the file and the line. */
-export async function readLines(path: string): Promise<unknown[]> {
-  const text = await readText(path);
+export async function readLines(disk: HostDisk, path: string): Promise<unknown[]> {
+  const text = await disk.text(path);
   if (text === undefined) return [];
   const values: unknown[] = [];
   const lines = text.split("\n");

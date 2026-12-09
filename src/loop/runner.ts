@@ -941,7 +941,7 @@ export class AgentRunner {
     const stop = last.rawStopReason ?? facts.stop;
     if (last.stopReason === "length" && stint.overflow === true) return { failure: { kind: "too-long" }, retries: undefined, ...(stop !== undefined ? { stop } : {}) };
     if (last.stopReason !== "error") return undefined;
-    return { failure: failureOf(last.errorMessage ?? "", { ...facts, ...(stop !== undefined ? { stop } : {}), ...(stint.overflow === true ? { overflow: true } : {}) }), retries: facts.retries, ...(stop !== undefined ? { stop } : {}) };
+    return { failure: failureOf(last.errorMessage ?? "", { ...facts, ...(stop !== undefined ? { stop } : {}), ...(stint.overflow === true ? { overflow: true } : {}) }, this.#o.terms.retry), retries: facts.retries, ...(stop !== undefined ? { stop } : {}) };
   }
 
   /**

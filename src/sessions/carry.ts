@@ -109,7 +109,8 @@ function itemsOf(turn: PathTurn, carried: CarriedResults | undefined): JsonObjec
   const most = carried?.resultTokens === undefined ? undefined : charsFor(carried.resultTokens, carried.charsPerToken);
   return turn.entries.flatMap((entry): JsonObject[] => {
     if (entry.type === "intent") return [{ intent: entry.text }];
-    if (entry.type !== "call") return [];
+    // A call a script made is the script's: what it answered reached the agent only as the script printed it, in its codemode call's answer.
+    if (entry.type !== "call" || entry.via === "codemode") return [];
     const call: JsonObject = { tool: entry.tool, args: JSON.stringify(entry.args) };
     const result = results.get(entry.callId);
     if (result !== undefined) {

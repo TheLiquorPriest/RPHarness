@@ -24,7 +24,7 @@ async function atWork(s: Stage, key: string): Promise<boolean> {
   return (await s.harness.sessions.standing(USER, CHAT)).some((view) => view.key === key && view.state !== "idle");
 }
 
-test.failing("the chat's count of agents at work at once holds across its runs: pieces woken by a turn, by a job and by the user's own words take places in one line, and the third waits until one of the first two ends (fails today: a piece takes a place in the chat's line only once a run has started a helper in the chat, so all three work at once)", async () => {
+test("the chat's count of agents at work at once holds across its runs: pieces woken by a turn, by a job and by the user's own words take places in one line, and the third waits until one of the first two ends", async () => {
   const held: Record<string, Gate> = { watch: gate(), keeper: gate(), scout: gate() };
   const asked: Record<string, number> = { watch: 0, keeper: 0, scout: 0 };
   let chief = 0;
@@ -194,7 +194,7 @@ test("two waking words said one after the other while a session works are laid b
   oneAtATime(s, "keeper");
 });
 
-test.failing("the user's own words reach a standing session, and its piece runs to its end, in a process that has played no turn (fails today: the chat's session is not known until a turn is played, and the host refuses the empty id)", async () => {
+test("the user's own words reach a standing session, and its piece runs to its end, in a process that has played no turn", async () => {
   const s = await stage({ durable: true, files: { ".agents/keeper.md": standing("keeper") }, answers: [{ pieces: [{ text: FIRST_DONE }] }] });
 
   expect(await s.harness.live.tell(USER, CHAT, "@keeper", FIRST)).toBe("woken");

@@ -11,12 +11,19 @@
 // (`window_changed`), but for the user's words, which `LiveApi.tell` tells.
 //
 // The files are read again for each read and change, so that two runs of a chat at once (a turn and
-// a job) each see what the other wrote; a window's changes in this run go one after another. What
-// an agent's role in a window is (`role`) is answered at once, from the windows as this run last read
-// them: every window of the turn, the scene and the chat is read when the run opens them.
-import type { AgentRef, JsonObject, SharedWindowView, TraceEvent } from "../contract/index";
+// a job) each see what the other wrote. Every change of a window's folder goes one after another in
+// the process, whichever run makes it (`ProcessWindows`), so each line and each version of a window
+// is numbered once, in the order they landed. The runs that reach a session's windows on one turn's
+// line (a turn, and the pieces of work tagged with it) share one state of them: where each window is
+// kept, its members as last read, and the turn's one reply draft, made once in the process and never
+// a second time over the turn's folder while any of those runs holds it. What an agent's role in a
+// window is (`role`) is answered at once, from that state: every window of the turn, the scene and
+// the chat is read when the first of those runs opens them. Each run's view of them traces and keeps
+// its own changes.
+import type { AgentRef, Clock, FilesPort, JsonObject, Log, Places, Scope, SharedWindowView, TraceEvent } from "../contract/index";
 import type { Moves } from "../files/moved";
-import { type DraftRecord, isPartName, mend, type PartEdit, ReplyDraft } from "../reply/draft";
+import { type DraftRecord, isPartName, mend, type PartEdit, type ReadPart, ReplyDraft, readDraft, readReleased } from "../reply/draft";
+import type { LineOf } from "../standing/api";
 import type { MemberRole, OpenWindowsDeps, ReplyWindow, SharedWindows, WindowAnswer, WindowChange, WindowLife, WindowMember, WindowRefusal } from "./api";
 import { AS_WRITTEN, changesSince, editOf, hearers, insideOf, isWindowName, laidOut, load, type MemberNow, memberOf, newest, partText, type Raw, RECORD, type RecordLine, REPLY, roleIn, SAID, type SaidEntry, standing, VERSIONS, type VersionLine, viewOf, whoOf } from "./kept";
 
@@ -25,6 +32,12 @@ interface Where {
   life: WindowLife;
   folder: string;
   kept?: string;
+}
+
+/** The names that moved as an opener read them, none where none did; and each member as the name it stands for now, a name that moved read as the new one. */
+function movesOf(deps: OpenWindowsDeps): { moves: Moves | undefined; now: MemberNow } {
+  const moves = deps.moves;
+  return moves === undefined || moves.none ? { moves: undefined, now: AS_WRITTEN } : { moves, now: (who) => moves.member(who) };
 }
 
 /** The folders each life's windows are kept under, each ending in "/"; a turn's none where the run has no turn. */
@@ -46,51 +59,126 @@ export type KeptLayout = (fields: JsonObject) => string | undefined;
 
 const READS_ALL: SharedWindowView["members"] = { owner: "", writers: [], readers: ["*"] };
 
-class Opened implements SharedWindows {
-  readonly #d: OpenWindowsDeps;
-  readonly #layout: (() => Promise<KeptLayout | undefined>) | undefined;
-  readonly #where = new Map<string, Where>();
-  /** Each window's members as this run last read them, for `role`. */
-  readonly #members = new Map<string, SharedWindowView["members"]>();
-  /** Each member as the name it stands for now: a name that moved, as the opener read the table, is the new one. */
-  readonly #now: MemberNow;
-  /** The names that moved, as the opener read the table: a window kept under a name it bore before is found by the one it bears now. */
-  readonly #moves: Moves | undefined;
-  /** Each folder's changes under way, one after another. */
-  readonly #chains = new Map<string, Promise<unknown>>();
-  #draft: ReplyDraft | undefined;
-  #bases: Promise<Bases | undefined> | undefined;
-  readonly #ready: Promise<void>;
+/** Adds lines to a file of a window's folder; one that cannot be written is logged. */
+async function append(files: Pick<FilesPort, "write">, scope: Scope, log: Log, folder: string, file: string, lines: readonly object[]): Promise<void> {
+  if (lines.length === 0) return;
+  const path = `${folder}${file}`;
+  const failed = "A change of a shared window could not be kept; it stands only while the run lasts.";
+  const written = await files.write(scope, path, { op: "append", text: `${lines.map((line) => JSON.stringify(line)).join("\n")}\n` }, "harness").catch((error: unknown) => {
+    log.warn(failed, { path, error: error instanceof Error ? error.message : String(error) });
+    return undefined;
+  });
+  if (written !== undefined && written.status !== "written") log.warn(failed, { path, status: written.status });
+}
 
-  constructor(deps: OpenWindowsDeps, layout?: () => Promise<KeptLayout | undefined>) {
-    this.#d = deps;
-    this.#layout = layout;
-    const moves = deps.moves;
-    this.#moves = moves === undefined || moves.none ? undefined : moves;
-    this.#now = moves === undefined || moves.none ? AS_WRITTEN : (who) => moves.member(who);
-    this.#ready = this.#index();
+/**
+ * A process's shared windows: one line of changes for each window's folder, whichever run makes
+ * them, and one state of the windows a session reaches on one turn's line, which every run that
+ * reaches them so shares for as long as any of them holds it. Made once a harness; a run's windows
+ * opened with none have a line and a state of their own.
+ */
+export class ProcessWindows {
+  readonly #chains = new Map<string, Promise<unknown>>();
+  readonly #states = new Map<string, WeakRef<WindowsState>>();
+  readonly #gone = new FinalizationRegistry<string>((key) => {
+    if (this.#states.get(key)?.deref() === undefined) this.#states.delete(key);
+  });
+
+  /** Runs `change` after every change of `folder` (of the scope's chat) under way, whichever run made it. */
+  serial<T>(scope: Scope, folder: string, change: () => Promise<T>): Promise<T> {
+    const key = JSON.stringify([scope.user, scope.chat, folder]);
+    const run = (this.#chains.get(key) ?? Promise.resolve()).then(change);
+    const settled = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.#chains.set(key, settled);
+    void settled.then(() => {
+      if (this.#chains.get(key) === settled) this.#chains.delete(key);
+    });
+    return run;
   }
 
-  #folders(): Promise<Bases | undefined> {
-    this.#bases ??= this.#d.places().then(
-      (places): Bases => ({ ...(this.#d.turn !== undefined ? { turn: `${this.#d.turn}windows/` } : {}), scene: `${places.session}windows/`, chat: places.windows ?? `${places.session}windows/` }),
+  /** Settles once every change of `folder` under way now has. */
+  async settled(scope: Scope, folder: string): Promise<void> {
+    await this.#chains.get(JSON.stringify([scope.user, scope.chat, folder]));
+  }
+
+  /** The state of the windows `deps` reach: the one the runs on the same session and the same turn's folder hold, else one made now. */
+  state(deps: OpenWindowsDeps): WindowsState {
+    const key = JSON.stringify([deps.scope.user, deps.scope.chat, deps.scope.session, deps.turn ?? null]);
+    const held = this.#states.get(key)?.deref();
+    if (held !== undefined) return held;
+    const made = new WindowsState(deps, this);
+    this.#states.set(key, new WeakRef(made));
+    this.#gone.register(made, key);
+    return made;
+  }
+}
+
+/**
+ * The windows of a session on one turn's line (or on none), as the runs that reach them so share
+ * them: where each is kept, each one's members as last read, the turn's reply draft, and the
+ * changes of the draft under way. It holds what the files are reached by, and nothing of any run:
+ * the places of its folders are read once, as it is made, and nothing of the run that made it is
+ * kept for them.
+ */
+class WindowsState {
+  readonly where = new Map<string, Where>();
+  /** Each window's members as last read, for `role`. */
+  readonly members = new Map<string, SharedWindowView["members"]>();
+  readonly files: FilesPort;
+  readonly scope: Scope;
+  readonly turn: string | undefined;
+  readonly #line: LineOf;
+  readonly #log: Log;
+  readonly #clock: Clock;
+  readonly #process: ProcessWindows;
+  readonly #bases: Promise<Bases | undefined>;
+  /** The names that moved, as the run that made this state read them: a window kept under a name it bore before is the one it bears now, and its members are named as they stand for now. */
+  readonly #moves: Moves | undefined;
+  readonly #now: MemberNow;
+  readonly ready: Promise<void>;
+  draft: ReplyDraft | undefined;
+  /** The draft read back from the turn's folder, for a run that reaches the draft before the turn has made it (or after every run that held it let it go). */
+  drafting: Promise<ReplyDraft> | undefined;
+  /** The draft's writes and its record's changes under way. */
+  readonly #pending = new Set<Promise<unknown>>();
+
+  constructor(deps: OpenWindowsDeps, process: ProcessWindows) {
+    this.files = deps.files;
+    this.scope = deps.scope;
+    this.turn = deps.turn;
+    this.#line = deps.line;
+    this.#log = deps.log;
+    this.#clock = deps.trace.clock;
+    this.#process = process;
+    const moved = movesOf(deps);
+    this.#moves = moved.moves;
+    this.#now = moved.now;
+    this.#bases = deps.places().then(
+      (places): Bases => ({ ...(this.turn !== undefined ? { turn: `${this.turn}windows/` } : {}), scene: `${places.session}windows/`, chat: places.windows ?? `${places.session}windows/` }),
       (error: unknown) => {
-        this.#d.log.warn("The places of the shared windows could not be read; there are none this run.", { error: error instanceof Error ? error.message : String(error) });
+        this.#log.warn("The places of the shared windows could not be read; there are none this run.", { error: error instanceof Error ? error.message : String(error) });
         return undefined;
       },
     );
+    this.ready = this.index();
+  }
+
+  folders(): Promise<Bases | undefined> {
     return this.#bases;
   }
 
   /**
-   * Every window the turn, the scene and the chat keep that this run does not know yet, read as the
-   * line stands: where each is, and its members. One kept under a name it bore before is the window of
-   * the name it bears now, where no folder stands under that name.
+   * Every window the turn, the scene and the chat keep that is not known yet, read as the line
+   * stands: where each is, and its members. One kept under a name it bore before is the window of the
+   * name it bears now, where no folder stands under that name.
    */
-  async #index(): Promise<void> {
-    const bases = await this.#folders();
+  async index(): Promise<void> {
+    const bases = await this.folders();
     if (bases === undefined) return;
-    const { files, scope } = this.#d;
+    const { files, scope } = this;
     const kept: { name: string; where: Where; members: SharedWindowView["members"] }[] = [];
     for (const base of new Set([bases.turn, bases.scene, bases.chat].filter((one): one is string => one !== undefined))) {
       const found = await files.find(scope, { by: "glob", pattern: `**/${RECORD}`, path: base, limit: Number.POSITIVE_INFINITY }).catch(() => undefined);
@@ -99,23 +187,99 @@ class Opened implements SharedWindows {
         if (!hit.path.startsWith(base)) continue;
         const under = hit.path.slice(base.length, -`/${RECORD}`.length);
         const name = this.#moves?.window(under) ?? under;
-        if (!isWindowName(under) || this.#where.has(name)) continue;
+        if (!isWindowName(under) || this.where.has(name)) continue;
         const folder = `${base}${under}/`;
-        const raw = await standing(await load(files, scope, folder), this.#d.line);
+        const raw = await standing(await load(files, scope, folder), this.#line);
         const view = viewOf(name, raw, [], undefined, this.#now);
         if (view === undefined) continue;
         if (name !== under) kept.push({ name, where: { life: view.life, folder, kept: under }, members: view.members });
         else {
-          this.#where.set(name, { life: view.life, folder });
-          this.#members.set(name, view.members);
+          this.where.set(name, { life: view.life, folder });
+          this.members.set(name, view.members);
         }
       }
     }
     for (const one of kept) {
-      if (this.#where.has(one.name)) continue;
-      this.#where.set(one.name, one.where);
-      this.#members.set(one.name, one.members);
+      if (this.where.has(one.name)) continue;
+      this.where.set(one.name, one.where);
+      this.members.set(one.name, one.members);
     }
+  }
+
+  /** The turn's reply draft, made over the parts given (a turn gone on with reads them back). */
+  makeDraft(read: readonly ReadPart[]): ReplyDraft {
+    const turn = this.turn;
+    return new ReplyDraft({ files: this.files, scope: this.scope, turn, log: this.#log, track: (write) => this.track(write), ...(turn !== undefined ? { window: this.#replyRecord(`${turn}windows/${REPLY}/`) } : {}) }, read);
+  }
+
+  /** A change of the draft under way, for `settled`. */
+  track(write: Promise<unknown>): void {
+    const settled = write.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.#pending.add(settled);
+    void settled.then(() => this.#pending.delete(settled));
+  }
+
+  /** Settles once every change of the draft under way, and of its window's record, has. */
+  async settled(): Promise<void> {
+    while (this.#pending.size > 0) await Promise.allSettled([...this.#pending]);
+  }
+
+  /** What each line of a change carries: when, and the turn it was written in. */
+  #stamp(): { at: number; turn?: string } {
+    return { at: this.#clock.now(), ...(this.scope.turn !== undefined ? { turn: this.scope.turn } : {}) };
+  }
+
+  /** The reply window's record: its making, once a turn, and each version of a part the draft tells it of, after the changes before it. */
+  #replyRecord(folder: string): DraftRecord {
+    const { files, scope } = this;
+    const log = this.#log;
+    const serial = (change: () => Promise<void>): void => this.track(this.#process.serial(scope, folder, change));
+    return {
+      made: (owner, writers) =>
+        serial(async () => {
+          const raw = await load(files, scope, folder);
+          if (raw.records.some((record) => record.op === "made")) return;
+          const members = { owner: memberOf(owner), writers: [...new Set(writers)], readers: ["*"] };
+          await append(files, scope, log, folder, RECORD, [{ n: newest(raw) + 1, ...this.#stamp(), op: "made", by: whoOf(owner), life: "turn", ...members } satisfies RecordLine]);
+          this.members.set(REPLY, members);
+          this.where.set(REPLY, { life: "turn", folder });
+        }),
+      changed: (part, change, by, first, reason) => {
+        const stamp = this.#stamp();
+        serial(async () => {
+          const raw = await load(files, scope, folder);
+          let n = newest(raw);
+          if (first) await append(files, scope, log, folder, RECORD, [{ n: ++n, ...stamp, op: "part", part: part.name, order: part.order } satisfies RecordLine]);
+          const version = raw.versions.filter((line) => line.part === part.name).length + 1;
+          await append(files, scope, log, folder, VERSIONS, [{ n: ++n, ...stamp, ...(by !== undefined ? { by: whoOf(by) } : {}), part: part.name, version, ...editOf(change), ...(reason !== undefined ? { reason } : {}) } satisfies VersionLine]);
+        });
+      },
+    };
+  }
+}
+
+/** One run's view of the shared windows it reaches: its changes go on the process's line for each folder, traced on its own trace and kept by its own end. */
+class Opened implements SharedWindows {
+  readonly #d: OpenWindowsDeps;
+  readonly #layout: (() => Promise<KeptLayout | undefined>) | undefined;
+  readonly #p: ProcessWindows;
+  readonly #s: WindowsState;
+  /** The names that moved, as the opener read the table: a window kept under a name it bore before is found by the one it bears now. */
+  readonly #moves: Moves | undefined;
+  /** Each member as the name it stands for now: a name that moved, as the opener read the table, is the new one. */
+  readonly #now: MemberNow;
+
+  constructor(deps: OpenWindowsDeps, layout?: () => Promise<KeptLayout | undefined>) {
+    this.#d = deps;
+    this.#layout = layout;
+    this.#p = deps.inProcess ?? new ProcessWindows();
+    this.#s = this.#p.state(deps);
+    const moved = movesOf(deps);
+    this.#moves = moved.moves;
+    this.#now = moved.now;
   }
 
   /** The folder a window of `life` named `name` is kept in; none for a turn's where the run has no turn. */
@@ -124,12 +288,12 @@ class Opened implements SharedWindows {
     return base === undefined ? undefined : `${base}${name}/`;
   }
 
-  /** Where a window is kept: as the run found it, else the first of the turn's, the scene's and the chat's folders that holds its making, under the name it bears now, and where none does, under each name it bore before. */
+  /** Where a window is kept: as the runs that share these windows found it, else the first of the turn's, the scene's and the chat's folders that holds its making, under the name it bears now, and where none does, under each name it bore before. */
   async #locate(name: string): Promise<Where | undefined> {
-    await this.#ready;
-    const known = this.#where.get(name);
+    await this.#s.ready;
+    const known = this.#s.where.get(name);
     if (known !== undefined) return known;
-    const bases = await this.#folders();
+    const bases = await this.#s.folders();
     if (bases === undefined) return undefined;
     if (name === REPLY) return bases.turn === undefined ? undefined : { life: "turn", folder: `${bases.turn}${REPLY}/` };
     for (const under of [name, ...(this.#moves?.windowFormerly(name) ?? [])]) {
@@ -149,38 +313,29 @@ class Opened implements SharedWindows {
     const where = await this.#locate(name);
     if (where === undefined) return undefined;
     const { files, scope, line } = this.#d;
+    // The turn's one draft, read back from its folder where no run that shares these windows has it now.
+    const draft = name === REPLY ? await this.#draftNow() : undefined;
     const raw = await load(files, scope, where.folder);
     const kept = await standing(raw, line);
-    const reply = name === REPLY ? { turn: scope.turn ?? "", parts: this.#draft?.parts() ?? this.#d.draft ?? [] } : undefined;
-    if (name === REPLY && reply?.parts.length === 0 && raw.records.length === 0 && raw.versions.length === 0 && this.#draft === undefined) return undefined;
+    const reply = name === REPLY ? { turn: scope.turn ?? "", parts: draft?.parts() ?? [] } : undefined;
+    if (name === REPLY && reply?.parts.length === 0 && raw.records.length === 0 && raw.versions.length === 0) return undefined;
     const view = viewOf(name, kept, inside ? await insideOf(files, scope, where.folder, where.kept ?? name, line) : [], reply, this.#now);
     if (view === undefined) return undefined;
-    this.#where.set(name, where);
-    this.#members.set(name, view.members);
+    this.#s.where.set(name, where);
+    this.#s.members.set(name, view.members);
     return { where, raw, view };
   }
 
-  /** Runs a change of a folder after the changes of it before, the run's end waiting for it. */
+  /** Runs a change of a folder after every change of it under way in the process, this run's end waiting for it. */
   #serial<T>(folder: string, change: () => Promise<T>): Promise<T> {
-    const run = (this.#chains.get(folder) ?? Promise.resolve()).then(change);
-    this.#chains.set(
-      folder,
-      run.catch(() => undefined),
-    );
+    const run = this.#p.serial(this.#d.scope, folder, change);
     this.#d.track(run);
     return run;
   }
 
   /** Adds lines to a file of a window's folder; one that cannot be written is logged. */
-  async #append(folder: string, file: string, lines: readonly object[]): Promise<void> {
-    if (lines.length === 0) return;
-    const path = `${folder}${file}`;
-    const failed = "A change of a shared window could not be kept; it stands only while the run lasts.";
-    const written = await this.#d.files.write(this.#d.scope, path, { op: "append", text: `${lines.map((line) => JSON.stringify(line)).join("\n")}\n` }, "harness").catch((error: unknown) => {
-      this.#d.log.warn(failed, { path, error: error instanceof Error ? error.message : String(error) });
-      return undefined;
-    });
-    if (written !== undefined && written.status !== "written") this.#d.log.warn(failed, { path, status: written.status });
+  #append(folder: string, file: string, lines: readonly object[]): Promise<void> {
+    return append(this.#d.files, this.#d.scope, this.#d.log, folder, file, lines);
   }
 
   /** Writes the newest text of a turn's window's part (`parts/<nn>-<part>.md`): the file it is told by. */
@@ -202,7 +357,7 @@ class Opened implements SharedWindows {
 
   async make(by: AgentRef, name: string, made: { life: WindowLife; members?: WindowMember[]; parts?: { name: string; text: string }[] }): Promise<WindowAnswer> {
     if (name === REPLY || (await this.#fresh(name)) !== undefined) return { refused: "exists", window: name };
-    const bases = isWindowName(name) ? await this.#folders() : undefined;
+    const bases = isWindowName(name) ? await this.#s.folders() : undefined;
     const folder = bases === undefined ? undefined : this.#folderOf(bases, made.life, name);
     if (folder === undefined) return { refused: "no_window", window: name };
     const bad = (made.parts ?? []).find((part, at, all) => !isPartName(part.name) || all.findIndex((other) => other.name === part.name) !== at);
@@ -225,7 +380,7 @@ class Opened implements SharedWindows {
       await this.#append(folder, VERSIONS, versions);
       const where: Where = { life: made.life, folder };
       for (const [at, part] of (made.parts ?? []).entries()) await this.#partFile(where, part.name, at + 1, part.text);
-      this.#where.set(name, where);
+      this.#s.where.set(name, where);
       this.#tell(by, { window: name, life: made.life, op: "made", members: { added: [{ who: owner, as: "owner" }, ...writers.map((who) => ({ who, as: "writer" as const })), ...readers.map((who) => ({ who, as: "reader" as const }))] } });
       return this.#answer(name);
     });
@@ -287,9 +442,11 @@ class Opened implements SharedWindows {
     });
   }
 
-  /** A part of the reply written or mended through its window: by the draft, as `reply_edit` mends it, the writer shown it at its next call. */
+  /** A part of the reply written or mended through its window: by the turn's one draft, as `reply_edit` mends it, the writer shown it at its next call. */
   async #writeReply(by: AgentRef, part: string, change: PartEdit, reason: string | undefined): Promise<WindowAnswer> {
-    const draft = this.reply();
+    const draft = await this.#draftNow();
+    // The reply went out: a write of a part is a second reply, and nothing is written.
+    if (draft.released) return { refused: "released", window: REPLY, part };
     const fresh = await this.#fresh(REPLY);
     const view = fresh?.view ?? viewOf(REPLY, { records: [], versions: [], said: [] }, [], { turn: this.#d.scope.turn ?? "", parts: draft.parts() }, this.#now);
     if (view === undefined) return { refused: "no_window", window: REPLY };
@@ -306,6 +463,8 @@ class Opened implements SharedWindows {
       if (!edited.ok) return { refused: edited.why, window: REPLY, part, ...(edited.times !== undefined ? { times: edited.times } : {}) };
       written = edited.part;
     }
+    // What this run changed of the draft is kept before its end.
+    this.#d.track(this.#s.settled());
     const where = await this.#locate(REPLY);
     if (where !== undefined) await this.#serial(where.folder, async () => undefined);
     const file = written === undefined ? undefined : draft.file(written);
@@ -335,7 +494,6 @@ class Opened implements SharedWindows {
       if (fresh === undefined) return { refused: "no_window", window: name };
       const { owner } = fresh.view.members;
       if (roleIn(fresh.view.members, by, this.#now) !== "owner") return { refused: "not_owner", window: name, owner };
-      // The owner stays, by whichever name it is named: one written by a name that moved is the new one's.
       const isOwner = (who: string): boolean => who === owner || this.#now(who) === this.#now(owner);
       if ((change.remove ?? []).some(isOwner) || (change.add ?? []).some((member) => member.as === "owner" || isOwner(member.who))) return { refused: "owner_stays", window: name, owner };
       const add = change.add ?? [];
@@ -363,11 +521,11 @@ class Opened implements SharedWindows {
   }
 
   async writes(agent: AgentRef): Promise<string[]> {
-    await this.#ready;
-    // Windows another run made since this one opened them are found first.
-    await this.#index();
+    await this.#s.ready;
+    // Windows another run made since these were opened are found first.
+    await this.#s.index();
     const out: string[] = [];
-    for (const name of [...this.#where.keys()]) {
+    for (const name of [...this.#s.where.keys()]) {
       const fresh = await this.#fresh(name);
       const role = fresh === undefined ? undefined : roleIn(fresh.view.members, agent, this.#now);
       if (role === "owner" || role === "writer") out.push(name);
@@ -376,46 +534,42 @@ class Opened implements SharedWindows {
   }
 
   role(agent: AgentRef, name: string): MemberRole | undefined {
-    const members = this.#members.get(name) ?? (name === REPLY && this.#d.turn !== undefined ? READS_ALL : undefined);
+    const members = this.#s.members.get(name) ?? (name === REPLY && this.#d.turn !== undefined ? READS_ALL : undefined);
     return members === undefined ? undefined : roleIn(members, agent, this.#now);
   }
 
   async since(name: string, seen: number): Promise<WindowChange[]> {
     const where = await this.#locate(name);
     if (where === undefined) return [];
-    await this.#chains.get(where.folder);
+    await this.#p.settled(this.#d.scope, where.folder);
     return changesSince(name, await standing(await load(this.#d.files, this.#d.scope, where.folder), this.#d.line), seen);
   }
 
   reply(): ReplyWindow {
-    const turn = this.#d.turn;
-    this.#draft ??= new ReplyDraft({ files: this.#d.files, scope: this.#d.scope, turn, log: this.#d.log, track: this.#d.track, ...(turn !== undefined ? { window: this.#replyRecord(`${turn}windows/${REPLY}/`) } : {}) }, this.#d.draft ?? []);
-    return this.#draft;
+    const state = this.#s;
+    state.draft ??= state.makeDraft(this.#d.draft ?? []);
+    return state.draft;
   }
 
-  /** The reply window's record: its making, once a turn, and each version of a part the draft tells it of, after the changes before it. */
-  #replyRecord(folder: string): DraftRecord {
-    return {
-      made: (owner, writers) =>
-        void this.#serial(folder, async () => {
-          const raw = await load(this.#d.files, this.#d.scope, folder);
-          if (raw.records.some((record) => record.op === "made")) return;
-          const members = { owner: memberOf(owner), writers: [...new Set(writers)], readers: ["*"] };
-          await this.#append(folder, RECORD, [{ n: newest(raw) + 1, ...this.#stamp(), op: "made", by: whoOf(owner), life: "turn", ...members } satisfies RecordLine]);
-          this.#members.set(REPLY, members);
-          this.#where.set(REPLY, { life: "turn", folder });
-        }),
-      changed: (part, change, by, first, reason) => {
-        const stamp = this.#stamp();
-        void this.#serial(folder, async () => {
-          const raw = await load(this.#d.files, this.#d.scope, folder);
-          let n = newest(raw);
-          if (first) await this.#append(folder, RECORD, [{ n: ++n, ...stamp, op: "part", part: part.name, order: part.order } satisfies RecordLine]);
-          const version = raw.versions.filter((line) => line.part === part.name).length + 1;
-          await this.#append(folder, VERSIONS, [{ n: ++n, ...stamp, ...(by !== undefined ? { by: whoOf(by) } : {}), part: part.name, version, ...editOf(change), ...(reason !== undefined ? { reason } : {}) } satisfies VersionLine]);
-        });
-      },
-    };
+  /** The turn's one draft: the one a run that shares these windows made, else, where this run was given no parts to make it over, read back from the turn's folder. */
+  #draftNow(): Promise<ReplyDraft> {
+    const state = this.#s;
+    if (state.draft !== undefined) return Promise.resolve(state.draft);
+    const turn = this.#d.turn;
+    if (this.#d.draft !== undefined || turn === undefined) {
+      state.draft ??= state.makeDraft(this.#d.draft ?? []);
+      return Promise.resolve(state.draft);
+    }
+    state.drafting ??= Promise.all([readDraft(this.#d.files, this.#d.scope, turn), readReleased(this.#d.files, this.#d.scope, turn)]).then(([read, released]) => {
+      state.draft ??= state.makeDraft(read);
+      if (released) state.draft.out();
+      return state.draft;
+    });
+    return state.drafting;
+  }
+
+  settled(): Promise<void> {
+    return this.#s.settled();
   }
 }
 
@@ -477,14 +631,19 @@ class Moving implements SharedWindows {
   reply(): ReplyWindow {
     return this.#inner.reply();
   }
+
+  settled(): Promise<void> {
+    return this.#inner.settled();
+  }
 }
 
 /**
  * The shared windows a run reaches: those of its turn, its scene and its chat, and the turn's reply
  * as the window `reply`. `deps.turn` is the turn's folder (`Places.turn`, ending in "/"), none for a
  * run of no turn; `deps.draft`, the draft's parts a turn gone on with read back (`readDraft`), each
- * with what the draft kept of it. `layout`: the layout of `.prompts/window-kept.md`, what `text` lays
- * a window out by; without it, its parts and its conversation one after another, plain. With
+ * with what the draft kept of it; `deps.inProcess`, the process's windows, through which every run of
+ * a harness reaches them. `layout`: the layout of `.prompts/window-kept.md`, what `text` lays a
+ * window out by; without it, its parts and its conversation one after another, plain. With
  * `deps.moves`, the names that moved as the opener read them, a call that names a window by an old
  * name is read as the new.
  */

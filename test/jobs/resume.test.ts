@@ -99,7 +99,7 @@ test("a job cancelled while a call was under way goes on with that call answered
   const again = s.model.requests[1]!.messages;
   expect(again.some((message) => message.role === "toolResult" && message.toolCallId === "c-1" && message.isError)).toBe(true);
   const line = textOf(again.at(-1)!);
-  expect(line).toContain("It was cut off when the player cancelled it.");
+  expect(line).toContain("It was cut off when the player canceled it.");
   expect(line).toContain("A call that was under way when the work was cut off is answered as cut off");
   held.open();
 });

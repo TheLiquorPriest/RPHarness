@@ -261,15 +261,19 @@ export interface CachedEntry extends EntryBase {
 /**
  * What a turn's runs have spent so far (N-22), written as each run of it ends: the calls and tokens
  * of every agent of its runs, their answers that called tools (`rounds`, absent in a mark written
- * before they were counted), and their wall time in milliseconds, added up. The newest for a turn,
- * in the order of the file, is the turn's: a later run of it (a continue, a run that settles) goes on
- * counting from it, over a restart too. A mark: it is never the leaf, and no entry follows it.
+ * before they were counted), and their wall time in milliseconds, added up. `limits`: what the
+ * turn's limits held, which counts besides what each piece of a standing session's work tagged with
+ * the turn spent while its runs were open (absent in a mark written before the two were kept apart,
+ * where they are one). The newest for a turn, in the order of the file, is the turn's: a later run
+ * of it (a continue, a run that settles) goes on counting from it, over a restart too. A mark: it is
+ * never the leaf, and no entry follows it.
  */
 export interface SpentEntry extends EntryBase {
   type: "spent";
   turn: string;
   usage: Usage;
   rounds?: number;
+  limits?: { usage: Usage; rounds: number };
   ms: number;
 }
 
@@ -358,7 +362,9 @@ function isEntry(v: Record<string, unknown>): boolean {
       return v["turn"] === undefined && str(v["lead"]) && isMapping(v["opening"]);
     case "spent": {
       const usage = v["usage"];
-      return str(v["turn"]) && isMapping(usage) && USAGE_FIELDS.every((field) => typeof usage[field] === "number") && (v["rounds"] === undefined || typeof v["rounds"] === "number") && typeof v["ms"] === "number";
+      const counted = (u: unknown): boolean => isMapping(u) && USAGE_FIELDS.every((field) => typeof u[field] === "number");
+      const limits = v["limits"];
+      return str(v["turn"]) && counted(usage) && (v["rounds"] === undefined || typeof v["rounds"] === "number") && (limits === undefined || (isMapping(limits) && counted(limits["usage"]) && typeof limits["rounds"] === "number")) && typeof v["ms"] === "number";
     }
     case "halted": {
       const lead = v["lead"];

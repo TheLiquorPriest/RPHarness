@@ -20,7 +20,7 @@
 // not ended, once its tokens reach it: its agents wait at their next call, in the session they have,
 // until he answers.
 import type { DelegateCall } from "../agents/tools";
-import type { JobAnswer, JobDayCount, JobLimits, JobPage, JobQuery, JobRefusal, JobResumeOptions, JobsApi, JobStart, JobState, JobStopper, JobSwitches, JobView, JsonValue, LimitHit, ResumePoint, RunScope, Scope, SeatUnkept, TagCheck, ToolCtx, Usage, UserScope } from "../contract";
+import type { AgentRef, JobAnswer, JobDayCount, JobLimits, JobPage, JobQuery, JobRefusal, JobResumeOptions, JobsApi, JobStart, JobState, JobStopper, JobSwitches, JobView, JsonValue, LimitHit, ResumePoint, RunScope, Scope, SeatUnkept, TagCheck, ToolCtx, Usage, UserScope } from "../contract";
 import { givenFor, loadGuidance, mayStart, permittedNames, purposeFields } from "../files";
 import type { Fields, LinesPart } from "../files/api";
 import { lines } from "../harness/means";
@@ -77,7 +77,7 @@ interface Live {
 type Begun = { view: JobView } | { hit: LimitHit } | { refusal: JobRefusal } | JobHooked | LoopToolResult;
 
 /** What making a job is asked (`#begin`): a job's ask, the job it starts again and what becomes of it at a restart; and its id where it was made at the start's entry (the owner's own start). */
-type BeginAsk = Omit<JobAsk, "id" | "spend"> & { id?: string; repeats?: string; afterRestart?: "interrupted" };
+type BeginAsk = Omit<JobAsk, "id" | "spend" | "over"> & { id?: string; repeats?: string; afterRestart?: "interrupted" };
 
 /** A user and a chat (none: his jobs of no chat) as one key. */
 function chatKey(user: string, chat: string | undefined): string {
@@ -165,7 +165,6 @@ export class Jobs implements JobsApi, JobsWork {
     const guidance = loadGuidance(this.#core.env.files, scope);
     const part = lines(await guidance.part(LINES_PART));
     if (full) return answer(part?.line("run_limit", { agent: call.agent, max: run.max, value: run.started, ...(ctx.agent.job !== undefined ? { job: true } : {}) }), true);
-    const starter = ctx.agent.job === undefined ? undefined : this.#live.get(ctx.agent.job);
     let begun: Begun;
     try {
       const found = await this.#asked(call, scope, part);
@@ -194,7 +193,6 @@ export class Jobs implements JobsApi, JobsWork {
         parent: { agent: ctx.agent.id, run: ctx.run, call: ctx.callId },
         ...(limits !== undefined ? { limits } : {}),
         ...(call.repeats !== undefined ? { repeats: call.repeats } : {}),
-        ...(starter !== undefined ? { over: starter.prepared.budget } : {}),
       });
     } catch (error) {
       run.started -= 1;
@@ -513,9 +511,10 @@ export class Jobs implements JobsApi, JobsWork {
           scope,
           call: startOf(view),
           ...(view.startedBy !== "user" ? { by: view.startedBy } : {}),
+          ...this.#starterOf(view.startedBy),
           spend,
           ...(view.limits !== undefined ? { limits: view.limits } : {}),
-          goOn: { used: view.usage, ...(view.more !== undefined ? { more: view.more } : {}), ...(said !== undefined ? { line: said } : {}), ...(resume !== undefined ? { resume } : {}) },
+          goOn: { used: view.usage, counted: view.counted ?? view.usage, ...(view.more !== undefined ? { more: view.more } : {}), ...(said !== undefined ? { line: said } : {}), ...(resume !== undefined ? { resume } : {}) },
         },
       );
     }
@@ -680,10 +679,21 @@ export class Jobs implements JobsApi, JobsWork {
   }
 
   /**
+   * For a job an agent of another job started (its `by` names that job): that job's limits while its
+   * run is under way, asked at each count, whichever run of it that is, after a restart or the owner's
+   * carrying either on as much as before (`JobAsk.over`). Nothing for any other job.
+   */
+  #starterOf(by: AgentRef | "user" | undefined): Pick<JobAsk, "over"> {
+    const starter = by === undefined || by === "user" ? undefined : by.job;
+    return starter === undefined ? {} : { over: () => this.#live.get(starter)?.prepared.bound?.() };
+  }
+
+  /**
    * Makes a job and counts it in the user's day: its view, the limit it would pass, or the answer that
-   * says why none can be made. `over` is the budget of the job whose agent started it. No job is
-   * started once the user's jobs have spent the day's tokens, and none such is counted among the
-   * day's jobs. The user's job records older than `jobs.keepDays` are removed as a job starts.
+   * says why none can be made. A job an agent of another job started counts into that job's limits
+   * while its run is under way (`#starterOf`). No job is started once the user's jobs have spent the
+   * day's tokens, and none such is counted among the day's jobs. The user's job records older than
+   * `jobs.keepDays` are removed as a job starts.
    */
   async #begin(ask: BeginAsk): Promise<Begun> {
     const { scope, call, by, parent } = ask;
@@ -694,7 +704,7 @@ export class Jobs implements JobsApi, JobsWork {
     if (this.#switchesOf(scope.user).off) return { refusal: { refused: "off" } };
     const id = ask.id ?? core.ids();
     const spend = await core.usage.spend(scope.user);
-    const prepared = await prepareJob({ ...core, jobs: this }, { ...ask, id, spend });
+    const prepared = await prepareJob({ ...core, jobs: this }, { ...ask, id, spend, ...this.#starterOf(by) });
     if (!("run" in prepared)) return prepared;
     const own = jobCountsFor(prepared.settings, prepared.connection);
     const hit = prepared.day.reached(prepared.agent)[0] ?? (await this.#count(scope.user, prepared.settings, own));
@@ -800,8 +810,8 @@ export class Jobs implements JobsApi, JobsWork {
     void live.prepared
       .run(signal, {
         text: (text) => kept({ report: text }),
-        spent: (usage) => {
-          kept({ usage });
+        spent: (usage, counted) => {
+          kept({ usage, counted });
           this.#asks(live, usage);
         },
         wrote: (write) => kept({ wrote: [...(live.view.wrote ?? []), write] }),
@@ -816,7 +826,7 @@ export class Jobs implements JobsApi, JobsWork {
           // What his job-end hooks added goes into its report (§5.4 "Hooks").
           const said = outcome.text.trim() !== "" ? outcome.text : live.view.report;
           const report = end.added !== undefined ? joined([said ?? "", ...end.added]) : said;
-          this.#end(live, { ...live.view, state, usage: end.usage, ...(report !== undefined ? { report } : {}), ...(end.limit !== undefined && stoppedAs === undefined ? { limit: end.limit, stoppedBy: { by: "engine", reason: "limit" } } : {}) });
+          this.#end(live, { ...live.view, state, usage: end.usage, ...(end.counted !== undefined ? { counted: end.counted } : {}), ...(report !== undefined ? { report } : {}), ...(end.limit !== undefined && stoppedAs === undefined ? { limit: end.limit, stoppedBy: { by: "engine", reason: "limit" } } : {}) });
         },
         (error: unknown) => {
           if (live.left === true) return this.#leftAt(live);
@@ -986,9 +996,10 @@ export class Jobs implements JobsApi, JobsWork {
           scope,
           call: startOf(view),
           ...(view.startedBy !== "user" ? { by: view.startedBy } : {}),
+          ...this.#starterOf(view.startedBy),
           spend,
           ...(view.limits !== undefined ? { limits: view.limits } : {}),
-          goOn: { used: view.usage, ...(view.more !== undefined ? { more: view.more } : {}), ...(line !== undefined ? { line } : {}) },
+          goOn: { used: view.usage, counted: view.counted ?? view.usage, ...(view.more !== undefined ? { more: view.more } : {}), ...(line !== undefined ? { line } : {}) },
           resume: found,
         },
       );
@@ -1031,7 +1042,7 @@ export class Jobs implements JobsApi, JobsWork {
       const prepared =
         view.check !== undefined
           ? await prepareTagCheck({ ...this.#core, jobs: this }, { id: view.id, scope: view.scope, spend }, view.check.connection)
-          : await prepareJob({ ...this.#core, jobs: this }, { id: view.id, scope: view.scope, call: startOf(view), ...(view.startedBy !== "user" ? { by: view.startedBy } : {}), spend, ...(view.limits !== undefined ? { limits: view.limits } : {}) });
+          : await prepareJob({ ...this.#core, jobs: this }, { id: view.id, scope: view.scope, call: startOf(view), ...(view.startedBy !== "user" ? { by: view.startedBy } : {}), ...this.#starterOf(view.startedBy), spend, ...(view.limits !== undefined ? { limits: view.limits } : {}) });
       if (!("run" in prepared)) {
         log.warn("A job that was waiting could not be queued again.", { job: view.id, agent: view.agent });
         return false;

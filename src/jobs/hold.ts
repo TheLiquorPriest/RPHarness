@@ -6,7 +6,8 @@
 // here decides anything by itself: each change is the owner's press, or a job's own start naming an
 // ask point; the runner only waits where it is told to. Beside the runs, the owner holds one standing
 // session of a chat apart (release 1.2.2): its agent waits before each request, in whatever run its
-// stretch counts to, while the rest of the run goes on.
+// stretch counts to, while the rest of the run goes on. A piece of a session's work runs in a run of
+// its own, which is held too while a run of the turn it is tagged with is held.
 import type { AgentRef } from "../contract";
 import type { RunHold } from "../loop";
 
@@ -41,12 +42,28 @@ function sessionHold(user: string, chat: string, key: string): string {
 export class Holds {
   readonly #runs = new Map<string, RunState>();
 
-  /** The hold of one run, for the runner that works in it: a run that is not held or has gone is simply not held. Its agent with a key is held apart too where the owner held that session. */
-  of(run: string): RunHold {
-    return this.#bare(run, (agent, scope) => {
+  /**
+   * The hold of one run, for the runner that works in it: a run that is not held or has gone is simply
+   * not held. Its agent with a key is held apart too where the owner held that session. `also`, the
+   * runs whose hold holds it as well, asked each time (the run of the turn a piece of a session's
+   * work is tagged with, while that turn's run is open); what the owner says goes to its own run alone.
+   */
+  of(run: string, also?: () => readonly string[]): RunHold {
+    const agent: RunHold["agent"] = (agent, scope) => {
       const id = agent.key === undefined || scope.chat === undefined ? undefined : sessionHold(scope.user, scope.chat, agent.key);
       return id !== undefined && this.held(id) ? this.#bare(id) : undefined;
-    });
+    };
+    if (also === undefined) return this.#bare(run, agent);
+    const holds = this;
+    const ids = (): string[] => [run, ...also()];
+    return {
+      get held(): boolean {
+        return ids().some((id) => holds.held(id));
+      },
+      until: (signal: AbortSignal) => holds.#untilNone(ids, signal),
+      said: (who: AgentRef) => holds.#taken(run, who),
+      agent,
+    };
   }
 
   #bare(id: string, agent?: RunHold["agent"]): RunHold {
@@ -161,6 +178,23 @@ export class Holds {
       const stop = aborted(signal);
       try {
         await Promise.race([state.changed.promise, stop.promise]);
+      } finally {
+        stop.off();
+      }
+    }
+  }
+
+  /** Settles once none of the runs `ids` names now is held, or `signal` aborts. */
+  async #untilNone(ids: () => readonly string[], signal: AbortSignal): Promise<void> {
+    for (;;) {
+      const held = ids().flatMap((id) => {
+        const state = this.#runs.get(id);
+        return state !== undefined && state.reasons.size > 0 ? [state.changed.promise] : [];
+      });
+      if (held.length === 0 || signal.aborted) return;
+      const stop = aborted(signal);
+      try {
+        await Promise.race([...held, stop.promise]);
       } finally {
         stop.off();
       }

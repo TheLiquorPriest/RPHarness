@@ -25,7 +25,7 @@ import type { LiveHub } from "./live";
 import { connectionOf } from "./means";
 import { agentFileName, TRANSCRIPTS } from "./requests";
 import { readSettings } from "./settings";
-import { RELEASED_FILE } from "./turn";
+import { RELEASED_FILE } from "../reply/draft";
 
 /** An entry of a `stack.off` list as the YAML flow list writes it: bare where it can be, else quoted. */
 function listed(entry: string): string {

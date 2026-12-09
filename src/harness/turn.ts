@@ -37,13 +37,13 @@ import { heldSentences, KeepAlive, MessageReply, outsideTags, ReplyDesk, TagRepl
 import { SILENCE_MOST_MS } from "../reply/progress";
 import type { ReleaseCheck } from "../reply/release";
 import { SilentReply } from "../reply/silent";
-import { isPartName, type PartEdit, readDraft, WHOLE_PART } from "../reply/draft";
+import { isPartName, type PartEdit, RELEASED_FILE, readDraft, WHOLE_PART } from "../reply/draft";
 import { SwitchedReply } from "../reply/switched";
 import { type HeldFile, MIB, type SessionBook, type SessionFile, sessionScope, type Unreadable } from "../sessions/book";
 import { type CarriedInput, carriedFields, compactionAt, compactionMaterial, materialFields, pathTurns, recordsTokens } from "../sessions/carry";
 import { Compactor, type EarlierTurns, saveBeforeCompaction } from "../sessions/compact";
 import { entryOf } from "../sessions/runs";
-import { answer, type EditCall, type OwnTool, Registry, TodoLists, type ToolText, toolTextOf, type Words, type WriteCall } from "../tools";
+import { answer, type EditCall, type OwnTool, Registry, type ReplyWork, TodoLists, type ToolText, toolTextOf, type Words, type WriteCall } from "../tools";
 import { worded } from "../tools/registry";
 import { type PullSizes, tokensOf as tokensIn } from "../tools/pull";
 import { DELEGATION_PART, GIVEN_PART, guidanceChange, guidanceChangedLine, leadOpening, type OpeningBlock, openingOf, ownFolderOf, pinsOf } from "./opening";
@@ -79,14 +79,12 @@ import { connectionNamed } from "../model/runs-on";
 import { keptWork, workPoints } from "../sessions/work";
 import { answerUnanswered, cutAt, type HaltedRun, haltedRun, holdsCutOff, tooOld, writesIn } from "./resume";
 import { PlaceLine } from "../loop/line";
-import type { CauseHandle, SessionKey, StretchInput, StretchTeam } from "../standing/api";
+import type { CauseHandle, SessionKey, StretchInput } from "../standing/api";
 import { heardEntry, INBOX_PART, inboxText } from "../standing/inbox";
 import type { Standing } from "../standing/standing";
 import type { ReplyWindow, SharedWindows } from "../windows/api";
-import { openWindows } from "../windows/open";
+import { openWindows, type ProcessWindows } from "../windows/open";
 
-/** Where the released reply is kept, inside the turn's `output/` folder (§5.3). */
-export const RELEASED_FILE = "output/reply.md";
 /** What the lead was told at its run's start, in the turn's folder (§5.3). */
 const BRIEFING_FILE = "briefing.md";
 /** Where a lead with no seat keeps its thinking, a line for each of its messages, inside the turn's folder: what a run that goes on with the turn puts back. */
@@ -269,8 +267,54 @@ export interface TurnCore {
   seats?: Seats;
   /** The chat's standing sessions: the turn's run is the cause of the stretches its words wake, and its lead is the session `<its definition>` while it works. */
   standing: Standing;
+  /** The process's shared windows, which every run of the harness reaches its windows through. None: the turn's have their own. */
+  windows?: ProcessWindows;
   /** The ratio each connection's own reports show, every count of the turn's agents' is made at; none: every count is at `tokens.charsPerToken`. */
   ratios?: Ratios;
+}
+
+/**
+ * What a turn goes on giving each piece of a standing session's work tagged with it (and woken by no
+ * job), while the turn's run is open (`Turn.open`), as it gave the pieces it ran as its guests: its
+ * limits, its hold, its stop and its time; the chat's progress lines and thinking for what the
+ * piece's agents do; the count of the agents its runs start, the handles the sessions' pieces take in
+ * it and the names its characters are told by; the cache's marks; its facts and its rules' memory;
+ * its reply draft, its reply's tools and the way its own tools read the prompt and keep lore. A
+ * piece's run asks for it at each use, so that what the turn gives ends with its run.
+ */
+export interface OpenTurn {
+  /** Its run: a piece is held while it is. */
+  readonly run: string;
+  /** Its limits, which a piece counts toward and is stopped at. */
+  readonly limits: Budget;
+  stopped(): boolean;
+  /** The limit its time reached, once it has. */
+  timeUp(): LimitHit | undefined;
+  /** A record of a piece's agent, which the chat is told of as of the turn's own agents: its tools, its calls made again or refused, the rules that fired, and its thinking's stretches. */
+  shown(record: AgentRecord): void;
+  /** A piece of a piece's agent's thinking, for the chat's thinking block. */
+  thinking(agent: AgentRef, call: number, text: string): void;
+  /** A progress line about what a piece's team does (`TeamDeps.progress`). */
+  progress(name: string, fields: Fields, about?: AgentRef): void;
+  /** What the model layer places the cache's marks by (`TeamDeps.cache`). */
+  cache(): { inPlay?: boolean };
+  /** Its facts that are no agent's own: its reply's, its prompt's notices, its session's turns. */
+  facts(): Pick<OwnFactValues, "reply.released" | "reply.owed" | "reply.parts" | "prompt.notices" | "session.turns">;
+  /** Its rules, whose memory a piece's rules share. */
+  rules(): RuleRun | undefined;
+  /** An item named `reply:<part>` or `reply:*`: its draft as it stands. */
+  draft(name: string): string | undefined;
+  /** Settles once a view of it being written at `path` is. */
+  written(path: string): Promise<void>;
+  /** The agents its runs start (`limits.turn.agents`, counted with its own), the handles the sessions' pieces take in it, and the name each character is told by. */
+  readonly team: { started: { n: number }; agents(): number | undefined; handles: Map<SessionKey, string[]>; names: Map<string, string> };
+  /** Its reply's tools' work. */
+  readonly reply: ReplyWork;
+  /** Its own tools' ways: a lore entry read whole kept for the session, the scene's copy of the prompt map, the prompt as it carries it, and how its lead keeps its lore. */
+  keepLore(ctx: ToolCtx, entry: LoreEntry): void;
+  readonly sceneMap: SceneMap;
+  prompt(): Promise<TurnPrompt | undefined>;
+  loreKept(id: string): boolean | undefined;
 }
 
 function errorWords(error: unknown): string {
@@ -337,14 +381,16 @@ export class Turn {
   #workflowsHanded: string[] = [];
   /** Every agent's work in flight, with its runner, so a stop or the turn's time reaches each. */
   readonly #working = new Set<{ runner: AgentRunner; work: Work }>();
-  /** The runner of each stretch of a standing session the turn's words woke, while it works, by its agent's handle: the turn's time reaches it, and a fork of it starts from its work. */
-  readonly #stretchRunners = new Map<string, AgentRunner>();
   /** The turn's run as the cause of the stretches its words wake (`Standing.cause`). */
   #cause: CauseHandle | undefined;
-  /** What every team of the turn is made with: its own, and each stretch's. */
-  #teamDeps: TeamDeps | undefined;
   /** The shared windows the turn reaches: its own, its scene's and its chat's, and its reply as the window `reply`. */
   #shared: SharedWindows | undefined;
+  /** The count of the agents the turn's runs start, the handles the sessions' pieces take in it, and the names its characters are told by: its own team's and every team of a piece tagged with it while its run is open. */
+  readonly #teamShared = { started: { n: 0 }, handles: new Map<SessionKey, string[]>(), names: new Map<string, string>() };
+  /** Its run is open: the pieces tagged with it are given what it lends them (`open`). Shut as what its runs spent is written. */
+  #open = true;
+  /** What it lends the pieces tagged with it while its run is open, made once. */
+  #lent: OpenTurn | undefined;
   /** What the host is being told, and what is being written for the turn, until it settles. */
   readonly #pending = new Set<Promise<unknown>>();
   /** The call each writer's work hangs under. */
@@ -353,6 +399,15 @@ export class Turn {
   readonly #calls = new Map<string, number>();
   /** Rules that fired, waiting to be told with what the agent did next. */
   #firings: { firing: RuleFiring; call: number }[] = [];
+  /**
+   * The turn's limits (`limits.turn.*`, the day's): what its own agents spend counts here, and so does
+   * what each piece of a session's work tagged with the turn spends while the turn's run is open
+   * (`limits`), so the turn's limits hold for those pieces too. One budget from the turn's making: a
+   * piece counts into it from the moment the turn is open, before its run has read its limits, which
+   * it is given then (`Budget.hold`).
+   */
+  readonly #limits = new Budget("turn", {});
+  /** What the turn's own agents spend, counted into `#limits`: the turn's usage and its report. */
   #budget = new Budget("turn", {});
   /** What the turn's earlier runs spent (N-22): this run counts on from it, its time too. */
   #earlier: { usage: Usage; ms: number } | undefined;
@@ -472,6 +527,9 @@ export class Turn {
   #played = false;
   /** Fires as the turn is stopped: what stops work the turn starts outside a tool call (a sub-agent made again as the run goes on). */
   readonly #halt = new AbortController();
+  /** What a piece tagged with the turn holds of it, cut once the turn's run has ended (`#letGo`), so that nothing a piece holds reaches the turn after: the turn, for its writer's warm read, and the channels its writer's stretches were laid. */
+  readonly #tie: { turn?: Turn } = { turn: this };
+  readonly #lentChannels = new Set<SwitchedReply>();
   #timer: unknown;
   /** The turn's own time ran out, at this limit: nothing of the turn starts after it (§10.11). */
   #timeUp: LimitHit | undefined;
@@ -511,6 +569,38 @@ export class Turn {
     };
   }
 
+  /** What the turn lends each piece of a session's work tagged with it while its run is open; none once what its run spent is written. */
+  open(): OpenTurn | undefined {
+    if (!this.#open) return undefined;
+    this.#lent ??= this.#lend();
+    return this.#lent;
+  }
+
+  #lend(): OpenTurn {
+    return {
+      run: this.run,
+      limits: this.#limits,
+      stopped: () => this.#stopped,
+      timeUp: () => this.#timeUp,
+      shown: (record) => this.#shown(record),
+      thinking: (agent, call, text) => this.#thinking?.piece(agent, call, text),
+      progress: (name, fields, about) => this.#say(name, about === undefined ? fields : { ...fields, ...this.#named(about) }),
+      cache: () => ({ inPlay: this.#inPlay }),
+      facts: () => this.#turnFacts(),
+      rules: () => this.#rules,
+      draft: (name) => this.#draftText(name),
+      written: async (path) => {
+        await this.#views?.written(path);
+      },
+      team: { started: this.#teamShared.started, agents: () => this.#settings.subAgents.agents, handles: this.#teamShared.handles, names: this.#teamShared.names },
+      reply: { write: (call, ctx) => this.#write(call, ctx), edit: (call, ctx) => this.#editPart(call, ctx), release: (path, ctx) => this.#releaseReply(path, ctx) },
+      keepLore: (ctx, entry) => this.#keepLore(ctx, entry),
+      sceneMap: this.#sceneMap(),
+      prompt: async () => this.#prompt,
+      loreKept: (id) => this.#loreKept(id),
+    };
+  }
+
   /**
    * Runs the turn: the lead's run, then the host told the run ended; resolves once every agent of the
    * turn has ended. The reply goes to the sink at release, or the sink is told why there is none.
@@ -547,15 +637,17 @@ export class Turn {
     }
     // Every sub-agent ends with the turn's work, once what of it is still going has ended: its session closes.
     await this.#team?.over();
-    // The stretches its words woke, through every session those woke, end before the turn does.
-    await this.#cause?.settled();
-    // The writer that stands, kept warm between its stretches, now has none at work: its session ends with the turn.
+    // The pieces of work its words woke are runs of their own and go on: the turn ends without them. The writer that stands, kept warm between its stretches, has its session ended with the turn, or with its piece still at work.
     this.#coldStanding();
     signal.removeEventListener("abort", onAbort);
     if (this.#timer !== undefined) env.clock.clearTimeout(this.#timer);
-    // What the turn's runs have spent, this run's added: a later run of the turn counts on from it (N-22).
+    // Its run is over for the pieces tagged with it: what they spent from here is their own alone; one of its own work that begins after is held to how it ended; and nothing they hold reaches the turn.
+    this.#open = false;
+    this.#c.standing.turnEnded(this.scope, { stopped: this.#stopped, ...(this.#timeUp !== undefined ? { timeUp: this.#timeUp } : {}) });
+    this.#letGo();
+    // What the turn's runs have spent, this run's added: a later run of the turn counts on from it (N-22). Its own agents' is what it reports; what its limits held counts the pieces tagged with it while its runs were open besides.
     const begun = this.#file?.log.turn(this.scope.turn);
-    if (begun !== undefined && !this.#refusedResume) this.#file?.add({ type: "spent", parent: begun.id, turn: begun.turn, usage: { ...this.#budget.used }, rounds: this.#budget.rounds, ms: (this.#earlier?.ms ?? 0) + env.clock.now() - this.#startedAt });
+    if (begun !== undefined && !this.#refusedResume) this.#file?.add({ type: "spent", parent: begun.id, turn: begun.turn, usage: { ...this.#budget.used }, rounds: this.#budget.rounds, limits: { usage: { ...this.#limits.used }, rounds: this.#limits.rounds }, ms: (this.#earlier?.ms ?? 0) + env.clock.now() - this.#startedAt });
     // A run that ended unfinished, its reply not released, is kept to be gone on with (`Harness.resumable`), as the settings say.
     const cause = this.#desk.released ? undefined : haltCauseOf(outcome);
     if (begun !== undefined && !this.#refusedResume && cause !== undefined && this.#settings.resume.turns && this.#workFrom !== undefined && this.#leadOn !== undefined) {
@@ -567,6 +659,8 @@ export class Turn {
     this.#seat?.release();
     // Its own version of each scratch file the session carries becomes the standing one, as its work.
     await this.#keepScratch().catch((error: unknown) => env.log.error("The session's cache could not keep the turn's scratch files.", { turn: this.scope.turn, run: this.run, error: errorWords(error) }));
+    // What was written of its reply's draft, by it or by a piece tagged with it, is kept before its end.
+    await this.#shared?.settled();
     await this.#settled();
     // Its reply, released, stands in the chat: a run whose session's lines are still not written ends failed after it, as a run that broke after its reply does.
     outcome = this.#unkept(outcome);
@@ -574,6 +668,8 @@ export class Turn {
     await this.#tell(env.events.ended(this.scope, outcome));
     usage.end(this.run);
     hub.ended(this.run);
+    // Its cause keeps for the words that still carry it only what they need of it: nothing of the turn.
+    this.#cause?.ended();
     // A run that went on with the turn and ended without sending its draft keeps it as its own, named in what it went on from.
     const unsent = this.#released?.parts === undefined ? (this.#draft?.parts().map((part) => part.name) ?? []) : [];
     const resumed = this.#resumed === undefined ? undefined : { ...this.#resumed, ...(unsent.length > 0 ? { draft: unsent } : {}) };
@@ -602,10 +698,33 @@ export class Turn {
     return !this.#desk.released && !this.#ended() && !this.#played;
   }
 
-  /** The writer that stands is kept warm no more: its session with the model layer ends, as its stretch's end would have ended it. Never while a stretch of it is at work. */
+  /** Whether a stretch of the writer that stands is kept warm after it: its last this turn, between its `write_reply` calls, while the turn keeps its writer warm. */
+  #warmFor(agent: AgentRef): boolean {
+    const writer = this.#standingWriter;
+    return writer !== undefined && writer.stretch === agent.id && writer.writing === undefined && this.#warmBetween();
+  }
+
+  /** The warm read a stretch of the writer that stands is laid: the turn's while its run is open, and no once it has ended. Made here, where nothing but what the turn lends is in reach. */
+  static #warmRead(tie: { turn?: Turn }): (agent: AgentRef) => boolean {
+    return (agent) => {
+      const turn = tie.turn;
+      return turn !== undefined && turn.#warmFor(agent);
+    };
+  }
+
+  /** The turn's run has ended: what its writer's stretches were laid writes nowhere from here, and its warm read answers no; nothing a piece holds reaches the turn. */
+  #letGo(): void {
+    for (const channel of this.#lentChannels) channel.to = new SilentReply();
+    this.#lentChannels.clear();
+    this.#tie.turn = undefined;
+  }
+
+  /** The writer that stands is kept warm no more: its session with the model layer ends, as its stretch's end would have ended it; where a piece of it is at work, as that piece ends. */
   #coldStanding(): void {
-    const session = this.#standingWriter?.session;
-    if (session !== undefined) this.#c.models.ended?.(this.scope.user, session);
+    const writer = this.#standingWriter;
+    const session = writer?.session;
+    if (writer === undefined || session === undefined) return;
+    if (!this.#c.standing.cold(this.scope.user, this.scope.chat, writer.key)) this.#c.models.ended?.(this.scope.user, session);
   }
 
   /** The run's first record, once: `resumes` where it goes on with the turn's run that ended unfinished. */
@@ -672,9 +791,9 @@ export class Turn {
     this.#c.book.heldMost = settings.sessions.unwrittenMost * MIB;
     this.#roleMark = roleMark(roleNote);
     this.#places = places;
-    // The shared windows the turn reaches, as the chat's line stands; its reply draft is the window `reply`, with what an earlier run of this turn left in its folder (a turn gone on with).
+    // The shared windows the turn reaches, as the chat's line stands; its reply draft is the window `reply`, with what an earlier run of this turn left in its folder (a turn gone on with). Through the process's windows, which the pieces tagged with it reach too: one draft of its reply.
     const sharedWindows = openWindows(
-      { files: env.files, scope, ...(places.turn !== undefined ? { turn: places.turn } : {}), places: async () => places, line: this.#c.standing.line(scope), trace: this.#trace, track: (write) => void this.#tell(write), log: env.log, draft: places.turn === undefined ? [] : await readDraft(env.files, scope, places.turn), moves },
+      { files: env.files, scope, ...(places.turn !== undefined ? { turn: places.turn } : {}), places: async () => places, line: this.#c.standing.line(scope), trace: this.#trace, track: (write) => void this.#tell(write), log: env.log, draft: places.turn === undefined ? [] : await readDraft(env.files, scope, places.turn), ...(this.#c.windows !== undefined ? { inProcess: this.#c.windows } : {}), moves },
       async () => {
         const layout = template(await guidance.part("window-kept"));
         return layout === undefined ? undefined : (fields) => layout.render(fields).text;
@@ -711,6 +830,14 @@ export class Turn {
     // The turn's first entry in the session file: after the session's latest turn when the request names no parent, after no turn when it names none (null), and a swipe after the entry before the turn it replaces (§11).
     // A continue is the same turn, extended (§10.10): a turn the file holds already is not begun again, and its work goes on from the turn's newest entry.
     this.#file = file;
+    // A turn's counts run across its runs (N-22): a continue, or a run that settles, goes on from what its earlier runs spent, and its time from theirs. They are carried into its counts as soon as the file is read, before anything of this run can break: a run that breaks before it reads its limits marks what the turn spent with theirs in it, and the turn's next run counts on from all of it.
+    // Its limits go on from what they held when the turn's earlier runs ended (a mark written before the two were kept apart held one), with what the pieces count into them since the turn was open besides; its own count, what it reports, from what its own agents had spent.
+    const earlier = file.log.spent(scope.turn);
+    this.#earlier = earlier;
+    const counts = earlier?.limits ?? (earlier !== undefined ? { usage: earlier.usage, rounds: earlier.rounds ?? 0 } : undefined);
+    if (counts !== undefined) this.#limits.carry({ used: counts.usage, rounds: counts.rounds });
+    const weighed = { cachedWeight: settings.cachedWeight };
+    this.#budget = new Budget("turn", {}, this.#limits, { ...weighed, ...(earlier !== undefined ? { used: { ...earlier.usage }, rounds: earlier.rounds ?? 0 } : {}) });
     // A request that goes on with the turn's run that ended unfinished: it must be the session's newest, its turn on the path, kept as the settings say; else nothing of it runs.
     const refusal = req.resume === undefined ? undefined : await this.#resumeRefusal(file, req.resume, settings);
     // The run's first record says what it goes on with: why the run it resumes had stopped, and the call it goes back to.
@@ -762,13 +889,10 @@ export class Turn {
     this.#thinking = shows.thinking === undefined ? undefined : new ThinkingFeed({ sink: { thinking: (piece) => shows.thinking?.(piece) }, shown: settings.thinking, lead: this.#lead.id, open: () => !this.#desk.released });
     this.#keep.start();
     this.#say("started");
-    // A turn's counts run across its runs (N-22): a continue, or a run that settles, goes on from what
-    // its earlier runs spent, and its time from theirs; a limit spent already ends it at once.
-    const earlier = file.log.spent(scope.turn);
-    this.#earlier = earlier;
     const day = await this.#c.usage.spend(scope.user);
-    const weighed = { cachedWeight: settings.cachedWeight };
-    this.#budget = new Budget("turn", counted, new Budget("day", settings.day.tokens !== undefined ? { tokens: settings.day.tokens } : {}, undefined, { spent: day.all, ...weighed }), { ...weighed, ...(earlier !== undefined ? { used: { ...earlier.usage }, rounds: earlier.rounds ?? 0 } : {}) });
+    // Its limits count what its own agents spend and what the pieces tagged with it spend while its run is open; its own count, what it reports, its own agents' alone.
+    this.#limits.hold(counted, new Budget("day", settings.day.tokens !== undefined ? { tokens: settings.day.tokens } : {}, undefined, { spent: day.all, ...weighed }), weighed);
+    // Its time goes on from its earlier runs': a limit they spent already ends it at once.
     if (time !== undefined) {
       const left = time - (earlier?.ms ?? 0);
       if (left <= 0) this.#outOfTime(time);
@@ -802,8 +926,8 @@ export class Turn {
       // Whether a rule that interrupts stops the agent's call, by its connection's setting (`remind` reminds instead).
       stops: async (agent) => {
         const own = agent.id === this.#lead.id ? definition : await guidance.definition(agent.definition);
-        // A stretch's agent by its session's key, as it was made; the lead, whose key is its definition's name, runs on no session's profile.
-        return interruptFor(settings, own === undefined ? { id: null, name: null } : await connectionOf(this.#c.connections, this.scope, own, this.#c.env.log, this.#settings, agent.key !== undefined && this.#stretchRunners.has(agent.id) ? { key: agent.key } : undefined)) === "stop";
+        // The lead, whose key is its definition's name, runs on no session's profile, nor does an agent it started.
+        return interruptFor(settings, own === undefined ? { id: null, name: null } : await connectionOf(this.#c.connections, this.scope, own, this.#c.env.log, this.#settings)) === "stop";
       },
       // An agent started by one of its own definition (a fork, an instance handed a piece) is its caller's work: the rules of a moment speak to the caller.
       instance: (agent) => agent.parent !== undefined && (agent.parent === this.#lead.id ? this.#lead.definition : this.#team?.definitionOf(agent.parent)) === agent.definition,
@@ -828,9 +952,9 @@ export class Turn {
     // The turn's `task` batches, kept on its session's seat as each ends, or with no seat in the turn's folder: a run that goes on with one that ended unfinished is given those it kept.
     if (this.#seat !== undefined) this.#batches = await turnBatches(this.#seat.seat, scope.turn, this.#resuming !== undefined, env.log);
     else if (places.turn !== undefined) this.#batches = await folderBatches(env.files, scope, places.turn, env.log, this.#resuming !== undefined);
-    // One count of the agents the turn starts and one line of its places, which its own team and each stretch's team share (`limits.turn.agents`, `limits.turn.agentsAtOnce`), beside the chat's line (`limits.chat.agentsAtOnce`).
+    // One count of the agents the turn's runs start (`limits.turn.agents`), which its own team shares with the team of each piece tagged with it while its run is open, and one line of its own team's places (`limits.turn.agentsAtOnce`), beside the chat's line (`limits.chat.agentsAtOnce`).
     const standing = this.#c.standing;
-    const shared = { started: { n: 0 }, places: new PlaceLine(settings.subAgents.agentsAtOnce), handles: new Map<SessionKey, string[]>(), names: new Map<string, string>() };
+    const shared = { ...this.#teamShared, places: new PlaceLine(settings.subAgents.agentsAtOnce) };
     const teamDeps: TeamDeps = {
       env: this.#env,
       trace: this.#trace,
@@ -876,7 +1000,7 @@ export class Turn {
       end: (agent) => this.#agentRuns().end(agent),
       windows,
       // A fork of the lead starts from the lead's own work; a sub-agent's, the team keeps.
-      runnerOf: (agent) => (agent.id === this.#lead.id ? this.#leadRunner : this.#stretchRunners.get(agent.id)),
+      runnerOf: (agent) => (agent.id === this.#lead.id ? this.#leadRunner : undefined),
       receiptTokens: () => this.#settings.taskReceiptTokens,
       answerReceiptTokens: () => this.#settings.answerReceiptTokens,
       reader: () => this.#settings.reader ?? undefined,
@@ -889,12 +1013,11 @@ export class Turn {
       shared,
       cause: () => this.#cause,
     };
-    this.#teamDeps = teamDeps;
     const team = new Team(teamDeps);
     this.#team = team;
-    // The turn's run is the cause of every stretch its words wake: its trace, its budget, its stop, and a team for each stretch made with the turn's own means.
-    this.#cause = standing.cause({ ids: { run: this.run, turn: scope.turn }, scope, trace: this.#trace, signal: this.#halt.signal, budget: () => this.#budget, team: (key) => this.#stretchTeam(key) });
-    // His servers' tools are named clear of the names RPH's own and the host's hold; a name that moved (an MCP tool's of the former form) finds its tool.
+    // The turn's run is the cause of every stretch its words wake, and tags every stretch that begins on words said under it: its trace, its stop, and what it lays in the writer that stands. Each stretch is a run of its own.
+    this.#cause = standing.cause({ ids: { run: this.run, turn: scope.turn }, scope, trace: this.#trace, signal: this.#halt.signal, tags: true, lay: (key, input) => this.#lay(key, input) });
+    // His servers' tools are named clear of the names RPH's own and the host's hold; a name a tool bore before that no tool bears now (an MCP tool's of the former form) finds that tool.
     const [ownTools, hostTools] = [this.#ownTools(texts, team, guidance), await env.tools.all(scope)];
     const registry = new Registry(ownTools, hostTools, await this.#c.external.tools(guidance, settings, this.#words, [...ownTools, ...hostTools].map((tool) => tool.name)), true, moves);
     this.#registry = registry;
@@ -1674,47 +1797,17 @@ export class Turn {
   /** A tool found by `tool_use`, run as itself by the runner of the agent whose call carries it. */
   #runAs(tool: LoopTool, args: JsonValue, ctx: ToolCtx): Promise<LoopToolResult> {
     for (const { runner } of this.#working) if (runner.agent.id === ctx.agent.id) return runner.runAs(tool, args, ctx);
-    const stretch = this.#stretchRunners.get(ctx.agent.id);
-    if (stretch !== undefined) return stretch.runAs(tool, args, ctx);
     // Every agent's work is tracked from its start, before it can call anything: a call from any other runs nothing.
     this.#c.env.log.error("A tool found by tool_use was called by an agent the turn has no work of.", { agent: ctx.agent.id, tool: tool.name });
     return Promise.resolve({ content: [], error: true });
   }
 
-  /**
-   * The team one stretch of a standing session stands in (`CauseRun.team`): made with the turn's own
-   * means, counting its agents and taking their places with the turn's, its session's key the one its
-   * helpers' calls are made as, its window kept in its session's record. Its helpers run in memory:
-   * the turn's seat is no session of theirs.
-   */
-  #stretchTeam(key: SessionKey): StretchTeam {
-    const deps = this.#teamDeps;
-    if (deps === undefined || this.#windows === undefined) throw new Error("A stretch's team was asked for before the turn's team was made.");
-    const { loops: _loops, batches: _batches, delegated: _delegated, ...own } = deps;
-    const windows = this.#windows;
-    const team = new Team({ ...own, key, connection: (definition, at) => connectionOf(this.#c.connections, this.scope, definition, this.#c.env.log, this.#settings, at), stretchWindows: { open: (agent, made) => windows.open(agent, made) } });
-    const made: string[] = [];
-    return {
-      make: async (input) => {
-        // The writer that stands, while a `write_reply` waits on it: its stretch is laid the turn's prompt and streams where the call says.
-        const writer = this.#standingWriter;
-        const writing = writer?.key === key ? writer.writing : undefined;
-        const stretch = await team.stretch(writer !== undefined && writing !== undefined ? { ...input, ...this.#writerLaid(writer, input, writing) } : input);
-        if (writer !== undefined && writing !== undefined && "runner" in stretch) await this.#writerMade(writer, writing, stretch.ref);
-        if ("runner" in stretch) {
-          this.#stretchRunners.set(stretch.ref.id, stretch.runner);
-          made.push(stretch.ref.id);
-        }
-        return stretch;
-      },
-      over: async () => {
-        try {
-          await team.over();
-        } finally {
-          for (const id of made) this.#stretchRunners.delete(id);
-        }
-      },
-    };
+  /** What the turn lays in a stretch its words woke (`CauseRun.lay`): the writer that stands, while a `write_reply` waits on it, is laid the turn's prompt and streams where the call says. */
+  #lay(key: SessionKey, input: StretchInput): { input: StretchInput; made(ref: AgentRef): Promise<void> } | undefined {
+    const writer = this.#standingWriter;
+    const writing = writer?.key === key ? writer.writing : undefined;
+    if (writer === undefined || writing === undefined) return undefined;
+    return { input: { ...input, ...this.#writerLaid(writer, input, writing) }, made: (ref) => this.#writerMade(writer, writing, ref) };
   }
 
   /** How an item named `window:<name>` or `window:<name>/<part>` is found for the lead and the writer: as the agent given it may read that shared window. */
@@ -1768,19 +1861,26 @@ export class Turn {
     const open = this.#todos.get(agent.id).filter((item) => !item.done);
     // What is left to the agent at work under its own limits and the turn's.
     const runner = [...this.#working].find((entry) => entry.runner.agent.id === agent.id)?.runner;
-    const left = leftFact(runner?.left() ?? {}, this.#budget.left());
+    const left = leftFact(runner?.left() ?? {}, this.#limits.left());
     // How large the agent's window is, and how much of it the results of its own calls, as its next request would carry it.
     const size = runner?.windowSize();
+    return {
+      ...this.#turnFacts(),
+      "todo.open": { count: open.length, names: open.map((item) => item.text) },
+      ...(size !== undefined ? { "window.tokens": { count: size.tokens }, "window.resultTokens": { count: size.results } } : {}),
+      ...(left !== undefined ? { "limits.left": left } : {}),
+    };
+  }
+
+  /** The turn's facts that are no agent's own: its reply's, its prompt's notices and its session's turns, which a piece tagged with it reads too while its run is open. */
+  #turnFacts(): Pick<OwnFactValues, "reply.released" | "reply.owed" | "reply.parts" | "prompt.notices" | "session.turns"> {
     return {
       "reply.released": { count: this.#desk.released ? 1 : 0 },
       // What the request says (§10.7) less what was released: a fact for the rules, which changes nothing of how a run ends.
       "reply.owed": { count: this.#req.owesReply !== false && !this.#desk.released ? 1 : 0 },
       "reply.parts": { count: this.#draft?.parts().length ?? 0, names: this.#draft?.parts().map((part) => part.name) ?? [] },
-      "todo.open": { count: open.length, names: open.map((item) => item.text) },
       "prompt.notices": { count: this.#notices },
       "session.turns": { count: this.#sessionTurns },
-      ...(size !== undefined ? { "window.tokens": { count: size.tokens }, "window.resultTokens": { count: size.results } } : {}),
-      ...(left !== undefined ? { "limits.left": left } : {}),
     };
   }
 
@@ -2016,6 +2116,7 @@ export class Turn {
   #release(text: string, form: ReleaseForm, by: AgentRef, path?: string, parts?: string[]): void {
     const { env } = this.#c;
     this.#desk.out();
+    this.#draft?.out();
     this.#released = { text, form, ...(parts !== undefined ? { parts } : {}) };
     this.#keep?.sink.finish({ ...this.#budget.used });
     const release: Release = { by, form, ...(path !== undefined ? { path } : {}), ...(parts !== undefined ? { parts } : {}), length: text.length };
@@ -2261,8 +2362,9 @@ export class Turn {
     const fixed = { messages, ...(this.#roleMark !== undefined ? { mark: this.#roleMark } : {}), ...(this.#prompt !== undefined ? { prompt: this.#prompt } : {}), ...(req.presetSampling !== undefined ? { sampling: req.presetSampling } : {}), ...(req.replyMaxTokens !== undefined ? { maxTokens: req.replyMaxTokens } : {}), ...(prefill !== undefined ? { prefill } : {}) };
     const leave = writer.definition.given.includes(WRITER_BRIEF) ? [...(input.leave ?? []), WRITER_BRIEF] : input.leave;
     writer.session = input.session;
-    // Between its `write_reply` calls its last stretch is kept warm, as the turn's writer is.
-    return { fixed, channel: writing.channel, ...(leave !== undefined ? { leave } : {}), warmBetween: (agent) => writer.stretch === agent.id && writer.writing === undefined && this.#warmBetween() };
+    this.#lentChannels.add(writing.channel);
+    // Between its `write_reply` calls its last stretch is kept warm, as the turn's writer is, while the turn's run is open.
+    return { fixed, channel: writing.channel, ...(leave !== undefined ? { leave } : {}), warmBetween: Turn.#warmRead(this.#tie) };
   }
 
   /** The writer's stretch, made: its agent writes the part; live, its text goes to the player as it is written, as the turn's writer's does. */
@@ -2271,6 +2373,8 @@ export class Turn {
     writer.stretch = ref.id;
     if (!writing.live || writing.shown !== undefined) return;
     const check = await this.#releaseCheck(ref, "narrator-live");
+    // The turn's run ended while its check was read: its channel was let go, and stays so.
+    if (!this.#lentChannels.has(writing.channel)) return;
     const shown = new MessageReply({
       sink: this.#keep?.sink ?? this.#sink,
       stream: true,
@@ -2613,43 +2717,25 @@ export class Turn {
     const hit = { limit: "time" as const, per: "turn" as const, max, value: (this.#earlier?.ms ?? 0) + this.#c.env.clock.now() - this.#startedAt };
     this.#timeUp = hit;
     for (const { runner } of this.#working) runner.limit(hit);
-    for (const runner of this.#stretchRunners.values()) runner.limit(hit);
+    this.#c.standing.limit(this.scope, hit);
   }
 
-  /** Every record of the run: the usage, the lead's entries in the session file, progress lines, and what each fired rule's agent did next. */
+  /** Every record of the run: the usage, the lead's entries in the session file, what the chat is told of it, and what each fired rule's agent did next. */
   #watch(record: AgentRecord): void {
     this.#c.usage.record(record);
     this.#record(record);
     this.#heldPast();
+    this.#shown(record);
     const { event } = record;
     const agent = record.agent.id;
     switch (event.kind) {
       case "call_started":
         this.#calls.set(agent, event.call);
         return;
-      case "tool_started":
-        this.#sayTool(record.agent, event.tool);
-        return;
       case "rule_fired":
         this.#firings.push({ firing: event.firing, call: this.#calls.get(agent) ?? 0 });
-        // Said by what a person calls it (its title, its name where it has none), and whether it is one shipped with the application or one of the person's own.
-        this.#say("rule", { rule: event.firing.rule, ...(event.firing.title !== undefined ? { title: event.firing.title } : {}), ...(event.firing.level === "shipped" ? { shipped: true } : {}) });
-        return;
-      case "call_failed":
-        // The failed try's thinking is over; a try made again thinks under its own heading.
-        this.#thinking?.ended(record.agent, event.call);
-        // A request sent again smaller (too long for its model): said in its own words at every resend, with the wait made first where one was. Any other call made again: said with what broke it, the wait and the try it goes on to.
-        if (event.retried && event.failure === "too-long") this.#say("resending", { ...this.#named(record.agent), ...((event.wait ?? 0) > 0 ? { wait: durationWords(event.wait ?? 0) } : {}) });
-        else if (event.retried) this.#say("retrying", { failure: event.failure, is: { [event.failure]: true }, ...((event.wait ?? 0) > 0 ? { wait: durationWords(event.wait ?? 0) } : {}), next: event.tries + 1, most: event.retries + 1 });
-        // A refused call whose tries are spent, with no connection for refusals left to go on: said now. Where one is left, its `call_fallback` says it.
-        else if (event.failure === "refused" && ((this.#settings.model.refusalFallback ?? "").trim() === "" || this.#fellBack.has(agent))) this.#say("refused", this.#named(record.agent));
-        return;
-      case "call_fallback":
-        if (event.to !== undefined) this.#fellBack.add(agent);
-        this.#say("refused", { ...this.#named(record.agent), ...(event.to !== undefined ? { fallback: event.to.connection } : {}) });
         return;
       case "call_ended": {
-        this.#thinking?.ended(record.agent, event.call);
         // A call cut by a rule, or broken off, did nothing a rule's firing waits to hear of: no tool runs from it.
         if (event.stop === "cut" || event.stop === "error") return;
         if (agent === this.#lead.id && event.error === undefined) {
@@ -2666,8 +2752,43 @@ export class Turn {
         this.#then(agent, (firing) => (this.#calls.get(agent) ?? 0) > firing.call, { did: "released" });
         return;
       case "agent_ended":
-        this.#thinking?.agentEnded(record.agent);
         this.#then(agent, () => true, { did: "ended" });
+        return;
+      default:
+        return;
+    }
+  }
+
+  /** What the chat is told of a record of an agent of the turn, or of a piece tagged with it while its run is open: a line for a tool, a call made again or refused, a rule that fired, and its thinking's stretches ended. */
+  #shown(record: AgentRecord): void {
+    const { event } = record;
+    const agent = record.agent.id;
+    switch (event.kind) {
+      case "tool_started":
+        this.#sayTool(record.agent, event.tool);
+        return;
+      case "rule_fired":
+        // Said by what a person calls it (its title, its name where it has none), and whether it is one shipped with the application or one of the person's own.
+        this.#say("rule", { rule: event.firing.rule, ...(event.firing.title !== undefined ? { title: event.firing.title } : {}), ...(event.firing.level === "shipped" ? { shipped: true } : {}) });
+        return;
+      case "call_failed":
+        // The failed try's thinking is over; a try made again thinks under its own heading.
+        this.#thinking?.ended(record.agent, event.call);
+        // A request sent again smaller (too long for its model): said in its own words at every resend, with the wait made first where one was. Any other call made again: said with what broke it, the wait and the try it goes on to.
+        if (event.retried && event.failure === "too-long") this.#say("resending", { ...this.#named(record.agent), ...((event.wait ?? 0) > 0 ? { wait: durationWords(event.wait ?? 0) } : {}) });
+        else if (event.retried) this.#say("retrying", { failure: event.failure, is: { [event.failure]: true }, ...((event.wait ?? 0) > 0 ? { wait: durationWords(event.wait ?? 0) } : {}), next: event.tries + 1, most: event.retries + 1 });
+        // A refused call whose tries are spent, with no connection for refusals left to go on: said now. Where one is left, its `call_fallback` says it.
+        else if (event.failure === "refused" && ((this.#settings.model.refusalFallback ?? "").trim() === "" || this.#fellBack.has(agent))) this.#say("refused", this.#named(record.agent));
+        return;
+      case "call_fallback":
+        if (event.to !== undefined) this.#fellBack.add(agent);
+        this.#say("refused", { ...this.#named(record.agent), ...(event.to !== undefined ? { fallback: event.to.connection } : {}) });
+        return;
+      case "call_ended":
+        this.#thinking?.ended(record.agent, event.call);
+        return;
+      case "agent_ended":
+        this.#thinking?.agentEnded(record.agent);
         return;
       default:
         return;

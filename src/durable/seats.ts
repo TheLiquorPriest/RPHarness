@@ -40,10 +40,16 @@ import { carriedRecords, carryEarlier, type CarriedRecord, type Uncarried, writt
 import { copyDatabase, copyEarlier, copyShared, openBunSqlite, SeatHeld } from "./sqlite";
 import { causeWords, errorWords } from "../model/words";
 
-/** Rejects with an `AbortError` once `signal` is aborted. */
+/** A wait for a database a stop ended: an `AbortError` with the code a stopped run carries, and no words of its own. */
+export class WaitStopped extends Error {
+  override readonly name = "AbortError";
+  readonly code = "stopped";
+}
+
+/** Rejects with `WaitStopped` once `signal` is aborted. */
 export function stoppedBy(signal: AbortSignal): Promise<never> {
   const { promise, reject } = Promise.withResolvers<never>();
-  const stop = (): void => reject(new DOMException("The run was stopped while it waited for its database.", "AbortError"));
+  const stop = (): void => reject(new WaitStopped());
   if (signal.aborted) stop();
   else signal.addEventListener("abort", stop, { once: true });
   return promise;

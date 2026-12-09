@@ -173,6 +173,22 @@ if (process.env.LOCK_RACE !== undefined) {
     }
   }, 30_000);
 
+  test("a wait for a database a stop ends is told by the code a stopped run carries, in no words of its own", async () => {
+    dir = await mkdtemp(join(tmpdir(), "rph-lock-"));
+    const log: Log = { debug: () => undefined, info: () => undefined, warn: () => undefined, error: () => undefined };
+    const settings: SeatSettings = { progressMs: 100, persistWithinMs: 1000, resumeJobs: true, synchronous: "normal" };
+    const port: DurablePort = { file: async (owner) => join(dir!, "chat" in owner ? owner.chat! : "own", "rph.sqlite"), earlierSessions: async () => [], earlier: async (owner) => join(dir!, "earlier", owner.session, "rph.sqlite") };
+    const seats = new Seats(port, log, settings);
+    const stop = new AbortController();
+    stop.abort();
+    try {
+      const error = await seats.hold({ user: USER, chat: CHAT, session: "s1" }, settings, stop.signal).then(() => undefined, (failed: unknown) => failed);
+      expect(error).toMatchObject({ name: "AbortError", code: "stopped", message: "" });
+    } finally {
+      await seats.close();
+    }
+  });
+
   test("a turn whose scene's database another process holds fails in the refusal's words, played nowhere", async () => {
     const s = await stage({ durable: true, files: { ".agents/keeper.md": "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\n---\nFixture keeper.\n" }, answers: [] });
     const asked = request("t1", { lead: "keeper" });

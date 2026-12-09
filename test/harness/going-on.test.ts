@@ -94,6 +94,32 @@ test("a kept helper continued from work past its room, where the compaction part
   expect(sent(s)).toMatch(/gm was not started: what it is given is \d+ tokens, and its model has room for 47616\./);
 });
 
+test("a kept helper refused for its caller's message past its room is left as it stood: the caller's next, smaller message is weighed on its own and reaches it", async () => {
+  // Its own answer of some 40,000 tokens, then a message of some 10,000: together past its room, with nothing older than its answer to sum up.
+  const TALE = `Fixture: the whole tale. ${words(10_000)}`;
+  let gm = 0;
+  const route: Answer = (r) => {
+    if (summarizing(r)) return SUMMARY;
+    if (whose(r).includes("Fixture gm:")) return { pieces: [{ text: gm++ === 0 ? words(40_000) : "Fixture: noted." }] };
+    const told = r.messages.filter((message) => message.role === "toolResult").length;
+    if (told === 0) return { pieces: [{ call: "delegate", args: { agent: "gm", brief: "Rule on the jump.", keep: true }, id: "d-1" }] };
+    if (told === 1) return { pieces: [{ call: "agent_message", args: { agent: "gm-1", message: TALE }, id: "m-1" }] };
+    if (told === 2) return { pieces: [{ call: "agent_message", args: { agent: "gm-1", message: "Fixture: and the rope?" }, id: "m-2" }] };
+    return { pieces: [{ text: "<reply>Noted.</reply>" }] };
+  };
+  const s = await stage({ files: { ".agents/chief.md": CHIEF, ".agents/gm.md": GM }, answers: Array.from({ length: 12 }, () => route) });
+  expect((await s.turn(request("t1", { lead: "chief" }))).outcome.status).toBe("released");
+  // Refused with the sizes, once; the lead, whose own request holds the long message it wrote, has no room left for that answer and reads it cut to nothing (a matter of the lead's own room, not of this start).
+  expect(s.logged.filter((line) => line.message === "A sub-agent was not started: what it starts with would not fit its model." && line.fields?.["agent"] === "gm-1")).toHaveLength(1);
+  // Its brief, then its work and the smaller message alone: the refused one is no part of its work.
+  const asks = asked(s, "gm");
+  expect(asks).toHaveLength(2);
+  nothingPast(s);
+  const last = asks.at(-1)!.messages.map(textOf).join("\n");
+  expect(last).toContain("Fixture: and the rope?");
+  expect(last).not.toContain("Fixture: the whole tale.");
+});
+
 const WARDEN = "---\nname: warden\ndescription: Fixture lead.\nmodel: default\ntools: [delegate]\n---\nFixture warden: you run the turn.\n";
 const SCOUT = "---\nname: scout\ndescription: Fixture scout.\nmodel: default\ntools: [world_query]\n---\nFixture scout: you walk the halls.\n";
 
@@ -241,4 +267,27 @@ test("a talk's agent that goes on from one answer past its room is not started, 
   expect(asked(s, "keeper")).toHaveLength(1);
   nothingPast(s);
   expect(JSON.stringify(last.errors)).toMatch(/keeper was not started: what it is given is \d+ tokens, and its model has room for 47616\./);
+});
+
+test("a talk's agent refused for a message past its room is left as it stood: the message stays the thread's, read as not sent with the sizes, and the next, smaller message is weighed on its own and answered", async () => {
+  const s = await stage({ durable: true, files: { ".agents/keeper.md": KEEPER }, answers: Array.from({ length: 12 }, () => (r: RecordedRequest) => (summarizing(r) ? SUMMARY : { pieces: [{ text: "Fixture: three nights, all logged." }] })) });
+  const LOG = `Fixture: the whole log. ${words(50_000)}`;
+  await s.harness.talk!(THREAD, "keeper", "Fixture: was the lamp lit?", new WatchedSink());
+  const refused = new WatchedSink();
+  await s.harness.talk!(THREAD, "keeper", LOG, refused);
+  expect(JSON.stringify(refused.errors)).toMatch(/keeper was not started: what it is given is \d+ tokens, and its model has room for 47616\./);
+  // The thread keeps it as it was given, read as not sent, with the sizes, and as no run's to answer.
+  const read = async () => (await s.harness.talks!.read(THREAD)).entries.filter((entry) => entry.kind === "user");
+  const notSent = (await read()).at(-1)!;
+  expect(notSent.kind === "user" ? [notSent.text === LOG, notSent.tooLarge?.room, (notSent.tooLarge?.size ?? 0) > 47616, notSent.unanswered] : []).toEqual([true, 47616, true, undefined]);
+  const next = new WatchedSink();
+  await s.harness.talk!(THREAD, "keeper", "Fixture: how many nights?", next);
+  expect(next.text).toBe("Fixture: three nights, all logged.");
+  nothingPast(s);
+  const last = asked(s, "keeper").at(-1)!.messages.map(textOf).join("\n");
+  expect(last).toContain("Fixture: was the lamp lit?");
+  expect(last).toContain("Fixture: how many nights?");
+  expect(last).not.toContain("Fixture: the whole log.");
+  // Still the thread's, where it was given, after the answer to the next.
+  expect((await read()).map((entry) => (entry.kind === "user" ? [entry.text.slice(0, 26), entry.tooLarge !== undefined] : []))).toEqual([["Fixture: was the lamp lit?", false], [LOG.slice(0, 26), true], ["Fixture: how many nights?", false]]);
 });

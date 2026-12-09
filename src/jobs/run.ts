@@ -957,6 +957,8 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
         // One a restart cut off goes on where its database keeps its work, as it stood. A talk's agent goes on in its thread's conversation, from what it was given there.
         const resumed = seated?.resumed === true;
         let messages: AgentMessage[] = first.told !== undefined ? [first.told] : [];
+        // The line it goes on under: what a job that goes on adds to its earlier work, taken out again where its start is refused.
+        const goesOnUnder: AgentMessage[] = [];
         if (ask.goOn !== undefined && !resumed) {
           const going = ask.goOn.resume;
           const unfinished = (tool: string): string | undefined => texts.unfinished?.({ tool });
@@ -983,9 +985,10 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
             const cutOff = holdsCutOff(messages, unfinished);
             const changed = options.connection !== undefined || options.model !== undefined || options.effort !== undefined ? { connection: options.connection ?? connection.name ?? "default", ...(options.model !== undefined ? { model: options.model } : {}), ...(options.effort !== undefined ? { effort: options.effort } : {}) } : undefined;
             const line = lines(await guidance.part("jobs"))?.line("resumed_after", { is: { [going.cause]: true }, ...(changed !== undefined ? { changed } : {}), ...(back !== undefined ? { back } : {}), ...(cutOff ? { cutOff: true } : {}), ...(whole ? {} : { lossy: true }) });
-            if (line !== undefined && line.trim() !== "") messages.push(userMessage(line.trimEnd(), env.clock.now()));
+            if (line !== undefined && line.trim() !== "") goesOnUnder.push(userMessage(line.trimEnd(), env.clock.now()));
             trace.event(ref, ask.parent, { kind: "resumed", run: "job", agents: [ref.id], after: going.cause, ...(changed !== undefined ? { changed } : {}), ...(back !== undefined ? { back } : {}), ...(whole ? {} : { whole: false as const }) });
-          } else if (ask.goOn.line !== undefined) messages.push(userMessage(ask.goOn.line.trimEnd(), env.clock.now()));
+          } else if (ask.goOn.line !== undefined) goesOnUnder.push(userMessage(ask.goOn.line.trimEnd(), env.clock.now()));
+          messages.push(...goesOnUnder);
         }
         // A job of a chat holds a place in the chat's line for its first agent while it works (`limits.chat.agentsAtOnce`), in line where none is free, as a stretch does; a job whose agent stands holds it through its session's stretch. Stopped while in line, it starts nothing.
         const line = ask.talk === undefined ? causeRun.places?.() : undefined;
@@ -994,9 +997,10 @@ export async function prepareJob(core: JobCore, asked: JobAsk): Promise<Prepared
         else {
           seated?.begin();
           if (resumed) trace.event(ref, ask.parent, { kind: "resumed", run: "job", agents: [ref.id], after: "restart" });
-          // A job that goes on, or a talk's agent, starts from its earlier work: its first request is weighed as it is about to go, once its run's point did what it does; past its room it is not sent, and the job ends failed with the words that say the sizes.
+          // A job that goes on, or a talk's agent, starts from its earlier work: its first request is weighed as it is about to go, once its run's point did what it does; past its room it is not sent, the job ends failed with the words that say the sizes, and its work is left as it stood: a job's line it goes on under, or a talk's message, taken out again.
           const room = ask.talk !== undefined || ask.goOn !== undefined || resumed ? await team.room(first) : undefined;
-          const work = runner.start(resumed ? { resume: true } : { messages }, { ...(ask.parent !== undefined ? { parent: ask.parent } : {}), given: first.given, sent: first.sent, ...(ask.goOn?.resume !== undefined ? { resumed: true } : {}), ...(room !== undefined ? { room } : {}) });
+          const added = ask.talk !== undefined ? ("start" as const) : goesOnUnder;
+          const work = runner.start(resumed ? { resume: true } : { messages }, { ...(ask.parent !== undefined ? { parent: ask.parent } : {}), given: first.given, sent: first.sent, ...(ask.goOn?.resume !== undefined ? { resumed: true } : {}), ...(room !== undefined ? { room: { ...room, added } } : {}) });
           entry = { runner, work };
           working.add(entry);
           done = work.done;

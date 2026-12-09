@@ -1735,7 +1735,7 @@ export class Team implements TeamWork {
     d.session?.(made.ref, "standing", input.parent, made.laidAt);
     // Its first request, the work its conversation goes on from and its input among it, is weighed as it is about to go, once its run's point did what it does; refused there, its input is taken out of its work, and its words go back to its inbox.
     const room = this.#room(made.ref, made.ref.definition, made.limits, [], () => this.#ratioOf(made.ref), await this.#load());
-    return { ref: made.ref, runner: made.runner, given: made.given, missing: made.missing, sent: made.sent, handed: made.handed?.text ?? "", items: made.handed?.items ?? {}, ...(made.input !== undefined ? { input: made.input } : {}), ...(input.warmBetween !== undefined ? { warmAfter: true } : {}), ...(room !== undefined ? { room: { ...room, takeOut: true } } : {}) };
+    return { ref: made.ref, runner: made.runner, given: made.given, missing: made.missing, sent: made.sent, handed: made.handed?.text ?? "", items: made.handed?.items ?? {}, ...(made.input !== undefined ? { input: made.input } : {}), ...(input.warmBetween !== undefined ? { warmAfter: true } : {}), ...(room !== undefined ? { room: { ...room, added: "start" as const } } : {}) };
   }
 
   /**
@@ -2137,9 +2137,9 @@ export class Team implements TeamWork {
     }
     const text = joined([member.before?.() ?? "", again.text, call.message]);
     const input = await this.#continuing(member, text, again.atHand);
-    // Its next stretch's first request holds all its work so far: weighed as it is about to go, once its run's point did what it does.
+    // Its next stretch's first request holds all its work so far: weighed as it is about to go, once its run's point did what it does; refused there, the message is taken out of its work again, so the next is weighed on its own.
     const room = this.#room(member.ref, member.ref.definition, member.limits, again.atHand ?? [], () => member.door?.ratio() ?? this.#ratioOf(member.ref), loaded);
-    const work = this.#begin(member, input, { parent, sent: again.sent, ...(member.for !== undefined ? { for: member.for } : {}), ...(room !== undefined ? { room } : {}) }, signal, free);
+    const work = this.#begin(member, input, { parent, sent: again.sent, ...(member.for !== undefined ? { for: member.for } : {}), ...(room !== undefined ? { room: { ...room, added: "start" as const } } : {}) }, signal, free);
     if (call.consent !== undefined) await this.#consent(member.ref, call.consent, ctx);
     return this.#end(member, work, signal, again.reports, loaded, { agent: ctx.agent, callId: ctx.callId });
   }

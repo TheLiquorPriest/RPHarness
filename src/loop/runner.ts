@@ -289,8 +289,8 @@ export interface WorkOptions {
    * standing session's piece, a talk's agent): its first request is weighed against `tokens` as it is
    * about to go, after the run's point did what it does before any request (the summing up, the
    * rescue), whose work stands. Past it, that request is not sent and the work ends failed and
-   * refused (`AgentOutcome.tooLarge`), its error `refused`'s words for the size it came to; with
-   * `takeOut`, what this start laid in its work is taken out of it, for its maker to give back.
+   * refused (`AgentOutcome.tooLarge`), its error `refused`'s words for the size it came to, and the
+   * work is left as it stood before the start: what the start was to add (`added`) is taken out.
    */
   room?: StartRoom;
 }
@@ -299,7 +299,14 @@ export interface WorkOptions {
 export interface StartRoom {
   tokens: number;
   refused(start: number): string;
-  takeOut?: true;
+  /**
+   * What the start was to add to the work, taken out again where it is refused: everything it laid
+   * after the work as it stood (`"start"`: a message to a helper, a standing piece's input, a talk's
+   * message), or these of its messages alone (the line a job goes on under, its earlier work
+   * staying). None: the start adds nothing (a helper gone on with starts from its work as its
+   * session kept it).
+   */
+  added?: "start" | readonly AgentMessage[];
 }
 
 export interface Work {
@@ -956,8 +963,10 @@ export class AgentRunner {
         const start = requestTokens(this.#prefilled(stint, this.#request()), this.#ratio(), this.#o.terms.pictureTokens, this.#counted);
         if (start > room.tokens) {
           stint.tooLarge = { start, room: room.tokens };
-          // What this start laid in its work is taken out where its maker gives it back (a standing session's piece, its inbox's words); what the point did before it stands.
-          if (room.takeOut === true) this.#pi.state.messages = this.#pi.state.messages.slice(0, stint.from);
+          // The work as it stood before the start: what the start was to add is taken out; what the point did before it stands.
+          const added = room.added;
+          if (added === "start") this.#pi.state.messages = this.#pi.state.messages.slice(0, stint.from);
+          else if (added !== undefined && added.length > 0) this.#pi.state.messages = this.#pi.state.messages.filter((message) => !added.includes(message));
           throw new Error(room.refused(start));
         }
       }

@@ -63,7 +63,7 @@ import { DurableLoop, FOUND_DETAILS, FOUND_READ } from "./loop";
 import { type BunSqliteDatabase, openBunSqlite, SeatMigrationRefused } from "./sqlite";
 import { keepBeforeMigration } from "./schema";
 import { endKept, keptLoop } from "./kept";
-import { CUT_RESULTS, endsInCut, entriesOf, INPUT, type Item, messageOf, natural, placedOf, QUEUED, rebuilt, START, unplaced, VIEW } from "./view";
+import { CUT_RESULTS, endsInCut, entriesOf, INPUT, type Item, messageOf, natural, PASSED, placedOf, QUEUED, rebuilt, START, unplaced, VIEW } from "./view";
 import type { Joins } from "../loop/types";
 
 /** Pi's telemetry a seat opens Pi with: the host's context, or one the harness keeps for the seat (a recorder of a file beside its database, or one in memory), with its reader and, for one it keeps, its close after Pi's. */
@@ -606,6 +606,24 @@ export class Seat {
       conversation,
       stored.catch(() => undefined),
     );
+    await awaitWithContext(stored, context);
+  }
+
+  /**
+   * Passes over every message given to the conversation's agent that no run took (a talk's message
+   * whose start was refused for its size: `tooLarge`, what its request came to and its model's room):
+   * each stays in the conversation as it was given, no later run takes it, and it goes into no
+   * request (`PASSED`). Settles once that is stored; `context` bounds the wait.
+   */
+  async passOver(conversation: ConversationId, tooLarge: { size: number; room: number }, context: Context): Promise<void> {
+    await this.queued(conversation, context);
+    const stored = (async () => {
+      const handle = await this.#conversation(conversation, this.own);
+      const ids = unplaced(await entriesOf(handle, this.own)).map(({ id }) => id);
+      if (ids.length === 0) return;
+      const entry = await handle.submit({ type: "write", entry: { kind: PASSED, data: { ids, size: tooLarge.size, room: tooLarge.room } } }, this.own);
+      await entry.status(this.own);
+    })();
     await awaitWithContext(stored, context);
   }
 

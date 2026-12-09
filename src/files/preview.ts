@@ -18,6 +18,43 @@ function fieldsKey(chat: string | undefined, kind: PartKind, name: string): stri
   return `parts/fields/${chat === undefined ? "user" : textHash(chat)}/${kind}/${name.split("/").map((piece) => keySegment(piece)).join("/")}`;
 }
 
+/** The store's key of which sessions wrote each of a chat's parts' last values, by the fields' key: the sessions a forget looks for. */
+function writersKey(chat: string | undefined): string {
+  return `parts/written/${chat === undefined ? "user" : textHash(chat)}`;
+}
+
+/** Notes that `session` wrote the values at `key`: alone where it wrote them whole, beside the others where it wrote one line of them. */
+async function wrote(store: StorePort, user: string, chat: string | undefined, key: string, session: string, whole: boolean): Promise<void> {
+  await store.update({ user }, writersKey(chat), (current) => {
+    const writers = typeof current === "object" && current !== null && !Array.isArray(current) ? current : {};
+    const before = Array.isArray(writers[key]) ? (writers[key] as string[]) : [];
+    return { ...writers, [key]: whole ? [session] : [...new Set([...before, session])] };
+  });
+}
+
+/**
+ * Takes, or with `plan` counts, the chat's parts' last values that any of `sessions` wrote: their
+ * render's whole values, the session's words among them. Values no note names a writer of (kept
+ * before the notes were) may be any session's, and go too. Answers how many records.
+ */
+export async function forgetFields(store: StorePort, user: string, chat: string, sessions: ReadonlySet<string>, plan: boolean): Promise<number> {
+  const prefix = `parts/fields/${textHash(chat)}/`;
+  const keys = await store.list({ user }, prefix);
+  const current = await store.get({ user }, writersKey(chat));
+  const writers = typeof current === "object" && current !== null && !Array.isArray(current) ? current : {};
+  const gone = keys.filter((key) => {
+    const by = writers[key];
+    return !Array.isArray(by) || by.some((one) => typeof one === "string" && sessions.has(one));
+  });
+  if (plan || gone.length === 0) return gone.length;
+  for (const key of gone) await store.delete({ user }, key);
+  await store.update({ user }, writersKey(chat), (now) => {
+    if (typeof now !== "object" || now === null || Array.isArray(now)) return now;
+    return Object.fromEntries(Object.entries(now).filter(([key]) => !gone.includes(key)));
+  });
+  return gone.length;
+}
+
 const KIND: Record<"prompt" | "tool", PartKind> = { prompt: "prompts", tool: "tools" };
 
 /** Values as JSON: a field left undefined is left out. */
@@ -46,6 +83,8 @@ export class PartFields {
       pending.clear();
       for (const [key, kept] of writes) {
         try {
+          // Who wrote it, first: values whose writer is noted are taken by that session's forget alone.
+          await wrote(store, scope.user, scope.chat, key, scope.session, kept.whole !== undefined);
           if (kept.whole !== undefined) await store.set({ user: scope.user }, key, kept.whole);
           else await store.update({ user: scope.user }, key, (current) => ({ ...(typeof current === "object" && current !== null && !Array.isArray(current) ? current : {}), ...kept.lines }));
         } catch (error) {
@@ -135,7 +174,9 @@ export function partsApi(env: Pick<Environment, "files" | "store">): PartsApi {
     lastFields,
 
     async keep(scope, kind, name, fields) {
-      await env.store.set({ user: scope.user }, fieldsKey(scope.chat, KIND[kind], name), fields);
+      const key = fieldsKey(scope.chat, KIND[kind], name);
+      await wrote(env.store, scope.user, scope.chat, key, scope.session, true);
+      await env.store.set({ user: scope.user }, key, fields);
     },
   };
 }

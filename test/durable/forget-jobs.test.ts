@@ -114,3 +114,21 @@ test("jobs an earlier build kept, which name no session they were started in, ar
   expect(await s.harness.sessions.forget(scope("s1", "t1"))).toMatchObject({ session: "s1", done: true, jobs: [] });
   expect((await jobsOf()).map((job) => job.id).sort()).toEqual(before.map((job) => job.id).sort());
 }, 60_000);
+
+test("the values the chat's prompt parts were last rendered with for the forgotten session's agents go with it, the briefs among them, and are given back by no read", async () => {
+  counts.clear();
+  const s = (open = await stage({
+    durable: true,
+    answers: Array.from({ length: 20 }, () => router),
+    files: { ".agents/lead.md": definition("lead", "job_start"), ".agents/keeper.md": definition("keeper", "job_start"), ".agents/scribe.md": definition("scribe", "") },
+  }));
+  expect((await s.turn(request("s1-t1", { lead: "lead", scope: scope("s1", "s1-t1"), prompt: [{ role: "user", content: mark("s1", "prompt") }] }))).outcome.status).toBe("released");
+  await s.trace.seen(() => s.trace.records.filter((record) => record.event.kind === "job" && record.event.job.state === "done").length >= 2);
+  const at = scope("s1", "s1-t1");
+  const parts = async () => JSON.stringify(await Promise.all(["job-brief", "delegate-brief"].map((name) => s.harness.parts.lastFields(at, "prompt", name))));
+  expect(await parts()).toContain("Fixture-s1-prompt-word");
+  expect(await s.harness.sessions.forget(at)).toMatchObject({ session: "s1", done: true });
+  expect(await parts()).not.toContain("Fixture-s1-");
+  await s.restart(true);
+  expect(await parts()).not.toContain("Fixture-s1-");
+}, 60_000);

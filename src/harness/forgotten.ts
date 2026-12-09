@@ -3,7 +3,8 @@
 // (`durable/roots`), its place in the chat's index of its sessions, a talk thread's record (its
 // words), a standing session's place in the chat's list and its lead's inbox, the chat's kept turns
 // that the session played, what the rules remembered at those turns where nothing another session
-// stands on needs it, and each job's record (its brief and its report). Spend stays: the day's hours
+// stands on needs it, each job's record (its brief and its report), and the values the chat's prompt
+// parts were last rendered with by its agents (their briefs, its prompt, the owner's reasons). Spend stays: the day's hours
 // and the kept runs are numbers and names, and what a forgotten session cost was still spent. What the
 // host was told of them (their events, their trace, their streamed text) the host takes out of its
 // own keeping when it is told the forget (`TurnEvents.forgotten`). The files of the tree are the
@@ -11,6 +12,7 @@
 // none. Everything here is idempotent, so a forget a kill cut does it again whole at its finish.
 import type { Environment } from "../contract";
 import { forgetRoots } from "../durable/sessions";
+import { forgetFields } from "../files/preview";
 import { dropKeptTurns, keptTurns } from "../prompt/memory";
 import type { SessionListing } from "../sessions/listing";
 import { forgetStanding } from "../standing/standing";
@@ -56,6 +58,7 @@ async function inStore(keeping: Keeping, user: string, chat: string, taken: Take
   count += await dropKeptTurns(store, user, chat, taken.sessions, plan);
   count += await forgetTalks(store, user, chat, taken.sessions, plan);
   count += await forgetStanding(store, user, chat, taken.sessions, plan);
+  count += await forgetFields(store, user, chat, taken.sessions, plan);
   count += await keeping.listing.drop(user, chat, taken.sessions, plan);
   for (const job of taken.jobs) {
     if ((await store.jobs.get({ user }, job)) === undefined) continue;

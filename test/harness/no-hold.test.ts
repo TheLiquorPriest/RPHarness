@@ -10,7 +10,7 @@ import type { JsonValue, PromptMessage, TurnEvents } from "../../src/contract";
 import { SHIPPED_GUIDANCE } from "../../src/helpers";
 import { textHash } from "../../src/prompt/text";
 import { play, played, S1, SAVE, SAVE_RULE, said, TIDE, turn } from "../sessions/support";
-import { CHAT, gate, PROMPT, request, type Stage, stage, USER, WatchedSink } from "./support";
+import { CHAT, gate, png, PROMPT, request, type Stage, stage, USER, WatchedSink } from "./support";
 
 let open: Stage | undefined;
 afterEach(async () => {
@@ -113,9 +113,11 @@ async function shippedLines(): Promise<{ file: string; line: string }[]> {
   return out;
 }
 
-test("a picture in a system message on the folder host: the request carries none, the trace's prompt_notices names the message and the count, and RPH's shipped guidance holds no line about pictures", async () => {
+test("a picture in a system message on the folder host: the request carries none, the trace's prompt_notices names the message and the count, and RPH's shipped guidance holds no line about such a picture", async () => {
   const picture = { type: "image" as const, data: "Zml4dHVyZQ==", mimeType: "image/png" };
-  const prompt: PromptMessage[] = [{ role: "system", content: [{ type: "text", text: "Fixture preset: write in the second person." }, picture] }, ...PROMPT.slice(1, -1), { role: "user", content: [{ type: "text", text: "I show Wren the map." }, picture] }];
+  // The user's picture is one its model takes as it is: fitted, it goes as it came.
+  const map = { type: "image" as const, data: Buffer.from(png(40, 30)).toString("base64"), mimeType: "image/png" };
+  const prompt: PromptMessage[] = [{ role: "system", content: [{ type: "text", text: "Fixture preset: write in the second person." }, picture] }, ...PROMPT.slice(1, -1), { role: "user", content: [{ type: "text", text: "I show Wren the map." }, map] }];
   const s = (open = await stage({ answers: [{ pieces: [{ text: "<reply>Wren studies the map.</reply>" }] }] }));
 
   const { outcome } = await s.turn(request("t1", { lead: "lead", prompt }));
@@ -129,10 +131,11 @@ test("a picture in a system message on the folder host: the request carries none
   expect(s.trace.of("prompt_notices").flatMap((record) => record.event.pictures ?? [])).toEqual([{ message: 0, count: 1 }]);
   // Nothing about the picture reaches the agent from RPH: no word of pictures in what it was sent.
   expect(sent.some((message) => /pictur/i.test(JSON.stringify(message.content)))).toBe(false);
-  // RPH's own files say nothing of a picture left out: a line that names pictures only counts them. A file's `description:` header is for the person who reads the page, not sent to an agent. The tool that draws pictures speaks of its own pictures, never of one a prompt held, so its files are not these lines.
+  // RPH's own files say nothing of a system message's picture: the lines that speak of a picture left out are those of a picture that could not be made ready for the model, a user's (`notice_picture_left_out`) or a tool's answer's (`pictures_fitted`). A file's `description:` header is for the person who reads the page, not sent to an agent. The tool that draws pictures speaks of its own pictures, never of one a prompt held, so its files are not these lines.
   const drawing = [".tools/picture_draw.md", ".prompts/picture-answers.md"];
   const named = (await shippedLines()).filter(({ file, line }) => !drawing.includes(file) && /pictur|image/i.test(line) && !line.startsWith("description:"));
-  expect(named.filter(({ line }) => /left|leav|drop|omit|remov|strip|cannot|can't|could not|carr|unable|not (?:be )?(?:sent|shown)/i.test(line))).toEqual([]);
+  const leftOut = named.filter(({ line }) => /left|leav|drop|omit|remov|strip|cannot|can't|could not|carr|unable|not (?:be )?(?:sent|shown)/i.test(line));
+  expect(leftOut.map(({ file, line }) => `${file} ${line.slice(0, line.indexOf(":"))}`)).toEqual([".prompts/notices.md notice_picture_left_out", ".prompts/tool-notices.md pictures_fitted"]);
 });
 
 /** Where the folder host keeps the located slices of a turn of the stage's chat. */

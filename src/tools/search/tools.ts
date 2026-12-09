@@ -158,6 +158,8 @@ export function toolSearch(deps: ToolSearchDeps): OwnTool {
   const guides = deps.guidesGiven ?? guidesInMemory();
   return {
     name: TOOL_SEARCH,
+    // The model's alone: what it finds is loaded into its agent's own conversation, which a script's call cannot reach (Pi drops `control` from a nested call).
+    callers: ["model"],
     family: FAMILY,
     tier: "read",
     // It searches the tools within the agent's reach: run again after a crash cut it off, it does so again and changes nothing anyone keeps.
@@ -249,6 +251,8 @@ export function toolUse(deps: ToolSearchDeps): OwnTool {
   const own = deps.texts.get(TOOL_USE);
   return {
     name: TOOL_USE,
+    // The model's alone: it carries a call of a tool the agent reaches, as a call of the agent's own; a script calls its tools by name.
+    callers: ["model"],
     // Run again after a crash, it finds the call of its found tool that it made, by its key, rather than making another (which follows its own tool's rule for running again): a question that call waits on outlives a restart.
     replay: "safe",
     // What a call of it names is what its found tool's call names: so it is ordered with the calls of its answer as that tool's own would be.

@@ -181,6 +181,16 @@ export interface LoopCalls {
 export const CUT_OFF = "rph.cutOff";
 
 /**
+ * The codemode call whose script made a call, by the call's id: Pi keys a script's call of a tool
+ * `c<n>` under its codemode call (`<codemode call>/c<n>`). None for any other call: the model's, or a
+ * found tool's (`<carrier>/found`).
+ */
+export function scriptCallOf(callId: string): string | undefined {
+  const at = callId.lastIndexOf("/c");
+  return at > 0 && /^\d+$/.test(callId.slice(at + 2)) ? callId.slice(0, at) : undefined;
+}
+
+/**
  * An answer that failed or was stopped before anything of it came: no text, no thinking, no call. It is
  * no part of an agent's work, on any path (a run's next request, a rebuilt or recorded work, a fork's
  * start, a summary's material); Pi's ledger alone keeps what it spent.
@@ -318,6 +328,12 @@ export interface LoopTool {
   callers?: readonly ("model" | "tools")[];
   /** How a provider that takes it is held to its input's form (pi-ai's `constrainedSampling`): code mode's grammar, so a model that takes raw input writes its script as text. */
   constrainedSampling?: Tool["constrainedSampling"];
+  /**
+   * Its call only waits on the calls it makes (code mode, whose script calls the agent's tools): it
+   * takes no place among the agent's tool calls at once (`limits.toolsAtOnce`), and each call it makes
+   * takes one, so a script under a bound of one does not wait on itself.
+   */
+  takesNoPlace?: true;
   /** The schema of the data every answer of it not marked an error gives a program that calls it (`ToolResult.data`): Pi's `structuredOutputSchema`. */
   dataSchema?: JsonSchema;
   /**

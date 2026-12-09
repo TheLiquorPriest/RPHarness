@@ -67,7 +67,7 @@ import { keepBeforeMigration } from "./schema";
 import { JOBS } from "./jobs";
 import { endKept, keptLoop } from "./kept";
 import { CUT_RESULTS, endsInCut, entriesOf, INPUT, type Item, messageOf, natural, PASSED, placedOf, QUEUED, rebuilt, START, unplaced, VIEW } from "./view";
-import type { Joins, KeptAt, KeptDocs } from "../loop/types";
+import { type Joins, type KeptAt, type KeptDocs, scriptCallOf } from "../loop/types";
 
 /** Pi's telemetry a seat opens Pi with: the host's context, or one the harness keeps for the seat (a recorder of a file beside its database, or one in memory), with its reader and, for one it keeps, its close after Pi's. */
 export interface SeatTelemetry {
@@ -1308,8 +1308,8 @@ export class Seat {
               // A call woken after a restart waits for its agent's loop to be made, as long as its task does.
               const loop = await this.#loopFor(api.conversationId, hookContext);
               const pass = this.#pass(api, hookContext);
-              // A found tool's call, nested under its carrier's, is asked about as itself, under the carrier's call.
-              const decided = call.parent !== undefined ? await loop.beforeFound(call.parent.callId, call.name, argumentsOf(call.arguments), pass, hookContext.abortSignal) : await loop.before(call.id, call.name, argumentsOf(call.arguments), pass, hookContext.abortSignal);
+              // A found tool's call, nested under its carrier's, is asked about as itself, under the carrier's call; a call a script of code mode made, under its own id.
+              const decided = call.parent === undefined ? await loop.before(call.id, call.name, argumentsOf(call.arguments), pass, hookContext.abortSignal) : scriptCallOf(call.id) !== undefined ? await loop.beforeScript(call.id, call.name, argumentsOf(call.arguments), pass, hookContext.abortSignal) : await loop.beforeFound(call.parent.callId, call.name, argumentsOf(call.arguments), pass, hookContext.abortSignal);
               if (decided === undefined) return undefined;
               if (decided.sleep !== undefined) return { sleep: { signals: decided.sleep.map((key) => APPROVAL.key(key)) } };
               return decided.block !== undefined ? { block: decided.block } : decided.arguments !== undefined ? { arguments: decided.arguments } : undefined;
@@ -1329,9 +1329,9 @@ export class Seat {
                 if (misfit !== undefined && (carried || misfit.kind === "schema")) {
                   this.#misfit?.(call.name, misfit);
                   const { structuredOutput: _dropped, ...rest } = result;
-                  return loop.afterFound(call.parent.callId, call.name, argumentsOf(call.arguments), rest, code, hookContext.abortSignal);
+                  return scriptCallOf(call.id) !== undefined ? loop.afterScript(call.id, call.name, argumentsOf(call.arguments), rest, code, hookContext.abortSignal) : loop.afterFound(call.parent.callId, call.name, argumentsOf(call.arguments), rest, code, hookContext.abortSignal);
                 }
-                return loop.afterFound(call.parent.callId, call.name, argumentsOf(call.arguments), result, code, hookContext.abortSignal);
+                return scriptCallOf(call.id) !== undefined ? loop.afterScript(call.id, call.name, argumentsOf(call.arguments), result, code, hookContext.abortSignal) : loop.afterFound(call.parent.callId, call.name, argumentsOf(call.arguments), result, code, hookContext.abortSignal);
               }
               return loop.after(call.id, call.name, argumentsOf(call.arguments), this.#fitted(api.taskId, call.name, result, code), code, hookContext.abortSignal);
             },
@@ -1370,9 +1370,9 @@ export class Seat {
       outputLimits: { maxBytes: Number.POSITIVE_INFINITY, maxLines: Number.POSITIVE_INFINITY },
       execute: async (args, api, callContext): Promise<ToolExecutionResult | ToolPark> => {
         const loop = await this.#loopFor(api.conversationId, callContext);
-        // A found tool's call nested under its carrier's runs in the carrier's place.
+        // A found tool's call nested under its carrier's runs in the carrier's place; a call a script of code mode made runs as itself.
         const parent = api.callId.endsWith(`/${FOUND}`) ? api.callId.slice(0, -FOUND.length - 1) : undefined;
-        return this.inCall(api, loop, callContext, () => (parent !== undefined ? loop.executeFound(parent, held.name, argumentsOf(args), callContext.abortSignal) : loop.execute(api.callId, held.name, argumentsOf(args), callContext.abortSignal)));
+        return this.inCall(api, loop, callContext, () => (parent !== undefined ? loop.executeFound(parent, held.name, argumentsOf(args), callContext.abortSignal) : scriptCallOf(api.callId) !== undefined ? loop.executeScript(api.callId, held.name, argumentsOf(args), callContext.abortSignal) : loop.execute(api.callId, held.name, argumentsOf(args), callContext.abortSignal)));
       },
     });
   }

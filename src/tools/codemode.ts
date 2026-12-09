@@ -130,6 +130,8 @@ export function codemodeTool(deps: CodemodeDeps): OwnTool {
     // Pi's: a model that takes a tool's input as raw text writes the script so, not as a JSON-escaped string.
     constrainedSampling: { type: "grammar", variants: { openai_lark: CODEMODE_SOURCE_GRAMMAR } },
     listing: deps.terms.listedTokens !== undefined ? { tokens: deps.terms.listedTokens } : {},
+    // Its call waits on its script's calls, each of which takes a place among the agent's calls at once.
+    takesNoPlace: true,
     async run(args, ctx): Promise<LoopToolResult> {
       const pi = ctx.pi;
       const sandbox = deps.scripts.sandbox();
@@ -153,11 +155,10 @@ export function codemodeTool(deps: CodemodeDeps): OwnTool {
         outputLimits: { maxBytes: Number.POSITIVE_INFINITY, maxLines: Number.POSITIVE_INFINITY },
         ...wordsOf(part),
       };
-      // A script's calls of its agent's tools are built in their own step; until then a script is given no tool to call.
-      const api = Object.create(pi.api, { agent: { value: async (...given: Parameters<typeof pi.api.agent>) => ({ ...(await pi.api.agent(...given)), callable: [] }) } }) as typeof pi.api;
       try {
         const code = fieldsOf(args)["code"];
-        const result = await createCodemodeTool(options).execute({ code: typeof code === "string" ? code : "" }, api, pi.context);
+        // Its script calls the agent's tools that a program may call (Pi's `callable`), each a call nested under this one, put through the runner's steps as a call of the agent's own (`scriptCallOf`).
+        const result = await createCodemodeTool(options).execute({ code: typeof code === "string" ? code : "" }, pi.api, pi.context);
         if ("kind" in result) throw new Error("Code mode's call parked, which it never does.");
         return { content: contentOf(result.output), ...(result.isError === true ? { error: true as const } : {}), ...(result.details !== undefined ? { details: result.details } : {}) };
       } catch (error) {

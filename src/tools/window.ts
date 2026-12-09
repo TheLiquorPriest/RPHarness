@@ -293,6 +293,8 @@ export function windowTool(deps: WindowToolDeps): OwnTool {
   const member = { type: "object", properties: { who: { type: "string" }, as: { type: "string", enum: ["writer", "reader"] } }, required: ["who"] };
   return {
     name: WINDOW,
+    // The model's alone: it lets go of and brings back what the agent's own window holds, which a script has none of.
+    callers: ["model"],
     // It opens, lets go of and brings back the agent's windows: calls of one answer that change its windows take effect in the answer's order.
     touches: () => ["windows"],
     family: WINDOW,

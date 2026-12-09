@@ -7,7 +7,7 @@ import { afterEach, expect, test } from "bun:test";
 import type { Message } from "@earendil-works/pi-ai";
 import type { SwitchesPort } from "../../src/contract";
 import { CODEMODE_SWITCH } from "../../src/tools/codemode";
-import { request, said, type Stage, stage } from "../harness/support";
+import { CHARACTER, CHAT, request, said, type Stage, stage } from "../harness/support";
 
 let open: Stage | undefined;
 afterEach(async () => {
@@ -91,4 +91,71 @@ test("a switch turned off between two turns takes the tool and its index out of 
   const told = JSON.stringify(second?.messages);
   expect(told).not.toContain("### `tide_read`");
   expect(told).toMatch(/Switched off: [^"]*\.tools\/codemode\.md[^"]*\.prompts\/codemode\.md|Switched off: [^"]*\.prompts\/codemode\.md[^"]*\.tools\/codemode\.md/);
+}, 30_000);
+
+const LEDGER = "The keeper's ledger: oil, wicks, and one crate of tinned peaches.\n";
+const LOG = "The light log: lit at dusk, trimmed at midnight.\n";
+
+test("a script's calls of the agent's own tools run through the steps of a call of its own, traced as the script's, and only what it printed reaches the model", async () => {
+  const s = (open = await stage({
+    files: { ".agents/lead.md": LEAD.replace("tools: [codemode, tide_read, world_query]", "tools: [codemode, file_read, file_find]"), [`chats/${CHARACTER}/${CHAT}/persistent-workspace/ledger.md`]: LEDGER, [`chats/${CHARACTER}/${CHAT}/persistent-workspace/log.md`]: LOG },
+    switches: switches("on"),
+    answers: [
+      {
+        pieces: [
+          {
+            call: "codemode",
+            args: { code: 'const a = await tools.file_read({ path: "persistent-workspace/ledger.md" });\nconst b = await tools.file_read({ path: "persistent-workspace/log.md" });\nconst found = await tools.file_find({ by: "glob", pattern: "*.md", path: "persistent-workspace" });\ntext(`read ${a.includes("peaches") && b.includes("midnight") ? "both" : "neither"}, found ${JSON.stringify(found).includes("ledger.md") ? "the ledger" : "nothing"}`);' },
+            id: "cm-1",
+          },
+        ],
+      },
+      { pieces: [{ text: "<reply>Fixture.</reply>" }] },
+    ],
+  }));
+  expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
+  const next = s.model.requests[1]?.messages ?? [];
+  expect(lastResult(next)).toMatch(/Output:\nread both, found the ledger$/);
+  // None of the three answers reached the model.
+  expect(JSON.stringify(next)).not.toContain("tinned");
+  expect(JSON.stringify(next)).not.toContain("trimmed");
+  const started = s.trace.of("tool_started").filter((record) => record.event.via === "codemode");
+  expect(started.map((record) => [record.event.tool, record.event.callId])).toEqual([
+    ["file_read", "cm-1/c1"],
+    ["file_read", "cm-1/c2"],
+    ["file_find", "cm-1/c3"],
+  ]);
+  const ended = s.trace.of("tool_ended").filter((record) => record.event.callId.startsWith("cm-1/"));
+  expect(ended.map((record) => [record.event.callId, record.event.result.error === true])).toEqual([
+    ["cm-1/c1", false],
+    ["cm-1/c2", false],
+    ["cm-1/c3", false],
+  ]);
+}, 30_000);
+
+test("under one tool call at once a script's calls each take the place and its codemode call takes none, and a tool only its model calls is not a script's", async () => {
+  const s = (open = await stage({
+    config: "limits:\n  toolsAtOnce: 1\n",
+    files: { ".agents/lead.md": LEAD.replace("tools: [codemode, tide_read, world_query]", "tools: [codemode, file_read, tool_search, window]"), [`chats/${CHARACTER}/${CHAT}/persistent-workspace/ledger.md`]: LEDGER },
+    switches: switches("on"),
+    answers: [
+      {
+        pieces: [
+          {
+            call: "codemode",
+            args: { code: 'const [a, b] = await Promise.all([tools.file_read({ path: "persistent-workspace/ledger.md" }), tools.file_read({ path: "persistent-workspace/ledger.md" })]);\ntext(`${a === b} ${JSON.stringify(ALL_TOOLS)}`);' },
+            id: "cm-1",
+          },
+        ],
+      },
+      { pieces: [{ text: "<reply>Fixture.</reply>" }] },
+    ],
+  }));
+  expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
+  const output = lastResult(s.model.requests[1]?.messages ?? []);
+  // Both reads ran, one after the other, and the script lists only the tool it may call.
+  expect(output).toMatch(/Output:\ntrue \[\{"name":"file_read",/);
+  expect(output).not.toContain('"name":"tool_search"');
+  expect(output).not.toContain('"name":"window"');
+  expect(output).not.toContain('"name":"codemode"');
 }, 30_000);

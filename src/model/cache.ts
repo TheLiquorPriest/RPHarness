@@ -113,11 +113,12 @@ export function fitMarks(api: string, payload: unknown, fit: MarkFit): void {
       payload["system"] = system;
     }
   }
-  // A request that ends on the assistant's prefilled start: pi-ai marks only a last message that is the user's or a system message, so its history would never be read from the cache. The last block of the message before the prefill is marked instead.
+  // A request that ends on the assistant's prefilled start: pi-ai marks only a last message that is the user's or a system message, so its history would never be read from the cache. The last block before the prefill is marked instead (past a message with no block, as the effort pi-ai sets between messages is one).
   const lastMessage = messages.at(-1);
-  if (isRecord(lastMessage) && lastMessage["role"] === "assistant" && messages.length > 1) {
-    const before = blocksOf(messages.at(-2), true).at(-1);
-    if (before !== undefined && !marked(before)) before["cache_control"] = { ...placed };
+  if (isRecord(lastMessage) && lastMessage["role"] === "assistant") {
+    const before = messages.slice(0, -1).findLast((message) => blocksOf(message, false).length > 0 || (isRecord(message) && typeof message["content"] === "string" && message["content"] !== ""));
+    const block = before === undefined ? undefined : blocksOf(before, true).at(-1);
+    if (block !== undefined && !marked(block)) block["cache_control"] = { ...placed };
   }
   let front: Record<string, unknown> | undefined;
   for (const text of fit.front ?? []) {

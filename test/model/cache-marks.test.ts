@@ -201,6 +201,10 @@ describe("the four marks the API takes", () => {
       { at: "system", text: "You narrate a harbour town.", ttl: null },
       { at: "messages", text: NEWEST, ttl: null },
     ]);
+    // Past the effort pi-ai sets between messages, a system message with no block.
+    const effort = { system: [{ type: "text", text: "You narrate a harbour town.", cache_control: { type: "ephemeral" } }], messages: [{ role: "user", content: NEWEST }, { role: "system", content: [], output_config: { effort: "high" } }, { role: "assistant", content: "Ilse" }] };
+    fitMarks("anthropic-messages", effort, {});
+    expect(marksOf(effort).at(-1)).toEqual({ at: "messages", text: NEWEST, ttl: null });
   });
 
   test("a request of another API, and one pi-ai placed no mark in, is left as it is", () => {

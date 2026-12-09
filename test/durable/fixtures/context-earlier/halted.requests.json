@@ -63,7 +63,7 @@
       ],
       [
         "toolResult",
-        "call:h-1 comes back whole at your next call: its line of 36 tokens becomes its 473.\nFrom your next call each call carries 437 tokens more, and that call writes 657 tokens to the cache again, once (821 at the write weight of 1.25)."
+        "call:h-1 comes back whole at your next call: its line of 36 tokens becomes its 473.\nFrom your next call each call carries 437 tokens more, and that call writes 656 tokens to the cache again, once (820 at the write weight of 1.25)."
       ]
     ],
     "tools": [

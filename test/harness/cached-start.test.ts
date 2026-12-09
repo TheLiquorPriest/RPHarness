@@ -609,9 +609,7 @@ describe("the check refuses each change a provider's cache misses on, and passes
 });
 
 /** Records whose marks miss today, each with why. */
-const MISSES: Record<string, string> = {
-  "wire/anthropic-prefill.json": "fails today: the narrator's request ends on its prefill, and pi-ai marks a last message only where it is the player's or the system's, so each turn's narrator reads only its system from the cache",
-};
+const MISSES: Record<string, string> = {};
 
 describe("every record the requests' tests keep carries its marks where they must sit", () => {
   const fixtures = join(import.meta.dir, "fixtures");

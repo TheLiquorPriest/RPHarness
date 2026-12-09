@@ -53,6 +53,8 @@ export interface Read {
   /** How many of `parts` are tools, and how many the opening: the tools and the system. */
   tools: number;
   opening: number;
+  /** How many of `parts` are the tools and the system's blocks: a system message in the conversation (a loaded tool's declaration) is history after them. */
+  system: number;
   /** On Anthropic's API, where the request ends on the assistant's prefilled start: the first of its parts. */
   prefill?: number;
   /** Every field besides the parts and the room, and the headers that key a provider's cache, as one text. */
@@ -101,16 +103,18 @@ export function readRequest(request: Wired, openingChars?: number): Read {
   const parts: Part[] = [];
   let tools = 0;
   let opening = 0;
+  let system = 0;
   let prefill: number | undefined;
   if (api === "anthropic") {
     for (const tool of listOf(body["tools"])) parts.push(partOf(tool, "tool"));
     tools = parts.length;
-    const system = typeof body["system"] === "string" ? [{ type: "text", text: body["system"] }] : listOf(body["system"]);
-    for (const block of system) parts.push(partOf(block, "system"));
+    const systemBlocks = typeof body["system"] === "string" ? [{ type: "text", text: body["system"] }] : listOf(body["system"]);
+    for (const block of systemBlocks) parts.push(partOf(block, "system"));
     opening = parts.length;
+    system = parts.length;
     // The agent's opening as a block of its own: what follows it of the system is the prompt's.
-    const own = openingChars === undefined ? -1 : system.findIndex((block) => isObject(block) && typeof block["text"] === "string" && block["text"].length === openingChars);
-    if (own >= 0 && own < system.length - 1) opening = tools + own + 1;
+    const own = openingChars === undefined ? -1 : systemBlocks.findIndex((block) => isObject(block) && typeof block["text"] === "string" && block["text"].length === openingChars);
+    if (own >= 0 && own < systemBlocks.length - 1) opening = tools + own + 1;
     const messages = listOf(body["messages"]);
     for (const [at, message] of messages.entries()) {
       if (!isObject(message)) continue;
@@ -142,7 +146,7 @@ export function readRequest(request: Wired, openingChars?: number): Read {
   }
   const fields = without(Object.fromEntries(Object.entries(body).filter(([key]) => !Object.hasOwn(PART_KEYS, key))), ROOM_KEYS);
   const keyed = Object.fromEntries(KEY_HEADERS.flatMap((name) => (request.headers[name] !== undefined ? [[name, request.headers[name]]] : [])));
-  return { api, parts, tools, opening, ...(prefill !== undefined ? { prefill } : {}), fields: JSON.stringify({ url: request.url, fields, keyed }) };
+  return { api, parts, tools, opening, system: api === "anthropic" ? system : opening, ...(prefill !== undefined ? { prefill } : {}), fields: JSON.stringify({ url: request.url, fields, keyed }) };
 }
 
 /** How many parts two lists of parts share from their start. */
@@ -259,7 +263,8 @@ export function cachedStart(requests: readonly Wired[], played?: Played): Findin
     if (r.api === "anthropic" && (call?.cached ?? r.parts.some((part) => part.marked))) {
       // The last tool the model is given (a deferred placeholder after it is not), the opening's block and the system's last, the front, the last part. Past the API's four, the tools' mark goes first: the opening's block, or the system's, stands for it.
       const tool = r.parts.slice(0, r.tools).findLastIndex((part) => !part.text.includes('"defer_loading":true'));
-      const system = r.parts.findLastIndex((part, at) => at >= r.tools && part.text.startsWith("system:"));
+      // The system's last block: a system message in the conversation (a loaded tool's declaration) is history, marked as history is.
+      const system = r.system - 1;
       // A turn with no front marks the end of its own history, which the turn after it shares as its front.
       const ownText = frontText === undefined && played !== undefined && played.calls.some((other) => other.turn === turn + 1) ? played.fronts?.[turn + 1] : undefined;
       const own = ownText === undefined ? -1 : holding(r.parts, ownText);

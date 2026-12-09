@@ -53,6 +53,8 @@ function sentBy(by: string, working: () => boolean, made: string[], heard: Layer
       return ANSWER;
     },
     working,
+    when: async () => "always",
+    size: () => ({ tokens: 0, counted: "estimated" }),
     heard: (event) => heard.push(event),
   };
 }

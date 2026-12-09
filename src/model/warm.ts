@@ -45,10 +45,12 @@ export interface Warmable {
   /** Makes the read under the options given, to its end. */
   read(options: SimpleStreamOptions): Promise<AssistantMessage>;
   /**
-   * Made only where pi-ai reckons it saves at least `least` US dollars (`calls.cacheWarmWhen: pays`), on the request's size in
-   * tokens as `size` gives it: its provider's count where its answer has come, else the layer's. Absent: always.
+   * The user's settings for warm reads as they stand when the read falls due: none made (`calls.cacheWarm` off), always, or
+   * only where pi-ai reckons it saves at least `least` US dollars (`calls.cacheWarmWhen: pays`).
    */
-  pays?: { least: number; size(): { tokens: number; counted: "reported" | "estimated" } };
+  when(): Promise<"off" | "always" | { least: number }>;
+  /** The request's size in tokens, for that reckoning: its provider's count where its answer has come, else the layer's. */
+  size(): { tokens: number; counted: "reported" | "estimated" };
   /** Whether the agent's work is still under way. */
   working(): boolean;
   /** Where the agent's run is told. */
@@ -104,22 +106,27 @@ export class Warmer {
 
   async #read(request: Warmable, held: Held, after: number): Promise<void> {
     if (!request.working()) return;
-    if (request.pays !== undefined && !this.#pays(request, request.pays)) return;
     const stop = new AbortController();
     held.reading.add(stop);
-    const from = this.#d.now();
-    const told = (usage: { input: number; cacheRead: number; cacheWrite: number; output: number }, cost: UsageCost | undefined, error?: string): void => {
-      // A read stopped because its session ended is told to nobody: its run is over.
-      if (!stop.signal.aborted) request.heard({ kind: "warm", model: request.model.id, usage, ...(cost !== undefined ? { cost } : {}), ms: this.#d.now() - from, after, ...(error !== undefined ? { error } : {}) });
-    };
     try {
-      const answer = await request.read(getCacheWarmingRequestOptions(request.options, stop.signal));
-      const { input, cacheRead, cacheWrite, output, cost } = answer.usage;
-      const billed = cost.totalFromProvider === true;
-      const costs = request.priced || billed ? { input: cost.input, output: cost.output, cacheRead: cost.cacheRead, cacheWrite: cost.cacheWrite, total: cost.total, ...(billed ? { totalFromProvider: true as const } : {}) } : undefined;
-      told({ input, cacheRead, cacheWrite, output }, costs, answer.stopReason === "error" || answer.stopReason === "aborted" ? (answer.errorMessage ?? "") : undefined);
-    } catch (error) {
-      told({ input: 0, cacheRead: 0, cacheWrite: 0, output: 0 }, request.priced ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } : undefined, errorWords(error));
+      // Judged by the settings as they stand now, not as they stood when the request went out.
+      const when = await request.when();
+      if (stop.signal.aborted || when === "off" || !request.working()) return;
+      if (when !== "always" && !this.#pays(request, when.least)) return;
+      const from = this.#d.now();
+      const told = (usage: { input: number; cacheRead: number; cacheWrite: number; output: number }, cost: UsageCost | undefined, error?: string): void => {
+        // A read stopped because its session ended is told to nobody: its run is over.
+        if (!stop.signal.aborted) request.heard({ kind: "warm", model: request.model.id, usage, ...(cost !== undefined ? { cost } : {}), ms: this.#d.now() - from, after, ...(error !== undefined ? { error } : {}) });
+      };
+      try {
+        const answer = await request.read(getCacheWarmingRequestOptions(request.options, stop.signal));
+        const { input, cacheRead, cacheWrite, output, cost } = answer.usage;
+        const billed = cost.totalFromProvider === true;
+        const costs = request.priced || billed ? { input: cost.input, output: cost.output, cacheRead: cost.cacheRead, cacheWrite: cost.cacheWrite, total: cost.total, ...(billed ? { totalFromProvider: true as const } : {}) } : undefined;
+        told({ input, cacheRead, cacheWrite, output }, costs, answer.stopReason === "error" || answer.stopReason === "aborted" ? (answer.errorMessage ?? "") : undefined);
+      } catch (error) {
+        told({ input: 0, cacheRead: 0, cacheWrite: 0, output: 0 }, request.priced ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } : undefined, errorWords(error));
+      }
     } finally {
       held.reading.delete(stop);
     }
@@ -130,9 +137,9 @@ export class Warmer {
    * nobody knows the model's price, made as it always is, which its session is told once. The streaming phase alone is
    * reckoned in: every read falls while the run that sent the request is under way.
    */
-  #pays(request: Warmable, pays: NonNullable<Warmable["pays"]>): boolean {
-    const { tokens, counted } = pays.size();
-    const judged = evaluateCacheWarming(request.model, tokens, "streaming", { minimumExpectedSavings: pays.least });
+  #pays(request: Warmable, least: number): boolean {
+    const { tokens, counted } = request.size();
+    const judged = evaluateCacheWarming(request.model, tokens, "streaming", { minimumExpectedSavings: least });
     if (!request.priced || !judged.economicsAvailable) {
       if (!this.#unjudged.has(request.session)) {
         this.#unjudged.add(request.session);
@@ -141,7 +148,7 @@ export class Warmer {
       return true;
     }
     const made = judged.action === "warm";
-    request.heard({ kind: "warm_judged", made, tokens, counted, warmCost: judged.warmCost, missCost: judged.missCost, savings: judged.expectedSavings, least: pays.least });
+    request.heard({ kind: "warm_judged", made, tokens, counted, warmCost: judged.warmCost, missCost: judged.missCost, savings: judged.expectedSavings, least });
     return made;
   }
 

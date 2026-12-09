@@ -225,8 +225,8 @@ export interface CallAsk {
   cacheRetention: CacheRetention;
   /** How the marks pi-ai places are fitted as the request goes out (cache.ts): a mark at the shared front, and under `auto` the short lifetime for the mark that moves. Absent: they stand as placed. */
   marks?: MarkFit;
-  /** A warm read of the request is set as it goes out: whether the agent's work is still under way when it is due, and the user's margin where he names one, in milliseconds; with `pays`, the least saving it must be reckoned to bring (`calls.cacheWarmWhen: pays`). Absent: none is made. */
-  warm?: { working(): boolean; margin?: number; by?: string; pays?: { least: number } };
+  /** A warm read of the request is set as it goes out: whether the agent's work is still under way when it is due, and the user's margin where he names one, in milliseconds; `when`, the settings it is judged by as they stand when it falls due (`Warmable.when`). Absent: none is made. */
+  warm?: { working(): boolean; margin?: number; by?: string; when(): Promise<"off" | "always" | { least: number }> };
   /** The agent session the call belongs to: its calls share the provider's prompt cache. */
   sessionId?: string;
   /** How the agent's tools are offered; absent: `auto`. */
@@ -992,7 +992,8 @@ export async function makeCall(deps: CallDeps, shape: CallShape, context: Transc
         priced: limits.cost !== null,
         options,
         working: warm.working,
-        ...(warm.pays !== undefined ? { pays: { least: warm.pays.least, size: () => (reported !== undefined ? { tokens: reported, counted: "reported" as const } : { tokens: promptTokens(messages, ratio, settings.pictureTokens), counted: "estimated" as const }) } } : {}),
+        when: warm.when,
+        size: () => (reported !== undefined ? { tokens: reported, counted: "reported" as const } : { tokens: promptTokens(messages, ratio, settings.pictureTokens), counted: "estimated" as const }),
         heard,
         read: async (reading) => {
           const taken = await deps.throttles.take(connection.id, throttleOf(settings, connection), promptTokens(messages, ratio, settings.pictureTokens) + 1, reading.signal ?? new AbortController().signal, () => () => undefined);
@@ -1254,9 +1255,9 @@ function samplingOf(options: SimpleStreamOptions): Sampling {
  * while the chat is in play and the mark that moves with every call is given the short one, and
  * the short one of everything otherwise. With a lifetime asked and `calls.cacheFront` on, the
  * request takes a mark at its shared front; with `calls.cacheWarm` on and a run that says whether
- * its agent still works, a warm read is set as it goes out.
+ * its agent still works, a warm read is set as it goes out, judged when it falls due by the settings `now` reads then.
  */
-export function cacheOf(cache: LayerOptions["cache"], own: CacheSetting | undefined, connection: Connection, settings: ModelSettings): Pick<CallAsk, "cacheRetention" | "marks" | "warm"> {
+export function cacheOf(cache: LayerOptions["cache"], own: CacheSetting | undefined, connection: Connection, settings: ModelSettings, now: () => Promise<ModelSettings> = async () => settings): Pick<CallAsk, "cacheRetention" | "marks" | "warm"> {
   const set = own === undefined && cache?.oneCall === true ? "none" : retentionOf(settings, connection, own);
   const long = set === "auto" && cache?.inPlay === true;
   const cacheRetention: CacheRetention = set === "auto" ? (long ? "long" : "short") : set;
@@ -1265,8 +1266,11 @@ export function cacheOf(cache: LayerOptions["cache"], own: CacheSetting | undefi
   const marks: MarkFit = { ...(front !== undefined && front.length > 0 ? { front } : {}), ...(long ? { tailShort: true } : {}) };
   const working = settings.cacheWarm ? cache?.working : undefined;
   const margin = settings.cacheWarmMargin;
-  const pays = settings.cacheWarmWhen === "pays" ? { pays: { least: settings.cacheWarmMinSaving } } : {};
-  return { cacheRetention, ...(Object.keys(marks).length > 0 ? { marks } : {}), ...(working !== undefined ? { warm: { working, ...(margin !== undefined && margin !== null ? { margin } : {}), ...(cache?.by !== undefined ? { by: cache.by } : {}), ...pays } } : {}) };
+  const when = async (): Promise<"off" | "always" | { least: number }> => {
+    const then = await now();
+    return !then.cacheWarm ? "off" : then.cacheWarmWhen === "pays" ? { least: then.cacheWarmMinSaving } : "always";
+  };
+  return { cacheRetention, ...(Object.keys(marks).length > 0 ? { marks } : {}), ...(working !== undefined ? { warm: { working, ...(margin !== undefined && margin !== null ? { margin } : {}), ...(cache?.by !== undefined ? { by: cache.by } : {}), when } } : {}) };
 }
 
 /**
@@ -1283,7 +1287,7 @@ export interface Given {
 }
 
 /** What pi's loop asks of a call, from the options it hands its stream function and the agent's choice; the prompt cache is kept as the user's settings say (`cacheOf`). */
-export function askOf(options: SimpleStreamOptions & LayerOptions, choice: UserChoice, shape: CallShape, settings: ModelSettings): CallAsk {
+export function askOf(options: SimpleStreamOptions & LayerOptions, choice: UserChoice, shape: CallShape, settings: ModelSettings, now: () => Promise<ModelSettings>): CallAsk {
   const { identity, transport, maxRetryDelayMs, timeoutMs, metadata, onResponse, onProviderStreamEvent, onPayload } = options;
   const carried = Object.fromEntries(Object.entries({ identity, transport, maxRetryDelayMs, timeoutMs, metadata, onResponse, onProviderStreamEvent, onPayload }).filter(([, v]) => v !== undefined)) as CallAsk["carried"];
   return {
@@ -1293,7 +1297,7 @@ export function askOf(options: SimpleStreamOptions & LayerOptions, choice: UserC
     sampling: samplingOf(options),
     ...(options.toolChoice !== undefined ? { toolChoice: options.toolChoice } : {}),
     serialTools: shape.connection.serialTools === true,
-    ...cacheOf(options.cache, choice.cacheRetention, shape.connection, settings),
+    ...cacheOf(options.cache, choice.cacheRetention, shape.connection, settings, now),
     ...(options.sessionId !== undefined ? { sessionId: options.sessionId } : {}),
     ...(choice.toolsAs !== undefined ? { toolsAs: choice.toolsAs } : {}),
     ...(options.heard !== undefined ? { heard: options.heard } : {}),
@@ -1319,8 +1323,9 @@ export function streamFunction(deps: CallDeps, choice: UserChoice): StreamFn {
       try {
         const shape = await agentShapeOf(deps, choice);
         if (shape.standIn !== undefined) options.heard?.({ kind: "connection_stand_in", ...shape.standIn });
-        const terms = await termsOf(deps, choice.scope ?? { user: choice.user });
-        await forward(onConnection(deps, shape, context, askOf(options, choice, shape, terms.settings), terms, options.signal, options.telemetry), out);
+        const scope = choice.scope ?? { user: choice.user };
+        const terms = await termsOf(deps, scope);
+        await forward(onConnection(deps, shape, context, askOf(options, choice, shape, terms.settings, () => deps.settings(scope)), terms, options.signal, options.telemetry), out);
       } catch (error) {
         endWith(out, thrownAnswer(model, error, options.signal?.aborted === true, deps.now()));
       }

@@ -228,3 +228,21 @@ test("kept warm only where it pays, a model nobody knows the price of is read as
   gate.open();
   await Promise.all([one.done, two.done]);
 });
+
+test("a read is judged by the settings as they stand when it falls due: set while every read was made and due once only those that pay are, it is reckoned and let go; due once warm reads are off, none is made", async () => {
+  for (const [then, reckoned] of [[PAYS, [false]], ["calls:\n  cacheWarm: false\n", []]] as const) {
+    const gate = held();
+    const rigged = rig({ script: gate.script });
+    r = rigged;
+    const { heard, done } = await begin(rigged);
+    rigged.configs.global = then;
+    rigged.clock.advance(DUE);
+    await until(() => judgedOf(heard).length === reckoned.length);
+    await settle();
+    expect({ reckoned: judgedOf(heard).map((event) => event.kind === "warm_judged" && event.made), sent: rigged.sent.length, warms: warms(heard).length }).toEqual({ reckoned: [...reckoned], sent: 1, warms: 0 });
+    gate.open();
+    await done;
+    await rigged.done();
+  }
+  r = undefined;
+});

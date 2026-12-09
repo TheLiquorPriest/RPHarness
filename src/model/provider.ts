@@ -118,7 +118,7 @@ async function callOf(deps: CallDeps, connection: Connection, model: Model<Api>,
   const choice = { user: deps.user, connectionId: connection.id, model: model.id, ...(options?.reasoning !== undefined ? { effort: options.reasoning } : {}) };
   const shape = await shapeOf(deps, choice);
   const terms = await termsOf(deps, { user: deps.user });
-  return { shape, ask: askOf(options ?? {}, choice, shape, terms.settings), terms };
+  return { shape, ask: askOf(options ?? {}, choice, shape, terms.settings, () => deps.settings({ user: deps.user })), terms };
 }
 
 /** A connection of a kind pi-ai offers, as one of pi-ai's providers (see the head of this file). */

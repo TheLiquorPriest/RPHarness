@@ -204,7 +204,7 @@ export interface MadeStretch {
   items: HandedItems;
   /** Its input, `handed` and its inbox's words, as the message its work starts from: each item it is handed in it a thing of its window, one given at hand its line. */
   input?(text: string): Promise<AgentMessage>;
-  /** Kept warm after the stretch by whoever made it (`StretchInput.warmBetween`): the stretch's end does not end its session with the model layer, the maker does. */
+  /** Kept warm after the stretch by whoever made it (`StretchInput.warmBetween`): the stretch's end does not end its session with the model layer, the maker does, or, where the maker let it go while the stretch was at work (`StandingApi.cold`), the stretch's end. */
   warmAfter?: boolean;
 }
 
@@ -215,27 +215,41 @@ export interface StretchTeam {
 }
 
 /**
- * A run whose words wake stretches (a turn's, a job's, a talk's, or a stretch's own): its ids,
- * scope, trace, signal and budget. A stretch is run by a run of its own, made for it
+ * A run whose words wake stretches (a turn's, a job's, a talk's, or a stretch's own): its ids, scope
+ * and signal, and while it is open its trace. A stretch is run by a run of its own, made for it
  * (`StandingDeps.ownerRun`), which gives `team` and `places`; a job whose agent stands runs that
- * session's stretch itself (`own`).
+ * session's stretch itself (`own`). Once the run has ended its cause keeps only its ids, its scope,
+ * its signal and `tags`, for the words that still carry it (`CauseHandle.ended`).
  */
 export interface CauseRun {
   ids: CauseIds;
   scope: RunScope;
-  trace: RunTrace;
+  /** Its trace, which its lead's and its own stretches' records go on; none for the cause of a stretch the owner's words woke, and once the run has ended. */
+  trace?: RunTrace;
   signal: AbortSignal;
-  budget(): Budget;
   /** The team a stretch this run runs stands in, made with the run's own means. */
   team?(key: SessionKey): StretchTeam;
   /** The session whose stretch this run runs as its own work, in `team`: a job whose agent stands. None: each stretch its words wake is run by a run of its own. */
   own?: SessionKey;
   /** The chat's line of places, sized as this run reads `limits.chat.agentsAtOnce`: a stretch it runs takes its place there. */
   places?(): PlaceLine;
+  /** A stretch it runs must wait in the chat's line: called as the wait begins, and what it gives as the wait ends (a job's time does not run meanwhile). */
+  lined?(): () => void;
   /** What a stretch its words woke is made with besides, and what is told once its agent is made (the turn's writer that stands: the turn's prompt, and where its text goes); undefined: nothing. */
   lay?(key: SessionKey, input: StretchInput): { input: StretchInput; made?(ref: AgentRef): Promise<void> } | undefined;
-  /** A turn's own run: its stop reaches every stretch tagged with its turn, whoever woke it, but one a job began. */
+  /** A turn's own run: its stop reaches every stretch tagged with its turn, whoever woke it, but one a job's words woke. */
   tags?: true;
+  /** While the run is open, what binds a piece its words wake that is its work (a job's): its limits, its run, its stop and its time; none once it has ended, and none for a run whose pieces are bound by the turn they are tagged with. */
+  bond?(): PieceBond | undefined;
+}
+
+/** What binds a piece of a session's work while the run that binds it is open (the turn it is tagged with, or the job whose words woke it): it counts toward its limits and is held while its run is, and it does not work where that run was stopped or its time ran out. */
+export interface PieceBond {
+  readonly run: string;
+  readonly limits: Budget;
+  stopped(): boolean;
+  /** The limit its time reached, once it has. */
+  timeUp(): LimitHit | undefined;
 }
 
 /** A cause as its run holds it: settled once every stretch it caused, through every session those woke, has ended with no waking words of it left waiting. */
@@ -243,6 +257,10 @@ export interface CauseHandle {
   readonly ids: CauseIds;
   settled(): Promise<void>;
   stop(): void;
+  /** A limit of its run's that is no agent's own (a job's time) ends every stretch of its at work at that limit. */
+  limit(hit: LimitHit): void;
+  /** Its run has ended: the cause keeps only what the words that still carry it need (its ids, scope, signal and `tags`), and nothing of the run. */
+  ended(): void;
 }
 
 /** Words said to a session, or into a shared window. */
@@ -324,10 +342,13 @@ export interface StandingApi {
   chatPlaces(user: string, chat: string, size: number): PlaceLine;
   /** A stretch's agent waits on agents it started: its place in the chat's line is another's until what this answers is called. Undefined where `agent` is no stretch's agent of the chat. */
   away(user: string, chat: string, agent: AgentRef): (() => Promise<void>) | undefined;
-  /** A turn's own time ran out: every stretch tagged with its turn still at work, but one a job began, ends at that limit. */
+  /** A turn's own time ran out: every stretch tagged with its turn still at work, but one a job's words woke, ends at that limit. */
   limit(scope: Scope, hit: LimitHit): void;
+  /** The maker of a session's stretches kept warm (`MadeStretch.warmAfter`) keeps them warm no more: true where a stretch of it is at work, whose end then ends its session with the model layer; false where none is, and the maker ends it now. */
+  cold(user: string, chat: string, key: SessionKey): boolean;
   views(user: string, chat: string): Promise<StandingView[]>;
   stretches(user: string, chat: string, turn: string): Promise<StretchView[]>;
+  /** The sessions at work in `run`: each stretch under the run it is run by, its own (or a job's, where the job's agent stands), once. */
   atWork(run: string): SessionAtWork[];
   tell(user: string, chat: string, key: SessionKey, words: string, options?: OwnerWords): Promise<"at-work" | "inbox" | "woken" | false>;
   pause(user: string, chat: string, key: SessionKey): boolean;

@@ -28,6 +28,8 @@ export interface RuleRunInput extends Pick<RuleRunOptions, "command" | "commandF
   read(): Promise<readonly Rule[]>;
   facts: Facts;
   memory?: RuleMemory;
+  /** A run whose memory this one shares, as it stands and as it changes; in place of `memory`. */
+  memoryOf?: RuleRun;
   /** How many characters a pattern looks at at a time; absent, the whole text. */
   window?: number;
   /** Milliseconds one pattern may run on one text (`rules.patternMs`). */
@@ -242,9 +244,11 @@ class Run implements RuleRun {
     this.#instance = input.instance;
     this.#defs = new Map(input.facts.defs().map((d) => [d.name, d] as const));
     this.#factNames = new Set(this.#defs.keys());
-    const memory: RuleMemory = input.memory === undefined ? { turns: 0, fired: {}, held: [] } : structuredClone(input.memory);
+    // A run that shares another's memory (a piece of a standing session's work, while the turn it is tagged with is open) counts what fires in it in that memory, which the other keeps; in another session than that memory notes, it begins its own from it.
+    const live = input.memoryOf instanceof Run && input.memoryOf.#memory.session.id === input.scope.session ? input.memoryOf.#memory : undefined;
+    const memory: RuleMemory = live ?? (input.memoryOf instanceof Run ? input.memoryOf.memory() : input.memory === undefined ? { turns: 0, fired: {}, held: [] } : structuredClone(input.memory));
     // A run in another session than the one the memory notes begins that session's list: a rule `repeat: once per session` fires again in it.
-    this.#memory = { ...memory, session: memory.session !== undefined && memory.session.id === input.scope.session ? memory.session : { id: input.scope.session, fired: [] } };
+    this.#memory = live ?? { ...memory, session: memory.session !== undefined && memory.session.id === input.scope.session ? memory.session : { id: input.scope.session, fired: [] } };
     this.#take(input.rules);
     this.runEnd = {
       due: async (moment) => {

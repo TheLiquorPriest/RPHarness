@@ -34,7 +34,7 @@ import { switchRule, testRule } from "./ruletest";
 import { questionsCannot } from "./judge";
 import { agentConnection, agentLimits, DEFAULT_SETTINGS, formFor, isConnectionOwn, readModelSettings, readSettings } from "./settings";
 import { definitionSkills } from "./skills";
-import { Turn, type TurnCore } from "./turn";
+import { type OpenTurn, Turn, type TurnCore } from "./turn";
 import { haltedRun, resumableOf, tooOld } from "./resume";
 import { Talks } from "./talk";
 import { Registry } from "../tools";
@@ -42,7 +42,7 @@ import { leavingOutProblems, worded } from "../tools/registry";
 import { UsageBook } from "./usage";
 import { StandingRecords } from "../durable/standing";
 import { Standing } from "../standing/standing";
-import { openWindows, type SharedWindows, windowReader } from "../windows";
+import { openWindows, ProcessWindows, type SharedWindows, windowReader } from "../windows";
 import { RunTrace } from "../loop";
 import { type JobCore, prepareJob } from "../jobs/run";
 import { pathTurns } from "../sessions/carry";
@@ -122,6 +122,8 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     const turn = await book.with({ user, chat, session: scene.id }, (file) => pathTurns(file.log, file.log.leaf).at(-1)?.entry.turn).catch(() => undefined);
     return { session: scene.id, ...(turn !== undefined ? { turn } : {}) };
   };
+  // Every run's shared windows in this process: one line of each window, numbered once in the order its changes land, and one draft of each turn's reply.
+  const inProcess = new ProcessWindows();
   // The chat's shared windows in `where`'s session, on the line of its turn; those its turn keeps too, where `turn` names their folder.
   const windowsIn = (where: Scope, trace: RunTrace, track: (write: Promise<unknown>) => void, turn?: string): SharedWindows => {
     // What `text` lays a window out by: the window-kept part, as the files for the scope stand.
@@ -129,14 +131,15 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       const kept = template(await loadGuidance(env.files, where).part("window-kept"));
       return kept === undefined ? undefined : (fields: JsonObject) => kept.render(fields).text;
     };
-    return openWindows({ files: env.files, scope: where, ...(turn !== undefined ? { turn } : {}), places: () => env.files.places(where), line: standing.line(where), trace, track, log: env.log }, layout);
+    return openWindows({ files: env.files, scope: where, ...(turn !== undefined ? { turn } : {}), places: () => env.files.places(where), line: standing.line(where), trace, track, log: env.log, inProcess }, layout);
   };
-  // The chat's shared windows as they stand at its head (its scenes' and its own), on the line of `scope`'s turn where it names one: a job's; a stretch's, with those the turn it is tagged with keeps (`ofTurn`).
+  // A job's shared windows as they stand at the chat's head (its scenes' and its own), on the line of `scope`'s turn where it names one; a stretch's (`ofTurn`), in the session its waking words were said in, with those the turn it is tagged with keeps.
   const windowsAt = async (scope: Scope, trace: RunTrace, track: (write: Promise<unknown>) => void, ofTurn = false): Promise<SharedWindows> => {
+    if (ofTurn) return windowsIn(scope, trace, track, scope.turn !== undefined ? (await env.files.places(scope)).turn : undefined);
     const at = await head(scope.user, scope.chat);
     const turn = scope.turn ?? at.turn;
     const where: Scope = { user: scope.user, chat: scope.chat, session: at.session !== "" ? at.session : scope.session, ...(turn !== undefined ? { turn } : {}) };
-    return windowsIn(where, trace, track, ofTurn && scope.turn !== undefined ? (await env.files.places(where)).turn : undefined);
+    return windowsIn(where, trace, track);
   };
   // Where the owner's words go outside a turn: the session and turn the host names, else the chat's head; none where neither names a session.
   const ownerAt = async (user: string, chat: string, at: { session?: string; turn?: string }): Promise<Scope | undefined> => {
@@ -159,22 +162,21 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     ...(records !== undefined ? { records } : {}),
     guidance: (scope) => loadGuidance(env.files, scope),
     head,
-    // Each stretch is a run of its own, recorded under the turn it is tagged with (one of a chat that has played none, a run of no turn). While that turn's run is open, it counts against the turn's limits and is held while the turn is.
-    ownerRun: async (scope, _key, definition, cause) => {
-      const open = (): Turn | undefined => (scope.turn === "" ? undefined : turns.get(turnKey(scope)));
+    // Each stretch is a run of its own, recorded under the turn it is tagged with (one of a chat that has played none, a run of no turn). While the run that binds it is open (the job whose words woke it, else that turn), it counts against that run's limits and is held while that run is; while the turn is open and binds it, the turn lends it what it gave the pieces it ran as its guests.
+    ownerRun: async (scope, _key, definition, piece) => {
+      const { job } = piece;
+      const open = (): OpenTurn | undefined => (scope.turn === "" ? undefined : turns.get(turnKey(scope))?.open());
+      const at: Scope = scope.turn !== "" ? scope : { user: scope.user, chat: scope.chat, session: scope.session };
       return prepareJob(jobCore, {
-        id: ids(),
-        scope: scope.turn !== "" ? scope : { user: scope.user, chat: scope.chat, session: scope.session },
+        id: piece.id,
+        scope: at,
         call: { agent: definition, brief: "", attach: [] },
         spend: await usage.spend(scope.user),
         owner: {
           signal: owners.signal,
-          cause,
-          under: () => open()?.limits,
-          also: () => {
-            const turn = open();
-            return turn === undefined ? [] : [turn.run];
-          },
+          cause: piece.cause,
+          numbers: core.sessions.of(at).handles,
+          ...(job !== undefined ? { bond: () => job.bond?.() } : { bond: open, turn: open }),
         },
       });
     },
@@ -188,7 +190,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   });
   const jobs = new Jobs({ env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, book, external, fields, ...(seats !== undefined ? { seats } : {}), standing, sharedWindows: windowsAt });
   const jobCore: JobCore = { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, book, external, fields, ...(seats !== undefined ? { seats } : {}), standing, sharedWindows: windowsAt, jobs };
-  const core: TurnCore = { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, sessions: new Sessions(), book, jobs, external, fields, ...(seats !== undefined ? { seats } : {}), standing };
+  const core: TurnCore = { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, sessions: new Sessions(), book, jobs, external, fields, ...(seats !== undefined ? { seats } : {}), standing, windows: inProcess };
   // A talk with an agent keeps its thread in a database of its own, so there is one only where the host gives each root session a place for one.
   const talks = seats !== undefined ? new Talks({ core: { env, ids, models: options.models ?? layer, connections: layer.api, hub, usage, book, jobs, external, fields, seats, standing, sharedWindows: windowsAt }, seats, starting: (user) => layer.turnStarting(user) }) : undefined;
   const turns = new Map<string, Turn>();

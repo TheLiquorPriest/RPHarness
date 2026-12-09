@@ -8,6 +8,7 @@ import type { AgentRef, FilesPort, Log, Places, Scope, SharedWindowView } from "
 import type { RunTrace } from "../loop/trace";
 import type { PartEdit, ReplyDraft } from "../reply/draft";
 import type { LineOf, SessionKey } from "../standing/api";
+import type { ProcessWindows } from "./open";
 
 export type WindowLife = SharedWindowView["life"];
 
@@ -62,6 +63,8 @@ export interface SharedWindows {
   writes(agent: AgentRef): Promise<string[]>;
   since(name: string, seen: number): Promise<WindowChange[]>;
   reply(): ReplyWindow;
+  /** Settles once every change of the turn's reply draft under way, and of its window's record, has, whichever run made it. */
+  settled(): Promise<void>;
 }
 
 /** The reply draft's public members (`ReplyDraft`), unchanged, so the reply tools, `readDraft` and the desk read it as they read the draft. */
@@ -78,6 +81,8 @@ export interface OpenWindowsDeps {
   track(write: Promise<unknown>): void;
   log: Log;
   draft?: readonly { name: string; order: number; text: string }[];
+  /** The process's shared windows (made once a harness): one line of changes for each window's folder, and one state of a session's windows on one turn's line, whichever run reaches them. None: these windows have their own. */
+  inProcess?: ProcessWindows;
 }
 
 /** What reads a window whole outside any run (`Harness.windows.read`). */

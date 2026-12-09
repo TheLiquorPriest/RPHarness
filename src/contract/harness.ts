@@ -655,14 +655,19 @@ export interface PartsApi {
 /** A run going on now. */
 export interface RunView {
   run: string;
+  /** Where it works; a piece's run names the turn it is tagged with (`turn`), so a host finds a turn's pieces among the runs whose scope names that turn. */
   scope: RunScope;
-  /** A turn's run, a job's, a talk's, or a stretch of a standing session the owner's words woke (`stretch`). */
+  /**
+   * A turn's run, a job's, a talk's, or a piece of a standing session's work (`stretch`): every piece
+   * is a run of its own, whoever woke it (the turn's lead, a job, a talk, another piece or the owner's
+   * words), but the piece of the session a job's agent stands for, which is that job's run.
+   */
   what: "turn" | "job" | "talk" | "stretch";
   agents: AgentRef[];
   started: number;
   /** Whether it is held now: by the owner's pause, by all jobs held, or by a job that asks. */
   held: boolean;
-  /** The standing sessions whose stretches count to this run, at work now; empty where none. */
+  /** The standing sessions at work in this run now, each once: a piece's run lists its own session, a job's run the session its agent stands for; a turn's run lists none. Empty where none. */
   sessions: SessionAtWork[];
 }
 
@@ -1153,9 +1158,11 @@ export interface Harness {
   /**
    * Answers one turn. The reply goes to `sink` as it is written, ending at release with `finish`;
    * the lead's run may go on after (§10.9), and a kept sub-agent past it (§13.4). `TurnEvents.ended`
-   * is told once the lead's run is over; resolves once every agent of the turn has ended, and every
-   * stretch of a standing session the turn caused, through the sessions those woke. The signal
-   * stops every agent of the turn and those stretches.
+   * is told once the lead's run is over; resolves once every agent of the turn has ended. Each piece
+   * of a standing session's work its words wake is a run of its own, tagged with the turn
+   * (`StretchBegan.turn`), which may work on after the turn's run has ended and is not waited for.
+   * The signal stops every agent of the turn and, while its run is open, every piece tagged with it
+   * but one a job's words woke.
    */
   answer(req: TurnRequest, sink: ReplySink, signal: AbortSignal): Promise<TurnOutcome>;
   /**

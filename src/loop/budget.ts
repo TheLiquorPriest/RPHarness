@@ -110,19 +110,29 @@ export class Budget {
     return [...hits.filter((hit) => !countLimit(hit)), ...hits.filter(countLimit)];
   }
 
-  /** What is left under this budget's own limits on calls, tool rounds, and tokens sent and written; none where it sets none. */
+  /**
+   * What is left under this budget's own limits on calls, tool rounds, and tokens sent and written,
+   * and under those of the budget it counts under while it does (`under`: a turn's, over a piece of
+   * work tagged with it while the turn's run is open), each the fewest left where both set it; none
+   * where they set none.
+   */
   left(): Left {
-    const used = this.#counted();
-    const counts: [keyof Left, number][] = [
-      ["calls", used.calls],
-      ["toolRounds", this.#rounds],
-      ["tokensIn", this.#sent(used)],
-      ["tokensOut", used.output],
-    ];
     const left: Left = {};
-    for (const [limit, value] of counts) {
-      const max = this.#max[limit];
-      if (max !== undefined) left[limit] = Math.max(0, max - value);
+    for (const budget of [this, this.#under?.()]) {
+      if (budget === undefined) continue;
+      const used = budget.#counted();
+      const counts: [keyof Left, number][] = [
+        ["calls", used.calls],
+        ["toolRounds", budget.#rounds],
+        ["tokensIn", budget.#sent(used)],
+        ["tokensOut", used.output],
+      ];
+      for (const [limit, value] of counts) {
+        const max = budget.#max[limit];
+        if (max === undefined) continue;
+        const now = Math.max(0, max - value);
+        left[limit] = Math.min(left[limit] ?? now, now);
+      }
     }
     return left;
   }

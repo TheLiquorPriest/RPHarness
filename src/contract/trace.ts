@@ -120,15 +120,16 @@ export type AgentOperation = "lead" | "sub" | "task" | "writer" | "job" | "compa
 
 /**
  * A standing session's stretch as it begins (`stretch_began`): one fresh run of the session's agent
- * on its own work, recorded under a turn of the chat.
+ * on its own work, a piece of the session's work, recorded on the trace of the run it is run by (its
+ * own run, `run_started {run: "stretch"}`, or the job's whose agent stands for the session).
  */
 export interface StretchBegan {
   id: string;
   /** The session's key (`character:c-12`, `gm`). */
   key: string;
-  /** The turn it is recorded under: the turn that caused it, or for one no turn caused, the chat's newest turn on its line when it began. */
+  /** The turn it is tagged with: the turn its waking words were said under, whoever said them and whenever it begins; its own run's scope names it too. */
   turn: string;
-  /** The run that caused it (a turn's, a job's), or the owner's words. */
+  /** What woke it: the run whose words began what woke it (a turn's, a job's or a talk's, which the words of the pieces those woke carry on), the own run of a piece the owner's words woke where that piece's words (or those of the pieces it woke) woke it, or the owner's words. */
   cause: { run: string; turn?: string; job?: string } | { owner: true };
   /** The stretch whose end it goes on from; absent for the session's first. */
   base?: string;

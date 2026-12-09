@@ -259,13 +259,16 @@ test("a job of the chat takes a place in the chat's line for its agent: with one
   await calling(s, "watch");
   const job = await s.harness.jobs.start(request("t1").scope, { agent: "scout", brief: "Fixture brief: walk the cliff path." });
   if ("refused" in job) throw new Error(`The job was refused: ${job.refused}`);
-  // Real time on purpose: that the job's agent is not asked is shown by nothing it does.
-  await Bun.sleep(50);
+  // The job's run is under way, its agent in the line: the event loop turns, the clock stands, and it is not asked.
+  await s.trace.seen((record) => record.event.kind === "run_started" && record.event.run === "job");
+  for (let turns = 0; turns < 10; turns += 1) await s.clock.idle();
   expect(asked.filter((r) => whom(r) === "scout")).toHaveLength(0);
 
   watch.open();
   await s.trace.seen((record) => record.event.kind === "job" && record.event.job.state === "done");
-  expect(asked.filter((r) => whom(r) === "scout")).toHaveLength(1);
+  // Its agent was first asked once the piece that held the one place had ended.
+  const order = s.trace.records.flatMap((record) => (record.agent?.key === "watch" && record.event.kind === "agent_ended" ? ["watch ended"] : record.agent?.definition === "scout" && record.event.kind === "call_started" ? ["scout asked"] : []));
+  expect(order).toEqual(["watch ended", "scout asked"]);
 });
 
 test("a piece that waits on a helper it started gives back its place in the chat's line: with one place, the helper works and the piece ends", async () => {

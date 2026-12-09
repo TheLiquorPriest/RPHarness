@@ -75,25 +75,35 @@ export class PlaceLine {
  * The place one agent holds in a line while it works (a piece of a session's work, a job's first
  * agent): given back while it waits on agents it started or on words it said, and taken again, in
  * line, as its last wait ends, unless its work is over by then. Its signal takes it out of the line.
+ * `lined` is told each time it must wait in the line for a place, and what it gives is called once
+ * it has one or leaves the line (a job's time does not run while it waits there).
  */
 export class HeldPlace {
   readonly #line: PlaceLine;
   readonly #signal: AbortSignal;
+  readonly #lined: (() => () => void) | undefined;
   #free: (() => void) | undefined;
   /** It gave its place back to wait, and takes one again as its last wait ends. */
   #owed = false;
   #away = 0;
   #over = false;
 
-  constructor(line: PlaceLine, signal: AbortSignal) {
+  constructor(line: PlaceLine, signal: AbortSignal, lined?: () => () => void) {
     this.#line = line;
     this.#signal = signal;
+    this.#lined = lined;
   }
 
   /** Takes its place, in line where none is free, after `waits` is told; false where its signal or its end took it out of the line first. */
   async take(waits: () => void = () => undefined): Promise<boolean> {
     if (this.#over) return false;
-    const free = await this.#line.take(this.#signal, waits);
+    let inLine: (() => void) | undefined;
+    const free = await this.#line
+      .take(this.#signal, () => {
+        inLine = this.#lined?.();
+        waits();
+      })
+      .finally(() => inLine?.());
     if (free === undefined) return false;
     if (this.#over || this.#away > 0) {
       free();

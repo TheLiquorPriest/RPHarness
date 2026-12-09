@@ -458,6 +458,13 @@ export interface RuleRunOptions {
   /** What the rules remembered at the end of the turn the run follows; none for a chat's first turn. */
   memory?: RuleMemory;
   /**
+   * A run whose memory this run shares, as it stands and as it changes, in place of `memory`: a piece
+   * of a standing session's work shares the turn's it is tagged with while the turn's run is open, so
+   * what fires in either counts in both, and the turn keeps it. In another session than that memory
+   * notes, the run begins its own from it.
+   */
+  memoryOf?: RuleRun;
+  /**
    * How many characters a pattern looks at at a time: the newest of what is being written, and
    * stretches of a tool's arguments or result. Absent: the whole text.
    */

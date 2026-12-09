@@ -17,8 +17,9 @@
 //   the entries they name) and its records whole (its index, its stretches, its inbox, its windows
 //   and their texts);
 // - a talk thread's agent's work (`talk:<agent>`, every entry), under `talk:<thread>:<agent>`;
-// - each scene session's lead's work as its conversation rebuilds it (one input holding the work, and
-//   the messages given to it that no request carried), so a turn kept to be gone on with goes on whole,
+// - each scene session's lead's work as its conversation rebuilds it (inputs holding the work, each
+//   about a commit's bytes, the results pi durable had ended as cut off named in each, and the
+//   messages given to it that no request carried), so a turn kept to be gone on with goes on whole,
 //   and each turn's batches and pictures, kept by the root and the turn;
 // - a job's run the earlier build left live: a new `rph.job` task holding the batches its task there
 //   had kept, and its first agent's work as above, so the job is taken up as one a restart cut off.
@@ -27,13 +28,16 @@
 // carried: nothing goes on from them after a restart.
 //
 // A root is written in commits of about `durable.carryCommitBytes`, read a page of about as much at a
-// time, each commit with a note of what it made (`rph.carrying`); its record (`rph.carried`, by the
-// root: the earlier database's path, the size and time of its file and of its `-wal`, the SHA-256 of
-// both, the schema it stood at, the sessions whose lines it held with how many pieces, the standing
-// keys, and when) comes in the last, and so does anything of it that can run, a job left live: until
-// that record stands, nothing of the root runs. A kill before it leaves a half carry, which the next
-// open takes out (stopping first anything in it that runs, so the removal is never refused) and
-// carries again; what a kill left of a copy is removed at the next open, never read. A root whose
+// time (an agent's work too, however long the conversation: never read or written whole), so what a
+// carry holds at once is bounded by that, whatever the root's size; each commit with a note of what
+// it made (`rph.carrying`). Its record (`rph.carried`, by the root: the earlier database's path, the
+// size and time of its file and of its `-wal`, the SHA-256 of both, the schema it stood at, the
+// sessions whose lines it held with how many pieces, the standing keys, and when) comes in the last:
+// until that record stands, nothing of the root runs. A job left live has its task made in an
+// earlier commit, where it waits for the job's runner, which nothing starts before the carry ends. A
+// kill before the record leaves a half carry, which the next open takes out (stopping first anything
+// in it that runs, so the removal is never refused) and carries again; what a kill left of a copy is
+// removed at the next open, never read. A root whose
 // database could not be read is recorded `uncarried` with its cause, whole (where the chat's own
 // database cannot be written, as on a full disk, it is told all the same, and held in this process),
 // and tried again once each time the process starts, and whenever its file or its `-wal` changes
@@ -44,8 +48,10 @@
 import { readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { defineDocFamily, type Conversation, type ConversationId, type Cursor, type EntryDraft, type EntryRecord, type JsonObject, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import type { Context } from "@earendil-works/chord/context";
+import { isEmptyAnswer } from "../loop/types";
 import type { CarryProgress, DurablePort, JsonValue, Log, SeatUnkept } from "../contract";
 import { errorWords } from "../model/words";
 import { JOBS, jobTask } from "./jobs";
@@ -54,7 +60,7 @@ import { KEYS, Seat } from "./seat";
 import { copyEarlier, BunSqliteDatabase } from "./sqlite";
 import { INDEX, ITEM, STRETCH, TEXT, WINDOW } from "./standing";
 import { PICTURES, TURNS, turnKey } from "./turns";
-import { cutPlaces, entriesOf, INPUT, QUEUED, rebuilt, unplaced, VIEW, type Item } from "./view";
+import { cutPlaces, INPUT, messageOf, natural, placedOf, QUEUED, VIEW, type Item } from "./view";
 
 /** What the chat's database keeps of each earlier root, by the root: carried, or why not yet. */
 export const CARRIED = defineDocFamily<JsonObject, null>({
@@ -300,60 +306,114 @@ function isObject(value: unknown): value is { [key: string]: unknown } {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** A piece of an agent's work as the carry writes it: messages of the work, or a message given to it that no request carried. */
+type WorkPiece = { work: AgentMessage[] } | { queued: EntryRecord };
+
 /**
- * What an agent's work is rebuilt from, read from the newest entry back, never the whole of a long
- * conversation: the entries since its agent last began afresh on it (its last record marked `fresh`;
- * all of them where it never did), and those the last record of its work names by place, oldest first.
+ * An agent's work as its conversation rebuilds it (`rebuilt`: the last record of its work, then the
+ * natural order of every entry after it), then the messages given to it since it last began afresh
+ * that no request carried (`unplaced`), read and given back about `bound` bytes at a time, never the
+ * whole of a long conversation: the newest entries are looked at back to the last record, then the
+ * entries its record names are read one at a time, then those after it a page at a time. What it
+ * holds at once is a page, or the one entry larger than the bound.
  */
-async function lastWork(seat: Seat, handle: Conversation, context: Context): Promise<EntryRecord[]> {
-  const found: EntryRecord[] = [];
+async function* workOf(seat: Seat, handle: Conversation, context: Context, bound: number): AsyncGenerator<WorkPiece> {
+  // The last record of the work, and the last one marked fresh, found from the newest entry back, keeping no other.
+  let view: EntryRecord | undefined;
+  let fresh: number | undefined;
   let cursor: Parameters<Conversation["entries"]>[2];
+  let limit = 1;
   for (;;) {
-    const page = await handle.entries({ order: "descending" }, 200, cursor, context);
-    let fresh = false;
+    const page = await handle.entries({ order: "descending" }, limit, cursor, context);
+    limit = pageLimit(page.items, bound);
     for (const entry of page.items) {
-      found.push(entry);
-      if (entry.kind === VIEW && isObject(entry.data) && entry.data["fresh"] === true) {
-        fresh = true;
+      if (entry.kind !== VIEW) continue;
+      view ??= entry;
+      if (isObject(entry.data) && entry.data["fresh"] === true) {
+        fresh = entry.id;
         break;
       }
     }
-    if (fresh || page.next === undefined) break;
+    if (fresh !== undefined || page.next === undefined) break;
     cursor = page.next;
   }
-  const have = new Set(found.map((entry) => entry.id as number));
-  const last = found.find((entry) => entry.kind === VIEW);
-  const items = last !== undefined && isObject(last.data) && Array.isArray(last.data["items"]) ? (last.data["items"] as Item[]) : [];
-  const missing = [...new Set(items.flatMap((item) => ("e" in item && !have.has(item.e) ? [item.e] : [])))];
-  if (missing.length > 0) {
-    const named = await seat.harness.commit(async (tx) => Promise.all(missing.map((id) => tx.entry(id as EntryRecord["id"]))), context);
-    for (const entry of named) if (entry !== undefined) found.push(entry);
+  let work: AgentMessage[] = [];
+  let bytes = 0;
+  const take = (message: AgentMessage): AgentMessage[] | undefined => {
+    work.push(message);
+    bytes += sizeOf(message);
+    if (bytes < bound) return undefined;
+    const full = work;
+    work = [];
+    bytes = 0;
+    return full;
+  };
+  // What the record names, in its order: a message whole, or an entry's message by its place, each entry read when named.
+  const items = view !== undefined && isObject(view.data) && Array.isArray(view.data["items"]) ? (view.data["items"] as Item[]) : [];
+  let named: EntryRecord | undefined;
+  for (const item of items) {
+    let message: AgentMessage | undefined;
+    if ("m" in item) message = item.m;
+    else {
+      if (named?.id !== item.e) named = await seat.harness.commit((tx) => tx.entry(item.e as EntryRecord["id"]), context);
+      message = named !== undefined ? messageOf(named, item.i) : undefined;
+    }
+    // A record written before the runner settled its work may name an answer stopped before anything of it came: never part of the work.
+    if (message === undefined || isEmptyAnswer(message)) continue;
+    const full = take(message);
+    if (full !== undefined) yield { work: full };
   }
-  return found.sort((a, b) => a.id - b.id);
+  named = undefined;
+  // Then every entry after the record in its natural order, a page at a time: an answer's results follow it, so the entries from the last answer of a page on wait for the next.
+  const placed = new Set(view !== undefined ? placedOf([view]) : []);
+  const queued: EntryRecord[] = [];
+  let held: EntryRecord[] = [];
+  const after = view?.id ?? 0;
+  cursor = undefined;
+  limit = 1;
+  for (;;) {
+    const page = await handle.entries({ order: "ascending", minEntryId: ((fresh ?? 0) + 1) as EntryRecord["id"] }, limit, cursor, context);
+    limit = pageLimit(page.items, bound);
+    for (const entry of page.items) {
+      const id = isObject(entry.data) ? entry.data["id"] : undefined;
+      if (entry.kind === QUEUED && typeof id === "string" && !placed.has(id)) queued.push(entry);
+      if (entry.id > after) held.push(entry);
+    }
+    const answer = held.findLastIndex((entry) => entry.kind === "pi.assistant");
+    const last = page.next === undefined || answer < 0 ? held.length : answer;
+    if (last > 0) {
+      for (const { message } of natural(held.slice(0, last))) {
+        const full = take(message);
+        if (full !== undefined) yield { work: full };
+      }
+      held = held.slice(last);
+    }
+    if (page.next === undefined) break;
+    cursor = page.next;
+  }
+  if (work.length > 0) yield { work };
+  for (const entry of queued) yield { queued: entry };
 }
 
-/** Every entry of `from`, in order, appended to `to` in `tx`: their places kept. */
-async function copyEntries(tx: Tx, to: ConversationId, entries: readonly EntryRecord[]): Promise<Places> {
-  const places = new Places();
-  for (const entry of entries) places.set(entry.id, (await tx.appendEntry(to, draftOf(entry, places))).id);
-  return places;
+/** A piece of work as the carry writes it to `to`: messages as one input, with the places of the results pi durable had ended as cut off (`cut`), so that its rebuild answers them in the runner's words as the earlier build would; a message no request carried as it was. */
+async function writePiece(tx: Tx, to: ConversationId, piece: WorkPiece): Promise<void> {
+  if ("queued" in piece) {
+    await tx.appendEntry(to, draftOf(piece.queued, new Places()));
+    return;
+  }
+  const cut = cutPlaces(piece.work);
+  await tx.appendEntry(to, { kind: INPUT, model: piece.work as EntryRecord["model"] & object, ...(cut.length > 0 ? { data: { cut } } : {}) });
 }
 
-/**
- * An agent's work as its conversation rebuilds it, written as one input of its messages, which both
- * its rebuild and pi durable's own context read as that work, with the places of the results pi
- * durable had ended as cut off (`cut`), so that its rebuild answers them in the runner's words as
- * the earlier build would; then what was given to it that no request carried.
- */
-async function copyWork(tx: Tx, to: ConversationId, entries: readonly EntryRecord[]): Promise<void> {
-  const work = rebuilt(entries);
-  const cut = cutPlaces(work);
-  if (work.length > 0) await tx.appendEntry(to, { kind: INPUT, model: work as EntryRecord["model"] & object, ...(cut.length > 0 ? { data: { cut } } : {}) });
-  const waiting = new Set(unplaced(entries).map(({ id }) => id));
-  for (const entry of entries) {
-    const id = isObject(entry.data) ? entry.data["id"] : undefined;
-    if (entry.kind === QUEUED && typeof id === "string" && waiting.has(id)) await tx.appendEntry(to, draftOf(entry, new Places()));
-  }
+/** The size of a piece of work as a commit holds it, about. */
+function pieceBytes(piece: WorkPiece): number {
+  return "queued" in piece ? sizeOf(piece.queued.model) + sizeOf(piece.queued.data) : sizeOf(piece.work);
+}
+
+/** How many entries the next page of a read takes: about `bound` bytes, as many as the last page's held, each at least one and at most 200. */
+function pageLimit(items: readonly EntryRecord[], bound: number): number {
+  const bytes = items.reduce((sum, entry) => sum + sizeOf(entry.model) + sizeOf(entry.data), 0);
+  return items.length === 0 ? 1 : Math.max(1, Math.min(200, Math.floor((bound * items.length) / Math.max(1, bytes))));
 }
 
 /** One earlier root carried: as the header says; `before`, what an earlier carry of it took, where its database changed since. Answers, where it was carried in part, that. */
@@ -529,22 +589,23 @@ class Target {
   }
 }
 
-/** The size of a draft as a commit holds it, about. */
+/** The size of a draft as a commit holds it, about: its strings' lengths and a few bytes for every other value, counted where it lies, so that a large value is not copied to be measured. */
 function sizeOf(value: unknown): number {
-  return JSON.stringify(value ?? null).length;
+  if (typeof value === "string") return value.length + 2;
+  if (Array.isArray(value)) return value.reduce((sum: number, one: unknown) => sum + sizeOf(one) + 1, 2);
+  if (typeof value === "object" && value !== null) return Object.entries(value).reduce((sum, [key, one]) => sum + key.length + 4 + sizeOf(one), 2);
+  return 8;
 }
 
-/** Each entry of the conversation `id` of `seat`, oldest first, a page at a time. */
+/** Each entry of the conversation `id` of `seat`, oldest first, a page of about `bound` bytes at a time (`pageLimit`). */
 async function* pagesOf(seat: Seat, id: ConversationId, context: Context, bound: number): AsyncGenerator<EntryRecord> {
   const handle = await seat.harness.conversation(id, context);
   if (handle === undefined) return;
   let cursor: Parameters<Conversation["entries"]>[2];
-  // A page of about `bound` bytes: as many entries as the last page's held, each at least one, and at most 200.
   let limit = 1;
   for (;;) {
     const page = await handle.entries({ order: "ascending" }, limit, cursor, context);
-    const bytes = page.items.reduce((sum, entry) => sum + sizeOf(entry.model) + sizeOf(entry.data), 0);
-    limit = page.items.length === 0 ? 1 : Math.max(1, Math.min(200, Math.floor((bound * page.items.length) / Math.max(1, bytes))));
+    limit = pageLimit(page.items, bound);
     yield* page.items;
     if (page.next === undefined) return;
     cursor = page.next;
@@ -558,8 +619,6 @@ async function carryFrom(seat: Seat, earlier: Seat, options: CarryOptions, root:
   const conversations = keys.get("rph.key") ?? [];
   const free = async (key: string): Promise<boolean> => (await seat.find(key, own)) === undefined;
   const commits = new Commits(seat, root, options.commitBytes, appended);
-  /** What enters only with the root's record: anything of it that can run. */
-  const last: ((tx: Tx, note: CarryNote) => Promise<void>)[] = [];
 
   // Each session's lines: the pieces an earlier carry, or one a kill cut, took are not taken again.
   const sessions: Record<string, number> = { ...(before?.sessions ?? {}) };
@@ -606,9 +665,10 @@ async function carryFrom(seat: Seat, earlier: Seat, options: CarryOptions, root:
         // A conversation with no entry is made all the same: its key names it.
         if (target.id === undefined) await commits.add(0, async (tx, note) => void (await target.in(seat, tx, note)));
       } else {
+        // A lead's work as its rebuild reads it, a piece at a time; its conversation made all the same where it holds none.
         const handle = await earlier.harness.conversation(id, from);
-        const entries = handle !== undefined ? await lastWork(earlier, handle, from) : [];
-        await commits.add(entries.reduce((sum, entry) => sum + sizeOf(entry.model) + sizeOf(entry.data), 0), async (tx, note) => copyWork(tx, await target.in(seat, tx, note), entries));
+        if (handle !== undefined) for await (const piece of workOf(earlier, handle, from, options.commitBytes)) await commits.add(pieceBytes(piece), async (tx, note) => writePiece(tx, await target.in(seat, tx, note), piece));
+        if (target.id === undefined) await commits.add(0, async (tx, note) => void (await target.in(seat, tx, note)));
       }
     }
     // What a stretch's record names by place is read from the places its work was written to: all of it written first.
@@ -646,35 +706,33 @@ async function carryFrom(seat: Seat, earlier: Seat, options: CarryOptions, root:
         note.documents.push({ kind: INDEX.definition.kind, key });
       });
     }
-    // A job's run the earlier build left live: a new task of the job, holding the batches its task there had kept, made in the last commit.
+    // A job's run the earlier build left live: a new task of the job, holding the batches its task there had kept, and its first agent's work, a piece at a time, in the conversation the task owns. The task waits for the job's runner, which nothing starts before the carry has ended, and a carry a kill cut stops it and takes it out (`cleaned`).
     for (const id of keys.get("rph.job") ?? []) {
       const kept = await earlier.harness.snapshot(JOBS, id, from);
       const task = kept !== undefined ? await earlier.harness.getTask(kept.task as TaskId, from) : undefined;
       const state = task?.state;
       if (kept === undefined || state === undefined || state.status === "terminal" || state.status === "completing" || !(await free(`job:${id}`))) continue;
-      const handle = await earlier.harness.conversation(kept.conversation as ConversationId, from);
-      const entries = handle !== undefined ? await lastWork(earlier, handle, from) : [];
       const batches = isObject(state.checkpoint) ? state.checkpoint["batches"] : [];
       const definition = jobTask(seat);
       const anchor = new Target(`job:${id}`);
-      // A live job's task can run: it enters with the root's record, in the last commit, so no half carry holds it.
-      last.push(async (tx, note) => {
+      let owned: ConversationId | undefined;
+      await commits.add(sizeOf(batches), async (tx, note) => {
         const made = await tx.createTask(definition, { job: id, batches: (Array.isArray(batches) ? batches : []) as never }, { ownership: { kind: "conversation" }, conversationId: await anchor.in(seat, tx, note) });
-        const owned = await tx.createConversation({ ownership: { kind: "task", taskId: made } });
-        await copyWork(tx, owned.id, entries);
-        const doc = await tx.doc(JOBS, id, { task: made, conversation: owned.id });
+        owned = (await tx.createConversation({ ownership: { kind: "task", taskId: made } })).id;
+        const doc = await tx.doc(JOBS, id, { task: made, conversation: owned });
         doc.task = made;
-        doc.conversation = owned.id;
+        doc.conversation = owned;
         note.documents.push({ kind: JOBS.definition.kind, key: id });
       });
+      const handle = await earlier.harness.conversation(kept.conversation as ConversationId, from);
+      if (handle !== undefined) for await (const piece of workOf(earlier, handle, from, options.commitBytes)) await commits.add(pieceBytes(piece), (tx) => writePiece(tx, owned!, piece));
     }
   }
   // Written again after it was carried: what it gained besides its lines cannot be joined to a chat's database that went its own way since, and is left; that is said, and stays said.
   const inPart: SeatUnkept | undefined = before !== undefined ? { code: "seat_carried_in_part", path: file.path, cause: IN_PART } : undefined;
   // The root's record, last, the note retired with it: until it stands, the root is not carried.
   const record: CarriedRecord = { path: file.path, bytes: file.bytes, mtime: file.mtime, ...(file.wal !== undefined ? { wal: file.wal } : {}), at: options.now(), carried: { hash: file.hash, ...(file.version !== undefined ? { version: file.version } : {}), sessions, keys: [...new Set([...(before?.keys ?? []), ...standingKeys])] }, ...(inPart !== undefined ? { inPart } : {}) };
-  await commits.flush(async (tx, note) => {
-    for (const write of last) await write(tx, note);
+  await commits.flush(async (tx) => {
     put(await tx.doc(CARRIED, root, null), plain(record));
   });
   const fields = { user: options.user, chat: options.chat, session: root, path: file.path, bytes: file.bytes, sessions: Object.keys(sessions), keys: standingKeys, commits: commits.made };

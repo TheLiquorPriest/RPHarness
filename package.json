@@ -27,10 +27,10 @@
     "test:timings": "\"$npm_execpath\" scripts/test-all.ts --record"
   },
   "dependencies": {
-    "@earendil-works/chord": "1.7.0",
-    "@earendil-works/pi-agent-core": "1.7.0",
-    "@earendil-works/pi-ai": "1.7.0",
-    "@earendil-works/pi-durable": "1.7.0"
+    "@earendil-works/chord": "1.8.0",
+    "@earendil-works/pi-agent-core": "1.8.0",
+    "@earendil-works/pi-ai": "1.8.0",
+    "@earendil-works/pi-durable": "1.8.0"
   },
   "devDependencies": {
     "bun-types": "^1.4.2",

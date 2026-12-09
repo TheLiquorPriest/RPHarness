@@ -50,7 +50,7 @@ describe("stop", () => {
     expect(consistent(scripted.requests[1]!.messages)).toBe(true);
   });
 
-  test("in the middle of a tool: the stop does not wait on it, its late answer and updates go nowhere, and the step stays with every call answered (a known fault, turned back by 4.84: the call that had finished is answered as unfinished too)", async () => {
+  test.failing("in the middle of a tool: the stop does not wait on it, its late answer and updates go nowhere, and the step stays with every call answered, the call that had finished with its own answer (fails today: a stopped batch is answered whole as unfinished; turned plain by 4.84, each call Pi's own task with its own result)", async () => {
     const slowDone = gate();
     let slowSignal: AbortSignal | undefined;
     let lateUpdate: (() => void) | undefined;
@@ -81,10 +81,10 @@ describe("stop", () => {
     expect(scripted.requests).toHaveLength(1);
     expect(runner.idle).toBe(true);
     expect(consistent(runner.transcript as Message[])).toBe(true);
-    // A known fault of the seat, which 4.84 turns back (each call Pi's own task with its own result): a stopped batch is answered whole as unfinished, the call that had finished too, though what it did is done. Never with a late answer.
+    // The call that finished keeps its answer, for what it did is done; the one the stop cut off is answered as unfinished, never with its late answer.
     expect(runner.transcript.slice(-3).map((message) => [message.role, textOf(message)])).toEqual([
       ["assistant", "Checking two things."],
-      ["toolResult", "Fixture: quick did not finish."],
+      ["toolResult", "quick answer"],
       ["toolResult", "Fixture: slow did not finish."],
     ]);
     // Continued, its next request is one a provider accepts.

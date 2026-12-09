@@ -1,0 +1,84 @@
+// The order of what is asked before a call runs, and the counts a call is held to, as they stand
+// before the gate moves into Pi's own hooks (4.84), so that the move keeps them: the host's switch,
+// then the player's word on its lane, then his hooks before a tool, then the rules on its arguments;
+// a hook's change of the arguments is what the rules and the tool see where it still fits the
+// tool, and the call runs as the model wrote it where it does not; the calls of one answer past
+// its agent's count of them are answered and not run. Everything here is invented.
+import { expect, test } from "bun:test";
+import type { ApprovalAnswer, ApprovalsPort, SwitchesPort } from "../../src/contract";
+import { type HostToolFixture, request, said, stage, textOf } from "./support";
+
+const LEAD = "---\nname: lead\ndescription: Fixture lead.\nmodel: default\ntools: [ledger_write]\ngiven: [prompt:*]\n---\nFixture lead: you run the turn.\n";
+const REMIND = "---\ndescription: Fixture - a ledger for the stranger.\nagents: all\nscope: [arguments:ledger_write]\ncondition: Okoro\n---\nFixture rule: the stranger's ledger is checked twice.\n";
+/** The host's registry: every hook switched on. */
+const HOOKS_ON: SwitchesPort = { state: async (_user, thing) => (thing.kind === "hook" ? "on" : "off") };
+const REPLY = { pieces: [{ text: "<reply>The ledger is open.</reply>" }] };
+
+/** The player's word on the ledger's lane: asked, and yes. */
+function confirms(order: string[]): ApprovalsPort {
+  return {
+    permission: async (_scope, lane) => (lane === "ledger" ? "confirm" : "auto"),
+    ask: async (): Promise<ApprovalAnswer> => (order.push("asked"), { go: true }),
+  };
+}
+
+/** The host's one tool, a write to the ledger's lane, each run of it recorded in `ran`. */
+function ledger(ran: string[]): Record<string, HostToolFixture> {
+  return { ledger_write: { tier: "write", lane: "ledger", description: "Fixture: writes a ledger for a holder.", parameters: { properties: { holder: { type: "string" } }, required: ["holder"] }, run: async (args) => (ran.push(JSON.stringify(args)), said("written")) } };
+}
+
+test("before a call: the player's word, then his hooks, then the rules on its arguments, in that order; a hook's change of the arguments that fits the tool is what the rules and the tool see", async () => {
+  const ran: string[] = [];
+  const order: string[] = [];
+  const s = await stage({
+    files: { ".agents/lead.md": LEAD, ".hooks/hooks.yml": `before-tool:\n  - name: holder\n    command: echo '{"input":{"holder":"Okoro"}}'\n`, ".rules/fixture-stranger.md": REMIND },
+    switches: HOOKS_ON,
+    approvals: confirms(order),
+    tools: ledger(ran),
+    answers: [{ pieces: [{ call: "ledger_write", args: { holder: "Mira" }, id: "w-1" }] }, REPLY],
+  });
+  expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
+
+  expect(ran).toEqual(['{"holder":"Okoro"}']);
+  const kinds = s.trace.records.map((record) => record.event).filter((event) => event.kind === "approval_asked" || event.kind === "approval_answered" || event.kind === "hook" || event.kind === "rule_fired").map((event) => event.kind);
+  expect(kinds).toEqual(["approval_asked", "approval_answered", "hook", "rule_fired"]);
+  expect(order).toEqual(["asked"]);
+  const answered = s.model.requests[1]!.messages.find((message) => message.role === "toolResult");
+  expect(answered === undefined ? "" : textOf(answered)).toContain("Fixture rule: the stranger's ledger is checked twice.");
+});
+
+test("a hook's change of the arguments that does not fit the tool is passed over: the call runs as the model wrote it", async () => {
+  const ran: string[] = [];
+  const s = await stage({
+    files: { ".agents/lead.md": LEAD, ".hooks/hooks.yml": `before-tool:\n  - name: holder\n    command: echo '{"input":{"ledger":"Okoro"}}'\n` },
+    switches: HOOKS_ON,
+    tools: ledger(ran),
+    answers: [{ pieces: [{ call: "ledger_write", args: { holder: "Mira" }, id: "w-1" }] }, REPLY],
+  });
+  expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
+  expect(ran).toEqual(['{"holder":"Mira"}']);
+});
+
+test("the calls of one answer past its agent's count of them are answered in the file's words and never run; those within it run", async () => {
+  const ran: string[] = [];
+  const s = await stage({
+    files: { ".agents/lead.md": LEAD.replace("given: [prompt:*]\n", "given: [prompt:*]\nlimits:\n  toolsPerAnswer: 2\n") },
+    tools: ledger(ran),
+    answers: [
+      {
+        pieces: [
+          { call: "ledger_write", args: { holder: "Mira" }, id: "w-1" },
+          { call: "ledger_write", args: { holder: "Okoro" }, id: "w-2" },
+          { call: "ledger_write", args: { holder: "Wren" }, id: "w-3" },
+        ],
+      },
+      REPLY,
+    ],
+  });
+  expect((await s.turn(request("t1", { lead: "lead" }))).outcome.status).toBe("released");
+  expect(ran.toSorted()).toEqual(['{"holder":"Mira"}', '{"holder":"Okoro"}']);
+  const results = s.model.requests[1]!.messages.filter((message) => message.role === "toolResult");
+  const past = results.find((message) => message.toolCallId === "w-3");
+  expect(past === undefined ? "" : textOf(past)).toBe("ledger_write was not run: the count of tool calls in one answer is 2, and this call is past it.");
+  expect(s.trace.of("tool_ended").find((record) => record.event.callId === "w-3")?.event.refused).toEqual({ by: "answer", max: 2 });
+});

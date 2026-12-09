@@ -24,7 +24,7 @@ import type { Batches, KeptBatch, TeamLoops } from "../agents/team";
 import type { LoopMaker } from "../loop/types";
 import { keptLoop } from "./kept";
 import type { RunAbout, Seat } from "./seat";
-import type { HeldSeat, SeatOwner, Seats, SeatSettings } from "./seats";
+import type { HeldSeat, HoldFor, SeatOwner, Seats, SeatSettings } from "./seats";
 
 /** A batch as the job's task, or a turn's record of its batches, keeps it: which batch (`key`), the call it ended in, and how it ended. */
 export interface StoredBatch extends KeptBatch {
@@ -270,11 +270,11 @@ export interface FoundJob {
  * looking), where no task of the job is kept there (one that ended), or where this process works on
  * it still.
  */
-export async function liveJob(seats: Seats, port: DurablePort, owner: SeatOwner, settings: SeatSettings, job: string): Promise<FoundJob | undefined> {
+export async function liveJob(seats: Seats, port: DurablePort, owner: SeatOwner, settings: SeatSettings, job: string, holdFor: HoldFor): Promise<FoundJob | undefined> {
   if (WORKING.get(port)?.has(keyOf(owner)) === true) return undefined;
   if (!(await Bun.file(await port.file(owner)).exists())) return undefined;
-  // Held for the job's run that goes on with it: work.
-  const held = await seats.hold(owner, settings, "work");
+  // Held for the job's run that goes on with it (`work`), or for a step on its task (`step`: ending it).
+  const held = await seats.hold(owner, settings, holdFor);
   try {
     const context = held.seat.own;
     const kept = await held.seat.harness.snapshot(JOBS, job, context);
@@ -298,7 +298,8 @@ export async function liveJob(seats: Seats, port: DurablePort, owner: SeatOwner,
  * may run until it is started afresh. Nothing where it has no live task there.
  */
 export async function endJob(seats: Seats, port: DurablePort, owner: SeatOwner, settings: SeatSettings, job: string, log: Log): Promise<void> {
-  const found = await liveJob(seats, port, owner, settings, job);
+  // Ending its task is a step, which a close waits for.
+  const found = await liveJob(seats, port, owner, settings, job, "step");
   if (found === undefined) return;
   try {
     await stop(found.held.seat, found.task, log);

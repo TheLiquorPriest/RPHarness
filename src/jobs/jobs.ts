@@ -994,7 +994,7 @@ export class Jobs implements JobsApi, JobsWork {
       const settings = await readSettings(guidance, env, scope);
       if (!settings.durable.resumeJobs) return { going: false };
       const owner = { user: scope.user, ...(scope.chat !== undefined ? { chat: scope.chat } : {}), session: scope.session };
-      const found = await liveJob(core.seats, env.durable, owner, settings.durable, view.id);
+      const found = await liveJob(core.seats, env.durable, owner, settings.durable, view.id, "work");
       if (found === undefined) return { going: false };
       const spend = await core.usage.spend(scope.user);
       // Its agent's work goes on as its database keeps it; where that cannot be read, from its session, under the line a resumed job goes on under.

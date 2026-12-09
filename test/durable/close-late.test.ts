@@ -11,6 +11,7 @@ import type { Environment, ReplyError, RunScope, StorePort } from "../../src/con
 import { Seat } from "../../src/durable/seat";
 import { HarnessClosed } from "../../src/harness/closed";
 import { CHAT, request, type Stage, stage, USER, WatchedSink } from "../harness/support";
+import { runsUnderWay } from "./earlier";
 
 const KEEPER = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: []\n---\nFixture keeper: you look after the lamp.\n";
 const WARDEN = "---\nname: warden\ndescription: Fixture warden.\nmodel: default\nstanding: true\ntools: []\n---\nFixture warden: you keep the gate.\n";
@@ -208,6 +209,30 @@ test("a step that never lets go of its database holds the close no longer than d
     expect(lockedToAnother(s.dir)).toEqual([]);
   } finally {
     Seat.prototype.find = find;
+    await s.close();
+  }
+}, 30_000);
+
+test("a take-up a list began just before the close, of a parked job that does not go on (durable.resumeJobs off), ends its task in its database as a step the close waits for: the job is kept as interrupted, nothing is logged as failed, and its database is free with no run left", async () => {
+  const route = (r: { messages: { role: string }[] }) => (r.messages.some((message) => message.role === "toolResult") ? new Promise<never>(() => undefined) : { pieces: [{ call: "lamp_check", args: {}, id: "l-1" }] });
+  const keeper = "---\nname: keeper\ndescription: Fixture keeper.\nmodel: default\ntools: [lamp_check]\n---\nFixture keeper: you look after the lamp.\n";
+  const s = await stage({ durable: true, files: { ".agents/keeper.md": keeper }, tools: { lamp_check: { tier: "read", description: "Fixture: checks the lamp.", run: async () => ({ content: [{ type: "text", text: "Fixture: checked." }] }) } }, answers: Array(6).fill(route) });
+  try {
+    await s.harness.jobs.start({ user: USER, chat: CHAT, session: "s1" }, { agent: "keeper", brief: "Fixture: check the lamp." });
+    while (s.model.requests.length < 2) await Bun.sleep(5);
+    await s.harness.close();
+    // The next start does not let a job go on by itself: the one parked is to be ended.
+    await Bun.write(`${s.dir}/files/config.yml`, "durable:\n  resumeJobs: false\n");
+    const after = await s.restart(true);
+    const listing = after.jobs.list({ user: USER });
+    await after.close();
+    await listing;
+    expect(s.logged.filter((line) => line.level === "error").map((line) => line.message)).toEqual([]);
+    expect((await s.env.store.jobs.list({ user: USER }, {})).jobs.map((job) => job.state)).toEqual(["interrupted"]);
+    const [file] = [...new Bun.Glob("**/rph.sqlite").scanSync({ cwd: s.dir, absolute: true })];
+    expect(lockedToAnother(s.dir)).toEqual([]);
+    expect(runsUnderWay(file!)).toBe(0);
+  } finally {
     await s.close();
   }
 }, 30_000);

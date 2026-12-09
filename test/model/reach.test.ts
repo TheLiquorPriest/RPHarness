@@ -199,7 +199,7 @@ describe("redirects", () => {
   test("a Google connection takes no address but its provider's own", async () => {
     r = rig();
     await expect(r.layer.api.save(USER, { name: "Gemini", provider: "google", auth: "key", baseUrl: "https://proxy.example.com/v1beta", model: "gemini-2.5-flash" }, SERVER_KEY)).rejects.toThrow(
-      "A Google Gemini connection goes to its provider's own address: its calls can't be kept from following a redirect, which would take its key elsewhere. Leave the address out.",
+      "A Google Gemini connection goes to its provider's own address. Leave the address out.",
     );
     expect(r.store.writes).toEqual([]);
   });

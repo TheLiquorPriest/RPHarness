@@ -23,7 +23,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ConnectionInput, JsonValue, PromptMessage, TurnRequest } from "../../src/contract";
 import { type Call, cachedStart, callsOf, type Finding } from "./cached-start";
-import { CHARACTER, CHAT, PROMPT, request, type Stage, stage, type StageOptions, USER } from "./support";
+import { CHARACTER, CHAT, heard, PROMPT, request, type Stage, stage, type StageOptions, USER } from "./support";
 import { apiOf, type Step, streamed } from "./wire-answers";
 import { type Wired, wired as kept } from "./wire-record";
 
@@ -176,6 +176,58 @@ describe("on Anthropic's API, where the provider keeps only what ends at a mark"
     const sent = played();
     expect(sent.calls.map((call) => call.moment?.kind)).toEqual([undefined, undefined, "let-go", "bring-back", undefined, undefined, undefined, undefined, undefined, undefined]);
     expect(findings(sent).filter((finding) => !afterFirst([1])(finding))).toEqual([]);
+  });
+
+  test("a pinned file changed in the middle of a run is handed again after the work: the call after extends the call before up to the old copy, whose place holds its `replaced` line; a start moved before it, or a new copy left out, is refused", async () => {
+    const plan = `${CHARACTER}/${CHAT}/persistent-workspace/plan.md`;
+    const ear = heard();
+    let s: Stage | undefined;
+    // A tool of the host's that changes the pinned file on the disk, as its user would, and answers once the harness's watch has told it.
+    const tide = {
+      tier: "read" as const,
+      description: "Fixture tool: the tide turns.",
+      run: async () => {
+        // The watch over the pinned file stands (the chat's, set again once the file was pinned) before the file changes.
+        await ear.until(() => ear.covers("persistent-workspace/plan.md"));
+        await writeFile(join(s!.dir, "files", "chats", plan), "Fixture plan: sail at the second tide.\n");
+        await ear.until(() => ear.paths.includes("persistent-workspace/plan.md"));
+        return { content: [{ type: "text" as const, text: "The tide turned." }] };
+      },
+    };
+    const steps: Step[] = [{ call: "fixture_tide", args: {} }, { call: "todo", args: { items: [{ text: "look at the sea", done: false }] } }, { text: REPLY }];
+    const chief = CHIEF.replace("tools: [todo, window, task]", "tools: [todo, window, task, fixture_tide]");
+    const made = await on(ANTHROPIC, steps, {
+      filesPort: ear.wrap,
+      tools: { fixture_tide: tide },
+      config: "stack:\n  pins:\n    - { file: persistent-workspace/plan.md, agent: chief }\n",
+      files: { ".agents/chief.md": chief, [`chats/${plan}`]: "Fixture plan: sail at the first tide.\n" },
+    });
+    s = made.s;
+    await made.play(led("t1", 0, undefined, { lead: "chief" }));
+    const sent = made.played();
+    expect(sent.calls.map((call) => call.moment?.kind)).toEqual([undefined, "replaced", undefined]);
+    const moment = sent.calls[1]!.moment;
+    expect(moment).toEqual({ kind: "replaced", items: ["given:file:persistent-workspace/plan.md"] });
+    expect(findings(sent)).toEqual([]);
+    // The old copy's place holds its `replaced` line, which names it; the new copy follows the work.
+    expect(sent.requests[1]!.body).toContain("given:file:persistent-workspace/plan.md");
+    expect(sent.requests[1]!.body.indexOf("sail at the first tide")).toBe(-1);
+    expect(sent.requests[1]!.body).toContain("sail at the second tide");
+    // The check holds the moment as strictly as a let-go's: a part before the old copy moved, or the new copy left out, is refused.
+    const refused = (change: (body: Body) => void): Finding[] => {
+      const requests = structuredClone(sent.requests);
+      const body = JSON.parse(requests[1]!.body) as Body;
+      change(body);
+      requests[1]!.body = JSON.stringify(body);
+      return cachedStart(requests, { calls: sent.calls });
+    };
+    expect(refused((body) => void ((body["system"] as Body[]).at(-1)!["text"] = `${String((body["system"] as Body[]).at(-1)!["text"])} X`)).map((finding) => finding.rule)).toContain("opening");
+    expect(refused((body) => void (body["messages"] as Body[]).splice(0, 1)).map((finding) => finding.rule)).toContain("extends");
+    const leftOut = refused((body) => {
+      const messages = body["messages"] as Body[];
+      messages.splice(messages.findLastIndex((message) => JSON.stringify(message).includes("sail at the second tide")), 1);
+    });
+    expect(leftOut.map((finding) => finding.detail)).toContain("given:file:persistent-workspace/plan.md is not handed again after all request 0 held");
   });
 
   test("a fork's first call is the call that asked for it, whole", async () => {

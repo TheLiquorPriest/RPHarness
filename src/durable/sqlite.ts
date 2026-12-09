@@ -72,6 +72,24 @@ export class SeatBehind extends Error {
   }
 }
 
+/**
+ * A database below the schema of the pi durable this build runs on, which pi durable refused to move
+ * on (`code` `seat_migration_refused`): `version` is its schema, `current` pi durable's, `cause` pi
+ * durable's own refusal, whole. Its migration is one transaction, so nothing of it was changed, and
+ * its copy as it stood stands beside it.
+ */
+export class SeatMigrationRefused extends Error {
+  readonly code = "seat_migration_refused";
+  constructor(
+    readonly path: string,
+    readonly version: number,
+    readonly current: number,
+    cause: unknown,
+  ) {
+    super("seat_migration_refused", { cause });
+  }
+}
+
 function isBusy(error: unknown): boolean {
   const code = (error as { code?: unknown } | null)?.code;
   return code === "SQLITE_BUSY" || code === "SQLITE_LOCKED" || (error instanceof Error && /database is locked|SQLITE_BUSY/i.test(error.message));

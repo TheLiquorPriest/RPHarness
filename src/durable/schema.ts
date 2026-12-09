@@ -42,16 +42,17 @@ export function keptAs(file: string, version: number): string {
 /**
  * Before pi durable's storage opens the database at `file` (held alone through `db`): where it is
  * below pi durable's schema, a copy of it as it stands is kept beside it, once; a reader is refused.
+ * Answers the schema it stands at where pi durable's open is to move it on; none where it is not.
  */
-export async function keepBeforeMigration(db: BunSqliteDatabase, file: string, readOnly: boolean): Promise<void> {
+export async function keepBeforeMigration(db: BunSqliteDatabase, file: string, readOnly: boolean): Promise<number | undefined> {
   const version = await schemaVersion(db);
-  if (version === undefined || version >= CURRENT_SQLITE_SCHEMA_VERSION) return;
+  if (version === undefined || version >= CURRENT_SQLITE_SCHEMA_VERSION) return undefined;
   if (readOnly) throw new SeatBehind(file, version, CURRENT_SQLITE_SCHEMA_VERSION);
   const to = keptAs(file, version);
   const files = new NodeExecutionEnv({ cwd: dirname(file) });
   const context = BACKGROUND_CONTEXT;
   try {
-    if (getOrThrow(await files.exists(to, context))) return;
+    if (getOrThrow(await files.exists(to, context))) return version;
     const making = `${to}.copying`;
     getOrThrow(await files.remove(making, { force: true }, context));
     await db.copyInto(making);
@@ -61,4 +62,5 @@ export async function keepBeforeMigration(db: BunSqliteDatabase, file: string, r
   } catch (cause) {
     throw new SeatCopyFailed(file, to, cause);
   }
+  return version;
 }

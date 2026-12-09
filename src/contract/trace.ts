@@ -208,6 +208,26 @@ export interface WindowItem {
   tokens: number;
 }
 
+/**
+ * Why a session's database could not be opened for a run (a `session` record's `unkept`), as a code
+ * and its data, which the host words. `seat_copy_failed`: it was below pi durable's schema and its
+ * copy as it stood could not be made beside it (`to`, the copy; `cause`, what stopped it); nothing of
+ * it was changed. `seat_behind`: it was below pi durable's schema (`version`, its own; `current`, pi
+ * durable's) and the host opens databases to read alone, which never moves one on; it is read once a
+ * writer has opened it. `seat_migration_refused`: pi durable refused to move it to its schema
+ * (`cause`, pi durable's own refusal); nothing of it was changed, and its copy stands beside it.
+ * `seat_unopened`: any other failure of its open (`cause`, the failure's own words). `path`: the
+ * database, where it was found.
+ */
+export interface SeatUnkept {
+  code: "seat_copy_failed" | "seat_behind" | "seat_migration_refused" | "seat_unopened";
+  path?: string;
+  to?: string;
+  version?: number;
+  current?: number;
+  cause?: string;
+}
+
 /** What RPH did. Each kind's fields are the facts of it; every record carries who did it (`TraceRecord`). */
 export type TraceEvent =
   /**
@@ -434,6 +454,13 @@ export type TraceEvent =
    * saying why (§17.2: failure is allowed, and visible). `key`: a standing session's key, where it is one.
    */
   | { kind: "session"; session: string; change: "opened" | "closed" | "forked" | "reopened" | "unreadable"; from?: string; turn?: string; by?: "user"; reason?: string; key?: string }
+  /**
+   * A session's database could not be opened for this run, which runs with nothing of it kept there,
+   * or, for a standing session's stretch, could not begin (`SeatUnkept`: the code and its data). Told
+   * once for each such run, on its trace; for a stretch, on the trace of the run that woke it.
+   * `turn`: the turn the run is, where it is one; `key`: a standing session's key, where it is one.
+   */
+  | ({ kind: "session"; session: string; change: "unkept"; turn?: string; key?: string } & SeatUnkept)
   /** A job's state changed (§13.5). */
   | { kind: "job"; job: JobView }
   /** An agent's run ended. */

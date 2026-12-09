@@ -17,11 +17,11 @@ import type { Cursor, TaskId } from "@earendil-works/pi-durable";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { createModels, createProvider } from "@earendil-works/pi-ai/models";
 import { configure, createRegistry, defineDocFamily, defineExtension, defineTask, defineTool, GenerationTask, Harness, hook, hookTask, LiveDoc, ProviderDoc, ToolTask, type AfterToolsDecision, type AgentChange, type AnyTask, type Conversation, type ConversationId, type EntryRecord, type JsonObject, type Registry, type Report, type ToolExecutionApi, type ToolExecutionResult, type ToolRegistration } from "@earendil-works/pi-durable";
-import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
+import { CURRENT_SQLITE_SCHEMA_VERSION, SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import type { TeamLoops } from "../agents/team";
 import type { LoopMaker } from "../loop/types";
 import { DurableLoop } from "./loop";
-import { type BunSqliteDatabase, openBunSqlite } from "./sqlite";
+import { type BunSqliteDatabase, openBunSqlite, SeatMigrationRefused } from "./sqlite";
 import { keepBeforeMigration } from "./schema";
 import { keptLoop } from "./kept";
 import { CUT_RESULTS, entriesOf, INPUT, type Item, messageOf, natural, placedOf, QUEUED, rebuilt, START, unplaced, VIEW } from "./view";
@@ -171,13 +171,17 @@ export class Seat {
       ...(options.checkpointPages !== undefined ? { checkpointPages: options.checkpointPages } : {}),
       ...(options.readOnly === true ? { readOnly: true } : {}),
     });
+    let behind: number | undefined;
     try {
-      await keepBeforeMigration(db, options.file, options.readOnly === true);
+      behind = await keepBeforeMigration(db, options.file, options.readOnly === true);
     } catch (error) {
       await db.close();
       throw error;
     }
-    const storage = await SqliteStorage.open(db);
+    // pi durable closes the database where its open fails; one it would have moved on and did not is refused by pi durable, its cause whole.
+    const storage = await SqliteStorage.open(db).catch((cause: unknown) => {
+      throw behind !== undefined ? new SeatMigrationRefused(options.file, behind, CURRENT_SQLITE_SCHEMA_VERSION, cause) : cause;
+    });
     // A reader changes nothing past the storage's own check of its schema.
     if (options.readOnly === true) db.queryOnly();
     const registry = createRegistry();

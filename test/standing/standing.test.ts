@@ -9,6 +9,10 @@ import { RunTrace } from "../../src/loop/trace";
 import type { AgentOutcome } from "../../src/loop/types";
 import type { BegunStretch, CauseRun, InboxItem, LineOf, SessionRecord, SessionRecords, StretchInput, StretchRecord } from "../../src/standing/api";
 import { type OwnerRun, Standing } from "../../src/standing/standing";
+import { Seats } from "../../src/durable/seats";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const USER = "u1";
 const CHAT = "c1";
@@ -32,6 +36,8 @@ class FakeRecord implements SessionRecord {
     readonly session: string,
     /** What the store does before it keeps words given (one that throws: the words cannot be given). */
     readonly giving?: (key: string) => void,
+    /** What the store does before it begins a stretch (one that throws: its database cannot be opened). */
+    readonly beginning?: (key: string) => void,
   ) {}
   async give(item: Omit<InboxItem, "id" | "at">): Promise<InboxItem> {
     this.giving?.(this.key);
@@ -48,6 +54,7 @@ class FakeRecord implements SessionRecord {
     for (const item of this.items) if (ids.includes(item.id)) item.taken ??= stretch;
   }
   async begin(start: { turn: string; cause: StretchRecord["cause"]; took: readonly string[] }): Promise<BegunStretch> {
+    this.beginning?.(this.key);
     const base = this.kept.at(-1);
     const record: StretchRecord = { id: `${this.key}/s${this.kept.length + 1}`, turn: start.turn, cause: start.cause, ...(base !== undefined ? { base: base.id } : {}), replayed: [], took: [...start.took], status: "working", began: this.kept.length + 1 };
     this.kept.push(record);
@@ -84,8 +91,9 @@ type Rig = ReturnType<typeof rig>;
  * `played`: what the host does before it answers a name (a lookup that takes its time, or fails); the host finds nobody for any name but Mara, and gives Mara as nearest to Nobody.
  * `gone`: whether a definition is gone when it is asked for (each ask counted), as one taken away between a member's lookup and its words.
  * `giving`: what a record does before it keeps words given to it.
+ * `beginning`: what a record does before it begins a stretch.
  */
-function rig(options: { line?: boolean; played?: (plays: string) => Promise<void>; gone?: (name: string) => boolean; giving?: (key: string) => void } = {}) {
+function rig(options: { line?: boolean; played?: (plays: string) => Promise<void>; gone?: (name: string) => boolean; giving?: (key: string) => void; beginning?: (key: string) => void } = {}) {
   const records = new Map<string, FakeRecord>();
   const events: TraceRecord[] = [];
   const host: TraceEvent[][] = [];
@@ -163,7 +171,7 @@ function rig(options: { line?: boolean; played?: (plays: string) => Promise<void
     open: async (scope, key) => {
       opened.push(key);
       let record = records.get(key);
-      if (record === undefined) records.set(key, (record = new FakeRecord(key, scope.session, options.giving)));
+      if (record === undefined) records.set(key, (record = new FakeRecord(key, scope.session, options.giving, options.beginning)));
       return record;
     },
   };
@@ -249,6 +257,33 @@ describe("a standing session's life", () => {
     expect(r.ofKind("heard").map((one) => one.event.taken)).toEqual(["start", "start"]);
     // Its last words come back to the lead that did not wait, into its store between its runs.
     expect(r.values.get("standing/c1/author/inbox")).toMatchObject([{ text: "gm answers", wake: false }]);
+  });
+
+  test("a stretch whose session's database cannot be opened does not begin, and the trace of the run whose words woke it says so", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "rph-standing-"));
+    try {
+      const file = join(dir, "st-gm", "rph.sqlite");
+      // A hold of a database that does not open, as the seats meet one: the failure is the hold's.
+      const seats = new Seats({ file: async () => file, readOnly: true }, { debug: () => undefined, info: () => undefined, warn: () => undefined, error: () => undefined }, { progressMs: 100, persistWithinMs: 1000, resumeJobs: false, synchronous: "normal" }, async () => {
+        throw new Error("Fixture: the disk is gone.");
+      });
+      const failure = await seats.hold({ user: USER, chat: CHAT, session: "st-gm" }, seats.latest).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      const r = rig({
+        beginning: () => {
+          throw failure;
+        },
+      });
+      const cause = r.standing.cause(r.causeRun("run1", "t1"));
+      expect(await words(r, "gm", "what now?", { cause })).toMatchObject({ kind: "given", became: "woken" });
+      await settle();
+      expect(r.ofKind("stretch_began")).toEqual([]);
+      expect(r.ofKind("session").map((one) => [one.agent?.id, one.event])).toEqual([["gm", { kind: "session", session: "st-gm", change: "unkept", key: "gm", turn: "t1", code: "seat_unopened", path: file, cause: "Fixture: the disk is gone." }]]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   test("a say that waits is answered by the stretch's last words; the second stretch in a run has its own handle", async () => {

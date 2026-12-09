@@ -28,6 +28,8 @@
 import type { AgentRef, ChatPort, JsonValue, Log, NamesPort, RunOutcome, Scope, SessionAtWork, StandingView, StorePort, StretchView, TraceEvent } from "../contract";
 import type { WindowLife } from "../windows/api";
 import { chatSegment, keySegment } from "../keys";
+import { failedOpen } from "../durable/seats";
+import { unkeptOf } from "../durable/unkept";
 import type { Guidance } from "../files/api";
 import type { Holds } from "../jobs/hold";
 import { emptyUsage } from "../loop/budget";
@@ -762,15 +764,23 @@ export class Standing implements StandingApi {
     session.pumping = true;
     this.#hold(
       (async () => {
+        /** What the stretch under way was picked for: a run's words that woke it, or the owner's. */
+        let picked: { cause: CauseState } | { owner: true } | undefined;
         try {
           for (;;) {
             if (this.#closed) return;
-            const pick = this.#pick(session);
-            if (pick === undefined) return;
-            await this.#stretch(chat, session, pick);
+            picked = this.#pick(session);
+            if (picked === undefined) return;
+            await this.#stretch(chat, session, picked);
           }
         } catch (error) {
           this.#d.log.error("A standing session's stretch could not be begun; its words wait in its inbox.", { user: chat.user, chat: chat.chat, key: session.key, error: errorText(error) });
+          // Its database could not be opened: told, not hidden, on the trace of the run whose words woke it, as the session's own record.
+          if (picked !== undefined && "cause" in picked && failedOpen(error) !== undefined) {
+            const { run } = picked.cause;
+            const as: AgentRef = { id: session.key, definition: session.definition, ...(session.plays !== undefined ? { plays: session.plays.id } : {}) };
+            run.trace.event(as, undefined, { kind: "session", session: session.session, change: "unkept", key: session.key, ...(run.ids.turn !== undefined ? { turn: run.ids.turn } : {}), ...unkeptOf(error) });
+          }
         } finally {
           session.pumping = false;
           this.#rest(chat, session);

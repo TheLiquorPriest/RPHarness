@@ -67,7 +67,7 @@ import type { Joins } from "../loop/types";
 
 /** What every seat is opened with: the user's settings for pi durable's own pacing and limits, and what it is told. */
 interface SeatRunOptions {
-  /** The root session the seat holds: what the id of a question asked of a call on it names (`questionId`). */
+  /** The session whose seat it is, where the seat is a session's own (a root session's database of no chat, a seat in memory): what the id of a question asked of a call on it names (`questionId`). A chat's database's seat is named by its chat. */
   owner?: { chat?: string; session: string };
   /**
    * Tells the host a question it kept no longer waits (`ApprovalsPort.settled`), where a call the
@@ -939,7 +939,8 @@ export class Seat {
   #pass(api: HookApi, context: Context): CallPass {
     const owner = this.#owner;
     return {
-      question: (key) => questionId({ ...(owner?.chat !== undefined ? { chat: owner.chat } : {}), session: owner?.session ?? "", task: api.taskId, key }),
+      // A chat's database's seat is named by its chat alone, whichever session opened it; a seat of a session's own, by that session.
+      question: (key) => questionId({ ...(this.#db !== undefined && this.chat !== undefined ? { chat: this.chat } : { ...(owner?.chat !== undefined ? { chat: owner.chat } : {}), session: owner?.session ?? "" }), conversation: api.conversationId, task: api.taskId, key }),
       kept: async <T extends JsonValue>(name: string) => api.memo<T>(name, context),
       keep: async (name, value) => {
         await api.memo(name, value as never, context);

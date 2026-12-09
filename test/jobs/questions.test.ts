@@ -17,6 +17,7 @@ import { join } from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
 import type { ApprovalAsk, ApprovalSettled, ApprovalsPort, JsonValue } from "../../src/contract";
 import { createFolderHost } from "../../src/hosts/folder";
+import { QUESTION, questionOf } from "../../src/loop/questions";
 import { createHarness } from "../../src/index";
 import { type Answer, FakeClock, type Piece, type RecordedRequest, scriptedModel } from "../../src/testing/rig";
 import { CHAT, request, said, type Stage, stage, textOf, USER, WatchedSink } from "../harness/support";
@@ -186,6 +187,39 @@ if (process.env.QUESTION_CHILD !== undefined) {
     expect(runs).toEqual([{ holder: "Mira" }]);
     expect(settled).toEqual([[told[0]!.id, { answered: { go: true } }]]);
     expect(readOf(s.model.requests, "l-1")).toBe("Ledger opened for Mira.");
+  });
+
+  test("a question of one session's call, its chat's seat first opened by another session of the chat, is told again by the very same id after a restart at which the call's own session opens the seat first, and his word runs the call once", async () => {
+    const runs: JsonValue[] = [];
+    const told: ApprovalAsk[] = [];
+    const port: ApprovalsPort = {
+      permission: async () => "confirm",
+      asked: async (_scope, ask) => void told.push(ask),
+      settled: async () => undefined,
+    };
+    const chief = "---\nname: chief\ndescription: Fixture harbour master.\nmodel: default\ntools: []\n---\nFixture chief: you run the turn.\n";
+    const s = (open = await stage({
+      durable: true,
+      approvals: port,
+      files: { ".agents/keeper.md": keeper("held"), ".agents/chief.md": chief },
+      tools: { ledger_open: { ...LEDGER, run: async (args) => (runs.push(args), said(OPENED(args))) } },
+      answers: [{ pieces: [{ text: "<reply>Fixture: the harbour is quiet.</reply>" }] }, ...answers("held")],
+    }));
+    // Session s0 opens the chat's seat first; then a job of session s1 asks.
+    expect((await s.turn(request("t0", { lead: "chief", scope: { user: USER, chat: CHAT, session: "s0", turn: "t0" } }))).outcome.status).toBe("released");
+    await s.harness.jobs.start({ user: USER, chat: CHAT, session: "s1" }, { agent: "keeper", brief: BRIEF });
+    await s.trace.seen((record) => record.event.kind === "approval_asked");
+    await waitFor(async () => (await s.harness.jobs.list({ user: USER })).jobs[0]?.state === "running" && told.length === 1);
+    // Its id names the chat's seat, and the call's conversation, task and key in it: nothing of the session that opened the seat.
+    expect(questionOf(told[0]!.id)).toEqual({ chat: CHAT, conversation: expect.any(Number), task: expect.any(Number), key: QUESTION });
+    // After the restart the job of s1 goes on first, and its session opens the chat's seat.
+    const harness = await s.restart(true);
+    await harness.jobs.list({ user: USER });
+    await waitFor(async () => told.length === 2);
+    expect(told[1]!.id).toBe(told[0]!.id);
+    expect(await harness.approvals.answer(USER, told[0]!.id, { go: true })).toEqual({ answered: true });
+    await waitFor(async () => (await harness.jobs.list({ user: USER })).jobs[0]?.state === "done");
+    expect(runs).toEqual([{ holder: "Mira" }]);
   });
 
   test("a turn's question waiting when its process ends (as a close will leave a turn's run parked): the next open ends the turn's run, which tells the host once that it was taken down as ended; his word finds it settled, and the tool never runs", async () => {

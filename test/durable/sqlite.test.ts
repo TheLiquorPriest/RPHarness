@@ -1,9 +1,9 @@
 // A root session's database closed cleanly is its one file: SQLite removes its WAL and shared memory
-// files at the last clean close (the SQLite macOS ships would keep them), and what was written
-// stands when it is opened again. A new database has the page size it was made with. Every text is
-// invented.
+// files at the last clean close (Bun's node:sqlite turns off the persistent WAL that the SQLite macOS
+// ships keeps), and what was written stands when it is opened again. A new database has the page size
+// it was made with. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import { DatabaseSync } from "node:sqlite";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,8 +26,8 @@ test("a seat closed cleanly leaves its database file alone, 1 KB a page, and wha
   await (await conversation.submit({ type: "write", entry: { kind: "rph.fixture", data: { text: "Fixture: the lamp was trimmed." } } }, BACKGROUND_CONTEXT)).status(BACKGROUND_CONTEXT);
   await seat.close();
   expect(await readdir(join(dir, "sessions", "s1"))).toEqual(["rph.sqlite"]);
-  const db = new Database(file, { readonly: true });
-  expect(db.query("PRAGMA page_size").get()).toEqual({ page_size: 1024 });
+  const db = new DatabaseSync(file, { readOnly: true });
+  expect(db.prepare("PRAGMA page_size").get()).toEqual({ page_size: 1024 });
   db.close();
 
   const again = await Seat.open(options);

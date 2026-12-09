@@ -136,11 +136,11 @@ test("records a failed store loses are counted with those dropped, and said at t
   const store = await s.harness.telemetry(scope);
   expect((await store!.findTraces({ limit: 100 })).traces.length).toBeGreaterThan(0);
   // The file's table taken away under the recorder: its next store fails.
-  const { Database } = await import("bun:sqlite");
+  const { DatabaseSync } = await import("node:sqlite");
   const file = await s.env.durable!.file(scope);
-  const db = new Database(`${file}.telemetry`);
-  db.run("PRAGMA busy_timeout = 5000");
-  db.run("DROP TABLE telemetry_spans");
+  const db = new DatabaseSync(`${file}.telemetry`);
+  db.exec("PRAGMA busy_timeout = 5000");
+  db.exec("DROP TABLE telemetry_spans");
   db.close();
   expect((await s.turn(request("t2", { lead: "chief", prompt: [{ role: "user", content: "And the tide?" }] }))).outcome.status).toBe("released");
   await store!.findTraces({ limit: 1 }).catch(() => undefined);

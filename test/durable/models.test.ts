@@ -5,7 +5,7 @@
 // to the connection for refusals is configured there before it goes again; and a connection removed
 // while its agent works leaves the work going on the default, the next run configured to it. Every
 // text and key is invented.
-import { Database } from "bun:sqlite";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import { copyFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -226,9 +226,9 @@ function configuredNow(file: string, tool: string): string[] {
   const copy = join(folder, "copy.sqlite");
   copyFileSync(file, copy);
   if (existsSync(`${file}-wal`)) copyFileSync(`${file}-wal`, `${copy}-wal`);
-  const db = new Database(copy);
+  const db = new DatabaseSync(copy);
   try {
-    const rows = db.query<{ document_id: number; content: string }, []>("SELECT r.document_id, r.content FROM document_revisions r JOIN documents d ON d.id = r.document_id WHERE d.kind = 'pi.agent' ORDER BY r.document_id, r.seq").all();
+    const rows = db.prepare("SELECT r.document_id, r.content FROM document_revisions r JOIN documents d ON d.id = r.document_id WHERE d.kind = 'pi.agent' ORDER BY r.document_id, r.seq").all() as { document_id: number; content: string }[];
     const newest = new Map<number, { tools?: string[]; model?: { provider: string; modelId: string } }>();
     for (const row of rows) newest.set(row.document_id, JSON.parse(row.content));
     return [...newest.values()].filter((agent) => agent.tools?.includes(tool) === true && agent.model !== undefined).map((agent) => `${agent.model!.provider}/${agent.model!.modelId}`);

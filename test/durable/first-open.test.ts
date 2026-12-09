@@ -2,7 +2,7 @@
 // every later open does (task 4.112): a read before any run has started opens it, and carries its
 // earlier databases, with them. Every text is invented.
 import { afterEach, expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
+import { DatabaseSync } from "node:sqlite";
 import { copyFileSync } from "node:fs";
 import { cp, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -27,9 +27,9 @@ test("a read that opens a chat's database first in the process makes it with the
   const file = join(dir, "files", "chats", CHARACTER, CHAT, "rph.sqlite");
   const copy = join(dir, "copy.sqlite");
   copyFileSync(file, copy);
-  const db = new Database(copy);
+  const db = new DatabaseSync(copy);
   try {
-    expect(db.query("pragma page_size").get()).toEqual({ page_size: 4096 });
+    expect(db.prepare("pragma page_size").get()).toEqual({ page_size: 4096 });
   } finally {
     db.close();
   }

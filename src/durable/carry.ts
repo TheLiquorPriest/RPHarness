@@ -47,17 +47,18 @@
 // (`seat_carry_pending`), never read as empty.
 import { readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { Database } from "bun:sqlite";
+import { DatabaseSync } from "node:sqlite";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { defineDocFamily, type Conversation, type ConversationId, type Cursor, type EntryDraft, type EntryRecord, type JsonObject, type TaskId, type Tx } from "@earendil-works/pi-durable";
 import type { Context } from "@earendil-works/chord/context";
+import { NodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 import { isEmptyAnswer } from "../loop/types";
 import type { CarryProgress, DurablePort, JsonValue, Log, SeatUnkept } from "../contract";
 import { errorWords } from "../model/words";
 import { JOBS, jobTask } from "./jobs";
 import { schemaVersion } from "./schema";
 import { KEYS, Seat } from "./seat";
-import { copyEarlier, BunSqliteDatabase, EarlierChanged } from "./sqlite";
+import { copyEarlier, EarlierChanged } from "./sqlite";
 import { INDEX, ITEM, STRETCH, TEXT, WINDOW, standingSession } from "./standing";
 import { PICTURES, TURNS, turnKey } from "./turns";
 import { cutPlaces, INPUT, messageOf, natural, placedOf, QUEUED, VIEW, type Item } from "./view";
@@ -272,10 +273,10 @@ function nameOf(folder: string, root: string, path: string): { name: string | un
 
 /** The chat an earlier database's lines name: its first session line's (the session's header); none where it holds no session's lines. */
 function chatNamedBy(file: string): string | undefined {
-  const db = new Database(file, { readonly: true });
+  const db = new DatabaseSync(file, { readOnly: true });
   try {
-    const row = db.query("SELECT record FROM entries WHERE json_extract(record, '$.kind') = 'rph.session' ORDER BY id LIMIT 1").get() as { record: string } | null;
-    const lines = row === null ? undefined : (JSON.parse(row.record) as { data?: { lines?: unknown } }).data?.lines;
+    const row = db.prepare("SELECT record FROM entries WHERE json_extract(record, '$.kind') = 'rph.session' ORDER BY id LIMIT 1").get() as { record: string } | undefined;
+    const lines = row === undefined ? undefined : (JSON.parse(row.record) as { data?: { lines?: unknown } }).data?.lines;
     if (typeof lines !== "string") return undefined;
     const end = lines.indexOf("\n");
     const chat = (JSON.parse(end < 0 ? lines : lines.slice(0, end)) as { chat?: unknown }).chat;
@@ -394,9 +395,9 @@ function stored(value: string): string {
 
 /** The session-scoped documents of a database, by kind, their keys as stored: read before pi durable opens it. */
 function documentKeys(file: string): Map<string, string[]> {
-  const db = new Database(file, { readonly: true });
+  const db = new DatabaseSync(file, { readOnly: true });
   try {
-    const rows = db.query("SELECT kind, key_value FROM documents WHERE scope_kind = 'session' AND retired_at IS NULL ORDER BY id").all() as { kind: string; key_value: string }[];
+    const rows = db.prepare("SELECT kind, key_value FROM documents WHERE scope_kind = 'session' AND retired_at IS NULL ORDER BY id").all() as { kind: string; key_value: string }[];
     const out = new Map<string, string[]>();
     for (const row of rows) {
       const kind = stored(row.kind);
@@ -667,12 +668,12 @@ async function carryRoot(seat: Seat, options: CarryOptions, root: string, path: 
     // A database lies in the folder of the chat it belongs to, whatever chat its lines name (a folder copied under another chat's id, by a branch of an earlier build, a restore or a hand): carried into this chat, the chat its lines name told beside.
     const chat = chatNamedBy(copy);
     const namedChat = chat !== undefined && chat !== options.chat ? chat : undefined;
-    const db = new Database(copy, { readonly: true });
+    const db = new NodeSqliteDatabase(new DatabaseSync(copy, { readOnly: true }), "read-only");
     let version: number | undefined;
     try {
-      version = await schemaVersion(new BunSqliteDatabase(db));
+      version = await schemaVersion(db);
     } finally {
-      db.close();
+      await db.close();
     }
     const earlier = await Seat.open({ file: copy, ownCopy: true, restartLimit: Number.POSITIVE_INFINITY, progressMs: options.progressMs, persistWithinMs: options.persistWithinMs, report: () => undefined });
     try {

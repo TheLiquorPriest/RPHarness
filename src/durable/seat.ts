@@ -53,6 +53,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { awaitWithContext, BACKGROUND_CONTEXT, type Context, withCancel, withTelemetry } from "@earendil-works/chord/context";
+import type { NodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 import type { TelemetryContext, TelemetryStore } from "@earendil-works/pi-telemetry";
 import type { AgentMessage, AgentOptions, AgentTool } from "@earendil-works/pi-agent-core";
 import type { Api, AssistantMessage, AssistantMessageEventStream, Context as PiContext, Message, Model, Models, SimpleStreamOptions, Tool, Usage as PiUsage } from "@earendil-works/pi-ai";
@@ -75,7 +76,7 @@ import { isEmptyAnswer, type CallCounts, type CallPass, type FoundCall, type Gat
 import { SeatWork, FITTED, FOUND_DETAILS, FOUND_FAILED, FOUND_READ } from "./work";
 import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit";
 import type { ImageProcessor } from "@earendil-works/pi-durable/tools";
-import { type BunSqliteDatabase, openBunSqlite, SeatMigrationRefused } from "./sqlite";
+import { copyInto, openSeatDatabase, SeatMigrationRefused } from "./sqlite";
 import { keepBeforeMigration, schemaVersion } from "./schema";
 import { JOBS } from "./jobs";
 import { endKept, keptLoop } from "./kept";
@@ -385,16 +386,16 @@ interface Record {
 export type SeatStoreOptions = Pick<SqliteSeatOptions, "file" | "pageBytes" | "synchronous" | "busyTimeoutMs" | "checkpointPages" | "readOnly" | "ownCopy">;
 
 /**
- * The one place a seat's database is opened: the file through the harness's SQLite adapter, and pi
- * durable's storage over it (`SqliteStorage`), as `Seat.open` takes them. An earlier build's database
- * is first kept beside itself as it stood (`schema.ts`), and one pi durable refuses to move on is
- * refused with its cause whole (`SeatMigrationRefused`). The kit opens the databases it holds to Pi's
- * storage suite here too, so that what a seat opens on is what the suite is run on. The caller closes
- * `db`.
+ * The one place a seat's database is opened: the file through Pi's SQLite adapter, prepared as the
+ * harness's settings ask (`sqlite.ts`), and pi durable's storage over it (`SqliteStorage`), as
+ * `Seat.open` takes them. An earlier build's database is first kept beside itself as it stood
+ * (`schema.ts`), and one pi durable refuses to move on is refused with its cause whole
+ * (`SeatMigrationRefused`). The kit opens the databases it holds to Pi's storage suite here too, so
+ * that what a seat opens on is what the suite is run on. The caller closes `db`.
  */
-export async function openSeatStore(options: SeatStoreOptions): Promise<{ db: BunSqliteDatabase; storage: Storage }> {
+export async function openSeatStore(options: SeatStoreOptions): Promise<{ db: NodeSqliteDatabase; storage: Storage }> {
   const readOnly = options.readOnly === true;
-  const opened = openBunSqlite(options.file, {
+  const opened = openSeatDatabase(options.file, {
     synchronous: options.synchronous ?? "normal",
     ...(options.pageBytes !== undefined ? { pageBytes: options.pageBytes } : {}),
     ...(options.busyTimeoutMs !== undefined ? { busyTimeoutMs: options.busyTimeoutMs } : {}),
@@ -416,7 +417,7 @@ export async function openSeatStore(options: SeatStoreOptions): Promise<{ db: Bu
     throw behind !== undefined ? new SeatMigrationRefused(options.file, behind, CURRENT_SQLITE_SCHEMA_VERSION, cause) : cause;
   });
   // A reader changes nothing past the storage's own check of its schema.
-  if (readOnly) opened.queryOnly();
+  if (readOnly) await opened.exec("PRAGMA query_only = 1");
   return { db: opened, storage };
 }
 
@@ -463,7 +464,7 @@ export class Seat {
   readonly own: Context;
   readonly #cancel: () => void;
   /** The database's own connection, which a copy of it is made through; none for a seat in memory. */
-  readonly #db: BunSqliteDatabase | undefined;
+  readonly #db: NodeSqliteDatabase | undefined;
   /** Whether what it holds is kept past its close: a seat over a database is; one in memory is not. */
   readonly kept: boolean;
   /** A name for this open of the database, which every gate a run parks on in it carries, so a park of an earlier process is never mistaken for one of this. */
@@ -511,7 +512,7 @@ export class Seat {
   /** Tells the host a question it kept was taken down (`SeatOptions.settled`). */
   #settled: SeatOptions["settled"];
 
-  private constructor(harness: Harness, registry: Registry, report: (report: Report) => void, db: BunSqliteDatabase | undefined, own: { context: Context; cancel: () => void }, runs: ((entries: RunEntry[]) => Promise<boolean>) | undefined, chat: string | undefined, telemetry: SeatTelemetry | undefined) {
+  private constructor(harness: Harness, registry: Registry, report: (report: Report) => void, db: NodeSqliteDatabase | undefined, own: { context: Context; cancel: () => void }, runs: ((entries: RunEntry[]) => Promise<boolean>) | undefined, chat: string | undefined, telemetry: SeatTelemetry | undefined) {
     this.harness = harness;
     this.telemetry = telemetry;
     this.#registry = registry;
@@ -534,7 +535,7 @@ export class Seat {
    */
   static async open(options: SeatOptions): Promise<Seat> {
     let storage: Storage;
-    let db: BunSqliteDatabase | undefined;
+    let db: NodeSqliteDatabase | undefined;
     const readOnly = "file" in options && options.readOnly === true;
     if ("file" in options) ({ db, storage } = await openSeatStore(options));
     else storage = new MemoryStorage();
@@ -1040,10 +1041,10 @@ export class Seat {
     return (await db.get<{ busy: number }>("PRAGMA wal_checkpoint(TRUNCATE)"))?.busy === 0;
   }
 
-  /** A copy of its database as its last commit left it, written whole to `to`, between two of its commits (`BunSqliteDatabase.copyInto`). A seat in memory has none to copy. */
+  /** A copy of its database as its last commit left it, written whole to `to`, between two of its commits (`copyInto`). A seat in memory has none to copy. */
   copyInto(to: string): Promise<void> {
     if (this.#db === undefined) return Promise.reject(new Error(`A seat in memory has no database to copy to ${to}.`));
-    return this.#db.copyInto(to);
+    return copyInto(this.#db, to);
   }
 
   /**

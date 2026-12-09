@@ -11,7 +11,6 @@ The input is the script itself: plain JavaScript, run as the body of an async fu
 Calling tools:
 - A call resolves to the tool's answer as text, or to data where the tool's declaration says so. A call that fails rejects with an Error that carries the tool's own words. A tool that gives data resolves on a failure too where the failure came with data, so check its fields.
 - Calls made without `await` run at the same time, and `await Promise.all([...])` waits for several. Calls still under way when the script ends are cancelled.
-- A restart of the application does not lose a script. It goes on from where it was, and the calls that had finished are not made again. A call the restart cut is made again where that is safe, and rejects where it is not.
 
 What comes back:
 - Where a script gives several pieces of text, each begins with a line `==> text N/M <==`. Console lines come last, together, between `<console_output>` tags.

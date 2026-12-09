@@ -7,9 +7,13 @@ import { afterEach, describe, expect, test } from "bun:test";
 import type { Api, AssistantMessage, Message, Model, Usage } from "@earendil-works/pi-ai";
 import type { ConnectionInput, PromptMessage } from "../../src/contract";
 import { promptMessages } from "../../src/harness/prompt";
+import { DEFAULT_SETTINGS } from "../../src/harness/settings";
 import { callUsage, estimateOf, promptTokens, requestTokens, tokensOf } from "../../src/model";
+import { estimateAt } from "../../src/model/tokens";
 import type { Rig, Script } from "./support";
 import { anthropicStream, anthropicTurn, call, chatStream, chunk, eventStream, rig, USER } from "./support";
+
+const PICTURE = DEFAULT_SETTINGS.tokens.pictureTokens;
 
 /** An estimate never the answer here, so that a count taken from it shows. */
 const GUESS = { in: 1, out: 1, reasoningOut: 1 };
@@ -74,20 +78,31 @@ describe("a call's tokens its provider didn't report", () => {
     expect(callUsage(answer(usage({})), { api: "openai-completions" }, estimate)).toEqual({ in: 120, cachedIn: 0, out: 40, reasoningOut: 10, estimated: ["in", "cachedIn", "out", "reasoningOut"] });
   });
 
-  test("the estimate is the call's text at the characters per token given, each message's rounded up, the tools its system messages add counted in", () => {
+  test("the estimate is pi-ai's at the characters per token given, each message's rounded up: a system message's text and sections apart by a blank line, and the tools it adds as their JSON", () => {
     const tool = { name: "lookup", description: "Looks a thing up.", parameters: { type: "object", properties: {} } };
     const sent: Message[] = [
       { role: "system", content: "You narrate.", sections: { scene: "The quay.", gone: null }, toolsAdded: [tool], timestamp: 1 },
       { role: "user", content: "Where is Ilse?", timestamp: 1 },
     ];
-    const systemText = ["You narrate.", "The quay.", `lookup Looks a thing up. ${JSON.stringify(tool.parameters)}`].join("\n");
-    expect(promptTokens(sent, 4)).toBe(Math.ceil(systemText.length / 4) + Math.ceil("Where is Ilse?".length / 4));
+    const systemChars = "You narrate.\n\nThe quay.".length + JSON.stringify([tool]).length;
+    expect(promptTokens(sent, 4, PICTURE)).toBe(Math.ceil(systemChars / 4) + Math.ceil("Where is Ilse?".length / 4));
     expect(tokensOf("At the quay.", 3.2)).toBe(4);
     const said = answer(usage({}), [
       { type: "thinking", thinking: "Ilse sails at dawn." },
       { type: "text", text: "At the quay." },
     ]);
-    expect(estimateOf(sent, said, 4)).toEqual({ in: promptTokens(sent, 4), out: 3, reasoningOut: 5 });
+    expect(estimateOf(sent, said, 4, PICTURE)).toEqual({ in: promptTokens(sent, 4, PICTURE), out: 3, reasoningOut: 5 });
+  });
+
+  test("a picture counts exactly as the tokens given, whatever the characters to a token, at the ratios a connection's reports give too", () => {
+    const chart: Message[] = [{ role: "user", content: [{ type: "text", text: "Look at this chart." }, { type: "image", data: "aGFyYm91cg==", mimeType: "image/png" }], timestamp: 1 }];
+    const alone: Message[] = [{ role: "toolResult", toolCallId: "c-1", toolName: "chart", content: [{ type: "image", data: "aGFyYm91cg==", mimeType: "image/png" }], isError: false, timestamp: 1 }];
+    // Ratios heard from reports (characters over tokens) at which a picture's characters at that ratio came back a token over.
+    for (const ratio of [2, 3.2, 4, 1000 / 301, 3134 / 997, 7111 / 4093]) {
+      expect(promptTokens(chart, ratio, 1372)).toBe(Math.ceil("Look at this chart.".length / ratio) + 1372);
+      expect(promptTokens(alone, ratio, 1372)).toBe(1372);
+      expect(estimateAt(ratio, 1372)).toEqual({ charsPerToken: ratio, imageTokens: 1372 });
+    }
   });
 });
 
@@ -100,13 +115,13 @@ describe("an estimate before a provider counts", () => {
     const more: Message = { role: "user", content: "And the keeper?", timestamp: 3 };
     const counted = { messages: sent, tokens: 900 };
     // The provider said the first request was 900 tokens: only what came after it is estimated, at the ratio given.
-    expect(requestTokens([...sent, said, more], 2, counted)).toBe(900 + Math.ceil("At the quay, mending nets.".length / 2) + Math.ceil("And the keeper?".length / 2));
-    expect(requestTokens([...sent, said, more], 4, counted)).toBe(900 + Math.ceil("At the quay, mending nets.".length / 4) + Math.ceil("And the keeper?".length / 4));
+    expect(requestTokens([...sent, said, more], 2, PICTURE, counted)).toBe(900 + Math.ceil("At the quay, mending nets.".length / 2) + Math.ceil("And the keeper?".length / 2));
+    expect(requestTokens([...sent, said, more], 4, PICTURE, counted)).toBe(900 + Math.ceil("At the quay, mending nets.".length / 4) + Math.ceil("And the keeper?".length / 4));
     // A request that no longer goes on from the counted one (a message put in place of one it was sent) is estimated whole.
     const replaced: Message = { role: "user", content: "Where is Ilse?", timestamp: 1 };
-    expect(requestTokens([opening, replaced, said], 2, counted)).toBe(promptTokens([opening, replaced, said], 2));
+    expect(requestTokens([opening, replaced, said], 2, PICTURE, counted)).toBe(promptTokens([opening, replaced, said], 2, PICTURE));
     // With no count, every message is estimated.
-    expect(requestTokens([...sent, said], 2)).toBe(promptTokens([...sent, said], 2));
+    expect(requestTokens([...sent, said], 2, PICTURE)).toBe(promptTokens([...sent, said], 2, PICTURE));
   });
 
   test("the model port gives the model's window as pi reports it, and its count of a prompt is the count RPH's fit check makes of the same messages, at the chat's ratio, from the provider's count where there is one", async () => {
@@ -121,7 +136,7 @@ describe("an estimate before a provider counts", () => {
       { role: "assistant", content: "North of the light." },
     ];
     // No provider has counted a host's prompt: the whole is estimated, exactly as the fit check estimates the messages pi's loop is given, at each chat's ratio.
-    const fit = (ratio: number): number => promptTokens(promptMessages(prompt, agent.model, 0).messages, ratio);
+    const fit = (ratio: number): number => promptTokens(promptMessages(prompt, agent.model, 0).messages, ratio, PICTURE);
     expect(await r.layer.api.count({ user: USER, chat: "chat-tight", session: "session-a" }, saved.id, prompt)).toBe(fit(2));
     expect(await r.layer.api.count({ user: USER, chat: "chat-plain", session: "session-b" }, saved.id, prompt)).toBe(fit(3.2));
     expect(fit(2)).not.toBe(fit(3.2));

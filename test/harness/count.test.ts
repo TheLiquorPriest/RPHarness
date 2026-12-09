@@ -10,7 +10,7 @@ import { Ratios } from "../../src/model/ratio";
 import { promptChars } from "../../src/model/tokens";
 import type { Reply } from "../../src/testing/rig";
 import { call, lead, LEDGER, LEDGER_PATH, PLACE, REPLY } from "./door-support";
-import { CHAT, type RecordedRequest, request, type Stage, stage, USER, WatchedSink } from "./support";
+import { CHAT, png, type RecordedRequest, request, type Stage, stage, USER, WatchedSink } from "./support";
 
 let open: Stage | undefined;
 afterEach(async () => {
@@ -38,7 +38,7 @@ function heardOnce(heard: Heard, reported: readonly RecordedRequest[]): void {
 
 test("a report is heard with what was read from the cache and written to it; a call that sent a picture is not heard", async () => {
   const heard = new Heard();
-  const PICTURE = { type: "image" as const, data: "iVBORw0KGgo=", mimeType: "image/png" };
+  const PICTURE = { type: "image" as const, data: Buffer.from(png(40, 30)).toString("base64"), mimeType: "image/png" };
   const s = (open = await stage({
     ratios: heard,
     files: { ".agents/chief.md": lead(["glance"]) },

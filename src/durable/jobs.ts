@@ -44,7 +44,7 @@ interface JobResult {
 }
 
 /** Each job's task and its first agent's conversation, by the job's id, so a reopen finds them. */
-const JOBS = defineDocFamily<{ task: number; conversation: number }, { task: number; conversation: number }>({
+export const JOBS = defineDocFamily<{ task: number; conversation: number }, { task: number; conversation: number }>({
   kind: "rph.job",
   version: 1,
   scope: "session",

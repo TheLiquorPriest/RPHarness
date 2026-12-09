@@ -203,7 +203,8 @@ if (process.env.JOB_CHILD !== undefined) {
     await s.harness.close();
     expect((await modelsNamed(files[0]!)).sort()).toEqual(["rph/seat", "rph/seat", "rph/seat", `rig/${s.model.model.id}`, `rig/${s.model.model.id}`].sort());
     const changed = rewritten(before, rowsOf(files[0]!));
-    expect({ conversations: changed.conversations, entries: changed.entries, documents: changed.documents }).toEqual({ conversations: [], entries: [], documents: [] });
+    // What the earlier build wrote stands, but the job's count of the same call in a row, a document of its task, let go as the job ended.
+    expect({ conversations: changed.conversations, entries: changed.entries, documents: changed.documents }).toEqual({ conversations: [], entries: [], documents: ["rph.job-repeats"] });
   });
 
   test("a job at work when its host stops RPH (harness.close(), not a crash) is kept running, and goes on at the next start where it stood", async () => {

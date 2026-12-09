@@ -626,7 +626,7 @@ class StandingRecord implements SessionRecord {
         const window = await tx.doc(WINDOW, stretch, null);
         window.kept = stored;
       }
-      if (!laid) await this.#givingBack(tx, stretch, existing, stored);
+      if (!laid || end?.givenBack === true) await this.#givingBack(tx, stretch, existing, stored);
     }, seat.own);
   }
 

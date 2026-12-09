@@ -421,7 +421,11 @@ test("a piece at work across a continue of its turn: what it spends before the c
   // The continue's run is held as it reads the draft its earlier run left, before it reads its limits.
   const at = { armed: false, reached: gate(), go: gate() };
   const filesPort = (inner: FilesPort): FilesPort => ({
-    layers: (scope) => inner.layers(scope),
+    // The keeper's piece is held as it first reads its own session's files, before it makes its call, until the continue has begun: a call it began between the turn's two runs would be its own alone.
+    layers: async (scope) => {
+      if ("session" in scope && scope.session !== "s1") await at.reached.opened;
+      return inner.layers(scope);
+    },
     readBytes: (scope, path, span) => inner.readBytes(scope, path, span),
     places: (scope, agent) => inner.places(scope, agent),
     find: async (scope, query) => {
@@ -461,14 +465,21 @@ test("a piece at work across a continue of its turn: what it spends before the c
   expect((await s.turn(request("t1", { lead: "chief", resume: { more: { calls: 1 } } }))).outcome).toMatchObject({ status: "limit", limit: { limit: "calls", per: "turn", max: 3, value: 3 } });
 });
 
-/** The keeper's pieces tagged with `turn`, each by its status, once one has begun and none is at work. */
+/** How long, in real time, the keeper is given to come to rest: its piece's end writes its records, which takes time no turn of the event loop counts. */
+const AT_REST_MS = 5_000;
+
+/** The keeper's pieces tagged with `turn`, each by its status, once the keeper is at rest (no piece at work, nothing of it held in this process); none where none began. */
 async function piecesOf(s: Stage, turn: string): Promise<string[]> {
-  let pieces: string[] = [];
-  await until(s, async () => {
-    pieces = (await s.harness.sessions.stretches(USER, CHAT, turn)).map((one) => one.status);
-    return pieces.length > 0 && !pieces.includes("working");
-  });
-  return pieces;
+  const until = performance.now() + AT_REST_MS;
+  for (;;) {
+    await s.clock.idle();
+    const keeper = (await s.harness.sessions.standing(USER, CHAT)).find((one) => one.key === "keeper");
+    const pieces = (await s.harness.sessions.stretches(USER, CHAT, turn)).map((one) => one.status);
+    if (keeper !== undefined && keeper.state !== "working" && keeper.live === undefined && !pieces.includes("working")) return pieces;
+    if (performance.now() > until) throw new Error(`The keeper did not come to rest within ${AT_REST_MS} ms: it is ${keeper?.state ?? "not listed"}${keeper?.live === true ? " and held" : ""}, its pieces under ${turn} ${JSON.stringify(pieces)}.`);
+    // A real millisecond, not the rig's clock: what is left is the store's own writing, which no fake time moves on.
+    await Bun.sleep(1);
+  }
 }
 
 /** Ends t1's run as `end` says: stopped, at its time's limit (60 seconds), or with its reply released, its lead's held call let go. */

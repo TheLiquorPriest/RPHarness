@@ -6,6 +6,7 @@ import { expect, test } from "bun:test";
 import type { AgentRef, FilesPort, Log, RunScope } from "../../src/contract";
 import type { RuleRun } from "../../src/files/api";
 import { TurnGate } from "../../src/harness/gate";
+import { DEFAULT_SETTINGS } from "../../src/harness/settings";
 import type { RunTrace } from "../../src/loop/trace";
 import { FakeClock } from "../../src/testing/rig";
 import type { HeldTool } from "../../src/tools/registry";
@@ -23,6 +24,7 @@ function gate(answers: { read: WindowAnswer; make?: WindowAnswer; write?: Window
   return new TurnGate({
     scope: SCOPE,
     agent: CHIEF,
+    pictureTokens: DEFAULT_SETTINGS.tokens.pictureTokens,
     trace: {} as RunTrace,
     clock: new FakeClock(),
     files: {} as FilesPort,

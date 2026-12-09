@@ -26,6 +26,7 @@ import { FileSink, guardedFile, guardedLive } from "../loop/telemetry-guard";
 import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { Models } from "@earendil-works/pi-ai";
+import type { ImageProcessor } from "@earendil-works/pi-durable/tools";
 import type { ApprovalSettled, ApprovalsPort, DurablePort, Log, RunScope, StoreCopy } from "../contract";
 import type { RunRecords } from "./runs";
 import { type RunEntry, Seat, type SeatOptions, type SeatTelemetry } from "./seat";
@@ -144,6 +145,8 @@ export class Seats {
   /** The host's own telemetry (`Environment.telemetry`), which every seat opens Pi with; none: the harness keeps its own. */
   readonly #telemetry: TelemetryContext | undefined;
 
+  /** The harness's picture processor for each user, which each of his seats fits its calls' pictures with (`SeatOptions.pictures`). */
+  readonly #pictures: ((user: string) => ImageProcessor) | undefined;
   /** The settings a root session's database is opened with, as its owner's read now (`durable.*`), while no holder has read them yet; none: the holder's. */
   readonly #settingsOf: ((owner: SeatOwner) => Promise<SeatSettings>) | undefined;
   /** The settings the seats were made with, which a holder with none of its own read gives (`latest` before any run read them). */
@@ -152,12 +155,13 @@ export class Seats {
   /**
    * `port`: the host's place for each root session's database; none, and every seat is in memory.
    * `models`: each user's pi-ai models (the model source's `models`). `records`: where what is at work
-   * or waits on each database is kept. `approvals`: the host's questions' port, told a question taken down. `telemetry`: the host's own telemetry (`Environment.telemetry`); none, and the harness keeps its own. `settings`: the settings a database is opened with where its
+   * or waits on each database is kept. `approvals`: the host's questions' port, told a question taken down. `pictures`: the harness's picture processor for each user, which each of his seats fits its calls' pictures with. `telemetry`: the host's own telemetry (`Environment.telemetry`); none, and the harness keeps its own. `settings`: the settings a database is opened with where its
    * holder read none (before any run of the process read them, as after a restart), read for its
    * owner at the open, so a run cut off is counted against the limit its owner set
    * (`durable.restartLimit`) whether a turn, a page or a read of what waits opens it first.
    */
-  constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options), means: { models?: (user: string) => Models; records?: RunRecords; settings?: (owner: SeatOwner) => Promise<SeatSettings>; approvals?: ApprovalsPort; telemetry?: TelemetryContext } = {}) {
+  constructor(port: DurablePort | undefined, log: Log, settings: SeatSettings, open: (options: SeatOptions) => Promise<Seat> = (options) => Seat.open(options), means: { models?: (user: string) => Models; records?: RunRecords; settings?: (owner: SeatOwner) => Promise<SeatSettings>; approvals?: ApprovalsPort; telemetry?: TelemetryContext; pictures?: (user: string) => ImageProcessor } = {}) {
+    this.#pictures = means.pictures;
     this.#port = port;
     // Nothing reaches the host's telemetry but through the harness's own context (`telemetry-guard.ts`); one the harness made already is that context.
     this.#telemetry = means.telemetry !== undefined ? guardedLive(means.telemetry, (text, fields) => log.warn(text, fields), () => this.latest.telemetry?.sinkWaitMs) : undefined;
@@ -306,6 +310,7 @@ export class Seats {
         progressMs: settings.progressMs,
         persistWithinMs: settings.persistWithinMs,
         ...this.#modelsOf(owner.user),
+        ...(this.#pictures !== undefined ? { pictures: this.#pictures(owner.user) } : {}),
         unkept: (conversation, of, error) => this.#unkept(conversation, of, error),
         report: (report) => this.#log.warn("pi durable reported a failure in a session's seat in memory.", { session: owner.session, kind: report.kind, error: report.error instanceof Error ? report.error.message : String(report.error) }),
       });
@@ -388,6 +393,7 @@ export class Seats {
         ...(settings.checkpointPages !== undefined ? { checkpointPages: settings.checkpointPages } : {}),
         ...(readOnly ? { readOnly: true } : {}),
         ...this.#modelsOf(owner.user),
+        ...(this.#pictures !== undefined ? { pictures: this.#pictures(owner.user) } : {}),
         ended: (conversation, kind, earlier) => {
           const fields = { file, conversation, ...(kind !== undefined ? { owner: kind } : {}) };
           if (earlier) this.#log.warn("A run an earlier build left at work was ended as its database was opened; the turn, job, talk or standing session it was part of goes on from its record, where it can still be gone on with.", fields);

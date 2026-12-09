@@ -3,8 +3,16 @@
 // address. Nothing in it is stripped, moved or rewritten; system messages stay where they stand, and
 // the model layer keeps them there on the way out. A role no model's API places (a tool's answer)
 // stays in its place as a note marked as that role's (`.prompts/role-note.md`), never relabelled.
+// Its pictures are then fitted to what the agent's model takes (`fitPrompt`, 4.84), with Pi's own
+// fitting and the harness's picture processor: one that cannot be made ready stands as a line of
+// `.prompts/notices.md` in its place. A picture given by its address has no bytes here, and goes
+// as it came. A turn keeps what it fitted (`PictureFits`) for its own life, so each agent of the turn
+// that is handed the prompt gets the same bytes from one fit; nothing is kept past the turn, and the
+// same picture fits to the same bytes at every turn.
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { Api, AssistantMessage, ImageContent, Model, SystemMessage, UserMessage } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, ImageContent, Model, SystemMessage, TextContent, UserMessage } from "@earendil-works/pi-ai";
+import { type FittedImage, fitImage } from "@earendil-works/pi-durable/images/fit";
+import { imageLimits, type ImageProcessor } from "@earendil-works/pi-durable/tools";
 import type { PromptMessage, PromptPart } from "../contract";
 import type { PromptPart as GuidancePart } from "../files/api";
 import { PICTURE_ADDRESS } from "../model/transcript";
@@ -72,4 +80,43 @@ export function promptMessages(prompt: readonly PromptMessage[], model: Model<Ap
     return role === "system" ? systemMessage(promptText(message), at) : assistantMessage(promptText(message), model, at);
   });
   return { messages, pictures };
+}
+
+/** Fits a prompt's pictures to what an agent's model takes (`fitPrompt`): the messages as they were where none is fitted. */
+export type PictureFit = (messages: readonly AgentMessage[], model: Model<Api>) => Promise<AgentMessage[]>;
+
+/** The fits of a turn's pictures: by a picture's data, then by the limits and type it was fitted to. */
+export type PictureFits = Map<string, Map<string, Promise<FittedImage>>>;
+
+/**
+ * `messages` with each picture of a user's message fitted to what `model` takes by `processor`
+ * (Pi's `fitImage`), in its place; one that cannot be made ready stands as `leftOut`'s line for its
+ * type, or goes where that says nothing. A picture given by its address goes as it came. A message
+ * none of whose pictures changed is the same message. A picture `kept` holds a fit of, to the same
+ * limits, is given that fit; one it does not is fitted and kept there.
+ */
+export async function fitPrompt(messages: readonly AgentMessage[], model: Model<Api>, processor: ImageProcessor, leftOut: (type: string) => string | undefined, kept: PictureFits = new Map()): Promise<AgentMessage[]> {
+  const limits = imageLimits(model);
+  return Promise.all(
+    messages.map(async (message) => {
+      if (!("role" in message) || message.role !== "user" || typeof message.content === "string" || !message.content.some((part) => part.type === "image" && part.mimeType !== PICTURE_ADDRESS)) return message;
+      const content = (
+        await Promise.all(
+          message.content.map(async (part): Promise<(TextContent | ImageContent)[]> => {
+            if (part.type !== "image" || part.mimeType === PICTURE_ADDRESS) return [part];
+            const fits = kept.get(part.data) ?? new Map<string, Promise<FittedImage>>();
+            kept.set(part.data, fits);
+            const to = `${limits.maxWidth}x${limits.maxHeight}/${limits.maxBytes}/${part.mimeType}`;
+            const fitting = fits.get(to) ?? fitImage(new Uint8Array(Buffer.from(part.data, "base64")), part.mimeType, limits, processor);
+            fits.set(to, fitting);
+            const fitted = await fitting;
+            if (fitted.kind === "fitted") return [fitted.image.data === part.data && fitted.image.mimeType === part.mimeType ? part : fitted.image];
+            const line = leftOut(part.mimeType);
+            return line === undefined || line === "" ? [] : [{ type: "text", text: line }];
+          }),
+        )
+      ).flat();
+      return content.length === message.content.length && content.every((part, at) => part === message.content[at]) ? message : { ...message, content };
+    }),
+  );
 }

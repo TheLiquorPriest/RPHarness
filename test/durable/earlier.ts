@@ -49,7 +49,7 @@ export function rowsOf(file: string): Rows {
 
 /**
  * The rows of `before` that `after` no longer holds as they were, by table, each named by its kind: a
- * document's revision by its document's kind, a task by its kind, a submission by its type, any
+ * document and its revision by the document's kind, a task by its kind, a submission by its type, any
  * other row by its table. What was rewritten or deleted.
  */
 export function rewritten(before: Rows, after: Rows): Record<Table, string[]> {
@@ -60,7 +60,7 @@ export function rewritten(before: Rows, after: Rows): Record<Table, string[]> {
       .map((text) => {
         const row = JSON.parse(text) as { document_id?: number; kind?: string; record?: string };
         if (table === "document_revisions") return before.documents.get(row.document_id ?? -1) ?? "?";
-        if (table === "tasks") return row.kind ?? "?";
+        if (table === "tasks" || table === "documents") return row.kind ?? "?";
         if (table === "submissions") return (JSON.parse(row.record ?? "{}") as { type?: string }).type ?? "?";
         return table;
       });

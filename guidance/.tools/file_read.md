@@ -8,4 +8,4 @@ arguments:
   how: How much of the file - whole (all of it, which start and end narrow when you leave this out), part (lines from start, with a line under them that says which lines they are of how many), or gist (its first line and its size).
   question: A question about the file. A reader reads it (the lines from start to end, where you name any) and answers it, and its answer is what you are given in place of the text; how is then left aside.
 ---
-Reads a file, or some of its lines. The text comes back as it is in the file. Asked for a part or the gist, a line under the text says how much it is of how much. Asked with a question, it gives the answer of a reader that read the file, and not its text.
+Reads a file, or some of its lines. The text comes back as it is in the file. Asked for a part or the gist, a line under the text says how much it is of how much. Asked with a question, it gives the answer of a reader that read the file, and not its text. A picture's file (png, jpeg, gif or webp) comes back as the picture itself, whole: lines, a part, the gist and a question are not for it.

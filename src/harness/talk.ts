@@ -26,7 +26,7 @@ import { failedOpen, type HeldSeat, type Seats } from "../durable/seats";
 import { seatFailureWords, unkeptOf } from "../durable/unkept";
 import { errorWords } from "../model/words";
 import { emptyUsage, RunTrace } from "../loop";
-import { CUT_RESULTS, entriesOf, INPUT, QUEUED, resultOf, VIEW } from "../durable/view";
+import { CUT_RESULTS, entriesOf, INPUT, passedOf, QUEUED, resultOf, VIEW } from "../durable/view";
 import { loadGuidance } from "../files";
 import { type JobCore, prepareJob } from "../jobs/run";
 import type { AgentOutcome } from "../loop";
@@ -342,6 +342,9 @@ export class Talks {
     let called = false;
     try {
       const end = await prepared.run(thread.stop.signal, { text: () => undefined, spent: () => undefined, wrote: () => undefined });
+      // Refused for its size as its first request was about to go: the message it was to take stays the thread's as it was given, is passed over so that no later run takes it, and is read as not sent, with the sizes; the next message is weighed on its own.
+      const refused = end.outcome.tooLarge;
+      if (refused !== undefined) await seat.passOver(conversation, { size: refused.start, room: refused.room }, seat.own);
       // Left by RPH's orderly stop: the host is told the application stopped and the thread's run goes on at its next message.
       if (thread.left === true) sink.error({ code: "closed", agent: lead.definition });
       else told(sink, lead, end.outcome, end.usage);
@@ -518,10 +521,12 @@ function timeOf(message: { timestamp?: unknown }): number {
  * message given is stored the moment it is given, which may be well before the work takes it (while
  * a run opens, or while an answer is written): it is read where the work took it, at the record of
  * the work that first holds it, which comes before the request that carries it; one no run took yet
- * is read where it was given. What the user said last that nothing of the agent's followed is marked
- * `unanswered` while the thread has no run going (it was stopped before its run's first call, or the
- * run failed or reached a limit first); the thread's next run takes it, with it in view. `named`:
- * the ids carry the agent, where a thread has more than one.
+ * is read where it was given. One passed over is read where it was given, as not sent to the agent
+ * (`tooLarge`, with the size its start's request came to and the room it had): no run takes it.
+ * What the user said last that nothing of the agent's followed is marked `unanswered` while the
+ * thread has no run going (it was stopped before its run's first call, or the run failed or reached a
+ * limit first); the thread's next run takes it, with it in view. `named`: the ids carry the agent,
+ * where a thread has more than one.
  */
 export function talkEntries(records: readonly EntryRecord[], agent: string, named: boolean, going: boolean): TalkEntry[] {
   const ref: AgentRef = { id: agent, definition: agent };
@@ -531,6 +536,7 @@ export function talkEntries(records: readonly EntryRecord[], agent: string, name
   // Each message given, by its id, and the record of the work that first took it.
   const given = new Map<string, TalkEntry>();
   const takenAt = new Map<string, number>();
+  const passed = passedOf(records);
   for (const entry of records) {
     const data = entry.data;
     if (entry.kind !== VIEW || typeof data !== "object" || data === null || Array.isArray(data) || !Array.isArray(data["placed"])) continue;
@@ -548,8 +554,9 @@ export function talkEntries(records: readonly EntryRecord[], agent: string, name
       if (typeof message !== "object" || message === null || !("role" in message) || message.role !== "user") continue;
       const as = data["as"];
       const taken = takenAt.has(data["id"]);
-      const read: TalkEntry = { id: idOf(entry, 0), at: timeOf(message), kind: "user", text: textOf(message.content), ...(as === "follow-up" ? { followUp: true as const } : as === "message" ? {} : { steer: true as const }) };
-      // Taken: read where the work took it. Not (yet): where it was given.
+      const notSent = passed.get(data["id"]);
+      const read: TalkEntry = { id: idOf(entry, 0), at: timeOf(message), kind: "user", text: textOf(message.content), ...(as === "follow-up" ? { followUp: true as const } : as === "message" ? {} : { steer: true as const }), ...(notSent !== undefined ? { tooLarge: notSent } : {}) };
+      // Taken: read where the work took it. Not (yet), or passed over: where it was given.
       if (taken) given.set(data["id"], read);
       else out.push(read);
     } else if (entry.kind === VIEW) {
@@ -584,12 +591,12 @@ export function talkEntries(records: readonly EntryRecord[], agent: string, name
       if (result.isError || CUT_RESULTS.has(result)) call.error = true;
     }
   }
-  // What the user said last that nothing of the agent's followed, with no run going: no run answered it.
+  // What the user said last that nothing of the agent's followed, with no run going: no run answered it. One passed over is no run's to answer.
   if (!going) {
     for (let at = out.length - 1; at >= 0; at -= 1) {
       const entry = out[at]!;
       if (entry.kind !== "user") break;
-      out[at] = { ...entry, unanswered: true };
+      if (entry.tooLarge === undefined) out[at] = { ...entry, unanswered: true };
     }
   }
   return out;

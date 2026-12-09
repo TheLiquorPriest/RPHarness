@@ -19,7 +19,7 @@ import { workflowView } from "../files/workflows";
 import { createModelLayer, modelTexts } from "../model";
 import type { ModelSource } from "../model/source";
 import { Ratios } from "../model/ratio";
-import { tokensOf } from "../model/tokens";
+import { charsTokens, tokensOf } from "../model/tokens";
 import { keptPrompt, promptMapApi, promptSlice, type TurnPrompt } from "../prompt";
 import { Jobs } from "../jobs";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
@@ -33,14 +33,14 @@ import { Seats } from "../durable/seats";
 import { approvalsApi } from "../durable/approvals";
 import { sessionDatabase } from "../durable/sessions";
 import { LiveHub } from "./live";
-import { connectionOf, definitionRun, runMeans, template } from "./means";
+import { connectionOf, definitionRun, runMeans, type RunsOnDeps, template } from "./means";
 import { leadOpening, openingOf, ownFolderOf } from "./opening";
 import { listedTools, ownTexts } from "./own";
 import { keptOpening, type Opening, Sessions } from "./sessions";
 import { rebuildRequest } from "./requests";
 import { switchRule, testRule } from "./ruletest";
 import { questionsCannot } from "./judge";
-import { DEFAULT_SETTINGS, formFor, isConnectionOwn, readModelSettings, readSettings } from "./settings";
+import { DEFAULT_SETTINGS, formFor, isConnectionOwn, readModelSettings, readSettings, type Settings } from "./settings";
 import { unreadOf, unreadProblems } from "./settings/carried";
 import { comparing } from "./compare";
 import { definitionSkills } from "./skills";
@@ -57,7 +57,7 @@ import { RunTrace } from "../loop";
 import { type JobCore, prepareJob } from "../jobs/run";
 import { pathTurns } from "../sessions/carry";
 import type { PictureMeans } from "../tools/picture";
-import { Images } from "./images";
+import { Images, type PicturePlaces } from "./images";
 
 export { SHIPPED_GUIDANCE } from "./shipped";
 export { DEFAULT_SETTINGS, type Settings } from "./settings";
@@ -72,6 +72,16 @@ export interface CreateHarnessOptions extends HarnessOptions {
   appName?: string;
   /** The ratios every count is made at (`model/ratio.ts`), in place of the process's own: a test hears each call through it. */
   ratios?: Ratios;
+  /**
+   * Where the picture processor's two files lie, for a host that ships the harness inside one built
+   * file, which carries no package to find them in: `module`, pi-images' `pi-images.wasm`; `worker`,
+   * the file the host built from Pi's worker entry (`@earendil-works/pi-durable/images/pi-images/node-worker`).
+   * Each a path, or one relative to the built file. `module` stands over `RPH_IMAGES_WASM`, which a run
+   * from source may set. Where the module cannot be loaded, it is looked for where the installed
+   * package resolves, and where it is nowhere the log says so once and pictures go as they came; where
+   * no worker can start, pictures are fitted on the harness's own thread, which the log says once.
+   */
+  pictures?: PicturePlaces;
 }
 
 function turnKey(scope: Scope): string {
@@ -122,6 +132,8 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   const usage = new UsageBook({ store: env.store, clock: env.clock, log: env.log, files: env.files });
   // Each chat's index of its sessions, brought up to date whenever a session's file changes, so the Sessions page lists without reading them.
   const listing = new SessionListing(env.store, env.log);
+  // The one picture processor of the harness, found and compiled at its first use: what `picture_draw` works with, and what fits every picture an agent's model reads.
+  const images = new Images(env.log, options.pictures);
   // Every agent runs on pi durable, on a seat for each root session at work (build 2): over that root session's database where the host gives each one a place (its `durable` port), the sessions' lines kept there; in memory where it gives none, which keeps nothing.
   // What is at work or waits on each database is kept in the host's store, so a read of what waits finds it with the database closed, after a restart too.
   // Each database is opened with its owner's settings, read at the open, whoever holds it first.
@@ -130,6 +142,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     ...(env.durable !== undefined ? { records: new RunRecords(env.store, env.log, env.durable) } : {}),
     ...(env.approvals !== undefined ? { approvals: env.approvals } : {}),
     ...(telemetry !== undefined ? { telemetry } : {}),
+    pictures: (user) => images.fitting(env.clock, async () => (await readModelSettings(env.files, { user }, env.log)).pictureFit),
     settings: async (owner) => {
       const scope: Scope | UserScope = owner.chat !== undefined ? { user: owner.user, chat: owner.chat, session: owner.session } : { user: owner.user };
       return (await readSettings(loadGuidance(env.files, scope), env, scope)).durable;
@@ -150,8 +163,8 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
   // The environment of this machine (Pi Durable's), made once: his commands, hooks and rules' commands run through it, in the folder the harness runs in.
   const machine = new NodeExecutionEnv({ cwd: process.cwd() });
   const external = new External({ files: env.files, switches: env.switches, secret: (user, name) => layer.toolSecret(user, name), log: env.log, shell: machine, kept: (user) => layer.serverSignIns(user) });
-  // The one picture processor of the harness, found and compiled at its first use, and the model layer's draw: what `picture_draw` works with in every run.
-  const pictures: PictureMeans = { draw: (ask, call, signal) => layer.draw(ask, call, signal), images: new Images(env.log) };
+  // The harness's picture processor and the model layer's draw: what `picture_draw` works with in every run.
+  const pictures: PictureMeans = { draw: (ask, call, signal) => layer.draw(ask, call, signal), images };
   // The values parts were rendered with are written a moment after the render; they are held here until they have landed.
   const fields = new PartFields();
   // The chat's standing sessions (release 1.2.2), each a root of its own with its record on its own seat, where the host gives each root session a database.
@@ -334,7 +347,12 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
     // Its own folder as its host gives an agent of the definition that plays no one.
     const own = await ownFolderOf(env.files, scope, { id: agent, definition: agent }, tools);
     const block = await openingOf({ guidance, agent, definition, tools, isTool: (name) => registry.has(name), skills: definition?.skills, ...(lead !== undefined && form !== undefined ? { contract: { part: lead, form } } : {}), ...(own !== undefined ? { own } : {}) });
-    return { block, tools, settings, registry };
+    return { block, tools, settings, registry, ratio: await ratioFor(scope, agent, guidance, settings) };
+  };
+  // The characters to a token an agent of the definition is counted at, as its runs count it: its connection's own reports' ratio, else `tokens.charsPerToken`.
+  const ratioFor = async (scope: Scope, agent: string, guidance: RunsOnDeps["guidance"], settings: RunsOnDeps["settings"] & Pick<Settings, "tokens">): Promise<number> => {
+    const connection = await connectionOf({ connections: layer.api, scope, log: env.log, guidance, settings }, agent, {}).catch(() => undefined);
+    return (connection !== undefined ? ratios.of(scope.user, connection.label) : undefined) ?? settings.tokens.charsPerToken;
   };
   // A lead's opening as its session holds it, where the session in the scope is open: what its runs send until Apply now or a new session.
   const openedOf = async (scope: Scope, agent: string): Promise<Opening | undefined> => core.sessions.of(scope).openings.get(agent) ?? (await book.with(scope, (file) => keptOpening(file.log, agent)));
@@ -465,9 +483,11 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       keepTurns: async (scope) => (await readSettings(loadGuidance(env.files, scope), env, scope)).compaction.keepTurns,
       pageSize: async (scope) => (await readSettings(loadGuidance(env.files, scope), env, scope)).sessions.page,
       carriedPart: async (scope) => template(await loadGuidance(env.files, scope).part("carried")),
-      carriedResults: async (scope) => {
-        const settings = await readSettings(loadGuidance(env.files, scope), env, scope);
-        return { charsPerToken: settings.tokens.charsPerToken, ...(settings.sessions.carriedResult !== null ? { resultTokens: settings.sessions.carriedResult } : {}) };
+      carriedResults: async (scope, lead) => {
+        const guidance = loadGuidance(env.files, scope);
+        const settings = await readSettings(guidance, env, scope);
+        const charsPerToken = lead !== undefined ? await ratioFor(scope, lead, guidance, settings) : settings.tokens.charsPerToken;
+        return { charsPerToken, ...(settings.sessions.carriedResult !== null ? { resultTokens: settings.sessions.carriedResult } : {}) };
       },
       listing,
       closed: sessionClosed,
@@ -567,7 +587,7 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
         const opening = await openedOf(scope, agent);
         const held = opening !== undefined ? registry.opened(opening.tools, opening.declared, async () => ({ content: [], error: true })).tools : await worded(registry.hold((await guidance.definition(agent))?.tools ?? []).tools, guidance.as(agent));
         const tools = held.map(declarationOf);
-        return { tools, tokens: tokensOf(JSON.stringify(tools), settings.tokens.charsPerToken), most: settings.fixedTokens };
+        return { tools, tokens: tokensOf(JSON.stringify(tools), await ratioFor(scope, agent, guidance, settings)), most: settings.fixedTokens };
       },
       tools: async (scope) => {
         const { registry } = await registryOf(scope);
@@ -584,13 +604,12 @@ export function createHarness(env: Environment, options: CreateHarnessOptions = 
       // it, and outside one has no text yet), the block whole as `openingTokens` counts it; each declared tool and the list whole as
       // `toolTokens` counts it. A part the briefing is handed for a situation is listed with its situations and counted in neither.
       handed: async (scope, agent) => {
-        const [{ block, tools, settings, registry }, opened] = await Promise.all([blockFor(scope, agent), openedOf(scope, agent)]);
-        const per = settings.tokens.charsPerToken;
+        const [{ block, tools, settings, registry, ratio: per }, opened] = await Promise.all([blockFor(scope, agent), openedOf(scope, agent)]);
         const sized = (text: string) => ({ chars: text.length, tokens: tokensOf(text, per) });
         const parts = block.parts.flatMap((part): HandedPart[] => {
           if (part.left !== undefined || part.kind === "description") return [];
           const chars = part.text?.length ?? (part.kind === "given" ? (opened?.items?.find((item) => item.name === part.part)?.chars ?? 0) : 0);
-          return [{ kind: part.kind, part: part.part, path: part.path, level: part.level, where: part.where, ...(part.situations !== undefined ? { situations: [...part.situations] } : {}), chars, tokens: Math.ceil(chars / per) }];
+          return [{ kind: part.kind, part: part.part, path: part.path, level: part.level, where: part.where, ...(part.situations !== undefined ? { situations: [...part.situations] } : {}), chars, tokens: charsTokens(chars, per) }];
         });
         const declarations = tools.map(declarationOf);
         const list = tools.map((tool, i) => ({ name: tool.name, family: tool.family, ...sized(JSON.stringify(declarations[i])) }));

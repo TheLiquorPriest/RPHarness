@@ -18,10 +18,11 @@ import { loadGuidance } from "../../src/files";
 import { createFolderHost, type FolderHost, type ToolHandler } from "../../src/hosts/folder";
 import { SHIPPED_GUIDANCE } from "../../src/helpers";
 import { createHarness } from "../../src/index";
+import type { PicturePlaces } from "../../src/harness/images";
 import { layLead } from "../lead-file";
 import type { AgentChoice } from "../../src/model/source";
 import type { Ratios } from "../../src/model/ratio";
-import { type Answer, FakeClock, rigModels, scriptedModel, type ScriptedModel } from "../../src/testing/rig";
+import { type Answer, FakeClock, rigModels, scriptedModel, type ScriptedModel, type ScriptedOptions } from "../../src/testing/rig";
 import { SinkRecorder, textOf, TraceRecorder } from "../loop/support";
 
 export { gate, type RecordedRequest } from "../../src/testing/rig";
@@ -140,6 +141,10 @@ export interface StageOptions {
   answers: Answer[];
   /** How long the model's provider keeps a prompt asked the long lifetime, in milliseconds; unknown when not given. */
   cacheLong?: number;
+  /** Where the picture processor's files lie, as a host that ships the harness in one built file says it (`CreateHarnessOptions.pictures`). */
+  pictures?: PicturePlaces;
+  /** The API the scripted model says it speaks, with its compat (`ScriptedOptions.speaks`). */
+  speaks?: ScriptedOptions["speaks"];
   /** Model calls go through the model layer, on the connections the host keeps, over this fetch, in place of the scripted model. */
   fetch?: typeof globalThis.fetch;
   tools?: Record<string, HostToolFixture>;
@@ -319,7 +324,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
     ...(options.switches !== undefined ? { switches: options.switches } : {}),
     ...(options.names !== undefined ? { names: options.names } : {}),
   };
-  const model = scriptedModel(options.answers, { clock, ...(options.contextWindow !== null ? { contextWindow: options.contextWindow ?? 64_000 } : {}), maxTokens: 4_000, ...(options.cacheLong !== undefined ? { cacheLong: options.cacheLong } : {}) });
+  const model = scriptedModel(options.answers, { clock, ...(options.contextWindow !== null ? { contextWindow: options.contextWindow ?? 64_000 } : {}), maxTokens: 4_000, ...(options.cacheLong !== undefined ? { cacheLong: options.cacheLong } : {}), ...(options.speaks !== undefined ? { speaks: options.speaks } : {}) });
   const listed = rigModels([model]);
   let next = 0;
   let asked = 0;
@@ -333,7 +338,7 @@ async function staged(dir: string, options: StageOptions, hosted: (host: FolderH
     ended: (_user: string, session: string) => options.ended?.(session),
     models: () => listed,
   };
-  const harnessOf = (over: Environment) => createHarness(options.around?.(over) ?? over, { ...(options.fetch !== undefined ? { fetch: options.fetch } : { models: scripted }), ids: () => (again ? `id-${process.pid}-${(next += 1)}` : `id-${(next += 1)}`), ...(options.ratios !== undefined ? { ratios: options.ratios } : {}) });
+  const harnessOf = (over: Environment) => createHarness(options.around?.(over) ?? over, { ...(options.fetch !== undefined ? { fetch: options.fetch } : { models: scripted }), ids: () => (again ? `id-${process.pid}-${(next += 1)}` : `id-${(next += 1)}`), ...(options.ratios !== undefined ? { ratios: options.ratios } : {}), ...(options.pictures !== undefined ? { pictures: options.pictures } : {}) });
   // The folder host hands the answers written beside its questions to the harness made over it.
   const made = (over: Environment) => {
     const fresh = harnessOf(over);

@@ -118,8 +118,8 @@ export interface LayerOptions {
   /** Absent: its connection's own count, else `calls.retries`. A run that makes its failed calls again itself, each a call of its own, says 0. */
   retries?: number;
   cache?: CacheShape;
-  /** The characters to a token the run counts this agent's connection at (its reports' ratio, `model/ratio.ts`): what the throttle's estimate of the call is made at. Absent: `tokens.charsPerToken`. */
-  ratio?: number;
+  /** The characters to a token the run counts this agent's connection at (its reports' ratio, `model/ratio.ts`), read as the call is shaped, after the layer said which connection carries it (`connection_stand_in`): what the call's throttle estimate and reply room are made at. Absent: its connection's own reports', else `tokens.charsPerToken`. */
+  ratio?(): number;
 }
 
 export interface ModelSource {
